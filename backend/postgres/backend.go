@@ -465,7 +465,7 @@ func createSchema(pool *pgxpool.Pool) error {
 
 	_, err = pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS kv_events (
-			event_id BIGINT GENERATED ALWAYS AS IDENTITY,
+			event_id BIGINT NOT NULL,
 			revision BIGINT NOT NULL,
 			key BYTEA NOT NULL,
 			value BYTEA,
@@ -481,6 +481,16 @@ func createSchema(pool *pgxpool.Pool) error {
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to create kv_events table: %w", err)
+	}
+
+	// Create the event_id sequence explicitly. Using an explicit sequence +
+	// nextval() instead of GENERATED ALWAYS AS IDENTITY avoids a PostgreSQL bug
+	// where the identity default is not applied before partition routing under
+	// the extended query protocol (prepared statements), causing NULL event_id
+	// partition errors.
+	_, err = pool.Exec(ctx, `CREATE SEQUENCE IF NOT EXISTS kv_events_event_id_seq`)
+	if err != nil {
+		return fmt.Errorf("failed to create kv_events_event_id_seq: %w", err)
 	}
 
 	// Create initial partition (0 to 10,000,000)
@@ -1082,11 +1092,14 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 			eventType = backend.EventTypePut
 		}
 
-		// CTE to insert into kv_events and update kv_latest atomically
+		// CTE to insert into kv_events and update kv_latest atomically.
+		// event_id is generated explicitly via nextval() to avoid a PostgreSQL bug
+		// where GENERATED ALWAYS AS IDENTITY defaults are not applied before
+		// partition routing under the extended query protocol.
 		batch.Queue(`
 			WITH inserted AS (
-				INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+				INSERT INTO kv_events (event_id, revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
+				VALUES (nextval('kv_events_event_id_seq'), $1, $2, $3, $4, $5, $6, $7, $8, $9)
 				RETURNING event_id
 			)
 			INSERT INTO kv_latest (key, event_id, revision)
@@ -2197,11 +2210,14 @@ func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchR
 			eventType = backend.EventTypePut
 		}
 
-		// CTE to insert into kv_events and update kv_latest atomically
+		// CTE to insert into kv_events and update kv_latest atomically.
+		// event_id is generated explicitly via nextval() to avoid a PostgreSQL bug
+		// where GENERATED ALWAYS AS IDENTITY defaults are not applied before
+		// partition routing under the extended query protocol.
 		batch.Queue(`
 			WITH inserted AS (
-				INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+				INSERT INTO kv_events (event_id, revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
+				VALUES (nextval('kv_events_event_id_seq'), $1, $2, $3, $4, $5, $6, $7, $8, $9)
 				RETURNING event_id
 			)
 			INSERT INTO kv_latest (key, event_id, revision)

@@ -336,8 +336,8 @@ func putEvent(ctx context.Context, q querier, revision int64, key, value []byte,
 	// Insert event into kv_events
 	var eventID int64
 	err := q.QueryRow(ctx, `
-		INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0)
+		INSERT INTO kv_events (event_id, revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
+		VALUES (nextval('kv_events_event_id_seq'), $1, $2, $3, $4, $5, $6, $7, $8, 0)
 		RETURNING event_id
 	`, revision, key, value, EventTypePut, leaseID, createRevision, modRevision, version).Scan(&eventID)
 	if err != nil {
@@ -377,8 +377,8 @@ func deleteEvent(ctx context.Context, q querier, revision int64, key []byte,
 	// Insert delete event into kv_events (tombstone)
 	var eventID int64
 	err := q.QueryRow(ctx, `
-		INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
-		VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, 0)
+		INSERT INTO kv_events (event_id, revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
+		VALUES (nextval('kv_events_event_id_seq'), $1, $2, NULL, $3, $4, $5, $6, $7, 0)
 		RETURNING event_id
 	`, revision, key, EventTypeDelete, leaseID, createRevision, modRevision, version).Scan(&eventID)
 	if err != nil {
