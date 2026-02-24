@@ -6,13 +6,32 @@ import (
 	"testing"
 )
 
-// testPartitionSetup ensures the required tables exist for partition tests
+// testPartitionSetup ensures the required tables exist for partition tests.
+// It drops and recreates kv_events (CASCADE) so each test starts with a
+// clean, partitioned parent table and no stale child partitions.
 func testPartitionSetup(t *testing.T, ctx context.Context, b *Backend) {
 	t.Helper()
 
-	// Ensure kv_events parent table exists as a partitioned table
-	_, err := b.pool.Exec(ctx, `
-		CREATE TABLE IF NOT EXISTS kv_events (
+	// Drop kv_events (and all child partitions via CASCADE) plus the
+	// metadata table, then recreate everything from scratch.  This
+	// guarantees a clean slate regardless of what prior tests left behind.
+	_, err := b.pool.Exec(ctx, `DROP TABLE IF EXISTS kv_events CASCADE`)
+	if err != nil {
+		t.Fatalf("testPartitionSetup: failed to drop kv_events: %v", err)
+	}
+
+	_, err = b.pool.Exec(ctx, `DROP TABLE IF EXISTS kv_partitions`)
+	if err != nil {
+		t.Fatalf("testPartitionSetup: failed to drop kv_partitions: %v", err)
+	}
+
+	_, err = b.pool.Exec(ctx, `DROP SEQUENCE IF EXISTS kv_events_event_id_seq`)
+	if err != nil {
+		t.Fatalf("testPartitionSetup: failed to drop sequence: %v", err)
+	}
+
+	_, err = b.pool.Exec(ctx, `
+		CREATE TABLE kv_events (
 			event_id BIGINT NOT NULL,
 			revision BIGINT NOT NULL,
 			key BYTEA NOT NULL,
@@ -27,13 +46,11 @@ func testPartitionSetup(t *testing.T, ctx context.Context, b *Backend) {
 		) PARTITION BY RANGE (event_id)
 	`)
 	if err != nil {
-		// Table may already exist with different schema - that's OK for tests
-		t.Logf("Note: kv_events setup returned: %v", err)
+		t.Fatalf("testPartitionSetup: failed to create kv_events: %v", err)
 	}
 
-	// Ensure kv_partitions metadata table exists
 	_, err = b.pool.Exec(ctx, `
-		CREATE TABLE IF NOT EXISTS kv_partitions (
+		CREATE TABLE kv_partitions (
 			partition_name TEXT PRIMARY KEY,
 			min_event_id BIGINT NOT NULL,
 			max_event_id BIGINT NOT NULL,
@@ -41,15 +58,12 @@ func testPartitionSetup(t *testing.T, ctx context.Context, b *Backend) {
 		)
 	`)
 	if err != nil {
-		t.Logf("Note: kv_partitions setup returned: %v", err)
+		t.Fatalf("testPartitionSetup: failed to create kv_partitions: %v", err)
 	}
 
-	// Ensure sequence exists
-	_, err = b.pool.Exec(ctx, `
-		CREATE SEQUENCE IF NOT EXISTS kv_events_event_id_seq START WITH 1
-	`)
+	_, err = b.pool.Exec(ctx, `CREATE SEQUENCE kv_events_event_id_seq START WITH 1`)
 	if err != nil {
-		t.Logf("Note: sequence setup returned: %v", err)
+		t.Fatalf("testPartitionSetup: failed to create sequence: %v", err)
 	}
 }
 
@@ -513,10 +527,10 @@ func TestEnsurePartitionCoverage_MultipleNameMismatches(t *testing.T) {
 	cleanupPartitions(t, ctx, b)
 
 	// Create partitions with misaligned names/boundaries
-	createTestPartitionPGOnly(t, ctx, b, "kv_events_0400", 1, 10_000_000)           // correct
-	createTestPartitionPGOnly(t, ctx, b, "kv_events_0401", 10_000_001, 20_000_000)  // correct
-	createTestPartitionPGOnly(t, ctx, b, "kv_events_0424", 20_000_001, 30_000_000)  // NAME MISMATCH - should be 0002
-	createTestPartitionPGOnly(t, ctx, b, "kv_events_0425", 30_000_001, 40_000_000)  // NAME MISMATCH - should be 0003
+	createTestPartitionPGOnly(t, ctx, b, "kv_events_0400", 1, 10_000_000)          // correct
+	createTestPartitionPGOnly(t, ctx, b, "kv_events_0401", 10_000_001, 20_000_000) // correct
+	createTestPartitionPGOnly(t, ctx, b, "kv_events_0424", 20_000_001, 30_000_000) // NAME MISMATCH - should be 0002
+	createTestPartitionPGOnly(t, ctx, b, "kv_events_0425", 30_000_001, 40_000_000) // NAME MISMATCH - should be 0003
 
 	setSequencePosition(t, ctx, b, 40_000_001)
 
@@ -623,7 +637,7 @@ func TestEnsurePartitionCoverage_MetadataWrongBoundaries(t *testing.T) {
 	createTestPartition(t, ctx, b, "kv_events_0001", 10_000_001, 20_000_000)
 
 	// Create partition 2 in PostgreSQL with one boundary, metadata with another
-	createTestPartitionPGOnly(t, ctx, b, "kv_events_0002", 20_000_001, 30_000_000) // actual
+	createTestPartitionPGOnly(t, ctx, b, "kv_events_0002", 20_000_001, 30_000_000)       // actual
 	createTestPartitionMetadataOnly(t, ctx, b, "kv_events_0002", 15_000_001, 25_000_000) // wrong metadata
 
 	setSequencePosition(t, ctx, b, 25_000_000)

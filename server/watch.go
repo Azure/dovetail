@@ -31,36 +31,31 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 	activeWatches := make(map[int64]bool)
 	var activeWatchesMu sync.RWMutex
 
+	// cleanupWatches unregisters all active watches from the broadcaster.
+	cleanupWatches := func() {
+		activeWatchesMu.RLock()
+		watchIDs := make([]int64, 0, len(activeWatches))
+		for watchID := range activeWatches {
+			watchIDs = append(watchIDs, watchID)
+		}
+		activeWatchesMu.RUnlock()
+		for _, watchID := range watchIDs {
+			s.broadcaster.Unregister(watchID)
+		}
+	}
+
 	for {
 
 		req, err := w.Recv()
 
 		if err != nil {
 			if status.Code(err) == codes.Canceled {
-				// Clean up all active watches on stream close
-				activeWatchesMu.RLock()
-				watchIDs := make([]int64, 0, len(activeWatches))
-				for watchID := range activeWatches {
-					watchIDs = append(watchIDs, watchID)
-				}
-				activeWatchesMu.RUnlock()
-				for _, watchID := range watchIDs {
-					s.broadcaster.Unregister(watchID)
-				}
+				cleanupWatches()
 				return
 			}
 
 			logger.ErrorContext(w.Context(), "Failed to recv watch request", "error", err.Error())
-			// Clean up all active watches on error
-			activeWatchesMu.RLock()
-			watchIDs := make([]int64, 0, len(activeWatches))
-			for watchID := range activeWatches {
-				watchIDs = append(watchIDs, watchID)
-			}
-			activeWatchesMu.RUnlock()
-			for _, watchID := range watchIDs {
-				s.broadcaster.Unregister(watchID)
-			}
+			cleanupWatches()
 			return
 		}
 
@@ -76,20 +71,12 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 			if len(t.CreateRequest.RangeEnd) == 0 {
 				// Single key watch (exact match)
 				s.store.RegisterExactWatch(t.CreateRequest.Key)
+			} else if isPrefixRangeEnd(t.CreateRequest.Key, t.CreateRequest.RangeEnd) {
+				// Prefix watch
+				s.store.RegisterPrefixWatch(t.CreateRequest.Key)
 			} else {
-				// Check if this is a prefix watch (rangeEnd = key + 1 in last byte)
-				isPrefix := len(t.CreateRequest.Key) > 0 &&
-					len(t.CreateRequest.RangeEnd) == len(t.CreateRequest.Key) &&
-					bytes.Equal(t.CreateRequest.RangeEnd[:len(t.CreateRequest.RangeEnd)-1], t.CreateRequest.Key[:len(t.CreateRequest.Key)-1]) &&
-					t.CreateRequest.RangeEnd[len(t.CreateRequest.RangeEnd)-1] == t.CreateRequest.Key[len(t.CreateRequest.Key)-1]+1
-
-				if isPrefix {
-					// This is a prefix watch
-					s.store.RegisterPrefixWatch(t.CreateRequest.Key)
-				} else {
-					// This is a range watch [start, end)
-					s.store.RegisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
-				}
+				// Range watch [start, end)
+				s.store.RegisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
 			}
 
 			// Convert etcd filters to mvccpb filters
@@ -170,16 +157,10 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 					// Clean up the store watch pattern registration
 					if len(t.CreateRequest.RangeEnd) == 0 {
 						s.store.UnregisterExactWatch(t.CreateRequest.Key)
+					} else if isPrefixRangeEnd(t.CreateRequest.Key, t.CreateRequest.RangeEnd) {
+						s.store.UnregisterPrefixWatch(t.CreateRequest.Key)
 					} else {
-						isPrefix := len(t.CreateRequest.Key) > 0 &&
-							len(t.CreateRequest.RangeEnd) == len(t.CreateRequest.Key) &&
-							bytes.Equal(t.CreateRequest.RangeEnd[:len(t.CreateRequest.RangeEnd)-1], t.CreateRequest.Key[:len(t.CreateRequest.Key)-1]) &&
-							t.CreateRequest.RangeEnd[len(t.CreateRequest.RangeEnd)-1] == t.CreateRequest.Key[len(t.CreateRequest.Key)-1]+1
-						if isPrefix {
-							s.store.UnregisterPrefixWatch(t.CreateRequest.Key)
-						} else {
-							s.store.UnregisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
-						}
+						s.store.UnregisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
 					}
 					return
 				}
@@ -252,6 +233,19 @@ func (s *Server) match(maxRev int64, t *etcdserverpb.WatchRequest_CreateRequest,
 	return true
 }
 
+// newWatchResponse builds a WatchResponse with common headers set.
+func (s *Server) newWatchResponse(watchID int64, events []*mvccpb.Event) *etcdserverpb.WatchResponse {
+	resp := &etcdserverpb.WatchResponse{
+		Header: &etcdserverpb.ResponseHeader{
+			Revision: s.store.Revision(),
+		},
+		WatchId: watchID,
+		Events:  events,
+	}
+	s.setCommonHeaders(resp.Header)
+	return resp
+}
+
 func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch_WatchServer, t *etcdserverpb.WatchRequest_CreateRequest, activeWatches map[int64]bool, activeWatchesMu *sync.RWMutex) {
 	// Unregister from broadcaster when done
 	defer s.broadcaster.Unregister(watchID)
@@ -270,18 +264,10 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 		if len(t.CreateRequest.RangeEnd) == 0 {
 			// Single key watch (exact match)
 			s.store.UnregisterExactWatch(t.CreateRequest.Key)
+		} else if isPrefixRangeEnd(t.CreateRequest.Key, t.CreateRequest.RangeEnd) {
+			s.store.UnregisterPrefixWatch(t.CreateRequest.Key)
 		} else {
-			// Check if this is a prefix watch
-			isPrefix := len(t.CreateRequest.Key) > 0 &&
-				len(t.CreateRequest.RangeEnd) == len(t.CreateRequest.Key) &&
-				bytes.Equal(t.CreateRequest.RangeEnd[:len(t.CreateRequest.RangeEnd)-1], t.CreateRequest.Key[:len(t.CreateRequest.Key)-1]) &&
-				t.CreateRequest.RangeEnd[len(t.CreateRequest.RangeEnd)-1] == t.CreateRequest.Key[len(t.CreateRequest.Key)-1]+1
-
-			if isPrefix {
-				s.store.UnregisterPrefixWatch(t.CreateRequest.Key)
-			} else {
-				s.store.UnregisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
-			}
+			s.store.UnregisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
 		}
 	}()
 
@@ -302,15 +288,8 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 		case <-ctx.Done():
 			// Flush any pending events before returning
 			if len(batch) > 0 {
-				response := etcdserverpb.WatchResponse{
-					Header: &etcdserverpb.ResponseHeader{
-						Revision: s.store.Revision(),
-					},
-					WatchId: watchID,
-					Events:  batch,
-				}
-				s.setCommonHeaders(response.Header)
-				if err := w.Send(&response); err != nil && !clientv3.IsConnCanceled(err) {
+				response := s.newWatchResponse(watchID, batch)
+				if err := w.Send(response); err != nil && !clientv3.IsConnCanceled(err) {
 					logger.ErrorContext(ctx, "Failed to flush final batch on context cancel", "watchID", watchID, "error", err)
 				}
 			}
@@ -323,15 +302,8 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 			}
 
 			for len(batch) > s.opts.MaxWatchBatchSize && s.opts.MaxWatchBatchSize > 0 {
-				response := etcdserverpb.WatchResponse{
-					Header: &etcdserverpb.ResponseHeader{
-						Revision: s.store.Revision(),
-					},
-					WatchId: watchID,
-					Events:  batch[:s.opts.MaxWatchBatchSize],
-				}
-				s.setCommonHeaders(response.Header)
-				if err := w.Send(&response); err != nil {
+				response := s.newWatchResponse(watchID, batch[:s.opts.MaxWatchBatchSize])
+				if err := w.Send(response); err != nil {
 					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
 					return
 				}
@@ -342,14 +314,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 				continue
 			}
 
-			response := &etcdserverpb.WatchResponse{
-				Header: &etcdserverpb.ResponseHeader{
-					Revision: s.store.Revision(),
-				},
-				WatchId: watchID,
-				Events:  batch,
-			}
-			s.setCommonHeaders(response.Header)
+			response := s.newWatchResponse(watchID, batch)
 			if err := w.Send(response); err != nil {
 				logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
 				return
@@ -361,13 +326,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 			// Handle progress notification events (marked by nil Kv)
 			if msg.Kv == nil {
 				// Send progress notification immediately without batching
-				response := &etcdserverpb.WatchResponse{
-					Header: &etcdserverpb.ResponseHeader{
-						Revision: s.store.Revision(),
-					},
-					WatchId: watchID,
-				}
-				s.setCommonHeaders(response.Header)
+				response := s.newWatchResponse(watchID, nil)
 				if err := w.Send(response); err != nil && !clientv3.IsConnCanceled(err) {
 					logger.ErrorContext(ctx, "Failed watch progress notify", "watchID", watchID, "error", err)
 					return
@@ -436,14 +395,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 				if logger.IsDebug() {
 					logger.DebugContext(ctx, "Sending event immediately", "watchID", watchID, "key", string(batch[0].Kv.Key), "modRev", batch[0].Kv.ModRevision, "type", batch[0].Type)
 				}
-				response := &etcdserverpb.WatchResponse{
-					Header: &etcdserverpb.ResponseHeader{
-						Revision: s.store.Revision(),
-					},
-					WatchId: watchID,
-					Events:  batch,
-				}
-				s.setCommonHeaders(response.Header)
+				response := s.newWatchResponse(watchID, batch)
 				if err := w.Send(response); err != nil {
 					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
 					return
@@ -452,42 +404,11 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 				continue
 			}
 
-			// Send batches if we exceed MaxWatchBatchSize to prevent memory buildup
-			// Loop to send all accumulated batches, not just one
-			for len(batch) > s.opts.MaxWatchBatchSize && s.opts.MaxWatchBatchSize > 0 {
-				if logger.IsDebug() {
-					for _, event := range batch[:s.opts.MaxWatchBatchSize] {
-						logger.DebugContext(ctx, "Sending event", "watchID", watchID, "key", string(event.Kv.Key), "modRev", event.Kv.ModRevision, "type", event.Type, "maxRev", maxRev)
-					}
-				}
-
-				response := etcdserverpb.WatchResponse{
-					Header: &etcdserverpb.ResponseHeader{
-						Revision: s.store.Revision(),
-					},
-					WatchId: watchID,
-					Events:  batch[:s.opts.MaxWatchBatchSize],
-				}
-				s.setCommonHeaders(response.Header)
-				if err := w.Send(&response); err != nil {
-					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
-					return
-				}
-				batch = batch[s.opts.MaxWatchBatchSize:]
-			}
-
 		case reason := <-watcherInfo.cancelCh:
 			// Flush any pending events before sending cancellation
 			if len(batch) > 0 {
-				response := etcdserverpb.WatchResponse{
-					Header: &etcdserverpb.ResponseHeader{
-						Revision: s.store.Revision(),
-					},
-					WatchId: watchID,
-					Events:  batch,
-				}
-				s.setCommonHeaders(response.Header)
-				if err := w.Send(&response); err != nil && !clientv3.IsConnCanceled(err) {
+				response := s.newWatchResponse(watchID, batch)
+				if err := w.Send(response); err != nil && !clientv3.IsConnCanceled(err) {
 					logger.ErrorContext(w.Context(), "Failed to flush final batch before cancel", "watchID", watchID, "error", err)
 				}
 			}
@@ -511,15 +432,8 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 
 			// Flush any pending events before sending cancellation
 			if len(batch) > 0 {
-				response := etcdserverpb.WatchResponse{
-					Header: &etcdserverpb.ResponseHeader{
-						Revision: s.store.Revision(),
-					},
-					WatchId: watchID,
-					Events:  batch,
-				}
-				s.setCommonHeaders(response.Header)
-				if err := w.Send(&response); err != nil && !clientv3.IsConnCanceled(err) {
+				response := s.newWatchResponse(watchID, batch)
+				if err := w.Send(response); err != nil && !clientv3.IsConnCanceled(err) {
 					logger.ErrorContext(ctx, "Failed to flush final batch before watcher cancel", "watchID", watchID, "error", err)
 				}
 			}

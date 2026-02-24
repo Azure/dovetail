@@ -10,6 +10,17 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// Batching sequencer configuration defaults.
+const (
+	// defaultBatchSize is the number of sequence values to pre-allocate per DB call.
+	defaultBatchSize uint64 = 1000
+	// defaultRefillThreshold triggers background refill when this fraction of
+	// the current range remains (0.2 = refill at 20% remaining).
+	defaultRefillThreshold = 0.2
+	// backgroundRefillTimeout is the context timeout for background range fetches.
+	backgroundRefillTimeout = 5 * time.Second
+)
+
 // BatchingSequencer implements backend.Sequencer with lock-free range-based pre-allocation.
 //
 // Instead of making a database call for every sequence number, this sequencer
@@ -61,7 +72,7 @@ type BatchingSequencerConfig struct {
 // DefaultBatchingSequencerConfig returns sensible defaults
 func DefaultBatchingSequencerConfig() BatchingSequencerConfig {
 	return BatchingSequencerConfig{
-		BatchSize: 1000,
+		BatchSize: defaultBatchSize,
 	}
 }
 
@@ -72,7 +83,7 @@ func DefaultBatchingSequencerConfig() BatchingSequencerConfig {
 // with each database call.
 func NewBatchingSequencer(pool *pgxpool.Pool, key []byte, config BatchingSequencerConfig) (*BatchingSequencer, error) {
 	if config.BatchSize == 0 {
-		config.BatchSize = 1000
+		config.BatchSize = defaultBatchSize
 	}
 
 	// Create the underlying sequence using the same naming convention
@@ -85,7 +96,7 @@ func NewBatchingSequencer(pool *pgxpool.Pool, key []byte, config BatchingSequenc
 		pool:            pool,
 		seqName:         seq.seqName,
 		batchSize:       config.BatchSize,
-		refillThreshold: 0.2, // Trigger refill at 20% remaining
+		refillThreshold: defaultRefillThreshold,
 	}
 
 	// Initialize observed with current sequence value
@@ -184,7 +195,7 @@ func (s *BatchingSequencer) maybeStartBackgroundRefill(current, end uint64) {
 func (s *BatchingSequencer) backgroundRefill() {
 	defer s.refillInFlight.Store(false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), backgroundRefillTimeout)
 	defer cancel()
 
 	// Must hold refillMu to prevent racing with allocateRangeSync

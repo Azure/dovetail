@@ -64,7 +64,7 @@ type CommandQueueMetrics struct {
 
 // getCommandQueueNumExecutors returns the number of command queue executors.
 // Configurable via DOVETAIL_WRITE_EXECUTORS environment variable.
-// Default is 64 for maximum parallelism with smaller batches. Set to 1 to serialize writes for debugging.
+// Default is 8 for balanced parallelism with the connection pool. Set to 1 to serialize writes for debugging.
 func getCommandQueueNumExecutors() int {
 	if v := os.Getenv("DOVETAIL_WRITE_EXECUTORS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 1 {
@@ -95,6 +95,13 @@ type Command interface {
 type CommandResult struct {
 	Result interface{}
 	Error  error
+}
+
+// failBatch sends the same error result to all commands in a batch.
+func failBatch(commands []*QueuedCommand, err error) {
+	for _, qc := range commands {
+		qc.ResultCh <- CommandResult{Error: err}
+	}
 }
 
 // QueuedCommand wraps a command with its context and result channel
@@ -190,7 +197,7 @@ func NewCommandQueue(s *Server) *CommandQueue {
 		},
 	}
 
-	// With WatermarkManager, transactions commit independently and visibility
+	// With RevisionSequencer, transactions commit independently and visibility
 	// is controlled by the database-backed watermark. No commit ordering needed.
 
 	// Create independent executors
@@ -204,7 +211,7 @@ func NewCommandQueue(s *Server) *CommandQueue {
 		"maxBatchWaitMs", cq.maxBatchWaitMs)
 
 	// Limit concurrent in-flight batches per executor to prevent connection pool exhaustion.
-	// With 8 executors and 30 in-flight batches each, max concurrent batches = 240,
+	// With 8 executors and 5 in-flight batches each, max concurrent batches = 40,
 	// which aligns with the ~300 write connections in the pool.
 	const maxInFlightBatchesPerExecutor = 5
 
@@ -491,9 +498,7 @@ func (e *Executor) executeBatch() {
 			// Acquired slot after waiting
 		case <-e.ctx.Done():
 			// Shutting down - fail all commands in batch
-			for _, qc := range batchToExecute.commands {
-				qc.ResultCh <- CommandResult{Error: errors.New("command queue closed")}
-			}
+			failBatch(batchToExecute.commands, errors.New("command queue closed"))
 			// Return the keys map to pool
 			clearStringMap(batchToExecute.keys)
 			batchKeysMapPool.Put(batchToExecute.keys)
@@ -618,9 +623,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 
 	// Check for shutdown (context may already be cancelled)
 	if ctx.Err() != nil {
-		for _, qc := range batch.commands {
-			qc.ResultCh <- CommandResult{Error: errors.New("command queue closed")}
-		}
+		failBatch(batch.commands, errors.New("command queue closed"))
 		return
 	}
 
@@ -663,10 +666,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 RETRY:
 	if retries >= cq.maxRetries {
 		// Send error to all commands in batch
-		err := rpctypes.ErrTooManyRequests
-		for _, qc := range batch.commands {
-			qc.ResultCh <- CommandResult{Error: err}
-		}
+		failBatch(batch.commands, rpctypes.ErrTooManyRequests)
 		return // defer marks allocated revisions complete
 	}
 
@@ -683,9 +683,7 @@ RETRY:
 	// Revisions are allocated per-command during execution.
 	txn, err := store.BeginWithRevision(ctx, 0) // revision 0 = placeholder, will be set per-command
 	if err != nil {
-		for _, qc := range batch.commands {
-			qc.ResultCh <- CommandResult{Error: err}
-		}
+		failBatch(batch.commands, err)
 		return // defer marks allocated revisions complete
 	}
 
@@ -698,9 +696,7 @@ RETRY:
 		if err != nil {
 			// Rollback and send error to all commands in batch
 			txn.Rollback(ctx)
-			for _, qc := range batch.commands {
-				qc.ResultCh <- CommandResult{Error: err}
-			}
+			failBatch(batch.commands, err)
 			return // defer marks allocated revisions complete
 		}
 		prefetchDone = true
@@ -740,9 +736,7 @@ RETRY:
 	if executeErr != nil {
 		// Rollback and send error to all commands in batch
 		txn.Rollback(ctx)
-		for _, qc := range batch.commands {
-			qc.ResultCh <- CommandResult{Error: executeErr}
-		}
+		failBatch(batch.commands, executeErr)
 		return // defer marks allocated revisions complete
 	}
 
@@ -763,9 +757,7 @@ RETRY:
 		txn.Rollback(ctx)
 
 		// Send error to all commands in batch
-		for _, qc := range batch.commands {
-			qc.ResultCh <- CommandResult{Error: err}
-		}
+		failBatch(batch.commands, err)
 		return // defer marks allocated revisions complete
 	}
 

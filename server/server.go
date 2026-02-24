@@ -8,12 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/ioutil"
 	"log"
 	"log/slog"
 	"math/rand"
 	"net"
 	"net/http"
+	"os"
 	"runtime"
 	"sort"
 	"strconv"
@@ -42,6 +42,41 @@ import (
 )
 
 const slowOperationThreshold = 250 * time.Millisecond
+
+// gRPC and server configuration constants.
+const (
+	// grpcInitialWindowSize is the per-stream flow control window.
+	grpcInitialWindowSize = 64 * 1024
+	// grpcInitialConnWindowSize is the per-connection flow control window.
+	grpcInitialConnWindowSize = 512 * 1024
+	// grpcNumStreamWorkers is the number of worker goroutines for stream handling.
+	grpcNumStreamWorkers = 64
+
+	// keepaliveMaxConnectionIdle is the max idle time before a connection is closed.
+	keepaliveMaxConnectionIdle = 15 * time.Minute
+	// keepaliveMaxConnectionAge is the max connection age before forced close.
+	keepaliveMaxConnectionAge = 30 * time.Minute
+	// keepaliveMaxConnectionAgeGrace is the grace period for active RPCs during forced close.
+	keepaliveMaxConnectionAgeGrace = 5 * time.Minute
+	// keepalivePingInterval is how often the server sends keepalive pings.
+	keepalivePingInterval = 5 * time.Second
+	// keepalivePingTimeout is the timeout for a keepalive ping response.
+	keepalivePingTimeout = 1 * time.Second
+	// keepaliveMinClientPingInterval is the minimum time between pings from the client.
+	keepaliveMinClientPingInterval = 5 * time.Second
+
+	// writeHandlerTimeout is the context timeout for Put and Txn handlers.
+	writeHandlerTimeout = 10 * time.Second
+	// httpShutdownTimeout is the timeout for graceful HTTP shutdown.
+	httpShutdownTimeout = 2 * time.Second
+
+	// leaseMapShards is the number of shards for the partitioned lease map.
+	leaseMapShards = 1024
+
+	// slowLogSampleRatio controls how often slow request warnings are logged.
+	// A value of 100 means 1 in 100 slow requests are logged.
+	slowLogSampleRatio = 100
+)
 
 // slowRequestLogCounter is used to sample slow request warnings (1 in 100)
 var slowRequestLogCounter atomic.Uint64
@@ -116,7 +151,7 @@ func NewServer(opts *Options) (*Server, error) {
 		memberId:    rand.Uint64(),
 		clusterId:   opts.Backend.GetClusterID(),
 		store:       store,
-		leases:      partmap.NewMap[int64](1024),
+		leases:      partmap.NewMap[int64](leaseMapShards),
 
 		maintenanceHandler: &maintenanceHandler{
 			clusterInfo: info,
@@ -160,7 +195,7 @@ func (s *Server) configureTLS() (*tls.Config, error) {
 		}
 
 		// Load CA certificate for client verification
-		caCert, err := ioutil.ReadFile(s.opts.TrustedCAFile)
+		caCert, err := os.ReadFile(s.opts.TrustedCAFile)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read trusted CA file: %w", err)
 		}
@@ -219,19 +254,19 @@ func (s *Server) Open(ctx context.Context) error {
 	grpcServer := grpc.NewServer(
 		grpc.UnaryInterceptor(s.errorLoggingUnaryInterceptor),
 		grpc.StreamInterceptor(s.errorLoggingStreamInterceptor),
-		grpc.InitialWindowSize(64*1024),
-		grpc.InitialConnWindowSize(512*1024),
-		grpc.NumStreamWorkers(64),
+		grpc.InitialWindowSize(grpcInitialWindowSize),
+		grpc.InitialConnWindowSize(grpcInitialConnWindowSize),
+		grpc.NumStreamWorkers(grpcNumStreamWorkers),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
-			MaxConnectionIdle:     15 * time.Minute, // Max idle time before connection is closed
-			MaxConnectionAge:      30 * time.Minute, // Max connection age before forced close
-			MaxConnectionAgeGrace: 5 * time.Minute,  // Grace period for active RPCs during forced close
-			Time:                  5 * time.Second,  // Send keepalive ping every 5 seconds
-			Timeout:               1 * time.Second,  // Keepalive ping timeout
+			MaxConnectionIdle:     keepaliveMaxConnectionIdle,
+			MaxConnectionAge:      keepaliveMaxConnectionAge,
+			MaxConnectionAgeGrace: keepaliveMaxConnectionAgeGrace,
+			Time:                  keepalivePingInterval,
+			Timeout:               keepalivePingTimeout,
 		}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
-			MinTime:             5 * time.Second, // Minimum time between keepalive pings from client
-			PermitWithoutStream: true,            // Allow pings even when no active streams
+			MinTime:             keepaliveMinClientPingInterval,
+			PermitWithoutStream: true,
 		}),
 	)
 	etcdserverpb.RegisterKVServer(grpcServer, s)
@@ -337,7 +372,7 @@ func (s *Server) Open(ctx context.Context) error {
 		}
 	}()
 
-	// Open HTTP server
+	// Start HTTP server
 	go func() {
 		if err := httpServer.Serve(httpL); err != nil {
 			// Only log fatal if the context hasn't been cancelled
@@ -387,12 +422,9 @@ func (s *Server) Close() error {
 	}
 
 	// Gracefully shutdown HTTP server with a timeout
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
 	defer shutdownCancel()
 	s.httpServer.Shutdown(shutdownCtx)
-
-	// Close the broadcaster
-	s.broadcaster.Close()
 
 	// Now close the multiplexer after servers have stopped
 	s.mux.Close()
@@ -573,7 +605,7 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 }
 
 func (s *Server) Put(ctx context.Context, request *etcdserverpb.PutRequest) (resp *etcdserverpb.PutResponse, err error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, writeHandlerTimeout)
 	defer cancel()
 
 	defer logRPC(ctx, "Put", "key", string(request.Key), "prevKv", request.PrevKv, "lease", request.Lease)(err)
@@ -725,7 +757,6 @@ func (s *Server) deleteKey(ctx context.Context, prev mvccpb.KeyValue, prevEventI
 		// If the key being deleted has a lease, we need to clean up the lease-key mapping
 		// However, we can't easily find the specific ULID for this mapping without iterating
 		// For now, we'll leave the mapping - it will be cleaned up during lease expiration
-		// TODO: Consider storing the ULID in the KeyValue for easier cleanup
 
 		// Create PackedRevisionEntry for the DELETE event
 		// For DELETE events, we store the previous value in the entry and PrevEventID
@@ -869,13 +900,9 @@ func (s *Server) evaluateComparisonWithDetails(ctx context.Context, txn *Transac
 			}
 
 			// Check if the lease is expired, if so, we treat it as not available
-			if kv.Lease != 0 {
-				expires, ok := s.leases.Get(strconv.FormatInt(kv.Lease, 10))
-				// Compare Unix seconds to avoid sub-second precision issues
-				if !ok || time.Now().UTC().Unix() > expires {
-					keyExists = false
-					kv = nil
-				}
+			if s.isLeaseExpired(kv.Lease) {
+				keyExists = false
+				kv = nil
 			}
 		}
 	}
@@ -896,19 +923,7 @@ func (s *Server) evaluateComparisonWithDetails(ctx context.Context, txn *Transac
 		targetValue := cmp.TargetUnion.(*etcdserverpb.Compare_Value).Value
 		result = s.compareValues(actualValue, targetValue, cmp.Result)
 
-		var op string
-		switch cmp.Result {
-		case etcdserverpb.Compare_EQUAL:
-			op = "=="
-		case etcdserverpb.Compare_GREATER:
-			op = ">"
-		case etcdserverpb.Compare_LESS:
-			op = "<"
-		case etcdserverpb.Compare_NOT_EQUAL:
-			op = "!="
-		default:
-			op = "?"
-		}
+		op := compareResultOp(cmp.Result)
 
 		details = fmt.Sprintf("%s: actual=%q %s expected=%q -> %t",
 			string(cmp.Key), string(actualValue), op, string(targetValue), result)
@@ -921,19 +936,7 @@ func (s *Server) evaluateComparisonWithDetails(ctx context.Context, txn *Transac
 		targetVersion := cmp.TargetUnion.(*etcdserverpb.Compare_Version).Version
 		result = s.compareInt64(actualVersion, targetVersion, cmp.Result)
 
-		var op string
-		switch cmp.Result {
-		case etcdserverpb.Compare_EQUAL:
-			op = "=="
-		case etcdserverpb.Compare_GREATER:
-			op = ">"
-		case etcdserverpb.Compare_LESS:
-			op = "<"
-		case etcdserverpb.Compare_NOT_EQUAL:
-			op = "!="
-		default:
-			op = "?"
-		}
+		op := compareResultOp(cmp.Result)
 
 		details = fmt.Sprintf("%s: actual_version=%d %s expected_version=%d -> %t",
 			string(cmp.Key), actualVersion, op, targetVersion, result)
@@ -946,19 +949,7 @@ func (s *Server) evaluateComparisonWithDetails(ctx context.Context, txn *Transac
 		targetCreate := cmp.TargetUnion.(*etcdserverpb.Compare_CreateRevision).CreateRevision
 		result = s.compareInt64(actualCreateRev, targetCreate, cmp.Result)
 
-		var op string
-		switch cmp.Result {
-		case etcdserverpb.Compare_EQUAL:
-			op = "=="
-		case etcdserverpb.Compare_GREATER:
-			op = ">"
-		case etcdserverpb.Compare_LESS:
-			op = "<"
-		case etcdserverpb.Compare_NOT_EQUAL:
-			op = "!="
-		default:
-			op = "?"
-		}
+		op := compareResultOp(cmp.Result)
 
 		details = fmt.Sprintf("%s: actual_create=%d %s expected_create=%d -> %t",
 			string(cmp.Key), actualCreateRev, op, targetCreate, result)
@@ -969,30 +960,14 @@ func (s *Server) evaluateComparisonWithDetails(ctx context.Context, txn *Transac
 			actualModRev = kv.ModRevision
 		}
 
-		if kv != nil && kv.Lease != 0 {
-			expires, ok := s.leases.Get(strconv.FormatInt(kv.Lease, 10))
-			// Compare Unix seconds to avoid sub-second precision issues
-			if !ok || time.Now().UTC().Unix() > expires {
-				actualModRev = 0
-			}
+		if kv != nil && s.isLeaseExpired(kv.Lease) {
+			actualModRev = 0
 		}
 
 		targetMod := cmp.TargetUnion.(*etcdserverpb.Compare_ModRevision).ModRevision
 		result = s.compareInt64(actualModRev, targetMod, cmp.Result)
 
-		var op string
-		switch cmp.Result {
-		case etcdserverpb.Compare_EQUAL:
-			op = "=="
-		case etcdserverpb.Compare_GREATER:
-			op = ">"
-		case etcdserverpb.Compare_LESS:
-			op = "<"
-		case etcdserverpb.Compare_NOT_EQUAL:
-			op = "!="
-		default:
-			op = "?"
-		}
+		op := compareResultOp(cmp.Result)
 
 		details = fmt.Sprintf("%s: actual_mod=%d %s expected_mod=%d -> %t",
 			string(cmp.Key), actualModRev, op, targetMod, result)
@@ -1005,19 +980,7 @@ func (s *Server) evaluateComparisonWithDetails(ctx context.Context, txn *Transac
 		targetLease := cmp.TargetUnion.(*etcdserverpb.Compare_Lease).Lease
 		result = s.compareInt64(actualLease, targetLease, cmp.Result)
 
-		var op string
-		switch cmp.Result {
-		case etcdserverpb.Compare_EQUAL:
-			op = "=="
-		case etcdserverpb.Compare_GREATER:
-			op = ">"
-		case etcdserverpb.Compare_LESS:
-			op = "<"
-		case etcdserverpb.Compare_NOT_EQUAL:
-			op = "!="
-		default:
-			op = "?"
-		}
+		op := compareResultOp(cmp.Result)
 
 		details = fmt.Sprintf("%s: actual_lease=%d %s expected_lease=%d -> %t",
 			string(cmp.Key), actualLease, op, targetLease, result)
@@ -1058,6 +1021,51 @@ func (s *Server) compareInt64(a, b int64, result etcdserverpb.Compare_CompareRes
 	default:
 		return false
 	}
+}
+
+// compareResultOp returns the string representation of a comparison operator.
+func compareResultOp(r etcdserverpb.Compare_CompareResult) string {
+	switch r {
+	case etcdserverpb.Compare_EQUAL:
+		return "=="
+	case etcdserverpb.Compare_GREATER:
+		return ">"
+	case etcdserverpb.Compare_LESS:
+		return "<"
+	case etcdserverpb.Compare_NOT_EQUAL:
+		return "!="
+	default:
+		return "?"
+	}
+}
+
+// isLeaseExpired returns true if the given lease ID is not found or has expired.
+// A leaseID of 0 means no lease, and is never considered expired.
+func (s *Server) isLeaseExpired(leaseID int64) bool {
+	if leaseID == 0 {
+		return false
+	}
+	expires, ok := s.leases.Get(strconv.FormatInt(leaseID, 10))
+	// Compare Unix seconds to avoid sub-second precision issues
+	return !ok || time.Now().UTC().Unix() > expires
+}
+
+// filteredByRevision returns true if an entry should be skipped based on the
+// min/max mod/create revision filters in the range request.
+func filteredByRevision(req *etcdserverpb.RangeRequest, modRev, createRev int64) bool {
+	if req.MinModRevision > 0 && modRev < req.MinModRevision {
+		return true
+	}
+	if req.MaxModRevision > 0 && modRev > req.MaxModRevision {
+		return true
+	}
+	if req.MinCreateRevision > 0 && createRev < req.MinCreateRevision {
+		return true
+	}
+	if req.MaxCreateRevision > 0 && createRev > req.MaxCreateRevision {
+		return true
+	}
+	return false
 }
 
 func (s *Server) executeOperation(ctx context.Context, txn *Transaction, op *etcdserverpb.RequestOp, revision int64) (*etcdserverpb.ResponseOp, error) {
@@ -1174,28 +1182,12 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 				"type", entry.EventType())
 		}
 
-		if request.MinModRevision > 0 && entry.ModRevision() < request.MinModRevision {
-			return true, nil
-		}
-		if request.MaxModRevision > 0 && entry.ModRevision() > request.MaxModRevision {
-			return true, nil
-		}
-		if request.MinCreateRevision > 0 && entry.CreateRevision() < request.MinCreateRevision {
-			return true, nil
-		}
-		if request.MaxCreateRevision > 0 && entry.CreateRevision() > request.MaxCreateRevision {
+		if filteredByRevision(request, entry.ModRevision(), entry.CreateRevision()) {
 			return true, nil
 		}
 
-		if entry.Lease() > 0 {
-			expires, ok := s.leases.Get(strconv.FormatInt(entry.Lease(), 10))
-			if !ok {
-				return true, nil
-			}
-			// Compare Unix seconds to avoid sub-second precision issues
-			if time.Now().UTC().Unix() > expires {
-				return true, nil
-			}
+		if s.isLeaseExpired(entry.Lease()) {
+			return true, nil
 		}
 
 		// Build KeyValue directly from the packed entry (no protobuf unmarshaling)
@@ -1237,28 +1229,12 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 				"type", event.Type)
 		}
 
-		if request.MinModRevision > 0 && event.Kv.ModRevision < request.MinModRevision {
-			return true, nil
-		}
-		if request.MaxModRevision > 0 && event.Kv.ModRevision > request.MaxModRevision {
-			return true, nil
-		}
-		if request.MinCreateRevision > 0 && event.Kv.CreateRevision < request.MinCreateRevision {
-			return true, nil
-		}
-		if request.MaxCreateRevision > 0 && event.Kv.CreateRevision > request.MaxCreateRevision {
+		if filteredByRevision(request, event.Kv.ModRevision, event.Kv.CreateRevision) {
 			return true, nil
 		}
 
-		if event.Kv.Lease > 0 {
-			expires, ok := s.leases.Get(strconv.FormatInt(event.Kv.Lease, 10))
-			if !ok {
-				return true, nil
-			}
-			// Compare Unix seconds to avoid sub-second precision issues
-			if time.Now().UTC().Unix() > expires {
-				return true, nil
-			}
+		if s.isLeaseExpired(event.Kv.Lease) {
+			return true, nil
 		}
 
 		if request.KeysOnly {
@@ -1287,28 +1263,12 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 				"type", eventType)
 		}
 
-		if request.MinModRevision > 0 && packed.ModRevision() < request.MinModRevision {
-			return true, nil
-		}
-		if request.MaxModRevision > 0 && packed.ModRevision() > request.MaxModRevision {
-			return true, nil
-		}
-		if request.MinCreateRevision > 0 && packed.CreateRevision() < request.MinCreateRevision {
-			return true, nil
-		}
-		if request.MaxCreateRevision > 0 && packed.CreateRevision() > request.MaxCreateRevision {
+		if filteredByRevision(request, packed.ModRevision(), packed.CreateRevision()) {
 			return true, nil
 		}
 
-		if packed.Lease() > 0 {
-			expires, ok := s.leases.Get(strconv.FormatInt(packed.Lease(), 10))
-			if !ok {
-				return true, nil
-			}
-			// Compare Unix seconds to avoid sub-second precision issues
-			if time.Now().UTC().Unix() > expires {
-				return true, nil
-			}
+		if s.isLeaseExpired(packed.Lease()) {
+			return true, nil
 		}
 
 		kv := &mvccpb.KeyValue{
@@ -1343,15 +1303,8 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 				return resp, nil
 			}
 
-			if entry.Kv.Lease > 0 {
-				expires, ok := s.leases.Get(strconv.FormatInt(entry.Kv.Lease, 10))
-				if !ok {
-					return resp, nil
-				}
-				// Compare Unix seconds to avoid sub-second precision issues
-				if time.Now().UTC().Unix() > expires {
-					return resp, nil
-				}
+			if s.isLeaseExpired(entry.Kv.Lease) {
+				return resp, nil
 			}
 
 			resp.Kvs = append(resp.Kvs, entry.Kv)
@@ -1393,15 +1346,8 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 			}
 
 			// Check lease expiration
-			if packed.Lease() > 0 {
-				expires, ok := s.leases.Get(strconv.FormatInt(packed.Lease(), 10))
-				if !ok {
-					return resp, nil
-				}
-				// Compare Unix seconds to avoid sub-second precision issues
-				if time.Now().UTC().Unix() > expires {
-					return resp, nil
-				}
+			if s.isLeaseExpired(packed.Lease()) {
+				return resp, nil
 			}
 
 			if logger.IsDebug() {
@@ -1736,19 +1682,7 @@ func (s *Server) formatCompares(compares []*etcdserverpb.Compare) string {
 			target = "unknown"
 		}
 
-		var result string
-		switch cmp.Result {
-		case etcdserverpb.Compare_EQUAL:
-			result = "=="
-		case etcdserverpb.Compare_GREATER:
-			result = ">"
-		case etcdserverpb.Compare_LESS:
-			result = "<"
-		case etcdserverpb.Compare_NOT_EQUAL:
-			result = "!="
-		default:
-			result = "?"
-		}
+		result := compareResultOp(cmp.Result)
 
 		parts = append(parts, fmt.Sprintf("%s%s%s", string(cmp.Key), result, target))
 	}
@@ -1789,7 +1723,7 @@ func (s *Server) formatOperations(operations []*etcdserverpb.RequestOp) string {
 }
 
 func (s *Server) Txn(ctx context.Context, request *etcdserverpb.TxnRequest) (resp *etcdserverpb.TxnResponse, err error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, writeHandlerTimeout)
 	defer cancel()
 
 	if logger.IsDebug() {
@@ -1969,7 +1903,7 @@ func logRPC(ctx context.Context, msg string, args ...any) func(error) {
 				// Sample slow request warnings: log every 100th occurrence
 				// to reduce contention under high load
 				count := slowRequestLogCounter.Add(1)
-				if count%100 == 1 {
+				if count%slowLogSampleRatio == 1 {
 					logger.WarnContext(ctx, msg+" (sampled 1/100)", args...)
 				}
 				return

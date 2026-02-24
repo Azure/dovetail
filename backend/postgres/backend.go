@@ -31,6 +31,57 @@ const (
 	PartitionHeadroom = 100_000_000
 )
 
+// Connection pool configuration defaults.
+const (
+	// writePoolMaxConns is the max connections for parallel batch commits across executors.
+	writePoolMaxConns = 300
+	// writePoolMinConns pre-warms connections for instant availability.
+	writePoolMinConns = 150
+	// writePoolStmtCacheCapacity is the statement cache size for the write pool.
+	writePoolStmtCacheCapacity = 256
+
+	// readPoolMaxConns is the max connections for parallel read concurrency (total ~550 with write).
+	readPoolMaxConns = 250
+	// readPoolMinConns pre-warms read connections for instant availability.
+	readPoolMinConns = 100
+	// readPoolStmtCacheCapacity is higher for read-heavy workloads.
+	readPoolStmtCacheCapacity = 512
+
+	// poolMaxConnLifetime controls how long connections live before being recycled.
+	poolMaxConnLifetime = 30 * time.Minute
+	// poolMaxConnLifetimeJitter prevents thundering herd on connection expiration.
+	poolMaxConnLifetimeJitter = 5 * time.Minute
+	// poolMaxConnIdleTime is the max idle time before a connection is closed.
+	poolMaxConnIdleTime = 10 * time.Minute
+	// poolHealthCheckPeriod detects dead connections after postgres restart.
+	poolHealthCheckPeriod = 30 * time.Second
+)
+
+// Cleanup and multiplexer configuration defaults.
+const (
+	// cleanupChannelSize is the buffer size for async snapshot cleanup items.
+	cleanupChannelSize = 16384
+	// cleanupWorkerCount is the number of goroutines that process snapshot cleanup.
+	cleanupWorkerCount = 8
+
+	// rangeMultiplexerDefaultWorkers is the default number of range multiplexer workers.
+	rangeMultiplexerDefaultWorkers = 4
+	// rangeMultiplexerMaxBatchSize matches the ReadBatcher batch size.
+	rangeMultiplexerMaxBatchSize = 500
+	// rangeMultiplexerMaxBatchWait is the max wait before flushing a partial batch.
+	rangeMultiplexerMaxBatchWait = 2 * time.Millisecond
+	// rangeMultiplexerInputBufferSize is the input channel buffer size per worker.
+	rangeMultiplexerInputBufferSize = 1000
+
+	// closePoolTimeout is how long to wait for pools to close during shutdown.
+	closePoolTimeout = 5 * time.Second
+	// dropLegacyTableTimeout is the timeout for DROP statements during startup.
+	dropLegacyTableTimeout = 5 * time.Second
+
+	// latestEntriesPreallocSize is the initial capacity hint for latest-entry range queries.
+	latestEntriesPreallocSize = 1000
+)
+
 // eventPool provides reusable Event objects to reduce allocation overhead
 // during streaming operations. Events are only valid during callbacks.
 var eventPool = sync.Pool{
@@ -102,7 +153,7 @@ func getRangeMultiplexerNumWorkers() int {
 			return n
 		}
 	}
-	return 4 // default
+	return rangeMultiplexerDefaultWorkers
 }
 
 // prewarmPool synchronously establishes MinConns connections in the pool.
@@ -162,12 +213,12 @@ func NewBackend(dsn string) (*Backend, error) {
 		return nil, fmt.Errorf("failed to parse config: %w", err)
 	}
 
-	writeConfig.MaxConns = 300 // Higher for parallel batch commits across 64 executors (~5 per executor with headroom)
-	writeConfig.MinConns = 150 // Pre-warm for instant availability
-	writeConfig.MaxConnLifetime = 30 * time.Minute
-	writeConfig.MaxConnLifetimeJitter = 5 * time.Minute // Prevent thundering herd on connection expiration
-	writeConfig.MaxConnIdleTime = 10 * time.Minute
-	writeConfig.HealthCheckPeriod = 30 * time.Second // Detect dead connections after postgres restart
+	writeConfig.MaxConns = writePoolMaxConns
+	writeConfig.MinConns = writePoolMinConns
+	writeConfig.MaxConnLifetime = poolMaxConnLifetime
+	writeConfig.MaxConnLifetimeJitter = poolMaxConnLifetimeJitter
+	writeConfig.MaxConnIdleTime = poolMaxConnIdleTime
+	writeConfig.HealthCheckPeriod = poolHealthCheckPeriod
 
 	// Safety net: if caller doesn't provide context timeout, connection acquisition
 	// won't block indefinitely. This prevents deadlocks when all connections are in use.
@@ -177,7 +228,7 @@ func NewBackend(dsn string) (*Backend, error) {
 
 	// Enable statement caching for reduced query parsing overhead
 	writeConfig.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
-	writeConfig.ConnConfig.StatementCacheCapacity = 256
+	writeConfig.ConnConfig.StatementCacheCapacity = writePoolStmtCacheCapacity
 
 	if writeConfig.ConnConfig.RuntimeParams == nil {
 		writeConfig.ConnConfig.RuntimeParams = make(map[string]string)
@@ -219,16 +270,16 @@ func NewBackend(dsn string) (*Backend, error) {
 		return nil, fmt.Errorf("failed to parse read config: %w", err)
 	}
 
-	readConfig.MaxConns = 250 // Proportionally increased for higher write throughput (total ~550)
-	readConfig.MinConns = 100 // Increased pre-warming for instant availability
-	readConfig.MaxConnLifetime = 30 * time.Minute
-	readConfig.MaxConnLifetimeJitter = 5 * time.Minute // Prevent thundering herd on connection expiration
-	readConfig.MaxConnIdleTime = 10 * time.Minute
-	readConfig.HealthCheckPeriod = 30 * time.Second // Detect dead connections after postgres restart
+	readConfig.MaxConns = readPoolMaxConns
+	readConfig.MinConns = readPoolMinConns
+	readConfig.MaxConnLifetime = poolMaxConnLifetime
+	readConfig.MaxConnLifetimeJitter = poolMaxConnLifetimeJitter
+	readConfig.MaxConnIdleTime = poolMaxConnIdleTime
+	readConfig.HealthCheckPeriod = poolHealthCheckPeriod
 
 	// Enable statement caching for reduced query parsing overhead
 	readConfig.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
-	readConfig.ConnConfig.StatementCacheCapacity = 512 // Higher for read-heavy workloads
+	readConfig.ConnConfig.StatementCacheCapacity = readPoolStmtCacheCapacity
 
 	if readConfig.ConnConfig.RuntimeParams == nil {
 		readConfig.ConnConfig.RuntimeParams = make(map[string]string)
@@ -288,27 +339,26 @@ func NewBackend(dsn string) (*Backend, error) {
 		clusterID: clusterID,
 		ctx:       opCtx,
 		cancel:    cancel,
-		cleanupCh: make(chan *cleanupItem, 16384), // Large buffer to prevent blocking on Rollback
+		cleanupCh: make(chan *cleanupItem, cleanupChannelSize),
 	}
 
 	// Initialize the range query multiplexer with dedicated connections.
 	// This reduces connection acquisition overhead and improves statement cache hits.
 	numMultiplexerWorkers := getRangeMultiplexerNumWorkers()
 	b.rangeMultiplexer = NewRangeQueryMultiplexer(readPool, RangeMultiplexerConfig{
-		NumWorkers:      numMultiplexerWorkers, // Configurable via DOVETAIL_RANGE_MULTIPLEXER_WORKERS
-		MaxBatchSize:    500,                   // Match ReadBatcher batch size
-		MaxBatchWait:    2 * time.Millisecond,
-		InputBufferSize: 1000,
+		NumWorkers:      numMultiplexerWorkers,
+		MaxBatchSize:    rangeMultiplexerMaxBatchSize,
+		MaxBatchWait:    rangeMultiplexerMaxBatchWait,
+		InputBufferSize: rangeMultiplexerInputBufferSize,
 	})
 
 	logger.Info("RangeMultiplexer initialized",
 		"workers", numMultiplexerWorkers,
-		"maxBatchSize", 500,
-		"maxBatchWaitMs", 2)
+		"maxBatchSize", rangeMultiplexerMaxBatchSize,
+		"maxBatchWaitMs", rangeMultiplexerMaxBatchWait.Milliseconds())
 
 	// Start cleanup workers to handle async snapshot cleanup.
-	// 8 workers (increased from 4) for higher read throughput.
-	for i := 0; i < 8; i++ {
+	for i := 0; i < cleanupWorkerCount; i++ {
 		b.cleanupWg.Add(1)
 		go b.cleanupWorker()
 	}
@@ -363,7 +413,7 @@ func createSchema(pool *pgxpool.Pool) error {
 	// ============================================================
 	// Use a short timeout for DROP statements to avoid blocking startup if
 	// another connection holds a lock on these tables.
-	dropCtx, dropCancel := context.WithTimeout(ctx, 5*time.Second)
+	dropCtx, dropCancel := context.WithTimeout(ctx, dropLegacyTableTimeout)
 	defer dropCancel()
 
 	// The kv table is no longer used. All data is now stored in the dedicated
@@ -1810,7 +1860,7 @@ func (b *Backend) Close() error {
 	select {
 	case <-done:
 		// Pools closed cleanly
-	case <-time.After(5 * time.Second):
+	case <-time.After(closePoolTimeout):
 		// Pools didn't close in time, but we've already cancelled
 		// the context so operations will fail. Just continue.
 	}
@@ -2618,7 +2668,7 @@ func (s *Snapshot) RangeLatestEventIDs(ctx context.Context, startKey, endKey []b
 	defer rows.Close()
 
 	// Pre-allocate for typical result size to reduce allocations
-	entries := make([]LatestEntry, 0, 1000)
+	entries := make([]LatestEntry, 0, latestEntriesPreallocSize)
 	for rows.Next() {
 		var entry LatestEntry
 		if err := rows.Scan(&entry.Key, &entry.EventID); err != nil {
@@ -4370,7 +4420,7 @@ func (s *StatelessSnapshot) RangeLatestEventIDs(ctx context.Context, startKey, e
 	var err error
 
 	// Pre-allocate for typical result size
-	entries := make([]LatestEntry, 0, 1000)
+	entries := make([]LatestEntry, 0, latestEntriesPreallocSize)
 
 	if len(endKey) == 0 {
 		if limit > 0 {

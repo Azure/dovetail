@@ -136,7 +136,7 @@ type Store struct {
 	readBatcher *ReadBatcher
 
 	// RevisionSequencer for in-memory revision allocation and watermark tracking.
-	// Replaces WatermarkManager with in-memory block allocation and range tracking.
+	// Replaced the WatermarkManager with in-memory block allocation and range tracking.
 	// Only allocates blocks from DB, all range state is tracked in memory.
 	revisionSequencer *RevisionSequencer
 }
@@ -437,7 +437,7 @@ func (s *Store) Begin(ctx context.Context) (*Transaction, error) {
 // BeginWithRevision creates a transaction with a pre-allocated revision.
 // This is used when revisions are allocated in batch for better performance.
 //
-// With the WatermarkManager, revisions are allocated from ranges and the watermark
+// With the RevisionSequencer, revisions are allocated from ranges and the watermark
 // advances when ranges are committed. Individual revision tracking is not needed.
 func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transaction, error) {
 	// Create backend transaction - this will be shared by all commands in a batch

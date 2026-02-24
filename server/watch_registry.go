@@ -125,7 +125,7 @@ func NewWatchRegistry(store *Store, instanceID string, namespace string) *WatchR
 		namespace:                 namespace,
 		registryHeartbeatInterval: 10 * time.Second,
 		registryCleanupInterval:   30 * time.Second,
-		registryTTL:               time.Hour, // 3x heartbeat
+		registryTTL:               time.Hour, // 360x heartbeat (1 hour TTL vs 10s heartbeat)
 	}
 }
 
@@ -451,7 +451,7 @@ func (wr *WatchRegistry) Match(namespace string, key []byte) []WatchIndexKey {
 	return result
 }
 
-// buildSequenceKey creates a the backend key for storing the sequence counter for a watch pattern
+// buildSequenceKey creates the backend key for storing the sequence counter for a watch pattern
 func (wr *WatchRegistry) buildSequenceKey(patternType WatchPatternType, exactKey []byte, prefix []byte, rangePattern *WatchPattern) []byte {
 	// Format: /watch/seq/<pattern_type>/<pattern_identifier>
 	// Namespace is handled by keyspaces
@@ -1030,7 +1030,7 @@ func (wr *WatchRegistry) parseRangeKey(rangeKey string) rangeKeyParts {
 }
 
 func isPrefixRangeEnd(key, rangeEnd []byte) bool {
-	if len(rangeEnd) != len(key) {
+	if len(key) == 0 || len(rangeEnd) != len(key) {
 		return false
 	}
 	for i := 0; i < len(key)-1; i++ {

@@ -201,7 +201,7 @@ type shardPage[V any] struct {
 // cacheShard represents a single shard of the cache with A/B page flipping
 type cacheShard[V any] struct {
 	mu        sync.RWMutex
-	activeIdx atomic.Uint32   // 0 or 1 - index of the active page
+	activeIdx atomic.Uint32    // 0 or 1 - index of the active page
 	pages     [2]*shardPage[V] // A/B pages
 
 	// Existing fields preserved
@@ -220,7 +220,7 @@ type cacheShard[V any] struct {
 // cacheEntry represents a cached key-value pair with generic value type
 // Uses int64 keys (event IDs) for memory efficiency - saves ~50 bytes per entry vs []byte keys
 type cacheEntry[V any] struct {
-	key       int64       // int64 event ID (also used as shard index)
+	key       int64 // int64 event ID (also used as shard index)
 	value     V
 	lruNode   *lruNode[V] // for LRU
 	frequency uint64      // for LFU
@@ -229,10 +229,13 @@ type cacheEntry[V any] struct {
 
 const (
 	defaultShardCount        = 256
-	minEntrySize             = 64            // minimum overhead per entry (struct fields, pointers, etc.)
-	defaultFlushThreshold    = 1024 * 1024   // 1MB per shard
+	minEntrySize             = 64                     // minimum overhead per entry (struct fields, pointers, etc.)
+	defaultMaxMemoryBytes    = 4 * 1024 * 1024 * 1024 // 4GB
+	defaultFlushThreshold    = 1024 * 1024            // 1MB per shard
 	defaultFlushInterval     = 10 * time.Millisecond
 	defaultFlushQueueSize    = 512
+	mapEntryOverheadEstimate = 32         // rough per-entry overhead for reflect-based map sizing
+	workerBufferInitSize     = 128 * 1024 // 128KB initial capacity for per-worker flush buffers
 )
 
 // flushJob represents entries that need to be flushed to disk
@@ -293,7 +296,7 @@ func estimateValueSize[V any](value V) int64 {
 	case reflect.Map:
 		// For maps, estimate based on number of entries
 		// This is very rough - actual map overhead is complex
-		size += int64(v.Len()) * 32 // rough estimate per entry
+		size += int64(v.Len()) * mapEntryOverheadEstimate // rough estimate per entry
 	}
 
 	return size
@@ -310,7 +313,7 @@ func NewMemCache[V any](backing Cache[V], config MemCacheConfig) (*MemCache[V], 
 	}
 
 	if config.MaxMemoryBytes <= 0 {
-		config.MaxMemoryBytes = 4 * 1024 * 1024 * 1024 // 4GB default
+		config.MaxMemoryBytes = defaultMaxMemoryBytes
 	}
 
 	// Apply write-behind config defaults
@@ -438,7 +441,7 @@ func (p *flushWorkerPool[V]) worker() {
 
 	// Each worker has its own buffer - no pool, no contention
 	// Start with 128KB capacity, will grow as needed
-	buf := make([]byte, 0, 128*1024)
+	buf := make([]byte, 0, workerBufferInitSize)
 
 	for job := range p.jobQueue {
 		buf = p.flushPageWithBuffer(job, buf)

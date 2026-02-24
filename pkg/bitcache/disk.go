@@ -13,6 +13,20 @@ import (
 	"github.com/cockroachdb/pebble"
 )
 
+// DiskCache configuration constants.
+const (
+	defaultMaxDiskUsage          = 8 * 1024 * 1024 * 1024 // 8GB
+	defaultDiskCheckInterval     = 1 * time.Minute
+	defaultMemTableSize          = 4 << 20 // 4MB
+	defaultL0CompactionThreshold = 4
+	defaultCacheSize             = 1024 * 1024 * 1024 // 1GB — larger cache reduces lock contention
+	pebbleMaxOpenFiles           = 500
+	l0StopWritesMultiplier       = 3
+	pebbleTargetFileSize         = 64 << 20 // 64MB
+	marshalBufPoolInitSize       = 4096     // 4KB initial size for marshal buffers
+	diskLimitTargetRatio         = 0.8      // target 80% of max to avoid frequent compactions
+)
+
 // DiskCache provides a persistent key-value store backed by Pebble (CockroachDB's LSM store).
 //
 // Design highlights:
@@ -86,19 +100,19 @@ func NewDiskCache[V any](dir string, marshaler Marshaler[V]) (*DiskCache[V], err
 func NewDiskCacheWithConfig[V any](dir string, config DiskCacheConfig, marshaler Marshaler[V]) (*DiskCache[V], error) {
 	// Apply defaults
 	if config.MaxDiskUsage <= 0 {
-		config.MaxDiskUsage = 8 * 1024 * 1024 * 1024 // 8GB
+		config.MaxDiskUsage = defaultMaxDiskUsage
 	}
 	if config.DiskCheckInterval <= 0 {
-		config.DiskCheckInterval = 1 * time.Minute
+		config.DiskCheckInterval = defaultDiskCheckInterval
 	}
 	if config.MemTableSize <= 0 {
-		config.MemTableSize = 4 << 20 // 4MB
+		config.MemTableSize = defaultMemTableSize
 	}
 	if config.L0CompactionThreshold <= 0 {
-		config.L0CompactionThreshold = 4
+		config.L0CompactionThreshold = defaultL0CompactionThreshold
 	}
 	if config.CacheSize <= 0 {
-		config.CacheSize = 1024 * 1024 * 1024 // 1GB - larger cache reduces lock contention
+		config.CacheSize = defaultCacheSize
 	}
 
 	// Create block cache to reduce disk I/O and lock contention
@@ -109,12 +123,12 @@ func NewDiskCacheWithConfig[V any](dir string, config DiskCacheConfig, marshaler
 	// Configure Pebble options optimized for cache workload (no durability needed)
 	opts := &pebble.Options{
 		Cache:                 blockCache,
-		MaxOpenFiles:          500,
+		MaxOpenFiles:          pebbleMaxOpenFiles,
 		MemTableSize:          uint64(config.MemTableSize),
 		L0CompactionThreshold: config.L0CompactionThreshold,
-		L0StopWritesThreshold: config.L0CompactionThreshold * 3,
+		L0StopWritesThreshold: config.L0CompactionThreshold * l0StopWritesMultiplier,
 		Levels: []pebble.LevelOptions{
-			{TargetFileSize: 64 << 20}, // 64MB
+			{TargetFileSize: pebbleTargetFileSize},
 		},
 		DisableWAL: true,
 		// All writes use pebble.NoSync so WAL is never fsync'd.
@@ -134,7 +148,7 @@ func NewDiskCacheWithConfig[V any](dir string, config DiskCacheConfig, marshaler
 		marshaler:         marshaler,
 		maxDiskUsage:      config.MaxDiskUsage,
 		diskCheckInterval: config.DiskCheckInterval,
-		marshalBufPool:    NewBufferPool(4096), // 4KB initial size for marshal buffers
+		marshalBufPool:    NewBufferPool(marshalBufPoolInitSize),
 		enforceLimitsDone: make(chan struct{}),
 	}
 
@@ -552,7 +566,7 @@ func (c *DiskCache[V]) enforceDiskLimits() {
 	}
 
 	// Target 80% of max to avoid frequent compactions
-	targetUsage := int64(float64(c.maxDiskUsage) * 0.8)
+	targetUsage := int64(float64(c.maxDiskUsage) * diskLimitTargetRatio)
 	bytesToFree := usage - targetUsage
 
 	if bytesToFree <= 0 {
