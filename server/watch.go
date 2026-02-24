@@ -1,0 +1,498 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"sync"
+	"time"
+
+	"github.com/Azure/dovetail/pkg/logger"
+
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// Watch watches for events happening or that have happened. Both input and output
+// are streams; the input stream is for creating and canceling watchers and the output
+// stream sends events. One watch Server can watch on multiple key ranges, streaming events
+// for several watches at once. The entire event history can be watched starting from the
+// last compaction revision.
+func (s *Server) Watch(w etcdserverpb.Watch_WatchServer) error {
+	s.watch(w)
+	return nil
+}
+
+func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
+	// Track all active watches on this stream
+	activeWatches := make(map[int64]bool)
+	var activeWatchesMu sync.RWMutex
+
+	// cleanupWatches unregisters all active watches from the broadcaster.
+	cleanupWatches := func() {
+		activeWatchesMu.RLock()
+		watchIDs := make([]int64, 0, len(activeWatches))
+		for watchID := range activeWatches {
+			watchIDs = append(watchIDs, watchID)
+		}
+		activeWatchesMu.RUnlock()
+		for _, watchID := range watchIDs {
+			s.broadcaster.Unregister(watchID)
+		}
+	}
+
+	for {
+
+		req, err := w.Recv()
+
+		if err != nil {
+			if status.Code(err) == codes.Canceled {
+				cleanupWatches()
+				return
+			}
+
+			logger.ErrorContext(w.Context(), "Failed to recv watch request", "error", err.Error())
+			cleanupWatches()
+			return
+		}
+
+		var watchID int64
+		switch t := req.RequestUnion.(type) {
+		case *etcdserverpb.WatchRequest_CreateRequest:
+			if t.CreateRequest.WatchId != clientv3.AutoWatchID {
+				return
+			}
+
+			// Register the watch pattern in the registry for write-time indexing
+			// This enables efficient watch scanning by writing matching events to dedicated indexes
+			if len(t.CreateRequest.RangeEnd) == 0 {
+				// Single key watch (exact match)
+				s.store.RegisterExactWatch(t.CreateRequest.Key)
+			} else if isPrefixRangeEnd(t.CreateRequest.Key, t.CreateRequest.RangeEnd) {
+				// Prefix watch
+				s.store.RegisterPrefixWatch(t.CreateRequest.Key)
+			} else {
+				// Range watch [start, end)
+				s.store.RegisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
+			}
+
+			// Convert etcd filters to mvccpb filters
+			var filters []mvccpb.Event_EventType
+			for _, f := range t.CreateRequest.Filters {
+				switch f {
+				case etcdserverpb.WatchCreateRequest_NOPUT:
+					// Filter out PUT events by not adding them
+				case etcdserverpb.WatchCreateRequest_NODELETE:
+					// Filter out DELETE events by not adding them
+				default:
+					// Add both PUT and DELETE for default behavior
+					filters = append(filters, mvccpb.PUT, mvccpb.DELETE)
+				}
+			}
+
+			// If no filters specified, allow all event types
+			if len(t.CreateRequest.Filters) == 0 {
+				filters = []mvccpb.Event_EventType{mvccpb.PUT, mvccpb.DELETE}
+			}
+
+			startRev := t.CreateRequest.StartRevision
+			if startRev == 0 {
+				// If no start revision is specified, start watching from the latest revision
+				startRev = s.store.Revision() + 1
+			}
+
+			watchID = s.broadcaster.RegisterWithFilter(
+				startRev,
+				t.CreateRequest.Key,
+				t.CreateRequest.RangeEnd,
+				t.CreateRequest.PrevKv,
+				t.CreateRequest.ProgressNotify,
+				filters,
+			)
+
+			logger.InfoContext(w.Context(), "New watch created",
+				"watchID", watchID,
+				"key", string(t.CreateRequest.Key),
+				"end", string(t.CreateRequest.RangeEnd),
+				"prevKv", t.CreateRequest.PrevKv,
+				"startRevision", t.CreateRequest.StartRevision,
+				"progressNotify", t.CreateRequest.ProgressNotify,
+				"fragment", t.CreateRequest.Fragment,
+				"filters", len(t.CreateRequest.Filters),
+				"instanceID", s.store.(*Store).watchRegistry.GetInstanceID())
+
+			response := &etcdserverpb.WatchResponse{
+				Header: &etcdserverpb.ResponseHeader{
+					Revision: s.store.Revision(),
+				},
+				WatchId: watchID,
+				Created: true,
+			}
+			s.setCommonHeaders(response.Header)
+			if err := w.Send(response); err != nil {
+				logger.ErrorContext(w.Context(), "Failed watch setup", "watchID", watchID, "error", err)
+				return
+			}
+
+			if t.CreateRequest.StartRevision != 0 {
+				if t.CreateRequest.StartRevision > 0 && t.CreateRequest.StartRevision < s.store.CompactedRevision() {
+					response := etcdserverpb.WatchResponse{
+						Header:          &etcdserverpb.ResponseHeader{},
+						WatchId:         watchID,
+						CompactRevision: s.store.CompactedRevision(),
+						Canceled:        true,
+						CancelReason:    rpctypes.ErrGRPCCompacted.Error(),
+					}
+					s.setCommonHeaders(response.Header)
+					if err := w.Send(&response); err != nil {
+						logger.ErrorContext(w.Context(), "Failed watch setup", "watchID", watchID, "error", err)
+					}
+
+					// Clean up the watch registration since we're not starting stream()
+					s.broadcaster.Unregister(watchID)
+
+					// Clean up the store watch pattern registration
+					if len(t.CreateRequest.RangeEnd) == 0 {
+						s.store.UnregisterExactWatch(t.CreateRequest.Key)
+					} else if isPrefixRangeEnd(t.CreateRequest.Key, t.CreateRequest.RangeEnd) {
+						s.store.UnregisterPrefixWatch(t.CreateRequest.Key)
+					} else {
+						s.store.UnregisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
+					}
+					return
+				}
+
+				// Note: Historical events will be delivered by the broadcaster
+				// based on the startRev filter we passed to RegisterWithFilter
+				// This prevents duplicate event delivery
+			}
+
+			activeWatchesMu.Lock()
+			activeWatches[watchID] = true
+			activeWatchesMu.Unlock()
+			go s.stream(w.Context(), watchID, w, t, activeWatches, &activeWatchesMu)
+
+		case *etcdserverpb.WatchRequest_CancelRequest:
+			if logger.IsDebug() {
+				logger.DebugContext(w.Context(), "Watch cancel request", "watchID", t.CancelRequest.WatchId)
+			}
+			if err := w.Send(&etcdserverpb.WatchResponse{
+				Header: &etcdserverpb.ResponseHeader{
+					Revision: s.store.Revision(),
+				},
+				Canceled:     true,
+				CancelReason: rpctypes.ErrGRPCWatchCanceled.Error(),
+				WatchId:      t.CancelRequest.WatchId,
+			}); err != nil && !clientv3.IsConnCanceled(err) {
+				logger.ErrorContext(w.Context(), "Failed watch cancel", "watchID", t.CancelRequest.WatchId, "error", err)
+			}
+
+			s.broadcaster.Unregister(t.CancelRequest.WatchId)
+			activeWatchesMu.Lock()
+			delete(activeWatches, t.CancelRequest.WatchId)
+			activeWatchesMu.Unlock()
+		case *etcdserverpb.WatchRequest_ProgressRequest:
+			if err := w.Send(&etcdserverpb.WatchResponse{
+				Header: &etcdserverpb.ResponseHeader{
+					Revision: s.store.Revision(),
+				},
+				WatchId: int64(clientv3.InvalidWatchID),
+			}); err != nil && !clientv3.IsConnCanceled(err) {
+				logger.ErrorContext(w.Context(), "Failed watch progress", "watchID", watchID, "error", err)
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) match(maxRev int64, t *etcdserverpb.WatchRequest_CreateRequest, msg *mvccpb.Event) bool {
+	if msg.Kv.ModRevision < maxRev {
+		return false
+	}
+
+	if bytes.Compare(msg.Kv.Key, t.CreateRequest.Key) < 0 {
+		return false
+	}
+
+	if len(t.CreateRequest.RangeEnd) == 0 {
+		return bytes.Equal(t.CreateRequest.Key, msg.Kv.Key)
+	}
+
+	// Handle special case for watching all keys
+	all := bytes.Equal(t.CreateRequest.RangeEnd, []byte("\x00"))
+	if !all && len(t.CreateRequest.RangeEnd) > 0 {
+		// Range end is exclusive, so key must be strictly less than range end
+		if bytes.Compare(msg.Kv.Key, t.CreateRequest.RangeEnd) >= 0 {
+			return false
+		}
+	}
+
+	return true
+}
+
+// newWatchResponse builds a WatchResponse with common headers set.
+func (s *Server) newWatchResponse(watchID int64, events []*mvccpb.Event) *etcdserverpb.WatchResponse {
+	resp := &etcdserverpb.WatchResponse{
+		Header: &etcdserverpb.ResponseHeader{
+			Revision: s.store.Revision(),
+		},
+		WatchId: watchID,
+		Events:  events,
+	}
+	s.setCommonHeaders(resp.Header)
+	return resp
+}
+
+func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch_WatchServer, t *etcdserverpb.WatchRequest_CreateRequest, activeWatches map[int64]bool, activeWatchesMu *sync.RWMutex) {
+	// Unregister from broadcaster when done
+	defer s.broadcaster.Unregister(watchID)
+
+	// Remove watch from active watches map when this stream ends
+	defer func() {
+		if activeWatches != nil && activeWatchesMu != nil {
+			activeWatchesMu.Lock()
+			delete(activeWatches, watchID)
+			activeWatchesMu.Unlock()
+		}
+	}()
+
+	// Unregister watch pattern from registry when done
+	defer func() {
+		if len(t.CreateRequest.RangeEnd) == 0 {
+			// Single key watch (exact match)
+			s.store.UnregisterExactWatch(t.CreateRequest.Key)
+		} else if isPrefixRangeEnd(t.CreateRequest.Key, t.CreateRequest.RangeEnd) {
+			s.store.UnregisterPrefixWatch(t.CreateRequest.Key)
+		} else {
+			s.store.UnregisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
+		}
+	}()
+
+	var (
+		batch  []*mvccpb.Event
+		maxRev int64
+	)
+	flushTicker := time.NewTicker(250 * time.Millisecond)
+	defer flushTicker.Stop()
+
+	watcherInfo := s.broadcaster.Get(watchID)
+	if watcherInfo == nil {
+		return
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			// Flush any pending events before returning
+			if len(batch) > 0 {
+				response := s.newWatchResponse(watchID, batch)
+				if err := w.Send(response); err != nil && !clientv3.IsConnCanceled(err) {
+					logger.ErrorContext(ctx, "Failed to flush final batch on context cancel", "watchID", watchID, "error", err)
+				}
+			}
+			return
+		case <-flushTicker.C:
+			if logger.IsDebug() {
+				for _, event := range batch {
+					logger.DebugContext(ctx, "Sending event", "watchID", watchID, "key", string(event.Kv.Key), "modRev", event.Kv.ModRevision, "type", event.Type, "maxRev", maxRev)
+				}
+			}
+
+			for len(batch) > s.opts.MaxWatchBatchSize && s.opts.MaxWatchBatchSize > 0 {
+				response := s.newWatchResponse(watchID, batch[:s.opts.MaxWatchBatchSize])
+				if err := w.Send(response); err != nil {
+					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
+					return
+				}
+				batch = batch[s.opts.MaxWatchBatchSize:]
+			}
+
+			if len(batch) == 0 {
+				continue
+			}
+
+			response := s.newWatchResponse(watchID, batch)
+			if err := w.Send(response); err != nil {
+				logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
+				return
+			}
+
+			batch = batch[:0]
+
+		case msg := <-watcherInfo.ch:
+			// Handle progress notification events (marked by nil Kv)
+			if msg.Kv == nil {
+				// Send progress notification immediately without batching
+				response := s.newWatchResponse(watchID, nil)
+				if err := w.Send(response); err != nil && !clientv3.IsConnCanceled(err) {
+					logger.ErrorContext(ctx, "Failed watch progress notify", "watchID", watchID, "error", err)
+					return
+				}
+				continue
+			}
+
+			if !s.eventMatchesWatcher(&msg, watcherInfo) {
+				if msg.Kv.ModRevision > maxRev {
+					maxRev = msg.Kv.ModRevision
+				}
+				continue
+			}
+
+			// Update tracking variables
+			// With sequence-based ordering, events are already deduplicated
+			// by the broadcaster pattern worker, so we don't need revision-based filtering
+			if msg.Kv.ModRevision > maxRev {
+				maxRev = msg.Kv.ModRevision
+			}
+
+			if logger.IsDebug() {
+				logger.DebugContext(ctx, "Received event", "watchID", watchID, "key", string(msg.Kv.Key), "modRev", msg.Kv.ModRevision, "type", msg.Type, "maxRev", maxRev)
+			}
+
+			// Create a proper deep copy of the event to avoid modifying the original.
+			// Combine Key and Value into a single allocation to reduce GC pressure
+			// (reduces 2 slice allocations to 1 per event).
+			keyLen := len(msg.Kv.Key)
+			valueLen := len(msg.Kv.Value)
+			combined := make([]byte, keyLen+valueLen)
+			copy(combined[:keyLen], msg.Kv.Key)
+			copy(combined[keyLen:], msg.Kv.Value)
+
+			eventCopy := mvccpb.Event{
+				Type: msg.Type,
+				Kv: &mvccpb.KeyValue{
+					Key:            combined[:keyLen],
+					CreateRevision: msg.Kv.CreateRevision,
+					ModRevision:    msg.Kv.ModRevision,
+					Version:        msg.Kv.Version,
+					Value:          combined[keyLen:],
+					Lease:          msg.Kv.Lease,
+				},
+			}
+
+			// Handle PrevKv properly - only include if requested and present
+			if t.CreateRequest.PrevKv && msg.PrevKv != nil {
+				eventCopy.PrevKv = msg.PrevKv
+			}
+
+			// For delete events, ensure the value is nil but preserve the key and metadata
+			if eventCopy.Type == mvccpb.DELETE {
+				eventCopy.Kv.Value = nil
+				eventCopy.Kv.CreateRevision = 0
+				eventCopy.Kv.Version = 0
+			}
+
+			batch = append(batch, &eventCopy)
+
+			// Immediately flush single events for low-latency delivery
+			// This ensures watch events are delivered promptly rather than waiting
+			// for the 250ms flush ticker. The ticker remains as a fallback for
+			// high-throughput scenarios where events arrive faster than we can send.
+			if len(batch) > 0 {
+				if logger.IsDebug() {
+					logger.DebugContext(ctx, "Sending event immediately", "watchID", watchID, "key", string(batch[0].Kv.Key), "modRev", batch[0].Kv.ModRevision, "type", batch[0].Type)
+				}
+				response := s.newWatchResponse(watchID, batch)
+				if err := w.Send(response); err != nil {
+					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
+					return
+				}
+				batch = batch[:0]
+				continue
+			}
+
+		case reason := <-watcherInfo.cancelCh:
+			// Flush any pending events before sending cancellation
+			if len(batch) > 0 {
+				response := s.newWatchResponse(watchID, batch)
+				if err := w.Send(response); err != nil && !clientv3.IsConnCanceled(err) {
+					logger.ErrorContext(w.Context(), "Failed to flush final batch before cancel", "watchID", watchID, "error", err)
+				}
+			}
+
+			if err := w.Send(&etcdserverpb.WatchResponse{
+				Header: &etcdserverpb.ResponseHeader{
+					Revision: s.store.Revision(),
+				},
+				WatchId:      watchID,
+				Canceled:     true,
+				CancelReason: reason.Error(),
+			}); err != nil {
+				logger.ErrorContext(w.Context(), "Failed watch setup", "watchID", watchID, "error", err)
+			}
+
+			return
+		case <-w.Context().Done():
+			if logger.IsDebug() {
+				logger.DebugContext(ctx, "Watch cancel request", "watchID", watchID)
+			}
+
+			// Flush any pending events before sending cancellation
+			if len(batch) > 0 {
+				response := s.newWatchResponse(watchID, batch)
+				if err := w.Send(response); err != nil && !clientv3.IsConnCanceled(err) {
+					logger.ErrorContext(ctx, "Failed to flush final batch before watcher cancel", "watchID", watchID, "error", err)
+				}
+			}
+
+			if err := w.Send(&etcdserverpb.WatchResponse{
+				Header: &etcdserverpb.ResponseHeader{
+					Revision: s.store.Revision(),
+				},
+				Canceled:     true,
+				CancelReason: "cancelled",
+				WatchId:      watchID,
+			}); err != nil && !clientv3.IsConnCanceled(err) {
+				logger.ErrorContext(ctx, "Failed watch cancel", "watchID", watchID, "error", err)
+				return
+			}
+
+			return
+		}
+	}
+}
+
+func (s *Server) eventMatchesWatcher(evt *mvccpb.Event, watcher *WatcherInfo) bool {
+	// Check revision - send events from startRev onwards (inclusive when startRev > 0)
+	if watcher.startRev > 0 && evt.Kv.ModRevision < watcher.startRev {
+		return false
+	}
+
+	// Check key matching
+	if len(watcher.key) > 0 {
+		if len(watcher.rangeEnd) == 0 {
+			// Single key watch
+			if !bytes.Equal(watcher.key, evt.Kv.Key) {
+				return false
+			}
+		} else {
+			// Range watch: [key, rangeEnd)
+			// Key must be >= watcher.key AND < watcher.rangeEnd
+			if bytes.Compare(evt.Kv.Key, watcher.key) < 0 {
+				return false
+			}
+			if bytes.Compare(evt.Kv.Key, watcher.rangeEnd) >= 0 {
+				return false
+			}
+		}
+	}
+
+	// Check event type filters
+	if len(watcher.filters) > 0 {
+		matched := false
+		for _, filter := range watcher.filters {
+			if evt.Type == filter {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+
+	return true
+}

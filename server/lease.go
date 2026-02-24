@@ -1,0 +1,534 @@
+package server
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math/rand"
+	"strconv"
+	"time"
+
+	"github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/pkg/logger"
+
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// leaseMaxRetries is the retry limit for lease operations that encounter
+// serialization or deadlock conflicts.
+const leaseMaxRetries = 10
+
+// retryOnConflict executes fn in a retry loop, retrying up to leaseMaxRetries
+// times when fn returns a retriable error (serialization failure / deadlock).
+// The opName is used in the warning log when retries are exhausted.
+func retryOnConflict(ctx context.Context, opName string, fn func() error) error {
+	for attempt := 1; attempt <= leaseMaxRetries; attempt++ {
+		err := fn()
+		if err == nil {
+			return nil
+		}
+		if !backend.IsRetriableError(err) {
+			return err
+		}
+		logger.DebugContext(ctx, opName+": retrying due to write conflict",
+			"attempt", attempt)
+	}
+	logger.WarnContext(ctx, opName+": exceeded max retries due to write conflicts",
+		"retries", leaseMaxRetries)
+	return status.Errorf(codes.ResourceExhausted, "too many retries due to write conflicts")
+}
+
+// loadLeases reads all existing leases from the backend and populates the leases partmap
+func (s *Server) loadLeases(ctx context.Context) error {
+	snapshot, err := s.store.Snapshot(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get snapshot: %w", err)
+	}
+	defer snapshot.Close()
+
+	// Get all leases from the backend using the dedicated lease table
+	leases, err := snapshot.ListAllLeases(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to list all leases: %w", err)
+	}
+
+	for _, lease := range leases {
+		// Convert expiration time to Unix timestamp
+		expires := lease.ExpiresAt.Unix()
+
+		// Add lease to partmap using lease ID as string key and expiration time as value
+		_, _ = s.leases.GetOrCreate(strconv.FormatInt(lease.LeaseID, 10), func() (int64, error) {
+			return expires, nil
+		})
+	}
+
+	logger.InfoContext(ctx, "Loaded leases from backend", "count", len(leases))
+	return nil
+}
+
+func (s *Server) LeaseGrant(ctx context.Context, request *etcdserverpb.LeaseGrantRequest) (resp *etcdserverpb.LeaseGrantResponse, err error) {
+	ctx, cancelFn := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelFn()
+
+	defer logRPC(ctx, "LeaseGrant", "leaseID", request.ID, "ttl", request.TTL)(err)
+
+	var leaseID int64
+	var expires int64
+
+	if err := retryOnConflict(ctx, "LeaseGrant", func() error {
+		// Use serializable=true to ensure the lease is visible immediately after Commit returns
+		// This prevents race conditions where LeaseRevoke is called before the lease is visible
+		txn, err := s.store.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := txn.Rollback(ctx); err != nil {
+				logger.ErrorContext(ctx, "failed to rollback transaction", "error", err)
+			}
+		}()
+
+		leaseID = rand.Int63()
+		expires = time.Now().UTC().Unix() + request.TTL
+
+		if err := txn.SetLease(leaseID, expires, request.TTL); err != nil {
+			return status.Errorf(codes.Internal, "failed to set lease: %v", err)
+		}
+
+		return txn.Commit(ctx)
+	}); err != nil {
+		return nil, err
+	}
+
+	_, _ = s.leases.GetOrCreate(strconv.FormatInt(leaseID, 10), func() (int64, error) {
+		return expires, nil
+	})
+
+	return &etcdserverpb.LeaseGrantResponse{
+		Header: newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+		ID:     leaseID,
+		TTL:    request.TTL,
+	}, nil
+}
+
+func (s *Server) LeaseRevoke(ctx context.Context, request *etcdserverpb.LeaseRevokeRequest) (resp *etcdserverpb.LeaseRevokeResponse, err error) {
+	defer logRPC(ctx, "LeaseRevoke", "leaseID", request.ID)(err)
+
+	if err := retryOnConflict(ctx, "LeaseRevoke", func() error {
+		// Use serializable=true to ensure proper ordering and visibility of lease operations
+		// This prevents race conditions where a lease might not be visible yet
+		txn, err := s.store.Begin(ctx)
+		if err != nil {
+			return status.Errorf(codes.Internal, "failed to begin transaction: %v", err)
+		}
+		defer func() {
+			if err := txn.Rollback(ctx); err != nil {
+				logger.ErrorContext(ctx, "failed to rollback transaction", "error", err)
+			}
+		}()
+
+		expires, ttl, err := txn.GetLease(ctx, request.ID)
+		if err != nil {
+			return status.Errorf(codes.Internal, "failed to check lease: %v", err)
+		}
+
+		// If lease doesn't exist (GetLease returns -1, -1 for non-existent lease or 0, 0 if not found)
+		if (expires == -1 && ttl == -1) || (expires == 0 && ttl == 0) {
+			return status.Errorf(codes.NotFound, "lease not found")
+		}
+
+		// Use the same transaction to expire the lease keys
+		if err := s.ExpireLeaseKeys(ctx, txn, request.ID); err != nil {
+			return status.Errorf(codes.Internal, "failed to revoke lease: %v", err)
+		}
+
+		if err := txn.Commit(ctx); err != nil {
+			return err
+		}
+
+		s.leases.Delete(strconv.FormatInt(request.ID, 10))
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	return &etcdserverpb.LeaseRevokeResponse{
+		Header: newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+	}, nil
+}
+
+func (s *Server) LeaseKeepAlive(server etcdserverpb.Lease_LeaseKeepAliveServer) error {
+	for {
+		select {
+		case <-server.Context().Done():
+			return server.Context().Err()
+		default:
+		}
+
+		req, err := server.Recv()
+		if err != nil {
+			return err
+		}
+
+		if err := retryOnConflict(server.Context(), "LeaseKeepAlive", func() error {
+			txn, err := s.store.Begin(server.Context())
+			if err != nil {
+				return status.Errorf(codes.Internal, "failed to begin transaction: %v", err)
+			}
+			defer func() {
+				if err := txn.Rollback(server.Context()); err != nil {
+					logger.ErrorContext(server.Context(), "failed to rollback transaction", "error", err)
+				}
+			}()
+
+			expires, ttl, err := txn.GetLease(server.Context(), req.GetID())
+			if err != nil {
+				logger.WarnContext(server.Context(), "LeaseKeepAlive: GetLease error", "leaseID", req.GetID(), "error", err)
+				return status.Errorf(codes.NotFound, "lease with ID %d not found", req.GetID())
+			}
+
+			// If lease doesn't exist (GetLease returns -1, -1 for non-existent lease or 0, 0 if not found)
+			if (expires == -1 && ttl == -1) || (expires == 0 && ttl == 0) {
+				logger.WarnContext(server.Context(), "LeaseKeepAlive: lease not found", "leaseID", req.GetID(), "expires", expires, "ttl", ttl)
+				return status.Errorf(codes.NotFound, "lease with ID %d not found", req.GetID())
+			}
+
+			// Use KeepaliveLeaseNew which automatically calculates new expiration
+			logger.InfoContext(server.Context(), "LeaseKeepAlive: refreshing lease",
+				"leaseID", req.GetID(),
+				"oldExpires", expires,
+				"ttl", ttl)
+
+			if err := txn.KeepaliveLeaseNew(req.GetID()); err != nil {
+				return status.Errorf(codes.Internal, "failed to update lease: %v", err)
+			}
+
+			// Calculate new expiration for in-memory cache
+			newExpires := time.Now().UTC().Unix() + ttl
+
+			if err := txn.Commit(server.Context()); err != nil {
+				return err
+			}
+
+			s.leases.Set(strconv.FormatInt(req.GetID(), 10), newExpires)
+
+			resp := &etcdserverpb.LeaseKeepAliveResponse{
+				Header: newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+				ID:     req.ID,
+				TTL:    ttl, // Send the TTL duration, not the expiration timestamp
+			}
+
+			return server.Send(resp)
+		}); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *Server) LeaseTimeToLive(ctx context.Context, request *etcdserverpb.LeaseTimeToLiveRequest) (resp *etcdserverpb.LeaseTimeToLiveResponse, err error) {
+	defer logRPC(ctx, "LeaseTimeToLive", "leaseID", request.ID)(err)
+
+	// Create snapshot for consistent reads
+	snapshot, err := s.store.Snapshot(ctx)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to create snapshot: %v", err)
+	}
+	defer snapshot.Close()
+
+	// Get lease information (expires timestamp and original TTL)
+	expires, originalTTL, err := snapshot.GetLease(ctx, request.ID)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to get lease: %v", err)
+	}
+
+	// Check if lease exists (GetLease returns -1, -1 for non-existent leases)
+	if expires == -1 && originalTTL == -1 {
+		// Return TTL: -1 for non-existent leases (etcd behavior)
+		response := &etcdserverpb.LeaseTimeToLiveResponse{
+			Header:     newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+			ID:         request.ID,
+			TTL:        -1,
+			GrantedTTL: 0,
+		}
+		return response, nil
+	}
+
+	// Calculate remaining TTL
+	now := time.Now().UTC().Unix()
+	remainingTTL := expires - now
+
+	// If lease has expired, return TTL of -1 (etcd behavior for expired leases)
+	if remainingTTL <= 0 {
+		response := &etcdserverpb.LeaseTimeToLiveResponse{
+			Header:     newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+			ID:         request.ID,
+			TTL:        -1,
+			GrantedTTL: originalTTL,
+		}
+
+		// If keys are requested, find all keys associated with this lease
+		if request.Keys {
+			keys, err := s.getKeysForLease(ctx, snapshot, request.ID)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "failed to get keys for lease: %v", err)
+			}
+			response.Keys = keys
+		}
+
+		return response, nil
+	}
+
+	response := &etcdserverpb.LeaseTimeToLiveResponse{
+		Header:     newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+		ID:         request.ID,
+		TTL:        remainingTTL,
+		GrantedTTL: originalTTL,
+	}
+
+	// If keys are requested, find all keys associated with this lease
+	if request.Keys {
+		keys, err := s.getKeysForLease(ctx, snapshot, request.ID)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to get keys for lease: %v", err)
+		}
+		response.Keys = keys
+	}
+
+	return response, nil
+}
+
+func (s *Server) LeaseLeases(ctx context.Context, _ *etcdserverpb.LeaseLeasesRequest) (resp *etcdserverpb.LeaseLeasesResponse, err error) {
+	defer logRPC(ctx, "LeaseLeases")(err)
+
+	snapshot, err := s.store.Snapshot(ctx)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to create snapshot: %v", err)
+	}
+	defer snapshot.Close()
+
+	allLeases, err := snapshot.ListAllLeases(ctx)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to list leases: %v", err)
+	}
+
+	// Initialize as empty slice instead of nil
+	leases := make([]*etcdserverpb.LeaseStatus, 0, len(allLeases))
+	now := time.Now()
+
+	// Only include non-expired leases
+	for _, lease := range allLeases {
+		if lease.ExpiresAt.After(now) {
+			leases = append(leases, &etcdserverpb.LeaseStatus{
+				ID: lease.LeaseID,
+			})
+		}
+	}
+
+	return &etcdserverpb.LeaseLeasesResponse{
+		Header: newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+		Leases: leases,
+	}, nil
+}
+
+// extractLeaseIDFromKey extracts the lease ID from a packed lease key
+func (s *Server) extractLeaseIDFromKey(key []byte) (int64, error) {
+	// Lease key format: namespace_len(2) + namespace + "/lease/" + lease_id(8)
+	if len(key) < 2 {
+		return 0, errors.New("invalid lease key: too short")
+	}
+
+	namespaceLen := int(binary.BigEndian.Uint16(key[:2]))
+	expectedMinLen := 2 + namespaceLen + 7 + 8 // namespace_len + namespace + "/lease/" + lease_id
+
+	if len(key) < expectedMinLen {
+		return 0, errors.New("invalid lease key: insufficient length")
+	}
+
+	// Extract lease ID from the last 8 bytes
+	leaseIDBytes := key[len(key)-8:]
+	leaseID := int64(binary.BigEndian.Uint64(leaseIDBytes))
+
+	return leaseID, nil
+}
+
+// getKeysForLease finds all keys associated with a specific lease ID using kv_key_leases
+func (s *Server) getKeysForLease(ctx context.Context, snapshot *Snapshot, leaseID int64) ([][]byte, error) {
+	// Get keys from kv_key_leases table
+	potentialKeys, err := snapshot.GetKeysForLease(ctx, leaseID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Verify each key still has the expected lease
+	var keys [][]byte
+	for _, key := range potentialKeys {
+		packed, err := snapshot.GetLatest(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		if packed != nil {
+			// Check if the key has the lease we're looking for
+			if packed.Lease() == leaseID {
+				keys = append(keys, key)
+			}
+		}
+	}
+
+	return keys, nil
+}
+
+// ExpireLeaseKeys finds and deletes all keys associated with an expired lease
+// This function uses the kv_key_leases table for fast lookup
+func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, leaseID int64) error {
+	// Get all keys attached to this lease from kv_key_leases
+	keys, err := txn.GetKeysForLease(ctx, leaseID)
+	if err != nil {
+		return err
+	}
+
+	var keysToDelete [][]byte
+	var kvsToDelete []mvccpb.KeyValue
+	var entriesToDelete []PackedRevisionEntry
+
+	snapCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	snapshot, err := s.store.Snapshot(snapCtx)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("failed to get snapshot for lease expiry: %w", err)
+	}
+	defer snapshot.Close()
+
+	// Check each key to see if it should be deleted
+	for _, key := range keys {
+		// Check for context cancellation
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		packed, err := snapshot.GetLatest(ctx, key)
+		if err != nil {
+			return err
+		}
+		if packed == nil {
+			continue
+		}
+
+		// Check if it's a DELETE event
+		if packed.EventType() == mvccpb.DELETE {
+			continue
+		}
+
+		// If the latest value has a different lease ID, that means it was updated and we shouldn't delete it
+		if packed.Lease() != leaseID {
+			continue
+		}
+
+		// Build KeyValue from packed entry and store it for deletion
+		kv := mvccpb.KeyValue{
+			Key:            packed.Key(),
+			Value:          packed.Value(),
+			CreateRevision: packed.CreateRevision(),
+			ModRevision:    packed.ModRevision(),
+			Version:        packed.Version(),
+			Lease:          packed.Lease(),
+		}
+		keysToDelete = append(keysToDelete, key)
+		kvsToDelete = append(kvsToDelete, kv)
+		entriesToDelete = append(entriesToDelete, packed)
+	}
+
+	revision := s.store.Revision()
+	if len(keysToDelete) > 0 {
+		revision = txn.Revision()
+	}
+
+	// Delete all the keys using the pre-fetched KeyValues
+	for i, kv := range kvsToDelete {
+		_, err = s.deleteKey(ctx, kv, entriesToDelete[i].EventID(), revision, txn)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Delete the lease itself (this will also clean up kv_key_leases via DeleteLease)
+	if err := txn.DeleteLease(leaseID); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// expireLeases checks and expires leases that have expired
+func (s *Server) expireLeases(ctx context.Context) (bool, error) {
+	snapCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	snapshot, err := s.store.Snapshot(snapCtx)
+	cancel()
+	if err != nil {
+		// Skip this cycle, will retry in 1 second
+		return false, nil
+	}
+	defer snapshot.Close()
+
+	now := time.Now().UTC()
+
+	// Get all leases using snapshot
+	allLeases, err := snapshot.ListAllLeases(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	expiredLeases := make([]int64, 0, 100)
+
+	// Check which leases have expired
+	for _, lease := range allLeases {
+		if lease.ExpiresAt.Before(now) {
+			expiredLeases = append(expiredLeases, lease.LeaseID)
+		}
+		if len(expiredLeases) >= 1000 {
+			break
+		}
+	}
+
+	// Return early if no leases expired
+	if len(expiredLeases) == 0 {
+		return false, nil
+	}
+
+	if err := retryOnConflict(ctx, "expireLeases", func() error {
+		txn, err := s.store.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := txn.Rollback(ctx); err != nil {
+				logger.Warn("failed to rollback transaction", "error", err)
+			}
+		}()
+
+		// Expire each expired lease in the transaction
+		for _, leaseID := range expiredLeases {
+			if err := s.ExpireLeaseKeys(ctx, txn, leaseID); err != nil {
+				logger.ErrorContext(ctx, "ExpireLeaseKeys", "error", err, "leaseID", leaseID)
+			}
+		}
+
+		if err := txn.Commit(ctx); err != nil {
+			return err
+		}
+
+		for _, leaseID := range expiredLeases {
+			s.leases.Delete(strconv.FormatInt(leaseID, 10))
+		}
+		return nil
+	}); err != nil {
+		return false, err
+	}
+
+	return len(expiredLeases) > 0, nil
+}

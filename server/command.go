@@ -1,0 +1,1658 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"math/rand"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/backend/postgres"
+	"github.com/Azure/dovetail/pkg/logger"
+
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+)
+
+const (
+	// Command queue configuration
+	commandQueueMaxRetries     = 10   // Maximum number of retries for write conflicts
+	commandQueueMaxBatchSize   = 1000 // Maximum number of commands per batch (larger = better throughput, amortizes Pebble commit overhead)
+	commandQueueMaxBatchWaitMs = 10   // Maximum milliseconds to wait before flushing a batch
+
+	// Metrics logging interval
+	commandQueueMetricsIntervalSec = 10
+)
+
+// batchKeysMapPool provides reusable maps for BatchGroup.keys to reduce allocations.
+// Maps are cleared before returning to pool.
+var batchKeysMapPool = sync.Pool{
+	New: func() interface{} {
+		return make(map[string]struct{}, commandQueueMaxBatchSize)
+	},
+}
+
+// CommandQueueMetrics tracks performance metrics for the command queue pipeline.
+// All fields use atomic operations for thread-safe access.
+type CommandQueueMetrics struct {
+	// Counters
+	batchesExecuted   atomic.Int64
+	commandsProcessed atomic.Int64
+	keyOverlapWaits   atomic.Int64
+	semaphoreWaits    atomic.Int64
+
+	// Timing (nanoseconds)
+	totalSemWaitNs  atomic.Int64
+	totalExecTimeNs atomic.Int64
+
+	// Snapshot values for rate calculation
+	lastBatches   int64
+	lastCommands  int64
+	lastSemWaitNs int64
+	lastExecNs    int64
+	lastTime      time.Time
+}
+
+// getCommandQueueNumExecutors returns the number of command queue executors.
+// Configurable via DOVETAIL_WRITE_EXECUTORS environment variable.
+// Default is 8 for balanced parallelism with the connection pool. Set to 1 to serialize writes for debugging.
+func getCommandQueueNumExecutors() int {
+	if v := os.Getenv("DOVETAIL_WRITE_EXECUTORS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 {
+			return n
+		}
+	}
+	return 8 // default - balanced parallelism with connection pool
+}
+
+// Command represents an operation that can be executed within a transaction
+type Command interface {
+	// Execute runs the command within the given transaction and returns the result
+	Execute(ctx context.Context, txn *Transaction, revision int64) (interface{}, error)
+
+	// Keys returns all keys this command might read or write
+	Keys() [][]byte
+
+	// Type returns the command type for logging
+	Type() string
+
+	// NeedsPrevKv returns true if this command requires the previous key-value data
+	// (i.e., the Value field from the previous event). Commands that don't need PrevKv
+	// can use a faster metadata-only prefetch path.
+	NeedsPrevKv() bool
+}
+
+// CommandResult holds the result of executing a command
+type CommandResult struct {
+	Result interface{}
+	Error  error
+}
+
+// failBatch sends the same error result to all commands in a batch.
+func failBatch(commands []*QueuedCommand, err error) {
+	for _, qc := range commands {
+		qc.ResultCh <- CommandResult{Error: err}
+	}
+}
+
+// QueuedCommand wraps a command with its context and result channel
+type QueuedCommand struct {
+	Ctx      context.Context
+	Command  Command
+	ResultCh chan CommandResult
+	// keyStrings caches the string representation of keys to avoid repeated
+	// []byte to string conversions in hot paths like batch conflict detection.
+	// Populated once at Submit time.
+	keyStrings []string
+	// submitTime tracks when the command was submitted for latency analysis
+	submitTime time.Time
+}
+
+// CommandQueue manages batching and executing commands using round-robin distribution
+type CommandQueue struct {
+	server *Server
+
+	maxRetries int
+
+	// Slice of independent executors
+	executors []*Executor
+
+	// Round-robin counter for distribution
+	nextExecutor uint64
+
+	// Batch processing configuration
+	maxBatchSize   int
+	maxBatchWaitMs int
+
+	// Background cache processing
+	cacheCh chan []struct {
+		Key   int64
+		Value []byte
+	}
+
+	// Metrics tracking
+	metrics *CommandQueueMetrics
+
+	// Shutdown
+	ctx        context.Context
+	cancel     context.CancelFunc
+	executorWg sync.WaitGroup // WaitGroup for executors only
+	cacheWg    sync.WaitGroup // WaitGroup for cache worker only
+	metricsWg  sync.WaitGroup // WaitGroup for metrics logger
+}
+
+// Executor represents one independent executor with its own batch
+type Executor struct {
+	id      int
+	queue   *CommandQueue
+	inputCh chan *QueuedCommand
+	batch   *BatchGroup
+	batchMu sync.Mutex
+	ctx     context.Context
+
+	// Per-key tracking for O(M) overlap detection instead of O(N×M).
+	// Maps each active key to the batch currently owning it.
+	activeKeysMu sync.Mutex
+	activeKeys   map[string]*inFlightBatch
+
+	// Semaphore to limit concurrent in-flight batches per executor.
+	// This creates backpressure when the connection pool is exhausted,
+	// preventing unbounded goroutine accumulation waiting for connections.
+	inFlightSem chan struct{}
+}
+
+// inFlightBatch tracks a batch currently being executed
+type inFlightBatch struct {
+	keys map[string]struct{}
+	done chan struct{}
+}
+
+// NewCommandQueue creates a new command queue with round-robin distribution
+func NewCommandQueue(s *Server) *CommandQueue {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	cq := &CommandQueue{
+		server:         s,
+		maxRetries:     commandQueueMaxRetries,
+		maxBatchSize:   commandQueueMaxBatchSize,
+		maxBatchWaitMs: commandQueueMaxBatchWaitMs,
+		ctx:            ctx,
+		cancel:         cancel,
+		nextExecutor:   0,
+		cacheCh: make(chan []struct {
+			Key   int64
+			Value []byte
+		}, 10000), // Large buffer for high throughput with multiple cache workers
+		metrics: &CommandQueueMetrics{
+			lastTime: time.Now(),
+		},
+	}
+
+	// With RevisionSequencer, transactions commit independently and visibility
+	// is controlled by the database-backed watermark. No commit ordering needed.
+
+	// Create independent executors
+	// Keep this small to avoid overwhelming the backend and reduce deadlock potential
+	numExecutors := getCommandQueueNumExecutors()
+	cq.executors = make([]*Executor, numExecutors)
+
+	logger.Info("CommandQueue initialized",
+		"executors", numExecutors,
+		"maxBatchSize", cq.maxBatchSize,
+		"maxBatchWaitMs", cq.maxBatchWaitMs)
+
+	// Limit concurrent in-flight batches per executor to prevent connection pool exhaustion.
+	// With 8 executors and 5 in-flight batches each, max concurrent batches = 40,
+	// which aligns with the ~300 write connections in the pool.
+	const maxInFlightBatchesPerExecutor = 5
+
+	for i := 0; i < numExecutors; i++ {
+		executor := &Executor{
+			id:          i,
+			queue:       cq,
+			inputCh:     make(chan *QueuedCommand, cq.maxBatchSize), // Large buffer to avoid blocking
+			ctx:         ctx,
+			inFlightSem: make(chan struct{}, maxInFlightBatchesPerExecutor),
+			activeKeys:  make(map[string]*inFlightBatch, commandQueueMaxBatchSize*maxInFlightBatchesPerExecutor),
+			batch: &BatchGroup{
+				commands: make([]*QueuedCommand, 0, cq.maxBatchSize),
+				keys:     batchKeysMapPool.Get().(map[string]struct{}),
+			},
+		}
+
+		cq.executors[i] = executor
+	}
+
+	// Start all executors
+	for _, executor := range cq.executors {
+		cq.executorWg.Add(1)
+		go executor.run()
+	}
+
+	// Note: Cache worker is started separately via StartCacheWorker() after store.Open()
+	// to ensure bitcache is initialized
+
+	// Start metrics logger
+	cq.metricsWg.Add(1)
+	go cq.metricsLogger()
+
+	return cq
+}
+
+// StartCacheWorker starts the background cache worker goroutine.
+// This must be called after store.Open() to ensure bitcache is initialized.
+func (cq *CommandQueue) StartCacheWorker() {
+	logger.Info("Starting cache worker")
+	cq.cacheWg.Add(1)
+	go cq.cacheWorker()
+}
+
+// Close shuts down the command queue
+func (cq *CommandQueue) Close() {
+	cq.cancel()
+	// Close all executor input channels
+	for _, executor := range cq.executors {
+		close(executor.inputCh)
+	}
+	// Wait for all executors to finish first - they may still be sending to cacheCh
+	cq.executorWg.Wait()
+	// Now safe to close cache channel since no executors are sending to it
+	close(cq.cacheCh)
+	// Wait for cache worker to finish
+	cq.cacheWg.Wait()
+	// Wait for metrics logger to finish
+	cq.metricsWg.Wait()
+}
+
+// Submit queues a command for execution and waits for the result
+func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (interface{}, error) {
+	resultCh := make(chan CommandResult, 1)
+
+	// Get keys and pre-convert to strings once to avoid repeated allocations
+	// in batch conflict detection (canAddToBatchLocked, addToBatchLocked)
+	cmdKeys := cmd.Keys()
+	keyStrings := make([]string, len(cmdKeys))
+	for i, k := range cmdKeys {
+		keyStrings[i] = string(k)
+	}
+
+	queuedCmd := &QueuedCommand{
+		Ctx:        ctx,
+		Command:    cmd,
+		ResultCh:   resultCh,
+		keyStrings: keyStrings,
+		submitTime: time.Now(),
+	}
+
+	if len(cq.executors) == 0 {
+		return nil, errors.New("no executors available")
+	}
+
+	// Route writes to executors based on key hash to ensure same-key writes
+	// go to the same executor for proper serialization
+	var executorIdx uint64
+	if len(cmdKeys) > 0 {
+		h := fnv.New64a()
+		h.Write(cmdKeys[0])
+		executorIdx = h.Sum64() % uint64(len(cq.executors))
+	} else {
+		// Fallback to random for commands without keys
+		executorIdx = uint64(rand.Intn(len(cq.executors)))
+	}
+
+	// Block until we can queue the command (key-based routing means
+	// retrying would just pick the same executor anyway)
+	select {
+	case cq.executors[executorIdx].inputCh <- queuedCmd:
+		// Command queued successfully
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-cq.ctx.Done():
+		return nil, errors.New("command queue closed")
+	}
+
+	// Wait for result
+	select {
+	case result := <-resultCh:
+		return result.Result, result.Error
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-cq.ctx.Done():
+		return nil, errors.New("command queue closed")
+	}
+}
+
+// run is the main loop for an independent executor
+func (e *Executor) run() {
+	defer e.queue.executorWg.Done()
+
+	// Create timer for batch flushing
+	flushInterval := time.Duration(e.queue.maxBatchWaitMs) * time.Millisecond
+	timer := time.NewTimer(flushInterval)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-e.ctx.Done():
+			// Context cancelled, execute any pending batch
+			e.batchMu.Lock()
+			hasBatch := len(e.batch.commands) > 0
+			e.batchMu.Unlock()
+			if hasBatch {
+				e.executeBatch()
+			}
+			e.waitForInFlight() // Wait for final batch to complete
+			return
+
+		case <-timer.C:
+			// Timer expired, flush pending batch if any
+			e.batchMu.Lock()
+			hasBatch := len(e.batch.commands) > 0
+			e.batchMu.Unlock()
+
+			if hasBatch {
+				e.executeBatch()
+			}
+
+			// Reset timer for next batch
+			timer.Reset(flushInterval)
+
+		case cmd, ok := <-e.inputCh:
+			if !ok {
+				// Channel closed, execute any pending batch and exit
+				e.batchMu.Lock()
+				hasBatch := len(e.batch.commands) > 0
+				e.batchMu.Unlock()
+				if hasBatch {
+					e.executeBatch()
+				}
+				e.waitForInFlight() // Wait for final batch to complete
+				return
+			}
+
+			// Check if we can add to current batch
+			e.batchMu.Lock()
+			canAdd := e.canAddToBatchLocked(cmd)
+			if canAdd {
+				e.addToBatchLocked(cmd)
+				shouldExecute := len(e.batch.commands) >= e.queue.maxBatchSize
+				e.batchMu.Unlock()
+
+				if shouldExecute {
+					e.executeBatch()
+					// Reset timer after executing batch
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(flushInterval)
+				}
+			} else {
+				// Can't add due to key conflict - execute current batch first
+				e.batchMu.Unlock()
+				e.executeBatch()
+
+				// Reset timer after executing batch
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(flushInterval)
+
+				// Now add this command to the new batch
+				e.batchMu.Lock()
+				e.addToBatchLocked(cmd)
+				e.batchMu.Unlock()
+			}
+		}
+	}
+}
+
+// canAddToBatchLocked checks if a command can be added (must be called with batchMu held)
+func (e *Executor) canAddToBatchLocked(cmd *QueuedCommand) bool {
+	// Check for key conflicts - same key writes must serialize for proper PrevKv chaining.
+	// When the same key is written multiple times, each write needs to see the previous
+	// write's committed state to correctly compute Version and PrevEventKey.
+	// Use pre-converted keyStrings to avoid allocation per key when available.
+	if len(cmd.keyStrings) > 0 {
+		for _, keyStr := range cmd.keyStrings {
+			if _, exists := e.batch.keys[keyStr]; exists {
+				return false
+			}
+		}
+	} else {
+		// Fallback for direct test/internal use without keyStrings
+		for _, key := range cmd.Command.Keys() {
+			if _, exists := e.batch.keys[string(key)]; exists {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// addToBatchLocked adds a command to the current batch (must be called with batchMu held)
+func (e *Executor) addToBatchLocked(cmd *QueuedCommand) {
+	e.batch.commands = append(e.batch.commands, cmd)
+	// Use pre-converted keyStrings to avoid allocation per key when available
+	if len(cmd.keyStrings) > 0 {
+		for _, keyStr := range cmd.keyStrings {
+			e.batch.keys[keyStr] = struct{}{}
+		}
+	} else {
+		// Fallback for direct test/internal use without keyStrings
+		for _, key := range cmd.Command.Keys() {
+			e.batch.keys[string(key)] = struct{}{}
+		}
+	}
+}
+
+// executeBatch executes the current batch asynchronously and resets it.
+// Returns immediately so the run() loop can continue accumulating new commands.
+// Batches with non-overlapping keys execute concurrently; only overlapping keys serialize.
+func (e *Executor) executeBatch() {
+	e.batchMu.Lock()
+	batchToExecute := e.batch
+	// Create new batch for next commands - this is immediately available for accumulation
+	// Use pooled map to reduce allocations
+	e.batch = &BatchGroup{
+		commands: make([]*QueuedCommand, 0, e.queue.maxBatchSize),
+		keys:     batchKeysMapPool.Get().(map[string]struct{}),
+	}
+	e.batchMu.Unlock()
+
+	if len(batchToExecute.commands) == 0 {
+		return
+	}
+
+	// Track semaphore wait time for metrics
+	semWaitStart := time.Now()
+	semWaited := false
+
+	// Acquire semaphore slot BEFORE spawning goroutine.
+	// This creates backpressure: if all slots are taken, the run() loop blocks here,
+	// which stops pulling from inputCh, which makes Submit() block on channel send.
+	// This prevents unbounded goroutine accumulation waiting for DB connections.
+	select {
+	case e.inFlightSem <- struct{}{}:
+		// Acquired slot immediately
+	default:
+		// Will block - track as a semaphore wait
+		semWaited = true
+		e.queue.metrics.semaphoreWaits.Add(1)
+		select {
+		case e.inFlightSem <- struct{}{}:
+			// Acquired slot after waiting
+		case <-e.ctx.Done():
+			// Shutting down - fail all commands in batch
+			failBatch(batchToExecute.commands, errors.New("command queue closed"))
+			// Return the keys map to pool
+			clearStringMap(batchToExecute.keys)
+			batchKeysMapPool.Put(batchToExecute.keys)
+			return
+		}
+	}
+
+	// Record semaphore wait time
+	if semWaited {
+		e.queue.metrics.totalSemWaitNs.Add(time.Since(semWaitStart).Nanoseconds())
+	}
+
+	// Create in-flight entry for this batch
+	thisBatch := &inFlightBatch{
+		keys: batchToExecute.keys,
+		done: make(chan struct{}),
+	}
+
+	// Find batches we need to wait for using per-key tracking (O(M) vs O(N×M))
+	// For each key in this batch, check if another batch currently owns it
+	e.activeKeysMu.Lock()
+	waitSet := make(map[*inFlightBatch]struct{})
+	for key := range batchToExecute.keys {
+		if owner, exists := e.activeKeys[key]; exists {
+			waitSet[owner] = struct{}{}
+		}
+		// Register this batch as the new owner of the key
+		e.activeKeys[key] = thisBatch
+	}
+	e.activeKeysMu.Unlock()
+
+	// Collect unique done channels from the waitSet
+	var waitFor []chan struct{}
+	for batch := range waitSet {
+		waitFor = append(waitFor, batch.done)
+	}
+
+	// Track key overlap waits
+	if len(waitFor) > 0 {
+		e.queue.metrics.keyOverlapWaits.Add(1)
+	}
+
+	batchSize := int64(len(batchToExecute.commands))
+
+	// Execute in goroutine - wait only for batches with overlapping keys
+	// This allows non-overlapping batches to execute concurrently
+	go func() {
+		// Wait only for batches with overlapping keys
+		for _, done := range waitFor {
+			<-done
+		}
+
+		execStart := time.Now()
+		defer func() {
+			execDuration := time.Since(execStart)
+
+			// Track batch execution time and counters
+			e.queue.metrics.totalExecTimeNs.Add(execDuration.Nanoseconds())
+			e.queue.metrics.batchesExecuted.Add(1)
+			e.queue.metrics.commandsProcessed.Add(batchSize)
+
+			// Release semaphore slot to allow next batch to proceed
+			<-e.inFlightSem
+
+			// Remove keys owned by this batch from activeKeys and signal completion
+			e.activeKeysMu.Lock()
+			for key := range thisBatch.keys {
+				// Only delete if this batch still owns the key
+				// (a newer batch may have already taken ownership)
+				if e.activeKeys[key] == thisBatch {
+					delete(e.activeKeys, key)
+				}
+			}
+			e.activeKeysMu.Unlock()
+			close(thisBatch.done)
+
+			// Return the keys map to pool after batch is done
+			// Clear the map before returning to avoid memory leaks
+			clearStringMap(batchToExecute.keys)
+			batchKeysMapPool.Put(batchToExecute.keys)
+		}()
+
+		e.queue.executeBatchGroup(batchToExecute)
+	}()
+}
+
+// clearStringMap clears all entries from a map[string]struct{}
+func clearStringMap(m map[string]struct{}) {
+	for k := range m {
+		delete(m, k)
+	}
+}
+
+// waitForInFlight waits for all in-flight batches to complete
+func (e *Executor) waitForInFlight() {
+	// Collect unique batches from the activeKeys map
+	e.activeKeysMu.Lock()
+	batchSet := make(map[*inFlightBatch]struct{}, len(e.activeKeys))
+	for _, batch := range e.activeKeys {
+		batchSet[batch] = struct{}{}
+	}
+	e.activeKeysMu.Unlock()
+
+	// Wait for all unique batches to complete
+	for batch := range batchSet {
+		<-batch.done
+	}
+}
+
+// BatchGroup represents a group of non-conflicting commands
+type BatchGroup struct {
+	commands []*QueuedCommand
+	keys     map[string]struct{}
+}
+
+// executeBatchGroup executes a group of non-conflicting commands in a single backend transaction
+func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
+	// Use cq.ctx as parent so shutdown cancellation propagates to all operations.
+	// The timeout prevents infinite retries under sustained contention.
+	ctx, cancel := context.WithTimeout(cq.ctx, 30*time.Second)
+	defer cancel()
+
+	// Check for shutdown (context may already be cancelled)
+	if ctx.Err() != nil {
+		failBatch(batch.commands, errors.New("command queue closed"))
+		return
+	}
+
+	store := cq.server.store.(*Store)
+	sequencer := store.revisionSequencer
+
+	// Track allocated revisions and whether commit succeeded.
+	// Single defer handles ALL cleanup: marks revisions complete, then notifies.
+	// This ensures correct ordering: watermark advances BEFORE watchers are notified.
+	var allocatedRevisions []int64
+	var committed bool
+
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error("Panic in batch execution", "panic", r)
+		}
+
+		// Mark each allocated revision complete individually (advances watermark)
+		if sequencer != nil {
+			for _, rev := range allocatedRevisions {
+				sequencer.MarkComplete(rev)
+			}
+		}
+
+		// Notify AFTER watermark advances, only on success
+		if committed && store.notifyCommitFn != nil {
+			store.notifyCommitFn()
+		}
+	}()
+
+	// Cache prefetch results across retries to avoid redundant work.
+	// Prefetch data is read-only metadata (version, create_revision, etc.) that
+	// doesn't change during retries, so we can safely reuse it.
+	var prefetched map[string]*PrefetchedData
+	var prefetchCacheWrites []CacheEntry
+	var prefetchDone bool
+
+	var retries int
+
+RETRY:
+	if retries >= cq.maxRetries {
+		// Send error to all commands in batch
+		failBatch(batch.commands, rpctypes.ErrTooManyRequests)
+		return // defer marks allocated revisions complete
+	}
+
+	// Mark previous retry's revisions as complete before allocating new ones.
+	// This advances the watermark for revisions that will never be committed.
+	if retries > 0 && sequencer != nil {
+		for _, rev := range allocatedRevisions {
+			sequencer.MarkComplete(rev)
+		}
+	}
+	allocatedRevisions = make([]int64, 0, len(batch.commands))
+
+	// Create transaction without pre-allocated revisions.
+	// Revisions are allocated per-command during execution.
+	txn, err := store.BeginWithRevision(ctx, 0) // revision 0 = placeholder, will be set per-command
+	if err != nil {
+		failBatch(batch.commands, err)
+		return // defer marks allocated revisions complete
+	}
+
+	// Prime the transaction cache with a batch get of all keys
+	// This reduces N individual Get queries to 1 BatchGet query
+	// Also pre-computes version data to eliminate per-command GetLatest() calls
+	// Only do this once - reuse cached results on retries
+	if !prefetchDone {
+		prefetched, prefetchCacheWrites, err = cq.prefetchKeysIntoCache(ctx, store, txn, batch)
+		if err != nil {
+			// Rollback and send error to all commands in batch
+			txn.Rollback(ctx)
+			failBatch(batch.commands, err)
+			return // defer marks allocated revisions complete
+		}
+		prefetchDone = true
+	}
+
+	// Store prefetched data in the transaction for commands to use
+	txn.prefetchedData = prefetched
+
+	logger.Debug("executing batch group",
+		"commands", len(batch.commands),
+		"prefetched_keys", len(prefetched),
+		"retry", retries)
+
+	// Execute all commands in the batch using the SAME transaction.
+	// Allocate single revision for each command as we execute.
+	results := make([]CommandResult, len(batch.commands))
+	var executeErr error
+
+	for i, qc := range batch.commands {
+		// Allocate single revision for this command
+		revision, _, err := store.NextRevision()
+		if err != nil {
+			executeErr = err
+			break
+		}
+		allocatedRevisions = append(allocatedRevisions, revision)
+
+		txn.SetRevision(revision)
+		result, err := qc.Command.Execute(qc.Ctx, txn, revision)
+		if err != nil {
+			executeErr = err
+			break
+		}
+		results[i] = CommandResult{Result: result}
+	}
+
+	if executeErr != nil {
+		// Rollback and send error to all commands in batch
+		txn.Rollback(ctx)
+		failBatch(batch.commands, executeErr)
+		return // defer marks allocated revisions complete
+	}
+
+	// Commit the transaction (which commits the backend transaction)
+	if err := txn.Commit(ctx); err != nil {
+		if backend.IsRetriableError(err) {
+			// Rollback the old transaction before retrying.
+			txn.Rollback(ctx)
+			retries++
+			logger.Debug("command batch write conflict, retrying",
+				"num_commands", len(batch.commands),
+				"retry", retries, "revision", txn.Revision(),
+			)
+			goto RETRY
+		}
+
+		// Rollback for non-retriable errors.
+		txn.Rollback(ctx)
+
+		// Send error to all commands in batch
+		failBatch(batch.commands, err)
+		return // defer marks allocated revisions complete
+	}
+
+	// Send results to each command
+	for i, qc := range batch.commands {
+		qc.ResultCh <- results[i]
+	}
+
+	// After successful commit, collect event_id cache entries and send to cache worker
+	if store.bitcache != nil {
+		// Collect event_id cache entries queued by Transaction.Commit()
+		eventEntries := make([]struct {
+			Key   int64
+			Value []byte
+		}, 0, len(txn.pendingCacheWrites)+len(prefetchCacheWrites))
+
+		// Add event_id cache entries queued by Transaction.Commit()
+		// These were previously written synchronously, causing lock contention
+		for _, entry := range txn.pendingCacheWrites {
+			eventEntries = append(eventEntries, struct {
+				Key   int64
+				Value []byte
+			}{
+				Key:   entry.Key,   // event ID
+				Value: entry.Value, // Already serialized in Transaction.Commit
+			})
+		}
+
+		// Add prefetch cache entries (event_id -> serialized event)
+		// These were previously written synchronously in prefetchKeysFromEvents
+		for _, entry := range prefetchCacheWrites {
+			eventEntries = append(eventEntries, struct {
+				Key   int64
+				Value []byte
+			}{
+				Key:   entry.Key,   // event ID
+				Value: entry.Value, // Already serialized in prefetchKeysFromEvents
+			})
+		}
+
+		// Write to cache synchronously to ensure cache hits on subsequent batches
+		if len(eventEntries) > 0 {
+			if err := store.bitcache.BatchSet(eventEntries); err != nil {
+				logger.Warn("Failed to cache events",
+					"count", len(eventEntries),
+					"error", err)
+			} else {
+				logger.Debug("Cached events",
+					"txnEntries", len(txn.pendingCacheWrites),
+					"prefetchEntries", len(prefetchCacheWrites),
+					"totalEntries", len(eventEntries))
+			}
+			// MemCache is configured to copy values on Set, so we can safely return buffers to the pool.
+			for _, entry := range eventEntries {
+				returnSerializeBuffer(entry.Value)
+			}
+		}
+	}
+
+	// Determine max revision for logging
+	var maxRevision int64
+	if len(allocatedRevisions) > 0 {
+		maxRevision = allocatedRevisions[len(allocatedRevisions)-1]
+	}
+
+	if logger.IsDebug() {
+		logger.Debug("Batch committed",
+			"batchSize", len(batch.commands),
+			"maxRevision", maxRevision,
+			"allocatedRevisions", len(allocatedRevisions))
+	}
+
+	// Mark as committed so defer will notify watchers after marking revisions complete
+	committed = true
+	// Function ends, defer runs: marks complete THEN notifies (in correct order)
+}
+
+// PrefetchedData holds pre-computed data for a key to avoid GetLatest() calls during execution
+type PrefetchedData struct {
+	Version        int64  // Current version (next write will be Version+1)
+	CreateRevision int64  // Create revision to preserve
+	ModRevision    int64  // Modification revision (for PrevKv)
+	Lease          int64  // Lease ID
+	EventID        int64  // Current event's ID (for PrevEventID)
+	Value          []byte // Current value (for PrevKv)
+}
+
+// prefetchKeysIntoCache performs a batch get of all keys in the batch and populates the transaction cache.
+// It also returns pre-computed version data for each key to eliminate GetLatest() calls during execution.
+// Returns: prefetched data, pending cache writes, error
+func (cq *CommandQueue) prefetchKeysIntoCache(ctx context.Context, store *Store, txn *Transaction, batch *BatchGroup) (map[string]*PrefetchedData, []CacheEntry, error) {
+	// Collect all unique user keys from the batch and check if any command needs PrevKv
+	// Pre-allocate with estimated capacity based on command count (typically 1 key per command)
+	userKeys := make(map[string][]byte, len(batch.commands))
+	needsPrevKv := false
+	for _, qc := range batch.commands {
+		// Check if this command needs PrevKv (requires value data)
+		if qc.Command.NeedsPrevKv() {
+			needsPrevKv = true
+		}
+		cmdKeys := qc.Command.Keys()
+		// Use pre-converted keyStrings to avoid allocation per key when available
+		for i, key := range cmdKeys {
+			if len(key) == 0 {
+				continue // Skip empty keys
+			}
+			// Use cached keyStrings if available (normal Submit path),
+			// otherwise fall back to string conversion (direct test/internal use)
+			var keyStr string
+			if i < len(qc.keyStrings) {
+				keyStr = qc.keyStrings[i]
+			} else {
+				keyStr = string(key)
+			}
+			userKeys[keyStr] = key
+		}
+	}
+
+	if len(userKeys) == 0 {
+		return make(map[string]*PrefetchedData), nil, nil
+	}
+
+	// Convert userKeys map to slice for batch query
+	keysList := make([][]byte, 0, len(userKeys))
+	for _, key := range userKeys {
+		keysList = append(keysList, key)
+	}
+
+	// Fast path: If no commands need PrevKv, use metadata-only query (no value transfer)
+	if !needsPrevKv {
+		return cq.prefetchMetadataOnly(ctx, txn.backendTxn, userKeys, keysList)
+	}
+
+	// Slow path: At least one command needs PrevKv, use full event fetch with caching
+	// Call BatchGetLatestEventIDs - if it returns results, use event-based path
+	eventIDs, err := txn.backendTxn.BatchGetLatestEventIDs(ctx, keysList)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Use the event-based path (kv_events/kv_latest tables)
+	return cq.prefetchKeysFromEvents(ctx, txn.backendTxn, txn.namespace, userKeys, eventIDs)
+}
+
+// prefetchMetadataOnly uses a single join query to fetch only metadata (no values).
+// This is the fast path when no commands in the batch need PrevKv.
+// Returns: prefetched data, nil cache writes (metadata-only bypasses cache), error
+func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Txn, userKeys map[string][]byte, keysList [][]byte) (map[string]*PrefetchedData, []CacheEntry, error) {
+	// Use BatchGetLatestMetadata for a single query returning only metadata
+	metadata, err := txn.BatchGetLatestMetadata(ctx, keysList)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Convert metadata to PrefetchedData
+	prefetched := make(map[string]*PrefetchedData, len(metadata))
+	for keyStr, meta := range metadata {
+		// Skip tombstones (deleted keys)
+		if meta.EventType == backend.EventTypeDelete {
+			continue
+		}
+		prefetched[keyStr] = &PrefetchedData{
+			Version:        meta.Version,
+			CreateRevision: meta.CreateRevision,
+			ModRevision:    meta.ModRevision,
+			Lease:          meta.LeaseID,
+			EventID:        meta.EventID,
+			Value:          nil, // No value in metadata-only path
+		}
+	}
+
+	// Add "not found" markers for keys that weren't found (new keys)
+	// This eliminates fallback GetLatest() calls in putWithLock
+	for keyStr := range userKeys {
+		if _, found := prefetched[keyStr]; !found {
+			// Mark as "not found" - Version=0, CreateRevision=0 means new key
+			prefetched[keyStr] = &PrefetchedData{
+				Version:        0,
+				CreateRevision: 0,
+			}
+		}
+	}
+
+	// No cache writes for metadata-only path (we didn't fetch full events)
+	return prefetched, nil, nil
+}
+
+// serializeEventHeaderSize is the fixed header size for serialized events
+const serializeEventHeaderSize = 8 + 8 + 2 + 8 + 8 + 8 + 8 + 4 + 4 // 54 bytes
+
+// serializeEventPool provides reusable buffers for event serialization.
+// MemCache is configured to copy values on Set, so we can safely return buffers to the pool.
+var serializeEventPool = sync.Pool{
+	New: func() interface{} {
+		// Allocate buffer with capacity of 1024 bytes to reduce pool misses.
+		// Profile data shows many events exceed the previous 374 byte capacity,
+		// causing new buffer allocations. 1024 covers most events while keeping
+		// memory overhead reasonable.
+		buf := make([]byte, 0, 1024)
+		return &buf
+	},
+}
+
+// backendEventPool provides reusable backend.Event structs to reduce allocations.
+// The Key and Value slices are allocated fresh each time, but the struct shell is reused.
+var backendEventPool = sync.Pool{
+	New: func() interface{} {
+		return &backend.Event{}
+	},
+}
+
+// returnBackendEvent returns a backend.Event to the pool for reuse.
+// The caller MUST NOT use the event after calling this function.
+func returnBackendEvent(e *backend.Event) {
+	if e == nil {
+		return
+	}
+	// Clear references to allow Key/Value to be GC'd
+	e.Key = nil
+	e.Value = nil
+	backendEventPool.Put(e)
+}
+
+// serializeEvent converts a backend.Event to a byte slice for caching.
+// Format: [EventID:8][Revision:8][EventType:2][LeaseID:8][CreateRev:8][ModRev:8][Version:8][KeyLen:4][Key:...][ValueLen:4][Value:...]
+// The returned buffer is from a pool and will be reused after SetInCache copies it.
+func serializeEvent(e *backend.Event) []byte {
+	keyLen := len(e.Key)
+	valueLen := len(e.Value)
+	totalLen := serializeEventHeaderSize + keyLen + valueLen
+
+	// Get buffer from pool and resize
+	bufPtr := serializeEventPool.Get().(*[]byte)
+	buf := *bufPtr
+	if cap(buf) < totalLen {
+		// Need larger buffer - allocate new one
+		buf = make([]byte, totalLen)
+	} else {
+		buf = buf[:totalLen]
+	}
+
+	var offset int
+	binary.BigEndian.PutUint64(buf[offset:], uint64(e.EventID))
+	offset += 8
+	binary.BigEndian.PutUint64(buf[offset:], uint64(e.Revision))
+	offset += 8
+	binary.BigEndian.PutUint16(buf[offset:], uint16(e.EventType))
+	offset += 2
+	binary.BigEndian.PutUint64(buf[offset:], uint64(e.LeaseID))
+	offset += 8
+	binary.BigEndian.PutUint64(buf[offset:], uint64(e.CreateRevision))
+	offset += 8
+	binary.BigEndian.PutUint64(buf[offset:], uint64(e.ModRevision))
+	offset += 8
+	binary.BigEndian.PutUint64(buf[offset:], uint64(e.Version))
+	offset += 8
+	binary.BigEndian.PutUint32(buf[offset:], uint32(keyLen))
+	offset += 4
+	copy(buf[offset:], e.Key)
+	offset += keyLen
+	binary.BigEndian.PutUint32(buf[offset:], uint32(valueLen))
+	offset += 4
+	copy(buf[offset:], e.Value)
+
+	return buf
+}
+
+// returnSerializeBuffer returns a serialization buffer to the pool.
+// Call this after the data has been copied (e.g., after SetInCache).
+func returnSerializeBuffer(buf []byte) {
+	if cap(buf) <= 8192 { // Don't pool very large buffers (threshold increased from 4KB to 8KB)
+		b := buf[:0]
+		serializeEventPool.Put(&b)
+	}
+}
+
+// deserializeEvent converts a byte slice back to a backend.Event.
+// The returned event is from a pool. Callers should call returnBackendEvent()
+// when done to return it to the pool for reuse.
+// Allocates a single buffer for Key+Value to reduce allocations from 2 to 1.
+func deserializeEvent(data []byte) *backend.Event {
+	if len(data) < 54 { // minimum header size
+		return nil
+	}
+
+	var offset int
+	e := backendEventPool.Get().(*backend.Event)
+
+	e.EventID = int64(binary.BigEndian.Uint64(data[offset:]))
+	offset += 8
+	e.Revision = int64(binary.BigEndian.Uint64(data[offset:]))
+	offset += 8
+	e.EventType = backend.EventType(binary.BigEndian.Uint16(data[offset:]))
+	offset += 2
+	e.LeaseID = int64(binary.BigEndian.Uint64(data[offset:]))
+	offset += 8
+	e.CreateRevision = int64(binary.BigEndian.Uint64(data[offset:]))
+	offset += 8
+	e.ModRevision = int64(binary.BigEndian.Uint64(data[offset:]))
+	offset += 8
+	e.Version = int64(binary.BigEndian.Uint64(data[offset:]))
+	offset += 8
+
+	keyLen := int(binary.BigEndian.Uint32(data[offset:]))
+	offset += 4
+	if offset+keyLen > len(data) {
+		backendEventPool.Put(e)
+		return nil
+	}
+
+	// Read valueLen before allocating to get total size needed
+	valueOffset := offset + keyLen
+	if valueOffset+4 > len(data) {
+		backendEventPool.Put(e)
+		return nil
+	}
+	valueLen := int(binary.BigEndian.Uint32(data[valueOffset:]))
+	if valueOffset+4+valueLen > len(data) {
+		backendEventPool.Put(e)
+		return nil
+	}
+
+	// Allocate single buffer for both Key and Value to reduce allocations
+	totalLen := keyLen + valueLen
+	if totalLen > 0 {
+		combined := make([]byte, totalLen)
+		copy(combined[:keyLen], data[offset:offset+keyLen])
+		e.Key = combined[:keyLen]
+
+		if valueLen > 0 {
+			copy(combined[keyLen:], data[valueOffset+4:valueOffset+4+valueLen])
+			e.Value = combined[keyLen:]
+		} else {
+			e.Value = nil
+		}
+	} else {
+		e.Key = nil
+		e.Value = nil
+	}
+
+	return e
+}
+
+// CacheEntry holds a key-value pair for async cache writes
+type CacheEntry struct {
+	Key   int64 // event ID
+	Value []byte
+}
+
+// prefetchKeysFromEvents uses split queries with event_id caching for efficient prefetch.
+// This works with any backend that supports event-based storage (kv_events/kv_latest tables).
+// Step 1: Batch check bitcache for all event_ids
+// Step 2: Query kv_events only for cache misses
+// Step 3: Queue cache writes for async processing and build PrefetchedData
+// Returns: prefetched data, pending cache writes, error
+func (cq *CommandQueue) prefetchKeysFromEvents(ctx context.Context, txn backend.Txn, namespace string, userKeys map[string][]byte, keyToEventID map[string]int64) (map[string]*PrefetchedData, []CacheEntry, error) {
+	// Step 1: Batch check bitcache for all event_ids
+	store := cq.server.store.(*Store)
+	events := make(map[string]*backend.Event, len(keyToEventID))
+	missingEventIDs := make([]int64, 0, len(keyToEventID))
+	eventIDToKey := make(map[int64]string, len(keyToEventID)) // To map results back to keys
+
+	// Collect all event IDs for batch lookup
+	eventIDs := make([]int64, 0, len(keyToEventID))
+	keyStrings := make([]string, 0, len(keyToEventID))
+	for keyStr, eventID := range keyToEventID {
+		eventIDs = append(eventIDs, eventID)
+		keyStrings = append(keyStrings, keyStr)
+	}
+
+	// Single batch cache lookup instead of individual Get() calls
+	cachedValues, found := store.BatchGetFromCache(eventIDs)
+
+	cacheHits := 0
+	for i, eventID := range eventIDs {
+		keyStr := keyStrings[i]
+		if found[i] {
+			// Deserialize cached event
+			event := deserializeEvent(cachedValues[i])
+			if event != nil {
+				events[keyStr] = event
+				cacheHits++
+				continue
+			}
+		}
+		// Cache miss - need to fetch from DB
+		missingEventIDs = append(missingEventIDs, eventID)
+		eventIDToKey[eventID] = keyStr
+	}
+
+	// Step 2: Batch fetch missing events from kv_events
+	// Queue cache writes for async processing (instead of sync SetInCache)
+	var pendingCacheWrites []CacheEntry
+	if len(missingEventIDs) > 0 {
+		fetchedEvents, err := txn.BatchGetEventsByIDs(ctx, missingEventIDs)
+		if err != nil {
+			logger.Debug("prefetch events: BatchGetEventsByIDs error",
+				"error", err)
+			return nil, nil, err
+		}
+
+		// Pre-allocate pending cache writes if we have a bitcache
+		if store.bitcache != nil {
+			pendingCacheWrites = make([]CacheEntry, 0, len(fetchedEvents))
+		}
+
+		// Add to events map and queue cache writes
+		for eventID, event := range fetchedEvents {
+			keyStr := eventIDToKey[eventID]
+			events[keyStr] = event
+
+			// Queue for async caching (instead of sync SetInCache)
+			if store.bitcache != nil {
+				pendingCacheWrites = append(pendingCacheWrites, CacheEntry{
+					Key:   eventID,
+					Value: serializeEvent(event),
+				})
+			}
+		}
+	}
+
+	// Step 3: Convert backend.Event to PrefetchedData
+	prefetched := make(map[string]*PrefetchedData, len(events))
+	for keyStr, event := range events {
+		// Skip tombstones (deleted keys)
+		if event.EventType == backend.EventTypeDelete {
+			continue
+		}
+		prefetched[keyStr] = &PrefetchedData{
+			Version:        event.Version,
+			CreateRevision: event.CreateRevision,
+			ModRevision:    event.ModRevision,
+			Lease:          event.LeaseID,
+			EventID:        event.EventID, // Use EventID for PrevEventID
+			Value:          event.Value,
+		}
+	}
+
+	// Add "not found" markers for keys that weren't found (new keys)
+	// This eliminates fallback GetLatest() calls in putWithLock
+	notFoundCount := 0
+	for keyStr := range userKeys {
+		if _, found := prefetched[keyStr]; !found {
+			// Mark as "not found" - Version=0, CreateRevision=0 means new key
+			prefetched[keyStr] = &PrefetchedData{
+				Version:        0,
+				CreateRevision: 0,
+			}
+			notFoundCount++
+		}
+	}
+
+	return prefetched, pendingCacheWrites, nil
+}
+
+// cacheWorker processes cache operations in the background
+func (cq *CommandQueue) cacheWorker() {
+	defer cq.cacheWg.Done()
+
+	store, ok := cq.server.store.(*Store)
+	if !ok {
+		logger.Warn("Cache worker: store type assertion failed, draining channel")
+		for range cq.cacheCh {
+			// Discard
+		}
+		return
+	}
+	if store.bitcache == nil {
+		logger.Warn("Cache worker: bitcache is nil, draining channel")
+		for range cq.cacheCh {
+			// Discard
+		}
+		return
+	}
+
+	// Reusable buffer for batching multiple channel reads
+	batchBuffer := make([]struct {
+		Key   int64
+		Value []byte
+	}, 0, 10000) // Pre-allocate for large batches
+
+	for eventEntries := range cq.cacheCh {
+		if len(eventEntries) == 0 {
+			continue
+		}
+
+		// Start with the first batch
+		batchBuffer = append(batchBuffer[:0], eventEntries...)
+
+		// Drain up to current channel length to batch writes
+		// Snapshot length to avoid infinite loop as channel is constantly filled
+		toDrain := len(cq.cacheCh)
+	drainLoop:
+		for i := 0; i < toDrain; i++ {
+			select {
+			case moreEntries := <-cq.cacheCh:
+				if len(moreEntries) > 0 {
+					batchBuffer = append(batchBuffer, moreEntries...)
+				}
+			default:
+				// Fewer items than expected, stop
+				break drainLoop
+			}
+		}
+
+		// Batch cache all accumulated events in one operation
+		if len(batchBuffer) > 0 {
+			if err := store.bitcache.BatchSet(batchBuffer); err != nil {
+				// Log error but don't fail - caching is best-effort
+				logger.Warn("Failed to batch cache events in cache worker",
+					"count", len(batchBuffer),
+					"error", err)
+			} else {
+				logger.Info("Cache worker wrote events",
+					"count", len(batchBuffer))
+			}
+		}
+	}
+}
+
+// metricsLogger periodically logs command queue metrics
+func (cq *CommandQueue) metricsLogger() {
+	defer cq.metricsWg.Done()
+
+	ticker := time.NewTicker(commandQueueMetricsIntervalSec * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-cq.ctx.Done():
+			return
+		case <-ticker.C:
+			cq.logMetrics()
+		}
+	}
+}
+
+// logMetrics logs the current metrics snapshot
+func (cq *CommandQueue) logMetrics() {
+	now := time.Now()
+	m := cq.metrics
+
+	// Read current counters
+	batches := m.batchesExecuted.Load()
+	commands := m.commandsProcessed.Load()
+	keyOverlaps := m.keyOverlapWaits.Load()
+	semWaits := m.semaphoreWaits.Load()
+	semWaitNs := m.totalSemWaitNs.Load()
+	execNs := m.totalExecTimeNs.Load()
+
+	// Calculate deltas since last snapshot
+	elapsed := now.Sub(m.lastTime).Seconds()
+	if elapsed <= 0 {
+		return
+	}
+
+	deltaBatches := batches - m.lastBatches
+	deltaCommands := commands - m.lastCommands
+	deltaSemWaitNs := semWaitNs - m.lastSemWaitNs
+	deltaExecNs := execNs - m.lastExecNs
+
+	// Calculate rates
+	batchesPerSec := float64(deltaBatches) / elapsed
+	commandsPerSec := float64(deltaCommands) / elapsed
+
+	// Calculate averages
+	var avgBatchSize float64
+	if deltaBatches > 0 {
+		avgBatchSize = float64(deltaCommands) / float64(deltaBatches)
+	}
+
+	var keyOverlapPct float64
+	if deltaBatches > 0 {
+		keyOverlapPct = float64(keyOverlaps-m.lastBatches) / float64(deltaBatches) * 100
+		if keyOverlapPct < 0 {
+			keyOverlapPct = 0
+		}
+	}
+
+	var avgSemWaitMs float64
+	if semWaits > 0 {
+		avgSemWaitMs = float64(deltaSemWaitNs) / float64(semWaits-m.lastBatches) / 1e6
+		if avgSemWaitMs < 0 {
+			avgSemWaitMs = 0
+		}
+	}
+
+	var avgExecTimeMs float64
+	if deltaBatches > 0 {
+		avgExecTimeMs = float64(deltaExecNs) / float64(deltaBatches) / 1e6
+	}
+
+	// Update last snapshot
+	m.lastBatches = batches
+	m.lastCommands = commands
+	m.lastSemWaitNs = semWaitNs
+	m.lastExecNs = execNs
+	m.lastTime = now
+
+	// Skip logging if no activity
+	if deltaBatches == 0 && deltaCommands == 0 {
+		return
+	}
+
+	// Log command queue stats
+	logger.Info("CommandQueue stats",
+		"batches/s", fmt.Sprintf("%.1f", batchesPerSec),
+		"commands/s", fmt.Sprintf("%.1f", commandsPerSec),
+		"avgBatch", fmt.Sprintf("%.1f", avgBatchSize),
+		"keyOverlap%", fmt.Sprintf("%.1f", keyOverlapPct),
+		"semWait", fmt.Sprintf("%.2fms", avgSemWaitMs),
+		"execTime", fmt.Sprintf("%.2fms", avgExecTimeMs),
+	)
+
+	// Log connection pool stats if available
+	cq.logPoolStats()
+}
+
+// logPoolStats logs the postgres connection pool statistics
+func (cq *CommandQueue) logPoolStats() {
+	store, ok := cq.server.store.(*Store)
+	if !ok {
+		return
+	}
+
+	backend, ok := store.backend.(*postgres.Backend)
+	if !ok {
+		return
+	}
+
+	writeStats, readStats := backend.PoolStats()
+
+	logger.Info("WritePool",
+		"total", writeStats.TotalConns(),
+		"inUse", writeStats.AcquiredConns(),
+		"idle", writeStats.IdleConns(),
+		"acquireCount", writeStats.AcquireCount(),
+		"acquireDuration", fmt.Sprintf("%.2fms", float64(writeStats.AcquireDuration().Nanoseconds())/1e6),
+	)
+
+	logger.Info("ReadPool",
+		"total", readStats.TotalConns(),
+		"inUse", readStats.AcquiredConns(),
+		"idle", readStats.IdleConns(),
+		"acquireCount", readStats.AcquireCount(),
+		"acquireDuration", fmt.Sprintf("%.2fms", float64(readStats.AcquireDuration().Nanoseconds())/1e6),
+	)
+}
+
+// summarizeInts returns a compact string representation of an int slice
+func summarizeInts(vals []int) string {
+	if len(vals) == 0 {
+		return "[]"
+	}
+	if len(vals) <= 8 {
+		// Show all values for small slices
+		var parts []string
+		for _, v := range vals {
+			parts = append(parts, fmt.Sprintf("%d", v))
+		}
+		return "[" + strings.Join(parts, ",") + "]"
+	}
+	// For large slices, show first 4 and last 4
+	var parts []string
+	for _, v := range vals[:4] {
+		parts = append(parts, fmt.Sprintf("%d", v))
+	}
+	parts = append(parts, "...")
+	for _, v := range vals[len(vals)-4:] {
+		parts = append(parts, fmt.Sprintf("%d", v))
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
+// PutCommand implements Command for Put operations
+type PutCommand struct {
+	server    *Server
+	request   *etcdserverpb.PutRequest
+	namespace string
+}
+
+// NewPutCommand creates a new Put command
+func NewPutCommand(server *Server, request *etcdserverpb.PutRequest) *PutCommand {
+	namespace := ""
+	if store, ok := server.store.(*Store); ok {
+		namespace = store.namespace
+	}
+	return &PutCommand{
+		server:    server,
+		request:   request,
+		namespace: namespace,
+	}
+}
+
+func (c *PutCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (interface{}, error) {
+	return c.server.putWithLock(ctx, txn, c.request, revision)
+}
+
+func (c *PutCommand) Keys() [][]byte {
+	return [][]byte{c.request.Key}
+}
+
+func (c *PutCommand) Type() string {
+	return "Put"
+}
+
+func (c *PutCommand) NeedsPrevKv() bool {
+	return c.request.PrevKv
+}
+
+// DeleteRangeCommand implements Command for DeleteRange operations
+type DeleteRangeCommand struct {
+	server  *Server
+	request *etcdserverpb.DeleteRangeRequest
+}
+
+// NewDeleteRangeCommand creates a new DeleteRange command
+func NewDeleteRangeCommand(server *Server, request *etcdserverpb.DeleteRangeRequest) *DeleteRangeCommand {
+	return &DeleteRangeCommand{
+		server:  server,
+		request: request,
+	}
+}
+
+func (c *DeleteRangeCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (interface{}, error) {
+	return c.server.executeDeleteRangeInTxn(ctx, txn, c.request, revision)
+}
+
+func (c *DeleteRangeCommand) Keys() [][]byte {
+	if len(c.request.RangeEnd) == 0 {
+		return [][]byte{c.request.Key}
+	}
+	// For range deletes, return both key and rangeEnd to indicate range conflict
+	return [][]byte{c.request.Key, c.request.RangeEnd}
+}
+
+func (c *DeleteRangeCommand) Type() string {
+	return "DeleteRange"
+}
+
+func (c *DeleteRangeCommand) NeedsPrevKv() bool {
+	return c.request.PrevKv
+}
+
+// TxnCommand implements Command for Txn operations
+type TxnCommand struct {
+	server  *Server
+	request *etcdserverpb.TxnRequest
+}
+
+// NewTxnCommand creates a new Txn command
+func NewTxnCommand(server *Server, request *etcdserverpb.TxnRequest) *TxnCommand {
+	return &TxnCommand{
+		server:  server,
+		request: request,
+	}
+}
+
+func (c *TxnCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (interface{}, error) {
+	currentRevision := c.server.store.Revision()
+	hdr := newResponseHeaderRevision(c.server.clusterInfo, currentRevision)
+
+	// Evaluate all comparisons
+	succeeded := true
+	for _, cmp := range c.request.Compare {
+		result, _, err := c.server.evaluateComparisonWithDetails(ctx, txn, cmp)
+		if err != nil {
+			return nil, err
+		}
+		if !result {
+			succeeded = false
+			break
+		}
+	}
+
+	// Choose operations to execute based on comparison results
+	var operations []*etcdserverpb.RequestOp
+	if succeeded {
+		operations = c.request.Success
+	} else {
+		operations = c.request.Failure
+	}
+
+	// Check if any operations will modify state (PUT or DELETE)
+	hasWriteOperations := false
+	for _, op := range operations {
+		switch op.Request.(type) {
+		case *etcdserverpb.RequestOp_RequestPut, *etcdserverpb.RequestOp_RequestDeleteRange:
+			hasWriteOperations = true
+			break
+		case *etcdserverpb.RequestOp_RequestTxn:
+			// For nested transactions, we need to check recursively
+			// For now, we'll be conservative and assume they might have writes
+			hasWriteOperations = true
+			break
+		}
+	}
+
+	// Only increment revision if there are write operations
+	var revisionToUse int64
+	if hasWriteOperations {
+		revisionToUse = revision
+	} else {
+		revisionToUse = currentRevision
+	}
+
+	// Execute the operations
+	responses := make([]*etcdserverpb.ResponseOp, 0, len(operations))
+	for _, op := range operations {
+		resp, err := c.server.executeOperation(ctx, txn, op, revisionToUse)
+		if err != nil {
+			return nil, err
+		}
+		responses = append(responses, resp)
+	}
+
+	// Update header with final revision
+	hdr.Revision = revisionToUse
+
+	response := &etcdserverpb.TxnResponse{
+		Header:    hdr,
+		Succeeded: succeeded,
+		Responses: responses,
+	}
+
+	return response, nil
+}
+
+func (c *TxnCommand) Keys() [][]byte {
+	keys := make(map[string]struct{})
+	c.collectKeys(c.request.Success, keys)
+	c.collectKeys(c.request.Failure, keys)
+
+	result := make([][]byte, 0, len(keys))
+	for key := range keys {
+		result = append(result, []byte(key))
+	}
+	return result
+}
+
+func (c *TxnCommand) collectKeys(operations []*etcdserverpb.RequestOp, keys map[string]struct{}) {
+	for _, op := range operations {
+		switch req := op.Request.(type) {
+		case *etcdserverpb.RequestOp_RequestPut:
+			keys[string(req.RequestPut.Key)] = struct{}{}
+		case *etcdserverpb.RequestOp_RequestDeleteRange:
+			keys[string(req.RequestDeleteRange.Key)] = struct{}{}
+			if len(req.RequestDeleteRange.RangeEnd) > 0 {
+				keys[string(req.RequestDeleteRange.RangeEnd)] = struct{}{}
+			}
+		case *etcdserverpb.RequestOp_RequestTxn:
+			c.collectKeys(req.RequestTxn.Success, keys)
+			c.collectKeys(req.RequestTxn.Failure, keys)
+		}
+	}
+}
+
+func (c *TxnCommand) Type() string {
+	return "Txn"
+}
+
+func (c *TxnCommand) NeedsPrevKv() bool {
+	return c.checkPrevKvInOperations(c.request.Success) || c.checkPrevKvInOperations(c.request.Failure)
+}
+
+// checkPrevKvInOperations recursively checks if any operation in the list needs PrevKv
+func (c *TxnCommand) checkPrevKvInOperations(operations []*etcdserverpb.RequestOp) bool {
+	for _, op := range operations {
+		switch req := op.Request.(type) {
+		case *etcdserverpb.RequestOp_RequestPut:
+			if req.RequestPut.PrevKv {
+				return true
+			}
+		case *etcdserverpb.RequestOp_RequestDeleteRange:
+			if req.RequestDeleteRange.PrevKv {
+				return true
+			}
+		case *etcdserverpb.RequestOp_RequestTxn:
+			// Check nested transaction recursively
+			if c.checkPrevKvInOperations(req.RequestTxn.Success) || c.checkPrevKvInOperations(req.RequestTxn.Failure) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Helper function to check if keys overlap (for range operations)
+func keysOverlap(keys1, keys2 [][]byte) bool {
+	for _, k1 := range keys1 {
+		for _, k2 := range keys2 {
+			if bytes.Equal(k1, k2) {
+				return true
+			}
+		}
+	}
+	return false
+}

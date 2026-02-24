@@ -1,0 +1,392 @@
+package postgres
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// RangeMultiplexerConfig configures the RangeQueryMultiplexer.
+type RangeMultiplexerConfig struct {
+	NumWorkers      int           // Number of dedicated connection workers (default: 4)
+	MaxBatchSize    int           // Max queries per batch before flush (default: 500)
+	MaxBatchWait    time.Duration // Max time to wait before flush (default: 2ms)
+	InputBufferSize int           // Input channel buffer size per worker (default: 1000)
+}
+
+// DefaultRangeMultiplexerConfig returns sensible defaults.
+func DefaultRangeMultiplexerConfig() RangeMultiplexerConfig {
+	return RangeMultiplexerConfig{
+		NumWorkers:      4,
+		MaxBatchSize:    500,
+		MaxBatchWait:    2 * time.Millisecond,
+		InputBufferSize: 1000,
+	}
+}
+
+// RangeRequest represents a single range query request submitted to the multiplexer.
+type RangeRequest struct {
+	StartKey []byte
+	EndKey   []byte
+	Limit    int
+	Ctx      context.Context
+	ResultCh chan RangeResponse
+}
+
+// RangeResponse holds the result of a range query.
+type RangeResponse struct {
+	Entries []LatestEntry
+	Error   error
+}
+
+// RangeQueryMultiplexer multiplexes multiple range queries over a small number of
+// dedicated long-lived connections, reducing connection acquisition overhead and
+// improving statement cache hit rates.
+type RangeQueryMultiplexer struct {
+	pool         *pgxpool.Pool
+	workers      []*rangeWorker
+	nextWorker   uint64
+	numWorkers   int
+	maxBatchSize int
+	maxBatchWait time.Duration
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// rangeWorker is a single worker that owns a dedicated connection and processes
+// range queries in batches.
+type rangeWorker struct {
+	id           int
+	multiplexer  *RangeQueryMultiplexer
+	inputCh      chan *RangeRequest
+	batch        []*RangeRequest
+	conn         *pgxpool.Conn
+	ctx          context.Context
+	maxBatchSize int
+	maxBatchWait time.Duration
+}
+
+// NewRangeQueryMultiplexer creates a new multiplexer with the given configuration.
+func NewRangeQueryMultiplexer(pool *pgxpool.Pool, config RangeMultiplexerConfig) *RangeQueryMultiplexer {
+	if config.NumWorkers <= 0 {
+		config.NumWorkers = 4
+	}
+	if config.MaxBatchSize <= 0 {
+		config.MaxBatchSize = 500
+	}
+	if config.MaxBatchWait <= 0 {
+		config.MaxBatchWait = 2 * time.Millisecond
+	}
+	if config.InputBufferSize <= 0 {
+		config.InputBufferSize = 1000
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	m := &RangeQueryMultiplexer{
+		pool:         pool,
+		numWorkers:   config.NumWorkers,
+		maxBatchSize: config.MaxBatchSize,
+		maxBatchWait: config.MaxBatchWait,
+		ctx:          ctx,
+		cancel:       cancel,
+	}
+
+	// Create workers
+	m.workers = make([]*rangeWorker, config.NumWorkers)
+	for i := 0; i < config.NumWorkers; i++ {
+		worker := &rangeWorker{
+			id:           i,
+			multiplexer:  m,
+			inputCh:      make(chan *RangeRequest, config.InputBufferSize),
+			batch:        make([]*RangeRequest, 0, config.MaxBatchSize),
+			ctx:          ctx,
+			maxBatchSize: config.MaxBatchSize,
+			maxBatchWait: config.MaxBatchWait,
+		}
+		m.workers[i] = worker
+	}
+
+	// Start workers
+	for _, worker := range m.workers {
+		m.wg.Add(1)
+		go worker.run()
+	}
+
+	return m
+}
+
+// Submit queues a range query request for batched execution.
+// The request's ResultCh will receive the response when ready.
+func (m *RangeQueryMultiplexer) Submit(req *RangeRequest) {
+	// Check for context cancellation before queuing
+	select {
+	case <-req.Ctx.Done():
+		req.ResultCh <- RangeResponse{Error: req.Ctx.Err()}
+		return
+	case <-m.ctx.Done():
+		req.ResultCh <- RangeResponse{Error: m.ctx.Err()}
+		return
+	default:
+	}
+
+	// Round-robin to workers
+	workerIdx := atomic.AddUint64(&m.nextWorker, 1) % uint64(m.numWorkers)
+
+	select {
+	case m.workers[workerIdx].inputCh <- req:
+		// Queued successfully
+	case <-req.Ctx.Done():
+		req.ResultCh <- RangeResponse{Error: req.Ctx.Err()}
+	case <-m.ctx.Done():
+		req.ResultCh <- RangeResponse{Error: m.ctx.Err()}
+	}
+}
+
+// Close shuts down the multiplexer and releases all resources.
+func (m *RangeQueryMultiplexer) Close() {
+	m.cancel()
+	// Close all worker input channels
+	for _, worker := range m.workers {
+		close(worker.inputCh)
+	}
+	// Wait for workers to finish
+	m.wg.Wait()
+}
+
+// run is the main loop for a rangeWorker.
+func (w *rangeWorker) run() {
+	defer w.multiplexer.wg.Done()
+
+	// Acquire a dedicated connection for this worker
+	conn, err := w.multiplexer.pool.Acquire(w.ctx)
+	if err != nil {
+		// If we can't acquire a connection, we can't process queries.
+		// Drain any incoming requests with errors.
+		for req := range w.inputCh {
+			req.ResultCh <- RangeResponse{Error: err}
+		}
+		return
+	}
+	w.conn = conn
+	defer w.conn.Release()
+
+	timer := time.NewTimer(w.maxBatchWait)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-w.ctx.Done():
+			// Context cancelled, execute pending batch and exit
+			if len(w.batch) > 0 {
+				w.executeBatch()
+			}
+			return
+
+		case <-timer.C:
+			// Timer expired, flush pending batch if any
+			if len(w.batch) > 0 {
+				w.executeBatch()
+			}
+			timer.Reset(w.maxBatchWait)
+
+		case req, ok := <-w.inputCh:
+			if !ok {
+				// Channel closed, execute pending batch and exit
+				if len(w.batch) > 0 {
+					w.executeBatch()
+				}
+				return
+			}
+
+			// Check if request context is already cancelled
+			select {
+			case <-req.Ctx.Done():
+				req.ResultCh <- RangeResponse{Error: req.Ctx.Err()}
+				continue
+			default:
+			}
+
+			// Add to batch
+			w.batch = append(w.batch, req)
+
+			// Flush if batch is full
+			if len(w.batch) >= w.maxBatchSize {
+				w.executeBatch()
+				// Reset timer after executing batch
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(w.maxBatchWait)
+			}
+		}
+	}
+}
+
+// executeBatch executes all pending queries in the batch using a single pgx.Batch.
+func (w *rangeWorker) executeBatch() {
+	if len(w.batch) == 0 {
+		return
+	}
+
+	// Swap out batch for processing
+	requests := w.batch
+	w.batch = make([]*RangeRequest, 0, w.maxBatchSize)
+
+	// Filter out already-cancelled requests
+	activeRequests := make([]*RangeRequest, 0, len(requests))
+	for _, req := range requests {
+		select {
+		case <-req.Ctx.Done():
+			req.ResultCh <- RangeResponse{Error: req.Ctx.Err()}
+		default:
+			activeRequests = append(activeRequests, req)
+		}
+	}
+
+	if len(activeRequests) == 0 {
+		return
+	}
+
+	// Build pgx.Batch
+	batch := &pgx.Batch{}
+	for _, req := range activeRequests {
+		if len(req.EndKey) == 0 {
+			// Unbounded range (WithFromKey)
+			if req.Limit > 0 {
+				batch.Queue(`
+					SELECT key, event_id, revision FROM kv_latest
+					WHERE key >= $1
+					ORDER BY key LIMIT $2
+				`, req.StartKey, req.Limit)
+			} else {
+				batch.Queue(`
+					SELECT key, event_id, revision FROM kv_latest
+					WHERE key >= $1
+					ORDER BY key
+				`, req.StartKey)
+			}
+		} else if req.Limit > 0 {
+			batch.Queue(`
+				SELECT key, event_id, revision FROM kv_latest
+				WHERE key >= $1 AND key < $2
+				ORDER BY key LIMIT $3
+			`, req.StartKey, req.EndKey, req.Limit)
+		} else {
+			batch.Queue(`
+				SELECT key, event_id, revision FROM kv_latest
+				WHERE key >= $1 AND key < $2
+				ORDER BY key
+			`, req.StartKey, req.EndKey)
+		}
+	}
+
+	// Execute batch - single round-trip
+	results := w.conn.Conn().SendBatch(w.ctx, batch)
+
+	// Track if we need to reconnect after this batch
+	var needsReconnect bool
+
+	// Distribute results to callers (results come back in Queue() order)
+	for _, req := range activeRequests {
+		// Check context before reading results
+		select {
+		case <-req.Ctx.Done():
+			req.ResultCh <- RangeResponse{Error: req.Ctx.Err()}
+			// Still need to consume the result to maintain ordering
+			rows, _ := results.Query()
+			if rows != nil {
+				rows.Close()
+			}
+			continue
+		default:
+		}
+
+		rows, err := results.Query()
+		if err != nil {
+			if isConnectionError(err) {
+				needsReconnect = true
+			}
+			req.ResultCh <- RangeResponse{Error: err}
+			continue
+		}
+
+		entries, err := scanLatestEntriesFromRows(rows)
+		rows.Close()
+
+		if err != nil && isConnectionError(err) {
+			needsReconnect = true
+		}
+
+		req.ResultCh <- RangeResponse{Entries: entries, Error: err}
+	}
+
+	// Close the batch results
+	if err := results.Close(); err != nil {
+		if isConnectionError(err) {
+			needsReconnect = true
+		}
+	}
+
+	// Reconnect if we detected connection errors, so next batch can succeed
+	if needsReconnect {
+		w.reconnect()
+	}
+}
+
+// scanLatestEntriesFromRows scans pgx.Rows into a slice of LatestEntry.
+func scanLatestEntriesFromRows(rows pgx.Rows) ([]LatestEntry, error) {
+	entries := make([]LatestEntry, 0, 100)
+	for rows.Next() {
+		var entry LatestEntry
+		if err := rows.Scan(&entry.Key, &entry.EventID, &entry.Revision); err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// isConnectionError checks if an error indicates a dead or broken connection
+// that requires reconnection.
+func isConnectionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	errStr := err.Error()
+	return strings.Contains(errStr, "conn closed") ||
+		strings.Contains(errStr, "connection reset") ||
+		strings.Contains(errStr, "broken pipe") ||
+		strings.Contains(errStr, "connection refused") ||
+		strings.Contains(errStr, "no connection to the server")
+}
+
+// reconnect releases the current connection and acquires a new one from the pool.
+// Returns true if reconnection was successful, false otherwise.
+func (w *rangeWorker) reconnect() bool {
+	if w.conn != nil {
+		w.conn.Release()
+		w.conn = nil
+	}
+
+	conn, err := w.multiplexer.pool.Acquire(w.ctx)
+	if err != nil {
+		// Failed to reconnect - will try again on next batch
+		return false
+	}
+	w.conn = conn
+	return true
+}

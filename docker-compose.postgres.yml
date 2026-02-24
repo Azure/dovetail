@@ -1,0 +1,22 @@
+version: '3.8'
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: dovetail
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    command: >
+      postgres
+      -c max_connections=200
+      -c shared_buffers=8GB
+      -c wal_buffers=16MB
+      -c max_wal_size=8GB
+      -c checkpoint_completion_target=0.9
+      -c effective_io_concurrency=64
+
+volumes:
+  postgres-data:
