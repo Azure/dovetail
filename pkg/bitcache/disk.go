@@ -1,0 +1,586 @@
+package bitcache
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/binary"
+	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/cockroachdb/pebble"
+)
+
+// DiskCache provides a persistent key-value store backed by Pebble (CockroachDB's LSM store).
+//
+// Design highlights:
+//   - Uses Pebble's LSM-tree storage for efficient compaction and range operations
+//   - Revision-based compaction: Compact(N) efficiently deletes all keys < N using range tombstones
+//   - No manual tuning required: Pebble handles compaction automatically
+//   - Efficient batch operations: BatchSet and BatchGet for bulk operations
+//   - Background disk limit enforcement: Monitors and enforces disk usage limits
+//
+// The structure implements the Cache interface (see cache.go) and is intended
+// for workloads where efficient range operations and automatic compaction are required.
+type DiskCache[V any] struct {
+	db         *pebble.DB
+	blockCache *pebble.Cache
+	dir        string
+
+	// Marshaling
+	marshaler Marshaler[V]
+
+	// Stats (atomic counters)
+	keyCount atomic.Int64
+	reads    atomic.Int64
+	writes   atomic.Int64
+	deletes  atomic.Int64
+
+	// State
+	closed atomic.Bool
+
+	// Configuration
+	maxDiskUsage      int64
+	diskCheckInterval time.Duration
+
+	// Buffer pool for marshaling
+	marshalBufPool *BufferPool
+
+	// Background disk limit enforcement
+	enforceLimitsDone chan struct{}
+	enforceLimitsWg   sync.WaitGroup
+}
+
+// DiskCacheConfig holds configuration options for DiskCache
+type DiskCacheConfig struct {
+	// MaxDiskUsage is the maximum total disk usage in bytes
+	// If 0, defaults to 8GB
+	MaxDiskUsage int64
+
+	// DiskCheckInterval is how often to check disk usage for limit enforcement
+	// If 0, defaults to 1 minute
+	DiskCheckInterval time.Duration
+
+	// MemTableSize is the size of Pebble's memtable in bytes
+	// If 0, defaults to 4MB
+	MemTableSize int
+
+	// L0CompactionThreshold is the number of L0 files that triggers compaction
+	// If 0, defaults to 4
+	L0CompactionThreshold int
+
+	// CacheSize is the size of Pebble's block cache in bytes
+	// A larger cache reduces disk I/O and lock contention on cache shards
+	// If 0, defaults to 256MB
+	CacheSize int64
+}
+
+// NewDiskCache creates a new Pebble-based cache in the specified directory with a marshaler
+func NewDiskCache[V any](dir string, marshaler Marshaler[V]) (*DiskCache[V], error) {
+	return NewDiskCacheWithConfig(dir, DiskCacheConfig{}, marshaler)
+}
+
+// NewDiskCacheWithConfig creates a new Pebble-based cache with custom configuration and marshaler
+func NewDiskCacheWithConfig[V any](dir string, config DiskCacheConfig, marshaler Marshaler[V]) (*DiskCache[V], error) {
+	// Apply defaults
+	if config.MaxDiskUsage <= 0 {
+		config.MaxDiskUsage = 8 * 1024 * 1024 * 1024 // 8GB
+	}
+	if config.DiskCheckInterval <= 0 {
+		config.DiskCheckInterval = 1 * time.Minute
+	}
+	if config.MemTableSize <= 0 {
+		config.MemTableSize = 4 << 20 // 4MB
+	}
+	if config.L0CompactionThreshold <= 0 {
+		config.L0CompactionThreshold = 4
+	}
+	if config.CacheSize <= 0 {
+		config.CacheSize = 1024 * 1024 * 1024 // 1GB - larger cache reduces lock contention
+	}
+
+	// Create block cache to reduce disk I/O and lock contention
+	// Pebble shards the cache across 4*NumCPU shards; larger cache means
+	// more blocks stay cached and fewer Set() calls contend on shard mutexes
+	blockCache := pebble.NewCache(config.CacheSize)
+
+	// Configure Pebble options optimized for cache workload (no durability needed)
+	opts := &pebble.Options{
+		Cache:                 blockCache,
+		MaxOpenFiles:          500,
+		MemTableSize:          uint64(config.MemTableSize),
+		L0CompactionThreshold: config.L0CompactionThreshold,
+		L0StopWritesThreshold: config.L0CompactionThreshold * 3,
+		Levels: []pebble.LevelOptions{
+			{TargetFileSize: 64 << 20}, // 64MB
+		},
+		DisableWAL: true,
+		// All writes use pebble.NoSync so WAL is never fsync'd.
+		// Data survives clean shutdown but may be lost on crash - acceptable for cache.
+	}
+
+	db, err := pebble.Open(dir, opts)
+	if err != nil {
+		blockCache.Unref()
+		return nil, fmt.Errorf("failed to open pebble db: %w", err)
+	}
+
+	cache := &DiskCache[V]{
+		db:                db,
+		blockCache:        blockCache,
+		dir:               dir,
+		marshaler:         marshaler,
+		maxDiskUsage:      config.MaxDiskUsage,
+		diskCheckInterval: config.DiskCheckInterval,
+		marshalBufPool:    NewBufferPool(4096), // 4KB initial size for marshal buffers
+		enforceLimitsDone: make(chan struct{}),
+	}
+
+	// Skip counting keys at startup - it's expensive and not critical for a cache.
+	// Key count is approximate and only used for stats reporting.
+
+	// Start background disk limit enforcement
+	cache.enforceLimitsWg.Add(1)
+	go cache.enforceDiskLimitsLoop()
+
+	return cache, nil
+}
+
+// encodeKey converts an int64 key to big-endian bytes for lexicographic ordering
+func encodeKey(key int64) []byte {
+	buf := make([]byte, 8)
+	binary.BigEndian.PutUint64(buf, uint64(key))
+	return buf
+}
+
+// decodeKey converts big-endian bytes back to int64
+func decodeKey(b []byte) int64 {
+	return int64(binary.BigEndian.Uint64(b))
+}
+
+// keyIndex pairs an original index with a key for sorted batch operations
+type keyIndex struct {
+	idx int
+	key int64
+}
+
+// Get retrieves the value for the given key
+func (c *DiskCache[V]) Get(key int64) (V, error) {
+	var zero V
+	if c.closed.Load() {
+		return zero, ErrCacheClosed
+	}
+
+	pebbleKey := encodeKey(key)
+	data, closer, err := c.db.Get(pebbleKey)
+	if err == pebble.ErrNotFound {
+		return zero, ErrKeyNotFound
+	}
+	if err != nil {
+		return zero, fmt.Errorf("get: %w", err)
+	}
+	defer closer.Close()
+
+	var value V
+	if err := c.marshaler.Unmarshal(data, &value); err != nil {
+		return zero, fmt.Errorf("unmarshal: %w", err)
+	}
+
+	c.reads.Add(1)
+	return value, nil
+}
+
+// GetInto retrieves the value for the given key into the provided target
+// This allows the caller to reuse/pool V objects to avoid allocations
+func (c *DiskCache[V]) GetInto(key int64, target *V) error {
+	if c.closed.Load() {
+		return ErrCacheClosed
+	}
+
+	pebbleKey := encodeKey(key)
+	data, closer, err := c.db.Get(pebbleKey)
+	if err == pebble.ErrNotFound {
+		return ErrKeyNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("get: %w", err)
+	}
+	defer closer.Close()
+
+	if err := c.marshaler.Unmarshal(data, target); err != nil {
+		return fmt.Errorf("unmarshal: %w", err)
+	}
+
+	c.reads.Add(1)
+	return nil
+}
+
+// Set stores a key-value pair in the cache
+func (c *DiskCache[V]) Set(key int64, value V) error {
+	if c.closed.Load() {
+		return ErrCacheClosed
+	}
+
+	pebbleKey := encodeKey(key)
+
+	// Get buffer from pool
+	buf := c.marshalBufPool.Get()
+	defer c.marshalBufPool.Put(buf)
+
+	// Marshal value
+	data, err := c.marshaler.Marshal(value, buf)
+	if err != nil {
+		return fmt.Errorf("marshal: %w", err)
+	}
+
+	// Write to Pebble (NoSync for performance - data is durable after Sync() call)
+	if err := c.db.Set(pebbleKey, data, pebble.NoSync); err != nil {
+		return fmt.Errorf("set: %w", err)
+	}
+
+	c.writes.Add(1)
+	c.keyCount.Add(1)
+	return nil
+}
+
+// BatchSet performs bulk inserts for maximum performance
+func (c *DiskCache[V]) BatchSet(entries []struct {
+	Key   int64
+	Value V
+}) error {
+	if c.closed.Load() {
+		return ErrCacheClosed
+	}
+
+	if len(entries) == 0 {
+		return nil
+	}
+
+	batch := c.db.NewBatch()
+	defer batch.Close()
+
+	for _, entry := range entries {
+		pebbleKey := encodeKey(entry.Key)
+
+		// Get buffer from pool for each entry
+		buf := c.marshalBufPool.Get()
+
+		// Marshal value
+		data, err := c.marshaler.Marshal(entry.Value, buf)
+		if err != nil {
+			c.marshalBufPool.Put(buf)
+			return fmt.Errorf("marshal: %w", err)
+		}
+
+		// Add to batch
+		if err := batch.Set(pebbleKey, data, nil); err != nil {
+			c.marshalBufPool.Put(buf)
+			return fmt.Errorf("batch set: %w", err)
+		}
+
+		c.marshalBufPool.Put(buf)
+	}
+
+	// Commit batch
+	if err := batch.Commit(pebble.NoSync); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+
+	c.writes.Add(int64(len(entries)))
+	c.keyCount.Add(int64(len(entries)))
+	return nil
+}
+
+// BatchSetWithBuffer performs bulk inserts using a caller-provided buffer.
+// This eliminates sync.Pool contention by allowing each flush worker to maintain
+// its own reusable buffer. The returned buffer may be larger than the input if
+// it needed to grow - callers should use the returned buffer for subsequent calls.
+func (c *DiskCache[V]) BatchSetWithBuffer(entries []struct {
+	Key   int64
+	Value V
+}, buf []byte) ([]byte, error) {
+	if c.closed.Load() {
+		return buf, ErrCacheClosed
+	}
+
+	if len(entries) == 0 {
+		return buf, nil
+	}
+
+	batch := c.db.NewBatch()
+	defer batch.Close()
+
+	// Reset buffer length but keep capacity
+	buf = buf[:0]
+
+	for _, entry := range entries {
+		pebbleKey := encodeKey(entry.Key)
+
+		dataStart := len(buf)
+
+		// Ensure capacity for marshaled data
+		neededSize := c.marshaler.MarshalSize(entry.Value)
+		if neededSize > 0 && cap(buf)-len(buf) < neededSize {
+			newCap := len(buf) + neededSize
+			if newCap < cap(buf)*2 {
+				newCap = cap(buf) * 2
+			}
+			newBuf := make([]byte, len(buf), newCap)
+			copy(newBuf, buf)
+			buf = newBuf
+		}
+
+		// Marshal value
+		data, err := c.marshaler.Marshal(entry.Value, buf[len(buf):cap(buf)])
+		if err != nil {
+			return buf, fmt.Errorf("marshal: %w", err)
+		}
+
+		// Check if marshaler used our buffer or allocated a new one
+		if len(data) > 0 && cap(data) == cap(buf[dataStart:cap(buf)]) {
+			// Data is within our buffer, extend
+			buf = buf[:dataStart+len(data)]
+		} else {
+			// Marshaler returned a new slice, append
+			buf = append(buf, data...)
+		}
+
+		// Add to batch using the data from our buffer
+		if err := batch.Set(pebbleKey, buf[dataStart:len(buf)], nil); err != nil {
+			return buf, fmt.Errorf("batch set: %w", err)
+		}
+	}
+
+	// Commit batch
+	if err := batch.Commit(pebble.NoSync); err != nil {
+		return buf, fmt.Errorf("commit: %w", err)
+	}
+
+	c.writes.Add(int64(len(entries)))
+	c.keyCount.Add(int64(len(entries)))
+	return buf, nil
+}
+
+// BatchGet retrieves multiple values efficiently for prefetching.
+// Keys are sorted and looked up via a single iterator using SeekGE,
+// exploiting LSM-tree locality for better performance.
+// Results are returned in the original key order.
+func (c *DiskCache[V]) BatchGet(keys []int64) ([]V, []error) {
+	values := make([]V, len(keys))
+	errs := make([]error, len(keys))
+
+	if c.closed.Load() {
+		for i := range errs {
+			errs[i] = ErrCacheClosed
+		}
+		return values, errs
+	}
+
+	if len(keys) == 0 {
+		return values, errs
+	}
+
+	// Build sorted index
+	sorted := make([]keyIndex, len(keys))
+	for i, key := range keys {
+		sorted[i] = keyIndex{idx: i, key: key}
+	}
+	slices.SortFunc(sorted, func(a, b keyIndex) int {
+		return cmp.Compare(a.key, b.key)
+	})
+
+	// Single iterator, seek to each key in order
+	iter, err := c.db.NewIter(nil)
+	if err != nil {
+		for i := range errs {
+			errs[i] = fmt.Errorf("create iterator: %w", err)
+		}
+		return values, errs
+	}
+	defer iter.Close()
+
+	for _, ki := range sorted {
+		pebbleKey := encodeKey(ki.key)
+
+		if !iter.SeekGE(pebbleKey) {
+			errs[ki.idx] = ErrKeyNotFound
+			continue
+		}
+
+		// Check exact match (SeekGE returns >= key)
+		if !bytes.Equal(iter.Key(), pebbleKey) {
+			errs[ki.idx] = ErrKeyNotFound
+			continue
+		}
+
+		if err := c.marshaler.Unmarshal(iter.Value(), &values[ki.idx]); err != nil {
+			errs[ki.idx] = fmt.Errorf("unmarshal: %w", err)
+		}
+	}
+
+	c.reads.Add(int64(len(keys)))
+	return values, errs
+}
+
+// Has checks if a key exists in the cache
+func (c *DiskCache[V]) Has(key int64) bool {
+	if c.closed.Load() {
+		return false
+	}
+
+	pebbleKey := encodeKey(key)
+	_, closer, err := c.db.Get(pebbleKey)
+	if err != nil {
+		return false
+	}
+	closer.Close()
+	return true
+}
+
+// Stats returns cache statistics
+func (c *DiskCache[V]) Stats() Stats {
+	metrics := c.db.Metrics()
+
+	return Stats{
+		Keys:      c.keyCount.Load(),
+		DataSize:  int64(metrics.DiskSpaceUsage()),
+		IndexSize: 0, // Pebble manages internally
+		Reads:     c.reads.Load(),
+		Writes:    c.writes.Load(),
+		Deletes:   c.deletes.Load(),
+		Segments:  metrics.Total().NumFiles,
+	}
+}
+
+// Compact removes all keys less than the given revision using an efficient range delete.
+// This is O(1) - Pebble writes a single range tombstone and actual deletion happens
+// lazily during LSM compaction.
+func (c *DiskCache[V]) Compact(revision int64) error {
+	if c.closed.Load() {
+		return ErrCacheClosed
+	}
+
+	if revision <= 0 {
+		return nil // Nothing to compact
+	}
+
+	// DeleteRange is O(1) - just writes a tombstone
+	startKey := encodeKey(0)
+	endKey := encodeKey(revision)
+
+	// Use NoSync since this is a cache - no durability needed
+	if err := c.db.DeleteRange(startKey, endKey, pebble.NoSync); err != nil {
+		return fmt.Errorf("delete range: %w", err)
+	}
+
+	c.deletes.Add(1)
+	return nil
+}
+
+// Sync forces a sync of any pending writes to disk
+func (c *DiskCache[V]) Sync() error {
+	if c.closed.Load() {
+		return ErrCacheClosed
+	}
+
+	// Flush memtable to disk
+	_, err := c.db.AsyncFlush()
+	if err != nil {
+		return fmt.Errorf("flush: %w", err)
+	}
+
+	return nil
+}
+
+// Close closes the cache and flushes any pending writes
+func (c *DiskCache[V]) Close() error {
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil // Already closed
+	}
+
+	// Stop background disk limit enforcement
+	close(c.enforceLimitsDone)
+	c.enforceLimitsWg.Wait()
+
+	if err := c.db.Flush(); err != nil {
+		return fmt.Errorf("flush: %w", err)
+	}
+
+	// Close Pebble
+	if err := c.db.Close(); err != nil {
+		return fmt.Errorf("close pebble: %w", err)
+	}
+
+	// Release block cache reference after DB is closed
+	if c.blockCache != nil {
+		c.blockCache.Unref()
+	}
+
+	return nil
+}
+
+// enforceDiskLimitsLoop periodically checks disk usage and enforces limits
+func (c *DiskCache[V]) enforceDiskLimitsLoop() {
+	defer c.enforceLimitsWg.Done()
+
+	ticker := time.NewTicker(c.diskCheckInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-c.enforceLimitsDone:
+			return
+		case <-ticker.C:
+			c.enforceDiskLimits()
+		}
+	}
+}
+
+// enforceDiskLimits removes oldest keys when total disk usage exceeds maxDiskUsage
+func (c *DiskCache[V]) enforceDiskLimits() {
+	if c.maxDiskUsage <= 0 {
+		return
+	}
+
+	metrics := c.db.Metrics()
+	usage := int64(metrics.DiskSpaceUsage())
+
+	if usage <= c.maxDiskUsage {
+		return // Under limit
+	}
+
+	// Target 80% of max to avoid frequent compactions
+	targetUsage := int64(float64(c.maxDiskUsage) * 0.8)
+	bytesToFree := usage - targetUsage
+
+	if bytesToFree <= 0 {
+		return
+	}
+
+	// Find the key to delete up to by iterating from the start
+	iter, err := c.db.NewIter(nil)
+	if err != nil {
+		return
+	}
+	defer iter.Close()
+
+	var bytesScanned int64
+	var cutoffKey int64 = -1
+
+	for iter.First(); iter.Valid(); iter.Next() {
+		key := decodeKey(iter.Key())
+		valueLen := int64(len(iter.Value()))
+		bytesScanned += 8 + valueLen // Rough estimate
+
+		if bytesScanned >= bytesToFree {
+			cutoffKey = key + 1
+			break
+		}
+	}
+
+	if cutoffKey > 0 {
+		c.Compact(cutoffKey)
+	}
+}

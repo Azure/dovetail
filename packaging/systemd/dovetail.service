@@ -1,0 +1,30 @@
+[Unit]
+Description=Dovetail etcd-compatible server backed by PostgreSQL
+Documentation=https://github.com/OWNER/dovetail
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dovetail
+Group=dovetail
+
+# Edit the flags below to configure dovetail for your environment
+ExecStart=/usr/bin/dovetail \
+    --namespace=default \
+    --postgres-dsn=postgres://dovetail:password@localhost:5432/dovetail?sslmode=disable \
+    --cache-dir=/var/lib/dovetail/cache
+
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+# Security hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/dovetail
+
+[Install]
+WantedBy=multi-user.target

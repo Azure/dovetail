@@ -1,0 +1,52 @@
+services:
+  postgres:
+    image: postgres:15
+    container_name: dovetail-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=dovetail
+    command: >
+      postgres
+      -c max_connections=500
+      -c shared_buffers=256MB
+      -c work_mem=16MB
+      -c wal_buffers=16MB
+      -c synchronous_commit=off
+      -c checkpoint_completion_target=0.9
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  dovetail:
+    build: .
+    container_name: dovetail-server
+    ports:
+      - "3379:3379"
+    environment:
+      - LOG_LEVEL=INFO
+      # Serialization options for debugging (0 = use defaults, 1 = serialize)
+      - DOVETAIL_WRITE_EXECUTORS=0
+      - DOVETAIL_READ_WORKERS=0
+      - DOVETAIL_RANGE_MULTIPLEXER_WORKERS=0
+    command:
+      - --port=3379
+      - --backend=postgres
+      - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
+      - --namespace=dovetail
+      - --cache-memory-size=4294967296
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres-data:

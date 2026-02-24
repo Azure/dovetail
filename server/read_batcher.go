@@ -1,0 +1,396 @@
+package server
+
+import (
+	"context"
+	"os"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/backend/postgres"
+	"github.com/Azure/dovetail/pkg/logger"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	readBatcherMaxBatchSize   = 500 // Queries per batch (increased for higher throughput)
+	readBatcherMaxBatchWaitMs = 5   // Max ms to wait before flush
+)
+
+// getReadBatcherNumWorkers returns the number of read batcher workers.
+// Configurable via DOVETAIL_READ_WORKERS environment variable.
+// Default is 4. Set to 1 to serialize reads for debugging.
+func getReadBatcherNumWorkers() int {
+	if v := os.Getenv("DOVETAIL_READ_WORKERS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 {
+			return n
+		}
+	}
+	return 4 // default
+}
+
+// RangeQuery represents a range query request
+type RangeQuery struct {
+	StartKey []byte
+	EndKey   []byte
+	Limit    int
+}
+
+// RangeResult holds the result of a range query
+type RangeResult struct {
+	Entries []backend.LatestEntry
+	Error   error
+}
+
+// QueuedRangeQuery wraps a range query with its context and result channel
+type QueuedRangeQuery struct {
+	Ctx      context.Context
+	Query    RangeQuery
+	ResultCh chan RangeResult
+}
+
+// ReadBatcher batches multiple Range queries together for efficient execution.
+// It follows the same pattern as CommandQueue for write batching.
+type ReadBatcher struct {
+	readPool    *pgxpool.Pool
+	multiplexer *postgres.RangeQueryMultiplexer // Optional multiplexer for reduced connection overhead
+	workers     []*ReadBatchWorker
+	nextWorker  uint64
+
+	maxBatchSize   int
+	maxBatchWaitMs int
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// ReadBatchWorker represents one independent worker with its own batch
+type ReadBatchWorker struct {
+	id      int
+	batcher *ReadBatcher
+	inputCh chan *QueuedRangeQuery
+	batch   []*QueuedRangeQuery
+	batchMu sync.Mutex
+	ctx     context.Context
+}
+
+// NewReadBatcher creates a new ReadBatcher
+func NewReadBatcher(readPool *pgxpool.Pool) *ReadBatcher {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	rb := &ReadBatcher{
+		readPool:       readPool,
+		maxBatchSize:   readBatcherMaxBatchSize,
+		maxBatchWaitMs: readBatcherMaxBatchWaitMs,
+		ctx:            ctx,
+		cancel:         cancel,
+		nextWorker:     0,
+	}
+
+	// Create independent workers
+	numWorkers := getReadBatcherNumWorkers()
+	rb.workers = make([]*ReadBatchWorker, numWorkers)
+
+	logger.Info("ReadBatcher initialized",
+		"workers", numWorkers,
+		"maxBatchSize", rb.maxBatchSize,
+		"maxBatchWaitMs", rb.maxBatchWaitMs)
+
+	for i := 0; i < numWorkers; i++ {
+		worker := &ReadBatchWorker{
+			id:      i,
+			batcher: rb,
+			inputCh: make(chan *QueuedRangeQuery, rb.maxBatchSize),
+			ctx:     ctx,
+			batch:   make([]*QueuedRangeQuery, 0, rb.maxBatchSize),
+		}
+		rb.workers[i] = worker
+	}
+
+	// Start all workers
+	for _, worker := range rb.workers {
+		rb.wg.Add(1)
+		go worker.run()
+	}
+
+	return rb
+}
+
+// Close shuts down the ReadBatcher
+func (rb *ReadBatcher) Close() {
+	rb.cancel()
+	// Close all worker input channels
+	for _, worker := range rb.workers {
+		close(worker.inputCh)
+	}
+	// Wait for all workers to finish
+	rb.wg.Wait()
+}
+
+// SetMultiplexer sets the range query multiplexer for reduced connection overhead.
+// When set, queries are routed through the multiplexer's dedicated connections
+// instead of acquiring connections from the pool for each batch.
+func (rb *ReadBatcher) SetMultiplexer(m *postgres.RangeQueryMultiplexer) {
+	rb.multiplexer = m
+}
+
+// Submit queues a Range query for batched execution and waits for the result
+func (rb *ReadBatcher) Submit(ctx context.Context, query RangeQuery) ([]backend.LatestEntry, error) {
+	resultCh := make(chan RangeResult, 1)
+
+	queuedQuery := &QueuedRangeQuery{
+		Ctx:      ctx,
+		Query:    query,
+		ResultCh: resultCh,
+	}
+
+	// Round-robin to workers
+	workerIdx := atomic.AddUint64(&rb.nextWorker, 1) % uint64(len(rb.workers))
+
+	select {
+	case rb.workers[workerIdx].inputCh <- queuedQuery:
+		// Query queued successfully
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-rb.ctx.Done():
+		return nil, rb.ctx.Err()
+	}
+
+	// Wait for result
+	select {
+	case result := <-resultCh:
+		return result.Entries, result.Error
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-rb.ctx.Done():
+		return nil, rb.ctx.Err()
+	}
+}
+
+// run is the main loop for a ReadBatchWorker
+func (w *ReadBatchWorker) run() {
+	defer w.batcher.wg.Done()
+
+	// Create timer for batch flushing
+	flushInterval := time.Duration(w.batcher.maxBatchWaitMs) * time.Millisecond
+	timer := time.NewTimer(flushInterval)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-w.ctx.Done():
+			// Context cancelled, execute any pending batch
+			w.batchMu.Lock()
+			hasBatch := len(w.batch) > 0
+			w.batchMu.Unlock()
+			if hasBatch {
+				w.executeBatch()
+			}
+			return
+
+		case <-timer.C:
+			// Timer expired, flush pending batch if any
+			w.batchMu.Lock()
+			hasBatch := len(w.batch) > 0
+			w.batchMu.Unlock()
+
+			if hasBatch {
+				w.executeBatch()
+			}
+
+			// Reset timer for next batch
+			timer.Reset(flushInterval)
+
+		case query, ok := <-w.inputCh:
+			if !ok {
+				// Channel closed, execute any pending batch and exit
+				w.batchMu.Lock()
+				hasBatch := len(w.batch) > 0
+				w.batchMu.Unlock()
+				if hasBatch {
+					w.executeBatch()
+				}
+				return
+			}
+
+			// Add to current batch
+			w.batchMu.Lock()
+			w.batch = append(w.batch, query)
+			shouldExecute := len(w.batch) >= w.batcher.maxBatchSize
+			w.batchMu.Unlock()
+
+			if shouldExecute {
+				w.executeBatch()
+				// Reset timer after executing batch
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(flushInterval)
+			}
+		}
+	}
+}
+
+// executeBatch executes the current batch of queries
+func (w *ReadBatchWorker) executeBatch() {
+	w.batchMu.Lock()
+	batchToExecute := w.batch
+	// Create new batch for next queries
+	w.batch = make([]*QueuedRangeQuery, 0, w.batcher.maxBatchSize)
+	w.batchMu.Unlock()
+
+	if len(batchToExecute) == 0 {
+		return
+	}
+
+	// Use multiplexer if available - routes queries through dedicated connections
+	// with better connection pooling and statement cache hit rates
+	if w.batcher.multiplexer != nil {
+		w.executeBatchViaMultiplexer(batchToExecute)
+		return
+	}
+
+	// Fallback: acquire connection from pool for this batch
+	w.executeBatchDirect(batchToExecute)
+}
+
+// executeBatchViaMultiplexer routes queries through the multiplexer's dedicated connections.
+// This avoids per-batch connection acquisition overhead and improves statement cache hits.
+func (w *ReadBatchWorker) executeBatchViaMultiplexer(batchToExecute []*QueuedRangeQuery) {
+	// Create result channels for collecting multiplexer responses
+	type pendingQuery struct {
+		query    *QueuedRangeQuery
+		resultCh chan postgres.RangeResponse
+	}
+	pending := make([]pendingQuery, len(batchToExecute))
+
+	// Submit all queries to the multiplexer
+	for i, q := range batchToExecute {
+		resultCh := make(chan postgres.RangeResponse, 1)
+		pending[i] = pendingQuery{
+			query:    q,
+			resultCh: resultCh,
+		}
+
+		w.batcher.multiplexer.Submit(&postgres.RangeRequest{
+			StartKey: q.Query.StartKey,
+			EndKey:   q.Query.EndKey,
+			Limit:    q.Query.Limit,
+			Ctx:      q.Ctx,
+			ResultCh: resultCh,
+		})
+	}
+
+	// Collect results and forward to original callers
+	for _, p := range pending {
+		select {
+		case resp := <-p.resultCh:
+			p.query.ResultCh <- RangeResult{
+				Entries: resp.Entries,
+				Error:   resp.Error,
+			}
+		case <-p.query.Ctx.Done():
+			p.query.ResultCh <- RangeResult{Error: p.query.Ctx.Err()}
+		case <-w.ctx.Done():
+			p.query.ResultCh <- RangeResult{Error: w.ctx.Err()}
+		}
+	}
+}
+
+// executeBatchDirect executes queries by acquiring a connection from the pool.
+// This is the fallback path when no multiplexer is configured.
+func (w *ReadBatchWorker) executeBatchDirect(batchToExecute []*QueuedRangeQuery) {
+	// Check if pool is available (nil pool used in unit tests)
+	if w.batcher.readPool == nil {
+		for _, q := range batchToExecute {
+			q.ResultCh <- RangeResult{Error: context.Canceled}
+		}
+		return
+	}
+
+	// Get ONE connection for the entire batch
+	conn, err := w.batcher.readPool.Acquire(w.ctx)
+	if err != nil {
+		// Send error to all callers
+		for _, q := range batchToExecute {
+			q.ResultCh <- RangeResult{Error: err}
+		}
+		return
+	}
+	defer conn.Release()
+
+	// Queue all queries into pgx.Batch
+	batch := &pgx.Batch{}
+	for _, q := range batchToExecute {
+		if len(q.Query.EndKey) == 0 {
+			// Unbounded range (WithFromKey)
+			if q.Query.Limit > 0 {
+				batch.Queue(`
+					SELECT key, event_id, revision FROM kv_latest
+					WHERE key >= $1
+					ORDER BY key LIMIT $2
+				`, q.Query.StartKey, q.Query.Limit)
+			} else {
+				batch.Queue(`
+					SELECT key, event_id, revision FROM kv_latest
+					WHERE key >= $1
+					ORDER BY key
+				`, q.Query.StartKey)
+			}
+		} else if q.Query.Limit > 0 {
+			batch.Queue(`
+				SELECT key, event_id, revision FROM kv_latest
+				WHERE key >= $1 AND key < $2
+				ORDER BY key LIMIT $3
+			`, q.Query.StartKey, q.Query.EndKey, q.Query.Limit)
+		} else {
+			batch.Queue(`
+				SELECT key, event_id, revision FROM kv_latest
+				WHERE key >= $1 AND key < $2
+				ORDER BY key
+			`, q.Query.StartKey, q.Query.EndKey)
+		}
+	}
+
+	// Single round-trip to PostgreSQL
+	results := conn.Conn().SendBatch(w.ctx, batch)
+	defer results.Close()
+
+	// Distribute results to callers
+	for _, q := range batchToExecute {
+		rows, err := results.Query()
+		if err != nil {
+			q.ResultCh <- RangeResult{Error: err}
+			continue
+		}
+
+		entries, err := scanLatestEntries(rows)
+		rows.Close()
+
+		q.ResultCh <- RangeResult{Entries: entries, Error: err}
+	}
+}
+
+// scanLatestEntries scans rows into a slice of LatestEntry
+func scanLatestEntries(rows pgx.Rows) ([]backend.LatestEntry, error) {
+	entries := make([]backend.LatestEntry, 0, 100)
+	for rows.Next() {
+		var entry backend.LatestEntry
+		if err := rows.Scan(&entry.Key, &entry.EventID, &entry.Revision); err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
