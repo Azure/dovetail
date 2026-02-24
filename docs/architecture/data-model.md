@@ -14,7 +14,7 @@ Stores all key-value events (puts and deletes) as an append-only log. This table
 
 ```sql
 CREATE TABLE kv_events (
-    event_id BIGINT GENERATED ALWAYS AS IDENTITY,
+    event_id BIGINT NOT NULL,
     revision BIGINT NOT NULL,
     key BYTEA NOT NULL,
     value BYTEA,
@@ -23,14 +23,21 @@ CREATE TABLE kv_events (
     create_revision BIGINT NOT NULL DEFAULT 0,
     mod_revision BIGINT NOT NULL DEFAULT 0,
     version BIGINT NOT NULL DEFAULT 1,
+    prev_event_id BIGINT NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (event_id)
 ) PARTITION BY RANGE (event_id);
+
+-- Explicit sequence for event_id generation. Values are assigned via
+-- nextval('kv_events_event_id_seq') in INSERT statements rather than using
+-- GENERATED ALWAYS AS IDENTITY, which has partition routing issues under
+-- PostgreSQL's extended query protocol.
+CREATE SEQUENCE IF NOT EXISTS kv_events_event_id_seq;
 ```
 
 | Column | Description |
 |--------|-------------|
-| `event_id` | Auto-incrementing unique identifier (primary key) |
+| `event_id` | Unique identifier generated via `nextval('kv_events_event_id_seq')` (primary key) |
 | `revision` | Global revision number for ordering |
 | `key` | The key bytes |
 | `value` | The value bytes (NULL for deletes) |
