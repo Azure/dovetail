@@ -62,7 +62,7 @@ nfpms:
   - id: packages
     package_name: dovetail
     vendor: Dovetail
-    homepage: https://github.com/OWNER/dovetail
+    homepage: https://github.com/Azure/dovetail
     maintainer: Dovetail Maintainers
     description: Dovetail etcd-compatible server backed by PostgreSQL
     license: Apache-2.0
@@ -93,7 +93,7 @@ dockers:
     dockerfile: packaging/docker/Dockerfile
     use: buildx
     image_templates:
-      - "ghcr.io/OWNER/dovetail:{{ .Version }}-amd64"
+      - "ghcr.io/Azure/dovetail:{{ .Version }}-amd64"
     build_flag_templates:
       - "--platform=linux/amd64"
       - "--label=org.opencontainers.image.title={{ .ProjectName }}"
@@ -112,7 +112,7 @@ dockers:
     dockerfile: packaging/docker/Dockerfile
     use: buildx
     image_templates:
-      - "ghcr.io/OWNER/dovetail:{{ .Version }}-arm64"
+      - "ghcr.io/Azure/dovetail:{{ .Version }}-arm64"
     build_flag_templates:
       - "--platform=linux/arm64"
       - "--label=org.opencontainers.image.title={{ .ProjectName }}"
@@ -123,15 +123,15 @@ dockers:
       - packaging/docker/ca-certificates.crt
 
 docker_manifests:
-  - name_template: "ghcr.io/OWNER/dovetail:{{ .Version }}"
+  - name_template: "ghcr.io/Azure/dovetail:{{ .Version }}"
     image_templates:
-      - "ghcr.io/OWNER/dovetail:{{ .Version }}-amd64"
-      - "ghcr.io/OWNER/dovetail:{{ .Version }}-arm64"
+      - "ghcr.io/Azure/dovetail:{{ .Version }}-amd64"
+      - "ghcr.io/Azure/dovetail:{{ .Version }}-arm64"
 
-  - name_template: "ghcr.io/OWNER/dovetail:latest"
+  - name_template: "ghcr.io/Azure/dovetail:latest"
     image_templates:
-      - "ghcr.io/OWNER/dovetail:{{ .Version }}-amd64"
-      - "ghcr.io/OWNER/dovetail:{{ .Version }}-arm64"
+      - "ghcr.io/Azure/dovetail:{{ .Version }}-amd64"
+      - "ghcr.io/Azure/dovetail:{{ .Version }}-arm64"
 
 checksum:
   name_template: "checksums.txt"
@@ -151,7 +151,7 @@ changelog:
 
 release:
   github:
-    owner: OWNER
+    owner: Azure
     name: dovetail
   draft: false
   prerelease: auto
