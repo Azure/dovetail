@@ -313,6 +313,19 @@ func (s *Server) Open(ctx context.Context) error {
 	}
 	logger.InfoContext(ctx, "Server opened", "section", "load_leases", "duration", time.Since(loadLeasesStart))
 
+	if err := s.setupBroadcaster(ctx); err != nil {
+		return err
+	}
+	logger.InfoContext(ctx, "Server startup complete", "duration", time.Since(serverOpenStart))
+
+	s.startServers(ctx, grpcL, httpL)
+
+	return nil
+}
+
+// setupBroadcaster initializes the broadcaster, wires commit notification callbacks,
+// configures the watch registry for cluster coordination, and opens the broadcaster.
+func (s *Server) setupBroadcaster(ctx context.Context) error {
 	broadcasterStart := time.Now()
 	broadcaster := NewBroadcasterFn(s.store)
 	s.broadcaster = broadcaster
@@ -347,8 +360,12 @@ func (s *Server) Open(ctx context.Context) error {
 		return err
 	}
 	logger.InfoContext(ctx, "Server opened", "section", "broadcaster", "duration", time.Since(broadcasterStart))
-	logger.InfoContext(ctx, "Server startup complete", "duration", time.Since(serverOpenStart))
+	return nil
+}
 
+// startServers launches the lease expiration worker and starts serving
+// gRPC, HTTP, and cmux listeners in background goroutines.
+func (s *Server) startServers(ctx context.Context, grpcL, httpL net.Listener) {
 	s.wg.Add(1)
 	// Open the lease expiration background goroutine using the same context
 	go s.leaseExpirationWorker(ctx)
@@ -374,7 +391,7 @@ func (s *Server) Open(ctx context.Context) error {
 
 	// Start HTTP server
 	go func() {
-		if err := httpServer.Serve(httpL); err != nil {
+		if err := s.httpServer.Serve(httpL); err != nil {
 			// Only log fatal if the context hasn't been cancelled
 			select {
 			case <-ctx.Done():
@@ -392,7 +409,7 @@ func (s *Server) Open(ctx context.Context) error {
 
 	// Open the multiplexer
 	go func() {
-		if err := mux.Serve(); err != nil {
+		if err := s.mux.Serve(); err != nil {
 			// Only log fatal if the context hasn't been cancelled
 			select {
 			case <-ctx.Done():
@@ -407,8 +424,6 @@ func (s *Server) Open(ctx context.Context) error {
 			}
 		}
 	}()
-
-	return nil
 }
 
 func (s *Server) Close() error {
