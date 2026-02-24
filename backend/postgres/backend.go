@@ -928,518 +928,121 @@ func (t *PipelinedTxn) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.Batc
 
 // GetLatestEvent retrieves the latest event for a key.
 func (t *PipelinedTxn) GetLatestEvent(ctx context.Context, key []byte) (*Event, error) {
-	var event Event
-	err := t.conn.QueryRow(ctx, `
-		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
-		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
-		FROM kv_latest l
-		JOIN kv_events e ON l.event_id = e.event_id
-		WHERE l.key = $1
-	`, key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to get latest event: %w", err)
-	}
-
-	if event.EventType == EventTypeDelete {
-		return nil, nil
-	}
-
-	return &event, nil
+	return getLatestEvent(ctx, t.conn, key)
 }
 
 // BatchGetLatestEvents retrieves the latest events for multiple keys.
 func (t *PipelinedTxn) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map[string]*Event, error) {
-	if len(keys) == 0 {
-		return make(map[string]*Event), nil
-	}
-
-	rows, err := t.conn.Query(ctx, `
-		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
-		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
-		FROM kv_latest l
-		JOIN kv_events e ON l.event_id = e.event_id
-		WHERE l.key = ANY($1::bytea[])
-	`, ByteaArray(keys))
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get latest events: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[string]*Event, len(keys))
-	for rows.Next() {
-		event := &Event{}
-		err := rows.Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-			&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan event row: %w", err)
-		}
-		if event.EventType != EventTypeDelete {
-			result[string(event.Key)] = event
-		}
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get latest events row iteration error: %w", err)
-	}
-
-	return result, nil
+	return batchGetLatestEvents(ctx, t.conn, keys)
 }
 
 // BatchGetLatestEventIDs returns event_ids for keys from kv_latest only.
 func (t *PipelinedTxn) BatchGetLatestEventIDs(ctx context.Context, keys [][]byte) (map[string]int64, error) {
-	if len(keys) == 0 {
-		return make(map[string]int64), nil
-	}
-
-	rows, err := t.conn.Query(ctx, `
-		SELECT key, event_id FROM kv_latest WHERE key = ANY($1::bytea[])
-	`, ByteaArray(keys))
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get latest event IDs: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[string]int64, len(keys))
-	for rows.Next() {
-		var key []byte
-		var eventID int64
-		if err := rows.Scan(&key, &eventID); err != nil {
-			return nil, fmt.Errorf("failed to scan latest event ID row: %w", err)
-		}
-		result[string(key)] = eventID
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get latest event IDs row iteration error: %w", err)
-	}
-
-	return result, nil
+	return batchGetLatestEventIDs(ctx, t.conn, keys)
 }
 
 // BatchGetEventsByIDs fetches events by their event_ids from kv_events.
 func (t *PipelinedTxn) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error) {
-	if len(eventIDs) == 0 {
-		return make(map[int64]*Event), nil
-	}
-
-	rows, err := t.conn.Query(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_events WHERE event_id = ANY($1::bigint[])
-	`, eventIDs)
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get events by IDs: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[int64]*Event, len(eventIDs))
-	for rows.Next() {
-		event := &Event{}
-		err := rows.Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-			&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan event row: %w", err)
-		}
-		result[event.EventID] = event
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get events by IDs row iteration error: %w", err)
-	}
-
-	return result, nil
+	return batchGetEventsByIDs(ctx, t.conn, eventIDs)
 }
 
 // BatchGetLatestMetadata retrieves metadata (without values) for multiple keys
 // using a single join query. This is the fast path for prefetch when PrevKv is
 // not needed, avoiding the overhead of transferring large values.
 func (t *PipelinedTxn) BatchGetLatestMetadata(ctx context.Context, keys [][]byte) (map[string]*backend.EventMetadata, error) {
-	if len(keys) == 0 {
-		return make(map[string]*backend.EventMetadata), nil
-	}
-
-	rows, err := t.conn.Query(ctx, `
-		SELECT l.key, e.event_id, e.create_revision, e.mod_revision, e.version,
-		       COALESCE(e.lease_id, 0), e.event_type
-		FROM kv_latest l
-		JOIN kv_events e ON l.event_id = e.event_id
-		WHERE l.key = ANY($1::bytea[])
-	`, ByteaArray(keys))
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get latest metadata: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[string]*backend.EventMetadata, len(keys))
-	for rows.Next() {
-		var key []byte
-		meta := &backend.EventMetadata{}
-		if err := rows.Scan(&key, &meta.EventID, &meta.CreateRevision, &meta.ModRevision,
-			&meta.Version, &meta.LeaseID, &meta.EventType); err != nil {
-			return nil, fmt.Errorf("failed to scan latest metadata row: %w", err)
-		}
-		result[string(key)] = meta
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get latest metadata row iteration error: %w", err)
-	}
-
-	return result, nil
+	return batchGetLatestMetadata(ctx, t.conn, keys)
 }
 
 // GetLatestEventID returns the event_id for a key from kv_latest only (no JOIN).
 // Returns event_id, found, error.
 func (t *PipelinedTxn) GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error) {
-	var eventID int64
-	err := t.conn.QueryRow(ctx, `
-		SELECT event_id FROM kv_latest WHERE key = $1
-	`, key).Scan(&eventID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, fmt.Errorf("failed to get latest event ID: %w", err)
-	}
-	return eventID, true, nil
+	return getLatestEventID(ctx, t.conn, key)
 }
 
 // RangeLatestEventIDs returns key/event_id pairs from kv_latest for the given range (no JOIN).
 // Returns entries in key order.
 func (t *PipelinedTxn) RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]LatestEntry, error) {
-	var rows pgx.Rows
-	var err error
-
-	if len(endKey) == 0 {
-		if limit > 0 {
-			rows, err = t.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1
-				ORDER BY key
-				LIMIT $2
-			`, startKey, limit)
-		} else {
-			rows, err = t.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1
-				ORDER BY key
-			`, startKey)
-		}
-	} else {
-		if limit > 0 {
-			rows, err = t.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1 AND key < $2
-				ORDER BY key
-				LIMIT $3
-			`, startKey, endKey, limit)
-		} else {
-			rows, err = t.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1 AND key < $2
-				ORDER BY key
-			`, startKey, endKey)
-		}
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to range latest event IDs: %w", err)
-	}
-	defer rows.Close()
-
-	var entries []LatestEntry
-	for rows.Next() {
-		var entry LatestEntry
-		if err := rows.Scan(&entry.Key, &entry.EventID); err != nil {
-			return nil, fmt.Errorf("failed to scan latest entry: %w", err)
-		}
-		entries = append(entries, entry)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("range latest event IDs row iteration error: %w", err)
-	}
-
-	return entries, nil
+	return rangeLatestEventIDs(ctx, t.conn, startKey, endKey, limit, 0)
 }
 
 // PutEvent inserts a put event into kv_events and updates kv_latest.
 // For PipelinedTxn, this should not be called - use batch queries instead.
 func (t *PipelinedTxn) PutEvent(ctx context.Context, revision int64, key, value []byte,
 	leaseID int64, createRevision, modRevision, version int64) (int64, error) {
-	// Insert event into kv_events
-	var eventID int64
-	err := t.conn.QueryRow(ctx, `
-		INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0)
-		RETURNING event_id
-	`, revision, key, value, EventTypePut, leaseID, createRevision, modRevision, version).Scan(&eventID)
-	if err != nil {
-		return 0, fmt.Errorf("failed to insert put event: %w", err)
-	}
-
-	// Upsert into kv_latest
-	_, err = t.conn.Exec(ctx, `
-		INSERT INTO kv_latest (key, event_id, revision)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (key)
-		DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision
-	`, key, eventID, revision)
-	if err != nil {
-		return 0, fmt.Errorf("failed to upsert kv_latest: %w", err)
-	}
-
-	// If lease attached, insert into kv_key_leases
-	if leaseID != 0 {
-		_, err = t.conn.Exec(ctx, `
-			INSERT INTO kv_key_leases (lease_id, key)
-			VALUES ($1, $2)
-			ON CONFLICT DO NOTHING
-		`, leaseID, key)
-		if err != nil {
-			return 0, fmt.Errorf("failed to insert kv_key_leases: %w", err)
-		}
-	}
-
-	return eventID, nil
+	return putEvent(ctx, t.conn, revision, key, value, leaseID, createRevision, modRevision, version)
 }
 
 // DeleteEvent inserts a delete event into kv_events and updates kv_latest.
 // For PipelinedTxn, this should not be called - use batch queries instead.
 func (t *PipelinedTxn) DeleteEvent(ctx context.Context, revision int64, key []byte,
 	createRevision, modRevision, version int64, leaseID int64) (int64, error) {
-	// Insert delete event into kv_events (tombstone)
-	var eventID int64
-	err := t.conn.QueryRow(ctx, `
-		INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
-		VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, 0)
-		RETURNING event_id
-	`, revision, key, EventTypeDelete, leaseID, createRevision, modRevision, version).Scan(&eventID)
-	if err != nil {
-		return 0, fmt.Errorf("failed to insert delete event: %w", err)
-	}
-
-	// Update kv_latest to point at delete event
-	_, err = t.conn.Exec(ctx, `
-		INSERT INTO kv_latest (key, event_id, revision)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (key)
-		DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision
-	`, key, eventID, revision)
-	if err != nil {
-		return 0, fmt.Errorf("failed to update kv_latest for delete: %w", err)
-	}
-
-	// Remove from kv_key_leases if lease was attached
-	if leaseID != 0 {
-		_, err = t.conn.Exec(ctx, `
-			DELETE FROM kv_key_leases WHERE lease_id = $1 AND key = $2
-		`, leaseID, key)
-		if err != nil {
-			return 0, fmt.Errorf("failed to delete from kv_key_leases: %w", err)
-		}
-	}
-
-	return eventID, nil
+	return deleteEvent(ctx, t.conn, revision, key, createRevision, modRevision, version, leaseID)
 }
 
 // GetLeaseNew retrieves lease information from kv_leases table.
 func (t *PipelinedTxn) GetLeaseNew(ctx context.Context, leaseID int64) (*LeaseEntry, error) {
-	var lease LeaseEntry
-	err := t.conn.QueryRow(ctx, `
-		SELECT lease_id, ttl_seconds, expires_at
-		FROM kv_leases
-		WHERE lease_id = $1
-	`, leaseID).Scan(&lease.LeaseID, &lease.TTLSeconds, &lease.ExpiresAt)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to get lease: %w", err)
-	}
-
-	return &lease, nil
+	return getLeaseNew(ctx, t.conn, leaseID)
 }
 
 // GrantLease creates a new lease in kv_leases.
 func (t *PipelinedTxn) GrantLease(ctx context.Context, leaseID int64, ttlSeconds int32) error {
-	expiresAt := time.Now().Add(time.Duration(ttlSeconds) * time.Second)
-
-	_, err := t.conn.Exec(ctx, `
-		INSERT INTO kv_leases (lease_id, ttl_seconds, expires_at)
-		VALUES ($1, $2, $3)
-	`, leaseID, ttlSeconds, expiresAt)
-	if err != nil {
-		return fmt.Errorf("failed to grant lease: %w", err)
-	}
-
-	return nil
+	return grantLease(ctx, t.conn, leaseID, ttlSeconds)
 }
 
 // KeepaliveLeaseNew extends a lease by updating its expires_at.
 func (t *PipelinedTxn) KeepaliveLeaseNew(ctx context.Context, leaseID int64) error {
-	result, err := t.conn.Exec(ctx, `
-		UPDATE kv_leases
-		SET expires_at = now() + interval '1 second' * ttl_seconds
-		WHERE lease_id = $1
-	`, leaseID)
-	if err != nil {
-		return fmt.Errorf("failed to keepalive lease: %w", err)
-	}
-
-	if result.RowsAffected() == 0 {
-		return fmt.Errorf("lease not found: %d", leaseID)
-	}
-
-	return nil
+	return keepaliveLeaseNew(ctx, t.conn, leaseID)
 }
 
 // DeleteLease deletes a lease from kv_leases.
 func (t *PipelinedTxn) DeleteLease(ctx context.Context, leaseID int64) error {
-	_, err := t.conn.Exec(ctx, `DELETE FROM kv_leases WHERE lease_id = $1`, leaseID)
-	if err != nil {
-		return fmt.Errorf("failed to delete lease: %w", err)
-	}
-	return nil
+	return deleteLease(ctx, t.conn, leaseID)
 }
 
 // GetKeysForLease returns all keys attached to a lease.
 func (t *PipelinedTxn) GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte, error) {
-	rows, err := t.conn.Query(ctx, `SELECT key FROM kv_key_leases WHERE lease_id = $1`, leaseID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query keys for lease: %w", err)
-	}
-	defer rows.Close()
-
-	var keys [][]byte
-	for rows.Next() {
-		var key []byte
-		if err := rows.Scan(&key); err != nil {
-			return nil, fmt.Errorf("failed to scan key: %w", err)
-		}
-		keys = append(keys, key)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("keys for lease iteration error: %w", err)
-	}
-
-	return keys, nil
+	return getKeysForLease(ctx, t.conn, leaseID)
 }
 
 // InsertWatchIndex inserts a watch index entry for event delivery.
 func (t *PipelinedTxn) InsertWatchIndex(ctx context.Context, entry *backend.WatchIndexEntry) error {
-	_, err := t.conn.Exec(ctx, `
-		INSERT INTO kv_watch_index
-			(pattern_type, pattern_key, revision, sequence, event_key, event_type,
-			 event_value, create_revision, mod_revision, version, lease_id, event_id, prev_event_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-	`, entry.PatternType, entry.PatternKey, entry.Revision, entry.Sequence,
-		entry.EventKey, entry.EventType, entry.EventValue, entry.CreateRevision,
-		entry.ModRevision, entry.Version, entry.LeaseID, entry.EventID, entry.PrevEventID)
-	if err != nil {
-		return fmt.Errorf("failed to insert watch index entry: %w", err)
-	}
-	return nil
+	return insertWatchIndex(ctx, t.conn, entry)
 }
 
 // GetNextWatchSequence returns the next sequence number for a pattern and atomically increments it.
 func (t *PipelinedTxn) GetNextWatchSequence(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte) (int64, error) {
-	var seq int64
-	err := t.conn.QueryRow(ctx, `
-		INSERT INTO kv_watch_sequences (pattern_type, pattern_key, next_sequence)
-		VALUES ($1, $2, 1)
-		ON CONFLICT (pattern_type, pattern_key)
-		DO UPDATE SET next_sequence = kv_watch_sequences.next_sequence + 1
-		RETURNING next_sequence
-	`, patternType, patternKey).Scan(&seq)
-	if err != nil {
-		return 0, fmt.Errorf("failed to get next watch sequence: %w", err)
-	}
-	return seq, nil
+	return getNextWatchSequence(ctx, t.conn, patternType, patternKey)
 }
 
 // RegisterWatchPattern registers a watch pattern for cluster visibility.
 func (t *PipelinedTxn) RegisterWatchPattern(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, instanceID string) error {
-	_, err := t.conn.Exec(ctx, `
-		INSERT INTO kv_watch_registry (pattern_type, pattern_key, instance_id, heartbeat_at)
-		VALUES ($1, $2, $3, now())
-		ON CONFLICT (pattern_type, pattern_key, instance_id)
-		DO UPDATE SET heartbeat_at = now()
-	`, patternType, patternKey, instanceID)
-	if err != nil {
-		return fmt.Errorf("failed to register watch pattern: %w", err)
-	}
-	return nil
+	return registerWatchPattern(ctx, t.conn, patternType, patternKey, instanceID)
 }
 
 // UnregisterWatchPattern removes a watch pattern registration.
 func (t *PipelinedTxn) UnregisterWatchPattern(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, instanceID string) error {
-	_, err := t.conn.Exec(ctx, `
-		DELETE FROM kv_watch_registry
-		WHERE pattern_type = $1 AND pattern_key = $2 AND instance_id = $3
-	`, patternType, patternKey, instanceID)
-	if err != nil {
-		return fmt.Errorf("failed to unregister watch pattern: %w", err)
-	}
-	return nil
+	return unregisterWatchPattern(ctx, t.conn, patternType, patternKey, instanceID)
 }
 
 // CleanupStaleWatchPatterns removes patterns with heartbeat older than the given time.
 // Returns the number of patterns removed.
 func (t *PipelinedTxn) CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error) {
-	result, err := t.conn.Exec(ctx, `
-		DELETE FROM kv_watch_registry WHERE heartbeat_at < $1
-	`, olderThan)
-	if err != nil {
-		return 0, fmt.Errorf("failed to cleanup stale watch patterns: %w", err)
-	}
-	return result.RowsAffected(), nil
+	return cleanupStaleWatchPatterns(ctx, t.conn, olderThan)
 }
 
 // DeleteWatchIndexByRevision deletes all watch index entries with revision < maxRevision.
 func (t *PipelinedTxn) DeleteWatchIndexByRevision(ctx context.Context, maxRevision int64) (int64, error) {
-	result, err := t.conn.Exec(ctx, `
-		DELETE FROM kv_watch_index WHERE revision < $1
-	`, maxRevision)
-	if err != nil {
-		return 0, fmt.Errorf("failed to delete watch index entries: %w", err)
-	}
-	return result.RowsAffected(), nil
+	return deleteWatchIndexByRevision(ctx, t.conn, maxRevision)
 }
 
 // GetCompactedRevision retrieves the compacted revision from storage.
 func (t *PipelinedTxn) GetCompactedRevision(ctx context.Context) (int64, error) {
-	var revision int64
-	err := t.conn.QueryRow(ctx, `
-		SELECT compacted_revision FROM kv_compaction WHERE id = 1
-	`).Scan(&revision)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("failed to get compacted revision: %w", err)
-	}
-	return revision, nil
+	return getCompactedRevision(ctx, t.conn)
 }
 
 // SetCompactedRevision updates the compacted revision in storage.
 func (t *PipelinedTxn) SetCompactedRevision(ctx context.Context, revision int64) error {
-	_, err := t.conn.Exec(ctx, `
-		INSERT INTO kv_compaction (id, compacted_revision, updated_at)
-		VALUES (1, $1, now())
-		ON CONFLICT (id) DO UPDATE SET compacted_revision = $1, updated_at = now()
-	`, revision)
-	if err != nil {
-		return fmt.Errorf("failed to set compacted revision: %w", err)
-	}
-	return nil
+	return setCompactedRevision(ctx, t.conn, revision)
 }
 
 // CommitBatch atomically commits a batch of events, watch indexes, and lease operations.
@@ -1944,29 +1547,7 @@ func (t *Transaction) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.Batch
 // Returns nil if the key doesn't exist or is a tombstone (deleted).
 // This is a postgres-native operation that bypasses the legacy kv table.
 func (t *Transaction) GetLatestEvent(ctx context.Context, key []byte) (*Event, error) {
-	var event Event
-	err := t.tx.QueryRow(ctx, `
-		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
-		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
-		FROM kv_latest l
-		JOIN kv_events e ON l.event_id = e.event_id
-		WHERE l.key = $1
-	`, key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil // Key doesn't exist
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to get latest event: %w", err)
-	}
-
-	// Return nil if it's a tombstone (delete event)
-	if event.EventType == EventTypeDelete {
-		return nil, nil
-	}
-
-	return &event, nil
+	return getLatestEvent(ctx, t.tx, key)
 }
 
 // BatchGetLatestEvents retrieves the latest events for multiple keys in a single query.
@@ -1974,330 +1555,79 @@ func (t *Transaction) GetLatestEvent(ctx context.Context, key []byte) (*Event, e
 // are not included in the result map.
 // This is a postgres-native operation that bypasses the legacy kv table.
 func (t *Transaction) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map[string]*Event, error) {
-	if len(keys) == 0 {
-		return make(map[string]*Event), nil
-	}
-
-	rows, err := t.tx.Query(ctx, `
-		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
-		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
-		FROM kv_latest l
-		JOIN kv_events e ON l.event_id = e.event_id
-		WHERE l.key = ANY($1::bytea[])
-	`, ByteaArray(keys))
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get latest events: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[string]*Event, len(keys))
-	for rows.Next() {
-		event := &Event{}
-		err := rows.Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-			&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan event row: %w", err)
-		}
-		// Skip tombstones (deleted keys)
-		if event.EventType != EventTypeDelete {
-			result[string(event.Key)] = event
-		}
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get latest events row iteration error: %w", err)
-	}
-
-	return result, nil
+	return batchGetLatestEvents(ctx, t.tx, keys)
 }
 
 // BatchGetLatestEventIDs returns event_ids for keys from kv_latest only (no JOIN).
 // This is used for the split query approach where events can be cached by event_id.
 func (t *Transaction) BatchGetLatestEventIDs(ctx context.Context, keys [][]byte) (map[string]int64, error) {
-	if len(keys) == 0 {
-		return make(map[string]int64), nil
-	}
-
-	rows, err := t.tx.Query(ctx, `
-		SELECT key, event_id FROM kv_latest WHERE key = ANY($1::bytea[])
-	`, ByteaArray(keys))
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get latest event IDs: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[string]int64, len(keys))
-	for rows.Next() {
-		var key []byte
-		var eventID int64
-		if err := rows.Scan(&key, &eventID); err != nil {
-			return nil, fmt.Errorf("failed to scan latest event ID row: %w", err)
-		}
-		result[string(key)] = eventID
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get latest event IDs row iteration error: %w", err)
-	}
-
-	return result, nil
+	return batchGetLatestEventIDs(ctx, t.tx, keys)
 }
 
 // BatchGetEventsByIDs fetches events by their event_ids from kv_events.
 // This is used for the split query approach where events can be cached by event_id.
 func (t *Transaction) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error) {
-	if len(eventIDs) == 0 {
-		return make(map[int64]*Event), nil
-	}
-
-	rows, err := t.tx.Query(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_events WHERE event_id = ANY($1::bigint[])
-	`, eventIDs)
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get events by IDs: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[int64]*Event, len(eventIDs))
-	for rows.Next() {
-		event := &Event{}
-		err := rows.Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-			&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan event row: %w", err)
-		}
-		result[event.EventID] = event
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get events by IDs row iteration error: %w", err)
-	}
-
-	return result, nil
+	return batchGetEventsByIDs(ctx, t.tx, eventIDs)
 }
 
 // BatchGetLatestMetadata retrieves metadata (without values) for multiple keys
 // using a single join query. This is the fast path for prefetch when PrevKv is
 // not needed, avoiding the overhead of transferring large values.
 func (t *Transaction) BatchGetLatestMetadata(ctx context.Context, keys [][]byte) (map[string]*backend.EventMetadata, error) {
-	if len(keys) == 0 {
-		return make(map[string]*backend.EventMetadata), nil
-	}
-
-	rows, err := t.tx.Query(ctx, `
-		SELECT l.key, e.event_id, e.create_revision, e.mod_revision, e.version,
-		       COALESCE(e.lease_id, 0), e.event_type
-		FROM kv_latest l
-		JOIN kv_events e ON l.event_id = e.event_id
-		WHERE l.key = ANY($1::bytea[])
-	`, ByteaArray(keys))
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get latest metadata: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[string]*backend.EventMetadata, len(keys))
-	for rows.Next() {
-		var key []byte
-		meta := &backend.EventMetadata{}
-		if err := rows.Scan(&key, &meta.EventID, &meta.CreateRevision, &meta.ModRevision,
-			&meta.Version, &meta.LeaseID, &meta.EventType); err != nil {
-			return nil, fmt.Errorf("failed to scan latest metadata row: %w", err)
-		}
-		result[string(key)] = meta
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get latest metadata row iteration error: %w", err)
-	}
-
-	return result, nil
+	return batchGetLatestMetadata(ctx, t.tx, keys)
 }
 
 // GetLatestEventID returns the event_id for a key from kv_latest only (no JOIN).
 // Returns event_id, found, error.
 func (t *Transaction) GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error) {
-	var eventID int64
-	err := t.tx.QueryRow(ctx, `
-		SELECT event_id FROM kv_latest WHERE key = $1
-	`, key).Scan(&eventID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, fmt.Errorf("failed to get latest event ID: %w", err)
-	}
-	return eventID, true, nil
+	return getLatestEventID(ctx, t.tx, key)
 }
 
 // RangeLatestEventIDs returns key/event_id pairs from kv_latest for the given range (no JOIN).
 // Returns entries in key order.
 func (t *Transaction) RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]LatestEntry, error) {
-	var rows pgx.Rows
-	var err error
-
-	if len(endKey) == 0 {
-		if limit > 0 {
-			rows, err = t.tx.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1
-				ORDER BY key
-				LIMIT $2
-			`, startKey, limit)
-		} else {
-			rows, err = t.tx.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1
-				ORDER BY key
-			`, startKey)
-		}
-	} else {
-		if limit > 0 {
-			rows, err = t.tx.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1 AND key < $2
-				ORDER BY key
-				LIMIT $3
-			`, startKey, endKey, limit)
-		} else {
-			rows, err = t.tx.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1 AND key < $2
-				ORDER BY key
-			`, startKey, endKey)
-		}
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to range latest event IDs: %w", err)
-	}
-	defer rows.Close()
-
-	var entries []LatestEntry
-	for rows.Next() {
-		var entry LatestEntry
-		if err := rows.Scan(&entry.Key, &entry.EventID); err != nil {
-			return nil, fmt.Errorf("failed to scan latest entry: %w", err)
-		}
-		entries = append(entries, entry)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("range latest event IDs row iteration error: %w", err)
-	}
-
-	return entries, nil
+	return rangeLatestEventIDs(ctx, t.tx, startKey, endKey, limit, 0)
 }
 
 // InsertWatchIndex inserts a watch index entry for event delivery.
 func (t *Transaction) InsertWatchIndex(ctx context.Context, entry *backend.WatchIndexEntry) error {
-	_, err := t.tx.Exec(ctx, `
-		INSERT INTO kv_watch_index
-			(pattern_type, pattern_key, revision, sequence, event_key, event_type,
-			 event_value, create_revision, mod_revision, version, lease_id, event_id, prev_event_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-	`, entry.PatternType, entry.PatternKey, entry.Revision, entry.Sequence,
-		entry.EventKey, entry.EventType, entry.EventValue, entry.CreateRevision,
-		entry.ModRevision, entry.Version, entry.LeaseID, entry.EventID, entry.PrevEventID)
-	if err != nil {
-		return fmt.Errorf("failed to insert watch index entry: %w", err)
-	}
-	return nil
+	return insertWatchIndex(ctx, t.tx, entry)
 }
 
 // GetNextWatchSequence returns the next sequence number for a pattern and atomically increments it.
 func (t *Transaction) GetNextWatchSequence(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte) (int64, error) {
-	var seq int64
-	err := t.tx.QueryRow(ctx, `
-		INSERT INTO kv_watch_sequences (pattern_type, pattern_key, next_sequence)
-		VALUES ($1, $2, 1)
-		ON CONFLICT (pattern_type, pattern_key)
-		DO UPDATE SET next_sequence = kv_watch_sequences.next_sequence + 1
-		RETURNING next_sequence
-	`, patternType, patternKey).Scan(&seq)
-	if err != nil {
-		return 0, fmt.Errorf("failed to get next watch sequence: %w", err)
-	}
-	return seq, nil
+	return getNextWatchSequence(ctx, t.tx, patternType, patternKey)
 }
 
 // RegisterWatchPattern registers a watch pattern for cluster visibility.
 func (t *Transaction) RegisterWatchPattern(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, instanceID string) error {
-	_, err := t.tx.Exec(ctx, `
-		INSERT INTO kv_watch_registry (pattern_type, pattern_key, instance_id, heartbeat_at)
-		VALUES ($1, $2, $3, now())
-		ON CONFLICT (pattern_type, pattern_key, instance_id)
-		DO UPDATE SET heartbeat_at = now()
-	`, patternType, patternKey, instanceID)
-	if err != nil {
-		return fmt.Errorf("failed to register watch pattern: %w", err)
-	}
-	return nil
+	return registerWatchPattern(ctx, t.tx, patternType, patternKey, instanceID)
 }
 
 // UnregisterWatchPattern removes a watch pattern registration.
 func (t *Transaction) UnregisterWatchPattern(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, instanceID string) error {
-	_, err := t.tx.Exec(ctx, `
-		DELETE FROM kv_watch_registry
-		WHERE pattern_type = $1 AND pattern_key = $2 AND instance_id = $3
-	`, patternType, patternKey, instanceID)
-	if err != nil {
-		return fmt.Errorf("failed to unregister watch pattern: %w", err)
-	}
-	return nil
+	return unregisterWatchPattern(ctx, t.tx, patternType, patternKey, instanceID)
 }
 
 // CleanupStaleWatchPatterns removes patterns with heartbeat older than the given time.
 // Returns the number of patterns removed.
 func (t *Transaction) CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error) {
-	result, err := t.tx.Exec(ctx, `
-		DELETE FROM kv_watch_registry WHERE heartbeat_at < $1
-	`, olderThan)
-	if err != nil {
-		return 0, fmt.Errorf("failed to cleanup stale watch patterns: %w", err)
-	}
-	return result.RowsAffected(), nil
+	return cleanupStaleWatchPatterns(ctx, t.tx, olderThan)
 }
 
 // DeleteWatchIndexByRevision deletes all watch index entries with revision < maxRevision.
 func (t *Transaction) DeleteWatchIndexByRevision(ctx context.Context, maxRevision int64) (int64, error) {
-	result, err := t.tx.Exec(ctx, `
-		DELETE FROM kv_watch_index WHERE revision < $1
-	`, maxRevision)
-	if err != nil {
-		return 0, fmt.Errorf("failed to delete watch index entries: %w", err)
-	}
-	return result.RowsAffected(), nil
+	return deleteWatchIndexByRevision(ctx, t.tx, maxRevision)
 }
 
 // GetCompactedRevision retrieves the compacted revision from storage.
 func (t *Transaction) GetCompactedRevision(ctx context.Context) (int64, error) {
-	var revision int64
-	err := t.tx.QueryRow(ctx, `
-		SELECT compacted_revision FROM kv_compaction WHERE id = 1
-	`).Scan(&revision)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("failed to get compacted revision: %w", err)
-	}
-	return revision, nil
+	return getCompactedRevision(ctx, t.tx)
 }
 
 // SetCompactedRevision updates the compacted revision in storage.
 func (t *Transaction) SetCompactedRevision(ctx context.Context, revision int64) error {
-	_, err := t.tx.Exec(ctx, `
-		INSERT INTO kv_compaction (id, compacted_revision, updated_at)
-		VALUES (1, $1, now())
-		ON CONFLICT (id) DO UPDATE SET compacted_revision = $1, updated_at = now()
-	`, revision)
-	if err != nil {
-		return fmt.Errorf("failed to set compacted revision: %w", err)
-	}
-	return nil
+	return setCompactedRevision(ctx, t.tx, revision)
 }
 
 // PostgresSnapshot extends backend.Snapshot with postgres-specific optimizations for the
@@ -2411,30 +1741,7 @@ func (s *Snapshot) GetLatestEvent(ctx context.Context, key []byte) (*Event, erro
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	var event Event
-	err := s.tx.QueryRow(ctx, `
-		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
-		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
-		FROM kv_latest l
-		JOIN kv_events e ON l.event_id = e.event_id
-		WHERE l.key = $1
-	`, key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil // Key doesn't exist
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to get latest event: %w", err)
-	}
-
-	// Return nil if it's a tombstone (delete event)
-	if event.EventType == EventTypeDelete {
-		return nil, nil
-	}
-
-	return &event, nil
+	return getLatestEvent(ctx, s.tx, key)
 }
 
 // BatchGetLatestEvents retrieves the latest events for multiple keys in a single query.
@@ -2445,42 +1752,7 @@ func (s *Snapshot) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	if len(keys) == 0 {
-		return make(map[string]*Event), nil
-	}
-
-	rows, err := s.tx.Query(ctx, `
-		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
-		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
-		FROM kv_latest l
-		JOIN kv_events e ON l.event_id = e.event_id
-		WHERE l.key = ANY($1::bytea[])
-	`, ByteaArray(keys))
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get latest events: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[string]*Event, len(keys))
-	for rows.Next() {
-		event := &Event{}
-		err := rows.Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-			&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan event row: %w", err)
-		}
-		// Skip tombstones (deleted keys)
-		if event.EventType != EventTypeDelete {
-			result[string(event.Key)] = event
-		}
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get latest events row iteration error: %w", err)
-	}
-
-	return result, nil
+	return batchGetLatestEvents(ctx, s.tx, keys)
 }
 
 // BatchGetLatestEventIDs returns event_ids for keys from kv_latest only (no JOIN).
@@ -2489,34 +1761,7 @@ func (s *Snapshot) BatchGetLatestEventIDs(ctx context.Context, keys [][]byte) (m
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	if len(keys) == 0 {
-		return make(map[string]int64), nil
-	}
-
-	rows, err := s.tx.Query(ctx, `
-		SELECT key, event_id FROM kv_latest WHERE key = ANY($1::bytea[])
-	`, ByteaArray(keys))
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get latest event IDs: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[string]int64, len(keys))
-	for rows.Next() {
-		var key []byte
-		var eventID int64
-		if err := rows.Scan(&key, &eventID); err != nil {
-			return nil, fmt.Errorf("failed to scan latest event ID row: %w", err)
-		}
-		result[string(key)] = eventID
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get latest event IDs row iteration error: %w", err)
-	}
-
-	return result, nil
+	return batchGetLatestEventIDs(ctx, s.tx, keys)
 }
 
 // BatchGetEventsByIDs fetches events by their event_ids from kv_events.
@@ -2525,37 +1770,7 @@ func (s *Snapshot) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (m
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	if len(eventIDs) == 0 {
-		return make(map[int64]*Event), nil
-	}
-
-	rows, err := s.tx.Query(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_events WHERE event_id = ANY($1::bigint[])
-	`, eventIDs)
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get events by IDs: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[int64]*Event, len(eventIDs))
-	for rows.Next() {
-		event := &Event{}
-		err := rows.Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-			&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan event row: %w", err)
-		}
-		result[event.EventID] = event
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get events by IDs row iteration error: %w", err)
-	}
-
-	return result, nil
+	return batchGetEventsByIDs(ctx, s.tx, eventIDs)
 }
 
 // BatchGetLatestMetadata retrieves metadata (without values) for multiple keys
@@ -2565,39 +1780,7 @@ func (s *Snapshot) BatchGetLatestMetadata(ctx context.Context, keys [][]byte) (m
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	if len(keys) == 0 {
-		return make(map[string]*backend.EventMetadata), nil
-	}
-
-	rows, err := s.tx.Query(ctx, `
-		SELECT l.key, e.event_id, e.create_revision, e.mod_revision, e.version,
-		       COALESCE(e.lease_id, 0), e.event_type
-		FROM kv_latest l
-		JOIN kv_events e ON l.event_id = e.event_id
-		WHERE l.key = ANY($1::bytea[])
-	`, ByteaArray(keys))
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get latest metadata: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[string]*backend.EventMetadata, len(keys))
-	for rows.Next() {
-		var key []byte
-		meta := &backend.EventMetadata{}
-		if err := rows.Scan(&key, &meta.EventID, &meta.CreateRevision, &meta.ModRevision,
-			&meta.Version, &meta.LeaseID, &meta.EventType); err != nil {
-			return nil, fmt.Errorf("failed to scan latest metadata row: %w", err)
-		}
-		result[string(key)] = meta
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get latest metadata row iteration error: %w", err)
-	}
-
-	return result, nil
+	return batchGetLatestMetadata(ctx, s.tx, keys)
 }
 
 // GetLatestEventID returns the event_id for a key from kv_latest only (no JOIN).
@@ -2606,18 +1789,7 @@ func (s *Snapshot) GetLatestEventID(ctx context.Context, key []byte) (int64, boo
 	if s.closed {
 		return 0, false, fmt.Errorf("snapshot is closed")
 	}
-
-	var eventID int64
-	err := s.tx.QueryRow(ctx, `
-		SELECT event_id FROM kv_latest WHERE key = $1
-	`, key).Scan(&eventID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, fmt.Errorf("failed to get latest event ID: %w", err)
-	}
-	return eventID, true, nil
+	return getLatestEventID(ctx, s.tx, key)
 }
 
 // RangeLatestEventIDs returns key/event_id pairs from kv_latest for the given range (no JOIN).
@@ -2626,62 +1798,7 @@ func (s *Snapshot) RangeLatestEventIDs(ctx context.Context, startKey, endKey []b
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	var rows pgx.Rows
-	var err error
-
-	if len(endKey) == 0 {
-		if limit > 0 {
-			rows, err = s.tx.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1
-				ORDER BY key
-				LIMIT $2
-			`, startKey, limit)
-		} else {
-			rows, err = s.tx.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1
-				ORDER BY key
-			`, startKey)
-		}
-	} else {
-		if limit > 0 {
-			rows, err = s.tx.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1 AND key < $2
-				ORDER BY key
-				LIMIT $3
-			`, startKey, endKey, limit)
-		} else {
-			rows, err = s.tx.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1 AND key < $2
-				ORDER BY key
-			`, startKey, endKey)
-		}
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to range latest event IDs: %w", err)
-	}
-	defer rows.Close()
-
-	// Pre-allocate for typical result size to reduce allocations
-	entries := make([]LatestEntry, 0, latestEntriesPreallocSize)
-	for rows.Next() {
-		var entry LatestEntry
-		if err := rows.Scan(&entry.Key, &entry.EventID); err != nil {
-			return nil, fmt.Errorf("failed to scan latest entry: %w", err)
-		}
-		entries = append(entries, entry)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("range latest event IDs row iteration error: %w", err)
-	}
-
-	return entries, nil
+	return rangeLatestEventIDs(ctx, s.tx, startKey, endKey, limit, latestEntriesPreallocSize)
 }
 
 // RangeLatestEventIDsIter returns a streaming iterator over LatestEntry results.
@@ -2692,35 +1809,7 @@ func (s *Snapshot) RangeLatestEventIDsIter(ctx context.Context, startKey, endKey
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	var rows pgx.Rows
-	var err error
-
-	if len(endKey) == 0 {
-		rows, err = s.tx.Query(ctx, `
-			SELECT key, event_id FROM kv_latest
-			WHERE key >= $1
-			ORDER BY key
-		`, startKey)
-	} else {
-		rows, err = s.tx.Query(ctx, `
-			SELECT key, event_id FROM kv_latest
-			WHERE key >= $1 AND key < $2
-			ORDER BY key
-		`, startKey, endKey)
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to create latest entry iterator: %w", err)
-	}
-
-	iter := &StreamingLatestEntryIterator{
-		rows: rows,
-		ctx:  ctx,
-	}
-	iter.advance() // Prime first entry
-
-	return iter, nil
+	return rangeLatestEventIDsIter(ctx, s.tx, startKey, endKey)
 }
 
 // RangeLatestEvents retrieves all latest events for keys in the given range.
@@ -3063,80 +2152,14 @@ type LeaseEntry = backend.LeaseEntry
 // Returns the event_id of the inserted event.
 func (t *Transaction) PutEvent(ctx context.Context, revision int64, key, value []byte, leaseID int64,
 	createRevision, modRevision, version int64) (int64, error) {
-	// Insert event into kv_events
-	var eventID int64
-	err := t.tx.QueryRow(ctx, `
-		INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0)
-		RETURNING event_id
-	`, revision, key, value, EventTypePut, leaseID, createRevision, modRevision, version).Scan(&eventID)
-	if err != nil {
-		return 0, fmt.Errorf("failed to insert put event: %w", err)
-	}
-
-	// Upsert into kv_latest
-	_, err = t.tx.Exec(ctx, `
-		INSERT INTO kv_latest (key, event_id, revision)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (key)
-		DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision
-	`, key, eventID, revision)
-	if err != nil {
-		return 0, fmt.Errorf("failed to upsert kv_latest: %w", err)
-	}
-
-	// If lease attached, insert into kv_key_leases
-	if leaseID != 0 {
-		_, err = t.tx.Exec(ctx, `
-			INSERT INTO kv_key_leases (lease_id, key)
-			VALUES ($1, $2)
-			ON CONFLICT DO NOTHING
-		`, leaseID, key)
-		if err != nil {
-			return 0, fmt.Errorf("failed to insert kv_key_leases: %w", err)
-		}
-	}
-
-	return eventID, nil
+	return putEvent(ctx, t.tx, revision, key, value, leaseID, createRevision, modRevision, version)
 }
 
 // DeleteEvent inserts a delete tombstone event into kv_events and updates kv_latest.
 // Returns the event_id of the inserted event.
 func (t *Transaction) DeleteEvent(ctx context.Context, revision int64, key []byte,
 	createRevision, modRevision, version int64, leaseID int64) (int64, error) {
-	// Insert delete event into kv_events (tombstone)
-	var eventID int64
-	err := t.tx.QueryRow(ctx, `
-		INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
-		VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, 0)
-		RETURNING event_id
-	`, revision, key, EventTypeDelete, leaseID, createRevision, modRevision, version).Scan(&eventID)
-	if err != nil {
-		return 0, fmt.Errorf("failed to insert delete event: %w", err)
-	}
-
-	// Update kv_latest to point at delete event
-	_, err = t.tx.Exec(ctx, `
-		INSERT INTO kv_latest (key, event_id, revision)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (key)
-		DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision
-	`, key, eventID, revision)
-	if err != nil {
-		return 0, fmt.Errorf("failed to update kv_latest for delete: %w", err)
-	}
-
-	// Remove from kv_key_leases if lease was attached
-	if leaseID != 0 {
-		_, err = t.tx.Exec(ctx, `
-			DELETE FROM kv_key_leases WHERE lease_id = $1 AND key = $2
-		`, leaseID, key)
-		if err != nil {
-			return 0, fmt.Errorf("failed to delete from kv_key_leases: %w", err)
-		}
-	}
-
-	return eventID, nil
+	return deleteEvent(ctx, t.tx, revision, key, createRevision, modRevision, version, leaseID)
 }
 
 // CommitBatch atomically commits a batch of events, watch indexes, and lease operations.
@@ -3531,87 +2554,27 @@ func (s *Snapshot) ForEachEventInRevisionRange(ctx context.Context, minRevision,
 
 // GrantLease creates a new lease in kv_leases.
 func (t *Transaction) GrantLease(ctx context.Context, leaseID int64, ttlSeconds int32) error {
-	expiresAt := time.Now().Add(time.Duration(ttlSeconds) * time.Second)
-
-	_, err := t.tx.Exec(ctx, `
-		INSERT INTO kv_leases (lease_id, ttl_seconds, expires_at)
-		VALUES ($1, $2, $3)
-	`, leaseID, ttlSeconds, expiresAt)
-	if err != nil {
-		return fmt.Errorf("failed to grant lease: %w", err)
-	}
-
-	return nil
+	return grantLease(ctx, t.tx, leaseID, ttlSeconds)
 }
 
 // GetKeysForLease returns all keys attached to a lease.
 func (t *Transaction) GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte, error) {
-	rows, err := t.tx.Query(ctx, `SELECT key FROM kv_key_leases WHERE lease_id = $1`, leaseID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query keys for lease: %w", err)
-	}
-	defer rows.Close()
-
-	var keys [][]byte
-	for rows.Next() {
-		var key []byte
-		if err := rows.Scan(&key); err != nil {
-			return nil, fmt.Errorf("failed to scan key: %w", err)
-		}
-		keys = append(keys, key)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("keys for lease iteration error: %w", err)
-	}
-
-	return keys, nil
+	return getKeysForLease(ctx, t.tx, leaseID)
 }
 
 // GetLeaseNew retrieves lease information from kv_leases table.
 func (t *Transaction) GetLeaseNew(ctx context.Context, leaseID int64) (*LeaseEntry, error) {
-	var lease LeaseEntry
-	err := t.tx.QueryRow(ctx, `
-		SELECT lease_id, ttl_seconds, expires_at
-		FROM kv_leases
-		WHERE lease_id = $1
-	`, leaseID).Scan(&lease.LeaseID, &lease.TTLSeconds, &lease.ExpiresAt)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to get lease: %w", err)
-	}
-
-	return &lease, nil
+	return getLeaseNew(ctx, t.tx, leaseID)
 }
 
 // KeepaliveLeaseNew extends a lease by updating its expires_at.
 func (t *Transaction) KeepaliveLeaseNew(ctx context.Context, leaseID int64) error {
-	result, err := t.tx.Exec(ctx, `
-		UPDATE kv_leases
-		SET expires_at = now() + interval '1 second' * ttl_seconds
-		WHERE lease_id = $1
-	`, leaseID)
-	if err != nil {
-		return fmt.Errorf("failed to keepalive lease: %w", err)
-	}
-
-	if result.RowsAffected() == 0 {
-		return fmt.Errorf("lease not found: %d", leaseID)
-	}
-
-	return nil
+	return keepaliveLeaseNew(ctx, t.tx, leaseID)
 }
 
 // DeleteLease deletes a lease from kv_leases.
 func (t *Transaction) DeleteLease(ctx context.Context, leaseID int64) error {
-	_, err := t.tx.Exec(ctx, `DELETE FROM kv_leases WHERE lease_id = $1`, leaseID)
-	if err != nil {
-		return fmt.Errorf("failed to delete lease: %w", err)
-	}
-	return nil
+	return deleteLease(ctx, t.tx, leaseID)
 }
 
 // GetLeaseNew retrieves lease information.
@@ -3619,22 +2582,7 @@ func (s *Snapshot) GetLeaseNew(ctx context.Context, leaseID int64) (*LeaseEntry,
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	var lease LeaseEntry
-	err := s.tx.QueryRow(ctx, `
-		SELECT lease_id, ttl_seconds, expires_at
-		FROM kv_leases
-		WHERE lease_id = $1
-	`, leaseID).Scan(&lease.LeaseID, &lease.TTLSeconds, &lease.ExpiresAt)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to get lease: %w", err)
-	}
-
-	return &lease, nil
+	return getLeaseNew(ctx, s.tx, leaseID)
 }
 
 // GetExpiredLeases returns all leases that have expired.
@@ -3674,29 +2622,7 @@ func (s *Snapshot) GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	rows, err := s.tx.Query(ctx, `
-		SELECT key FROM kv_key_leases WHERE lease_id = $1
-	`, leaseID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query keys for lease: %w", err)
-	}
-	defer rows.Close()
-
-	var keys [][]byte
-	for rows.Next() {
-		var key []byte
-		if err := rows.Scan(&key); err != nil {
-			return nil, fmt.Errorf("failed to scan key: %w", err)
-		}
-		keys = append(keys, key)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("keys for lease iteration error: %w", err)
-	}
-
-	return keys, nil
+	return getKeysForLease(ctx, s.tx, leaseID)
 }
 
 // ============================================================
@@ -4192,24 +3118,7 @@ func (s *Snapshot) GetEventByID(ctx context.Context, eventID int64) (*Event, err
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	var event Event
-	err := s.tx.QueryRow(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_events
-		WHERE event_id = $1
-	`, eventID).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to get event by ID: %w", err)
-	}
-
-	return &event, nil
+	return getEventByID(ctx, s.tx, eventID)
 }
 
 // ScanWatchIndex returns an iterator over watch index entries for a pattern.
@@ -4244,15 +3153,7 @@ func (s *Snapshot) DeleteWatchIndexByRevision(ctx context.Context, maxRevision i
 	if s.closed {
 		return 0, fmt.Errorf("snapshot is closed")
 	}
-
-	result, err := s.tx.Exec(ctx, `
-		DELETE FROM kv_watch_index WHERE revision < $1
-	`, maxRevision)
-	if err != nil {
-		return 0, fmt.Errorf("failed to delete watch index entries: %w", err)
-	}
-
-	return result.RowsAffected(), nil
+	return deleteWatchIndexByRevision(ctx, s.tx, maxRevision)
 }
 
 // ListWatchPatterns returns all registered watch patterns in the cluster.
@@ -4294,15 +3195,7 @@ func (s *Snapshot) CleanupStaleWatchPatterns(ctx context.Context, olderThan time
 	if s.closed {
 		return 0, fmt.Errorf("snapshot is closed")
 	}
-
-	result, err := s.tx.Exec(ctx, `
-		DELETE FROM kv_watch_registry WHERE heartbeat_at < $1
-	`, olderThan)
-	if err != nil {
-		return 0, fmt.Errorf("failed to cleanup stale watch patterns: %w", err)
-	}
-
-	return result.RowsAffected(), nil
+	return cleanupStaleWatchPatterns(ctx, s.tx, olderThan)
 }
 
 // GetCompactedRevision retrieves the compacted revision from storage.
@@ -4310,18 +3203,7 @@ func (s *Snapshot) GetCompactedRevision(ctx context.Context) (int64, error) {
 	if s.closed {
 		return 0, fmt.Errorf("snapshot is closed")
 	}
-
-	var revision int64
-	err := s.tx.QueryRow(ctx, `
-		SELECT compacted_revision FROM kv_compaction WHERE id = 1
-	`).Scan(&revision)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("failed to get compacted revision: %w", err)
-	}
-	return revision, nil
+	return getCompactedRevision(ctx, s.tx)
 }
 
 // WatchIndexIteratorImpl implements backend.WatchIndexIterator
@@ -4415,63 +3297,7 @@ func (s *StatelessSnapshot) RangeLatestEventIDs(ctx context.Context, startKey, e
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	var rows pgx.Rows
-	var err error
-
-	// Pre-allocate for typical result size
-	entries := make([]LatestEntry, 0, latestEntriesPreallocSize)
-
-	if len(endKey) == 0 {
-		if limit > 0 {
-			rows, err = s.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1
-				ORDER BY key
-				LIMIT $2
-			`, startKey, limit)
-		} else {
-			rows, err = s.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1
-				ORDER BY key
-			`, startKey)
-		}
-	} else {
-		if limit > 0 {
-			rows, err = s.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1 AND key < $2
-				ORDER BY key
-				LIMIT $3
-			`, startKey, endKey, limit)
-		} else {
-			rows, err = s.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1 AND key < $2
-				ORDER BY key
-			`, startKey, endKey)
-		}
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to range latest event IDs: %w", err)
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var entry LatestEntry
-		if err := rows.Scan(&entry.Key, &entry.EventID); err != nil {
-			return nil, fmt.Errorf("failed to scan latest entry: %w", err)
-		}
-		entries = append(entries, entry)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("range latest event IDs row iteration error: %w", err)
-	}
-
-	return entries, nil
+	return rangeLatestEventIDs(ctx, s.conn, startKey, endKey, limit, latestEntriesPreallocSize)
 }
 
 // RangeLatestEventIDsIter returns a streaming iterator over LatestEntry results.
@@ -4481,35 +3307,7 @@ func (s *StatelessSnapshot) RangeLatestEventIDsIter(ctx context.Context, startKe
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	var rows pgx.Rows
-	var err error
-
-	if len(endKey) == 0 {
-		rows, err = s.conn.Query(ctx, `
-			SELECT key, event_id FROM kv_latest
-			WHERE key >= $1
-			ORDER BY key
-		`, startKey)
-	} else {
-		rows, err = s.conn.Query(ctx, `
-			SELECT key, event_id FROM kv_latest
-			WHERE key >= $1 AND key < $2
-			ORDER BY key
-		`, startKey, endKey)
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to create latest entry iterator: %w", err)
-	}
-
-	iter := &StreamingLatestEntryIterator{
-		rows: rows,
-		ctx:  ctx,
-	}
-	iter.advance() // Prime first entry
-
-	return iter, nil
+	return rangeLatestEventIDsIter(ctx, s.conn, startKey, endKey)
 }
 
 // BatchGetEventsByIDs fetches events by their event_ids from kv_events.
@@ -4517,37 +3315,7 @@ func (s *StatelessSnapshot) BatchGetEventsByIDs(ctx context.Context, eventIDs []
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	if len(eventIDs) == 0 {
-		return make(map[int64]*Event), nil
-	}
-
-	rows, err := s.conn.Query(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_events WHERE event_id = ANY($1::bigint[])
-	`, eventIDs)
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get events by IDs: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[int64]*Event, len(eventIDs))
-	for rows.Next() {
-		event := &Event{}
-		err := rows.Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-			&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan event row: %w", err)
-		}
-		result[event.EventID] = event
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get events by IDs row iteration error: %w", err)
-	}
-
-	return result, nil
+	return batchGetEventsByIDs(ctx, s.conn, eventIDs)
 }
 
 // GetLatestEventID returns the event_id for a key from kv_latest only.
@@ -4555,18 +3323,7 @@ func (s *StatelessSnapshot) GetLatestEventID(ctx context.Context, key []byte) (i
 	if s.closed {
 		return 0, false, fmt.Errorf("snapshot is closed")
 	}
-
-	var eventID int64
-	err := s.conn.QueryRow(ctx, `
-		SELECT event_id FROM kv_latest WHERE key = $1
-	`, key).Scan(&eventID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, fmt.Errorf("failed to get latest event ID: %w", err)
-	}
-	return eventID, true, nil
+	return getLatestEventID(ctx, s.conn, key)
 }
 
 // GetEventByID retrieves a single event by its event_id.
@@ -4574,24 +3331,7 @@ func (s *StatelessSnapshot) GetEventByID(ctx context.Context, eventID int64) (*E
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	var event Event
-	err := s.conn.QueryRow(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_events
-		WHERE event_id = $1
-	`, eventID).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to get event by ID: %w", err)
-	}
-
-	return &event, nil
+	return getEventByID(ctx, s.conn, eventID)
 }
 
 // GetLatestEvent retrieves the latest event for a key (single query with JOIN).
@@ -4599,29 +3339,7 @@ func (s *StatelessSnapshot) GetLatestEvent(ctx context.Context, key []byte) (*Ev
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
-
-	var event Event
-	err := s.conn.QueryRow(ctx, `
-		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
-		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
-		FROM kv_latest l
-		JOIN kv_events e ON l.event_id = e.event_id
-		WHERE l.key = $1
-	`, key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to get latest event: %w", err)
-	}
-
-	if event.EventType == EventTypeDelete {
-		return nil, nil
-	}
-
-	return &event, nil
+	return getLatestEvent(ctx, s.conn, key)
 }
 
 // RangeLatestEvents returns events for a key range using a single JOIN query.
