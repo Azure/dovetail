@@ -83,55 +83,26 @@ nfpms:
       preremove: packaging/scripts/preremove.sh
       postremove: packaging/scripts/postremove.sh
 
-dockers:
-  - id: dovetail-amd64
-    ids:
+dockers_v2:
+  - ids:
       - dovetail
       - dovetail-ctl
-    goos: linux
-    goarch: amd64
     dockerfile: packaging/docker/Dockerfile
-    use: buildx
-    image_templates:
-      - "ghcr.io/azure/dovetail:{{ .Version }}-amd64"
-    build_flag_templates:
-      - "--platform=linux/amd64"
-      - "--label=org.opencontainers.image.title={{ .ProjectName }}"
-      - "--label=org.opencontainers.image.version={{ .Version }}"
-      - "--label=org.opencontainers.image.created={{ .Date }}"
-      - "--label=org.opencontainers.image.revision={{ .FullCommit }}"
+    images:
+      - "ghcr.io/azure/dovetail"
+    tags:
+      - "{{ .Version }}"
+      - latest
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    labels:
+      "org.opencontainers.image.title": "{{ .ProjectName }}"
+      "org.opencontainers.image.version": "{{ .Version }}"
+      "org.opencontainers.image.created": "{{ .Date }}"
+      "org.opencontainers.image.revision": "{{ .FullCommit }}"
     extra_files:
       - packaging/docker/ca-certificates.crt
-
-  - id: dovetail-arm64
-    ids:
-      - dovetail
-      - dovetail-ctl
-    goos: linux
-    goarch: arm64
-    dockerfile: packaging/docker/Dockerfile
-    use: buildx
-    image_templates:
-      - "ghcr.io/azure/dovetail:{{ .Version }}-arm64"
-    build_flag_templates:
-      - "--platform=linux/arm64"
-      - "--label=org.opencontainers.image.title={{ .ProjectName }}"
-      - "--label=org.opencontainers.image.version={{ .Version }}"
-      - "--label=org.opencontainers.image.created={{ .Date }}"
-      - "--label=org.opencontainers.image.revision={{ .FullCommit }}"
-    extra_files:
-      - packaging/docker/ca-certificates.crt
-
-docker_manifests:
-  - name_template: "ghcr.io/azure/dovetail:{{ .Version }}"
-    image_templates:
-      - "ghcr.io/azure/dovetail:{{ .Version }}-amd64"
-      - "ghcr.io/azure/dovetail:{{ .Version }}-arm64"
-
-  - name_template: "ghcr.io/azure/dovetail:latest"
-    image_templates:
-      - "ghcr.io/azure/dovetail:{{ .Version }}-amd64"
-      - "ghcr.io/azure/dovetail:{{ .Version }}-arm64"
 
 checksum:
   name_template: "checksums.txt"
