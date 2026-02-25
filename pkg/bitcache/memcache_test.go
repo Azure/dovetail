@@ -1365,7 +1365,7 @@ func TestABPageSwap(t *testing.T) {
 	config := MemCacheConfig{
 		MaxMemoryBytes: 1024 * 1024,
 		EvictionPolicy: EvictionLRU,
-		ShardCount:     1, // Single shard for predictable behavior
+		ShardCount:     1,   // Single shard for predictable behavior
 		FlushThreshold: 100, // Low threshold to trigger frequent swaps
 		FlushInterval:  1 * time.Millisecond,
 	}

@@ -22,8 +22,8 @@ import (
 // 3. Tracks the current value in memory for fast reads
 type Sequencer struct {
 	pool    *pgxpool.Pool
-	seqName string         // Sanitized PostgreSQL sequence name
-	current atomic.Uint64  // Last known/allocated sequence number
+	seqName string        // Sanitized PostgreSQL sequence name
+	current atomic.Uint64 // Last known/allocated sequence number
 }
 
 // NewSequencer creates a new PostgreSQL-native sequencer for the given key.

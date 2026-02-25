@@ -137,7 +137,10 @@ type Transaction struct {
 	// pendingCacheWrites holds event cache entries to be written async after commit.
 	// This removes synchronous cache writes from the commit critical path.
 	// Key is the int64 event ID, Value is the serialized event data.
-	pendingCacheWrites []struct{ Key int64; Value []byte }
+	pendingCacheWrites []struct {
+		Key   int64
+		Value []byte
+	}
 
 	// pendingLeaseGrants holds lease grants queued for commit.
 	pendingLeaseGrants []pendingLeaseGrant
@@ -547,10 +550,16 @@ func (t *Transaction) postCommit(result *backend.CommitBatchResult, eventData []
 
 	// Queue events for async caching after commit
 	if len(eventData) > 0 && t.store != nil && t.store.bitcache != nil {
-		t.pendingCacheWrites = make([]struct{ Key int64; Value []byte }, 0, len(eventData))
+		t.pendingCacheWrites = make([]struct {
+			Key   int64
+			Value []byte
+		}, 0, len(eventData))
 		for i := range eventData {
 			if eventData[i] != nil && eventData[i].EventID > 0 {
-				t.pendingCacheWrites = append(t.pendingCacheWrites, struct{ Key int64; Value []byte }{
+				t.pendingCacheWrites = append(t.pendingCacheWrites, struct {
+					Key   int64
+					Value []byte
+				}{
 					Key:   eventData[i].EventID,
 					Value: serializeEvent(eventData[i]),
 				})
@@ -689,7 +698,6 @@ func (t *Transaction) Revision() int64 {
 func (t *Transaction) SetRevision(revision int64) {
 	t.revision = revision
 }
-
 
 // Generate a new ULID
 func newULID() (string, error) {
