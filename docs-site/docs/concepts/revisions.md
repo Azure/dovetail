@@ -7,7 +7,7 @@ sidebar_position: 2
 
 Every mutation in Dovetail receives a globally unique, monotonically increasing **revision number**. Revisions are the foundation for consistent reads, historical queries, and [watch](/concepts/watches) streams. This model is identical to [etcd's revision system](https://etcd.io/docs/v3.5/learning/data_model/).
 
-<img src="/dovetail/img/revision-timeline.svg" alt="Revision Timeline" style={{maxWidth: '100%', margin: '24px 0'}} />
+<img src="/img/revision-timeline.svg" alt="Revision Timeline" style={{maxWidth: '100%', margin: '24px 0'}} />
 
 ## Revision Fields
 

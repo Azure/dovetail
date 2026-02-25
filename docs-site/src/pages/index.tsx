@@ -2,15 +2,17 @@ import React from 'react';
 import clsx from 'clsx';
 import Link from '@docusaurus/Link';
 import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
+import useBaseUrl from '@docusaurus/useBaseUrl';
 import Layout from '@theme/Layout';
 import styles from './index.module.css';
 
 function HomepageHeader() {
   const {siteConfig} = useDocusaurusContext();
+  const logoUrl = useBaseUrl('/img/logo.svg');
   return (
     <header className={clsx('hero', styles.heroBanner)}>
       <div className={clsx("container", styles.heroContent)}>
-        <img src="/dovetail/img/logo.svg" alt="Dovetail" className={styles.heroLogo} width="160" height="160" />
+        <img src={logoUrl} alt="Dovetail" className={styles.heroLogo} width="160" height="160" />
         <div>
           <h1 className={styles.heroTitle}>{siteConfig.title}</h1>
           <p className={styles.heroSubtitle}>{siteConfig.tagline}</p>

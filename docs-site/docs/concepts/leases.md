@@ -7,7 +7,7 @@ sidebar_position: 4
 
 Leases provide TTL-based (Time-To-Live) key expiration. When a lease expires or is revoked, all keys attached to it are automatically deleted. Dovetail implements the [etcd Lease API](https://etcd.io/docs/v3.5/learning/api/#lease-api).
 
-<img src="/dovetail/img/lease-lifecycle.svg" alt="Lease Lifecycle" style={{maxWidth: '100%', margin: '24px 0'}} />
+<img src="/img/lease-lifecycle.svg" alt="Lease Lifecycle" style={{maxWidth: '100%', margin: '24px 0'}} />
 
 ## Lease Operations
 
