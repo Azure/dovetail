@@ -156,9 +156,6 @@ func (p *postgres) ClearData() error {
 	ctx := context.Background()
 
 	// Truncate data tables (including event-based storage model tables)
-	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE kv"); err != nil {
-		return fmt.Errorf("failed to truncate kv: %w", err)
-	}
 	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE cluster_metadata"); err != nil {
 		return fmt.Errorf("failed to truncate cluster_metadata: %w", err)
 	}
