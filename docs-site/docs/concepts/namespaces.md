@@ -7,7 +7,7 @@ sidebar_position: 7
 
 Namespaces provide strong data isolation for multi-tenancy. Each namespace maps to a separate PostgreSQL schema and database user, giving each tenant its own isolated key-value store, revision history, leases, and watches within a shared PostgreSQL cluster.
 
-<img src="/dovetail/img/namespaces.svg" alt="Namespace Architecture" style={{maxWidth: '100%', margin: '24px 0'}} />
+<img src="/img/namespaces.svg" alt="Namespace Architecture" style={{maxWidth: '100%', margin: '24px 0'}} />
 
 ## How Namespaces Work
 

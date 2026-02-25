@@ -7,7 +7,7 @@ sidebar_position: 6
 
 Compaction removes superseded [revision](/concepts/revisions) history to reclaim storage. While Dovetail records every mutation as a new revision, keeping this history indefinitely would consume unbounded storage. Compaction permanently discards revisions up to a specified point.
 
-<img src="/dovetail/img/compaction.svg" alt="Compaction" style={{maxWidth: '100%', margin: '24px 0'}} />
+<img src="/img/compaction.svg" alt="Compaction" style={{maxWidth: '100%', margin: '24px 0'}} />
 
 ## Behavior
 

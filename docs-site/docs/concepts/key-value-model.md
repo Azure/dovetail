@@ -7,7 +7,7 @@ sidebar_position: 1
 
 Dovetail implements the [etcd v3 gRPC API](https://etcd.io/docs/v3.5/learning/api/), providing compatible Key-Value, Watch, and Lease services. Clients built for etcd — including `etcdctl`, Kubernetes, and K3s — work with Dovetail without modification.
 
-<img src="/dovetail/img/kv-store.svg" alt="Key-Value Store" style={{maxWidth: '100%', margin: '24px 0'}} />
+<img src="/img/kv-store.svg" alt="Key-Value Store" style={{maxWidth: '100%', margin: '24px 0'}} />
 
 Keys and values are arbitrary byte sequences. Keys are stored in lexicographical order, which enables efficient prefix and range queries. Most applications use a hierarchical naming convention with `/` as a separator.
 
