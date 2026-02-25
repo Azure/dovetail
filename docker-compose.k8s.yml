@@ -1,4 +1,3 @@
-version: "3.9"
 services:
   k8s-init:
     image: ubuntu:22.04
@@ -48,7 +47,7 @@ services:
         etcd:
           external:
             endpoints:
-            - http://host.docker.internal:3379
+            - http://dovetail-server:3379
         controllerManager:
           extraArgs:
           - name: bind-address
@@ -164,7 +163,7 @@ services:
       - --client-ca-file=/etc/kubernetes/pki/ca.crt
       - --enable-admission-plugins=NodeRestriction
       - --enable-bootstrap-token-auth=true
-      - --etcd-servers=http://host.docker.internal:3379
+      - --etcd-servers=http://dovetail-server:3379
       - --etcd-prefix=/registry
       - --etcd-compaction-interval=300s
       - --etcd-count-metric-poll-period=60s
@@ -199,10 +198,9 @@ services:
       - k8s-certs:/etc/kubernetes/pki
       - k8s-config:/etc/kubernetes
     restart: unless-stopped
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     networks:
       - k8s-control-plane
+      - dovetail-net
     depends_on:
       k8s-init:
         condition: service_completed_successfully
@@ -266,3 +264,5 @@ networks:
   k8s-control-plane:
     driver: bridge
     name: dovetail-k8s-network
+  dovetail-net:
+    external: true

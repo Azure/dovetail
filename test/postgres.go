@@ -62,11 +62,11 @@ func StartPostgres(ctx context.Context) (*postgres, error) {
 	// Small delay to ensure port is released
 	time.Sleep(100 * time.Millisecond)
 
-	// Use host networking mode for consistency with other tests
+	// Use port mapping for CI compatibility (--network host is not portable)
 	// Configure max_connections=500 to handle stress tests and test suite connection pooling
 	cmd := exec.CommandContext(ctx, "docker", "run",
 		"--name", "postgres-test",
-		"--network", "host",
+		"-p", "5432:5432",
 		"--rm",
 		"-e", "POSTGRES_PASSWORD=postgres",
 		"-e", "POSTGRES_DB=dovetail",
