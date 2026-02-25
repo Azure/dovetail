@@ -166,7 +166,7 @@ func New(config *Config) *Logger {
 	}
 
 	// Optionally wrap in diode writer for non-blocking async logging
-	var finalWriter io.Writer = baseWriter
+	var finalWriter = baseWriter
 	if !config.DisableAsync {
 		// Buffer: 1000 messages, poll interval: 10ms
 		finalWriter = diode.NewWriter(baseWriter, 1000, 10*time.Millisecond, func(missed int) {

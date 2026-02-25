@@ -252,7 +252,7 @@ func TestEventCache_GetEventsOrdered_Empty(t *testing.T) {
 		t.Fatalf("GetEventsOrdered() error = %v", err)
 	}
 
-	if result != nil && len(result) != 0 {
+	if len(result) != 0 {
 		t.Errorf("expected nil or empty slice, got length %d", len(result))
 	}
 }

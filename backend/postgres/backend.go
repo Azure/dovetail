@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -2128,13 +2127,6 @@ func (b *Backend) GetVersion(ctx context.Context) (uint64, error) {
 	return version, nil
 }
 
-// encodeUint64 encodes a uint64 to a byte slice (big-endian)
-func encodeUint64(v uint64) []byte {
-	buf := make([]byte, 8)
-	binary.BigEndian.PutUint64(buf, v)
-	return buf
-}
-
 // ============================================================
 // etcd-like Storage Model Types and Methods
 // ============================================================
@@ -2949,7 +2941,7 @@ func (b *Backend) EnsurePartitionCoverage(ctx context.Context, targetEventID int
 		// Check for overlap - if overlap exists, we have a data corruption issue
 		wouldOverlap := false
 		for _, c := range covered {
-			if !(maxNeeded < c.min || minNeeded > c.max) {
+			if maxNeeded >= c.min && minNeeded <= c.max {
 				wouldOverlap = true
 				logger.ErrorContext(ctx, "Partition boundary corruption detected - manual intervention required",
 					"needed_min", minNeeded, "needed_max", maxNeeded,

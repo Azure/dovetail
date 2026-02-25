@@ -79,15 +79,13 @@ type Store struct {
 
 	cancelFn context.CancelFunc
 
-	mu sync.RWMutex
 	wg sync.WaitGroup
 
 	// Watch registry for managing watch patterns and writing watch indexes
 	watchRegistry *WatchRegistry
 
 	// Per-pattern locks for serializing sequence allocation to reduce CAS contention
-	seqLocks   map[string]*sync.Mutex
-	seqLocksMu sync.Mutex
+	seqLocks map[string]*sync.Mutex
 
 	flake *goflake.Flake
 	// Pattern sequencers for assigning watch event sequence numbers using the backend sequences
@@ -471,13 +469,6 @@ func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transac
 	}
 
 	return t, nil
-}
-
-// getSnapshot returns a read-only snapshot for reading data without seeing uncommitted writes.
-// Snapshots provide proper read isolation and don't interfere with the write transaction pool.
-// Callers MUST call Close() on the returned snapshot when done.
-func (s *Store) getSnapshot(ctx context.Context) (backend.Snapshot, error) {
-	return s.backend.GetSnapshot(ctx)
 }
 
 // SequencerFactory is an interface for backends that can create native sequencers

@@ -362,7 +362,7 @@ func (c *DiskCache[V]) BatchSetWithBuffer(entries []struct {
 		}
 
 		// Add to batch using the data from our buffer
-		if err := batch.Set(pebbleKey, buf[dataStart:len(buf)], nil); err != nil {
+		if err := batch.Set(pebbleKey, buf[dataStart:], nil); err != nil {
 			return buf, fmt.Errorf("batch set: %w", err)
 		}
 	}

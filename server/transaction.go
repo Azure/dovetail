@@ -71,13 +71,6 @@ type pendingEntry struct {
 	version int64
 }
 
-// watchMatch represents a deferred watch index operation
-type watchMatch struct {
-	key     []byte
-	entry   RevisionEntry
-	matches []WatchIndexKey
-}
-
 // pendingLeaseGrant represents a lease grant queued for commit
 type pendingLeaseGrant struct {
 	leaseID    int64
@@ -86,8 +79,6 @@ type pendingLeaseGrant struct {
 
 type Transaction struct {
 	namespace string
-
-	mu sync.RWMutex
 
 	// Revision is the revision number assigned to this transaction
 	revision int64
@@ -100,13 +91,6 @@ type Transaction struct {
 
 	// Watch registry for matching watch patterns and writing watch indexes
 	watchRegistry *WatchRegistry
-
-	// Pre-allocated watch sequences (allocated before backend txn to ensure revision/sequence ordering)
-	allocatedSequences map[string]uint64 // Maps pattern key to its final (highest) sequence
-	patternSeqKeys     map[string][]byte // Maps pattern key to its sequence key
-
-	// Watch matches deferred until commit
-	watchMatches []watchMatch
 
 	committed chan struct{}
 
@@ -235,13 +219,6 @@ func (t *Transaction) parseWatchPattern(seqKey []byte) (WatchPatternType, []byte
 	patternData := seqKey[prefixLen+1:]
 
 	return patternType, patternData, nil
-}
-
-// parseRangePattern decodes length-prefixed range pattern into start and end keys.
-// Format: <start_len:2><start><end_len:2><end>
-// This avoids issues when keys contain "/" or other special characters.
-func parseRangePattern(patternData []byte) ([]byte, []byte, error) {
-	return decodeRangePattern(patternData)
 }
 
 // collectWatchIndexWrites generates watch index writes for the kv_watch_index table.

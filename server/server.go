@@ -122,7 +122,6 @@ type Server struct {
 
 	clusterId uint64
 	memberId  uint64
-	namespace string
 
 	store       Storer
 	broadcaster Broadcaster
@@ -797,32 +796,6 @@ func (s *Server) deleteKey(ctx context.Context, prev mvccpb.KeyValue, prevEventI
 		return &prev, nil
 	}
 	return nil, nil
-}
-
-// Logging helper functions
-
-// getCallerInfo retrieves caller information from gRPC context and runtime
-func (s *Server) getCallerInfo(ctx context.Context) (string, string, string) {
-	// Get client address from gRPC peer
-	clientAddr := "unknown"
-	if p, ok := peer.FromContext(ctx); ok {
-		clientAddr = p.Addr.String()
-	}
-
-	// Get user agent from gRPC metadata
-	userAgent := "unknown"
-	if ua := metadata.ValueFromIncomingContext(ctx, "user-agent"); len(ua) > 0 {
-		userAgent = ua[0]
-	}
-
-	// Get function name from runtime
-	pc, _, _, ok := runtime.Caller(1)
-	funcName := "unknown"
-	if ok {
-		funcName = runtime.FuncForPC(pc).Name()
-	}
-
-	return clientAddr, userAgent, funcName
 }
 
 func (s *Server) evaluateComparison(ctx context.Context, txn *Transaction, cmp *etcdserverpb.Compare) (bool, error) {
@@ -1769,28 +1742,6 @@ func (s *Server) Txn(ctx context.Context, request *etcdserverpb.TxnRequest) (res
 	}
 
 	return resp, nil
-}
-
-// collectKeysToLock recursively collects all keys that might be modified by the given operations
-func (s *Server) collectKeysToLock(operations []*etcdserverpb.RequestOp, keysToLock map[string]struct{}) {
-	for _, op := range operations {
-		switch req := op.Request.(type) {
-		case *etcdserverpb.RequestOp_RequestPut:
-			keysToLock[string(req.RequestPut.Key)] = struct{}{}
-		case *etcdserverpb.RequestOp_RequestDeleteRange:
-			// For delete range operations, we need to be more careful
-			// For simplicity, we'll lock the start key. In a more sophisticated implementation,
-			// you might want to determine all affected keys or use range locking
-			keysToLock[string(req.RequestDeleteRange.Key)] = struct{}{}
-		case *etcdserverpb.RequestOp_RequestTxn:
-			// Recursively collect keys from nested transactions
-			nestedTxn := req.RequestTxn
-			s.collectKeysToLock(nestedTxn.Success, keysToLock)
-			s.collectKeysToLock(nestedTxn.Failure, keysToLock)
-		case *etcdserverpb.RequestOp_RequestRange:
-			// Range operations don't modify keys, so no locking needed
-		}
-	}
 }
 
 // createHTTPServer creates an HTTP server with version and health endpoints
