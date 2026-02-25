@@ -1,0 +1,225 @@
+name: E2E
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+
+# Cancel in-progress runs for the same PR/branch
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-kubeadm:
+    name: E2E - kubeadm
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: >-
+      github.event_name == 'push' ||
+      contains(github.event.pull_request.labels.*.name, 'run-e2e')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create kubeconfig directory
+        run: mkdir -p kubeconfig
+
+      - name: Start Dovetail + PostgreSQL
+        run: docker compose -f docker-compose.dovetail.yml up -d --build --wait
+        timeout-minutes: 5
+
+      - name: Wait for Dovetail to be ready
+        run: |
+          echo "Waiting for Dovetail to be ready..."
+          for i in $(seq 1 30); do
+            if docker exec dovetail-server /dovetail --help >/dev/null 2>&1 || \
+               docker inspect --format='{{.State.Running}}' dovetail-server 2>/dev/null | grep -q true; then
+              echo "Dovetail container is running"
+              break
+            fi
+            echo "Waiting... ($i/30)"
+            sleep 2
+          done
+          # Verify dovetail is accepting connections
+          for i in $(seq 1 30); do
+            if docker exec dovetail-server sh -c 'true' 2>/dev/null; then
+              echo "Dovetail is ready"
+              break
+            fi
+            echo "Waiting for dovetail to accept connections... ($i/30)"
+            sleep 2
+          done
+
+      - name: Start Kubernetes control plane (kubeadm)
+        run: docker compose -f docker-compose.k8s.yml up -d
+        timeout-minutes: 10
+
+      - name: Wait for kubeconfig
+        run: |
+          echo "Waiting for kubeconfig to be generated..."
+          for i in $(seq 1 90); do
+            if [ -f ./kubeconfig/config ]; then
+              echo "Kubeconfig found"
+              break
+            fi
+            echo "Waiting for kubeconfig... ($i/90)"
+            sleep 2
+          done
+          if [ ! -f ./kubeconfig/config ]; then
+            echo "ERROR: Kubeconfig not found after 3 minutes"
+            docker compose -f docker-compose.k8s.yml logs
+            exit 1
+          fi
+
+      - name: Wait for API server to be ready
+        run: |
+          echo "Waiting for kube-apiserver to be ready..."
+          for i in $(seq 1 60); do
+            if kubectl --kubeconfig=./kubeconfig/config get ns default >/dev/null 2>&1; then
+              echo "API server is ready"
+              break
+            fi
+            echo "Waiting for API server... ($i/60)"
+            sleep 5
+          done
+
+      - name: Verify cluster
+        run: |
+          export KUBECONFIG=./kubeconfig/config
+          echo "=== Namespaces ==="
+          kubectl get ns
+          echo ""
+          echo "=== Pods (all namespaces) ==="
+          kubectl get pods -A || true
+          echo ""
+          echo "=== Cluster info ==="
+          kubectl cluster-info || true
+
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          echo "=== Dovetail logs ==="
+          docker compose -f docker-compose.dovetail.yml logs --tail=100
+          echo ""
+          echo "=== K8s init logs ==="
+          docker compose -f docker-compose.k8s.yml logs k8s-init --tail=100
+          echo ""
+          echo "=== API server logs ==="
+          docker compose -f docker-compose.k8s.yml logs kube-apiserver --tail=100
+          echo ""
+          echo "=== Controller manager logs ==="
+          docker compose -f docker-compose.k8s.yml logs kube-controller-manager --tail=50
+          echo ""
+          echo "=== Scheduler logs ==="
+          docker compose -f docker-compose.k8s.yml logs kube-scheduler --tail=50
+
+      - name: Teardown
+        if: always()
+        run: |
+          docker compose -f docker-compose.k8s.yml down -v
+          docker compose -f docker-compose.dovetail.yml down -v
+
+  e2e-k3s:
+    name: E2E - k3s
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: >-
+      github.event_name == 'push' ||
+      contains(github.event.pull_request.labels.*.name, 'run-e2e')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create kubeconfig directory
+        run: mkdir -p kubeconfig
+
+      - name: Start Dovetail + PostgreSQL
+        run: docker compose -f docker-compose.dovetail.yml up -d --build --wait
+        timeout-minutes: 5
+
+      - name: Wait for Dovetail to be ready
+        run: |
+          echo "Waiting for Dovetail to be ready..."
+          for i in $(seq 1 30); do
+            if docker inspect --format='{{.State.Running}}' dovetail-server 2>/dev/null | grep -q true; then
+              echo "Dovetail container is running"
+              break
+            fi
+            echo "Waiting... ($i/30)"
+            sleep 2
+          done
+
+      - name: Start k3s cluster
+        run: docker compose -f docker-compose.k3s.yml up -d
+        timeout-minutes: 10
+
+      - name: Wait for kubeconfig
+        run: |
+          echo "Waiting for kubeconfig to be generated..."
+          for i in $(seq 1 90); do
+            if [ -f ./kubeconfig/config ]; then
+              echo "Kubeconfig found"
+              break
+            fi
+            echo "Waiting for kubeconfig... ($i/90)"
+            sleep 2
+          done
+          if [ ! -f ./kubeconfig/config ]; then
+            echo "ERROR: Kubeconfig not found after 3 minutes"
+            docker compose -f docker-compose.k3s.yml logs
+            exit 1
+          fi
+
+      - name: Wait for k3s to be ready
+        run: |
+          echo "Waiting for k3s to be ready..."
+          for i in $(seq 1 60); do
+            if kubectl --kubeconfig=./kubeconfig/config get nodes >/dev/null 2>&1; then
+              echo "k3s is ready"
+              break
+            fi
+            echo "Waiting for k3s... ($i/60)"
+            sleep 5
+          done
+
+      - name: Verify cluster
+        run: |
+          export KUBECONFIG=./kubeconfig/config
+          echo "=== Nodes ==="
+          kubectl get nodes
+          echo ""
+          echo "=== Namespaces ==="
+          kubectl get ns
+          echo ""
+          echo "=== Pods (all namespaces) ==="
+          kubectl get pods -A || true
+          echo ""
+          echo "=== Cluster info ==="
+          kubectl cluster-info || true
+
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          echo "=== Dovetail logs ==="
+          docker compose -f docker-compose.dovetail.yml logs --tail=100
+          echo ""
+          echo "=== k3s server logs ==="
+          docker compose -f docker-compose.k3s.yml logs k3s-server --tail=100
+          echo ""
+          echo "=== k3s agent logs ==="
+          docker compose -f docker-compose.k3s.yml logs k3s-agent --tail=50
+          echo ""
+          echo "=== kubeconfig-setup logs ==="
+          docker compose -f docker-compose.k3s.yml logs kubeconfig-setup --tail=50
+
+      - name: Teardown
+        if: always()
+        run: |
+          docker compose -f docker-compose.k3s.yml down -v
+          docker compose -f docker-compose.dovetail.yml down -v

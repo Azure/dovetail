@@ -21,7 +21,7 @@ services:
       - --write-kubeconfig-mode=644
       - --bind-address=0.0.0.0
       - --https-listen-port=6443
-      - --datastore-endpoint=http://host.docker.internal:3379
+      - --datastore-endpoint=http://dovetail-server:3379
       - --cluster-cidr=10.244.0.0/16
       - --service-cidr=10.96.0.0/12
       - --cluster-dns=10.96.0.10
@@ -43,10 +43,9 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     privileged: true
     restart: unless-stopped
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     networks:
       - k3s-network
+      - dovetail-net
     tmpfs:
       - /run
       - /var/run
@@ -159,3 +158,5 @@ networks:
   k3s-network:
     driver: bridge
     name: dovetail-k3s-network
+  dovetail-net:
+    external: true
