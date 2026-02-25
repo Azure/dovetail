@@ -19,7 +19,7 @@ exclude google.golang.org/genproto v0.0.0-20230410155749-daa745c078e1
 replace google.golang.org/genproto => google.golang.org/genproto/googleapis/api v0.0.0-20250303144028-a0af3efb3deb
 
 require (
-	github.com/anishathalye/porcupine v1.0.3
+	github.com/anishathalye/porcupine v1.1.0
 	github.com/cespare/xxhash v1.1.0
 	github.com/cockroachdb/pebble v1.1.5
 	github.com/davidnarayan/go-flake v0.0.0-20180604195229-c680a61bf75c
