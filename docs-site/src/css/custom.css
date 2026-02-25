@@ -1,0 +1,131 @@
+/**
+ * Any CSS included here will be global. The classic template
+ * bundles Infima by default. Infima is a CSS framework designed to
+ * work well for content-centric websites.
+ */
+
+/* Mintlify-inspired Theme */
+:root {
+  /* Primary Color: #0066FF (Blue) */
+  --ifm-color-primary: #0066ff;
+  --ifm-color-primary-dark: #005ce6;
+  --ifm-color-primary-darker: #0057d9;
+  --ifm-color-primary-darkest: #0047b3;
+  --ifm-color-primary-light: #1a75ff;
+  --ifm-color-primary-lighter: #267dff;
+  --ifm-color-primary-lightest: #4d94ff;
+  
+  --ifm-code-font-size: 95%;
+  --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.1);
+
+  /* Typography */
+  --ifm-font-family-base: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, 'Open Sans', 'Helvetica Neue', sans-serif;
+  --ifm-heading-font-weight: 700;
+  --ifm-font-size-base: 16px;
+  --ifm-line-height-base: 1.6;
+
+  /* Layout */
+  --ifm-navbar-height: 64px;
+  --ifm-navbar-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+  --ifm-toc-border-color: var(--ifm-color-emphasis-200);
+}
+
+/* Dark Mode Overrides */
+[data-theme='dark'] {
+  --ifm-color-primary: #3385ff;
+  --ifm-color-primary-dark: #1a75ff;
+  --ifm-color-primary-darker: #0066ff;
+  --ifm-color-primary-darkest: #005ce6;
+  --ifm-color-primary-light: #4d94ff;
+  --ifm-color-primary-lighter: #66a3ff;
+  --ifm-color-primary-lightest: #80b3ff;
+  
+  --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.3);
+  
+  --ifm-background-color: #0f1117;
+  --ifm-background-surface-color: #16181d;
+}
+
+/* Navbar */
+.navbar {
+  box-shadow: var(--ifm-navbar-shadow);
+  border-bottom: 1px solid var(--ifm-color-emphasis-200);
+}
+
+[data-theme='dark'] .navbar {
+  border-bottom-color: var(--ifm-color-emphasis-100);
+  background-color: var(--ifm-background-surface-color);
+}
+
+/* Sidebar */
+.theme-doc-sidebar-menu {
+  font-size: 0.95rem;
+  padding-top: 1rem;
+}
+
+.menu__link {
+  border-radius: 6px;
+  color: var(--ifm-color-content-secondary);
+}
+
+.menu__link--active {
+  background-color: var(--ifm-color-primary-lightest);
+  color: var(--ifm-color-primary-darkest);
+  font-weight: 600;
+}
+
+[data-theme='dark'] .menu__link--active {
+  background-color: rgba(51, 133, 255, 0.15);
+  color: var(--ifm-color-primary-lightest);
+}
+
+/* Cards */
+.card {
+  border-radius: 12px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
+  border: 1px solid var(--ifm-color-emphasis-200);
+  transition: all 0.2s ease;
+}
+
+.card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 16px rgba(0, 0, 0, 0.1);
+  border-color: var(--ifm-color-primary);
+}
+
+/* Code Blocks */
+[class*='codeBlockContainer'] {
+  border-radius: 8px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
+}
+
+/* Buttons */
+.button {
+  border-radius: 8px;
+  font-weight: 600;
+  transition: all 0.2s ease;
+}
+
+.button--primary {
+  box-shadow: 0 4px 14px rgba(0, 102, 255, 0.3);
+}
+
+.button--primary:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 20px rgba(0, 102, 255, 0.4);
+}
+
+.button--secondary {
+  background: var(--ifm-color-emphasis-100);
+  border-color: transparent;
+  color: var(--ifm-color-content);
+}
+
+.button--secondary:hover {
+  background: var(--ifm-color-emphasis-200);
+}
+
+/* Footer */
+.footer {
+  border-top: 1px solid var(--ifm-color-emphasis-200);
+}

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 200" width="560" height="200" fill="none">
+  <!-- background -->
+  <rect x="1" y="1" width="558" height="198" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+  <!-- title -->
+  <text x="280" y="28" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12" font-weight="700" fill="#64748b" letter-spacing="1">BEFORE COMPACTION</text>
+  <!-- before: revision blocks -->
+  <rect x="24" y="40" width="48" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="48" y="60" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r1</text>
+  <rect x="78" y="40" width="48" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="102" y="60" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r2</text>
+  <rect x="132" y="40" width="48" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="156" y="60" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r3</text>
+  <rect x="186" y="40" width="48" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="210" y="60" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r4</text>
+  <rect x="240" y="40" width="48" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="264" y="60" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r5</text>
+  <rect x="294" y="40" width="48" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="318" y="60" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r6</text>
+  <rect x="348" y="40" width="48" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="372" y="60" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r7</text>
+  <rect x="402" y="40" width="48" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="426" y="60" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r8</text>
+  <rect x="456" y="40" width="48" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="480" y="60" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r9</text>
+  <rect x="510" y="40" width="34" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="527" y="60" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r10</text>
+  <!-- compact arrow -->
+  <text x="280" y="98" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="700" fill="#f59e0b">Compact(revision=5)</text>
+  <line x1="150" y1="92" x2="230" y2="92" stroke="#f59e0b" stroke-width="1"/>
+  <line x1="330" y1="92" x2="410" y2="92" stroke="#f59e0b" stroke-width="1"/>
+  <!-- after label -->
+  <text x="280" y="124" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12" font-weight="700" fill="#64748b" letter-spacing="1">AFTER COMPACTION</text>
+  <!-- compacted region -->
+  <rect x="24" y="134" width="264" height="32" rx="4" fill="#fef3c7" stroke="#fcd34d" stroke-width="0.75"/>
+  <text x="156" y="154" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="600" fill="#b45309">COMPACTED</text>
+  <!-- remaining revisions -->
+  <rect x="294" y="134" width="48" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="318" y="154" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r6</text>
+  <rect x="348" y="134" width="48" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="372" y="154" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r7</text>
+  <rect x="402" y="134" width="48" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="426" y="154" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r8</text>
+  <rect x="456" y="134" width="48" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="480" y="154" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r9</text>
+  <rect x="510" y="134" width="34" height="32" rx="4" fill="#dbeafe" stroke="#93c5fd" stroke-width="0.75"/>
+  <text x="527" y="154" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e40af">r10</text>
+  <!-- footer notes -->
+  <text x="280" y="186" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">Reads at rev 1-5 return ErrCompacted  |  Watches cannot start before rev 5  |  Latest values preserved</text>
+</svg>

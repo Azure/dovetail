@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 260" width="600" height="260" fill="none">
+  <defs>
+    <linearGradient id="hdr" x1="0" y1="0" x2="600" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3b82f6"/>
+      <stop offset="1" stop-color="#1e40af"/>
+    </linearGradient>
+  </defs>
+  <!-- outer box -->
+  <rect x="1" y="1" width="598" height="258" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+  <!-- header bar -->
+  <rect x="1" y="1" width="598" height="40" rx="12" fill="url(#hdr)"/>
+  <rect x="1" y="28" width="598" height="13" fill="url(#hdr)"/>
+  <text x="300" y="27" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="15" font-weight="700" fill="#ffffff">Key-Value Store</text>
+  <!-- column headers -->
+  <text x="80" y="68" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12" font-weight="700" fill="#64748b" letter-spacing="1">KEY</text>
+  <text x="420" y="68" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12" font-weight="700" fill="#64748b" letter-spacing="1">VALUE</text>
+  <!-- divider -->
+  <line x1="24" y1="78" x2="576" y2="78" stroke="#e2e8f0" stroke-width="1"/>
+  <!-- row 1 -->
+  <rect x="16" y="86" width="568" height="36" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.75"/>
+  <text x="32" y="109" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#1e293b">/registry/pods/default/nginx</text>
+  <text x="300" y="109" font-family="-apple-system,sans-serif" font-size="13" fill="#94a3b8">→</text>
+  <text x="320" y="109" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#475569">{ pod spec … }</text>
+  <!-- row 2 -->
+  <rect x="16" y="128" width="568" height="36" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="0.75"/>
+  <text x="32" y="151" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#1e293b">/registry/pods/default/redis</text>
+  <text x="300" y="151" font-family="-apple-system,sans-serif" font-size="13" fill="#94a3b8">→</text>
+  <text x="320" y="151" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#475569">{ pod spec … }</text>
+  <!-- row 3 -->
+  <rect x="16" y="170" width="568" height="36" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.75"/>
+  <text x="32" y="193" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#1e293b">/registry/services/default/api</text>
+  <text x="300" y="193" font-family="-apple-system,sans-serif" font-size="13" fill="#94a3b8">→</text>
+  <text x="320" y="193" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#475569">{ service spec … }</text>
+  <!-- row 4 -->
+  <rect x="16" y="212" width="568" height="36" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="0.75"/>
+  <text x="32" y="235" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#1e293b">/config/app/settings</text>
+  <text x="300" y="235" font-family="-apple-system,sans-serif" font-size="13" fill="#94a3b8">→</text>
+  <text x="320" y="235" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#475569">{ configuration … }</text>
+</svg>

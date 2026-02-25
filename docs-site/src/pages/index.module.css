@@ -1,0 +1,178 @@
+/**
+ * CSS Module for the landing page
+ */
+
+.heroBanner {
+  padding: 6rem 0;
+  position: relative;
+  overflow: hidden;
+  background: #ffffff;
+  text-align: left;
+}
+
+[data-theme='dark'] .heroBanner {
+  background: var(--ifm-background-color);
+}
+
+.heroContent {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 48px;
+  max-width: 1200px;
+  margin: 0 auto;
+}
+
+.heroLogo {
+  width: 160px;
+  height: 160px;
+  flex-shrink: 0;
+}
+
+.heroTitle {
+  font-size: 3.5rem;
+  font-weight: 800;
+  margin-bottom: 24px;
+  color: #1a1a2e; /* Dark navy/black for contrast */
+}
+
+[data-theme='dark'] .heroTitle {
+  color: var(--ifm-color-content);
+}
+
+.heroSubtitle {
+  font-size: 1.5rem;
+  color: var(--ifm-color-content-secondary);
+  margin-bottom: 32px;
+  max-width: 600px; /* Limit width for readability */
+}
+
+.buttons {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start; /* Align left */
+  gap: 16px;
+  margin-top: 32px;
+}
+
+@media (max-width: 768px) {
+  .heroBanner {
+    text-align: center;
+    padding: 4rem 0;
+  }
+
+  .heroContent {
+    flex-direction: column;
+    gap: 32px;
+  }
+
+  .heroLogo {
+    width: 120px;
+    height: 120px;
+  }
+
+  .buttons {
+    justify-content: center;
+  }
+
+  .heroSubtitle {
+    margin-left: auto;
+    margin-right: auto;
+  }
+}
+
+.features {
+  padding: 4rem 0;
+  background-color: var(--ifm-background-color);
+}
+
+.featuresGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 24px;
+  margin-top: 2rem;
+}
+
+.featureCard {
+  padding: 24px;
+  border-radius: 12px;
+  background: var(--ifm-card-background-color);
+  border: 1px solid var(--ifm-color-emphasis-200);
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+  height: 100%;
+}
+
+.featureCard:hover {
+  transform: translateY(-4px);
+  box-shadow: 0 12px 24px rgba(0, 0, 0, 0.1);
+  border-color: var(--ifm-color-primary);
+}
+
+.featureTitle {
+  font-size: 1.25rem;
+  font-weight: 700;
+  margin-bottom: 12px;
+  color: var(--ifm-color-content);
+}
+
+.featureDescription {
+  color: var(--ifm-color-content-secondary);
+  line-height: 1.6;
+  margin-bottom: 0;
+}
+
+.quickNav {
+  padding: 4rem 0;
+  background: var(--ifm-color-emphasis-100);
+}
+
+.sectionTitle {
+  text-align: center;
+  margin-bottom: 3rem;
+  font-size: 2.5rem;
+  font-weight: 700;
+}
+
+.navGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 24px;
+}
+
+.navCard {
+  display: block;
+  padding: 24px;
+  border-radius: 12px;
+  background: var(--ifm-card-background-color);
+  border: 1px solid var(--ifm-color-emphasis-200);
+  text-decoration: none !important;
+  transition: all 0.2s ease;
+  height: 100%;
+}
+
+.navCard:hover {
+  border-color: var(--ifm-color-primary);
+  transform: translateY(-2px);
+  box-shadow: 0 8px 16px rgba(0, 0, 0, 0.08);
+}
+
+.navCardTitle {
+  font-size: 1.2rem;
+  font-weight: 700;
+  margin-bottom: 8px;
+  color: var(--ifm-color-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.navCardDesc {
+  color: var(--ifm-color-content-secondary);
+  font-size: 0.95rem;
+  margin: 0;
+}
+
+/* Dark mode adjustments */
+[data-theme='dark'] .quickNav {
+  background: var(--ifm-background-surface-color);
+}
