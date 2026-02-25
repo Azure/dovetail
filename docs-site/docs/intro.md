@@ -14,7 +14,7 @@ Dovetail is an etcd-compatible key-value store that uses PostgreSQL as its stora
 
 ## Scaling Large Kubernetes Clusters
 
-At the scale of 100,000+ nodes or millions of resources, a single etcd cluster becomes a bottleneck. The standard mitigation is sharding etcd by API resource type — running separate etcd clusters for Events, CustomResources, and core resources. This works, but it means managing multiple etcd clusters, each with its own backup schedule, monitoring, and capacity planning.
+At the scale of 100,000+ nodes or millions of resources, a single etcd cluster becomes a bottleneck. The standard mitigation is sharding etcd by API resource type — running separate etcd clusters for Events, custom resources, and core resources. This works, but it means managing multiple etcd clusters, each with its own backup schedule, monitoring, and capacity planning.
 
 Dovetail replaces etcd with PostgreSQL, which is purpose-built for large datasets and high write throughput. A single PostgreSQL instance (or a managed service like Azure Database for PostgreSQL) can handle workloads that would require multiple sharded etcd clusters, without the operational overhead of managing them.
 
@@ -22,13 +22,11 @@ Dovetail replaces etcd with PostgreSQL, which is purpose-built for large dataset
 
 Every Kubernetes control plane requires an etcd instance. At fleet scale — hundreds or thousands of clusters — provisioning, monitoring, and backing up all those etcd instances becomes a significant operational burden.
 
-Dovetail allows multiple Kubernetes clusters to share a single PostgreSQL database. Each cluster gets its own namespace, which maps to a separate PostgreSQL schema and database user for strong tenant isolation. This consolidates etcd storage into a single, well-understood database that teams already know how to operate.
+Dovetail allows multiple Kubernetes clusters to share managed PostgreSQL infrastructure. Each cluster gets its own namespace, which maps to a separate PostgreSQL schema and database user for strong tenant isolation. This consolidates etcd storage into a well-understood database that teams already know how to operate, backed by extensive community tooling and knowledge for PostgreSQL and PostgreSQL-compatible databases such as Citus and CockroachDB.
 
 ## How It Works
 
 Dovetail is a stateless translation layer that sits between etcd clients and PostgreSQL. It receives etcd gRPC requests, translates them into SQL operations, and returns etcd-compatible responses.
-
-Multiple Dovetail instances can run simultaneously for availability. A leader election mechanism coordinates revision allocation — only one instance allocates revisions at a time, with automatic failover if the leader becomes unavailable.
 
 Namespaces provide tenant isolation. Each namespace uses a separate PostgreSQL schema and database user, ensuring that data from different tenants is fully isolated at the database level.
 
