@@ -11,6 +11,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+const postgresMaxStartupRetries = 60
+
 // Shared postgres instance for all tests
 var (
 	sharedPostgres   *postgres
@@ -85,7 +87,7 @@ func StartPostgres(ctx context.Context) (*postgres, error) {
 	dsn := "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=dovetail sslmode=disable"
 
 	var pool *pgxpool.Pool
-	maxRetries := 60 // Wait up to 60 seconds
+	maxRetries := postgresMaxStartupRetries // Wait up to 60 seconds
 	for i := 0; i < maxRetries; i++ {
 		pool, err = pgxpool.New(ctx, dsn)
 		if err != nil {
@@ -154,23 +156,43 @@ func (p *postgres) ClearData() error {
 	ctx := context.Background()
 
 	// Truncate data tables (including event-based storage model tables)
-	_, _ = p.pool.Exec(ctx, "TRUNCATE TABLE kv")
-	_, _ = p.pool.Exec(ctx, "TRUNCATE TABLE cluster_metadata")
-	_, _ = p.pool.Exec(ctx, "TRUNCATE TABLE kv_events RESTART IDENTITY CASCADE")
-	_, _ = p.pool.Exec(ctx, "TRUNCATE TABLE kv_latest")
-	_, _ = p.pool.Exec(ctx, "TRUNCATE TABLE kv_leases")
-	_, _ = p.pool.Exec(ctx, "TRUNCATE TABLE kv_key_leases")
+	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE kv"); err != nil {
+		return fmt.Errorf("failed to truncate kv: %w", err)
+	}
+	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE cluster_metadata"); err != nil {
+		return fmt.Errorf("failed to truncate cluster_metadata: %w", err)
+	}
+	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE kv_events RESTART IDENTITY CASCADE"); err != nil {
+		return fmt.Errorf("failed to truncate kv_events: %w", err)
+	}
+	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE kv_latest"); err != nil {
+		return fmt.Errorf("failed to truncate kv_latest: %w", err)
+	}
+	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE kv_leases"); err != nil {
+		return fmt.Errorf("failed to truncate kv_leases: %w", err)
+	}
+	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE kv_key_leases"); err != nil {
+		return fmt.Errorf("failed to truncate kv_key_leases: %w", err)
+	}
 
 	// Reset compaction metadata
-	_, _ = p.pool.Exec(ctx, "TRUNCATE TABLE kv_compaction")
-	_, _ = p.pool.Exec(ctx, "INSERT INTO kv_compaction (id, compacted_revision, compacted_event_id) VALUES (1, 0, 0) ON CONFLICT (id) DO NOTHING")
+	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE kv_compaction"); err != nil {
+		return fmt.Errorf("failed to truncate kv_compaction: %w", err)
+	}
+	if _, err := p.pool.Exec(ctx, "INSERT INTO kv_compaction (id, compacted_revision, compacted_event_id) VALUES (1, 0, 0) ON CONFLICT (id) DO NOTHING"); err != nil {
+		return fmt.Errorf("failed to reset kv_compaction: %w", err)
+	}
 
 	// Reset watermark tables (used by WatermarkManager for revision tracking)
-	_, _ = p.pool.Exec(ctx, "SELECT setval('revision_seq', 0)")
-	_, _ = p.pool.Exec(ctx, "UPDATE revision_watermark SET visible_revision = 0 WHERE id = true")
+	if _, err := p.pool.Exec(ctx, "SELECT setval('revision_seq', 0)"); err != nil {
+		return fmt.Errorf("failed to reset revision_seq: %w", err)
+	}
+	if _, err := p.pool.Exec(ctx, "UPDATE revision_watermark SET visible_revision = 0 WHERE id = true"); err != nil {
+		return fmt.Errorf("failed to reset revision_watermark: %w", err)
+	}
 
 	// Drop all dovetail sequences to reset revision counters
-	_, _ = p.pool.Exec(ctx, `
+	if _, err := p.pool.Exec(ctx, `
 		DO $$
 		DECLARE
 			seq_name TEXT;
@@ -182,7 +204,9 @@ func (p *postgres) ClearData() error {
 				EXECUTE 'DROP SEQUENCE IF EXISTS ' || seq_name;
 			END LOOP;
 		END $$
-	`)
+	`); err != nil {
+		return fmt.Errorf("failed to drop dovetail sequences: %w", err)
+	}
 
 	return nil
 }
