@@ -76,6 +76,8 @@ jobs:
             docker compose -f docker-compose.k8s.yml logs
             exit 1
           fi
+          # Fix ownership — file is created by root inside the container
+          sudo chown $(id -u):$(id -g) ./kubeconfig/config
 
       - name: Wait for API server to be ready
         run: |
@@ -185,6 +187,8 @@ jobs:
             docker compose -f docker-compose.k3s.yml logs
             exit 1
           fi
+          # Fix ownership — file is created by root inside the container
+          sudo chown $(id -u):$(id -g) ./kubeconfig/config
 
       - name: Wait for k3s to be ready
         run: |
