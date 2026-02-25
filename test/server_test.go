@@ -856,7 +856,7 @@ func TestServer_Status(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		require.Greater(t, resp.Header.MemberId, uint64(0))
-		require.Equal(t, "3.6.5", resp.Version)
+		require.Equal(t, "3.6.8", resp.Version)
 	})
 }
 
