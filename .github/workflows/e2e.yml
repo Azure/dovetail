@@ -38,18 +38,18 @@ jobs:
         run: |
           echo "Waiting for Dovetail to be ready..."
           for i in $(seq 1 30); do
-            if docker exec dovetail-server /dovetail --help >/dev/null 2>&1 || \
-               docker inspect --format='{{.State.Running}}' dovetail-server 2>/dev/null | grep -q true; then
+            if docker inspect --format='{{.State.Running}}' dovetail-server 2>/dev/null | grep -q true; then
               echo "Dovetail container is running"
               break
             fi
             echo "Waiting... ($i/30)"
             sleep 2
           done
-          # Verify dovetail is accepting connections
+          # Verify dovetail is accepting connections on port 3379
           for i in $(seq 1 30); do
-            if docker exec dovetail-server sh -c 'true' 2>/dev/null; then
-              echo "Dovetail is ready"
+            if curl -sf http://localhost:3379/ >/dev/null 2>&1 || \
+               (echo > /dev/tcp/localhost/3379) 2>/dev/null; then
+              echo "Dovetail is ready and accepting connections"
               break
             fi
             echo "Waiting for dovetail to accept connections... ($i/30)"
@@ -152,6 +152,16 @@ jobs:
               break
             fi
             echo "Waiting... ($i/30)"
+            sleep 2
+          done
+          # Verify dovetail is accepting connections on port 3379
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:3379/ >/dev/null 2>&1 || \
+               (echo > /dev/tcp/localhost/3379) 2>/dev/null; then
+              echo "Dovetail is ready and accepting connections"
+              break
+            fi
+            echo "Waiting for dovetail to accept connections... ($i/30)"
             sleep 2
           done
 
