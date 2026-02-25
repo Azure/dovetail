@@ -38,7 +38,6 @@ type RevisionEntry struct {
 	PrevKvLease          int64  // Previous event's lease ID
 }
 
-
 // PackedRevisionEntry provides zero-copy access to a RevisionEntry stored in a packed binary format.
 // The binary layout places all fixed-size fields first for optimal memory alignment:
 //

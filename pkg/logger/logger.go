@@ -44,9 +44,9 @@ func (l Level) String() string {
 // Logger wraps zerolog.Logger with additional functionality
 type Logger struct {
 	zl     zerolog.Logger
-	level  *int64            // atomic storage for current log level
-	group  string            // group prefix for WithGroup support
-	fields map[string]any    // fields added via With()
+	level  *int64         // atomic storage for current log level
+	group  string         // group prefix for WithGroup support
+	fields map[string]any // fields added via With()
 }
 
 // Config holds logger configuration

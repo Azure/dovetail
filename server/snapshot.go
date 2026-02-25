@@ -174,8 +174,8 @@ var revisionEntryPool = sync.Pool{
 type Snapshot struct {
 	namespace  string
 	snapshot   backend.Snapshot
-	store      *Store       // Reference to store for cache access
-	eventCache *EventCache  // Event cache for split-query optimization
+	store      *Store      // Reference to store for cache access
+	eventCache *EventCache // Event cache for split-query optimization
 }
 
 // NewSnapshot creates a new Snapshot with the given namespace, backend snapshot, and index snapshot.
@@ -184,7 +184,7 @@ func NewSnapshot(namespace string, backendSnapshot backend.Snapshot, store *Stor
 		namespace:  namespace,
 		snapshot:   backendSnapshot,
 		eventCache: NewEventCache(store),
-		store:     store,
+		store:      store,
 	}
 }
 

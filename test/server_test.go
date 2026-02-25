@@ -2432,7 +2432,7 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 		Port:                 "3379",
 		Backend:              backend,
 		MaxWatchBatchSize:    1,
-		CacheDir:             "", // Empty CacheDir skips disk-based bitcache for faster tests
+		CacheDir:             "",   // Empty CacheDir skips disk-based bitcache for faster tests
 		SkipInitialDiscovery: true, // Skip initial WatchRegistry discovery for faster startup
 	})
 	require.NoError(t, err)
