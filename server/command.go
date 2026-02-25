@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -10,7 +9,6 @@ import (
 	"math/rand"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1407,31 +1405,6 @@ func (cq *CommandQueue) logPoolStats() {
 	)
 }
 
-// summarizeInts returns a compact string representation of an int slice
-func summarizeInts(vals []int) string {
-	if len(vals) == 0 {
-		return "[]"
-	}
-	if len(vals) <= 8 {
-		// Show all values for small slices
-		var parts []string
-		for _, v := range vals {
-			parts = append(parts, fmt.Sprintf("%d", v))
-		}
-		return "[" + strings.Join(parts, ",") + "]"
-	}
-	// For large slices, show first 4 and last 4
-	var parts []string
-	for _, v := range vals[:4] {
-		parts = append(parts, fmt.Sprintf("%d", v))
-	}
-	parts = append(parts, "...")
-	for _, v := range vals[len(vals)-4:] {
-		parts = append(parts, fmt.Sprintf("%d", v))
-	}
-	return "[" + strings.Join(parts, ",") + "]"
-}
-
 // PutCommand implements Command for Put operations
 type PutCommand struct {
 	server    *Server
@@ -1547,12 +1520,10 @@ func (c *TxnCommand) Execute(ctx context.Context, txn *Transaction, revision int
 		switch op.Request.(type) {
 		case *etcdserverpb.RequestOp_RequestPut, *etcdserverpb.RequestOp_RequestDeleteRange:
 			hasWriteOperations = true
-			break
 		case *etcdserverpb.RequestOp_RequestTxn:
 			// For nested transactions, we need to check recursively
 			// For now, we'll be conservative and assume they might have writes
 			hasWriteOperations = true
-			break
 		}
 	}
 
@@ -1638,18 +1609,6 @@ func (c *TxnCommand) checkPrevKvInOperations(operations []*etcdserverpb.RequestO
 		case *etcdserverpb.RequestOp_RequestTxn:
 			// Check nested transaction recursively
 			if c.checkPrevKvInOperations(req.RequestTxn.Success) || c.checkPrevKvInOperations(req.RequestTxn.Failure) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// Helper function to check if keys overlap (for range operations)
-func keysOverlap(keys1, keys2 [][]byte) bool {
-	for _, k1 := range keys1 {
-		for _, k2 := range keys2 {
-			if bytes.Equal(k1, k2) {
 				return true
 			}
 		}

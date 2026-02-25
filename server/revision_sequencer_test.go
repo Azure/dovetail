@@ -637,7 +637,7 @@ func TestRevisionSequencer_ConcurrentAllocationCorrectness(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < allocationsPerGoroutine; i++ {
-				start, count, endRev, err := seq.AllocateRevisions(nil, 1)
+				start, count, endRev, err := seq.AllocateRevisions(context.Background(), 1)
 				if err != nil {
 					t.Errorf("AllocateRevisions failed: %v", err)
 					return
@@ -699,7 +699,7 @@ func TestRevisionSequencer_ConcurrentCommitAbandonRace(t *testing.T) {
 	// Pre-allocate all revisions
 	endRevisions := make([]int64, numRevisions)
 	for i := 0; i < numRevisions; i++ {
-		_, _, endRev, err := seq.AllocateRevisions(nil, 1)
+		_, _, endRev, err := seq.AllocateRevisions(context.Background(), 1)
 		if err != nil {
 			t.Fatalf("AllocateRevisions failed: %v", err)
 		}
@@ -754,7 +754,7 @@ func TestRevisionSequencer_AllocationUnderContention(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < opsPerGoroutine; i++ {
 				// Allocate
-				_, count, endRev, err := seq.AllocateRevisions(nil, rand.Intn(5)+1)
+				_, count, endRev, err := seq.AllocateRevisions(context.Background(), rand.Intn(5)+1)
 				if err != nil {
 					return
 				}
@@ -789,7 +789,7 @@ func TestRevisionSequencer_WatermarkAdvancementCorrectness(t *testing.T) {
 	for i := 0; i < numRevisions; i++ {
 		go func(idx int) {
 			defer wg.Done()
-			_, _, endRev, err := seq.AllocateRevisions(nil, 1)
+			_, _, endRev, err := seq.AllocateRevisions(context.Background(), 1)
 			if err != nil {
 				t.Errorf("AllocateRevisions failed: %v", err)
 				return
@@ -830,7 +830,7 @@ func TestRevisionSequencer_NoSkippedRevisions(t *testing.T) {
 
 	// Allocate and mark complete all revisions sequentially
 	for i := 0; i < numRevisions; i++ {
-		_, _, endRev, err := seq.AllocateRevisions(nil, 1)
+		_, _, endRev, err := seq.AllocateRevisions(context.Background(), 1)
 		if err != nil {
 			t.Fatalf("AllocateRevisions failed: %v", err)
 		}
@@ -863,7 +863,7 @@ func TestRevisionSequencer_NoLeakedRevisions(t *testing.T) {
 	// Allocate revisions and mark all complete
 	// (commit and abandon are now the same - both call MarkComplete)
 	for i := 0; i < numRevisions; i++ {
-		_, _, endRev, err := seq.AllocateRevisions(nil, 1)
+		_, _, endRev, err := seq.AllocateRevisions(context.Background(), 1)
 		if err != nil {
 			t.Fatalf("AllocateRevisions failed: %v", err)
 		}
@@ -894,7 +894,7 @@ func TestRevisionSequencer_OutOfOrderCommit(t *testing.T) {
 	// Allocate 5 revisions
 	endRevisions := make([]int64, 5)
 	for i := 0; i < 5; i++ {
-		_, _, endRev, err := seq.AllocateRevisions(nil, 1)
+		_, _, endRev, err := seq.AllocateRevisions(context.Background(), 1)
 		if err != nil {
 			t.Fatalf("AllocateRevisions failed: %v", err)
 		}
@@ -929,7 +929,7 @@ func TestRevisionSequencer_GapHandling(t *testing.T) {
 	// Allocate 3 revisions
 	endRevisions := make([]int64, 3)
 	for i := 0; i < 3; i++ {
-		_, _, endRev, err := seq.AllocateRevisions(nil, 1)
+		_, _, endRev, err := seq.AllocateRevisions(context.Background(), 1)
 		if err != nil {
 			t.Fatalf("AllocateRevisions failed: %v", err)
 		}
@@ -969,7 +969,7 @@ func TestRevisionSequencer_SingleRevisionAllocation(t *testing.T) {
 
 	prev := int64(0)
 	for i := 0; i < count; i++ {
-		start, cnt, endRev, err := seq.AllocateRevisions(nil, 1)
+		start, cnt, endRev, err := seq.AllocateRevisions(context.Background(), 1)
 		if err != nil {
 			t.Fatalf("AllocateRevisions failed: %v", err)
 		}
@@ -999,7 +999,7 @@ func TestRevisionSequencer_LargeBatchAllocation(t *testing.T) {
 
 	seq := setupTestSequencerWithUpperBound(1, int64(batchSize+100))
 
-	start, count, endRev, err := seq.AllocateRevisions(nil, batchSize)
+	start, count, endRev, err := seq.AllocateRevisions(context.Background(), batchSize)
 	if err != nil {
 		t.Fatalf("AllocateRevisions failed: %v", err)
 	}
@@ -1027,7 +1027,7 @@ func TestRevisionSequencer_ZeroAllocation(t *testing.T) {
 
 	seq := setupTestSequencerWithUpperBound(1, 100)
 
-	start, count, endRev, err := seq.AllocateRevisions(nil, 0)
+	start, count, endRev, err := seq.AllocateRevisions(context.Background(), 0)
 	if err != nil {
 		t.Errorf("AllocateRevisions(0) failed: %v", err)
 	}
@@ -1044,7 +1044,7 @@ func TestRevisionSequencer_NegativeAllocation(t *testing.T) {
 
 	seq := setupTestSequencerWithUpperBound(1, 100)
 
-	start, count, endRev, err := seq.AllocateRevisions(nil, -5)
+	start, count, endRev, err := seq.AllocateRevisions(context.Background(), -5)
 	if err != nil {
 		t.Errorf("AllocateRevisions(-5) failed: %v", err)
 	}
@@ -1082,7 +1082,7 @@ func TestRevisionSequencer_HighThroughputAllocation(t *testing.T) {
 			defer wg.Done()
 			localCount := int64(0)
 			for i := 0; i < allocationsPerGoroutine; i++ {
-				_, count, endRev, err := seq.AllocateRevisions(nil, 1)
+				_, count, endRev, err := seq.AllocateRevisions(context.Background(), 1)
 				if err != nil {
 					return
 				}
@@ -1150,7 +1150,7 @@ func TestRevisionSequencer_MixedWorkload(t *testing.T) {
 
 				// Allocate
 				n := rand.Intn(10) + 1
-				_, count, endRev, err := seq.AllocateRevisions(nil, n)
+				_, count, endRev, err := seq.AllocateRevisions(context.Background(), n)
 				if err != nil {
 					continue
 				}
@@ -1189,7 +1189,7 @@ func BenchmarkAllocateRevisions_Serial(b *testing.B) {
 	b.ReportAllocs()
 
 	for i := 0; i < b.N; i++ {
-		_, count, endRev, _ := seq.AllocateRevisions(nil, 1)
+		_, count, endRev, _ := seq.AllocateRevisions(context.Background(), 1)
 		if count > 0 {
 			seq.MarkComplete(endRev)
 		}
@@ -1204,7 +1204,7 @@ func BenchmarkAllocateRevisions_Parallel(b *testing.B) {
 
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			_, count, endRev, _ := seq.AllocateRevisions(nil, 1)
+			_, count, endRev, _ := seq.AllocateRevisions(context.Background(), 1)
 			if count > 0 {
 				seq.MarkComplete(endRev)
 			}
@@ -1219,7 +1219,7 @@ func BenchmarkAllocateRevisions_BatchOf10(b *testing.B) {
 	b.ReportAllocs()
 
 	for i := 0; i < b.N; i++ {
-		_, count, endRev, _ := seq.AllocateRevisions(nil, 10)
+		_, count, endRev, _ := seq.AllocateRevisions(context.Background(), 10)
 		if count > 0 {
 			seq.MarkComplete(endRev)
 		}
@@ -1232,7 +1232,7 @@ func BenchmarkMarkComplete(b *testing.B) {
 	// Pre-allocate revisions
 	endRevisions := make([]int64, b.N)
 	for i := 0; i < b.N; i++ {
-		_, _, endRev, _ := seq.AllocateRevisions(nil, 1)
+		_, _, endRev, _ := seq.AllocateRevisions(context.Background(), 1)
 		endRevisions[i] = endRev
 	}
 

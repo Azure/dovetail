@@ -708,9 +708,10 @@ func (s *cacheShard[V]) tryCache(key int64, value V) {
 	entry.lruNode = nil
 	entry.frequency = 0
 
-	if s.policy == EvictionLRU {
+	switch s.policy {
+	case EvictionLRU:
 		entry.lruNode = activePage.lruList.pushFront(entry)
-	} else if s.policy == EvictionLFU {
+	case EvictionLFU:
 		entry.frequency = 1
 		s.accessCounter++
 	}
@@ -853,9 +854,10 @@ func (s *cacheShard[V]) tryCacheBatch(entries []shardEntry[V]) {
 		entry.lruNode = nil
 		entry.frequency = 0
 
-		if s.policy == EvictionLRU {
+		switch s.policy {
+		case EvictionLRU:
 			entry.lruNode = activePage.lruList.pushFront(entry)
-		} else if s.policy == EvictionLFU {
+		case EvictionLFU:
 			entry.frequency = 1
 			s.accessCounter++
 		}
@@ -1006,7 +1008,7 @@ func (s *cacheShard[V]) evictLFU() {
 	}
 
 	var leastFrequent *cacheEntry[V]
-	var minFreq uint64 = ^uint64(0)
+	var minFreq = ^uint64(0)
 
 	for _, entry := range activePage.entries {
 		if entry.frequency < minFreq {

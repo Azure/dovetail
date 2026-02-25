@@ -13,9 +13,8 @@ import (
 
 // Shared postgres instance for all tests
 var (
-	sharedPostgres     *postgres
-	sharedPostgresMu   sync.Mutex
-	sharedPostgresOnce sync.Once
+	sharedPostgres   *postgres
+	sharedPostgresMu sync.Mutex
 )
 
 // container represents a Docker container for testing

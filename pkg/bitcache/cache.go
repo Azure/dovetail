@@ -152,7 +152,8 @@ func NewBufferPool(initialSize int) *BufferPool {
 		initialSize: initialSize,
 		pool: sync.Pool{
 			New: func() interface{} {
-				return make([]byte, 0, initialSize)
+				b := make([]byte, 0, initialSize)
+				return &b
 			},
 		},
 	}
@@ -160,8 +161,9 @@ func NewBufferPool(initialSize int) *BufferPool {
 
 // Get retrieves a buffer from the pool, resetting its length to 0
 func (p *BufferPool) Get() []byte {
-	buf := p.pool.Get().([]byte)
-	return buf[:0] // Reset length but keep capacity
+	bp := p.pool.Get().(*[]byte)
+	buf := (*bp)[:0] // Reset length but keep capacity
+	return buf
 }
 
 // Put returns a buffer to the pool
@@ -172,7 +174,7 @@ func (p *BufferPool) Put(buf []byte) {
 	const maxBufferSize = 256 * 1024 // 256KB absolute max
 	maxRelativeSize := p.initialSize * 8
 	if cap(buf) <= maxBufferSize && cap(buf) <= maxRelativeSize {
-		p.pool.Put(buf)
+		p.pool.Put(&buf)
 	}
 	// Discard oversized buffers - they'll be GC'd
 }
