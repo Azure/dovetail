@@ -467,13 +467,6 @@ func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transac
 	return t, nil
 }
 
-// getSnapshot returns a read-only snapshot for reading data without seeing uncommitted writes.
-// Snapshots provide proper read isolation and don't interfere with the write transaction pool.
-// Callers MUST call Close() on the returned snapshot when done.
-func (s *Store) getSnapshot(ctx context.Context) (backend.Snapshot, error) {
-	return s.backend.GetSnapshot(ctx)
-}
-
 // SequencerFactory is an interface for backends that can create native sequencers
 type SequencerFactory interface {
 	// GetPool returns the connection pool for creating native sequencers

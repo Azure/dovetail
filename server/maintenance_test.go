@@ -271,7 +271,7 @@ func TestSnapshot_SendsSHA256Checksum(t *testing.T) {
 	}
 
 	// Verify RemainingBytes decreases throughout streaming
-	var prevRemaining uint64 = ^uint64(0) // max uint64
+	var prevRemaining = ^uint64(0) // max uint64
 	for i, resp := range stream.responses[:len(stream.responses)-1] {
 		if i > 0 && resp.RemainingBytes >= prevRemaining {
 			t.Errorf("response %d: RemainingBytes did not decrease (prev=%d, curr=%d)",

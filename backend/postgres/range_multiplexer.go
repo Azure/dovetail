@@ -471,7 +471,6 @@ func buildCountQuery(req *RangeRequest) (string, []interface{}) {
 	if req.MaxCreateRevision > 0 {
 		whereClause += fmt.Sprintf(" AND l.create_revision <= $%d", argNum)
 		args = append(args, req.MaxCreateRevision)
-		argNum++
 	}
 
 	query := fmt.Sprintf(`

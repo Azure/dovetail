@@ -227,31 +227,6 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 	}
 }
 
-func (s *Server) match(maxRev int64, t *etcdserverpb.WatchRequest_CreateRequest, msg *mvccpb.Event) bool {
-	if msg.Kv.ModRevision < maxRev {
-		return false
-	}
-
-	if bytes.Compare(msg.Kv.Key, t.CreateRequest.Key) < 0 {
-		return false
-	}
-
-	if len(t.CreateRequest.RangeEnd) == 0 {
-		return bytes.Equal(t.CreateRequest.Key, msg.Kv.Key)
-	}
-
-	// Handle special case for watching all keys
-	all := bytes.Equal(t.CreateRequest.RangeEnd, []byte("\x00"))
-	if !all && len(t.CreateRequest.RangeEnd) > 0 {
-		// Range end is exclusive, so key must be strictly less than range end
-		if bytes.Compare(msg.Kv.Key, t.CreateRequest.RangeEnd) >= 0 {
-			return false
-		}
-	}
-
-	return true
-}
-
 func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch_WatchServer, t *etcdserverpb.WatchRequest_CreateRequest, activeWatches map[int64]bool, activeWatchesMu *sync.RWMutex) {
 	// Unregister from broadcaster when done
 	defer s.broadcaster.Unregister(watchID)

@@ -314,7 +314,7 @@ func (b *Backend) EnsurePartitionCoverage(ctx context.Context, targetRevision in
 		// Check for overlap - if overlap exists, we have a data corruption issue
 		wouldOverlap := false
 		for _, c := range covered {
-			if !(maxNeeded < c.min || minNeeded > c.max) {
+			if maxNeeded >= c.min && minNeeded <= c.max {
 				wouldOverlap = true
 				logger.ErrorContext(ctx, "Partition boundary corruption detected - manual intervention required",
 					"needed_min", minNeeded, "needed_max", maxNeeded,

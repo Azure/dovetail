@@ -1074,7 +1074,6 @@ func (s *Snapshot) buildLatestCountQuery(opts *backend.RangeQueryOptions) (strin
 	if opts.MaxCreateRevision > 0 {
 		whereClause += fmt.Sprintf(" AND l.create_revision <= $%d", argNum)
 		args = append(args, opts.MaxCreateRevision)
-		argNum++
 	}
 
 	query := fmt.Sprintf(`
@@ -1283,7 +1282,6 @@ func (s *Snapshot) buildAtRevisionCountQuery(revision int64, opts *backend.Range
 	if opts.MaxCreateRevision > 0 {
 		innerWhere += fmt.Sprintf(" AND e.create_revision <= $%d", argNum)
 		args = append(args, opts.MaxCreateRevision)
-		argNum++
 	}
 
 	query := fmt.Sprintf(`

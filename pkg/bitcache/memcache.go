@@ -106,10 +106,6 @@ func (l *lruList[V]) remove(node *lruNode[V]) {
 	l.pool.Put(node)
 }
 
-func (l *lruList[V]) back() *lruNode[V] {
-	return l.tail
-}
-
 // EvictionPolicy defines the eviction strategy
 type EvictionPolicy int
 
@@ -468,7 +464,7 @@ func (p *flushWorkerPool[V]) worker() {
 		if !ok {
 			// Channel closed, flush remaining
 			if len(accumulated) > 0 {
-				buf = p.flushAccumulated(accumulated, buf)
+				p.flushAccumulated(accumulated, buf)
 			}
 			return
 		}
@@ -728,9 +724,10 @@ func (s *cacheShard[V]) tryCache(key int64, value V) {
 	entry.lruNode = nil
 	entry.frequency = 0
 
-	if s.policy == EvictionLRU {
+	switch s.policy {
+	case EvictionLRU:
 		entry.lruNode = activePage.lruList.pushFront(entry)
-	} else if s.policy == EvictionLFU {
+	case EvictionLFU:
 		entry.frequency = 1
 		s.accessCounter++
 	}
@@ -832,9 +829,10 @@ func (s *cacheShard[V]) tryCacheBatch(entries []shardEntry[V]) {
 		entry.lruNode = nil
 		entry.frequency = 0
 
-		if s.policy == EvictionLRU {
+		switch s.policy {
+		case EvictionLRU:
 			entry.lruNode = activePage.lruList.pushFront(entry)
-		} else if s.policy == EvictionLFU {
+		case EvictionLFU:
 			entry.frequency = 1
 			s.accessCounter++
 		}
@@ -941,82 +939,6 @@ func (s *cacheShard[V]) close() {
 
 	s.pages[0] = nil
 	s.pages[1] = nil
-}
-
-// evict removes one entry based on the eviction policy
-// Must be called with shard lock held
-func (s *cacheShard[V]) evict() {
-	if s.policy == EvictionLRU {
-		s.evictLRU()
-	} else {
-		s.evictLFU()
-	}
-}
-
-// evictLRU removes the least recently used entry from the active page
-// Flushes the evicted entry to disk to preserve durability
-// This must be called when the shard lock is held
-func (s *cacheShard[V]) evictLRU() {
-	activePage := s.activePage()
-	if activePage == nil {
-		return
-	}
-
-	node := activePage.lruList.back()
-	if node == nil {
-		return
-	}
-
-	entry := node.entry
-
-	// Flush the evicted entry to disk before removing
-	s.flushEntryToDisk(entry)
-
-	s.removeEntryFromPage(activePage, entry)
-}
-
-// evictLFU removes the least frequently used entry from the active page
-// Flushes the evicted entry to disk to preserve durability
-// This must be called when the shard lock is held
-func (s *cacheShard[V]) evictLFU() {
-	activePage := s.activePage()
-	if activePage == nil {
-		return
-	}
-
-	var leastFrequent *cacheEntry[V]
-	var minFreq uint64 = ^uint64(0)
-
-	for _, entry := range activePage.entries {
-		if entry.frequency < minFreq {
-			minFreq = entry.frequency
-			leastFrequent = entry
-		}
-	}
-
-	if leastFrequent != nil {
-		// Flush the evicted entry to disk before removing
-		s.flushEntryToDisk(leastFrequent)
-
-		s.removeEntryFromPage(activePage, leastFrequent)
-	}
-}
-
-// flushEntryToDisk synchronously flushes a single entry to the backing store
-// Called during eviction to ensure durability
-func (s *cacheShard[V]) flushEntryToDisk(entry *cacheEntry[V]) {
-	if entry == nil || s.memCache.backing == nil {
-		return
-	}
-
-	// Write the single entry to backing store
-	// Note: This is a synchronous write, but only happens during eviction
-	entries := []struct {
-		Key   int64
-		Value V
-	}{{Key: entry.key, Value: entry.value}}
-
-	s.memCache.backing.BatchSet(entries)
 }
 
 // removeEntryFromPage removes an entry from a specific page

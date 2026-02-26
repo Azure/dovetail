@@ -84,7 +84,6 @@ type Server struct {
 
 	clusterId uint64
 	memberId  uint64
-	namespace string
 
 	store       Storer
 	broadcaster Broadcaster

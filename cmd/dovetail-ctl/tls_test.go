@@ -233,7 +233,7 @@ func TestLoadCA(t *testing.T) {
 	}
 
 	if cert == nil {
-		t.Error("loadCA() returned nil certificate")
+		t.Fatal("loadCA() returned nil certificate")
 	}
 
 	if key == nil {
@@ -241,7 +241,7 @@ func TestLoadCA(t *testing.T) {
 	}
 
 	// Verify certificate properties
-	if cert.IsCA != true {
+	if !cert.IsCA {
 		t.Error("loaded certificate should be a CA")
 	}
 }

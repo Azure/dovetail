@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"os"
 	"strconv"
@@ -749,13 +748,6 @@ func (b *Backend) GetVersion(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 	return version, nil
-}
-
-// encodeUint64 encodes a uint64 to a byte slice (big-endian)
-func encodeUint64(v uint64) []byte {
-	buf := make([]byte, 8)
-	binary.BigEndian.PutUint64(buf, v)
-	return buf
 }
 
 // Type aliases to backend types for backward compatibility.

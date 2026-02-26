@@ -1047,7 +1047,6 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 			markRevisionsComplete(revisionClient, allocatedRevisions)
 			// Release previous results wrapper before acquiring new one
 			releaseCommandResults(resultsWrapper)
-			resultsWrapper = nil
 		}
 		// Reset slice to reuse capacity (allocated once before loop)
 		allocatedRevisions = allocatedRevisions[:0]
@@ -1946,12 +1945,10 @@ func (c *TxnCommand) Execute(ctx context.Context, txn *Transaction, revision int
 		switch op.Request.(type) {
 		case *etcdserverpb.RequestOp_RequestPut, *etcdserverpb.RequestOp_RequestDeleteRange:
 			hasWriteOperations = true
-			break
 		case *etcdserverpb.RequestOp_RequestTxn:
 			// For nested transactions, we need to check recursively
 			// For now, we'll be conservative and assume they might have writes
 			hasWriteOperations = true
-			break
 		}
 	}
 

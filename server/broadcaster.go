@@ -360,9 +360,6 @@ type DefaultBroadcaster struct {
 
 	// cancelFn cancels the broadcaster's context, stopping all goroutines.
 	cancelFn context.CancelFunc
-
-	// namespace is the namespace for this broadcaster, used for encoding event keys
-	namespace string
 }
 
 // NewBroadcaster creates a new DefaultBroadcaster instance for the given store.
@@ -730,7 +727,7 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) (bo
 	}
 
 	// Build and deliver events
-	var highestDelivered int64 = lastRev
+	var highestDelivered = lastRev
 	deliveredAny := false
 
 	for _, info := range entries {

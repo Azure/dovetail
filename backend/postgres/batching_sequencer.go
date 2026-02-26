@@ -210,7 +210,6 @@ func (s *BatchingSequencer) backgroundRefill() {
 
 // trySwapToNextRange attempts to swap in the pre-fetched range.
 func (s *BatchingSequencer) trySwapToNextRange() bool {
-	nextStart := s.nextStart.Load()
 	nextEnd := s.nextEnd.Load()
 
 	if nextEnd == 0 {
@@ -227,7 +226,7 @@ func (s *BatchingSequencer) trySwapToNextRange() bool {
 	}
 
 	// Re-check nextEnd after acquiring lock (it might have been consumed)
-	nextStart = s.nextStart.Load()
+	nextStart := s.nextStart.Load()
 	nextEnd = s.nextEnd.Load()
 	if nextEnd == 0 {
 		return false

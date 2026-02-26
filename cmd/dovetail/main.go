@@ -151,7 +151,7 @@ func isValidNamespace(namespace string) bool {
 		return false
 	}
 	for _, ch := range namespace {
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-') {
+		if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') && ch != '-' {
 			return false
 		}
 	}
@@ -176,24 +176,6 @@ func resolveInt(envVar string, flagValue int) int {
 		}
 	}
 	return flagValue
-}
-
-// resolveDuration returns with precedence: flag (if not default) > env > default
-func resolveDuration(envVar, flagValue string, defaultVal time.Duration) time.Duration {
-	// If flag is set and different from default string, use it
-	if d, err := time.ParseDuration(flagValue); err == nil {
-		// Check if this appears to be explicitly set (not the default)
-		return d
-	}
-
-	// Check env var
-	if v := os.Getenv(envVar); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			return d
-		}
-	}
-
-	return defaultVal
 }
 
 // resolvePostgresDSN returns the DSN and its source with precedence: flag > file > env var

@@ -9,7 +9,6 @@ import (
 	"github.com/Azure/dovetail/pkg/logger"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -517,20 +516,6 @@ func createSchema(pool *pgxpool.Pool) error {
 
 	logger.Info("Schema initialized", "duration", time.Since(start))
 	return nil
-}
-
-// isIndexExistsError returns true if the error indicates the index already exists.
-// This handles the PostgreSQL edge case where CREATE INDEX IF NOT EXISTS fails
-// on partitioned tables with SQLSTATE 23505 when partition indexes exist.
-func isIndexExistsError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		return pgErr.Code == "23505"
-	}
-	return false
 }
 
 func getOrCreateClusterID(pool *pgxpool.Pool) (uint64, error) {

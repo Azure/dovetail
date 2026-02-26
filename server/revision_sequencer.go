@@ -378,21 +378,6 @@ func (s *RevisionSequencer) advanceWatermarkLocked() {
 	}
 }
 
-// notifySubscribersLocked sends the new watermark to all subscribers.
-// Uses non-blocking sends so slow subscribers don't block advancement.
-// Caller must NOT hold subscribersMu (this method acquires it).
-func (s *RevisionSequencer) notifySubscribersLocked(newVisible int64) {
-	s.subscribersMu.RLock()
-	defer s.subscribersMu.RUnlock()
-	for _, ch := range s.subscribers {
-		select {
-		case ch <- newVisible:
-		default:
-			// Channel full, subscriber will get next notification
-		}
-	}
-}
-
 // GetVisibleRevision returns the current visible revision watermark.
 // Events at or below this revision are safe to deliver.
 func (s *RevisionSequencer) GetVisibleRevision() int64 {

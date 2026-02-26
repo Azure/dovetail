@@ -2650,7 +2650,7 @@ func TestPollEvents_ContextCancelled(t *testing.T) {
 	cancel()
 
 	// Poll should return context error
-	_, err = b.pollEvents(ctx, watcher)
+	_, _ = b.pollEvents(ctx, watcher)
 	// Error is expected due to cancelled context or full channel
 	b.Close()
 }
@@ -2944,7 +2944,6 @@ func TestSendPeriodicProgress_ChannelFull(t *testing.T) {
 		select {
 		case w.EventCh() <- mvccpb.Event{}:
 		default:
-			break
 		}
 	}
 
@@ -3006,7 +3005,7 @@ func TestPollEvents_WatcherContextCancelled(t *testing.T) {
 	watcher.Cancel()
 
 	// Poll should return watcher context error
-	_, err = b.pollEvents(ctx, watcher)
+	_, _ = b.pollEvents(ctx, watcher)
 	// Error is expected due to cancelled watcher context
 }
 

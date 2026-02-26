@@ -164,7 +164,7 @@ func TestCacheManager_GetSet_Enabled(t *testing.T) {
 	defer cm.Close()
 
 	// Get non-existent key
-	val, found := cm.Get(123)
+	_, found := cm.Get(123)
 	if found {
 		t.Error("Get() found = true for non-existent key")
 	}
@@ -176,7 +176,7 @@ func TestCacheManager_GetSet_Enabled(t *testing.T) {
 	}
 
 	// Get the value back
-	val, found = cm.Get(123)
+	val, found := cm.Get(123)
 	if !found {
 		t.Error("Get() found = false, want true after Set")
 	}

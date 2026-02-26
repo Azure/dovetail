@@ -448,8 +448,7 @@ func (wr *WatchRegistry) Match(namespace string, key []byte) []WatchIndexKey {
 	result := make([]WatchIndexKey, 0)
 
 	// Check exact match (O(1) lookup)
-	keyStr := string(key)
-	if pattern, exists := wr.exactWatches[keyStr]; exists {
+	if pattern, exists := wr.exactWatches[string(key)]; exists {
 		// Use the registered pattern key, not the write key
 		// This ensures the seqKey matches what was registered
 		seqKey := wr.buildSequenceKey(WatchPatternExact, pattern.Key, nil, nil)
@@ -537,20 +536,6 @@ func (wr *WatchRegistry) getPatternLock(patternKey string) *sync.Mutex {
 		wr.patternLocks[patternKey] = lock
 	}
 	return lock
-}
-
-// buildPatternKey creates a unique key for identifying a pattern for locking purposes
-func (wr *WatchRegistry) buildPatternKey(patternType WatchPatternType, exactKey []byte, prefix []byte, rangePattern *WatchPattern) string {
-	switch patternType {
-	case WatchPatternExact:
-		return "exact:" + string(exactKey)
-	case WatchPatternPrefix:
-		return "prefix:" + string(prefix)
-	case WatchPatternRange:
-		// Use length-prefixed encoding to handle keys with special characters
-		return "range:" + string(encodeRangePattern(rangePattern.RangeStart, rangePattern.RangeEnd))
-	}
-	return ""
 }
 
 // HasMatches returns true if the key matches any watch pattern
@@ -1057,7 +1042,7 @@ func (wr *WatchRegistry) cleanupStaleRegistrations() {
 // --- Helper Methods ---
 
 func (wr *WatchRegistry) determinePatternType(key []byte, rangeEnd []byte) WatchPatternType {
-	if rangeEnd == nil || len(rangeEnd) == 0 {
+	if len(rangeEnd) == 0 {
 		return WatchPatternExact
 	}
 	if isPrefixRangeEnd(key, rangeEnd) {

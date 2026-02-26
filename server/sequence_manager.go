@@ -16,10 +16,6 @@ import (
 type SequenceManager struct {
 	backend backend.Backend
 
-	// Per-pattern locks for serializing sequence allocation to reduce CAS contention
-	seqLocks   map[string]*sync.Mutex
-	seqLocksMu sync.Mutex
-
 	// Snowflake-style ID generator for globally unique, monotonically increasing IDs
 	flake *goflake.Flake
 
@@ -39,7 +35,6 @@ func NewSequenceManager(be backend.Backend) (*SequenceManager, error) {
 
 	return &SequenceManager{
 		backend:           be,
-		seqLocks:          make(map[string]*sync.Mutex),
 		patternSequencers: make(map[string]backend.Sequencer),
 		flake:             flake,
 	}, nil

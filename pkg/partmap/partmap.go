@@ -99,7 +99,7 @@ func (s *syncMap[V]) mutate(key string, fn func(value V) (V, error)) error {
 	defer s.mu.Unlock()
 
 	// Use the zero value of V if the key does not exist.
-	v, _ := s.m[key]
+	v := s.m[key]
 
 	newValue, err := fn(v)
 	if err != nil {

@@ -17,9 +17,6 @@ func TestNewSequenceManager(t *testing.T) {
 	}
 
 	// Verify internal state is initialized
-	if sm.seqLocks == nil {
-		t.Error("seqLocks is nil")
-	}
 	if sm.patternSequencers == nil {
 		t.Error("patternSequencers is nil")
 	}

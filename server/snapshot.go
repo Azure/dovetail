@@ -197,37 +197,6 @@ func (s *Snapshot) Close() error {
 	return s.snapshot.Close()
 }
 
-// keyBatch represents a batch of keys to fetch
-type keyBatch struct {
-	index      int      // The batch index to maintain order
-	latestKeys [][]byte // The latest keys from the iterator
-	actualKeys [][]byte // The unpacked actual keys
-	eventKeys  [][]byte // The event keys to fetch
-}
-
-// fetchedBatch represents a batch of fetched results
-type fetchedBatch struct {
-	index      int               // The batch index to maintain order
-	actualKeys [][]byte          // The actual keys
-	eventKeys  [][]byte          // The event keys that were fetched
-	events     map[string][]byte // The fetched event values
-	err        error             // Any error that occurred during fetch
-}
-
-// revisionKeyBatch holds a batch of event keys for the Revisions pipeline
-type revisionKeyBatch struct {
-	index     int      // Batch index for ordering
-	eventKeys [][]byte // Event keys to fetch
-}
-
-// fetchedRevisionBatch holds fetched results for the Revisions pipeline
-type fetchedRevisionBatch struct {
-	index     int               // Batch index for ordering
-	eventKeys [][]byte          // Event keys in original order
-	values    map[string][]byte // Fetched values keyed by string(eventKey)
-	err       error             // Error during fetch
-}
-
 // Range iterates over keys in the range [minKey, maxKey).
 // IMPORTANT: The entry passed to fn is only valid for the duration of the callback.
 // If you need to retain the entry after the callback returns, you must make a copy.

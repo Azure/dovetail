@@ -207,7 +207,6 @@ func runKeysCount(flags dbFlags, prefix, start, end string, includeTombstones bo
 	if end != "" {
 		query += fmt.Sprintf(" AND key < $%d", argNum)
 		args = append(args, []byte(end))
-		argNum++
 	}
 
 	result := KeyCountResult{}
