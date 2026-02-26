@@ -19,6 +19,8 @@ jobs:
   e2e-kubeadm:
     name: E2E - kubeadm
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 20
     if: >-
       github.event_name == 'push' ||
@@ -130,6 +132,8 @@ jobs:
   e2e-k3s:
     name: E2E - k3s
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 20
     if: >-
       github.event_name == 'push' ||
