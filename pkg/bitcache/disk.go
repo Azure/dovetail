@@ -13,6 +13,46 @@ import (
 	"github.com/cockroachdb/pebble"
 )
 
+const (
+	// defaultMaxDiskUsage is the maximum disk space the Pebble-backed cache may
+	// consume before oldest entries are evicted (8 GB).
+	defaultMaxDiskUsage = 8 * 1024 * 1024 * 1024
+
+	// defaultDiskCheckInterval is how often the background goroutine checks
+	// whether disk usage exceeds the configured limit.
+	defaultDiskCheckInterval = 1 * time.Minute
+
+	// defaultMemTableSize is the Pebble memtable size. Larger values batch
+	// more writes in memory before flushing to L0 (4 MB).
+	defaultMemTableSize = 4 << 20
+
+	// defaultL0CompactionThreshold is the number of L0 files that triggers
+	// Pebble compaction. Lower values keep read amplification down.
+	defaultL0CompactionThreshold = 4
+
+	// defaultBlockCacheSize is the Pebble block cache size. A larger cache
+	// reduces disk I/O and shard lock contention (256 MB).
+	defaultBlockCacheSize = 256 * 1024 * 1024
+
+	// maxOpenFiles caps the number of file descriptors Pebble keeps open.
+	maxOpenFiles = 500
+
+	// l0StopWritesMultiplier is applied to L0CompactionThreshold to compute
+	// the L0 file count at which Pebble stalls writes until compaction catches up.
+	l0StopWritesMultiplier = 3
+
+	// targetFileSize is the target size for Pebble's SSTables at L0 (64 MB).
+	targetFileSize = 64 << 20
+
+	// marshalBufferInitialSize is the initial capacity of pooled byte buffers
+	// used for marshaling cache entries (4 KB).
+	marshalBufferInitialSize = 4096
+
+	// diskUsageTargetRatio is the fraction of maxDiskUsage to target after
+	// evicting old entries, leaving headroom to avoid frequent compaction cycles.
+	diskUsageTargetRatio = 0.8
+)
+
 // DiskCache provides a persistent key-value store backed by Pebble (CockroachDB's LSM store).
 //
 // Design highlights:
@@ -86,19 +126,19 @@ func NewDiskCache[V any](dir string, marshaler Marshaler[V]) (*DiskCache[V], err
 func NewDiskCacheWithConfig[V any](dir string, config DiskCacheConfig, marshaler Marshaler[V]) (*DiskCache[V], error) {
 	// Apply defaults
 	if config.MaxDiskUsage <= 0 {
-		config.MaxDiskUsage = 8 * 1024 * 1024 * 1024 // 8GB
+		config.MaxDiskUsage = defaultMaxDiskUsage
 	}
 	if config.DiskCheckInterval <= 0 {
-		config.DiskCheckInterval = 1 * time.Minute
+		config.DiskCheckInterval = defaultDiskCheckInterval
 	}
 	if config.MemTableSize <= 0 {
-		config.MemTableSize = 4 << 20 // 4MB
+		config.MemTableSize = defaultMemTableSize
 	}
 	if config.L0CompactionThreshold <= 0 {
-		config.L0CompactionThreshold = 4
+		config.L0CompactionThreshold = defaultL0CompactionThreshold
 	}
 	if config.CacheSize <= 0 {
-		config.CacheSize = 256 * 1024 * 1024 // 256MB
+		config.CacheSize = defaultBlockCacheSize
 	}
 
 	// Create block cache to reduce disk I/O and lock contention
@@ -109,12 +149,12 @@ func NewDiskCacheWithConfig[V any](dir string, config DiskCacheConfig, marshaler
 	// Configure Pebble options optimized for cache workload (no durability needed)
 	opts := &pebble.Options{
 		Cache:                 blockCache,
-		MaxOpenFiles:          500,
+		MaxOpenFiles:          maxOpenFiles,
 		MemTableSize:          uint64(config.MemTableSize),
 		L0CompactionThreshold: config.L0CompactionThreshold,
-		L0StopWritesThreshold: config.L0CompactionThreshold * 3,
+		L0StopWritesThreshold: config.L0CompactionThreshold * l0StopWritesMultiplier,
 		Levels: []pebble.LevelOptions{
-			{TargetFileSize: 64 << 20}, // 64MB
+			{TargetFileSize: targetFileSize},
 		},
 		DisableWAL: true,
 		// All writes use pebble.NoSync so WAL is never fsync'd.
@@ -134,7 +174,7 @@ func NewDiskCacheWithConfig[V any](dir string, config DiskCacheConfig, marshaler
 		marshaler:         marshaler,
 		maxDiskUsage:      config.MaxDiskUsage,
 		diskCheckInterval: config.DiskCheckInterval,
-		marshalBufPool:    NewBufferPool(4096), // 4KB initial size for marshal buffers
+		marshalBufPool:    NewBufferPool(marshalBufferInitialSize),
 		enforceLimitsDone: make(chan struct{}),
 	}
 
@@ -555,7 +595,7 @@ func (c *DiskCache[V]) enforceDiskLimits() {
 	}
 
 	// Target 80% of max to avoid frequent compactions
-	targetUsage := int64(float64(c.maxDiskUsage) * 0.8)
+	targetUsage := int64(float64(c.maxDiskUsage) * diskUsageTargetRatio)
 	bytesToFree := usage - targetUsage
 
 	if bytesToFree <= 0 {

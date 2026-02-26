@@ -16,6 +16,13 @@ import (
 	"google.golang.org/grpc/peer"
 )
 
+const (
+	// slowRequestLogSamplingRate controls how frequently slow request warnings
+	// are logged. Only every Nth slow request is logged to reduce contention
+	// and log volume under sustained high load.
+	slowRequestLogSamplingRate = 100
+)
+
 // createHTTPServer creates an HTTP server with version and health endpoints
 func (s *Server) createHTTPServer() *http.Server {
 	mux := http.NewServeMux()
@@ -141,8 +148,8 @@ func logRPC(ctx context.Context, msg string, args ...any) func(error) {
 				// Sample slow request warnings: log every 100th occurrence
 				// to reduce contention under high load
 				count := slowRequestLogCounter.Add(1)
-				if count%100 == 1 {
-					logger.WarnContext(ctx, msg+" (sampled 1/100)", args...)
+				if count%slowRequestLogSamplingRate == 1 {
+					logger.WarnContext(ctx, fmt.Sprintf("%s (sampled 1/%d)", msg, slowRequestLogSamplingRate), args...)
 				}
 				return
 			}

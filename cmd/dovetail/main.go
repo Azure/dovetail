@@ -20,6 +20,26 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const (
+	// defaultMaxRequestBytes is the default maximum size of any gRPC request
+	// body (1.5 MiB). Matches etcd's default for compatibility.
+	defaultMaxRequestBytes = 1572864
+
+	// defaultMaxDeleteRange is the default cap on the number of keys a single
+	// DeleteRange operation may remove. Prevents accidental mass-deletion.
+	// 0 = unlimited.
+	defaultMaxDeleteRange = 100000
+
+	// defaultMaxWatchBatchSize is the maximum number of watch events grouped
+	// into a single WatchResponse message.
+	defaultMaxWatchBatchSize = 1000
+
+	// defaultProfileRate is the sampling rate for block, mutex, and CPU
+	// profiling exposed via pprof. Higher values give finer detail at the
+	// cost of more overhead.
+	defaultProfileRate = 100
+)
+
 // Version information set by goreleaser ldflags
 var (
 	version = "dev"
@@ -116,14 +136,15 @@ func main() {
 	rootCmd.PersistentFlags().BoolVar(&jsonLogs, "json-logs", false, "Output logs as JSON instead of human-readable format")
 
 	// Request limit flags
-	rootCmd.Flags().Int64Var(&maxRequestBytes, "max-request-bytes", 1572864, "Maximum size of any request in bytes (default: 1.5 MiB)")
-	rootCmd.Flags().Int64Var(&maxDeleteRange, "max-delete-range", 100000, "Maximum keys to delete in a single DeleteRange (0 = unlimited)")
+	rootCmd.Flags().Int64Var(&maxRequestBytes, "max-request-bytes", defaultMaxRequestBytes, "Maximum size of any request in bytes (default: 1.5 MiB)")
+	rootCmd.Flags().Int64Var(&maxDeleteRange, "max-delete-range", defaultMaxDeleteRange, "Maximum keys to delete in a single DeleteRange (0 = unlimited)")
 
-	// Connection pool tuning flags
-	rootCmd.Flags().Int32Var(&writePoolMaxConns, "write-pool-max-conns", 300, "Maximum connections in write pool")
-	rootCmd.Flags().Int32Var(&writePoolMinConns, "write-pool-min-conns", 150, "Minimum connections in write pool")
-	rootCmd.Flags().Int32Var(&readPoolMaxConns, "read-pool-max-conns", 250, "Maximum connections in read pool")
-	rootCmd.Flags().Int32Var(&readPoolMinConns, "read-pool-min-conns", 100, "Minimum connections in read pool")
+	// Connection pool tuning flags (defaults from postgresbackend.DefaultPoolConfig())
+	defaultPool := postgresbackend.DefaultPoolConfig()
+	rootCmd.Flags().Int32Var(&writePoolMaxConns, "write-pool-max-conns", defaultPool.WriteMaxConns, "Maximum connections in write pool")
+	rootCmd.Flags().Int32Var(&writePoolMinConns, "write-pool-min-conns", defaultPool.WriteMinConns, "Minimum connections in write pool")
+	rootCmd.Flags().Int32Var(&readPoolMaxConns, "read-pool-max-conns", defaultPool.ReadMaxConns, "Maximum connections in read pool")
+	rootCmd.Flags().Int32Var(&readPoolMinConns, "read-pool-min-conns", defaultPool.ReadMinConns, "Minimum connections in read pool")
 
 	// Batching configuration flags
 	rootCmd.Flags().IntVar(&writeBatchSize, "write-batch-size", 1000, "Maximum commands per write batch")
@@ -214,10 +235,10 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 	// Configure runtime for better pprof data collection
 	// Enable block profiling to see goroutines blocked on synchronization primitives
-	runtime.SetBlockProfileRate(100)
+	runtime.SetBlockProfileRate(defaultProfileRate)
 
 	// Enable mutex profiling to see contention on mutexes
-	runtime.SetMutexProfileFraction(100)
+	runtime.SetMutexProfileFraction(defaultProfileRate)
 
 	// Force garbage collection to ensure all goroutines are properly tracked
 	runtime.GC()
@@ -227,7 +248,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 	runtime.GOMAXPROCS(runtime.NumCPU())
 
 	// Set the CPU profiling rate for better sampling
-	runtime.SetCPUProfileRate(100)
+	runtime.SetCPUProfileRate(defaultProfileRate)
 
 	// Open pprof server on localhost
 	var pprofServer *http.Server
@@ -283,7 +304,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 	opts := &server.Options{
 		Port:              port,
 		Backend:           backendImpl,
-		MaxWatchBatchSize: 1000, // Set a reasonable default batch size for watch events
+		MaxWatchBatchSize: defaultMaxWatchBatchSize,
 		Namespace:         namespace,
 		// TLS configuration
 		CertFile:       certFile,

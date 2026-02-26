@@ -19,6 +19,50 @@ import (
 	"go.etcd.io/etcd/api/v3/mvccpb"
 )
 
+const (
+	// watchIndexChannelBufferSize is the capacity of the async watch index write channel.
+	// Large buffer decouples commit-path latency from watch index persistence.
+	watchIndexChannelBufferSize = 10000
+
+	// nextRevisionTimeout is the context timeout when allocating the next revision
+	// from the RevisionSequencer during Store.NextRevision.
+	nextRevisionTimeout = 30 * time.Second
+
+	// maxCASRetries is the maximum number of compare-and-swap loop iterations
+	// for updating atomic counters (e.g., maxCommittedRevision, watcher addedCount).
+	// Bounded to prevent livelock under extreme contention.
+	maxCASRetries = 100
+
+	// casContentionSleepThreshold is the iteration count after which a CAS loop
+	// begins sleeping between retries to reduce contention. Sleep duration grows
+	// linearly as (i - threshold) microseconds.
+	casContentionSleepThreshold = 10
+
+	// pendingLatestMapPreSize is the initial capacity hint for the pendingLatest map
+	// in a Transaction. Sized for typical batch key counts to reduce rehashing.
+	pendingLatestMapPreSize = 16
+
+	// queuedEntriesPreAllocCapacity is the initial slice capacity for queuedEntries
+	// in a Transaction. Pre-allocated for a typical batch size.
+	queuedEntriesPreAllocCapacity = 64
+
+	// watchIndexCleanupTimeout is the context timeout for beginning a transaction
+	// to clean up old watch index entries during compaction.
+	watchIndexCleanupTimeout = 500 * time.Millisecond
+
+	// watchIndexBatchBufferCapacity is the initial capacity and flush threshold
+	// for the watch index background worker's write batch.
+	watchIndexBatchBufferCapacity = 1000
+
+	// watchIndexFlushTickerInterval is how often the watch index worker flushes
+	// accumulated entries, even if the batch hasn't reached capacity.
+	watchIndexFlushTickerInterval = 5 * time.Millisecond
+
+	// watchIndexFallbackTimeout is the context timeout when writing watch index
+	// entries synchronously because the async channel is full.
+	watchIndexFallbackTimeout = 5 * time.Second
+)
+
 // Storer defines the contract for store implementations
 type Storer interface {
 	// Lifecycle methods
@@ -163,7 +207,7 @@ func NewStore(be backend.Backend, namespace string, cacheDir string, cacheMemory
 		instanceID:      instanceID,
 		sequenceManager: sequenceManager,
 		cacheManager:    NewCacheManager(cacheDir, cacheMemorySize, cacheSegmentSize),
-		watchIndexCh:    make(chan []WatchIndexWrite, 10000), // Large buffer for async watch writes
+		watchIndexCh:    make(chan []WatchIndexWrite, watchIndexChannelBufferSize), // Large buffer for async watch writes
 	}
 
 	// Create watch registry with cluster coordination
@@ -180,7 +224,7 @@ func (s *Store) Revision() int64 {
 
 func (s *Store) NextRevision() (int64, int64, error) {
 	// Use RevisionSequencer for revision allocation if available
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), nextRevisionTimeout)
 	defer cancel()
 	return s.revisionSequencer.NextRevision(ctx)
 }
@@ -209,15 +253,14 @@ func (s *Store) RevisionSequencer() *RevisionSequencer {
 func (s *Store) SetMaxCommittedRevision(revision int64) {
 	// Update maxCommittedRevision after successful commit
 	// Bounded retry with sleep to prevent potential livelock under extreme contention
-	const maxRetries = 100
-	for i := 0; i < maxRetries; i++ {
+	for i := 0; i < maxCASRetries; i++ {
 		current := atomic.LoadInt64(&s.maxCommittedRevision)
 		if revision <= current || atomic.CompareAndSwapInt64(&s.maxCommittedRevision, current, revision) {
 			return
 		}
 		// Brief sleep to reduce contention
-		if i > 10 {
-			time.Sleep(time.Microsecond * time.Duration(i-10))
+		if i > casContentionSleepThreshold {
+			time.Sleep(time.Microsecond * time.Duration(i-casContentionSleepThreshold))
 		}
 	}
 	// Log warning but don't fail - the value will be set eventually by another goroutine
@@ -460,8 +503,8 @@ func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transac
 		transactionManager: s,
 		txnCache:           partmap.NewMap[[]byte](1),
 		store:              s,
-		pendingLatest:      make(map[string]*pendingEntry, 16), // Pre-size to reduce rehashing
-		queuedEntries:      make([]queuedEntry, 0, 64),         // Pre-allocate for typical batch size
+		pendingLatest:      make(map[string]*pendingEntry, pendingLatestMapPreSize), // Pre-size to reduce rehashing
+		queuedEntries:      make([]queuedEntry, 0, queuedEntriesPreAllocCapacity),   // Pre-allocate for typical batch size
 	}
 
 	return t, nil
@@ -595,7 +638,7 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 
 	// Clean up old watch index entries using a separate write transaction.
 	// This is non-fatal - we log warnings but don't fail the compaction.
-	watchIndexCtx, watchIndexCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	watchIndexCtx, watchIndexCancel := context.WithTimeout(ctx, watchIndexCleanupTimeout)
 	watchIndexTxn, err := s.backend.Begin(watchIndexCtx)
 	watchIndexCancel()
 	if err == nil {
@@ -750,8 +793,8 @@ func (s *Store) watchIndexWorker(ctx context.Context) {
 	defer s.wg.Done()
 
 	// Batch buffer for accumulating writes
-	batch := make([]WatchIndexWrite, 0, 1000)
-	ticker := time.NewTicker(5 * time.Millisecond)
+	batch := make([]WatchIndexWrite, 0, watchIndexBatchBufferCapacity)
+	ticker := time.NewTicker(watchIndexFlushTickerInterval)
 	defer ticker.Stop()
 
 	flushBatch := func() {
@@ -793,7 +836,7 @@ func (s *Store) watchIndexWorker(ctx context.Context) {
 			}
 			batch = append(batch, entries...)
 			// Flush if batch is large enough
-			if len(batch) >= 1000 {
+			if len(batch) >= watchIndexBatchBufferCapacity {
 				flushBatch()
 			}
 		case <-ticker.C:
@@ -820,7 +863,7 @@ func (s *Store) QueueWatchIndexWrites(writes []WatchIndexWrite) {
 		// Channel full, write synchronously as fallback
 		logger.Warn("Watch index channel full, writing synchronously",
 			"count", len(writes))
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), watchIndexFallbackTimeout)
 		defer cancel()
 		txn, err := s.backend.Begin(ctx)
 		if err != nil {

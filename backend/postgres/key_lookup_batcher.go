@@ -72,17 +72,18 @@ type keyLookupWorker struct {
 
 // NewKeyLookupBatcher creates a new batcher with the given configuration.
 func NewKeyLookupBatcher(pool *pgxpool.Pool, config KeyLookupBatcherConfig) *KeyLookupBatcher {
+	defaults := DefaultKeyLookupBatcherConfig()
 	if config.NumWorkers <= 0 {
-		config.NumWorkers = 4
+		config.NumWorkers = defaults.NumWorkers
 	}
 	if config.MaxBatchSize <= 0 {
-		config.MaxBatchSize = 100
+		config.MaxBatchSize = defaults.MaxBatchSize
 	}
 	if config.MaxBatchWait <= 0 {
-		config.MaxBatchWait = 1 * time.Millisecond
+		config.MaxBatchWait = defaults.MaxBatchWait
 	}
 	if config.InputBufferSize <= 0 {
-		config.InputBufferSize = 5000
+		config.InputBufferSize = defaults.InputBufferSize
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

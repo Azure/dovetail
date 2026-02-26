@@ -17,6 +17,29 @@ import (
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 )
 
+const (
+	// watcherEventChannelBufferSize is the capacity of each watcher's event channel.
+	// 10 KiB entries allows absorbing bursts without blocking the broadcaster loop.
+	watcherEventChannelBufferSize = 10 * 1024
+
+	// watcherPollInterval is how often a watcher's poll loop checks for new events
+	// when no notification has been received.
+	watcherPollInterval = 100 * time.Millisecond
+
+	// historicalEventsTimeout is the context timeout when acquiring a snapshot
+	// to stream historical events to a newly registered watcher.
+	historicalEventsTimeout = 5 * time.Second
+
+	// pollEventsSnapshotTimeout is the context timeout when acquiring a snapshot
+	// during the watcher's periodic poll for new events.
+	pollEventsSnapshotTimeout = 1 * time.Second
+
+	// progressNotificationInterval is the default interval between progress
+	// notification heartbeats sent to watchers with progressNotify enabled.
+	// Overridable via DOVETAIL_PROGRESS_INTERVAL env var.
+	progressNotificationInterval = 5 * time.Second
+)
+
 func init() {
 	NewBroadcasterFn = NewBroadcaster
 }
@@ -212,7 +235,7 @@ func NewWatcherInfo(watchID, startRev int64, key []byte, rangeEnd []byte, prevKv
 		watchID:               watchID,
 		cancelCh:              make(chan error),
 		cancelFn:              cancel,
-		ch:                    make(chan mvccpb.Event, 10*1024), // Buffered channel to handle bursts
+		ch:                    make(chan mvccpb.Event, watcherEventChannelBufferSize), // Buffered channel to handle bursts
 		startRev:              startRev,
 		key:                   append([]byte(nil), key...),
 		rangeEnd:              append([]byte(nil), rangeEnd...),
@@ -235,8 +258,7 @@ func (w *WatcherInfo) LastDeliveredRevision() int64 {
 // Thread-safe using atomic operations.
 // Bounded retry with sleep to prevent potential livelock under extreme contention.
 func (w *WatcherInfo) SetLastDeliveredRevision(rev int64) {
-	const maxRetries = 100
-	for i := 0; i < maxRetries; i++ {
+	for i := 0; i < maxCASRetries; i++ {
 		current := atomic.LoadInt64(&w.lastDeliveredRevision)
 		if rev <= current {
 			return // Don't go backwards
@@ -245,8 +267,8 @@ func (w *WatcherInfo) SetLastDeliveredRevision(rev int64) {
 			return
 		}
 		// Brief sleep to reduce contention
-		if i > 10 {
-			time.Sleep(time.Microsecond * time.Duration(i-10))
+		if i > casContentionSleepThreshold {
+			time.Sleep(time.Microsecond * time.Duration(i-casContentionSleepThreshold))
 		}
 	}
 	// Log warning but don't fail - the value will be set eventually by another goroutine
@@ -491,7 +513,7 @@ func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 		}
 	}
 
-	ticker := time.NewTicker(100 * time.Millisecond)
+	ticker := time.NewTicker(watcherPollInterval)
 	defer ticker.Stop()
 
 	for {
@@ -536,7 +558,7 @@ func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 // Events are scanned from startRev to SafeRevision() and delivered to the watcher.
 func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *WatcherInfo) error {
 	// Get a snapshot with timeout
-	snapCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	snapCtx, cancel := context.WithTimeout(ctx, historicalEventsTimeout)
 	snap, err := b.store.Snapshot(snapCtx)
 	cancel()
 	if err != nil {
@@ -665,7 +687,7 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) (bo
 	}
 
 	// Get a snapshot with timeout to avoid blocking
-	snapCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+	snapCtx, cancel := context.WithTimeout(ctx, pollEventsSnapshotTimeout)
 	snap, err := b.store.Snapshot(snapCtx)
 	cancel()
 	if err != nil {
@@ -993,7 +1015,7 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 
 	// Use a shorter interval for testing, but can be configured for production
 	// etcd's default is 10 minutes, but we'll use 5 seconds for better testability
-	interval := 5 * time.Second
+	interval := progressNotificationInterval
 	if envInterval := os.Getenv("DOVETAIL_PROGRESS_INTERVAL"); envInterval != "" {
 		if parsed, err := time.ParseDuration(envInterval); err == nil {
 			interval = parsed

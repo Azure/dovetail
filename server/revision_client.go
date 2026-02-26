@@ -13,6 +13,13 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+const (
+	// revisionClientTimeout is the default context timeout for remote revision
+	// client RPCs (AllocateRevisions, MarkComplete, GetWatermark) when the
+	// caller has not set a deadline.
+	revisionClientTimeout = 5 * time.Second
+)
+
 // RevisionClient abstracts revision allocation and watermark operations.
 // This allows both leader and follower instances to use the same interface,
 // with the leader using a local implementation and followers using gRPC.
@@ -145,7 +152,7 @@ func (c *RemoteRevisionClient) AllocateRevisions(ctx context.Context, count int)
 	// Add timeout if not already set
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, revisionClientTimeout)
 		defer cancel()
 	}
 
@@ -169,7 +176,7 @@ func (c *RemoteRevisionClient) MarkComplete(ctx context.Context, revisions []int
 	// Add timeout if not already set
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, revisionClientTimeout)
 		defer cancel()
 	}
 
@@ -193,7 +200,7 @@ func (c *RemoteRevisionClient) GetWatermark(ctx context.Context) (int64, error) 
 	// Add timeout if not already set
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, revisionClientTimeout)
 		defer cancel()
 	}
 

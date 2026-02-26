@@ -18,8 +18,17 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+const (
+	// txnTimeout is the context timeout for the Txn RPC.
+	txnTimeout = 10 * time.Second
+
+	// leaseExpiredCheckTimeout is the context timeout for querying the database
+	// to check whether a lease has expired during transaction validation.
+	leaseExpiredCheckTimeout = 500 * time.Millisecond
+)
+
 func (s *Server) Txn(ctx context.Context, request *etcdserverpb.TxnRequest) (resp *etcdserverpb.TxnResponse, err error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, txnTimeout)
 	defer cancel()
 
 	if logger.IsDebug() {
@@ -141,7 +150,7 @@ func (s *Server) isLeaseExpired(leaseID int64) bool {
 	}
 
 	// Query the database to check lease status
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), leaseExpiredCheckTimeout)
 	defer cancel()
 
 	snapshot, err := s.store.Snapshot(ctx)

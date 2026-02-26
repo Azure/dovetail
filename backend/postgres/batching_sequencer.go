@@ -12,6 +12,24 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// Batching sequencer configuration constants.
+const (
+	// defaultSequencerBatchSize is the number of sequence IDs allocated per
+	// batch from PostgreSQL. Larger batches reduce round-trips but increase
+	// wasted IDs on restart.
+	defaultSequencerBatchSize = 1000
+
+	// defaultRefillThreshold is the fraction of remaining IDs (0.0-1.0) at
+	// which a background refill is triggered. At 0.2 (20%), refill starts
+	// when 800 of 1000 IDs have been consumed.
+	defaultRefillThreshold = 0.2
+
+	// backgroundRefillTimeout is the maximum time allowed for a background
+	// batch refill from PostgreSQL. Prevents indefinite blocking if the
+	// database is slow.
+	backgroundRefillTimeout = 5 * time.Second
+)
+
 // BatchingSequencer implements backend.Sequencer with lock-free range-based pre-allocation.
 //
 // Instead of making a database call for every sequence number, this sequencer
@@ -63,7 +81,7 @@ type BatchingSequencerConfig struct {
 // DefaultBatchingSequencerConfig returns sensible defaults
 func DefaultBatchingSequencerConfig() BatchingSequencerConfig {
 	return BatchingSequencerConfig{
-		BatchSize: 1000,
+		BatchSize: defaultSequencerBatchSize,
 	}
 }
 
@@ -74,7 +92,7 @@ func DefaultBatchingSequencerConfig() BatchingSequencerConfig {
 // with each database call.
 func NewBatchingSequencer(pool *pgxpool.Pool, key []byte, config BatchingSequencerConfig) (*BatchingSequencer, error) {
 	if config.BatchSize == 0 {
-		config.BatchSize = 1000
+		config.BatchSize = defaultSequencerBatchSize
 	}
 
 	// Create the underlying sequence using the same naming convention
@@ -87,7 +105,7 @@ func NewBatchingSequencer(pool *pgxpool.Pool, key []byte, config BatchingSequenc
 		pool:            pool,
 		seqName:         seq.seqName,
 		batchSize:       config.BatchSize,
-		refillThreshold: 0.2, // Trigger refill at 20% remaining
+		refillThreshold: defaultRefillThreshold, // Trigger refill at 20% remaining
 	}
 
 	// Initialize observed with current sequence value
@@ -186,7 +204,7 @@ func (s *BatchingSequencer) maybeStartBackgroundRefill(current, end uint64) {
 func (s *BatchingSequencer) backgroundRefill() {
 	defer s.refillInFlight.Store(false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), backgroundRefillTimeout)
 	defer cancel()
 
 	// Must hold refillMu to prevent racing with allocateRangeSync
