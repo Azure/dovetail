@@ -9,11 +9,14 @@ permissions:
   contents: read
 
 jobs:
-  release:
+  goreleaser:
     runs-on: ubuntu-latest
+    outputs:
+      hashes: ${{ steps.hash.outputs.hashes }}
     permissions:
       contents: write
       packages: write
+      id-token: write # keyless cosign signing via Sigstore/Fulcio
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -24,6 +27,9 @@ jobs:
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
 
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -39,9 +45,40 @@ jobs:
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Run GoReleaser
+        id: run-goreleaser
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
           version: "~> v2"
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate subject hashes for SLSA provenance
+        id: hash
+        env:
+          ARTIFACTS: "${{ steps.run-goreleaser.outputs.artifacts }}"
+        run: |
+          set -euo pipefail
+          hashes=$(echo "$ARTIFACTS" | jq --raw-output \
+            '.[] | {name, "digest": (.extra.Digest // .extra.Checksum)} |
+             select(.digest) | {digest} + {name} |
+             join("  ") | sub("^sha256:";"")'  | base64 -w0)
+          if [ -z "$hashes" ]; then
+            checksum_file=$(echo "$ARTIFACTS" | jq -r \
+              '.[] | select(.type=="Checksum") | .path')
+            hashes=$(cat "$checksum_file" | base64 -w0)
+          fi
+          echo "hashes=$hashes" >> "$GITHUB_OUTPUT"
+
+  provenance:
+    needs: [goreleaser]
+    permissions:
+      actions: read    # detect GitHub Actions environment
+      id-token: write  # SLSA provenance signing
+      contents: write  # attach provenance to release
+    # NOTE: SLSA reusable workflows must be referenced by tag, not SHA.
+    # This is a framework requirement for establishing trust in the build.
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
+    with:
+      base64-subjects: "${{ needs.goreleaser.outputs.hashes }}"
+      upload-assets: true
