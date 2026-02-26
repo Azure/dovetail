@@ -267,6 +267,16 @@ func TestLeaderElection_ConcurrentClaim(t *testing.T) {
 	_, err = pg.Pool().Exec(ctx, "DELETE FROM cluster_leader")
 	require.NoError(t, err)
 
+	// Create a pool with enough connections for 5 concurrent instances.
+	// Each instance holds 1 listener connection + needs connections for heartbeat/claim.
+	// The default pool size (max(4, NumCPU)) is too small and causes deadlock.
+	poolConfig, err := pgxpool.ParseConfig(pg.DSN())
+	require.NoError(t, err)
+	poolConfig.MaxConns = 20
+	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
+	require.NoError(t, err)
+	defer pool.Close()
+
 	config := &server.LeaderElectionConfig{
 		HeartbeatInterval: 100 * time.Millisecond,
 		LeaseTimeout:      500 * time.Millisecond,
@@ -276,7 +286,7 @@ func TestLeaderElection_ConcurrentClaim(t *testing.T) {
 	// Create 5 instances
 	instances := make([]*server.LeaderElection, 5)
 	for i := 0; i < 5; i++ {
-		instances[i] = server.NewLeaderElection(pg.Pool(),
+		instances[i] = server.NewLeaderElection(pool,
 			"instance-"+string(rune('A'+i)), config)
 	}
 
