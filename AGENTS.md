@@ -1,6 +1,6 @@
 # Dovetail — Agent Operating Instructions
 
-Module: `github.com/Azure/dovetail` | Go 1.25 | PostgreSQL backend
+Module: `github.com/Azure/dovetail` | Go 1.26 | PostgreSQL backend
 
 ---
 

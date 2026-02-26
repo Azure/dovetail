@@ -1,6 +1,6 @@
 module github.com/Azure/dovetail
 
-go 1.25.0
+go 1.26.0
 
 // Exclude the old monolithic genproto module to avoid conflicts with the newer split modules
 exclude google.golang.org/genproto v0.0.0-20230331144136-dcfb400f0633
