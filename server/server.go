@@ -27,7 +27,51 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const slowOperationThreshold = 250 * time.Millisecond
+const (
+	slowOperationThreshold = 250 * time.Millisecond
+
+	// grpcInitialWindowSize is the per-stream flow control window size for gRPC.
+	// 64 KiB balances throughput with memory overhead per stream.
+	grpcInitialWindowSize = 64 * 1024
+
+	// grpcInitialConnWindowSize is the per-connection flow control window size for gRPC.
+	// 512 KiB allows aggregate throughput across all streams on a connection.
+	grpcInitialConnWindowSize = 512 * 1024
+
+	// grpcNumStreamWorkers is the number of goroutines used to process gRPC streams.
+	// 64 workers allow high concurrency for watch and range streaming RPCs.
+	grpcNumStreamWorkers = 64
+
+	// keepaliveMaxConnectionIdle is the maximum time a gRPC connection can sit idle
+	// before the server sends a GoAway. 15 minutes avoids premature closure of
+	// infrequently-used connections while reclaiming truly abandoned ones.
+	keepaliveMaxConnectionIdle = 15 * time.Minute
+
+	// keepaliveMaxConnectionAge is the maximum age of a gRPC connection before the
+	// server forces it to close. 30 minutes ensures periodic re-balancing across
+	// server instances in a cluster.
+	keepaliveMaxConnectionAge = 30 * time.Minute
+
+	// keepaliveMaxConnectionAgeGrace is the grace period allowed for in-flight RPCs
+	// to complete after MaxConnectionAge is reached.
+	keepaliveMaxConnectionAgeGrace = 5 * time.Minute
+
+	// keepaliveTime is how often the server sends keepalive pings to detect dead
+	// connections. 5 seconds provides timely detection without excessive network overhead.
+	keepaliveTime = 5 * time.Second
+
+	// keepaliveTimeout is how long the server waits for a keepalive ping ack before
+	// considering the connection dead.
+	keepaliveTimeout = 1 * time.Second
+
+	// keepaliveEnforcementMinTime is the minimum interval the server allows between
+	// client-initiated keepalive pings. Pings more frequent than this are rejected.
+	keepaliveEnforcementMinTime = 5 * time.Second
+
+	// httpShutdownTimeout is the maximum time allowed for in-flight HTTP requests
+	// to complete during server shutdown.
+	httpShutdownTimeout = 2 * time.Second
+)
 
 // slowRequestLogCounter is used to sample slow request warnings (1 in 100)
 var slowRequestLogCounter atomic.Uint64
@@ -220,19 +264,19 @@ func (s *Server) Open(ctx context.Context) error {
 	grpcServer := grpc.NewServer(
 		grpc.UnaryInterceptor(s.errorLoggingUnaryInterceptor),
 		grpc.StreamInterceptor(s.errorLoggingStreamInterceptor),
-		grpc.InitialWindowSize(64*1024),
-		grpc.InitialConnWindowSize(512*1024),
-		grpc.NumStreamWorkers(64),
+		grpc.InitialWindowSize(grpcInitialWindowSize),
+		grpc.InitialConnWindowSize(grpcInitialConnWindowSize),
+		grpc.NumStreamWorkers(grpcNumStreamWorkers),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
-			MaxConnectionIdle:     15 * time.Minute, // Max idle time before connection is closed
-			MaxConnectionAge:      30 * time.Minute, // Max connection age before forced close
-			MaxConnectionAgeGrace: 5 * time.Minute,  // Grace period for active RPCs during forced close
-			Time:                  5 * time.Second,  // Send keepalive ping every 5 seconds
-			Timeout:               1 * time.Second,  // Keepalive ping timeout
+			MaxConnectionIdle:     keepaliveMaxConnectionIdle,
+			MaxConnectionAge:      keepaliveMaxConnectionAge,
+			MaxConnectionAgeGrace: keepaliveMaxConnectionAgeGrace,
+			Time:                  keepaliveTime,
+			Timeout:               keepaliveTimeout,
 		}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
-			MinTime:             5 * time.Second, // Minimum time between keepalive pings from client
-			PermitWithoutStream: true,            // Allow pings even when no active streams
+			MinTime:             keepaliveEnforcementMinTime,
+			PermitWithoutStream: true, // Allow pings even when no active streams
 		}),
 	)
 	etcdserverpb.RegisterKVServer(grpcServer, s)
@@ -387,7 +431,7 @@ func (s *Server) Close() error {
 	}
 
 	// Gracefully shutdown HTTP server with a timeout
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
 	defer shutdownCancel()
 	s.httpServer.Shutdown(shutdownCtx)
 

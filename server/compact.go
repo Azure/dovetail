@@ -12,10 +12,25 @@ import (
 	"github.com/Azure/dovetail/pkg/logger"
 )
 
+const (
+	// compactionTimeout is the context timeout for the CompactEvents RPC.
+	compactionTimeout = 10 * time.Second
+
+	// compactionTickerInterval is how often the background compaction worker
+	// runs partition maintenance and auto-compaction checks.
+	compactionTickerInterval = 3 * time.Second
+
+	// autoAdvanceCompactedGap is the number of revisions behind the current
+	// revision at which the compacted revision is automatically advanced.
+	// Keeping compaction ~100k revisions behind avoids holding old partitions
+	// while still allowing reasonable historical queries.
+	autoAdvanceCompactedGap = 100000
+)
+
 // CompactEvents updates the compacted revision and returns immediately.
 // Actual data cleanup is handled by partition drops in maintainPartitions.
 func (s *Store) CompactEvents(ctx context.Context, compactRevision int64) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, compactionTimeout)
 	defer cancel()
 	return s.SetCompactedRevision(ctx, compactRevision)
 }
@@ -30,7 +45,7 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 	signal.Notify(compactionSignal, syscall.SIGUSR2)
 	defer signal.Stop(compactionSignal)
 
-	t := time.NewTicker(3 * time.Second)
+	t := time.NewTicker(compactionTickerInterval)
 	defer t.Stop()
 
 	logger.InfoContext(ctx, "Background compaction worker started")
@@ -77,7 +92,7 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 			s.maintainPartitions(ctx)
 
 			// Auto-advance compacted revision to keep it reasonably current
-			newCompactRev := s.Revision() - 100000
+			newCompactRev := s.Revision() - autoAdvanceCompactedGap
 			if newCompactRev > s.CompactedRevision() {
 				if err := s.SetCompactedRevision(ctx, newCompactRev); err != nil {
 					logger.WarnContext(ctx, "Background compaction failed for revision", "revision", newCompactRev, "error", err.Error())

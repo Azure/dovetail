@@ -16,6 +16,12 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+const (
+	// watchFlushTickerInterval is how often the watch response loop flushes
+	// accumulated events to the client, even if the batch is not full.
+	watchFlushTickerInterval = 250 * time.Millisecond
+)
+
 // Watch watches for events happening or that have happened. Both input and output
 // are streams; the input stream is for creating and canceling watchers and the output
 // stream sends events. One watch Server can watch on multiple key ranges, streaming events
@@ -264,7 +270,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 		batch  []*mvccpb.Event
 		maxRev int64
 	)
-	flushTicker := time.NewTicker(250 * time.Millisecond)
+	flushTicker := time.NewTicker(watchFlushTickerInterval)
 	defer flushTicker.Stop()
 
 	watcherInfo := s.broadcaster.Get(watchID)

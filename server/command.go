@@ -32,6 +32,32 @@ const (
 
 	// Metrics logging interval
 	commandQueueMetricsIntervalSec = 10
+
+	// cacheChannelBufferSize is the capacity of the async cache write channel.
+	// Large buffer allows high throughput with multiple cache workers.
+	cacheChannelBufferSize = 10000
+
+	// maxInFlightBatchesPerExecutor limits concurrent in-flight batches per executor
+	// to prevent connection pool exhaustion. With 8 executors and 5 in-flight batches
+	// each, max concurrent batches = 40, well within pool limits.
+	maxInFlightBatchesPerExecutor = 5
+
+	// batchExecutionTimeout is the context timeout for executing a single batch group.
+	// Prevents infinite retries under sustained contention.
+	batchExecutionTimeout = 30 * time.Second
+
+	// eventSerializeBufferCap is the initial capacity for event serialization buffers
+	// in the pool. 1024 bytes covers most events while keeping memory overhead reasonable.
+	eventSerializeBufferCap = 1024
+
+	// maxPoolBufferSizeThreshold is the maximum capacity of a serialization buffer
+	// that will be returned to the pool. Buffers larger than this are left for GC
+	// to avoid holding oversized allocations in the pool.
+	maxPoolBufferSizeThreshold = 8192
+
+	// seenMapPreSize is the initial capacity hint for the dependency deduplication map
+	// in executeBatch. Sized for the common case of few inter-batch dependencies.
+	seenMapPreSize = 4
 )
 
 // batchKeysMapPool provides reusable maps for BatchGroup.keys to reduce allocations.
@@ -429,7 +455,7 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 		cacheCh: make(chan []struct {
 			Key   int64
 			Value []byte
-		}, 10000), // Large buffer for high throughput with multiple cache workers
+		}, cacheChannelBufferSize), // Large buffer for high throughput with multiple cache workers
 		metrics: &CommandQueueMetrics{
 			lastTime: time.Now(),
 		},
@@ -449,9 +475,8 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 		"maxBatchWaitMs", cq.maxBatchWaitMs)
 
 	// Limit concurrent in-flight batches per executor to prevent connection pool exhaustion.
-	// With 8 executors and 30 in-flight batches each, max concurrent batches = 240,
-	// which aligns with the ~300 write connections in the pool.
-	const maxInFlightBatchesPerExecutor = 5
+	// With 8 executors and 5 in-flight batches each, max concurrent batches = 40,
+	// which aligns with the write connections in the pool.
 
 	for i := 0; i < numExecutors; i++ {
 		cmdSlicePtr := batchCommandsPool.Get().(*[]*QueuedCommand)
@@ -781,7 +806,7 @@ func (e *Executor) executeBatch() {
 	// For each key in this batch, check if another batch currently owns it
 	// Combined loop builds waitFor directly while tracking seen batches for deduplication
 	e.activeKeysMu.Lock()
-	seen := make(map[*inFlightBatch]struct{}, 4) // Pre-size for common case: few dependencies
+	seen := make(map[*inFlightBatch]struct{}, seenMapPreSize) // Pre-size for common case: few dependencies
 	var waitFor []chan struct{}
 	for key := range batchToExecute.keys {
 		if owner, exists := e.activeKeys[key]; exists {
@@ -989,7 +1014,7 @@ func (cq *CommandQueue) cacheEventEntries(store *Store, txn *Transaction, prefet
 func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 	// Use cq.ctx as parent so shutdown cancellation propagates to all operations.
 	// The timeout prevents infinite retries under sustained contention.
-	ctx, cancel := context.WithTimeout(cq.ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(cq.ctx, batchExecutionTimeout)
 	defer cancel()
 
 	// Check for shutdown (context may already be cancelled)
@@ -1309,7 +1334,7 @@ var serializeEventPool = sync.Pool{
 		// causing new buffer allocations. 1024 covers most events while keeping
 		// memory overhead reasonable.
 		return &serializeBuffer{
-			data: make([]byte, 0, 1024),
+			data: make([]byte, 0, eventSerializeBufferCap),
 		}
 	},
 }
@@ -1389,7 +1414,7 @@ func serializeEvent(e *backend.Event) []byte {
 // so this function creates a new wrapper for the buffer. This is safe because
 // MemCache copies values on Set, so the original wrapper is no longer needed.
 func returnSerializeBuffer(buf []byte) {
-	if cap(buf) <= 8192 { // Don't pool very large buffers (threshold increased from 4KB to 8KB)
+	if cap(buf) <= maxPoolBufferSizeThreshold { // Don't pool very large buffers
 		sb := &serializeBuffer{data: buf[:0]}
 		serializeEventPool.Put(sb)
 	}

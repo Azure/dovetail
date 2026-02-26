@@ -21,6 +21,25 @@ const (
 	// MaxLeaseTTL is the maximum lease TTL in seconds (matches etcd)
 	// ~285 years
 	MaxLeaseTTL int64 = 9000000000
+
+	// maxLeaseRetries is the maximum number of retry attempts for lease operations
+	// (grant, revoke, keepalive, expiry) when encountering write conflicts.
+	maxLeaseRetries = 10
+
+	// leaseGrantTimeout is the context timeout for the LeaseGrant RPC.
+	leaseGrantTimeout = 5 * time.Second
+
+	// leaseSnapshotTimeout is the context timeout for acquiring a snapshot
+	// during lease key expiry and lease expiration checks.
+	leaseSnapshotTimeout = 500 * time.Millisecond
+
+	// expiredLeasesInitialCapacity is the initial slice capacity for collecting
+	// expired lease IDs during the expiry scan.
+	expiredLeasesInitialCapacity = 100
+
+	// maxExpiredLeasesPerCycle is the maximum number of expired leases processed
+	// in a single expiry cycle, preventing long-running transactions.
+	maxExpiredLeasesPerCycle = 1000
 )
 
 // Note: loadLeases() removed for multi-instance support.
@@ -28,18 +47,17 @@ const (
 // to see the same lease state without in-memory synchronization.
 
 func (s *Server) LeaseGrant(ctx context.Context, request *etcdserverpb.LeaseGrantRequest) (resp *etcdserverpb.LeaseGrantResponse, err error) {
-	ctx, cancelFn := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancelFn := context.WithTimeout(ctx, leaseGrantTimeout)
 	defer cancelFn()
 
 	defer logRPC(ctx, "LeaseGrant", "leaseID", request.ID, "ttl", request.TTL)(err)
 
 	// Retry loop to handle write conflicts
-	const maxRetries = 10
 	retryCount := 0
 
 RETRY:
 	retryCount++
-	if retryCount > maxRetries {
+	if retryCount > maxLeaseRetries {
 		logger.WarnContext(ctx, "LeaseGrant: exceeded max retries due to write conflicts",
 			"ttl", request.TTL,
 			"retries", retryCount-1)
@@ -95,12 +113,11 @@ func (s *Server) LeaseRevoke(ctx context.Context, request *etcdserverpb.LeaseRev
 	defer logRPC(ctx, "LeaseRevoke", "leaseID", request.ID)(err)
 
 	// Retry loop to handle write conflicts with concurrent LeaseKeepAlive operations
-	const maxRetries = 10
 	retryCount := 0
 
 RETRY:
 	retryCount++
-	if retryCount > maxRetries {
+	if retryCount > maxLeaseRetries {
 		logger.WarnContext(ctx, "LeaseRevoke: exceeded max retries due to write conflicts",
 			"leaseID", request.ID,
 			"retries", retryCount-1)
@@ -181,12 +198,11 @@ func (s *Server) LeaseKeepAlive(server etcdserverpb.Lease_LeaseKeepAliveServer) 
 		}
 
 		// Retry loop to handle write conflicts
-		const maxRetries = 10
 		retryCount := 0
 
 	RETRY:
 		retryCount++
-		if retryCount > maxRetries {
+		if retryCount > maxLeaseRetries {
 			logger.WarnContext(server.Context(), "LeaseKeepAlive: exceeded max retries due to write conflicts",
 				"leaseID", req.GetID(),
 				"retries", retryCount-1)
@@ -419,7 +435,7 @@ func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, leaseID 
 	var kvsToDelete []mvccpb.KeyValue
 	var entriesToDelete []PackedRevisionEntry
 
-	snapCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	snapCtx, cancel := context.WithTimeout(ctx, leaseSnapshotTimeout)
 	snapshot, err := s.store.Snapshot(snapCtx)
 	cancel()
 	if err != nil {
@@ -491,7 +507,7 @@ func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, leaseID 
 
 // expireLeases checks and expires leases that have expired
 func (s *Server) expireLeases(ctx context.Context) (bool, error) {
-	snapCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	snapCtx, cancel := context.WithTimeout(ctx, leaseSnapshotTimeout)
 	snapshot, err := s.store.Snapshot(snapCtx)
 	cancel()
 	if err != nil {
@@ -508,14 +524,14 @@ func (s *Server) expireLeases(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	expiredLeases := make([]int64, 0, 100)
+	expiredLeases := make([]int64, 0, expiredLeasesInitialCapacity)
 
 	// Check which leases have expired
 	for _, lease := range allLeases {
 		if lease.ExpiresAt.Before(now) {
 			expiredLeases = append(expiredLeases, lease.LeaseID)
 		}
-		if len(expiredLeases) >= 1000 {
+		if len(expiredLeases) >= maxExpiredLeasesPerCycle {
 			break
 		}
 	}
@@ -526,12 +542,11 @@ func (s *Server) expireLeases(ctx context.Context) (bool, error) {
 	}
 
 	// Retry loop to handle write conflicts when expiring leases
-	const maxRetries = 10
 	retryCount := 0
 
 RETRY:
 	retryCount++
-	if retryCount > maxRetries {
+	if retryCount > maxLeaseRetries {
 		logger.WarnContext(ctx, "expireLeases: exceeded max retries due to write conflicts",
 			"expiredCount", len(expiredLeases),
 			"retries", retryCount-1)

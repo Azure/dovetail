@@ -20,6 +20,14 @@ import (
 const (
 	defaultReadBatchSize   = 500 // Queries per batch (increased for higher throughput)
 	defaultReadBatchWaitMs = 5   // Max ms to wait before flush
+
+	// defaultReadWorkers is the number of read batcher workers when DOVETAIL_READ_WORKERS
+	// is not set. Set to 1 to serialize reads for debugging.
+	defaultReadWorkers = 4
+
+	// scanLatestEntriesInitialCapacity is the initial slice capacity when
+	// scanning kv_latest rows in the direct batch execution path.
+	scanLatestEntriesInitialCapacity = 100
 )
 
 // getReadBatcherNumWorkers returns the number of read batcher workers.
@@ -31,7 +39,7 @@ func getReadBatcherNumWorkers() int {
 			return n
 		}
 	}
-	return 4 // default
+	return defaultReadWorkers
 }
 
 // RangeQuery represents a range query request with full options for SQL pushdown
@@ -429,7 +437,7 @@ func (w *ReadBatchWorker) executeBatchDirect(batchToExecute []*QueuedRangeQuery)
 
 // scanLatestEntries scans rows into a slice of LatestEntry
 func scanLatestEntries(rows pgx.Rows) ([]backend.LatestEntry, error) {
-	entries := make([]backend.LatestEntry, 0, 100)
+	entries := make([]backend.LatestEntry, 0, scanLatestEntriesInitialCapacity)
 	for rows.Next() {
 		var entry backend.LatestEntry
 		if err := rows.Scan(&entry.Key, &entry.EventID, &entry.Revision); err != nil {

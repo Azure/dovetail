@@ -48,6 +48,18 @@ const (
 
 	// StuckWatermarkTimeout is how long the watermark must be stuck before recovery
 	StuckWatermarkTimeout = 10 * time.Second
+
+	// broadcastChannelBufferSize is the capacity of the broadcastCh channel
+	// used by the watermark broadcaster. Buffered to avoid blocking writers.
+	broadcastChannelBufferSize = 1000
+
+	// sequencerRetryDelay is the delay before retrying a failed sequence bump
+	// or reconnecting the follower watermark listener.
+	sequencerRetryDelay = 100 * time.Millisecond
+
+	// broadcastTickerInterval is how often the watermark broadcaster checks
+	// for pending updates and sends them via pg_notify.
+	broadcastTickerInterval = 10 * time.Millisecond
 )
 
 // RevisionSequencer manages revision allocation and visibility watermark using in-memory tracking.
@@ -118,7 +130,7 @@ func NewRevisionSequencer(pool *pgxpool.Pool, instanceID string) *RevisionSequen
 		bumpCh:        make(chan struct{}, 1),
 		pendingHeap:   make(int64Heap, 0),
 		subscribers:   make([]chan int64, 0),
-		broadcastCh:   make(chan int64, 1000), // Buffered to avoid blocking writers
+		broadcastCh:   make(chan int64, broadcastChannelBufferSize), // Buffered to avoid blocking writers
 	}
 	return s
 }
@@ -305,7 +317,7 @@ func (s *RevisionSequencer) backgroundBumper() {
 				}
 				logger.Warn("Failed to bump revision sequence", "error", err)
 				// Retry after brief delay
-				time.Sleep(100 * time.Millisecond)
+				time.Sleep(sequencerRetryDelay)
 				s.signalBump()
 				continue
 			}
@@ -458,7 +470,7 @@ func (s *RevisionSequencer) broadcastWatermark(newVisible int64) {
 func (s *RevisionSequencer) watermarkBroadcaster() {
 	defer s.wg.Done()
 
-	ticker := time.NewTicker(10 * time.Millisecond)
+	ticker := time.NewTicker(broadcastTickerInterval)
 	defer ticker.Stop()
 
 	var pending int64 = -1
@@ -555,7 +567,7 @@ func (s *RevisionSequencer) listenForWatermarkUpdates(ctx context.Context) {
 					return // Context cancelled, shutting down
 				}
 				logger.Warn("Watermark listener error, reconnecting", "error", err)
-				time.Sleep(100 * time.Millisecond)
+				time.Sleep(sequencerRetryDelay)
 				break // Reconnect
 			}
 

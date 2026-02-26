@@ -42,6 +42,24 @@ const (
 	WatchPatternRange
 )
 
+const (
+	// defaultRegistryHeartbeatInterval is how often each instance heartbeats
+	// its watch patterns to the backend to signal liveness.
+	defaultRegistryHeartbeatInterval = 10 * time.Second
+
+	// defaultRegistryCleanupInterval is how often the registry scans for and
+	// removes stale pattern registrations from instances that stopped heartbeating.
+	defaultRegistryCleanupInterval = 30 * time.Second
+
+	// defaultRegistryTTL is how long a pattern registration remains valid
+	// without a heartbeat before being considered stale.
+	defaultRegistryTTL = time.Hour
+
+	// registryBackendTimeout is the context timeout for backend transactions
+	// that register or unregister watch patterns.
+	registryBackendTimeout = 30 * time.Second
+)
+
 // encodeRangePattern encodes range start and end keys using length-prefixed format.
 // Format: <start_len:2><start><end_len:2><end>
 // This avoids issues when keys contain "/" or other special characters.
@@ -127,9 +145,9 @@ func NewWatchRegistry(store *Store, instanceID string, namespace string) *WatchR
 		store:                     store,
 		instanceID:                instanceID,
 		namespace:                 namespace,
-		registryHeartbeatInterval: 10 * time.Second,
-		registryCleanupInterval:   30 * time.Second,
-		registryTTL:               time.Hour, // 3x heartbeat
+		registryHeartbeatInterval: defaultRegistryHeartbeatInterval,
+		registryCleanupInterval:   defaultRegistryCleanupInterval,
+		registryTTL:               defaultRegistryTTL,
 	}
 }
 
@@ -603,7 +621,7 @@ func (wr *WatchRegistry) registerPatternInBackend(key []byte, rangeEnd []byte) e
 		"key", string(key),
 		"patternType", patternType)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), registryBackendTimeout)
 	defer cancel()
 
 	txn, err := wr.store.backend.Begin(ctx)
@@ -640,7 +658,7 @@ func (wr *WatchRegistry) unregisterPatternInBackend(key []byte, rangeEnd []byte)
 	patternType := wr.determinePatternType(key, rangeEnd)
 	patternKey := wr.buildPatternKeyBytes(patternType, key, rangeEnd)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), registryBackendTimeout)
 	defer cancel()
 
 	txn, err := wr.store.backend.Begin(ctx)

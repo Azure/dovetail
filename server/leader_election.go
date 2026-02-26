@@ -18,6 +18,14 @@ import (
 const (
 	DefaultLeaderHeartbeatInterval = 1 * time.Second
 	DefaultLeaderLeaseTimeout      = 5 * time.Second
+
+	// defaultGRPCAddress is the default address where the gRPC server listens.
+	// Overridden by the DOVETAIL_GRPC_ADDRESS environment variable.
+	defaultGRPCAddress = ":50051"
+
+	// leaderReleaseTimeout is the maximum time allowed for releasing leadership
+	// during graceful shutdown.
+	leaderReleaseTimeout = 5 * time.Second
 )
 
 // LeaderElectionConfig holds configuration for leader election.
@@ -42,7 +50,7 @@ func NewLeaderElectionConfig() *LeaderElectionConfig {
 	config := &LeaderElectionConfig{
 		HeartbeatInterval: DefaultLeaderHeartbeatInterval,
 		LeaseTimeout:      DefaultLeaderLeaseTimeout,
-		GRPCAddress:       ":50051",
+		GRPCAddress:       defaultGRPCAddress,
 	}
 
 	if v := os.Getenv("DOVETAIL_LEADER_HEARTBEAT_INTERVAL"); v != "" {
@@ -166,7 +174,7 @@ func (le *LeaderElection) Stop() error {
 
 	// Release leadership if we have it
 	if le.isLeader.Load() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), leaderReleaseTimeout)
 		defer cancel()
 		if err := le.Release(ctx); err != nil {
 			logger.Warn("Failed to release leadership during shutdown", "error", err)
