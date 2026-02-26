@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"sync/atomic"
 
+	"github.com/Azure/dovetail/pkg/logger"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -133,8 +135,10 @@ func (s *Sequencer) SetCurrent(observedRevision uint64) {
 	if err != nil {
 		// Log error but don't fail - the in-memory value is still updated
 		// and this will eventually be corrected on the next allocation
-		// In production, consider logging this error
-		_ = err
+		logger.Warn("Failed to advance PostgreSQL sequence",
+			"sequence", s.seqName,
+			"observedRevision", observedRevision,
+			"error", err)
 	}
 }
 

@@ -239,7 +239,7 @@ func (s *maintenanceHandler) Snapshot(req *etcdserverpb.SnapshotRequest, stream 
 		h.Write(buf[:n])
 		bytesSent += int64(n)
 
-		// Copy the chunk data since buf is reused across iterations
+		// Copy the chunk so the response doesn't alias the reused buffer
 		chunk := make([]byte, n)
 		copy(chunk, buf[:n])
 

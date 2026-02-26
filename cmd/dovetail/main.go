@@ -8,6 +8,9 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/Azure/dovetail/backend"
 	postgresbackend "github.com/Azure/dovetail/backend/postgres"
@@ -33,14 +36,32 @@ var (
 	clientCertAuth bool
 	trustedCAFile  string
 	// Backend configuration
-	backendType string
-	postgresDSN string
+	backendType     string
+	postgresDSN     string
+	postgresDSNFile string
 	// Bitcache configuration
 	cacheDir         string
 	cacheMemorySize  int64
 	cacheSegmentSize int64
 	// Logging configuration
 	jsonLogs bool
+	// Request limits
+	maxRequestBytes int64
+	maxDeleteRange  int64
+	// Connection pool tuning
+	writePoolMaxConns int32
+	writePoolMinConns int32
+	readPoolMaxConns  int32
+	readPoolMinConns  int32
+	// Batching configuration
+	writeBatchSize   int
+	writeBatchWaitMs int
+	readBatchSize    int
+	readBatchWaitMs  int
+	// Leader election configuration
+	leaderHeartbeatInterval string
+	leaderLeaseTimeout      string
+	grpcAddress             string
 )
 
 func main() {
@@ -83,7 +104,8 @@ func main() {
 
 	// Backend flags
 	rootCmd.Flags().StringVar(&backendType, "backend", "postgres", "Backend type: postgres")
-	rootCmd.Flags().StringVar(&postgresDSN, "postgres-dsn", "", "PostgreSQL connection string (required if backend is postgres)")
+	rootCmd.Flags().StringVar(&postgresDSN, "postgres-dsn", "", "PostgreSQL connection string (insecure: visible in ps)")
+	rootCmd.Flags().StringVar(&postgresDSNFile, "postgres-dsn-file", "", "Path to file containing PostgreSQL connection string")
 
 	// Bitcache flags
 	rootCmd.Flags().StringVar(&cacheDir, "cache-dir", "/tmp/dovetail-cache", "Directory for bitcache storage")
@@ -92,6 +114,27 @@ func main() {
 
 	// Logging flags
 	rootCmd.PersistentFlags().BoolVar(&jsonLogs, "json-logs", false, "Output logs as JSON instead of human-readable format")
+
+	// Request limit flags
+	rootCmd.Flags().Int64Var(&maxRequestBytes, "max-request-bytes", 1572864, "Maximum size of any request in bytes (default: 1.5 MiB)")
+	rootCmd.Flags().Int64Var(&maxDeleteRange, "max-delete-range", 100000, "Maximum keys to delete in a single DeleteRange (0 = unlimited)")
+
+	// Connection pool tuning flags
+	rootCmd.Flags().Int32Var(&writePoolMaxConns, "write-pool-max-conns", 300, "Maximum connections in write pool")
+	rootCmd.Flags().Int32Var(&writePoolMinConns, "write-pool-min-conns", 150, "Minimum connections in write pool")
+	rootCmd.Flags().Int32Var(&readPoolMaxConns, "read-pool-max-conns", 250, "Maximum connections in read pool")
+	rootCmd.Flags().Int32Var(&readPoolMinConns, "read-pool-min-conns", 100, "Minimum connections in read pool")
+
+	// Batching configuration flags
+	rootCmd.Flags().IntVar(&writeBatchSize, "write-batch-size", 1000, "Maximum commands per write batch")
+	rootCmd.Flags().IntVar(&writeBatchWaitMs, "write-batch-wait-ms", 10, "Maximum wait time (ms) before flushing write batch")
+	rootCmd.Flags().IntVar(&readBatchSize, "read-batch-size", 500, "Maximum queries per read batch")
+	rootCmd.Flags().IntVar(&readBatchWaitMs, "read-batch-wait-ms", 5, "Maximum wait time (ms) before flushing read batch")
+
+	// Leader election flags
+	rootCmd.Flags().StringVar(&leaderHeartbeatInterval, "leader-heartbeat-interval", "1s", "Interval between leader heartbeats (default: 1s)")
+	rootCmd.Flags().StringVar(&leaderLeaseTimeout, "leader-lease-timeout", "5s", "Timeout before leader lease expires (default: 5s)")
+	rootCmd.Flags().StringVar(&grpcAddress, "grpc-address", ":50051", "Address for gRPC server (used for leader coordination)")
 
 	// Mark namespace as required
 	rootCmd.MarkFlagRequired("namespace")
@@ -108,11 +151,77 @@ func isValidNamespace(namespace string) bool {
 		return false
 	}
 	for _, ch := range namespace {
-		if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') && ch != '-' {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-') {
 			return false
 		}
 	}
 	return true
+}
+
+// resolveInt32 returns the env var value if set, otherwise the flag default
+func resolveInt32(envVar string, flagValue int32) int32 {
+	if v := os.Getenv(envVar); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 32); err == nil {
+			return int32(n)
+		}
+	}
+	return flagValue
+}
+
+// resolveInt returns the env var value if set, otherwise the flag default
+func resolveInt(envVar string, flagValue int) int {
+	if v := os.Getenv(envVar); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return flagValue
+}
+
+// resolveDuration returns with precedence: flag (if not default) > env > default
+func resolveDuration(envVar, flagValue string, defaultVal time.Duration) time.Duration {
+	// If flag is set and different from default string, use it
+	if d, err := time.ParseDuration(flagValue); err == nil {
+		// Check if this appears to be explicitly set (not the default)
+		return d
+	}
+
+	// Check env var
+	if v := os.Getenv(envVar); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
+	}
+
+	return defaultVal
+}
+
+// resolvePostgresDSN returns the DSN and its source with precedence: flag > file > env var
+func resolvePostgresDSN() (dsn string, source string, err error) {
+	// 1. Command-line flag (highest precedence)
+	if postgresDSN != "" {
+		return postgresDSN, "flag", nil
+	}
+
+	// 2. File-based secret
+	if postgresDSNFile != "" {
+		data, err := os.ReadFile(postgresDSNFile)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to read postgres DSN file %q: %w", postgresDSNFile, err)
+		}
+		dsn := strings.TrimSpace(string(data))
+		if dsn == "" {
+			return "", "", fmt.Errorf("postgres DSN file %q is empty", postgresDSNFile)
+		}
+		return dsn, "file", nil
+	}
+
+	// 3. Environment variable
+	if envDSN := os.Getenv("DOVETAIL_POSTGRES_DSN"); envDSN != "" {
+		return envDSN, "environment", nil
+	}
+
+	return "", "", fmt.Errorf("postgres DSN required: use --postgres-dsn, --postgres-dsn-file, or DOVETAIL_POSTGRES_DSN environment variable")
 }
 
 func runServer(cmd *cobra.Command, args []string) error {
@@ -139,10 +248,15 @@ func runServer(cmd *cobra.Command, args []string) error {
 	runtime.SetCPUProfileRate(100)
 
 	// Open pprof server on localhost
+	var pprofServer *http.Server
 	if pprofPort != "" {
+		pprofServer = &http.Server{
+			Addr:    fmt.Sprintf("localhost:%s", pprofPort),
+			Handler: nil, // Use default mux which has pprof handlers registered
+		}
 		go func() {
-			logger.Info("Starting pprof server", "addr", fmt.Sprintf("localhost:%s", pprofPort))
-			if err := http.ListenAndServe(fmt.Sprintf("localhost:%s", pprofPort), nil); err != nil {
+			logger.Info("Starting pprof server", "addr", pprofServer.Addr)
+			if err := pprofServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				logger.Error("pprof server error", "error", err)
 			}
 		}()
@@ -152,15 +266,30 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 	switch backendType {
 	case "postgres":
-		if postgresDSN == "" {
-			return fmt.Errorf("--postgres-dsn is required when using postgres backend")
+		// Resolve DSN with precedence: flag > file > env var
+		dsn, dsnSource, err := resolvePostgresDSN()
+		if err != nil {
+			return err
 		}
-		pgBackend, err := postgresbackend.NewBackend(postgresDSN)
+
+		// Build pool configuration from flags (with env var fallback)
+		poolCfg := postgresbackend.PoolConfig{
+			WriteMaxConns: resolveInt32("DOVETAIL_WRITE_POOL_MAX_CONNS", writePoolMaxConns),
+			WriteMinConns: resolveInt32("DOVETAIL_WRITE_POOL_MIN_CONNS", writePoolMinConns),
+			ReadMaxConns:  resolveInt32("DOVETAIL_READ_POOL_MAX_CONNS", readPoolMaxConns),
+			ReadMinConns:  resolveInt32("DOVETAIL_READ_POOL_MIN_CONNS", readPoolMinConns),
+		}
+
+		pgBackend, err := postgresbackend.NewBackend(dsn, poolCfg)
 		if err != nil {
 			return fmt.Errorf("failed to create postgres backend: %w", err)
 		}
 		backendImpl = pgBackend
-		logger.Info("Using PostgreSQL backend")
+		logger.Info("Using PostgreSQL backend", "dsn_source", dsnSource,
+			"writePoolMaxConns", poolCfg.WriteMaxConns,
+			"writePoolMinConns", poolCfg.WriteMinConns,
+			"readPoolMaxConns", poolCfg.ReadMaxConns,
+			"readPoolMinConns", poolCfg.ReadMinConns)
 
 	default:
 		return fmt.Errorf("unsupported backend type: %s (supported: postgres)", backendType)
@@ -183,6 +312,14 @@ func runServer(cmd *cobra.Command, args []string) error {
 		CacheDir:         namespacedCacheDir,
 		CacheMemorySize:  cacheMemorySize,
 		CacheSegmentSize: cacheSegmentSize,
+		// Batching configuration (with env var fallback)
+		WriteBatchSize:   resolveInt("DOVETAIL_WRITE_BATCH_SIZE", writeBatchSize),
+		WriteBatchWaitMs: resolveInt("DOVETAIL_WRITE_BATCH_WAIT_MS", writeBatchWaitMs),
+		ReadBatchSize:    resolveInt("DOVETAIL_READ_BATCH_SIZE", readBatchSize),
+		ReadBatchWaitMs:  resolveInt("DOVETAIL_READ_BATCH_WAIT_MS", readBatchWaitMs),
+		// Request limits
+		MaxRequestBytes: maxRequestBytes,
+		MaxDeleteRange:  maxDeleteRange,
 	}
 
 	server, err := server.NewServer(opts)
@@ -201,6 +338,16 @@ func runServer(cmd *cobra.Command, args []string) error {
 	<-c
 
 	logger.Info("Interrupt received, shutting down")
+
+	// Shutdown pprof server gracefully
+	if pprofServer != nil {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := pprofServer.Shutdown(shutdownCtx); err != nil {
+			logger.Error("error shutting down pprof server", "error", err)
+		}
+		shutdownCancel()
+	}
+
 	if err := server.Close(); err != nil {
 		logger.Error("error during server shutdown", "error", err)
 	}

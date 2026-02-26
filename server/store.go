@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -15,9 +14,7 @@ import (
 	"github.com/Azure/dovetail/pkg/logger"
 	"github.com/Azure/dovetail/pkg/partmap"
 
-	goflake "github.com/davidnarayan/go-flake"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/smallnest/queue"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
 )
@@ -57,7 +54,6 @@ type KeyGetter interface {
 	Get(ctx context.Context, key []byte) ([]byte, error)
 	GetLease(ctx context.Context, id int64) (int64, int64, error)
 	GetAtRevision(ctx context.Context, key []byte, revision int64) (*mvccpb.Event, error)
-	RangeAtRevision(ctx context.Context, key []byte, end []byte, revision int64, f func(key []byte, event *mvccpb.Event) (bool, error)) error
 	GetLatest(ctx context.Context, key []byte) (*mvccpb.Event, error)
 	RangePrefix(ctx context.Context, key []byte, fn func(key []byte, packed PackedRevisionEntry) (bool, error)) error
 	Range(ctx context.Context, minKey, maxKey []byte, fn func(key []byte, event *mvccpb.Event) (bool, error)) error
@@ -80,25 +76,18 @@ type Store struct {
 
 	cancelFn context.CancelFunc
 
+	// closed indicates the store is shutting down. Set at start of Close()
+	// to prevent races with goroutines that may be accessing store resources.
+	closed atomic.Bool
+
+	mu sync.RWMutex
 	wg sync.WaitGroup
 
 	// Watch registry for managing watch patterns and writing watch indexes
 	watchRegistry *WatchRegistry
 
-	// Per-pattern locks for serializing sequence allocation to reduce CAS contention
-	seqLocks map[string]*sync.Mutex
-
-	flake *goflake.Flake
-	// Pattern sequencers for assigning watch event sequence numbers using the backend sequences
-	// These are shared across transactions for efficiency
-	patternSequencers   map[string]backend.Sequencer
-	patternSequencersMu sync.RWMutex
-
-	// Sharded priority queue for transaction ordering by revision
-	// txns *pq.ShardedPriorityQueue
-	txns *queue.LKQueue[*Transaction]
-
-	cache *partmap.Map[[]byte]
+	// SequenceManager for pattern sequencers and Snowflake ID generation
+	sequenceManager *SequenceManager
 
 	// Maximum revision that has been committed to the backend for this instance
 	// This is used by EnsureReadConsistency to wait only for revisions that have
@@ -119,12 +108,8 @@ type Store struct {
 	// test hook: if non-nil, used to persist compacted revision instead of real txn logic
 	setCompactedRevisionFn func(ctx context.Context, revision int64) error
 
-	// Bitcache for disk-backed caching
-	bitcache bitcache.Cache[[]byte]
-	// Cache configuration
-	cacheDir         string
-	cacheMemorySize  int64
-	cacheSegmentSize int64
+	// CacheManager for disk-backed caching with in-memory layer
+	cacheManager *CacheManager
 
 	// Async watch index write channel
 	// Watch index writes are queued here and processed by a background worker
@@ -135,9 +120,23 @@ type Store struct {
 	readBatcher *ReadBatcher
 
 	// RevisionSequencer for in-memory revision allocation and watermark tracking.
-	// Replaced the WatermarkManager with in-memory block allocation and range tracking.
+	// Replaces WatermarkManager with in-memory block allocation and range tracking.
 	// Only allocates blocks from DB, all range state is tracked in memory.
 	revisionSequencer *RevisionSequencer
+
+	// RevisionClient abstracts revision allocation for multi-instance support.
+	// Leader instances use LocalRevisionClient (direct sequencer access).
+	// Follower instances will use RemoteRevisionClient (gRPC to leader).
+	// For now, all instances use LocalRevisionClient until leader election is integrated.
+	revisionClient RevisionClient
+
+	// LeaderElection for multi-instance coordination.
+	// When set, certain background workers (compaction) only run on the leader.
+	leaderElection *LeaderElection
+
+	// Compaction worker control - allows stopping compaction when losing leadership
+	compactionCtx    context.Context
+	compactionCancel context.CancelFunc
 }
 
 // WatchIndexWrite represents a watch index entry to be written asynchronously.
@@ -153,24 +152,18 @@ func NewStore(be backend.Backend, namespace string, cacheDir string, cacheMemory
 	hostname, _ := os.Hostname()
 	instanceID := fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), time.Now().UnixNano())
 
-	flake, err := goflake.New()
+	sequenceManager, err := NewSequenceManager(be)
 	if err != nil {
-		panic(fmt.Sprintf("failed to create flake generator: %v", err))
+		panic(fmt.Sprintf("failed to create sequence manager: %v", err))
 	}
 
 	store := &Store{
-		backend:           be,
-		namespace:         namespace,
-		instanceID:        instanceID,
-		txns:              queue.NewLKQueue[*Transaction](),
-		seqLocks:          make(map[string]*sync.Mutex),
-		patternSequencers: make(map[string]backend.Sequencer),
-		flake:             flake,
-		cache:             partmap.NewMap[[]byte](1024),
-		cacheDir:          cacheDir,
-		cacheMemorySize:   cacheMemorySize,
-		cacheSegmentSize:  cacheSegmentSize,
-		watchIndexCh:      make(chan []WatchIndexWrite, 10000), // Large buffer for async watch writes
+		backend:         be,
+		namespace:       namespace,
+		instanceID:      instanceID,
+		sequenceManager: sequenceManager,
+		cacheManager:    NewCacheManager(cacheDir, cacheMemorySize, cacheSegmentSize),
+		watchIndexCh:    make(chan []WatchIndexWrite, 10000), // Large buffer for async watch writes
 	}
 
 	// Create watch registry with cluster coordination
@@ -215,12 +208,21 @@ func (s *Store) RevisionSequencer() *RevisionSequencer {
 
 func (s *Store) SetMaxCommittedRevision(revision int64) {
 	// Update maxCommittedRevision after successful commit
-	for {
+	// Bounded retry with sleep to prevent potential livelock under extreme contention
+	const maxRetries = 100
+	for i := 0; i < maxRetries; i++ {
 		current := atomic.LoadInt64(&s.maxCommittedRevision)
 		if revision <= current || atomic.CompareAndSwapInt64(&s.maxCommittedRevision, current, revision) {
-			break
+			return
+		}
+		// Brief sleep to reduce contention
+		if i > 10 {
+			time.Sleep(time.Microsecond * time.Duration(i-10))
 		}
 	}
+	// Log warning but don't fail - the value will be set eventually by another goroutine
+	logger.Warn("SetMaxCommittedRevision: CAS loop exceeded max retries",
+		"targetRev", revision, "currentRev", atomic.LoadInt64(&s.maxCommittedRevision))
 }
 
 func (s *Store) Open(ctx context.Context) error {
@@ -288,15 +290,6 @@ func (s *Store) Open(ctx context.Context) error {
 	// Uses in-memory block allocation and range tracking for high performance.
 	// Only allocates blocks from DB, all range state is tracked in memory.
 	if pgBackend, ok := s.backend.(*postgres.Backend); ok {
-		// Sync event_id sequence to match actual data before any writes.
-		// This handles cases where the sequence state doesn't match the data
-		// (e.g., after compaction, restore, or crash recovery).
-		syncSequenceStart := time.Now()
-		if err := pgBackend.SyncEventIDSequence(ctx); err != nil {
-			return fmt.Errorf("failed to sync event_id sequence: %w", err)
-		}
-		logger.InfoContext(ctx, "Store opened", "section", "sync_sequence", "duration", time.Since(syncSequenceStart))
-
 		// Sync partition metadata with actual postgres partitions.
 		// This handles cases where kv_partitions metadata got out of sync with actual
 		// partitions (e.g., from partial failures in CreatePartition or DropPartition).
@@ -306,6 +299,12 @@ func (s *Store) Open(ctx context.Context) error {
 		}
 		logger.InfoContext(ctx, "Store opened", "section", "sync_partition_metadata", "duration", time.Since(syncPartitionsStart))
 
+		// Ensure partitions exist BEFORE RevisionSequencer starts accepting writes.
+		// This prevents "no partition found" errors during startup races.
+		maintainPartitionsStart := time.Now()
+		s.maintainPartitions(ctx)
+		logger.InfoContext(ctx, "Store opened", "section", "maintain_partitions", "duration", time.Since(maintainPartitionsStart))
+
 		revisionSequencerStart := time.Now()
 		s.revisionSequencer = NewRevisionSequencer(pgBackend.GetPool(), s.instanceID)
 		if err := s.revisionSequencer.Initialize(ctx); err != nil {
@@ -314,56 +313,41 @@ func (s *Store) Open(ctx context.Context) error {
 		if err := s.revisionSequencer.Start(ctx); err != nil {
 			return fmt.Errorf("failed to start revision sequencer: %w", err)
 		}
-		logger.InfoContext(ctx, "Store opened", "section", "revision_sequencer", "duration", time.Since(revisionSequencerStart))
 
-		// Ensure partitions are adequate before accepting writes
-		maintainPartitionsStart := time.Now()
-		s.maintainPartitions(ctx)
-		logger.InfoContext(ctx, "Store opened", "section", "maintain_partitions", "duration", time.Since(maintainPartitionsStart))
+		// Initialize RevisionClient using local sequencer.
+		// For multi-instance support, followers will use RemoteRevisionClient (gRPC to leader).
+		// This will be updated when leader election is integrated in Phase 4.
+		s.revisionClient = NewLocalRevisionClient(s.revisionSequencer)
+
+		logger.InfoContext(ctx, "Store opened", "section", "revision_sequencer", "duration", time.Since(revisionSequencerStart))
 	}
 
-	// Initialize bitcache if cache directory is configured
-	if s.cacheDir != "" {
-		bitcacheStart := time.Now()
-		// Create cache directory if it doesn't exist
-		if err := os.MkdirAll(s.cacheDir, 0755); err != nil {
-			return fmt.Errorf("failed to create cache directory: %w", err)
+	// Initialize cache manager if cache directory is configured
+	if s.cacheManager.IsEnabled() {
+		cacheStart := time.Now()
+		if err := s.cacheManager.Open(ctx); err != nil {
+			return fmt.Errorf("failed to open cache manager: %w", err)
 		}
-
-		// Configure bitcache (Pebble-based)
-		cacheConfig := bitcache.DiskCacheConfig{
-			MaxDiskUsage: 10 * 1024 * 1024 * 1024, // 10GB max disk usage
-		}
-
-		// Create bitcache with ByteSliceMarshaler for []byte values
-		cache, err := bitcache.NewDiskCacheWithConfig(s.cacheDir, cacheConfig, bitcache.ByteSliceMarshaler{})
-		if err != nil {
-			return fmt.Errorf("failed to create bitcache: %w", err)
-		}
-		s.bitcache = cache
-
-		memCache, err := bitcache.NewMemCache[[]byte](cache, bitcache.MemCacheConfig{
-			MaxMemoryBytes: s.cacheMemorySize,
-			EvictionPolicy: bitcache.EvictionLFU,
-			ShardCount:     128,
-			// CopyValue copies byte slices before storing, allowing callers to
-			// return serialization buffers to the pool after Set/BatchSet returns.
-			CopyValue: func(v []byte) []byte {
-				return append([]byte(nil), v...)
-			},
-		})
-		if err != nil {
-			return fmt.Errorf("failed to create bitcache: %w", err)
-		}
-		s.bitcache = memCache
-		logger.InfoContext(ctx, "Store opened", "section", "bitcache", "duration", time.Since(bitcacheStart))
+		logger.InfoContext(ctx, "Store opened", "section", "cache_manager", "duration", time.Since(cacheStart))
 	}
 
 	// Note: WatchRegistry.Start() is called later in server.go after callbacks are set
 
 	// Start background compaction worker
-	s.wg.Add(1)
-	go s.backgroundCompactionWorker(ctx)
+	// If leader election is configured, only start compaction on the leader
+	if s.leaderElection != nil {
+		// Register callbacks for leadership changes
+		s.leaderElection.OnBecomeLeader(s.startCompactionWorker)
+		s.leaderElection.OnLoseLeadership(s.stopCompactionWorker)
+
+		// If we're already the leader (e.g., single instance or won election), start compaction
+		if s.leaderElection.IsLeader() {
+			s.startCompactionWorker()
+		}
+	} else {
+		// No leader election - run compaction on all instances (backwards compatible)
+		s.startCompactionWorker()
+	}
 
 	// Start async watch index worker
 	s.wg.Add(1)
@@ -373,9 +357,23 @@ func (s *Store) Open(ctx context.Context) error {
 }
 
 func (s *Store) Close() error {
+	// Mark store as closed first to prevent races with goroutines
+	// that may be accessing store resources during shutdown
+	s.closed.Store(true)
+
+	// Stop compaction worker if running
+	s.stopCompactionWorker()
+
 	// Stop watch registry first
 	if err := s.watchRegistry.Stop(); err != nil {
 		logger.Error("Failed to stop watch registry", "error", err)
+	}
+
+	// Close revision client (for remote clients, closes gRPC connection)
+	if s.revisionClient != nil {
+		if err := s.revisionClient.Close(); err != nil {
+			logger.Error("Failed to close revision client", "error", err)
+		}
 	}
 
 	// Stop revision sequencer (syncs watermark to DB)
@@ -396,15 +394,10 @@ func (s *Store) Close() error {
 		s.readBatcher.Close()
 	}
 
-	// Close all sequencers to unblock any pending Next() calls
-	s.patternSequencersMu.Lock()
-	for _, seq := range s.patternSequencers {
-		if err := seq.Close(); err != nil {
-			logger.Error("Failed to close sequencer", "error", err)
-		}
+	// Close sequence manager (closes all pattern sequencers)
+	if err := s.sequenceManager.Close(); err != nil {
+		logger.Error("Failed to close sequence manager", "error", err)
 	}
-	s.patternSequencers = make(map[string]backend.Sequencer) // Clear the map
-	s.patternSequencersMu.Unlock()
 
 	// Close the backend BEFORE waiting for goroutines to allow pending
 	// queries to be cancelled. This is critical for backends like PostgreSQL
@@ -416,11 +409,9 @@ func (s *Store) Close() error {
 	// Wait for background workers to finish
 	s.wg.Wait()
 
-	// Close bitcache if initialized
-	if s.bitcache != nil {
-		if err := s.bitcache.Close(); err != nil {
-			logger.Error("Failed to close bitcache", "error", err)
-		}
+	// Close cache manager
+	if err := s.cacheManager.Close(); err != nil {
+		logger.Error("Failed to close cache manager", "error", err)
 	}
 
 	return nil
@@ -436,9 +427,13 @@ func (s *Store) Begin(ctx context.Context) (*Transaction, error) {
 // BeginWithRevision creates a transaction with a pre-allocated revision.
 // This is used when revisions are allocated in batch for better performance.
 //
-// With the RevisionSequencer, revisions are allocated from ranges and the watermark
+// With the WatermarkManager, revisions are allocated from ranges and the watermark
 // advances when ranges are committed. Individual revision tracking is not needed.
 func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transaction, error) {
+	if s.closed.Load() {
+		return nil, fmt.Errorf("store is closed")
+	}
+
 	// Create backend transaction - this will be shared by all commands in a batch
 	// The transaction provides REPEATABLE READ isolation for both reads and writes,
 	// eliminating the need for a separate snapshot connection.
@@ -472,80 +467,33 @@ func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transac
 	return t, nil
 }
 
+// getSnapshot returns a read-only snapshot for reading data without seeing uncommitted writes.
+// Snapshots provide proper read isolation and don't interfere with the write transaction pool.
+// Callers MUST call Close() on the returned snapshot when done.
+func (s *Store) getSnapshot(ctx context.Context) (backend.Snapshot, error) {
+	return s.backend.GetSnapshot(ctx)
+}
+
 // SequencerFactory is an interface for backends that can create native sequencers
 type SequencerFactory interface {
 	// GetPool returns the connection pool for creating native sequencers
 	GetPool() *pgxpool.Pool
 }
 
-// getOrCreateSequencer returns an existing sequencer or creates a new one.
-// This method is thread-safe and uses double-checked locking for efficiency.
-// Uses seqKey directly as the cache key since it already contains all pattern information.
-func (s *Store) getOrCreateSequencer(seqKey []byte) (backend.Sequencer, error) {
-	seqKeyStr := string(seqKey)
-
-	// Fast path: check if sequencer already exists
-	s.patternSequencersMu.RLock()
-	if seq, ok := s.patternSequencers[seqKeyStr]; ok {
-		s.patternSequencersMu.RUnlock()
-		return seq, nil
-	}
-	s.patternSequencersMu.RUnlock()
-
-	// Slow path: create new sequencer
-	s.patternSequencersMu.Lock()
-	defer s.patternSequencersMu.Unlock()
-
-	// Double-check after acquiring write lock
-	if seq, ok := s.patternSequencers[seqKeyStr]; ok {
-		return seq, nil
-	}
-
-	var seq backend.Sequencer
-	var err error
-
-	// Try to create a native sequencer based on backend type
-	switch be := s.backend.(type) {
-	case *postgres.Backend:
-		// PostgreSQL backend - use batching sequencer for reduced connection pressure
-		// The batching sequencer pre-allocates ranges of sequence values,
-		// reducing DB calls from 1-per-revision to 1-per-batch (default 1000)
-		seq, err = postgres.NewBatchingSequencer(be.GetPool(), seqKey, postgres.DefaultBatchingSequencerConfig())
-		if err != nil {
-			return nil, fmt.Errorf("failed to create postgres batching sequencer: %w", err)
-		}
-
-	default:
-		// Fallback: try CAS-based sequencer for backends that support it
-		return nil, fmt.Errorf("backend does not support sequencer creation")
-	}
-
-	// Cache the sequencer
-	s.patternSequencers[seqKeyStr] = seq
-
-	return seq, nil
-}
-
 // NextSequence allocates and returns the next sequence number for a pattern.
-// This method is thread-safe and reuses sequencers across transactions for efficiency.
+// Uses a Snowflake-style ID generator for globally unique, monotonically increasing IDs.
+// This method is thread-safe.
 func (s *Store) NextSequence(seqKey []byte) (uint64, error) {
-	return uint64(s.flake.NextId()), nil
-	// seq, err := s.getOrCreateSequencer(seqKey)
-	// if err != nil {
-	// 	return 0, err
-	// }
-	// return seq.Next(context.Background())
+	if s.closed.Load() {
+		return 0, fmt.Errorf("store is closed")
+	}
+	return s.sequenceManager.NextSequence(seqKey)
 }
 
 // GetCurrentSequence returns the current sequence number for a pattern.
 // Creates a sequencer if one doesn't exist yet, which will load the current value from the backend.
 func (s *Store) GetCurrentSequence(seqKey []byte) uint64 {
-	seq, err := s.getOrCreateSequencer(seqKey)
-	if err != nil {
-		// If we can't create a sequencer, return 0
-		return 0
-	}
-	return seq.Current()
+	return s.sequenceManager.GetCurrentSequence(seqKey)
 }
 
 func (s *Store) Snapshot(ctx context.Context) (*Snapshot, error) {
@@ -556,8 +504,9 @@ func (s *Store) Snapshot(ctx context.Context) (*Snapshot, error) {
 	return NewSnapshot(s.namespace, snapshot, s), nil
 }
 
-// GetBackendSnapshot returns a raw backend snapshot for direct access.
-// Used by the gRPC Snapshot export endpoint to iterate events and leases.
+// GetBackendSnapshot returns a raw backend snapshot for direct database access.
+// This is used by the Maintenance.Snapshot RPC to stream data efficiently.
+// Callers MUST call Close() on the returned snapshot when done.
 func (s *Store) GetBackendSnapshot(ctx context.Context) (backend.Snapshot, error) {
 	return s.backend.GetSnapshot(ctx)
 }
@@ -718,53 +667,36 @@ func (s *Store) WatchRegistryStats() WatchStats {
 // GetFromCache attempts to retrieve a value from the cache using int64 event ID as key
 // Returns the value and a boolean indicating if it was found
 func (s *Store) GetFromCache(eventID int64) ([]byte, bool) {
-	if s.bitcache == nil {
-		return nil, false
-	}
-
-	value, err := s.bitcache.Get(eventID)
-	if errors.Is(err, bitcache.ErrKeyNotFound) {
-		return nil, false
-	} else if err != nil {
-		// Key not found or cache error
-		return nil, false
-	}
-
-	return value, true
+	return s.cacheManager.Get(eventID)
 }
 
 // SetInCache stores a value in the cache using int64 event ID as key
 func (s *Store) SetInCache(eventID int64, value []byte) error {
-	if s.bitcache == nil {
-		return nil
-	}
-
-	return s.bitcache.Set(eventID, value)
+	return s.cacheManager.Set(eventID, value)
 }
 
 // BatchGetFromCache retrieves multiple values from the cache in a single batch operation
 // Returns values and found flags for each event ID
 func (s *Store) BatchGetFromCache(eventIDs []int64) ([][]byte, []bool) {
-	if s.bitcache == nil {
-		found := make([]bool, len(eventIDs))
-		return make([][]byte, len(eventIDs)), found
-	}
-
-	values, errs := s.bitcache.BatchGet(eventIDs)
-	found := make([]bool, len(eventIDs))
-	for i, err := range errs {
-		found[i] = err == nil
-	}
-	return values, found
+	return s.cacheManager.BatchGet(eventIDs)
 }
 
 // CacheStats returns statistics about the cache
 func (s *Store) CacheStats() bitcache.Stats {
-	if s.bitcache == nil {
-		return bitcache.Stats{}
-	}
+	return s.cacheManager.Stats()
+}
 
-	return s.bitcache.Stats()
+// IsCacheOpen returns true if the cache is open and ready for use.
+func (s *Store) IsCacheOpen() bool {
+	return s.cacheManager.IsOpen()
+}
+
+// BatchSetInCache stores multiple values in the cache in a single batch operation.
+func (s *Store) BatchSetInCache(entries []struct {
+	Key   int64
+	Value []byte
+}) error {
+	return s.cacheManager.BatchSet(entries)
 }
 
 // StatelessEventFetcher wraps a backend.StatelessSnapshot to implement EventFetcher.
@@ -776,6 +708,11 @@ type StatelessEventFetcher struct {
 // BatchGetEventsByIDs implements EventFetcher.
 func (f *StatelessEventFetcher) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error) {
 	return f.snap.BatchGetEventsByIDs(ctx, eventIDs)
+}
+
+// GetLatestEventID returns the event_id for a key from the latest table.
+func (f *StatelessEventFetcher) GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error) {
+	return f.snap.GetLatestEventID(ctx, key)
 }
 
 // Close releases the underlying snapshot connection.
@@ -795,6 +732,23 @@ func (s *Store) GetStatelessEventFetcher(ctx context.Context) (*StatelessEventFe
 		return nil, err
 	}
 	return &StatelessEventFetcher{snap: snap}, nil
+}
+
+// GetLatestStateless fetches the latest value for a key using direct pool queries.
+// This avoids connection pool contention by using pool.QueryRow() directly instead
+// of acquiring a dedicated connection. The pool manages connection lifecycle internally.
+// Returns (event, found, error). Returns (nil, false, nil) if direct queries not supported.
+func (s *Store) GetLatestStateless(ctx context.Context, key []byte) (*backend.Event, bool, error) {
+	// Try direct query path first - avoids connection acquisition overhead
+	directBackend, ok := s.backend.(backend.DirectQueryBackend)
+	if !ok {
+		// Direct queries not supported, caller should use snapshot path
+		return nil, false, nil
+	}
+
+	// Single direct query that joins kv_latest with kv_events
+	// No connection acquisition - pool manages it internally
+	return directBackend.GetLatestEventDirect(ctx, key)
 }
 
 // watchIndexWorker processes watch index writes in the background.
@@ -901,6 +855,72 @@ func (s *Store) GetRevisionSequencer() *RevisionSequencer {
 	return s.revisionSequencer
 }
 
+// GetRevisionClient returns the store's RevisionClient for revision allocation.
+// This abstracts local vs. remote revision operations for multi-instance support.
+// Returns nil if RevisionClient is not available (non-postgres backends).
+func (s *Store) GetRevisionClient() RevisionClient {
+	return s.revisionClient
+}
+
+// SetLeaderElection sets the leader election instance for multi-instance coordination.
+// Must be called before Open() if leader election is to be used.
+// When set, compaction only runs on the leader instance.
+func (s *Store) SetLeaderElection(le *LeaderElection) {
+	s.leaderElection = le
+}
+
+// startCompactionWorker starts the background compaction worker.
+// Called when this instance becomes the leader or on startup if no leader election.
+func (s *Store) startCompactionWorker() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Already running?
+	if s.compactionCancel != nil {
+		return
+	}
+
+	// Set RevisionSequencer to leader mode for watermark broadcasting
+	if s.revisionSequencer != nil {
+		s.revisionSequencer.SetLeaderMode(true)
+	}
+
+	// Create a cancellable context for the compaction worker
+	s.compactionCtx, s.compactionCancel = context.WithCancel(context.Background())
+
+	s.wg.Add(1)
+	go s.backgroundCompactionWorker(s.compactionCtx)
+
+	logger.Info("Compaction worker started (leader)")
+}
+
+// stopCompactionWorker stops the background compaction worker.
+// Called when this instance loses leadership or during shutdown.
+func (s *Store) stopCompactionWorker() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.compactionCancel != nil {
+		s.compactionCancel()
+		s.compactionCancel = nil
+		s.compactionCtx = nil
+		logger.Info("Compaction worker stopped (lost leadership)")
+	}
+
+	// Only switch to follower mode if not shutting down
+	// During shutdown, we don't want to start new listeners
+	if !s.closed.Load() && s.revisionSequencer != nil {
+		s.revisionSequencer.SetLeaderMode(false)
+		// Start follower listener in background (non-blocking)
+		go func() {
+			ctx := context.Background()
+			if err := s.revisionSequencer.StartFollowerListener(ctx); err != nil {
+				logger.Warn("Failed to start follower watermark listener", "error", err)
+			}
+		}()
+	}
+}
+
 // SubscribeToWatermark creates a new channel that receives watermark updates.
 // Returns nil if RevisionSequencer is not available (non-postgres backends).
 // Callers must call UnsubscribeFromWatermark when done to prevent leaks.
@@ -918,4 +938,66 @@ func (s *Store) UnsubscribeFromWatermark(ch chan int64) {
 		return
 	}
 	s.revisionSequencer.Unsubscribe(ch)
+}
+
+// RangeLatestMultiplexed performs a range query using the ReadBatcher for reduced connection overhead.
+// If the ReadBatcher is not available, falls back to the snapshot path.
+// Returns (entries, count, hasMore, error).
+func (s *Store) RangeLatestMultiplexed(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
+	if s.readBatcher == nil {
+		// Fallback to snapshot path
+		return s.rangeLatestViaSnapshot(ctx, opts)
+	}
+
+	query := RangeQuery{
+		StartKey:          opts.StartKey,
+		EndKey:            opts.EndKey,
+		Limit:             opts.Limit,
+		MinModRevision:    opts.MinModRevision,
+		MaxModRevision:    opts.MaxModRevision,
+		MinCreateRevision: opts.MinCreateRevision,
+		MaxCreateRevision: opts.MaxCreateRevision,
+		SortTarget:        opts.SortTarget,
+		SortOrder:         opts.SortOrder,
+		CountOnly:         opts.CountOnly,
+	}
+
+	return s.readBatcher.Submit(ctx, query)
+}
+
+// rangeLatestViaSnapshot performs a range query using a snapshot (fallback path).
+func (s *Store) rangeLatestViaSnapshot(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
+	snapshot, err := s.backend.GetSnapshot(ctx)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer snapshot.Close()
+
+	return snapshot.RangeLatestWithOptions(ctx, opts)
+}
+
+// GetEventsOrderedStateless fetches events by their IDs using a stateless snapshot and the event cache.
+// This is used for the multiplexed range query path where we don't have a transaction snapshot.
+// Returns events in the same order as the input entries (filtered for tombstones).
+func (s *Store) GetEventsOrderedStateless(ctx context.Context, entries []backend.LatestEntry) ([]*backend.Event, error) {
+	fetcher, err := s.GetStatelessEventFetcher(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if fetcher == nil {
+		// Stateless snapshots not supported - fallback to regular snapshot
+		snapshot, err := s.backend.GetSnapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer snapshot.Close()
+
+		serverSnapshot := NewSnapshot(s.namespace, snapshot, s)
+		return serverSnapshot.GetEventsOrdered(ctx, entries)
+	}
+	defer fetcher.Close()
+
+	// Use the EventCache with the stateless fetcher
+	cache := NewEventCache(s)
+	return cache.GetEventsOrdered(ctx, fetcher, entries)
 }

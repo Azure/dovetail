@@ -156,6 +156,20 @@ func TestServer_Put(t *testing.T) {
 		require.Equal(t, secondRevision, kv.ModRevision)   // Mod revision should be updated
 		require.Equal(t, int64(0), kv.Lease)               // No lease specified
 	})
+
+	t.Run("PutRequestTooLarge", func(t *testing.T) {
+		// Create a value larger than default max-request-bytes (1.5 MiB = 1572864)
+		largeValue := make([]byte, 1600000)
+		for i := range largeValue {
+			largeValue[i] = 'x'
+		}
+
+		_, err := cli.Put(ctx, "large-key", string(largeValue))
+		require.Error(t, err)
+		// etcd: "etcdserver: request is too large"
+		// dovetail: "etcdserver: request is too large"
+		require.Contains(t, err.Error(), "too large")
+	})
 }
 
 func TestServer_Range(t *testing.T) {
@@ -1203,29 +1217,12 @@ func TestServer_Lease(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	t.Run("LeaseWithZeroTTL", func(t *testing.T) {
-		// etcd allows granting leases with TTL 0, which means no expiration
-		resp, err := cli.Grant(ctx, 0)
-		if err != nil {
-			// Some etcd versions may not allow TTL 0, skip if so
-			t.Skip("TTL 0 not supported by this etcd version")
-		}
-		require.Greater(t, resp.ID, int64(0))
-
-		// Set a key with the lease
-		_, err = cli.Put(ctx, t.Name(), "no-expire", clientv3.WithLease(resp.ID))
-		require.NoError(t, err)
-
-		// Check TTL - should be very large or -1
-		ttlResp, err := cli.TimeToLive(ctx, resp.ID)
-		require.NoError(t, err)
-		// TTL behavior for 0 TTL leases varies, but key should persist
-		// Some etcd versions return -1, others return a very large number
-		require.NotEqual(t, int64(0), ttlResp.TTL, "TTL should not be 0")
-
-		// Clean up
-		_, err = cli.Revoke(ctx, resp.ID)
-		require.NoError(t, err)
+	t.Run("LeaseTTLTooLarge", func(t *testing.T) {
+		// TTL larger than MaxLeaseTTL (9,000,000,000) should return error
+		_, err := cli.Grant(ctx, 9000000001)
+		require.Error(t, err)
+		// etcd says "too large lease TTL", dovetail says "TTL too large"
+		require.Contains(t, err.Error(), "too large")
 	})
 
 	t.Run("LeaseKeepAliveError", func(t *testing.T) {
@@ -2425,15 +2422,16 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 	_ = pg.ClearData()
 
 	// Create PostgreSQL backend
-	backend, err := postgresbackend.NewBackend(pg.DSN())
+	backend, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
 	require.NoError(t, err)
 
 	s, err := server.NewServer(&server.Options{
 		Port:                 "3379",
 		Backend:              backend,
 		MaxWatchBatchSize:    1,
-		CacheDir:             "",   // Empty CacheDir skips disk-based bitcache for faster tests
+		CacheDir:             "", // Empty CacheDir skips disk-based bitcache for faster tests
 		SkipInitialDiscovery: true, // Skip initial WatchRegistry discovery for faster startup
+		MaxRequestBytes:      1572864, // 1.5 MiB, matches etcd default
 	})
 	require.NoError(t, err)
 

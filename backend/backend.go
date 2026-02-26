@@ -119,6 +119,19 @@ type LeaseEntry struct {
 	ExpiresAt  time.Time
 }
 
+// DeleteCandidate holds metadata for a key to be deleted.
+// This is used for SQL pushdown in range deletes to avoid loading all values into memory.
+// Value is only populated if PrevKv is needed.
+type DeleteCandidate struct {
+	Key            []byte
+	EventID        int64
+	CreateRevision int64
+	ModRevision    int64
+	Version        int64
+	LeaseID        int64
+	Value          []byte // Only populated if needPrevKv=true
+}
+
 // WatchPatternType identifies the type of watch pattern.
 type WatchPatternType int16
 
@@ -168,24 +181,10 @@ type WatchIndexIterator interface {
 
 // Backend defines the interface for storage backend implementations.
 //
-// This interface abstracts the underlying storage engine (the distributed backend, SQLite, Postgres, etc.)
+// This interface abstracts the underlying storage engine (PostgreSQL)
 // allowing the store layer to work with any backend that implements these methods.
 // Each backend implementation is responsible for providing transactional semantics,
 // snapshot isolation, and efficient bulk scanning appropriate for the underlying storage.
-//
-// Example implementation for a hypothetical SQLite backend:
-//
-//	type SQLiteBackend struct {
-//	    db *sql.DB
-//	}
-//
-//	func (b *SQLiteBackend) Begin(ctx context.Context) (backend.Txn, error) {
-//	    tx, err := b.db.BeginTx(ctx, nil)
-//	    if err != nil {
-//	        return nil, err
-//	    }
-//	    return &SQLiteTxn{tx: tx}, nil
-//	}
 type Backend interface {
 	// Begin creates a new read-write transaction.
 	//
@@ -222,9 +221,8 @@ type Backend interface {
 	// GetClusterID returns a unique identifier for the storage cluster.
 	//
 	// This ID should be stable across restarts and uniquely identify the
-	// backend instance or cluster. For distributed backends like the distributed backend, this
-	// is the cluster ID. For local backends like SQLite, this can be a hash
-	// of the database file path or a UUID stored in metadata.
+	// backend instance or cluster. For PostgreSQL, this is typically derived
+	// from database metadata.
 	//
 	// Returns a 64-bit unsigned integer uniquely identifying the cluster.
 	GetClusterID() uint64
@@ -333,6 +331,20 @@ type Txn interface {
 	// RangeLatestEventIDs returns key/event_id pairs for a key range.
 	// Returns entries in key order. Returns nil if events aren't supported.
 	RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]LatestEntry, error)
+
+	// QueryDeleteCandidates returns metadata for keys in a range that can be deleted.
+	// This is used for efficient range deletes by pushing filtering to SQL.
+	// Parameters:
+	//   - startKey, endKey: the key range (endKey is exclusive)
+	//   - needPrevKv: if true, includes Value in results for PrevKv support
+	//   - limit: maximum number of results (0 = unlimited)
+	// Returns (candidates, hasMore, error).
+	QueryDeleteCandidates(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64) ([]DeleteCandidate, bool, error)
+
+	// ForEachDeleteCandidate streams delete candidates via callback to avoid loading all into memory.
+	// The callback returns false to stop iteration early.
+	// Returns count of candidates processed.
+	ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, fn func(c *DeleteCandidate) bool) (int64, error)
 
 	// ============================================================
 	// Watch Index Operations
@@ -447,14 +459,6 @@ type Snapshot interface {
 	// Returns empty map if events aren't supported.
 	BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map[string]*Event, error)
 
-	// RangeLatestEvents retrieves latest events for a key range.
-	// Returns events in key order. Returns nil if events aren't supported.
-	RangeLatestEvents(ctx context.Context, startKey, endKey []byte, limit int) ([]*Event, error)
-
-	// RangeEventsAtRevision retrieves events at a specific revision for a key range.
-	// Returns nil if events aren't supported.
-	RangeEventsAtRevision(ctx context.Context, startKey, endKey []byte, revision int64, limit int) ([]*Event, error)
-
 	// GetEventAtRevision retrieves the event for a specific key at a specific revision.
 	// Returns the most recent event at or before the given revision.
 	// Returns nil if the key doesn't exist at that revision or events aren't supported.
@@ -482,6 +486,19 @@ type Snapshot interface {
 	// RangeLatestEventIDsIter returns a streaming iterator for memory-efficient range queries.
 	// Caller must call Close() when done. Returns nil, nil if streaming isn't supported.
 	RangeLatestEventIDsIter(ctx context.Context, startKey, endKey []byte) (LatestEntryIterator, error)
+
+	// RangeLatestWithOptions performs a range query with SQL-pushed filtering, sorting, and limiting.
+	// Returns LatestEntry (key, event_id) pairs - NOT full events with values.
+	// The caller uses EventCache to fetch actual values by event_id, preserving the cache optimization.
+	// Returns (entries, totalCount, hasMore, error).
+	// totalCount is the count of all matching entries before limit is applied.
+	// hasMore indicates if there are more results beyond the limit.
+	RangeLatestWithOptions(ctx context.Context, opts *RangeQueryOptions) ([]LatestEntry, int64, bool, error)
+
+	// RangeAtRevisionWithOptions performs a historical range query with SQL pushdown.
+	// Returns LatestEntry pairs for cache-based value fetching.
+	// Returns (entries, totalCount, hasMore, error).
+	RangeAtRevisionWithOptions(ctx context.Context, revision int64, opts *RangeQueryOptions) ([]LatestEntry, int64, bool, error)
 
 	// BatchGetLatestEventIDs returns event_ids for keys from the latest table.
 	// Returns empty map if events aren't supported.
@@ -543,11 +560,25 @@ type Snapshot interface {
 	// GetCompactedRevision retrieves the compacted revision from storage.
 	GetCompactedRevision(ctx context.Context) (int64, error)
 
+	// QueryDeleteCandidates returns metadata for keys in a range that can be deleted.
+	// This is used for efficient range deletes by pushing filtering to SQL.
+	// Parameters:
+	//   - startKey, endKey: the key range (endKey is exclusive)
+	//   - needPrevKv: if true, includes Value in results for PrevKv support
+	//   - limit: maximum number of results (0 = unlimited)
+	// Returns (candidates, hasMore, error).
+	// hasMore indicates if there are more results beyond the limit.
+	QueryDeleteCandidates(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64) ([]DeleteCandidate, bool, error)
+
+	// ForEachDeleteCandidate streams delete candidates via callback to avoid loading all into memory.
+	// The callback returns false to stop iteration early.
+	// Returns count of candidates processed.
+	ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, fn func(c *DeleteCandidate) bool) (int64, error)
+
 	// Close releases resources associated with the snapshot.
 	//
-	// For backends like PostgreSQL, this releases the database connection back to
-	// the pool and rolls back any open transaction. For the distributed backend, this is a no-op since
-	// the distributed backend snapshots are lightweight and don't hold connection resources.
+	// For PostgreSQL, this releases the database connection back to the pool
+	// and rolls back any open transaction.
 	//
 	// Close is idempotent - calling it multiple times is safe. After Close is called,
 	// all other methods on the snapshot will return errors or undefined results.
@@ -681,7 +712,11 @@ type StatelessSnapshot interface {
 	RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]LatestEntry, error)
 	BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error)
 	GetLatestEvent(ctx context.Context, key []byte) (*Event, error)
-	RangeLatestEvents(ctx context.Context, startKey, endKey []byte, limit int) ([]*Event, error)
+
+	// RangeLatestWithOptions performs a range query with SQL-pushed filtering, sorting, and limiting.
+	// Returns LatestEntry (key, event_id) pairs - NOT full events with values.
+	// Returns (entries, totalCount, hasMore, error).
+	RangeLatestWithOptions(ctx context.Context, opts *RangeQueryOptions) ([]LatestEntry, int64, bool, error)
 }
 
 // StatelessSnapshotBackend is implemented by backends that support
@@ -692,6 +727,22 @@ type StatelessSnapshotBackend interface {
 	// GetStatelessSnapshot creates a read-only snapshot without transaction overhead.
 	// Use for simple reads that don't need multi-statement consistency.
 	GetStatelessSnapshot(ctx context.Context) (StatelessSnapshot, error)
+}
+
+// DirectQueryBackend is implemented by backends that support direct pool queries
+// without acquiring a dedicated connection. This avoids connection pool contention
+// for simple single-query operations by letting the pool manage connections internally.
+type DirectQueryBackend interface {
+	Backend
+
+	// GetLatestEventDirect fetches the latest event for a key using a direct pool query.
+	// This avoids acquiring a dedicated connection, reducing pool contention.
+	// Returns (event, found, error). Returns (nil, false, nil) if key not found.
+	GetLatestEventDirect(ctx context.Context, key []byte) (*Event, bool, error)
+
+	// GetEventByIDDirect fetches an event by ID using a direct pool query.
+	// Returns nil if not found.
+	GetEventByIDDirect(ctx context.Context, eventID int64) (*Event, error)
 }
 
 // EventFetcher is implemented by types that can fetch events by ID.
@@ -713,4 +764,43 @@ type LatestEntryIterator interface {
 	Entry() LatestEntry
 	// Close releases resources associated with the iterator.
 	Close()
+}
+
+// ============================================================
+// Range Query Options for SQL Pushdown
+// ============================================================
+
+// SortTarget specifies which field to sort by in range queries.
+type SortTarget int
+
+const (
+	SortByKey SortTarget = iota
+	SortByCreate
+	SortByMod
+	SortByVersion
+	SortByValue
+)
+
+// SortOrder specifies the sort direction.
+type SortOrder int
+
+const (
+	SortAscend SortOrder = iota
+	SortDescend
+)
+
+// RangeQueryOptions encapsulates query options that can be pushed to SQL.
+// This enables efficient filtering, sorting, and limiting at the database level
+// instead of in-memory processing.
+type RangeQueryOptions struct {
+	StartKey          []byte
+	EndKey            []byte
+	MinModRevision    int64
+	MaxModRevision    int64
+	MinCreateRevision int64
+	MaxCreateRevision int64
+	SortTarget        SortTarget
+	SortOrder         SortOrder
+	Limit             int64
+	CountOnly         bool
 }

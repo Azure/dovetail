@@ -61,14 +61,21 @@ type IndexTxn interface {
 type queuedEntry struct {
 	key    []byte         // The key this entry belongs to
 	keyStr string         // Pre-converted string representation to avoid repeated allocations
-	packed *RevisionEntry // The revision entry
+	entry  *RevisionEntry // The revision entry (unpacked)
 }
 
 // pendingEntry represents a pending write for same-key tracking within a batch
 type pendingEntry struct {
 	key     []byte
-	packed  PackedRevisionEntry
+	entry   *RevisionEntry // The revision entry (unpacked)
 	version int64
+}
+
+// watchMatch represents a deferred watch index operation
+type watchMatch struct {
+	key     []byte
+	entry   RevisionEntry
+	matches []WatchIndexKey
 }
 
 // pendingLeaseGrant represents a lease grant queued for commit
@@ -79,6 +86,8 @@ type pendingLeaseGrant struct {
 
 type Transaction struct {
 	namespace string
+
+	mu sync.RWMutex
 
 	// Revision is the revision number assigned to this transaction
 	revision int64
@@ -91,6 +100,13 @@ type Transaction struct {
 
 	// Watch registry for matching watch patterns and writing watch indexes
 	watchRegistry *WatchRegistry
+
+	// Pre-allocated watch sequences (allocated before backend txn to ensure revision/sequence ordering)
+	allocatedSequences map[string]uint64 // Maps pattern key to its final (highest) sequence
+	patternSeqKeys     map[string][]byte // Maps pattern key to its sequence key
+
+	// Watch matches deferred until commit
+	watchMatches []watchMatch
 
 	committed chan struct{}
 
@@ -161,14 +177,20 @@ func (t *Transaction) Range(ctx context.Context, minKey, maxKey []byte, fn func(
 	return snapshot.Range(ctx, minKey, maxKey, fn)
 }
 
-func (t *Transaction) RangeAtRevision(ctx context.Context, key []byte, end []byte, revision int64, f func(key []byte, event *mvccpb.Event) (bool, error)) error {
-	snapshot := NewSnapshot(t.namespace, NewTxnSnapshotAdapter(t.backendTxn), t.store)
-	return snapshot.RangeAtRevision(ctx, key, end, revision, f)
-}
-
 func (t *Transaction) GetAtRevision(ctx context.Context, key []byte, revision int64) (*mvccpb.Event, error) {
 	snapshot := NewSnapshot(t.namespace, NewTxnSnapshotAdapter(t.backendTxn), t.store)
 	return snapshot.GetAtRevision(ctx, key, revision)
+}
+
+// QueryDeleteCandidates returns metadata for keys in a range that can be deleted.
+// This uses SQL pushdown to efficiently query only the metadata needed for deletes.
+func (t *Transaction) QueryDeleteCandidates(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64) ([]backend.DeleteCandidate, bool, error) {
+	return t.backendTxn.QueryDeleteCandidates(ctx, startKey, endKey, needPrevKv, limit)
+}
+
+// ForEachDeleteCandidate streams delete candidates via callback to avoid loading all into memory.
+func (t *Transaction) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
+	return t.backendTxn.ForEachDeleteCandidate(ctx, startKey, endKey, needPrevKv, fn)
 }
 
 func (t *Transaction) SetEvent(key []byte, packed PackedRevisionEntry, revision int64) error {
@@ -176,6 +198,13 @@ func (t *Transaction) SetEvent(key []byte, packed PackedRevisionEntry, revision 
 	if err != nil {
 		return err
 	}
+	return t.SetEventDirect(key, re, revision)
+}
+
+// SetEventDirect queues a RevisionEntry directly without pack/unpack overhead.
+// This is more efficient when you already have a RevisionEntry and don't need
+// to serialize it first (e.g., during DeleteRange operations).
+func (t *Transaction) SetEventDirect(key []byte, re *RevisionEntry, revision int64) error {
 	// Queue the entry for processing during commit
 	// We copy the key to ensure it's not mutated by the caller
 	keyCopy := append([]byte{}, key...)
@@ -184,14 +213,14 @@ func (t *Transaction) SetEvent(key []byte, packed PackedRevisionEntry, revision 
 	t.queuedEntries = append(t.queuedEntries, queuedEntry{
 		key:    keyCopy,
 		keyStr: keyStr,
-		packed: re,
+		entry:  re,
 	})
 
 	// Track this write in pendingLatest so subsequent same-key writes in this batch
 	// can see the updated version and compute correct PrevKv
 	t.pendingLatest[keyStr] = &pendingEntry{
 		key:     keyCopy,
-		packed:  packed,
+		entry:   re,
 		version: re.Version,
 	}
 
@@ -219,6 +248,13 @@ func (t *Transaction) parseWatchPattern(seqKey []byte) (WatchPatternType, []byte
 	patternData := seqKey[prefixLen+1:]
 
 	return patternType, patternData, nil
+}
+
+// parseRangePattern decodes length-prefixed range pattern into start and end keys.
+// Format: <start_len:2><start><end_len:2><end>
+// This avoids issues when keys contain "/" or other special characters.
+func parseRangePattern(patternData []byte) ([]byte, []byte, error) {
+	return decodeRangePattern(patternData)
 }
 
 // collectWatchIndexWrites generates watch index writes for the kv_watch_index table.
@@ -333,7 +369,7 @@ func (t *Transaction) Commit(ctx context.Context) error {
 	if err != nil {
 		// Check for partition exhaustion error and attempt recovery
 		if backend.IsPartitionError(err) {
-			t.handlePartitionError(ctx, err)
+			t.handlePartitionError(ctx, err, req)
 		}
 
 		t.releaseConnection(isPipelined, pipelinedTxn)
@@ -375,39 +411,43 @@ func (t *Transaction) buildCommitRequest() (*backend.CommitBatchRequest, []*back
 	for _, qe := range t.queuedEntries {
 		ev := backend.EventWrite{
 			Key:            qe.key,
-			Value:          qe.packed.Value,
-			Revision:       qe.packed.Revision,
-			CreateRevision: qe.packed.CreateRevision,
-			ModRevision:    qe.packed.ModRevision,
-			Version:        qe.packed.Version,
-			LeaseID:        qe.packed.Lease,
-			PrevEventID:    qe.packed.PrevEventID,
-			IsDelete:       qe.packed.Type == mvccpb.DELETE,
+			Value:          qe.entry.Value,
+			Revision:       qe.entry.Revision,
+			CreateRevision: qe.entry.CreateRevision,
+			ModRevision:    qe.entry.ModRevision,
+			Version:        qe.entry.Version,
+			LeaseID:        qe.entry.Lease,
+			PrevEventID:    qe.entry.PrevEventID,
+			IsDelete:       qe.entry.Type == mvccpb.DELETE,
 		}
 		events = append(events, ev)
 
 		// Build event data for cache writes
+		// We use references (not copies) since:
+		// - queuedEntry owns the data until transaction completes
+		// - CommitBatch processes synchronously and doesn't retain references
+		// - eventData is used for cache writes which serialize immediately
 		var eventType backend.EventType
-		if qe.packed.Type == mvccpb.DELETE {
+		if qe.entry.Type == mvccpb.DELETE {
 			eventType = backend.EventTypeDelete
 		} else {
 			eventType = backend.EventTypePut
 		}
 		eventData = append(eventData, &backend.Event{
-			Revision:       qe.packed.Revision,
-			PrevEventID:    qe.packed.PrevEventID,
-			Key:            append([]byte{}, qe.key...),
-			Value:          append([]byte{}, qe.packed.Value...),
+			Revision:       qe.entry.Revision,
+			PrevEventID:    qe.entry.PrevEventID,
+			Key:            qe.key,         // Reference, not copy (owned by queuedEntry)
+			Value:          qe.entry.Value, // Reference, not copy
 			EventType:      eventType,
-			LeaseID:        qe.packed.Lease,
-			CreateRevision: qe.packed.CreateRevision,
-			ModRevision:    qe.packed.ModRevision,
-			Version:        qe.packed.Version,
+			LeaseID:        qe.entry.Lease,
+			CreateRevision: qe.entry.CreateRevision,
+			ModRevision:    qe.entry.ModRevision,
+			Version:        qe.entry.Version,
 		})
 
 		// Collect watch index writes
 		if t.watchRegistry != nil {
-			writes := t.collectWatchIndexWrites(qe.key, qe.packed)
+			writes := t.collectWatchIndexWrites(qe.key, qe.entry)
 			watchIndexWrites = append(watchIndexWrites, writes...)
 		}
 	}
@@ -444,47 +484,145 @@ func (t *Transaction) releaseConnection(isPipelined bool, pipelinedTxn backend.P
 }
 
 // handlePartitionError attempts to recover from partition exhaustion errors.
-func (t *Transaction) handlePartitionError(ctx context.Context, err error) {
+// With revision-based partitioning, partitions are keyed by revision (not event_id).
+func (t *Transaction) handlePartitionError(ctx context.Context, err error, req *backend.CommitBatchRequest) {
 	pgBackend, ok := t.store.backend.(*postgres.Backend)
 	if !ok {
 		return
 	}
 
-	nextEventID, seqErr := pgBackend.GetSequencePosition(ctx)
+	// Extract PostgreSQL error details for additional context
+	pgErrDetails := backend.ExtractPartitionErrorDetails(err)
 
-	// Log diagnostic information
-	var maxEvent int64
-	_ = pgBackend.GetPool().QueryRow(ctx,
-		`SELECT COALESCE(MAX(event_id), 0) FROM kv_events`).Scan(&maxEvent)
-	logger.ErrorContext(ctx, "Partition exhaustion detected",
-		"seq_last_value", nextEventID,
-		"seq_err", seqErr,
-		"max_committed_event", maxEvent,
-		"gap", nextEventID-maxEvent,
-		"original_error", err)
-
-	// Calculate which partition is needed
-	neededPartNum := int((nextEventID - 1) / postgres.PartitionSize)
-	minNeeded := int64(neededPartNum)*postgres.PartitionSize + 1
-	maxNeeded := int64(neededPartNum+1) * postgres.PartitionSize
-
-	// Check if this specific partition exists
-	partitions, _ := pgBackend.GetActualPartitionBoundaries(ctx)
-	partitionExists := false
-	for _, p := range partitions {
-		if p.MinEventID == minNeeded && p.MaxEventID == maxNeeded {
-			partitionExists = true
-			break
+	// Parse the failing revision from pg_detail if available
+	// Format: "Partition key of the failing row contains (revision) = (12345)."
+	var failingRevision int64
+	var failingPartNum int
+	if pgErrDetails != nil && pgErrDetails.Detail != "" {
+		if _, scanErr := fmt.Sscanf(pgErrDetails.Detail,
+			"Partition key of the failing row contains (revision) = (%d)",
+			&failingRevision); scanErr == nil && failingRevision > 0 {
+			failingPartNum = int((failingRevision - 1) / postgres.PartitionSize)
 		}
 	}
 
-	if !partitionExists {
-		name := fmt.Sprintf("kv_events_%04d", neededPartNum)
+	// Get current max revision from events table
+	maxRevision, maxRevErr := pgBackend.GetMaxRevision(ctx)
+
+	// Calculate revision range from the batch request
+	var batchMinRevision, batchMaxRevision int64
+	for _, ev := range req.Events {
+		if batchMinRevision == 0 || ev.Revision < batchMinRevision {
+			batchMinRevision = ev.Revision
+		}
+		if ev.Revision > batchMaxRevision {
+			batchMaxRevision = ev.Revision
+		}
+	}
+
+	// Which partitions does the batch span?
+	batchStartPart := int((batchMinRevision - 1) / postgres.PartitionSize)
+	batchEndPart := int((batchMaxRevision - 1) / postgres.PartitionSize)
+
+	// Get ALL actual partitions from PostgreSQL
+	partitions, partErr := pgBackend.GetActualPartitionBoundaries(ctx)
+
+	// Build partition set for quick lookup
+	partitionSet := make(map[int]bool)
+	var partitionList []string
+	var maxPartNum int
+	for _, p := range partitions {
+		partNum := int((p.MaxRevision - 1) / postgres.PartitionSize)
+		partitionSet[partNum] = true
+		partitionList = append(partitionList,
+			fmt.Sprintf("%s[%d-%d]", p.Name, p.MinRevision, p.MaxRevision))
+		if partNum > maxPartNum {
+			maxPartNum = partNum
+		}
+	}
+
+	// Find missing partitions in batch range
+	var missingPartitions []int
+	for pn := batchStartPart; pn <= batchEndPart; pn++ {
+		if !partitionSet[pn] {
+			missingPartitions = append(missingPartitions, pn)
+		}
+	}
+
+	// Check partition status for the target partition (highest partition in batch range)
+	targetPartNum := batchEndPart
+	targetPartName := fmt.Sprintf("kv_events_r%04d", targetPartNum)
+	partExists, partAttached, statusErr := pgBackend.GetPartitionStatus(ctx, targetPartName)
+
+	// Build log fields - put the most important diagnostic info first
+	logFields := []any{
+		"original_error", err,
+		// THE KEY DIAGNOSTIC: failing revision from pg_detail
+		"failing_revision", failingRevision,
+		"failing_partition", failingPartNum,
+		"failing_partition_exists", partitionSet[failingPartNum],
+		// PostgreSQL error details
+		"pg_detail", "",
+		"pg_hint", "",
+		// Batch revision range
+		"batch_size", len(req.Events),
+		"batch_min_revision", batchMinRevision,
+		"batch_max_revision", batchMaxRevision,
+		"batch_partition_range", fmt.Sprintf("%d-%d", batchStartPart, batchEndPart),
+		"missing_in_batch_range", missingPartitions,
+		// Target partition status
+		"target_partition", targetPartName,
+		"target_exists", partExists,
+		"target_attached", partAttached,
+		"status_check_error", statusErr,
+		// Revision state
+		"max_revision", maxRevision,
+		"max_revision_error", maxRevErr,
+		// Partition state
+		"max_partition_num", maxPartNum,
+		"partition_count", len(partitions),
+		"partition_fetch_error", partErr,
+		"all_partitions", partitionList,
+	}
+
+	// Add pgErr details if available
+	if pgErrDetails != nil {
+		logFields[9] = pgErrDetails.Detail // pg_detail
+		logFields[11] = pgErrDetails.Hint  // pg_hint
+	}
+
+	// Log comprehensive diagnostics
+	logger.ErrorContext(ctx, "PARTITION EXHAUSTION DIAGNOSTICS", logFields...)
+
+	// Recovery: First, create partition for the ACTUAL failing revision (most critical)
+	if failingRevision > 0 && !partitionSet[failingPartNum] {
+		name := fmt.Sprintf("kv_events_r%04d", failingPartNum)
+		minNeeded := int64(failingPartNum)*postgres.PartitionSize + 1
+		maxNeeded := int64(failingPartNum+1) * postgres.PartitionSize
 		if createErr := pgBackend.CreatePartition(ctx, name, minNeeded, maxNeeded); createErr == nil {
-			logger.WarnContext(ctx, "Created missing partition for exhaustion recovery",
+			logger.WarnContext(ctx, "Created partition for failing revision recovery",
 				"partition", name,
-				"min_event_id", minNeeded,
-				"max_event_id", maxNeeded)
+				"failing_revision", failingRevision,
+				"min_revision", minNeeded,
+				"max_revision", maxNeeded)
+		} else {
+			logger.ErrorContext(ctx, "Failed to create partition for failing revision",
+				"partition", name,
+				"failing_revision", failingRevision,
+				"error", createErr)
+		}
+	}
+
+	// Recovery: Create missing partitions for the batch range
+	for _, partNum := range missingPartitions {
+		name := fmt.Sprintf("kv_events_r%04d", partNum)
+		minNeeded := int64(partNum)*postgres.PartitionSize + 1
+		maxNeeded := int64(partNum+1) * postgres.PartitionSize
+		if createErr := pgBackend.CreatePartition(ctx, name, minNeeded, maxNeeded); createErr == nil {
+			logger.WarnContext(ctx, "Created missing partition for batch recovery",
+				"partition", name,
+				"min_revision", minNeeded,
+				"max_revision", maxNeeded)
 		} else {
 			logger.ErrorContext(ctx, "Failed to create missing partition",
 				"partition", name,
@@ -492,11 +630,11 @@ func (t *Transaction) handlePartitionError(ctx context.Context, err error) {
 		}
 	}
 
-	// Create headroom partitions
-	targetEventID := nextEventID + postgres.PartitionHeadroom*2
-	if _, createErr := pgBackend.EnsurePartitionCoverage(ctx, targetEventID); createErr == nil {
-		logger.WarnContext(ctx, "Created partition after exhaustion error",
-			"target_event_id", targetEventID)
+	// Also create headroom partitions based on batch max revision
+	targetRevision := batchMaxRevision + postgres.PartitionHeadroom*2
+	if _, createErr := pgBackend.EnsurePartitionCoverage(ctx, targetRevision); createErr == nil {
+		logger.WarnContext(ctx, "Created partition headroom after exhaustion error",
+			"target_revision", targetRevision)
 	}
 }
 
@@ -526,7 +664,7 @@ func (t *Transaction) postCommit(result *backend.CommitBatchResult, eventData []
 	}
 
 	// Queue events for async caching after commit
-	if len(eventData) > 0 && t.store != nil && t.store.bitcache != nil {
+	if len(eventData) > 0 && t.store != nil && t.store.IsCacheOpen() {
 		t.pendingCacheWrites = make([]struct {
 			Key   int64
 			Value []byte
@@ -553,6 +691,12 @@ func (t *Transaction) postCommit(result *backend.CommitBatchResult, eventData []
 		eventDataPool.Put(&eventDataSlice)
 	}
 
+	// Return RevisionEntry structs to pool after commit
+	for _, qe := range t.queuedEntries {
+		ReleaseRevisionEntry(qe.entry)
+	}
+	t.queuedEntries = nil
+
 	// Note: Revision commit/abandon is now handled by the caller (executeBatchGroup)
 	// which tracks allocated revisions and commits them only after successful backend commit.
 
@@ -562,6 +706,11 @@ func (t *Transaction) postCommit(result *backend.CommitBatchResult, eventData []
 func (t *Transaction) Rollback(ctx context.Context) error {
 	if !atomic.CompareAndSwapInt64(&t.finalized, 0, 1) {
 		return nil
+	}
+
+	// Return RevisionEntry structs to pool before clearing
+	for _, qe := range t.queuedEntries {
+		ReleaseRevisionEntry(qe.entry)
 	}
 
 	// Clear queued entries
@@ -628,7 +777,9 @@ func (t *Transaction) GetKeysForLease(ctx context.Context, leaseID int64) ([][]b
 func (t *Transaction) GetLatest(ctx context.Context, key []byte) (PackedRevisionEntry, error) {
 	// Check pendingLatest first - this allows same-key writes in a batch to see each other
 	if pending, ok := t.pendingLatest[string(key)]; ok {
-		return pending.packed, nil
+		// Pack the entry for the return interface - this is on the read path
+		// which is not the hot path being optimized (writes are the bottleneck)
+		return PackRevisionEntry(pending.entry), nil
 	}
 
 	// Query kv_events/kv_latest tables

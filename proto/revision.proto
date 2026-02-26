@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+package dovetail;
+
+option go_package = "github.com/Azure/dovetail/proto";
+
+// RevisionService provides revision allocation and watermark management
+// for multi-instance dovetail clusters. Only the leader instance runs
+// the actual RevisionSequencer; followers proxy requests to the leader.
+service RevisionService {
+    // AllocateRevisions allocates a range of revision numbers for a transaction.
+    // Returns the start (inclusive) and end (exclusive) of the allocated range.
+    rpc AllocateRevisions(AllocateRevisionsRequest) returns (AllocateRevisionsResponse);
+
+    // MarkComplete marks revisions as complete, allowing watermark advancement.
+    // This should be called after a transaction commits or aborts.
+    rpc MarkComplete(MarkCompleteRequest) returns (MarkCompleteResponse);
+
+    // GetWatermark returns the current visible revision (watermark).
+    // All revisions <= watermark are guaranteed to be committed or abandoned.
+    rpc GetWatermark(GetWatermarkRequest) returns (GetWatermarkResponse);
+}
+
+message AllocateRevisionsRequest {
+    // Number of revisions to allocate (typically 1 for single operations)
+    int32 count = 1;
+}
+
+message AllocateRevisionsResponse {
+    // Start of allocated range (inclusive)
+    int64 start = 1;
+    // End of allocated range (exclusive)
+    int64 end = 2;
+}
+
+message MarkCompleteRequest {
+    // List of revisions to mark as complete
+    repeated int64 revisions = 1;
+}
+
+message MarkCompleteResponse {
+    // Current watermark after marking complete
+    int64 watermark = 1;
+}
+
+message GetWatermarkRequest {}
+
+message GetWatermarkResponse {
+    // Current visible revision (watermark)
+    int64 watermark = 1;
+}

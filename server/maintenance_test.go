@@ -107,20 +107,12 @@ func (m *mockSnapshotExporter) ListAllLeases(ctx context.Context) ([]*backend.Le
 
 func (m *mockSnapshotExporter) Close() error { return nil }
 
-// Methods required by backend.Snapshot but not used by Snapshot export - return nil/empty.
+// Methods required by backend.Snapshot but not used by Snapshot - return nil/empty.
 func (m *mockSnapshotExporter) GetLatestEvent(ctx context.Context, key []byte) (*backend.Event, error) {
 	return nil, nil
 }
 
 func (m *mockSnapshotExporter) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map[string]*backend.Event, error) {
-	return nil, nil
-}
-
-func (m *mockSnapshotExporter) RangeLatestEvents(ctx context.Context, startKey, endKey []byte, limit int) ([]*backend.Event, error) {
-	return nil, nil
-}
-
-func (m *mockSnapshotExporter) RangeEventsAtRevision(ctx context.Context, startKey, endKey []byte, revision int64, limit int) ([]*backend.Event, error) {
 	return nil, nil
 }
 
@@ -181,6 +173,22 @@ func (m *mockSnapshotExporter) ListWatchPatterns(ctx context.Context) ([]*backen
 }
 
 func (m *mockSnapshotExporter) CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error) {
+	return 0, nil
+}
+
+func (m *mockSnapshotExporter) RangeLatestWithOptions(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
+	return nil, 0, false, nil
+}
+
+func (m *mockSnapshotExporter) RangeAtRevisionWithOptions(ctx context.Context, revision int64, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
+	return nil, 0, false, nil
+}
+
+func (m *mockSnapshotExporter) QueryDeleteCandidates(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64) ([]backend.DeleteCandidate, bool, error) {
+	return nil, false, nil
+}
+
+func (m *mockSnapshotExporter) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
 	return 0, nil
 }
 

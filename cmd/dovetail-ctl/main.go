@@ -50,6 +50,9 @@ func main() {
 	// Add snapshot management commands (restore, status)
 	rootCmd.AddCommand(NewSnapshotCommand())
 
+	// Add database management commands
+	rootCmd.AddCommand(NewDBCommand())
+
 	if err := rootCmd.Execute(); err != nil {
 		logger.Error("Command execution failed", "error", err)
 		os.Exit(1)

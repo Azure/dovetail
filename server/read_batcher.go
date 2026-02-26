@@ -16,9 +16,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// Default read batch configuration (used when Options doesn't specify values)
 const (
-	readBatcherMaxBatchSize   = 500 // Queries per batch (increased for higher throughput)
-	readBatcherMaxBatchWaitMs = 5   // Max ms to wait before flush
+	defaultReadBatchSize   = 500 // Queries per batch (increased for higher throughput)
+	defaultReadBatchWaitMs = 5   // Max ms to wait before flush
 )
 
 // getReadBatcherNumWorkers returns the number of read batcher workers.
@@ -33,16 +34,25 @@ func getReadBatcherNumWorkers() int {
 	return 4 // default
 }
 
-// RangeQuery represents a range query request
+// RangeQuery represents a range query request with full options for SQL pushdown
 type RangeQuery struct {
-	StartKey []byte
-	EndKey   []byte
-	Limit    int
+	StartKey          []byte
+	EndKey            []byte
+	Limit             int64
+	MinModRevision    int64
+	MaxModRevision    int64
+	MinCreateRevision int64
+	MaxCreateRevision int64
+	SortTarget        backend.SortTarget
+	SortOrder         backend.SortOrder
+	CountOnly         bool
 }
 
 // RangeResult holds the result of a range query
 type RangeResult struct {
 	Entries []backend.LatestEntry
+	Count   int64
+	HasMore bool
 	Error   error
 }
 
@@ -80,13 +90,21 @@ type ReadBatchWorker struct {
 }
 
 // NewReadBatcher creates a new ReadBatcher
-func NewReadBatcher(readPool *pgxpool.Pool) *ReadBatcher {
+func NewReadBatcher(readPool *pgxpool.Pool, maxBatchSize, maxBatchWaitMs int) *ReadBatcher {
 	ctx, cancel := context.WithCancel(context.Background())
+
+	// Use defaults if not specified
+	if maxBatchSize <= 0 {
+		maxBatchSize = defaultReadBatchSize
+	}
+	if maxBatchWaitMs <= 0 {
+		maxBatchWaitMs = defaultReadBatchWaitMs
+	}
 
 	rb := &ReadBatcher{
 		readPool:       readPool,
-		maxBatchSize:   readBatcherMaxBatchSize,
-		maxBatchWaitMs: readBatcherMaxBatchWaitMs,
+		maxBatchSize:   maxBatchSize,
+		maxBatchWaitMs: maxBatchWaitMs,
 		ctx:            ctx,
 		cancel:         cancel,
 		nextWorker:     0,
@@ -139,8 +157,9 @@ func (rb *ReadBatcher) SetMultiplexer(m *postgres.RangeQueryMultiplexer) {
 	rb.multiplexer = m
 }
 
-// Submit queues a Range query for batched execution and waits for the result
-func (rb *ReadBatcher) Submit(ctx context.Context, query RangeQuery) ([]backend.LatestEntry, error) {
+// Submit queues a Range query for batched execution and waits for the result.
+// Returns (entries, count, hasMore, error).
+func (rb *ReadBatcher) Submit(ctx context.Context, query RangeQuery) ([]backend.LatestEntry, int64, bool, error) {
 	resultCh := make(chan RangeResult, 1)
 
 	queuedQuery := &QueuedRangeQuery{
@@ -156,19 +175,19 @@ func (rb *ReadBatcher) Submit(ctx context.Context, query RangeQuery) ([]backend.
 	case rb.workers[workerIdx].inputCh <- queuedQuery:
 		// Query queued successfully
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, 0, false, ctx.Err()
 	case <-rb.ctx.Done():
-		return nil, rb.ctx.Err()
+		return nil, 0, false, rb.ctx.Err()
 	}
 
 	// Wait for result
 	select {
 	case result := <-resultCh:
-		return result.Entries, result.Error
+		return result.Entries, result.Count, result.HasMore, result.Error
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, 0, false, ctx.Err()
 	case <-rb.ctx.Done():
-		return nil, rb.ctx.Err()
+		return nil, 0, false, rb.ctx.Err()
 	}
 }
 
@@ -281,11 +300,18 @@ func (w *ReadBatchWorker) executeBatchViaMultiplexer(batchToExecute []*QueuedRan
 		}
 
 		w.batcher.multiplexer.Submit(&postgres.RangeRequest{
-			StartKey: q.Query.StartKey,
-			EndKey:   q.Query.EndKey,
-			Limit:    q.Query.Limit,
-			Ctx:      q.Ctx,
-			ResultCh: resultCh,
+			StartKey:          q.Query.StartKey,
+			EndKey:            q.Query.EndKey,
+			Limit:             q.Query.Limit,
+			MinModRevision:    q.Query.MinModRevision,
+			MaxModRevision:    q.Query.MaxModRevision,
+			MinCreateRevision: q.Query.MinCreateRevision,
+			MaxCreateRevision: q.Query.MaxCreateRevision,
+			SortTarget:        q.Query.SortTarget,
+			SortOrder:         q.Query.SortOrder,
+			CountOnly:         q.Query.CountOnly,
+			Ctx:               q.Ctx,
+			ResultCh:          resultCh,
 		})
 	}
 
@@ -295,6 +321,8 @@ func (w *ReadBatchWorker) executeBatchViaMultiplexer(batchToExecute []*QueuedRan
 		case resp := <-p.resultCh:
 			p.query.ResultCh <- RangeResult{
 				Entries: resp.Entries,
+				Count:   resp.Count,
+				HasMore: resp.HasMore,
 				Error:   resp.Error,
 			}
 		case <-p.query.Ctx.Done():
@@ -307,6 +335,8 @@ func (w *ReadBatchWorker) executeBatchViaMultiplexer(batchToExecute []*QueuedRan
 
 // executeBatchDirect executes queries by acquiring a connection from the pool.
 // This is the fallback path when no multiplexer is configured.
+// NOTE: This simplified path only supports basic queries (no revision filters, sorting defaults to key ASC).
+// For full options support, use the multiplexer path.
 func (w *ReadBatchWorker) executeBatchDirect(batchToExecute []*QueuedRangeQuery) {
 	// Check if pool is available (nil pool used in unit tests)
 	if w.batcher.readPool == nil {
@@ -330,31 +360,37 @@ func (w *ReadBatchWorker) executeBatchDirect(batchToExecute []*QueuedRangeQuery)
 	// Queue all queries into pgx.Batch
 	batch := &pgx.Batch{}
 	for _, q := range batchToExecute {
+		// Determine fetch limit (limit + 1 to detect hasMore)
+		fetchLimit := q.Query.Limit
+		if q.Query.Limit > 0 {
+			fetchLimit = q.Query.Limit + 1
+		}
+
 		if len(q.Query.EndKey) == 0 {
 			// Unbounded range (WithFromKey)
-			if q.Query.Limit > 0 {
+			if fetchLimit > 0 {
 				batch.Queue(`
 					SELECT key, event_id, revision FROM kv_latest
-					WHERE key >= $1
+					WHERE key >= $1 AND event_type = 0
 					ORDER BY key LIMIT $2
-				`, q.Query.StartKey, q.Query.Limit)
+				`, q.Query.StartKey, fetchLimit)
 			} else {
 				batch.Queue(`
 					SELECT key, event_id, revision FROM kv_latest
-					WHERE key >= $1
+					WHERE key >= $1 AND event_type = 0
 					ORDER BY key
 				`, q.Query.StartKey)
 			}
-		} else if q.Query.Limit > 0 {
+		} else if fetchLimit > 0 {
 			batch.Queue(`
 				SELECT key, event_id, revision FROM kv_latest
-				WHERE key >= $1 AND key < $2
+				WHERE key >= $1 AND key < $2 AND event_type = 0
 				ORDER BY key LIMIT $3
-			`, q.Query.StartKey, q.Query.EndKey, q.Query.Limit)
+			`, q.Query.StartKey, q.Query.EndKey, fetchLimit)
 		} else {
 			batch.Queue(`
 				SELECT key, event_id, revision FROM kv_latest
-				WHERE key >= $1 AND key < $2
+				WHERE key >= $1 AND key < $2 AND event_type = 0
 				ORDER BY key
 			`, q.Query.StartKey, q.Query.EndKey)
 		}
@@ -375,7 +411,19 @@ func (w *ReadBatchWorker) executeBatchDirect(batchToExecute []*QueuedRangeQuery)
 		entries, err := scanLatestEntries(rows)
 		rows.Close()
 
-		q.ResultCh <- RangeResult{Entries: entries, Error: err}
+		// Determine hasMore and trim results
+		hasMore := false
+		if q.Query.Limit > 0 && int64(len(entries)) > q.Query.Limit {
+			hasMore = true
+			entries = entries[:q.Query.Limit]
+		}
+
+		q.ResultCh <- RangeResult{
+			Entries: entries,
+			Count:   int64(len(entries)),
+			HasMore: hasMore,
+			Error:   err,
+		}
 	}
 }
 

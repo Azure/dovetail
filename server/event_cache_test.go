@@ -55,10 +55,10 @@ func TestEventCache_GetEventByID(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name      string
-		eventID   int64
-		event     *backend.Event
-		wantFound bool
+		name       string
+		eventID    int64
+		event      *backend.Event
+		wantFound  bool
 	}{
 		{
 			name:    "existing event",
@@ -252,7 +252,7 @@ func TestEventCache_GetEventsOrdered_Empty(t *testing.T) {
 		t.Fatalf("GetEventsOrdered() error = %v", err)
 	}
 
-	if len(result) != 0 {
+	if result != nil && len(result) != 0 {
 		t.Errorf("expected nil or empty slice, got length %d", len(result))
 	}
 }

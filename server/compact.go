@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
@@ -42,15 +43,15 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 		} else {
 			var highestBoundary int64
 			for _, p := range actualPartitions {
-				if p.MaxEventID > highestBoundary {
-					highestBoundary = p.MaxEventID
+				if p.MaxRevision > highestBoundary {
+					highestBoundary = p.MaxRevision
 				}
 			}
-			nextEventID, _ := pgBackend.GetSequencePosition(ctx)
-			headroom := highestBoundary - nextEventID
+			currentRevision, _ := pgBackend.GetMaxRevision(ctx)
+			headroom := highestBoundary - currentRevision
 			metadataPartitions, _ := pgBackend.GetPartitions(ctx)
 			logger.InfoContext(ctx, "Initial partition state",
-				"next_event_id", nextEventID,
+				"current_revision", currentRevision,
 				"highest_partition_boundary", highestBoundary,
 				"headroom", headroom,
 				"actual_partition_count", len(actualPartitions),
@@ -88,28 +89,36 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 
 // maintainPartitions proactively creates kv_events partitions to prevent exhaustion
 // and drops old partitions that no longer have any live data.
-// Uses sequence position for accurate prediction and maintains 10 partitions (100M events) of headroom.
+// Uses revision for partition management (not event_id) to avoid PostgreSQL anti-patterns.
+// Maintains 10 partitions (1M revisions) of headroom.
 // This runs as part of the compaction background worker for postgres backends.
 func (s *Store) maintainPartitions(ctx context.Context) {
+	logger.InfoContext(ctx, "maintainPartitions called")
+
 	// Only postgres backend has partition management
 	pgBackend, ok := s.backend.(*postgres.Backend)
 	if !ok {
+		logger.WarnContext(ctx, "maintainPartitions: not postgres backend")
 		return
 	}
 
-	// Use sequence position for prediction (more accurate than max event_id which lags behind)
-	nextEventID, err := pgBackend.GetSequencePosition(ctx)
-	if err != nil {
-		// Fallback to max event_id if sequence query fails
-		nextEventID, err = pgBackend.GetMaxEventID(ctx)
+	// Get current revision for partition planning
+	currentRevision, err := pgBackend.GetRevisionSequencePosition(ctx)
+	if err != nil || currentRevision == 0 {
+		// Fallback to max revision in events table
+		currentRevision, err = pgBackend.GetMaxRevision(ctx)
 		if err != nil {
-			logger.WarnContext(ctx, "Failed to get event position for partition check", "error", err)
+			logger.WarnContext(ctx, "Failed to get revision for partition check", "error", err)
 			return
 		}
 	}
+	// Start from at least revision 1
+	if currentRevision == 0 {
+		currentRevision = 1
+	}
 
-	// Target: cover sequence position + 30M headroom (3 partitions)
-	targetEventID := nextEventID + postgres.PartitionHeadroom
+	// Target: cover current revision + 1M headroom (10 partitions)
+	targetRevision := currentRevision + postgres.PartitionHeadroom
 
 	// Get ACTUAL partitions from PostgreSQL (not potentially-stale metadata)
 	actualPartitions, err := pgBackend.GetActualPartitionBoundaries(ctx)
@@ -133,39 +142,124 @@ func (s *Store) maintainPartitions(ctx context.Context) {
 		logger.WarnContext(ctx, "Failed to sync partition metadata", "error", err)
 	}
 
-	created, err := pgBackend.EnsurePartitionCoverage(ctx, targetEventID)
+	// Ensure minimum partitions ahead of current position (beyond headroom calculation).
+	// This provides a hard floor of 3 partitions ahead regardless of headroom settings.
+	const minPartitionsAhead = 3
+
+	currentPartNum := int((currentRevision - 1) / postgres.PartitionSize)
+	var maxPartitionNum int
+	for _, p := range actualPartitions {
+		partNum := int((p.MaxRevision - 1) / postgres.PartitionSize)
+		if partNum > maxPartitionNum {
+			maxPartitionNum = partNum
+		}
+	}
+
+	partitionsAhead := maxPartitionNum - currentPartNum
+	if partitionsAhead < minPartitionsAhead {
+		// Force creation of additional partitions to meet minimum
+		minTargetRevision := int64(currentPartNum+minPartitionsAhead+1) * postgres.PartitionSize
+		if minTargetRevision > targetRevision {
+			targetRevision = minTargetRevision
+			logger.InfoContext(ctx, "Increasing target for minimum partition guarantee",
+				"current_partition", currentPartNum,
+				"partitions_ahead", partitionsAhead,
+				"min_required", minPartitionsAhead,
+				"new_target_revision", targetRevision)
+		}
+	}
+
+	created, err := pgBackend.EnsurePartitionCoverage(ctx, targetRevision)
 	if err != nil {
 		logger.ErrorContext(ctx, "Failed to ensure partition coverage", "error", err)
 		return
 	}
 
-	if created > 0 {
-		logger.InfoContext(ctx, "Created partitions proactively",
-			"count", created,
-			"next_event_id", nextEventID,
-			"target_event_id", targetEventID)
+	// Log partition state after maintenance for debugging
+	updatedPartitions, _ := pgBackend.GetActualPartitionBoundaries(ctx)
+	var maxBoundary int64
+	var minBoundary int64 = -1
+	for _, p := range updatedPartitions {
+		if p.MaxRevision > maxBoundary {
+			maxBoundary = p.MaxRevision
+		}
+		if minBoundary == -1 || p.MinRevision < minBoundary {
+			minBoundary = p.MinRevision
+		}
 	}
 
+	// Check for gaps in partition coverage from current position to max
+	checkPartNum := int((currentRevision - 1) / postgres.PartitionSize)
+	maxPartNum := int((maxBoundary - 1) / postgres.PartitionSize)
+	partitionSet := make(map[int]bool)
+	for _, p := range updatedPartitions {
+		partNum := int((p.MaxRevision - 1) / postgres.PartitionSize)
+		partitionSet[partNum] = true
+	}
+
+	var missingPartitions []int
+	for pn := checkPartNum; pn <= maxPartNum; pn++ {
+		if !partitionSet[pn] {
+			missingPartitions = append(missingPartitions, pn)
+		}
+	}
+
+	if len(missingPartitions) > 0 {
+		logger.ErrorContext(ctx, "CRITICAL: Gap in partition coverage detected",
+			"missing_partitions", missingPartitions,
+			"current_partition", checkPartNum,
+			"max_partition", maxPartNum,
+			"current_revision", currentRevision)
+
+		// Fill the gaps immediately rather than just logging
+		for _, partNum := range missingPartitions {
+			minNeeded := int64(partNum)*postgres.PartitionSize + 1
+			maxNeeded := int64(partNum+1) * postgres.PartitionSize
+			name := fmt.Sprintf("kv_events_r%04d", partNum)
+			if err := pgBackend.CreatePartition(ctx, name, minNeeded, maxNeeded); err != nil {
+				logger.ErrorContext(ctx, "Failed to fill partition gap",
+					"partition", partNum, "name", name, "error", err)
+			} else {
+				logger.InfoContext(ctx, "Filled partition gap",
+					"partition", partNum, "name", name,
+					"min_revision", minNeeded, "max_revision", maxNeeded)
+			}
+		}
+	}
+
+	logger.InfoContext(ctx, "Partition maintenance complete",
+		"created", created,
+		"current_revision", currentRevision,
+		"target_revision", targetRevision,
+		"min_partition_boundary", minBoundary,
+		"max_partition_boundary", maxBoundary,
+		"headroom", maxBoundary-currentRevision,
+		"partition_count", len(updatedPartitions),
+		"current_partition", checkPartNum,
+		"max_partition", maxPartNum)
+
 	// Drop old partitions that have no live data
-	// Re-fetch partitions since EnsurePartitionCoverage may have created new ones
-	partitionsForCleanup, err := pgBackend.GetPartitions(ctx)
+	// Use actual PostgreSQL boundaries (not metadata) to ensure we have accurate
+	// boundary values - stale metadata could cause the safety check to fail and
+	// incorrectly allow dropping active partitions
+	partitionsForCleanup, err := pgBackend.GetActualPartitionBoundaries(ctx)
 	if err != nil {
 		logger.WarnContext(ctx, "Failed to get partitions for cleanup", "error", err)
 		return
 	}
 
-	// Safety buffer: don't drop partitions within 30M events of current position
-	// This prevents race conditions where sequence advances faster than expected
-	const partitionSafetyBuffer = int64(3 * postgres.PartitionSize) // 30M events
+	// Safety buffer: don't drop partitions within 300K revisions of current position
+	// This prevents race conditions where revision advances faster than expected
+	const partitionSafetyBuffer = int64(3 * postgres.PartitionSize) // 300K revisions
 
 	for _, p := range partitionsForCleanup {
 		// Skip partitions that are ahead of or within safety buffer of current position
-		if p.MaxEventID >= nextEventID-partitionSafetyBuffer {
+		if p.MaxRevision >= currentRevision-partitionSafetyBuffer {
 			continue
 		}
 
-		// Check if any kv_latest rows reference events in this partition
-		unreferenced, err := pgBackend.IsPartitionUnreferenced(ctx, p.MinEventID, p.MaxEventID)
+		// Check if any kv_latest rows reference revisions in this partition
+		unreferenced, err := pgBackend.IsPartitionUnreferenced(ctx, p.MinRevision, p.MaxRevision)
 		if err != nil {
 			logger.WarnContext(ctx, "Failed to check partition references",
 				"name", p.Name, "error", err)
@@ -175,10 +269,10 @@ func (s *Store) maintainPartitions(ctx context.Context) {
 		if unreferenced {
 			logger.InfoContext(ctx, "Dropping unreferenced partition",
 				"name", p.Name,
-				"min_event_id", p.MinEventID,
-				"max_event_id", p.MaxEventID,
-				"next_event_id", nextEventID,
-				"gap_to_current", nextEventID-p.MaxEventID)
+				"min_revision", p.MinRevision,
+				"max_revision", p.MaxRevision,
+				"current_revision", currentRevision,
+				"gap_to_current", currentRevision-p.MaxRevision)
 			if err := pgBackend.DropPartition(ctx, p.Name); err != nil {
 				logger.WarnContext(ctx, "Failed to drop partition", "name", p.Name, "error", err)
 			}

@@ -92,18 +92,23 @@ func runSnapshotRestore(snapshotPath, dsn string, force bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	// Create backend (dovetail-azure takes only dsn, no PoolConfig)
-	be, err := postgres.NewBackend(dsn)
+	// Create backend with minimal pool config for restore
+	backend, err := postgres.NewBackend(dsn, postgres.PoolConfig{
+		WriteMaxConns: 4,
+		WriteMinConns: 2,
+		ReadMaxConns:  4,
+		ReadMinConns:  2,
+	})
 	if err != nil {
 		return fmt.Errorf("failed to connect to database: %w", err)
 	}
-	defer be.Close()
+	defer backend.Close()
 
 	// Create restorer
 	opts := snapshot.RestoreOptions{
 		Force: force,
 	}
-	restorer := snapshot.NewRestorer(be.GetPool(), opts)
+	restorer := snapshot.NewRestorer(backend.GetPool(), opts)
 
 	// Run the restore
 	startTime := time.Now()

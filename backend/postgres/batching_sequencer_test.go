@@ -16,6 +16,10 @@ import (
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
 	dsn := os.Getenv("TEST_POSTGRES_DSN")
 	if dsn == "" {
 		dsn = "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=dovetail sslmode=disable"

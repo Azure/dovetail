@@ -2,9 +2,10 @@ package server
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
-	"strconv"
 	"time"
 
 	"github.com/Azure/dovetail/backend"
@@ -16,57 +17,15 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// leaseMaxRetries is the retry limit for lease operations that encounter
-// serialization or deadlock conflicts.
-const leaseMaxRetries = 10
+const (
+	// MaxLeaseTTL is the maximum lease TTL in seconds (matches etcd)
+	// ~285 years
+	MaxLeaseTTL int64 = 9000000000
+)
 
-// retryOnConflict executes fn in a retry loop, retrying up to leaseMaxRetries
-// times when fn returns a retriable error (serialization failure / deadlock).
-// The opName is used in the warning log when retries are exhausted.
-func retryOnConflict(ctx context.Context, opName string, fn func() error) error {
-	for attempt := 1; attempt <= leaseMaxRetries; attempt++ {
-		err := fn()
-		if err == nil {
-			return nil
-		}
-		if !backend.IsRetriableError(err) {
-			return err
-		}
-		logger.DebugContext(ctx, opName+": retrying due to write conflict",
-			"attempt", attempt)
-	}
-	logger.WarnContext(ctx, opName+": exceeded max retries due to write conflicts",
-		"retries", leaseMaxRetries)
-	return status.Errorf(codes.ResourceExhausted, "too many retries due to write conflicts")
-}
-
-// loadLeases reads all existing leases from the backend and populates the leases partmap
-func (s *Server) loadLeases(ctx context.Context) error {
-	snapshot, err := s.store.Snapshot(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to get snapshot: %w", err)
-	}
-	defer snapshot.Close()
-
-	// Get all leases from the backend using the dedicated lease table
-	leases, err := snapshot.ListAllLeases(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to list all leases: %w", err)
-	}
-
-	for _, lease := range leases {
-		// Convert expiration time to Unix timestamp
-		expires := lease.ExpiresAt.Unix()
-
-		// Add lease to partmap using lease ID as string key and expiration time as value
-		_, _ = s.leases.GetOrCreate(strconv.FormatInt(lease.LeaseID, 10), func() (int64, error) {
-			return expires, nil
-		})
-	}
-
-	logger.InfoContext(ctx, "Loaded leases from backend", "count", len(leases))
-	return nil
-}
+// Note: loadLeases() removed for multi-instance support.
+// Leases are now queried directly from PostgreSQL, allowing all instances
+// to see the same lease state without in-memory synchronization.
 
 func (s *Server) LeaseGrant(ctx context.Context, request *etcdserverpb.LeaseGrantRequest) (resp *etcdserverpb.LeaseGrantResponse, err error) {
 	ctx, cancelFn := context.WithTimeout(ctx, 5*time.Second)
@@ -74,85 +33,134 @@ func (s *Server) LeaseGrant(ctx context.Context, request *etcdserverpb.LeaseGran
 
 	defer logRPC(ctx, "LeaseGrant", "leaseID", request.ID, "ttl", request.TTL)(err)
 
-	var leaseID int64
-	var expires int64
+	// Retry loop to handle write conflicts
+	const maxRetries = 10
+	retryCount := 0
 
-	if err := retryOnConflict(ctx, "LeaseGrant", func() error {
-		// Use serializable=true to ensure the lease is visible immediately after Commit returns
-		// This prevents race conditions where LeaseRevoke is called before the lease is visible
-		txn, err := s.store.Begin(ctx)
+RETRY:
+	retryCount++
+	if retryCount > maxRetries {
+		logger.WarnContext(ctx, "LeaseGrant: exceeded max retries due to write conflicts",
+			"ttl", request.TTL,
+			"retries", retryCount-1)
+		return nil, status.Errorf(codes.ResourceExhausted, "too many retries due to write conflicts")
+	}
+
+	// Use serializable=true to ensure the lease is visible immediately after Commit returns
+	// This prevents race conditions where LeaseRevoke is called before the lease is visible
+	txn, err := s.store.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func(txn *Transaction) {
+		err := txn.Rollback(ctx)
 		if err != nil {
-			return err
+			logger.WarnContext(ctx, "failed to rollback transaction", "error", err)
 		}
-		defer func() {
-			if err := txn.Rollback(ctx); err != nil {
-				logger.ErrorContext(ctx, "failed to rollback transaction", "error", err)
-			}
-		}()
+	}(txn)
 
-		leaseID = rand.Int63()
-		expires = time.Now().UTC().Unix() + request.TTL
+	// Validate TTL bounds (matching etcd behavior)
+	if request.TTL > MaxLeaseTTL {
+		return nil, status.Errorf(codes.OutOfRange, "lease TTL too large: %d > %d", request.TTL, MaxLeaseTTL)
+	}
 
-		if err := txn.SetLease(leaseID, expires, request.TTL); err != nil {
-			return status.Errorf(codes.Internal, "failed to set lease: %v", err)
+	ttl := request.TTL
+
+	leaseID := rand.Int63()
+	expires := time.Now().UTC().Unix() + ttl
+
+	if err := txn.SetLease(leaseID, expires, ttl); err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to set lease: %v", err)
+	}
+
+	if err := txn.Commit(ctx); err != nil {
+		// Retry on write conflict
+		if backend.IsRetriableError(err) {
+			goto RETRY
 		}
-
-		return txn.Commit(ctx)
-	}); err != nil {
 		return nil, err
 	}
 
-	_, _ = s.leases.GetOrCreate(strconv.FormatInt(leaseID, 10), func() (int64, error) {
-		return expires, nil
-	})
+	// Note: In-memory lease tracking removed for multi-instance support.
+	// Leases are now tracked only in PostgreSQL.
 
 	return &etcdserverpb.LeaseGrantResponse{
 		Header: newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
 		ID:     leaseID,
-		TTL:    request.TTL,
+		TTL:    ttl,
 	}, nil
 }
 
 func (s *Server) LeaseRevoke(ctx context.Context, request *etcdserverpb.LeaseRevokeRequest) (resp *etcdserverpb.LeaseRevokeResponse, err error) {
 	defer logRPC(ctx, "LeaseRevoke", "leaseID", request.ID)(err)
 
-	if err := retryOnConflict(ctx, "LeaseRevoke", func() error {
-		// Use serializable=true to ensure proper ordering and visibility of lease operations
-		// This prevents race conditions where a lease might not be visible yet
-		txn, err := s.store.Begin(ctx)
-		if err != nil {
-			return status.Errorf(codes.Internal, "failed to begin transaction: %v", err)
-		}
-		defer func() {
-			if err := txn.Rollback(ctx); err != nil {
-				logger.ErrorContext(ctx, "failed to rollback transaction", "error", err)
-			}
-		}()
+	// Retry loop to handle write conflicts with concurrent LeaseKeepAlive operations
+	const maxRetries = 10
+	retryCount := 0
 
-		expires, ttl, err := txn.GetLease(ctx, request.ID)
-		if err != nil {
-			return status.Errorf(codes.Internal, "failed to check lease: %v", err)
-		}
-
-		// If lease doesn't exist (GetLease returns -1, -1 for non-existent lease or 0, 0 if not found)
-		if (expires == -1 && ttl == -1) || (expires == 0 && ttl == 0) {
-			return status.Errorf(codes.NotFound, "lease not found")
-		}
-
-		// Use the same transaction to expire the lease keys
-		if err := s.ExpireLeaseKeys(ctx, txn, request.ID); err != nil {
-			return status.Errorf(codes.Internal, "failed to revoke lease: %v", err)
-		}
-
-		if err := txn.Commit(ctx); err != nil {
-			return err
-		}
-
-		s.leases.Delete(strconv.FormatInt(request.ID, 10))
-		return nil
-	}); err != nil {
-		return nil, err
+RETRY:
+	retryCount++
+	if retryCount > maxRetries {
+		logger.WarnContext(ctx, "LeaseRevoke: exceeded max retries due to write conflicts",
+			"leaseID", request.ID,
+			"retries", retryCount-1)
+		return nil, status.Errorf(codes.ResourceExhausted, "too many retries due to write conflicts")
 	}
+
+	// Use serializable=true to ensure proper ordering and visibility of lease operations
+	// This prevents race conditions where a lease might not be visible yet
+	txn, err := s.store.Begin(ctx)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to begin transaction: %v", err)
+	}
+	defer func(txn *Transaction) {
+		err := txn.Rollback(ctx)
+		if err != nil {
+			logger.WarnContext(ctx, "failed to rollback transaction", "error", err)
+		}
+	}(txn)
+
+	expires, ttl, err := txn.GetLease(ctx, request.ID)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to check lease: %v", err)
+	}
+
+	// If lease doesn't exist (GetLease returns -1, -1 for non-existent lease or 0, 0 if not found)
+	if (expires == -1 && ttl == -1) || (expires == 0 && ttl == 0) {
+		return nil, status.Errorf(codes.NotFound, "lease not found")
+	}
+
+	// Allocate a revision for the delete operations.
+	// This is needed because LeaseRevoke bypasses the command queue which normally
+	// allocates revisions. With revision-based partitioning, we need a valid revision.
+	if store, ok := s.store.(*Store); ok {
+		if revClient := store.GetRevisionClient(); revClient != nil {
+			revision, _, err := revClient.AllocateRevisions(ctx, 1)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "failed to allocate revision: %v", err)
+			}
+			txn.SetRevision(revision)
+		}
+	}
+
+	// Use the same transaction to expire the lease keys
+	if err := s.ExpireLeaseKeys(ctx, txn, request.ID); err != nil {
+		if err := txn.Rollback(ctx); err != nil {
+			logger.WarnContext(ctx, "failed to rollback transaction", "error", err)
+		}
+		return nil, status.Errorf(codes.Internal, "failed to revoke lease: %v", err)
+	}
+
+	// Commit the transaction
+	if err := txn.Commit(ctx); err != nil {
+		// Retry on write conflict (e.g., concurrent LeaseKeepAlive)
+		if backend.IsRetriableError(err) {
+			goto RETRY
+		}
+		return nil, status.Errorf(codes.Internal, "failed to commit transaction: %v", err)
+	}
+
+	// Note: In-memory lease tracking removed for multi-instance support.
 
 	return &etcdserverpb.LeaseRevokeResponse{
 		Header: newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
@@ -172,14 +180,29 @@ func (s *Server) LeaseKeepAlive(server etcdserverpb.Lease_LeaseKeepAliveServer) 
 			return err
 		}
 
-		if err := retryOnConflict(server.Context(), "LeaseKeepAlive", func() error {
-			txn, err := s.store.Begin(server.Context())
-			if err != nil {
-				return status.Errorf(codes.Internal, "failed to begin transaction: %v", err)
-			}
+		// Retry loop to handle write conflicts
+		const maxRetries = 10
+		retryCount := 0
+
+	RETRY:
+		retryCount++
+		if retryCount > maxRetries {
+			logger.WarnContext(server.Context(), "LeaseKeepAlive: exceeded max retries due to write conflicts",
+				"leaseID", req.GetID(),
+				"retries", retryCount-1)
+			return status.Errorf(codes.ResourceExhausted, "too many retries due to write conflicts")
+		}
+
+		txn, err := s.store.Begin(server.Context())
+		if err != nil {
+			return status.Errorf(codes.Internal, "failed to begin transaction: %v", err)
+		}
+
+		// Ensure transaction is always cleaned up
+		err = func() error {
 			defer func() {
 				if err := txn.Rollback(server.Context()); err != nil {
-					logger.ErrorContext(server.Context(), "failed to rollback transaction", "error", err)
+					logger.WarnContext(server.Context(), "failed to rollback transaction", "error", err)
 				}
 			}()
 
@@ -205,14 +228,12 @@ func (s *Server) LeaseKeepAlive(server etcdserverpb.Lease_LeaseKeepAliveServer) 
 				return status.Errorf(codes.Internal, "failed to update lease: %v", err)
 			}
 
-			// Calculate new expiration for in-memory cache
-			newExpires := time.Now().UTC().Unix() + ttl
-
-			if err := txn.Commit(server.Context()); err != nil {
+				if err := txn.Commit(server.Context()); err != nil {
 				return err
 			}
 
-			s.leases.Set(strconv.FormatInt(req.GetID(), 10), newExpires)
+			// Note: In-memory lease tracking removed for multi-instance support.
+			_ = ttl // TTL used below for response
 
 			resp := &etcdserverpb.LeaseKeepAliveResponse{
 				Header: newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
@@ -221,7 +242,13 @@ func (s *Server) LeaseKeepAlive(server etcdserverpb.Lease_LeaseKeepAliveServer) 
 			}
 
 			return server.Send(resp)
-		}); err != nil {
+		}()
+
+		if err != nil {
+			// Retry on write conflict
+			if backend.IsRetriableError(err) {
+				goto RETRY
+			}
 			return err
 		}
 	}
@@ -330,6 +357,27 @@ func (s *Server) LeaseLeases(ctx context.Context, _ *etcdserverpb.LeaseLeasesReq
 		Header: newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
 		Leases: leases,
 	}, nil
+}
+
+// extractLeaseIDFromKey extracts the lease ID from a packed lease key
+func (s *Server) extractLeaseIDFromKey(key []byte) (int64, error) {
+	// Lease key format: namespace_len(2) + namespace + "/lease/" + lease_id(8)
+	if len(key) < 2 {
+		return 0, errors.New("invalid lease key: too short")
+	}
+
+	namespaceLen := int(binary.BigEndian.Uint16(key[:2]))
+	expectedMinLen := 2 + namespaceLen + 7 + 8 // namespace_len + namespace + "/lease/" + lease_id
+
+	if len(key) < expectedMinLen {
+		return 0, errors.New("invalid lease key: insufficient length")
+	}
+
+	// Extract lease ID from the last 8 bytes
+	leaseIDBytes := key[len(key)-8:]
+	leaseID := int64(binary.BigEndian.Uint64(leaseIDBytes))
+
+	return leaseID, nil
 }
 
 // getKeysForLease finds all keys associated with a specific lease ID using kv_key_leases
@@ -477,35 +525,59 @@ func (s *Server) expireLeases(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	if err := retryOnConflict(ctx, "expireLeases", func() error {
-		txn, err := s.store.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if err := txn.Rollback(ctx); err != nil {
-				logger.Warn("failed to rollback transaction", "error", err)
-			}
-		}()
+	// Retry loop to handle write conflicts when expiring leases
+	const maxRetries = 10
+	retryCount := 0
 
-		// Expire each expired lease in the transaction
-		for _, leaseID := range expiredLeases {
-			if err := s.ExpireLeaseKeys(ctx, txn, leaseID); err != nil {
-				logger.ErrorContext(ctx, "ExpireLeaseKeys", "error", err, "leaseID", leaseID)
-			}
-		}
+RETRY:
+	retryCount++
+	if retryCount > maxRetries {
+		logger.WarnContext(ctx, "expireLeases: exceeded max retries due to write conflicts",
+			"expiredCount", len(expiredLeases),
+			"retries", retryCount-1)
+		return false, fmt.Errorf("too many retries due to write conflicts")
+	}
 
-		if err := txn.Commit(ctx); err != nil {
-			return err
-		}
-
-		for _, leaseID := range expiredLeases {
-			s.leases.Delete(strconv.FormatInt(leaseID, 10))
-		}
-		return nil
-	}); err != nil {
+	txn, err := s.store.Begin(ctx)
+	if err != nil {
 		return false, err
 	}
+	defer func(txn *Transaction) {
+		if err := txn.Rollback(ctx); err != nil {
+			logger.Warn("failed to rollback transaction", "error", err)
+		}
+	}(txn)
+
+	// Allocate a revision for the delete operations.
+	// This is needed because expireLeases bypasses the command queue which normally
+	// allocates revisions. With revision-based partitioning, we need a valid revision.
+	if store, ok := s.store.(*Store); ok {
+		if revClient := store.GetRevisionClient(); revClient != nil {
+			revision, _, err := revClient.AllocateRevisions(ctx, 1)
+			if err != nil {
+				return false, fmt.Errorf("failed to allocate revision: %w", err)
+			}
+			txn.SetRevision(revision)
+		}
+	}
+
+	// Expire each expired lease in the transaction
+	for _, leaseID := range expiredLeases {
+		if err := s.ExpireLeaseKeys(ctx, txn, leaseID); err != nil {
+			logger.ErrorContext(ctx, "ExpireLeaseKeys", "error", err, "leaseID", leaseID)
+		}
+	}
+
+	if err := txn.Commit(ctx); err != nil {
+		// Retry on write conflict
+		if backend.IsRetriableError(err) {
+			goto RETRY
+		}
+		return false, err
+	}
+
+	// Note: In-memory lease tracking removed for multi-instance support.
+	// All instances query PostgreSQL directly for lease state.
 
 	return len(expiredLeases) > 0, nil
 }
