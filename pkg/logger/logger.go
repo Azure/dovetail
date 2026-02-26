@@ -44,9 +44,9 @@ func (l Level) String() string {
 // Logger wraps zerolog.Logger with additional functionality
 type Logger struct {
 	zl     zerolog.Logger
-	level  *int64         // atomic storage for current log level
-	group  string         // group prefix for WithGroup support
-	fields map[string]any // fields added via With()
+	level  *int64            // atomic storage for current log level
+	group  string            // group prefix for WithGroup support
+	fields map[string]any    // fields added via With()
 }
 
 // Config holds logger configuration
@@ -166,7 +166,7 @@ func New(config *Config) *Logger {
 	}
 
 	// Optionally wrap in diode writer for non-blocking async logging
-	var finalWriter = baseWriter
+	var finalWriter io.Writer = baseWriter
 	if !config.DisableAsync {
 		// Buffer: 1000 messages, poll interval: 10ms
 		finalWriter = diode.NewWriter(baseWriter, 1000, 10*time.Millisecond, func(missed int) {

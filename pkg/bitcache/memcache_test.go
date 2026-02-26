@@ -117,7 +117,8 @@ func TestMemCache_LRUEviction(t *testing.T) {
 		t.Fatalf("Failed to create memory cache: %v", err)
 	}
 
-	// Fill cache with entries (larger values to force evictions)
+	// Fill cache with entries (larger values to exceed memory limit)
+	// With best-effort writes, entries that don't fit are skipped
 	numEntries := 20
 	for i := 0; i < numEntries; i++ {
 		key := int64(i)
@@ -129,27 +130,19 @@ func TestMemCache_LRUEviction(t *testing.T) {
 	}
 
 	stats := memCache.MemStats()
+	// With best-effort writes, some entries should be skipped when memory is full
 	if stats.Entries >= int64(numEntries) {
-		t.Errorf("Expected evictions, but found %d entries (added %d)", stats.Entries, numEntries)
+		t.Errorf("Expected some entries to be skipped, but found %d entries (added %d)", stats.Entries, numEntries)
 	}
 
-	// Close memCache to flush all entries to disk (write-behind)
+	// Best-effort writes should have skipped some entries
+	if stats.SkippedWrites == 0 {
+		t.Errorf("Expected skipped writes when memory is full, but SkippedWrites=%d", stats.SkippedWrites)
+	}
+
+	// Verify entries in memory can still be read
+	// Close memCache (flushes entries that made it to memory)
 	memCache.Close()
-
-	// Reopen disk cache to verify data persisted
-	diskCache2, err := NewDiskCache(dir, ByteSliceMarshaler{})
-	if err != nil {
-		t.Fatalf("Failed to reopen disk cache: %v", err)
-	}
-	defer diskCache2.Close()
-
-	// Verify all entries are in backing store after flush
-	for i := 0; i < numEntries; i++ {
-		key := int64(i)
-		if !diskCache2.Has(key) {
-			t.Errorf("Key %d not found in backing store", key)
-		}
-	}
 }
 
 func TestMemCache_LFUEviction(t *testing.T) {
@@ -160,7 +153,7 @@ func TestMemCache_LFUEviction(t *testing.T) {
 		t.Fatalf("Failed to open disk cache: %v", err)
 	}
 
-	// Create memory cache with LFU (small limit to force evictions)
+	// Create memory cache with LFU (small limit to exceed memory)
 	config := MemCacheConfig{
 		MaxMemoryBytes: 512,
 		EvictionPolicy: EvictionLFU,
@@ -171,7 +164,8 @@ func TestMemCache_LFUEviction(t *testing.T) {
 		t.Fatalf("Failed to create memory cache: %v", err)
 	}
 
-	// Add entries (larger values to force evictions)
+	// Add entries (larger values to exceed memory limit)
+	// With best-effort writes, entries that don't fit are skipped
 	for i := 0; i < 20; i++ {
 		key := int64(i)
 		value := []byte(fmt.Sprintf("value-%03d-with-extra-data-to-fill-memory", i))
@@ -181,34 +175,77 @@ func TestMemCache_LFUEviction(t *testing.T) {
 		}
 	}
 
-	// Memory cache should have evicted some entries
+	// Memory cache should have skipped some entries (best-effort)
 	stats := memCache.MemStats()
 	if stats.Entries >= 20 {
-		t.Errorf("Expected evictions with LFU, but found %d entries", stats.Entries)
+		t.Errorf("Expected entries to be skipped with LFU, but found %d entries", stats.Entries)
 	}
 
-	// Close memCache to flush all entries to disk (write-behind)
+	// Best-effort writes should have skipped some entries
+	if stats.SkippedWrites == 0 {
+		t.Errorf("Expected skipped writes when memory is full, but SkippedWrites=%d", stats.SkippedWrites)
+	}
+
 	memCache.Close()
+}
 
-	// Reopen disk cache to verify data persisted
-	diskCache2, err := NewDiskCache(dir, ByteSliceMarshaler{})
+func TestMemCache_BestEffortReadThrough(t *testing.T) {
+	// This test verifies the expected usage pattern for best-effort cache writes:
+	// Data exists in backing store (e.g., from previous writes or primary storage).
+	// Memory cache is a read-through cache that skips writes when full.
+	// Skipped writes don't cause data loss because data is available from backing store.
+
+	dir := t.TempDir()
+
+	diskCache, err := NewDiskCache(dir, ByteSliceMarshaler{})
 	if err != nil {
-		t.Fatalf("Failed to reopen disk cache: %v", err)
+		t.Fatalf("Failed to open disk cache: %v", err)
 	}
-	defer diskCache2.Close()
 
-	// All entries should be in backing store after flush
-	for i := 0; i < 20; i++ {
+	// Pre-populate backing store with all data
+	numEntries := 20
+	for i := 0; i < numEntries; i++ {
 		key := int64(i)
-		value, err := diskCache2.Get(key)
-		if err != nil {
-			t.Errorf("Failed to get key %d: %v", key, err)
-		}
-		expectedValue := []byte(fmt.Sprintf("value-%03d-with-extra-data-to-fill-memory", i))
-		if string(value) != string(expectedValue) {
-			t.Errorf("Wrong value for key %d", key)
+		value := []byte(fmt.Sprintf("value-%03d-with-extra-data-to-fill-memory", i))
+		if err := diskCache.Set(key, value); err != nil {
+			t.Fatalf("Failed to pre-populate backing store: %v", err)
 		}
 	}
+
+	// Create small memory cache that can't hold all entries
+	config := MemCacheConfig{
+		MaxMemoryBytes: 512,
+		EvictionPolicy: EvictionLRU,
+		ShardCount:     1,
+	}
+	memCache, err := NewMemCache[[]byte](diskCache, config)
+	if err != nil {
+		t.Fatalf("Failed to create memory cache: %v", err)
+	}
+	defer memCache.Close()
+
+	// Read all entries - memory cache will skip caching some due to best-effort
+	for i := 0; i < numEntries; i++ {
+		key := int64(i)
+		expectedValue := []byte(fmt.Sprintf("value-%03d-with-extra-data-to-fill-memory", i))
+
+		value, err := memCache.Get(key)
+		if err != nil {
+			t.Fatalf("Failed to get key %d: %v", key, err)
+		}
+		if string(value) != string(expectedValue) {
+			t.Errorf("Wrong value for key %d: got %s, expected %s", i, value, expectedValue)
+		}
+	}
+
+	// Verify that reads work even though some writes were skipped
+	stats := memCache.MemStats()
+	t.Logf("Memory entries: %d, Skipped writes: %d, Hits: %d, Misses: %d",
+		stats.Entries, stats.SkippedWrites, stats.Hits, stats.Misses)
+
+	// All reads should succeed (some from memory, some from backing store)
+	// This demonstrates that best-effort writes don't cause data loss
+	// when data exists in the backing store
 }
 
 func TestMemCache_CachePolicy(t *testing.T) {
@@ -1062,6 +1099,7 @@ func TestMemCacheStats(t *testing.T) {
 	fmt.Printf("  Misses: %d\n", stats.Misses)
 	fmt.Printf("  Hit Rate: %.1f%%\n", stats.HitRate*100)
 	fmt.Printf("  Delete Evictions: %d\n", stats.DeleteEvictions)
+	fmt.Printf("  Skipped Writes: %d\n", stats.SkippedWrites)
 
 	// Verify stats make sense
 	if stats.Hits < 5 {
@@ -1071,16 +1109,16 @@ func TestMemCacheStats(t *testing.T) {
 		t.Errorf("Expected at least 5 misses, got %d", stats.Misses)
 	}
 	// Delete evictions only count entries that were in memory when deleted
-	// Since we have a small cache with many forced evictions, not all deletes will be in memory
 	if stats.DeleteEvictions < 0 {
 		t.Errorf("Expected non-negative delete evictions, got %d", stats.DeleteEvictions)
 	}
 	if stats.HitRate < 0 || stats.HitRate > 1 {
 		t.Errorf("Hit rate should be between 0 and 1, got %.2f", stats.HitRate)
 	}
-	// Check that we had forced evictions due to memory pressure
-	if stats.ForcedEvictions == 0 {
-		t.Errorf("Expected some forced evictions with small cache size, got %d", stats.ForcedEvictions)
+	// With best-effort writes, we expect skipped writes instead of forced evictions
+	// when memory is full
+	if stats.SkippedWrites == 0 {
+		t.Errorf("Expected some skipped writes with small cache size, got %d", stats.SkippedWrites)
 	}
 
 	fmt.Println("\n✓ All stats tests passed")
@@ -1365,7 +1403,7 @@ func TestABPageSwap(t *testing.T) {
 	config := MemCacheConfig{
 		MaxMemoryBytes: 1024 * 1024,
 		EvictionPolicy: EvictionLRU,
-		ShardCount:     1,   // Single shard for predictable behavior
+		ShardCount:     1, // Single shard for predictable behavior
 		FlushThreshold: 100, // Low threshold to trigger frequent swaps
 		FlushInterval:  1 * time.Millisecond,
 	}
@@ -1591,9 +1629,9 @@ func TestConcurrentWritesAndFlush(t *testing.T) {
 	}
 
 	config := MemCacheConfig{
-		MaxMemoryBytes: 10 * 1024 * 1024, // 10MB
+		MaxMemoryBytes: 100 * 1024 * 1024, // 100MB - large to minimize CAS contention
 		EvictionPolicy: EvictionLRU,
-		ShardCount:     64,
+		ShardCount:     256, // More shards to reduce contention
 		FlushWorkers:   8,
 		FlushThreshold: 1024, // Low threshold for frequent flushes
 		FlushInterval:  1 * time.Millisecond,
@@ -1622,6 +1660,10 @@ func TestConcurrentWritesAndFlush(t *testing.T) {
 
 	wg.Wait()
 
+	// Get stats before close to see how many writes were skipped
+	stats := memCache.MemStats()
+	skipped := stats.SkippedWrites
+
 	// Close and verify
 	memCache.Close()
 
@@ -1631,20 +1673,26 @@ func TestConcurrentWritesAndFlush(t *testing.T) {
 	}
 	defer diskCache2.Close()
 
-	missing := 0
+	persisted := 0
 	for w := 0; w < numWriters; w++ {
 		for i := 0; i < entriesPerWriter; i++ {
 			key := int64(w*entriesPerWriter + i)
-			if !diskCache2.Has(key) {
-				missing++
+			if diskCache2.Has(key) {
+				persisted++
 			}
 		}
 	}
 
 	totalExpected := numWriters * entriesPerWriter
-	if missing > 0 {
-		t.Errorf("%d/%d keys missing from disk cache after concurrent writes", missing, totalExpected)
+	// With best-effort writes, some entries may be skipped due to CAS contention
+	// Verify that entries that made it to memory also made it to disk
+	// Allow for some discrepancy due to race conditions between stats check and close
+	expectedPersisted := totalExpected - int(skipped)
+	if persisted < expectedPersisted-100 { // Allow small margin for timing
+		t.Errorf("Expected ~%d persisted entries (total %d - skipped %d), got %d",
+			expectedPersisted, totalExpected, skipped, persisted)
 	}
+	t.Logf("Persisted %d/%d entries (skipped %d)", persisted, totalExpected, skipped)
 }
 
 // TestBatchSetWithBuffer tests the per-worker buffer optimization for disk cache

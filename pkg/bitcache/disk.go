@@ -13,20 +13,6 @@ import (
 	"github.com/cockroachdb/pebble"
 )
 
-// DiskCache configuration constants.
-const (
-	defaultMaxDiskUsage          = 8 * 1024 * 1024 * 1024 // 8GB
-	defaultDiskCheckInterval     = 1 * time.Minute
-	defaultMemTableSize          = 4 << 20 // 4MB
-	defaultL0CompactionThreshold = 4
-	defaultCacheSize             = 1024 * 1024 * 1024 // 1GB — larger cache reduces lock contention
-	pebbleMaxOpenFiles           = 500
-	l0StopWritesMultiplier       = 3
-	pebbleTargetFileSize         = 64 << 20 // 64MB
-	marshalBufPoolInitSize       = 4096     // 4KB initial size for marshal buffers
-	diskLimitTargetRatio         = 0.8      // target 80% of max to avoid frequent compactions
-)
-
 // DiskCache provides a persistent key-value store backed by Pebble (CockroachDB's LSM store).
 //
 // Design highlights:
@@ -100,19 +86,19 @@ func NewDiskCache[V any](dir string, marshaler Marshaler[V]) (*DiskCache[V], err
 func NewDiskCacheWithConfig[V any](dir string, config DiskCacheConfig, marshaler Marshaler[V]) (*DiskCache[V], error) {
 	// Apply defaults
 	if config.MaxDiskUsage <= 0 {
-		config.MaxDiskUsage = defaultMaxDiskUsage
+		config.MaxDiskUsage = 8 * 1024 * 1024 * 1024 // 8GB
 	}
 	if config.DiskCheckInterval <= 0 {
-		config.DiskCheckInterval = defaultDiskCheckInterval
+		config.DiskCheckInterval = 1 * time.Minute
 	}
 	if config.MemTableSize <= 0 {
-		config.MemTableSize = defaultMemTableSize
+		config.MemTableSize = 4 << 20 // 4MB
 	}
 	if config.L0CompactionThreshold <= 0 {
-		config.L0CompactionThreshold = defaultL0CompactionThreshold
+		config.L0CompactionThreshold = 4
 	}
 	if config.CacheSize <= 0 {
-		config.CacheSize = defaultCacheSize
+		config.CacheSize = 256 * 1024 * 1024 // 256MB
 	}
 
 	// Create block cache to reduce disk I/O and lock contention
@@ -123,12 +109,12 @@ func NewDiskCacheWithConfig[V any](dir string, config DiskCacheConfig, marshaler
 	// Configure Pebble options optimized for cache workload (no durability needed)
 	opts := &pebble.Options{
 		Cache:                 blockCache,
-		MaxOpenFiles:          pebbleMaxOpenFiles,
+		MaxOpenFiles:          500,
 		MemTableSize:          uint64(config.MemTableSize),
 		L0CompactionThreshold: config.L0CompactionThreshold,
-		L0StopWritesThreshold: config.L0CompactionThreshold * l0StopWritesMultiplier,
+		L0StopWritesThreshold: config.L0CompactionThreshold * 3,
 		Levels: []pebble.LevelOptions{
-			{TargetFileSize: pebbleTargetFileSize},
+			{TargetFileSize: 64 << 20}, // 64MB
 		},
 		DisableWAL: true,
 		// All writes use pebble.NoSync so WAL is never fsync'd.
@@ -148,7 +134,7 @@ func NewDiskCacheWithConfig[V any](dir string, config DiskCacheConfig, marshaler
 		marshaler:         marshaler,
 		maxDiskUsage:      config.MaxDiskUsage,
 		diskCheckInterval: config.DiskCheckInterval,
-		marshalBufPool:    NewBufferPool(marshalBufPoolInitSize),
+		marshalBufPool:    NewBufferPool(4096), // 4KB initial size for marshal buffers
 		enforceLimitsDone: make(chan struct{}),
 	}
 
@@ -362,7 +348,7 @@ func (c *DiskCache[V]) BatchSetWithBuffer(entries []struct {
 		}
 
 		// Add to batch using the data from our buffer
-		if err := batch.Set(pebbleKey, buf[dataStart:], nil); err != nil {
+		if err := batch.Set(pebbleKey, buf[dataStart:len(buf)], nil); err != nil {
 			return buf, fmt.Errorf("batch set: %w", err)
 		}
 	}
@@ -518,8 +504,10 @@ func (c *DiskCache[V]) Close() error {
 	close(c.enforceLimitsDone)
 	c.enforceLimitsWg.Wait()
 
+	// Flush memtable to disk to ensure all data is persisted
+	// This is required because WAL is disabled for performance
 	if err := c.db.Flush(); err != nil {
-		return fmt.Errorf("flush: %w", err)
+		return fmt.Errorf("flush before close: %w", err)
 	}
 
 	// Close Pebble
@@ -552,7 +540,8 @@ func (c *DiskCache[V]) enforceDiskLimitsLoop() {
 	}
 }
 
-// enforceDiskLimits removes oldest keys when total disk usage exceeds maxDiskUsage
+// enforceDiskLimits removes oldest keys when total disk usage exceeds maxDiskUsage.
+// Uses key count estimation to avoid loading values into Pebble's block cache.
 func (c *DiskCache[V]) enforceDiskLimits() {
 	if c.maxDiskUsage <= 0 {
 		return
@@ -566,35 +555,41 @@ func (c *DiskCache[V]) enforceDiskLimits() {
 	}
 
 	// Target 80% of max to avoid frequent compactions
-	targetUsage := int64(float64(c.maxDiskUsage) * diskLimitTargetRatio)
+	targetUsage := int64(float64(c.maxDiskUsage) * 0.8)
 	bytesToFree := usage - targetUsage
 
 	if bytesToFree <= 0 {
 		return
 	}
 
-	// Find the key to delete up to by iterating from the start
+	// Calculate fraction of data to delete based on bytes
+	fractionToDelete := float64(bytesToFree) / float64(usage)
+
+	// Get min key (first key only - no value loading)
 	iter, err := c.db.NewIter(nil)
 	if err != nil {
 		return
 	}
-	defer iter.Close()
-
-	var bytesScanned int64
-	var cutoffKey int64 = -1
-
-	for iter.First(); iter.Valid(); iter.Next() {
-		key := decodeKey(iter.Key())
-		valueLen := int64(len(iter.Value()))
-		bytesScanned += 8 + valueLen // Rough estimate
-
-		if bytesScanned >= bytesToFree {
-			cutoffKey = key + 1
-			break
-		}
+	if !iter.First() {
+		iter.Close()
+		return
 	}
+	minKey := decodeKey(iter.Key())
+	iter.Close()
 
-	if cutoffKey > 0 {
+	// Estimate cutoff based on key count and fraction to delete.
+	// Keys are sequential event IDs, so linear estimation is reasonable.
+	keyCount := c.keyCount.Load()
+	if keyCount <= 0 {
+		return
+	}
+	keysToDelete := int64(float64(keyCount) * fractionToDelete)
+	if keysToDelete <= 0 {
+		keysToDelete = 1 // Delete at least one key's worth
+	}
+	cutoffKey := minKey + keysToDelete
+
+	if cutoffKey > minKey {
 		c.Compact(cutoffKey)
 	}
 }

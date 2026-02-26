@@ -23,7 +23,7 @@ func TestMap_SetGet(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 200, value)
 
-	_, ok = m.Get("key3")
+	value, ok = m.Get("key3")
 	require.False(t, ok)
 }
 
@@ -37,7 +37,7 @@ func TestMap_Delete(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 100, value)
 
-	_, ok = m.Get("key1")
+	value, ok = m.Get("key1")
 	require.False(t, ok)
 
 	value, ok = m.Get("key2")

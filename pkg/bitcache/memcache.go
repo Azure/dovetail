@@ -3,7 +3,6 @@ package bitcache
 import (
 	"errors"
 	"reflect"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -156,7 +155,7 @@ type MemCacheConfig struct {
 
 	// Write-behind caching configuration
 	// FlushWorkers is the number of background workers that flush dirty pages to disk
-	// Default is runtime.NumCPU()
+	// Default is 4 (more workers doesn't help due to Pebble commit serialization)
 	FlushWorkers int
 	// FlushThreshold is the per-shard memory threshold (in bytes) before triggering a flush
 	// Default is 1MB
@@ -167,6 +166,10 @@ type MemCacheConfig struct {
 	// FlushQueueSize is the capacity of the flush job queue
 	// Default is 512
 	FlushQueueSize int
+	// FlushCoordinators is the number of coordinator goroutines that scan shards
+	// Each coordinator handles a subset of shards in parallel
+	// Default is 4
+	FlushCoordinators int
 }
 
 // MemCache provides a read-through memory cache layer that stores Go values
@@ -186,6 +189,7 @@ type MemCache[V any] struct {
 	misses          atomic.Int64 // Cache misses
 	forcedEvictions atomic.Int64 // Evictions due to memory pressure
 	deleteEvictions atomic.Int64 // Explicit Delete() calls
+	skippedWrites   atomic.Int64 // Writes skipped due to memory pressure (best-effort)
 	statsStartTime  time.Time    // When stats were last reset
 
 	// Write-behind flush workers
@@ -201,14 +205,13 @@ type shardPage[V any] struct {
 // cacheShard represents a single shard of the cache with A/B page flipping
 type cacheShard[V any] struct {
 	mu        sync.RWMutex
-	activeIdx atomic.Uint32    // 0 or 1 - index of the active page
+	activeIdx atomic.Uint32   // 0 or 1 - index of the active page
 	pages     [2]*shardPage[V] // A/B pages
 
 	// Existing fields preserved
 	policy        EvictionPolicy
 	cachePolicy   CachePolicy
 	accessCounter uint64
-	entryPool     *sync.Pool
 	memCache      *MemCache[V] // reference to parent
 
 	// Flush coordination
@@ -220,7 +223,7 @@ type cacheShard[V any] struct {
 // cacheEntry represents a cached key-value pair with generic value type
 // Uses int64 keys (event IDs) for memory efficiency - saves ~50 bytes per entry vs []byte keys
 type cacheEntry[V any] struct {
-	key       int64 // int64 event ID (also used as shard index)
+	key       int64       // int64 event ID (also used as shard index)
 	value     V
 	lruNode   *lruNode[V] // for LRU
 	frequency uint64      // for LFU
@@ -229,13 +232,10 @@ type cacheEntry[V any] struct {
 
 const (
 	defaultShardCount        = 256
-	minEntrySize             = 64                     // minimum overhead per entry (struct fields, pointers, etc.)
-	defaultMaxMemoryBytes    = 4 * 1024 * 1024 * 1024 // 4GB
-	defaultFlushThreshold    = 1024 * 1024            // 1MB per shard
+	minEntrySize             = 64            // minimum overhead per entry (struct fields, pointers, etc.)
+	defaultFlushThreshold    = 1024 * 1024   // 1MB per shard
 	defaultFlushInterval     = 10 * time.Millisecond
 	defaultFlushQueueSize    = 512
-	mapEntryOverheadEstimate = 32         // rough per-entry overhead for reflect-based map sizing
-	workerBufferInitSize     = 128 * 1024 // 128KB initial capacity for per-worker flush buffers
 )
 
 // flushJob represents entries that need to be flushed to disk
@@ -296,7 +296,7 @@ func estimateValueSize[V any](value V) int64 {
 	case reflect.Map:
 		// For maps, estimate based on number of entries
 		// This is very rough - actual map overhead is complex
-		size += int64(v.Len()) * mapEntryOverheadEstimate // rough estimate per entry
+		size += int64(v.Len()) * 32 // rough estimate per entry
 	}
 
 	return size
@@ -313,12 +313,14 @@ func NewMemCache[V any](backing Cache[V], config MemCacheConfig) (*MemCache[V], 
 	}
 
 	if config.MaxMemoryBytes <= 0 {
-		config.MaxMemoryBytes = defaultMaxMemoryBytes
+		config.MaxMemoryBytes = 1 * 1024 * 1024 * 1024 // 1GB default
 	}
 
 	// Apply write-behind config defaults
+	// Use 4 workers to reduce Pebble commit mutex contention
+	// More workers doesn't help since Pebble serializes commits anyway
 	if config.FlushWorkers <= 0 {
-		config.FlushWorkers = runtime.NumCPU()
+		config.FlushWorkers = 4
 	}
 	if config.FlushThreshold <= 0 {
 		config.FlushThreshold = defaultFlushThreshold
@@ -328,6 +330,9 @@ func NewMemCache[V any](backing Cache[V], config MemCacheConfig) (*MemCache[V], 
 	}
 	if config.FlushQueueSize <= 0 {
 		config.FlushQueueSize = defaultFlushQueueSize
+	}
+	if config.FlushCoordinators <= 0 {
+		config.FlushCoordinators = 4
 	}
 
 	// Extract CopyValue function if provided
@@ -350,11 +355,6 @@ func NewMemCache[V any](backing Cache[V], config MemCacheConfig) (*MemCache[V], 
 	}
 
 	for i := 0; i < config.ShardCount; i++ {
-		entryPool := &sync.Pool{
-			New: func() interface{} {
-				return &cacheEntry[V]{}
-			},
-		}
 		mc.shards[i] = &cacheShard[V]{
 			pages: [2]*shardPage[V]{
 				{
@@ -369,13 +369,12 @@ func NewMemCache[V any](backing Cache[V], config MemCacheConfig) (*MemCache[V], 
 			policy:      config.EvictionPolicy,
 			cachePolicy: config.CachePolicy,
 			memCache:    mc,
-			entryPool:   entryPool,
 		}
 	}
 
 	// Start flush worker pool
 	mc.flushPool = newFlushWorkerPool(mc, config.FlushWorkers, config.FlushQueueSize)
-	mc.flushPool.start(mc.shards, config.FlushInterval, config.FlushThreshold)
+	mc.flushPool.start(mc.shards, config.FlushInterval, config.FlushThreshold, config.FlushCoordinators)
 
 	return mc, nil
 }
@@ -391,20 +390,32 @@ func newFlushWorkerPool[V any](mc *MemCache[V], workers, queueSize int) *flushWo
 }
 
 // start launches the coordinator and worker goroutines
-func (p *flushWorkerPool[V]) start(shards []*cacheShard[V], interval time.Duration, threshold int64) {
+func (p *flushWorkerPool[V]) start(shards []*cacheShard[V], interval time.Duration, threshold int64, coordinators int) {
 	// Start workers
 	for i := 0; i < p.workers; i++ {
 		p.workerWg.Add(1)
 		go p.worker()
 	}
 
-	// Start coordinator
-	p.coordinatorWg.Add(1)
-	go p.coordinator(shards, interval, threshold)
+	// Partition shards across coordinators
+	shardsPerCoordinator := (len(shards) + coordinators - 1) / coordinators
+	for i := 0; i < coordinators; i++ {
+		start := i * shardsPerCoordinator
+		end := start + shardsPerCoordinator
+		if end > len(shards) {
+			end = len(shards)
+		}
+		if start >= len(shards) {
+			break
+		}
+		p.coordinatorWg.Add(1)
+		go p.coordinator(shards[start:end], start, interval, threshold)
+	}
 }
 
 // coordinator periodically scans shards and enqueues flush jobs
-func (p *flushWorkerPool[V]) coordinator(shards []*cacheShard[V], interval time.Duration, threshold int64) {
+// shardOffset is the global index of the first shard in this coordinator's slice (for job indexing)
+func (p *flushWorkerPool[V]) coordinator(shards []*cacheShard[V], shardOffset int, interval time.Duration, threshold int64) {
 	defer p.coordinatorWg.Done()
 
 	ticker := time.NewTicker(interval)
@@ -420,7 +431,7 @@ func (p *flushWorkerPool[V]) coordinator(shards []*cacheShard[V], interval time.
 					entries := shard.swapAndCollect()
 					if len(entries) > 0 {
 						select {
-						case p.jobQueue <- &flushJob[V]{entries: entries, shard: shard, shardIdx: idx}:
+						case p.jobQueue <- &flushJob[V]{entries: entries, shard: shard, shardIdx: shardOffset + idx}:
 						case <-p.stopCh:
 							// Shutdown requested while trying to enqueue.
 							// Write entries directly to backing store to prevent data loss.
@@ -436,43 +447,92 @@ func (p *flushWorkerPool[V]) coordinator(shards []*cacheShard[V], interval time.
 
 // worker processes flush jobs from the queue
 // Each worker maintains its own local buffer to avoid sync.Pool contention
+// Jobs are batched to reduce Pebble commit frequency and mutex contention
 func (p *flushWorkerPool[V]) worker() {
 	defer p.workerWg.Done()
 
 	// Each worker has its own buffer - no pool, no contention
 	// Start with 128KB capacity, will grow as needed
-	buf := make([]byte, 0, workerBufferInitSize)
+	buf := make([]byte, 0, 128*1024)
 
-	for job := range p.jobQueue {
-		buf = p.flushPageWithBuffer(job, buf)
+	// Accumulator for batching multiple jobs into single Pebble commits
+	var accumulated []struct {
+		Key   int64
+		Value V
+	}
+	const maxBatchEntries = 10000
+
+	for {
+		// Block for first job
+		job, ok := <-p.jobQueue
+		if !ok {
+			// Channel closed, flush remaining
+			if len(accumulated) > 0 {
+				buf = p.flushAccumulated(accumulated, buf)
+			}
+			return
+		}
+
+		// Add job entries to accumulator
+		accumulated = append(accumulated, job.entries...)
+		job.entries = nil
+
+		// Non-blocking drain: collect more jobs if available
+		draining := true
+		for draining && len(accumulated) < maxBatchEntries {
+			select {
+			case job, ok := <-p.jobQueue:
+				if !ok {
+					draining = false
+				} else {
+					accumulated = append(accumulated, job.entries...)
+					job.entries = nil
+				}
+			default:
+				draining = false
+			}
+		}
+
+		// Flush accumulated batch
+		buf = p.flushAccumulated(accumulated, buf)
+		accumulated = accumulated[:0] // Reset, keep capacity
 	}
 }
 
-// flushPageWithBuffer writes a job's entries to the backing store using a per-worker buffer
-// Returns the (potentially grown) buffer for reuse across jobs
-func (p *flushWorkerPool[V]) flushPageWithBuffer(job *flushJob[V], buf []byte) []byte {
-	if job == nil || len(job.entries) == 0 {
+// flushAccumulated writes accumulated entries to the backing store using a per-worker buffer
+// Returns the (potentially grown) buffer for reuse across batches
+func (p *flushWorkerPool[V]) flushAccumulated(entries []struct {
+	Key   int64
+	Value V
+}, buf []byte) []byte {
+	if len(entries) == 0 {
 		return buf
 	}
 
 	// Try to use DiskCache's BatchSetWithBuffer for zero-contention writes
 	if dc, ok := p.backing.(*DiskCache[V]); ok {
 		var err error
-		buf, err = dc.BatchSetWithBuffer(job.entries, buf)
+		buf, err = dc.BatchSetWithBuffer(entries, buf)
 		if err != nil {
 			p.flushErrors.Add(1)
 		} else {
-			p.flushedEntries.Add(int64(len(job.entries)))
+			p.flushedEntries.Add(int64(len(entries)))
 		}
-		return buf
+	} else {
+		// Fallback for non-DiskCache backing stores
+		if err := p.backing.BatchSet(entries); err != nil {
+			p.flushErrors.Add(1)
+		} else {
+			p.flushedEntries.Add(int64(len(entries)))
+		}
 	}
 
-	// Fallback for non-DiskCache backing stores
-	if err := p.backing.BatchSet(job.entries); err != nil {
-		p.flushErrors.Add(1)
-	} else {
-		p.flushedEntries.Add(int64(len(job.entries)))
+	// Clear Value references to allow GC
+	for i := range entries {
+		var zero V
+		entries[i].Value = zero
 	}
+
 	return buf
 }
 
@@ -481,8 +541,8 @@ func (s *cacheShard[V]) shouldFlush(threshold int64) bool {
 	return s.dirty.Load() && s.memorySize.Load() >= threshold
 }
 
-// swapAndCollect atomically swaps pages and collects entries for flushing
-// Returns the collected entries. The old page is cleared in place under the lock.
+// swapAndCollect atomically collects entries and clears the page for async flushing.
+// Returns entries for workers to flush (restores async flush to prevent coordinator blocking).
 func (s *cacheShard[V]) swapAndCollect() []struct {
 	Key   int64
 	Value V
@@ -505,7 +565,7 @@ func (s *cacheShard[V]) swapAndCollect() []struct {
 		return nil
 	}
 
-	// Collect entries for flushing
+	// Collect entries for flushing (copies slice headers, keeps byte data alive)
 	entries := make([]struct {
 		Key   int64
 		Value V
@@ -520,31 +580,24 @@ func (s *cacheShard[V]) swapAndCollect() []struct {
 		}
 	}
 
-	// Clear the old page and return entries to pool
+	// Clear the old page - entries will be GC'd (no pooling)
 	for _, entry := range oldPage.entries {
 		if entry != nil {
 			if entry.lruNode != nil {
 				oldPage.lruList.remove(entry.lruNode)
 			}
 			s.memCache.memoryUsed.Add(-entry.size)
-			entry.key = 0
-			var zero V
-			entry.value = zero
-			entry.lruNode = nil
-			entry.size = 0
-			s.entryPool.Put(entry)
 		}
 	}
 
-	// Reset the page
-	s.pages[oldIdx] = &shardPage[V]{
-		entries: make(map[int64]*cacheEntry[V]),
-		lruList: newLRUList[V](),
-	}
+	// Reuse the existing map to avoid allocating new maps on every swap.
+	clear(oldPage.entries)
+	oldPage.lruList = newLRUList[V]()
 
 	s.dirty.Store(false)
 	s.memorySize.Store(0)
 
+	// Return entries for async flush by workers (NOT inline BatchSet)
 	return entries
 }
 
@@ -615,6 +668,7 @@ func (s *cacheShard[V]) get(key int64) (V, bool) {
 
 // tryCache attempts to cache a key-value pair in the shard (write-behind)
 // Writes only to memory; background workers flush to disk
+// Best-effort: skips caching if memory is full rather than blocking
 func (s *cacheShard[V]) tryCache(key int64, value V) {
 	// Calculate the size of this entry (int64 key = 8 bytes)
 	valueSize := estimateValueSize(value)
@@ -625,55 +679,21 @@ func (s *cacheShard[V]) tryCache(key int64, value V) {
 		return // Don't cache values that are too large
 	}
 
-	// Try to reserve memory - evict entries if necessary
-	// Do this BEFORE locking the shard to avoid deadlock
-	for {
-		currentUsed := s.memCache.memoryUsed.Load()
-		if currentUsed+entrySize <= s.memCache.memoryLimit {
-			// Try to atomically reserve the memory
-			if s.memCache.memoryUsed.CompareAndSwap(currentUsed, currentUsed+entrySize) {
-				break // Successfully reserved
-			}
-			// CAS failed, retry
-			continue
-		}
+	// Best-effort memory reservation: try once, skip if full
+	// This prevents blocking when memory is full - data is still safe in backing store
+	currentUsed := s.memCache.memoryUsed.Load()
+	if currentUsed+entrySize > s.memCache.memoryLimit {
+		// Cache is full, skip caching this entry
+		// It will be fetched from backing store on read
+		s.memCache.skippedWrites.Add(1)
+		return
+	}
 
-		// Need to evict - do this without holding global state
-		// Try to evict from this shard first
-		s.mu.Lock()
-		activePage := s.activePage()
-		if activePage != nil && len(activePage.entries) > 0 {
-			s.evict()
-			s.memCache.forcedEvictions.Add(1)
-			s.mu.Unlock()
-			// Retry reservation after eviction
-			continue
-		}
-		s.mu.Unlock()
-
-		// This shard is empty, try other shards
-		evicted := false
-		for _, shard := range s.memCache.shards {
-			if shard == s {
-				continue
-			}
-			shard.mu.Lock()
-			activePage := shard.activePage()
-			if activePage != nil && len(activePage.entries) > 0 {
-				shard.evict()
-				s.memCache.forcedEvictions.Add(1)
-				shard.mu.Unlock()
-				evicted = true
-				break
-			}
-			shard.mu.Unlock()
-		}
-
-		if !evicted {
-			// Cannot make room, don't cache this entry
-			return
-		}
-		// Retry reservation after eviction
+	// Try CAS to reserve memory
+	if !s.memCache.memoryUsed.CompareAndSwap(currentUsed, currentUsed+entrySize) {
+		// Lost race, skip rather than retry to avoid blocking
+		s.memCache.skippedWrites.Add(1)
+		return
 	}
 
 	// Now lock the shard to insert the entry
@@ -695,8 +715,8 @@ func (s *cacheShard[V]) tryCache(key int64, value V) {
 		// We already reserved memory for the new entry above
 	}
 
-	// Get entry from pool
-	entry := s.entryPool.Get().(*cacheEntry[V])
+	// Allocate new entry (no pooling to avoid memory bloat)
+	entry := &cacheEntry[V]{}
 	entry.key = key
 	// Copy value if copyValue function is configured, allowing caller to reuse/pool the original
 	if s.memCache.copyValue != nil {
@@ -708,10 +728,9 @@ func (s *cacheShard[V]) tryCache(key int64, value V) {
 	entry.lruNode = nil
 	entry.frequency = 0
 
-	switch s.policy {
-	case EvictionLRU:
+	if s.policy == EvictionLRU {
 		entry.lruNode = activePage.lruList.pushFront(entry)
-	case EvictionLFU:
+	} else if s.policy == EvictionLFU {
 		entry.frequency = 1
 		s.accessCounter++
 	}
@@ -765,62 +784,21 @@ func (s *cacheShard[V]) tryCacheBatch(entries []shardEntry[V]) {
 		return
 	}
 
-	// Reserve memory for all entries at once
-	// This reduces CAS contention compared to reserving per-entry
-	for {
-		currentUsed := s.memCache.memoryUsed.Load()
-		if currentUsed+totalSize <= s.memCache.memoryLimit {
-			if s.memCache.memoryUsed.CompareAndSwap(currentUsed, currentUsed+totalSize) {
-				break // Successfully reserved all memory
-			}
-			continue // CAS failed, retry
-		}
+	// Best-effort memory reservation: try once, skip if full
+	// This prevents blocking when memory is full - data is still safe in backing store
+	currentUsed := s.memCache.memoryUsed.Load()
+	if currentUsed+totalSize > s.memCache.memoryLimit {
+		// Cache is full, skip caching these entries
+		// They'll be fetched from backing store on read
+		s.memCache.skippedWrites.Add(int64(len(prepared)))
+		return
+	}
 
-		// Need to evict - try to make room for at least one entry
-		// Calculate how much we need to free
-		needed := currentUsed + totalSize - s.memCache.memoryLimit
-
-		evicted := int64(0)
-		// Try to evict from this shard first
-		s.mu.Lock()
-		activePage := s.activePage()
-		for evicted < needed && activePage != nil && len(activePage.entries) > 0 {
-			s.evict()
-			s.memCache.forcedEvictions.Add(1)
-			evicted += minEntrySize // Conservative estimate
-		}
-		s.mu.Unlock()
-
-		// If this shard couldn't free enough, reduce the batch size instead of
-		// locking other shards. Cross-shard eviction causes lock convoys under
-		// memory pressure when multiple goroutines simultaneously try to evict
-		// from all 256 shards.
-		//
-		// If we still can't make room, reduce the batch size
-		if evicted < needed {
-			// Try to cache as many as we can fit
-			available := s.memCache.memoryLimit - s.memCache.memoryUsed.Load()
-			if available <= 0 {
-				return // No room at all
-			}
-
-			// Truncate prepared to fit available memory
-			var fitSize int64
-			fitCount := 0
-			for _, p := range prepared {
-				if fitSize+p.entrySize > available {
-					break
-				}
-				fitSize += p.entrySize
-				fitCount++
-			}
-			if fitCount == 0 {
-				return // Can't fit even one entry
-			}
-			prepared = prepared[:fitCount]
-			totalSize = fitSize
-		}
-		// Retry reservation with potentially reduced batch
+	// Try CAS to reserve memory
+	if !s.memCache.memoryUsed.CompareAndSwap(currentUsed, currentUsed+totalSize) {
+		// Lost race, skip rather than retry to avoid blocking
+		s.memCache.skippedWrites.Add(int64(len(prepared)))
+		return
 	}
 
 	// Now lock the shard once and insert all entries
@@ -841,8 +819,8 @@ func (s *cacheShard[V]) tryCacheBatch(entries []shardEntry[V]) {
 			s.removeEntryFromPage(activePage, existing)
 		}
 
-		// Get entry from pool
-		entry := s.entryPool.Get().(*cacheEntry[V])
+		// Allocate new entry (no pooling to avoid memory bloat)
+		entry := &cacheEntry[V]{}
 		entry.key = p.key
 		// Copy value if copyValue function is configured, allowing caller to reuse/pool the original
 		if s.memCache.copyValue != nil {
@@ -854,10 +832,9 @@ func (s *cacheShard[V]) tryCacheBatch(entries []shardEntry[V]) {
 		entry.lruNode = nil
 		entry.frequency = 0
 
-		switch s.policy {
-		case EvictionLRU:
+		if s.policy == EvictionLRU {
 			entry.lruNode = activePage.lruList.pushFront(entry)
-		case EvictionLFU:
+		} else if s.policy == EvictionLFU {
 			entry.frequency = 1
 			s.accessCounter++
 		}
@@ -1008,7 +985,7 @@ func (s *cacheShard[V]) evictLFU() {
 	}
 
 	var leastFrequent *cacheEntry[V]
-	var minFreq = ^uint64(0)
+	var minFreq uint64 = ^uint64(0)
 
 	for _, entry := range activePage.entries {
 		if entry.frequency < minFreq {
@@ -1053,13 +1030,7 @@ func (s *cacheShard[V]) removeEntryFromPage(page *shardPage[V], entry *cacheEntr
 	// Release memory (atomic operation, no lock needed)
 	s.memCache.memoryUsed.Add(-entry.size)
 
-	// Clear and return to pool
-	entry.key = 0
-	var zero V
-	entry.value = zero
-	entry.lruNode = nil
-	entry.size = 0
-	s.entryPool.Put(entry)
+	// Entry will be GC'd - no pooling
 }
 
 // Get retrieves a value from the cache, reading through to backing store if needed
@@ -1259,6 +1230,7 @@ func (mc *MemCache[V]) MemStats() MemStats {
 	stats.Misses = mc.misses.Load()
 	stats.ForcedEvictions = mc.forcedEvictions.Load()
 	stats.DeleteEvictions = mc.deleteEvictions.Load()
+	stats.SkippedWrites = mc.skippedWrites.Load()
 
 	// Calculate hit rate
 	totalRequests := stats.Hits + stats.Misses
@@ -1287,6 +1259,7 @@ func (mc *MemCache[V]) ResetStats() {
 	mc.misses.Store(0)
 	mc.forcedEvictions.Store(0)
 	mc.deleteEvictions.Store(0)
+	mc.skippedWrites.Store(0)
 	mc.statsStartTime = time.Now()
 }
 
@@ -1302,6 +1275,7 @@ type MemStats struct {
 	Misses          int64   // Cache misses
 	ForcedEvictions int64   // Evictions due to memory pressure
 	DeleteEvictions int64   // Explicit Delete() calls
+	SkippedWrites   int64   // Writes skipped due to memory pressure (best-effort)
 	HitRate         float64 // Hits / (Hits + Misses), 0.0-1.0
 	Utilization     float64 // MemoryUsed / MemoryLimit, 0.0-1.0
 
