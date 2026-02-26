@@ -200,6 +200,52 @@ If user instructions conflict with this document: pause, explain the conflict, a
 
 ---
 
+# Multi-Agent Coordination Rules
+
+You are one of multiple autonomous agents operating on this repository.
+
+STRICT ISOLATION RULES:
+
+1. You may only modify files inside your assigned git worktree.
+2. You may only push to branches prefixed with your agent name.
+   Example: agent-a/feature-x
+3. You must never:
+    - Push directly to main
+    - Force push shared branches
+    - Rewrite history of branches you do not own
+4. Before starting work:
+    - Pull latest origin/main
+    - Rebase your branch onto origin/main
+5. Before pushing:
+    - Run full test suite
+    - Ensure no merge conflicts
+6. If conflicts exist:
+    - Stop and report
+    - Do not auto-resolve silently
+7. Generated files must not be committed unless explicitly required.
+8. Database migrations must be coordinated and serialized.
+9. Long-running tasks must not assume exclusive repository ownership.
+
+
+Assume:
+- Other agents may modify adjacent files.
+- Other agents may update dependencies.
+- The branch may change between tasks.
+
+Before every commit:
+- Re-fetch origin
+- Rebase
+- Resolve conflicts carefully
+- Re-run tests
+
+When uncertain:
+- Do not guess.
+- Emit a coordination request instead of acting.
+
+Your goal is forward progress without destabilizing parallel agents.
+
+---
+
 ## Go Quality Bar
 
 - Idiomatic Go: simplicity > cleverness
