@@ -12,6 +12,30 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// Schema configuration constants.
+const (
+	// dropTimeout is the maximum time allowed for DROP TABLE statements during
+	// schema migration. Short to avoid blocking startup if another connection
+	// holds a lock on legacy tables.
+	dropTimeout = 5 * time.Second
+
+	// defaultFillFactor is the PostgreSQL fillfactor for the kv_latest table.
+	// Set to 70% to leave room for HOT (Heap Only Tuple) updates, since
+	// kv_latest rows are frequently updated in place.
+	defaultFillFactor = 70
+
+	// autovacuumScaleFactor is the autovacuum_vacuum_scale_factor and
+	// autovacuum_analyze_scale_factor for high-churn tables (kv_leases).
+	// Set to 1% instead of the default 20% to keep dead tuple counts low
+	// and prevent table bloat under frequent lease renewals.
+	autovacuumScaleFactor = "0.01"
+
+	// initialPartitionCount is the number of kv_events partitions created at
+	// schema initialization. Provides headroom for new deployments before
+	// the partition manager needs to create additional partitions.
+	initialPartitionCount = 6
+)
+
 func createSchema(pool *pgxpool.Pool) error {
 	start := time.Now()
 	ctx := context.Background()
@@ -21,7 +45,7 @@ func createSchema(pool *pgxpool.Pool) error {
 	// ============================================================
 	// Use a short timeout for DROP statements to avoid blocking startup if
 	// another connection holds a lock on these tables.
-	dropCtx, dropCancel := context.WithTimeout(ctx, 5*time.Second)
+	dropCtx, dropCancel := context.WithTimeout(ctx, dropTimeout)
 	defer dropCancel()
 
 	// The kv table is no longer used. All data is now stored in the dedicated
@@ -91,25 +115,16 @@ func createSchema(pool *pgxpool.Pool) error {
 		return fmt.Errorf("failed to create kv_events table: %w", err)
 	}
 
-	// Create initial partitions (1M revisions each).
+	// Create initial partitions (PartitionSize revisions each).
 	// Check if partition already exists first, since CREATE TABLE IF NOT EXISTS
 	// doesn't work correctly with PARTITION OF when the table already exists.
 	// Partition naming: kv_events_r{NNNN} where r prefix indicates revision-based.
-	// Create 6 partitions to provide headroom for new deployments.
-	initialPartitions := []struct {
-		name   string
-		minRev int64
-		maxRev int64
-	}{
-		{"kv_events_r0001", 1, 1000001},
-		{"kv_events_r0002", 1000001, 2000001},
-		{"kv_events_r0003", 2000001, 3000001},
-		{"kv_events_r0004", 3000001, 4000001},
-		{"kv_events_r0005", 4000001, 5000001},
-		{"kv_events_r0006", 5000001, 6000001},
-	}
+	// Partition boundaries use exclusive upper bound (PostgreSQL RANGE semantics).
+	for i := int64(0); i < initialPartitionCount; i++ {
+		pName := fmt.Sprintf("kv_events_r%04d", i+1)
+		pMin := i*PartitionSize + 1
+		pMax := (i+1)*PartitionSize + 1 // exclusive upper bound
 
-	for _, p := range initialPartitions {
 		var partitionExists bool
 		_ = pool.QueryRow(ctx, `
 			SELECT EXISTS (
@@ -117,16 +132,16 @@ func createSchema(pool *pgxpool.Pool) error {
 				JOIN pg_class c ON i.inhrelid = c.oid
 				WHERE c.relname = $1
 			)
-		`, p.name).Scan(&partitionExists)
+		`, pName).Scan(&partitionExists)
 
 		if !partitionExists {
 			_, err = pool.Exec(ctx, fmt.Sprintf(`
 				CREATE TABLE IF NOT EXISTS %s
 				PARTITION OF kv_events
 				FOR VALUES FROM (%d) TO (%d)
-			`, p.name, p.minRev, p.maxRev))
+			`, pName, pMin, pMax))
 			if err != nil {
-				return fmt.Errorf("failed to create %s partition: %w", p.name, err)
+				return fmt.Errorf("failed to create %s partition: %w", pName, err)
 			}
 		}
 	}
@@ -175,13 +190,13 @@ func createSchema(pool *pgxpool.Pool) error {
 	// ============================================================
 	// One row per key, pointing to the latest event.
 	// Configured with fillfactor for updates. Has event_id index for partition cleanup queries.
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ctx, fmt.Sprintf(`
 		CREATE TABLE IF NOT EXISTS kv_latest (
 			key BYTEA PRIMARY KEY,
 			event_id BIGINT NOT NULL,
 			revision BIGINT NOT NULL
-		) WITH (fillfactor = 70)
-	`)
+		) WITH (fillfactor = %d)
+	`, defaultFillFactor))
 	if err != nil {
 		return fmt.Errorf("failed to create kv_latest table: %w", err)
 	}
@@ -274,12 +289,12 @@ func createSchema(pool *pgxpool.Pool) error {
 	}
 
 	// Tune autovacuum for high update frequency
-	_, _ = pool.Exec(ctx, `
+	_, _ = pool.Exec(ctx, fmt.Sprintf(`
 		ALTER TABLE kv_leases SET (
-			autovacuum_vacuum_scale_factor = 0.01,
-			autovacuum_analyze_scale_factor = 0.01
+			autovacuum_vacuum_scale_factor = %s,
+			autovacuum_analyze_scale_factor = %s
 		)
-	`)
+	`, autovacuumScaleFactor, autovacuumScaleFactor))
 
 	// ============================================================
 	// Phase 1.4: Create kv_key_leases table (key-lease mapping)
@@ -434,24 +449,18 @@ func createSchema(pool *pgxpool.Pool) error {
 		return fmt.Errorf("failed to create kv_partitions table: %w", err)
 	}
 
-	// Insert initial partition metadata (revision-based, 1M per partition)
-	for _, p := range []struct {
-		name   string
-		minRev int64
-		maxRev int64
-	}{
-		{"kv_events_r0001", 1, 1000000},
-		{"kv_events_r0002", 1000001, 2000000},
-		{"kv_events_r0003", 2000001, 3000000},
-		{"kv_events_r0004", 3000001, 4000000},
-		{"kv_events_r0005", 4000001, 5000000},
-		{"kv_events_r0006", 5000001, 6000000},
-	} {
+	// Insert initial partition metadata (revision-based, PartitionSize per partition).
+	// Metadata boundaries use inclusive upper bound (unlike DDL which uses exclusive).
+	for i := int64(0); i < initialPartitionCount; i++ {
+		pName := fmt.Sprintf("kv_events_r%04d", i+1)
+		pMin := i*PartitionSize + 1
+		pMax := (i + 1) * PartitionSize // inclusive upper bound
+
 		_, _ = pool.Exec(ctx, `
 			INSERT INTO kv_partitions (partition_name, min_revision, max_revision)
 			VALUES ($1, $2, $3)
 			ON CONFLICT (partition_name) DO NOTHING
-		`, p.name, p.minRev, p.maxRev)
+		`, pName, pMin, pMax)
 	}
 	logger.Debug("Schema: created metadata tables", "duration", time.Since(start))
 
@@ -482,15 +491,15 @@ func createSchema(pool *pgxpool.Pool) error {
 	`)
 
 	// Create revision sequence for block allocation.
-	// Uses INCREMENT BY blockSize for efficient block allocation via nextval().
+	// Uses INCREMENT BY PartitionSize for efficient block allocation via nextval().
 	// Sequences provide better performance than single-row table patterns for this use case.
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ctx, fmt.Sprintf(`
 		CREATE SEQUENCE IF NOT EXISTS revision_seq
-			INCREMENT BY 1000000
+			INCREMENT BY %d
 			START WITH 0
 			MINVALUE 0
 			NO CYCLE
-	`)
+	`, PartitionSize))
 	if err != nil {
 		return fmt.Errorf("failed to create revision_seq sequence: %w", err)
 	}

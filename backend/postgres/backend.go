@@ -29,6 +29,68 @@ const (
 	PartitionHeadroom = 10_000_000
 )
 
+// Connection pool and backend configuration constants.
+const (
+	// defaultRangeMultiplexerWorkers is the number of dedicated goroutines that
+	// process range queries. Each worker holds a long-lived connection to reduce
+	// acquisition overhead. Configurable via DOVETAIL_RANGE_MULTIPLEXER_WORKERS.
+	defaultRangeMultiplexerWorkers = 4
+
+	// defaultCleanupChannelBufferSize is the buffer capacity for the async
+	// snapshot cleanup channel. Sized large (16K) to prevent Rollback() calls
+	// from blocking the critical transaction path under high read throughput.
+	defaultCleanupChannelBufferSize = 16384
+
+	// defaultCleanupWorkers is the number of goroutines that process async
+	// snapshot cleanup. Sized to handle high read throughput without backpressure.
+	defaultCleanupWorkers = 8
+
+	// defaultCloseTimeout is the maximum time to wait for connection pools to
+	// close during graceful shutdown before abandoning the close.
+	defaultCloseTimeout = 5 * time.Second
+
+	// defaultMaxConnLifetime is the maximum lifetime of a connection before it
+	// is closed and replaced. Prevents stale connections from accumulating.
+	defaultMaxConnLifetime = 30 * time.Minute
+
+	// defaultMaxConnLifetimeJitter adds randomness to connection lifetimes to
+	// prevent all connections from expiring simultaneously.
+	defaultMaxConnLifetimeJitter = 5 * time.Minute
+
+	// defaultMaxConnIdleTime is how long a connection can remain idle before
+	// being closed, freeing resources on the PostgreSQL server.
+	defaultMaxConnIdleTime = 10 * time.Minute
+
+	// defaultHealthCheckPeriod is the interval between health checks on idle
+	// connections in the pool.
+	defaultHealthCheckPeriod = 30 * time.Second
+
+	// writePoolStatementCacheSize is the number of prepared statements cached
+	// per write pool connection. Sized for the write workload's statement diversity.
+	writePoolStatementCacheSize = 256
+
+	// readPoolStatementCacheSize is the number of prepared statements cached
+	// per read pool connection. Larger than write pool because read queries
+	// have more variety (range queries, key lookups, snapshots).
+	readPoolStatementCacheSize = 512
+
+	// DefaultWriteMaxConns is the default maximum number of connections in
+	// the write pool. Sized for high write throughput on large PostgreSQL instances.
+	DefaultWriteMaxConns int32 = 300
+
+	// DefaultWriteMinConns is the default minimum number of connections kept
+	// warm in the write pool to avoid cold-start latency spikes.
+	DefaultWriteMinConns int32 = 150
+
+	// DefaultReadMaxConns is the default maximum number of connections in the
+	// read pool. Slightly lower than writes because reads are typically faster.
+	DefaultReadMaxConns int32 = 250
+
+	// DefaultReadMinConns is the default minimum number of connections kept
+	// warm in the read pool.
+	DefaultReadMinConns int32 = 100
+)
+
 // PoolConfig holds connection pool configuration for the PostgreSQL backend
 type PoolConfig struct {
 	WriteMaxConns int32
@@ -40,10 +102,10 @@ type PoolConfig struct {
 // DefaultPoolConfig returns the default pool configuration
 func DefaultPoolConfig() PoolConfig {
 	return PoolConfig{
-		WriteMaxConns: 300,
-		WriteMinConns: 150,
-		ReadMaxConns:  250,
-		ReadMinConns:  100,
+		WriteMaxConns: DefaultWriteMaxConns,
+		WriteMinConns: DefaultWriteMinConns,
+		ReadMaxConns:  DefaultReadMaxConns,
+		ReadMinConns:  DefaultReadMinConns,
 	}
 }
 
@@ -118,7 +180,7 @@ func getRangeMultiplexerNumWorkers() int {
 			return n
 		}
 	}
-	return 4 // default
+	return defaultRangeMultiplexerWorkers
 }
 
 // prewarmPool synchronously establishes MinConns connections in the pool.
@@ -186,10 +248,10 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 
 	writeConfig.MaxConns = cfg.WriteMaxConns // Higher for parallel batch commits across executors (default 8, ~37 per executor with headroom)
 	writeConfig.MinConns = cfg.WriteMinConns // Pre-warm for instant availability
-	writeConfig.MaxConnLifetime = 30 * time.Minute
-	writeConfig.MaxConnLifetimeJitter = 5 * time.Minute // Prevent thundering herd on connection expiration
-	writeConfig.MaxConnIdleTime = 10 * time.Minute
-	writeConfig.HealthCheckPeriod = 30 * time.Second // Detect dead connections after postgres restart
+	writeConfig.MaxConnLifetime = defaultMaxConnLifetime
+	writeConfig.MaxConnLifetimeJitter = defaultMaxConnLifetimeJitter // Prevent thundering herd on connection expiration
+	writeConfig.MaxConnIdleTime = defaultMaxConnIdleTime
+	writeConfig.HealthCheckPeriod = defaultHealthCheckPeriod // Detect dead connections after postgres restart
 
 	// Safety net: if caller doesn't provide context timeout, connection acquisition
 	// won't block indefinitely. This prevents deadlocks when all connections are in use.
@@ -199,7 +261,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 
 	// Enable statement caching for reduced query parsing overhead
 	writeConfig.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
-	writeConfig.ConnConfig.StatementCacheCapacity = 256
+	writeConfig.ConnConfig.StatementCacheCapacity = writePoolStatementCacheSize
 
 	if writeConfig.ConnConfig.RuntimeParams == nil {
 		writeConfig.ConnConfig.RuntimeParams = make(map[string]string)
@@ -243,14 +305,14 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 
 	readConfig.MaxConns = cfg.ReadMaxConns // Proportionally increased for higher write throughput (total ~550)
 	readConfig.MinConns = cfg.ReadMinConns // Increased pre-warming for instant availability
-	readConfig.MaxConnLifetime = 30 * time.Minute
-	readConfig.MaxConnLifetimeJitter = 5 * time.Minute // Prevent thundering herd on connection expiration
-	readConfig.MaxConnIdleTime = 10 * time.Minute
-	readConfig.HealthCheckPeriod = 30 * time.Second // Detect dead connections after postgres restart
+	readConfig.MaxConnLifetime = defaultMaxConnLifetime
+	readConfig.MaxConnLifetimeJitter = defaultMaxConnLifetimeJitter // Prevent thundering herd on connection expiration
+	readConfig.MaxConnIdleTime = defaultMaxConnIdleTime
+	readConfig.HealthCheckPeriod = defaultHealthCheckPeriod // Detect dead connections after postgres restart
 
 	// Enable statement caching for reduced query parsing overhead
 	readConfig.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
-	readConfig.ConnConfig.StatementCacheCapacity = 512 // Higher for read-heavy workloads
+	readConfig.ConnConfig.StatementCacheCapacity = readPoolStatementCacheSize // Higher for read-heavy workloads
 
 	if readConfig.ConnConfig.RuntimeParams == nil {
 		readConfig.ConnConfig.RuntimeParams = make(map[string]string)
@@ -310,41 +372,33 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		clusterID: clusterID,
 		ctx:       opCtx,
 		cancel:    cancel,
-		cleanupCh: make(chan *cleanupItem, 16384), // Large buffer to prevent blocking on Rollback
+		cleanupCh: make(chan *cleanupItem, defaultCleanupChannelBufferSize), // Large buffer to prevent blocking on Rollback
 	}
 
 	// Initialize the range query multiplexer with dedicated connections.
 	// This reduces connection acquisition overhead and improves statement cache hits.
 	numMultiplexerWorkers := getRangeMultiplexerNumWorkers()
-	b.rangeMultiplexer = NewRangeQueryMultiplexer(readPool, RangeMultiplexerConfig{
-		NumWorkers:      numMultiplexerWorkers, // Configurable via DOVETAIL_RANGE_MULTIPLEXER_WORKERS
-		MaxBatchSize:    500,                   // Match ReadBatcher batch size
-		MaxBatchWait:    2 * time.Millisecond,
-		InputBufferSize: 1000,
-	})
+	rmConfig := DefaultRangeMultiplexerConfig()
+	rmConfig.NumWorkers = numMultiplexerWorkers // Configurable via DOVETAIL_RANGE_MULTIPLEXER_WORKERS
+	b.rangeMultiplexer = NewRangeQueryMultiplexer(readPool, rmConfig)
 
 	logger.Info("RangeMultiplexer initialized",
-		"workers", numMultiplexerWorkers,
-		"maxBatchSize", 500,
-		"maxBatchWaitMs", 2)
+		"workers", rmConfig.NumWorkers,
+		"maxBatchSize", rmConfig.MaxBatchSize,
+		"maxBatchWaitMs", rmConfig.MaxBatchWait.Milliseconds())
 
 	// Initialize the key lookup batcher for single-key Get operations.
 	// Batches multiple single-key lookups into single WHERE key = ANY($1) queries.
-	b.keyLookupBatcher = NewKeyLookupBatcher(readPool, KeyLookupBatcherConfig{
-		NumWorkers:      4,                    // 4 dedicated connections
-		MaxBatchSize:    100,                  // Batch up to 100 keys per query
-		MaxBatchWait:    1 * time.Millisecond, // Flush after 1ms for low latency
-		InputBufferSize: 5000,                 // Large buffer for high concurrency
-	})
+	klbConfig := DefaultKeyLookupBatcherConfig()
+	b.keyLookupBatcher = NewKeyLookupBatcher(readPool, klbConfig)
 
 	logger.Info("KeyLookupBatcher initialized",
-		"workers", 4,
-		"maxBatchSize", 100,
-		"maxBatchWaitMs", 1)
+		"workers", klbConfig.NumWorkers,
+		"maxBatchSize", klbConfig.MaxBatchSize,
+		"maxBatchWaitMs", klbConfig.MaxBatchWait.Milliseconds())
 
 	// Start cleanup workers to handle async snapshot cleanup.
-	// 8 workers (increased from 4) for higher read throughput.
-	for i := 0; i < 8; i++ {
+	for i := 0; i < defaultCleanupWorkers; i++ {
 		b.cleanupWg.Add(1)
 		go b.cleanupWorker()
 	}
@@ -733,7 +787,7 @@ func (b *Backend) Close() error {
 	select {
 	case <-done:
 		// Pools closed cleanly
-	case <-time.After(5 * time.Second):
+	case <-time.After(defaultCloseTimeout):
 		// Pools didn't close in time, but we've already cancelled
 		// the context so operations will fail. Just continue.
 	}

@@ -8,11 +8,21 @@ import (
 	"go.etcd.io/etcd/api/v3/mvccpb"
 )
 
+const (
+	// packBufferPoolSize is the initial buffer size for the pack buffer pool.
+	// Typical RevisionEntry size is ~200-500 bytes, so 512 provides headroom
+	// without excessive allocation for most entries.
+	packBufferPoolSize = 512
+
+	// unpackVarDataPoolSize is the initial buffer size for the unpack variable data pool.
+	// Typical total variable-length data (key + value + prevKvValue) is ~200-500 bytes.
+	unpackVarDataPoolSize = 512
+)
+
 // packBufPool provides reusable buffers for packing RevisionEntry structs.
-// Typical entry size is ~200-500 bytes, so we pre-allocate 512 bytes.
 var packBufPool = sync.Pool{
 	New: func() interface{} {
-		buf := make([]byte, 512)
+		buf := make([]byte, packBufferPoolSize)
 		return &buf
 	},
 }
@@ -282,10 +292,9 @@ func (p PackedRevisionEntry) Unpack() (*RevisionEntry, error) {
 }
 
 // unpackVarDataPool provides reusable byte slices for variable-length data in Unpack.
-// Typical total variable length is ~200-500 bytes.
 var unpackVarDataPool = sync.Pool{
 	New: func() interface{} {
-		buf := make([]byte, 512)
+		buf := make([]byte, unpackVarDataPoolSize)
 		return &buf
 	},
 }

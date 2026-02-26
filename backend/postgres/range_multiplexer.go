@@ -87,17 +87,18 @@ type rangeWorker struct {
 
 // NewRangeQueryMultiplexer creates a new multiplexer with the given configuration.
 func NewRangeQueryMultiplexer(pool *pgxpool.Pool, config RangeMultiplexerConfig) *RangeQueryMultiplexer {
+	defaults := DefaultRangeMultiplexerConfig()
 	if config.NumWorkers <= 0 {
-		config.NumWorkers = 4
+		config.NumWorkers = defaults.NumWorkers
 	}
 	if config.MaxBatchSize <= 0 {
-		config.MaxBatchSize = 500
+		config.MaxBatchSize = defaults.MaxBatchSize
 	}
 	if config.MaxBatchWait <= 0 {
-		config.MaxBatchWait = 2 * time.Millisecond
+		config.MaxBatchWait = defaults.MaxBatchWait
 	}
 	if config.InputBufferSize <= 0 {
-		config.InputBufferSize = 1000
+		config.InputBufferSize = defaults.InputBufferSize
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -514,9 +515,13 @@ func buildOrderByClause(target backend.SortTarget, order backend.SortOrder) stri
 	return fmt.Sprintf("%s %s, l.key %s", primaryCol, direction, direction)
 }
 
+// initialLatestEntryCapacity is the initial slice capacity for collecting
+// range query results. Sized to avoid early re-allocations for typical result sets.
+const initialLatestEntryCapacity = 100
+
 // scanLatestEntriesFromRows scans pgx.Rows into a slice of LatestEntry.
 func scanLatestEntriesFromRows(rows pgx.Rows) ([]LatestEntry, error) {
-	entries := make([]LatestEntry, 0, 100)
+	entries := make([]LatestEntry, 0, initialLatestEntryCapacity)
 	for rows.Next() {
 		var entry LatestEntry
 		if err := rows.Scan(&entry.Key, &entry.EventID, &entry.Revision); err != nil {

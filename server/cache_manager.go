@@ -10,6 +10,17 @@ import (
 	"github.com/Azure/dovetail/pkg/logger"
 )
 
+const (
+	// defaultCacheMaxDiskUsage is the maximum disk space the on-disk event
+	// cache is allowed to consume before older entries are evicted (10 GB).
+	defaultCacheMaxDiskUsage = 10 * 1024 * 1024 * 1024
+
+	// defaultMemCacheShardCount is the number of shards used by the in-memory
+	// cache layer. More shards reduce lock contention at the cost of slightly
+	// higher memory overhead per shard.
+	defaultMemCacheShardCount = 128
+)
+
 // CacheManager consolidates cache-related fields and methods for the Store.
 // It manages a disk-backed cache with an in-memory layer for fast access.
 type CacheManager struct {
@@ -44,7 +55,7 @@ func (cm *CacheManager) Open(ctx context.Context) error {
 
 	// Configure bitcache (Pebble-based)
 	cacheConfig := bitcache.DiskCacheConfig{
-		MaxDiskUsage: 10 * 1024 * 1024 * 1024, // 10GB max disk usage
+		MaxDiskUsage: defaultCacheMaxDiskUsage,
 	}
 
 	// Create bitcache with ByteSliceMarshaler for []byte values
@@ -57,7 +68,7 @@ func (cm *CacheManager) Open(ctx context.Context) error {
 	memCache, err := bitcache.NewMemCache[[]byte](diskCache, bitcache.MemCacheConfig{
 		MaxMemoryBytes: cm.memorySize,
 		EvictionPolicy: bitcache.EvictionLFU,
-		ShardCount:     128,
+		ShardCount:     defaultMemCacheShardCount,
 		// CopyValue copies byte slices before storing, allowing callers to
 		// return serialization buffers to the pool after Set/BatchSet returns.
 		CopyValue: func(v []byte) []byte {

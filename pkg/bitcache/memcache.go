@@ -232,6 +232,30 @@ const (
 	defaultFlushThreshold = 1024 * 1024 // 1MB per shard
 	defaultFlushInterval  = 10 * time.Millisecond
 	defaultFlushQueueSize = 512
+
+	// estimatedMapEntryOverhead is a rough per-entry cost for Go map internals
+	// (hash bucket pointer, key+value slots). Used only as a fallback when
+	// reflect-based sizing encounters a map.
+	estimatedMapEntryOverhead = 32
+
+	// defaultMaxMemoryBytes is the default memory budget for the in-memory
+	// cache layer when no explicit limit is provided (1 GB).
+	defaultMaxMemoryBytes = 1 * 1024 * 1024 * 1024
+
+	// defaultFlushWorkers is the number of background goroutines that flush
+	// dirty pages to the backing DiskCache. More workers provide diminishing
+	// returns because Pebble serializes commits internally.
+	defaultFlushWorkers = 4
+
+	// defaultFlushCoordinators is the number of coordinator goroutines that
+	// scan shards for dirty pages. Each coordinator handles a subset of
+	// shards in parallel to reduce scan latency.
+	defaultFlushCoordinators = 4
+
+	// workerBufferInitialCapacity is the initial byte-buffer capacity
+	// allocated per flush worker (128 KB). The buffer grows as needed and
+	// is reused across batches to avoid repeated allocations.
+	workerBufferInitialCapacity = 128 * 1024
 )
 
 // flushJob represents entries that need to be flushed to disk
@@ -292,7 +316,7 @@ func estimateValueSize[V any](value V) int64 {
 	case reflect.Map:
 		// For maps, estimate based on number of entries
 		// This is very rough - actual map overhead is complex
-		size += int64(v.Len()) * 32 // rough estimate per entry
+		size += int64(v.Len()) * estimatedMapEntryOverhead // rough estimate per entry
 	}
 
 	return size
@@ -309,14 +333,14 @@ func NewMemCache[V any](backing Cache[V], config MemCacheConfig) (*MemCache[V], 
 	}
 
 	if config.MaxMemoryBytes <= 0 {
-		config.MaxMemoryBytes = 1 * 1024 * 1024 * 1024 // 1GB default
+		config.MaxMemoryBytes = defaultMaxMemoryBytes
 	}
 
 	// Apply write-behind config defaults
 	// Use 4 workers to reduce Pebble commit mutex contention
 	// More workers doesn't help since Pebble serializes commits anyway
 	if config.FlushWorkers <= 0 {
-		config.FlushWorkers = 4
+		config.FlushWorkers = defaultFlushWorkers
 	}
 	if config.FlushThreshold <= 0 {
 		config.FlushThreshold = defaultFlushThreshold
@@ -328,7 +352,7 @@ func NewMemCache[V any](backing Cache[V], config MemCacheConfig) (*MemCache[V], 
 		config.FlushQueueSize = defaultFlushQueueSize
 	}
 	if config.FlushCoordinators <= 0 {
-		config.FlushCoordinators = 4
+		config.FlushCoordinators = defaultFlushCoordinators
 	}
 
 	// Extract CopyValue function if provided
@@ -449,7 +473,7 @@ func (p *flushWorkerPool[V]) worker() {
 
 	// Each worker has its own buffer - no pool, no contention
 	// Start with 128KB capacity, will grow as needed
-	buf := make([]byte, 0, 128*1024)
+	buf := make([]byte, 0, workerBufferInitialCapacity)
 
 	// Accumulator for batching multiple jobs into single Pebble commits
 	var accumulated []struct {

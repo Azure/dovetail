@@ -14,6 +14,11 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+const (
+	// putTimeout is the context timeout for the Put RPC.
+	putTimeout = 10 * time.Second
+)
+
 func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) (resp *etcdserverpb.RangeResponse, err error) {
 	ctx = logger.WithRequestID(ctx, ulid.Make().String())
 	defer logRPC(ctx, "Range", "key", string(request.Key), "end", string(request.RangeEnd), "limit", request.Limit, "revision", request.Revision)(err)
@@ -38,7 +43,7 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 }
 
 func (s *Server) Put(ctx context.Context, request *etcdserverpb.PutRequest) (resp *etcdserverpb.PutResponse, err error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, putTimeout)
 	defer cancel()
 
 	defer logRPC(ctx, "Put", "key", string(request.Key), "prevKv", request.PrevKv, "lease", request.Lease)(err)
