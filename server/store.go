@@ -37,6 +37,7 @@ type Storer interface {
 	// Transaction management
 	Begin(ctx context.Context) (*Transaction, error)
 	Snapshot(ctx context.Context) (*Snapshot, error)
+	GetBackendSnapshot(ctx context.Context) (backend.Snapshot, error)
 
 	// Compaction
 	CompactEvents(ctx context.Context, compactedRevision int64) error
@@ -553,6 +554,12 @@ func (s *Store) Snapshot(ctx context.Context) (*Snapshot, error) {
 		return nil, fmt.Errorf("failed to get snapshot: %w", err)
 	}
 	return NewSnapshot(s.namespace, snapshot, s), nil
+}
+
+// GetBackendSnapshot returns a raw backend snapshot for direct access.
+// Used by the gRPC Snapshot export endpoint to iterate events and leases.
+func (s *Store) GetBackendSnapshot(ctx context.Context) (backend.Snapshot, error) {
+	return s.backend.GetSnapshot(ctx)
 }
 
 // StatelessSnapshot returns a stateless snapshot for transaction-free reads.

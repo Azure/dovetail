@@ -47,6 +47,9 @@ func main() {
 	// Add namespace management commands (includes compact and delete)
 	rootCmd.AddCommand(NewNamespaceCommand())
 
+	// Add snapshot management commands (restore, status)
+	rootCmd.AddCommand(NewSnapshotCommand())
+
 	if err := rootCmd.Execute(); err != nil {
 		logger.Error("Command execution failed", "error", err)
 		os.Exit(1)
