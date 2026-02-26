@@ -123,14 +123,6 @@ type WatchRegistry struct {
 	cancelFn context.CancelFunc
 	wg       sync.WaitGroup
 
-	// callbackWg tracks in-flight callback goroutines (onPatternAdded, onPatternRemoved)
-	// to ensure Stop() waits for all callbacks to complete before returning
-	callbackWg sync.WaitGroup
-
-	// Callbacks for pattern lifecycle events
-	onPatternAdded   func(pattern *WatchPattern)
-	onPatternRemoved func(pattern *WatchPattern)
-
 	// Test configuration
 	skipInitialDiscovery bool // Skip the initial discovery scan on startup for faster tests
 }
@@ -151,16 +143,6 @@ func NewWatchRegistry(store *Store, instanceID string, namespace string) *WatchR
 	}
 }
 
-// SetCallbacks sets lifecycle callbacks for pattern events
-// These are called when patterns are added/removed cluster-wide
-func (wr *WatchRegistry) SetCallbacks(onAdded, onRemoved func(pattern *WatchPattern)) {
-	wr.mu.Lock()
-	defer wr.mu.Unlock()
-	wr.onPatternAdded = onAdded
-	wr.onPatternRemoved = onRemoved
-	logger.Info("WatchRegistry: Callbacks set", "hasOnAdded", onAdded != nil, "hasOnRemoved", onRemoved != nil)
-}
-
 // SetSkipInitialDiscovery configures whether to skip the initial discovery scan on startup.
 // This is useful for tests where we don't need cluster pattern discovery.
 func (wr *WatchRegistry) SetSkipInitialDiscovery(skip bool) {
@@ -177,8 +159,7 @@ func (wr *WatchRegistry) Start(ctx context.Context) error {
 
 	logger.Info("WatchRegistry: Starting cluster coordination",
 		"instanceID", wr.instanceID,
-		"namespace", wr.namespace,
-		"hasCallbacks", wr.onPatternAdded != nil)
+		"namespace", wr.namespace)
 
 	// Open heartbeat loop
 	wr.startHeartbeatLoop()
@@ -199,9 +180,6 @@ func (wr *WatchRegistry) Stop() error {
 		wr.cancelFn()
 	}
 	wr.wg.Wait()
-
-	// Wait for all in-flight callbacks to complete before returning
-	wr.callbackWg.Wait()
 
 	// Remove all local registrations from the backend
 	wr.mu.Lock()
@@ -242,15 +220,6 @@ func (wr *WatchRegistry) RegisterExact(key []byte) {
 
 		// Register in the backend for cluster visibility
 		go wr.registerPatternInBackend(key, nil)
-
-		// Notify callback with WaitGroup tracking
-		if wr.onPatternAdded != nil {
-			wr.callbackWg.Add(1)
-			go func(p *WatchPattern) {
-				defer wr.callbackWg.Done()
-				wr.onPatternAdded(p)
-			}(pattern)
-		}
 	}
 }
 
@@ -275,15 +244,6 @@ func (wr *WatchRegistry) RegisterPrefix(prefix []byte) {
 		// Register in the backend for cluster visibility
 		rangeEnd := incrementLastByte(append([]byte{}, prefix...))
 		go wr.registerPatternInBackend(prefix, rangeEnd)
-
-		// Notify callback with WaitGroup tracking
-		if wr.onPatternAdded != nil {
-			wr.callbackWg.Add(1)
-			go func(p *WatchPattern) {
-				defer wr.callbackWg.Done()
-				wr.onPatternAdded(p)
-			}(pattern)
-		}
 	}
 }
 
@@ -309,15 +269,6 @@ func (wr *WatchRegistry) RegisterRange(start, end []byte) {
 
 		// Register in the backend for cluster visibility
 		go wr.registerPatternInBackend(start, end)
-
-		// Notify callback with WaitGroup tracking
-		if wr.onPatternAdded != nil {
-			wr.callbackWg.Add(1)
-			go func(p *WatchPattern) {
-				defer wr.callbackWg.Done()
-				wr.onPatternAdded(p)
-			}(pattern)
-		}
 	}
 }
 
@@ -348,15 +299,6 @@ func (wr *WatchRegistry) UnregisterExact(key []byte) {
 					logger.Error("WatchRegistry: Failed to unregister pattern from the backend", "error", err)
 				}
 			}()
-
-			// Notify callback with WaitGroup tracking
-			if wr.onPatternRemoved != nil {
-				wr.callbackWg.Add(1)
-				go func(p *WatchPattern) {
-					defer wr.callbackWg.Done()
-					wr.onPatternRemoved(p)
-				}(pattern)
-			}
 		}
 	}
 }
@@ -389,15 +331,6 @@ func (wr *WatchRegistry) UnregisterPrefix(prefix []byte) {
 					logger.Error("WatchRegistry: Failed to unregister pattern from the backend", "error", err)
 				}
 			}()
-
-			// Notify callback with WaitGroup tracking
-			if wr.onPatternRemoved != nil {
-				wr.callbackWg.Add(1)
-				go func(p *WatchPattern) {
-					defer wr.callbackWg.Done()
-					wr.onPatternRemoved(p)
-				}(pattern)
-			}
 		}
 	}
 }
@@ -429,15 +362,6 @@ func (wr *WatchRegistry) UnregisterRange(start, end []byte) {
 					logger.Error("WatchRegistry: Failed to unregister pattern from the backend", "error", err)
 				}
 			}()
-
-			// Notify callback with WaitGroup tracking
-			if wr.onPatternRemoved != nil {
-				wr.callbackWg.Add(1)
-				go func(p *WatchPattern) {
-					defer wr.callbackWg.Done()
-					wr.onPatternRemoved(p)
-				}(pattern)
-			}
 		}
 	}
 }
@@ -909,16 +833,6 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 					refCount: 0, // Cluster pattern, not local
 				}
 				logger.Info("WatchRegistry: Added cluster exact pattern", "key", patternKey)
-				if wr.onPatternAdded != nil {
-					logger.Debug("WatchRegistry: Calling onPatternAdded callback")
-					wr.callbackWg.Add(1)
-					go func(p *WatchPattern) {
-						defer wr.callbackWg.Done()
-						wr.onPatternAdded(p)
-					}(pattern)
-				} else {
-					logger.Warn("WatchRegistry: onPatternAdded callback is nil!")
-				}
 			}
 
 		case WatchPatternPrefix:
@@ -930,13 +844,6 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 					refCount: 0, // Cluster pattern, not local
 				}
 				logger.Info("WatchRegistry: Added cluster prefix pattern", "prefix", patternKey)
-				if wr.onPatternAdded != nil {
-					wr.callbackWg.Add(1)
-					go func(p *WatchPattern) {
-						defer wr.callbackWg.Done()
-						wr.onPatternAdded(p)
-					}(pattern)
-				}
 			}
 
 		case WatchPatternRange:
@@ -949,23 +856,13 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 					refCount:   0, // Cluster pattern, not local
 				}
 				logger.Info("WatchRegistry: Added cluster range pattern", "range", patternKey)
-				if wr.onPatternAdded != nil {
-					wr.callbackWg.Add(1)
-					go func(p *WatchPattern) {
-						defer wr.callbackWg.Done()
-						wr.onPatternAdded(p)
-					}(pattern)
-				}
 			}
 		}
 	}
 
 	// Remove cluster patterns (refCount=0) that are no longer in the backend
-	patternsToRemove := make([]*WatchPattern, 0, len(wr.exactWatches)+len(wr.prefixWatches)+len(wr.rangeWatches))
-
 	for keyStr, pattern := range wr.exactWatches {
 		if pattern.refCount == 0 && !foundPatterns[keyStr] {
-			patternsToRemove = append(patternsToRemove, pattern)
 			delete(wr.exactWatches, keyStr)
 			logger.Info("WatchRegistry: Removed disappeared exact pattern", "key", keyStr)
 		}
@@ -973,7 +870,6 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 
 	for prefixStr, pattern := range wr.prefixWatches {
 		if pattern.refCount == 0 && !foundPatterns[prefixStr] {
-			patternsToRemove = append(patternsToRemove, pattern)
 			delete(wr.prefixWatches, prefixStr)
 			logger.Info("WatchRegistry: Removed disappeared prefix pattern", "prefix", prefixStr)
 		}
@@ -981,20 +877,8 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 
 	for rangeKey, pattern := range wr.rangeWatches {
 		if pattern.refCount == 0 && !foundPatterns[rangeKey] {
-			patternsToRemove = append(patternsToRemove, pattern)
 			delete(wr.rangeWatches, rangeKey)
 			logger.Info("WatchRegistry: Removed disappeared range pattern", "range", rangeKey)
-		}
-	}
-
-	// Trigger removal callbacks for disappeared patterns with WaitGroup tracking
-	for _, pattern := range patternsToRemove {
-		if wr.onPatternRemoved != nil {
-			wr.callbackWg.Add(1)
-			go func(p *WatchPattern) {
-				defer wr.callbackWg.Done()
-				wr.onPatternRemoved(p)
-			}(pattern)
 		}
 	}
 }
