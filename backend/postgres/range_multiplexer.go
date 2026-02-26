@@ -2,10 +2,13 @@ package postgres
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Azure/dovetail/backend"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -31,16 +34,25 @@ func DefaultRangeMultiplexerConfig() RangeMultiplexerConfig {
 
 // RangeRequest represents a single range query request submitted to the multiplexer.
 type RangeRequest struct {
-	StartKey []byte
-	EndKey   []byte
-	Limit    int
-	Ctx      context.Context
-	ResultCh chan RangeResponse
+	StartKey          []byte
+	EndKey            []byte
+	Limit             int64
+	MinModRevision    int64
+	MaxModRevision    int64
+	MinCreateRevision int64
+	MaxCreateRevision int64
+	SortTarget        backend.SortTarget
+	SortOrder         backend.SortOrder
+	CountOnly         bool
+	Ctx               context.Context
+	ResultCh          chan RangeResponse
 }
 
 // RangeResponse holds the result of a range query.
 type RangeResponse struct {
 	Entries []LatestEntry
+	Count   int64
+	HasMore bool
 	Error   error
 }
 
@@ -258,36 +270,17 @@ func (w *rangeWorker) executeBatch() {
 		return
 	}
 
-	// Build pgx.Batch
+	// Build pgx.Batch with dynamic SQL for each request
 	batch := &pgx.Batch{}
 	for _, req := range activeRequests {
-		if len(req.EndKey) == 0 {
-			// Unbounded range (WithFromKey)
-			if req.Limit > 0 {
-				batch.Queue(`
-					SELECT key, event_id, revision FROM kv_latest
-					WHERE key >= $1
-					ORDER BY key LIMIT $2
-				`, req.StartKey, req.Limit)
-			} else {
-				batch.Queue(`
-					SELECT key, event_id, revision FROM kv_latest
-					WHERE key >= $1
-					ORDER BY key
-				`, req.StartKey)
-			}
-		} else if req.Limit > 0 {
-			batch.Queue(`
-				SELECT key, event_id, revision FROM kv_latest
-				WHERE key >= $1 AND key < $2
-				ORDER BY key LIMIT $3
-			`, req.StartKey, req.EndKey, req.Limit)
+		if req.CountOnly {
+			// Count-only mode: use COUNT(*) query
+			query, args := buildCountQuery(req)
+			batch.Queue(query, args...)
 		} else {
-			batch.Queue(`
-				SELECT key, event_id, revision FROM kv_latest
-				WHERE key >= $1 AND key < $2
-				ORDER BY key
-			`, req.StartKey, req.EndKey)
+			// Normal mode: fetch entries
+			query, args := buildRangeQuery(req)
+			batch.Queue(query, args...)
 		}
 	}
 
@@ -312,23 +305,63 @@ func (w *rangeWorker) executeBatch() {
 		default:
 		}
 
-		rows, err := results.Query()
-		if err != nil {
-			if isConnectionError(err) {
+		if req.CountOnly {
+			// Count-only mode: scan count
+			rows, err := results.Query()
+			if err != nil {
+				if isConnectionError(err) {
+					needsReconnect = true
+				}
+				req.ResultCh <- RangeResponse{Error: err}
+				continue
+			}
+
+			var count int64
+			if rows.Next() {
+				if err := rows.Scan(&count); err != nil {
+					rows.Close()
+					if isConnectionError(err) {
+						needsReconnect = true
+					}
+					req.ResultCh <- RangeResponse{Error: err}
+					continue
+				}
+			}
+			rows.Close()
+
+			req.ResultCh <- RangeResponse{Count: count}
+		} else {
+			// Normal mode: scan entries
+			rows, err := results.Query()
+			if err != nil {
+				if isConnectionError(err) {
+					needsReconnect = true
+				}
+				req.ResultCh <- RangeResponse{Error: err}
+				continue
+			}
+
+			entries, err := scanLatestEntriesFromRows(rows)
+			rows.Close()
+
+			if err != nil && isConnectionError(err) {
 				needsReconnect = true
 			}
-			req.ResultCh <- RangeResponse{Error: err}
-			continue
+
+			// Determine hasMore and trim results
+			hasMore := false
+			if req.Limit > 0 && int64(len(entries)) > req.Limit {
+				hasMore = true
+				entries = entries[:req.Limit]
+			}
+
+			req.ResultCh <- RangeResponse{
+				Entries: entries,
+				Count:   int64(len(entries)),
+				HasMore: hasMore,
+				Error:   err,
+			}
 		}
-
-		entries, err := scanLatestEntriesFromRows(rows)
-		rows.Close()
-
-		if err != nil && isConnectionError(err) {
-			needsReconnect = true
-		}
-
-		req.ResultCh <- RangeResponse{Entries: entries, Error: err}
 	}
 
 	// Close the batch results
@@ -342,6 +375,143 @@ func (w *rangeWorker) executeBatch() {
 	if needsReconnect {
 		w.reconnect()
 	}
+}
+
+// buildRangeQuery builds a dynamic SQL query for a range request.
+// The query reads from kv_latest directly (denormalized columns) and LEFT JOINs kv_leases for lease filtering.
+func buildRangeQuery(req *RangeRequest) (string, []interface{}) {
+	// Build ORDER BY clause
+	orderBy := buildOrderByClause(req.SortTarget, req.SortOrder)
+
+	// Build WHERE clause conditions - use denormalized columns from kv_latest
+	whereClause := "l.key >= $1 AND l.event_type = 0"
+	args := []interface{}{req.StartKey}
+	argNum := 2
+
+	if len(req.EndKey) > 0 {
+		whereClause += fmt.Sprintf(" AND l.key < $%d", argNum)
+		args = append(args, req.EndKey)
+		argNum++
+	}
+
+	// Lease expiration filter: include keys with no lease OR active lease
+	whereClause += " AND (l.lease_id = 0 OR le.expires_at > NOW())"
+
+	// Revision filters - use denormalized columns from kv_latest
+	if req.MinModRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.mod_revision >= $%d", argNum)
+		args = append(args, req.MinModRevision)
+		argNum++
+	}
+	if req.MaxModRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.mod_revision <= $%d", argNum)
+		args = append(args, req.MaxModRevision)
+		argNum++
+	}
+	if req.MinCreateRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.create_revision >= $%d", argNum)
+		args = append(args, req.MinCreateRevision)
+		argNum++
+	}
+	if req.MaxCreateRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.create_revision <= $%d", argNum)
+		args = append(args, req.MaxCreateRevision)
+		argNum++
+	}
+
+	// Build LIMIT clause (fetch limit + 1 to detect hasMore)
+	limitClause := ""
+	if req.Limit > 0 {
+		limitClause = fmt.Sprintf(" LIMIT $%d", argNum)
+		args = append(args, req.Limit+1)
+	}
+
+	query := fmt.Sprintf(`
+		SELECT l.key, l.event_id, l.revision
+		FROM kv_latest l
+		LEFT JOIN kv_leases le ON l.lease_id = le.lease_id AND l.lease_id != 0
+		WHERE %s
+		ORDER BY %s%s
+	`, whereClause, orderBy, limitClause)
+
+	return query, args
+}
+
+// buildCountQuery builds a COUNT(*) query for CountOnly mode.
+func buildCountQuery(req *RangeRequest) (string, []interface{}) {
+	whereClause := "l.key >= $1 AND l.event_type = 0"
+	args := []interface{}{req.StartKey}
+	argNum := 2
+
+	if len(req.EndKey) > 0 {
+		whereClause += fmt.Sprintf(" AND l.key < $%d", argNum)
+		args = append(args, req.EndKey)
+		argNum++
+	}
+
+	// Lease expiration filter
+	whereClause += " AND (l.lease_id = 0 OR le.expires_at > NOW())"
+
+	// Revision filters
+	if req.MinModRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.mod_revision >= $%d", argNum)
+		args = append(args, req.MinModRevision)
+		argNum++
+	}
+	if req.MaxModRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.mod_revision <= $%d", argNum)
+		args = append(args, req.MaxModRevision)
+		argNum++
+	}
+	if req.MinCreateRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.create_revision >= $%d", argNum)
+		args = append(args, req.MinCreateRevision)
+		argNum++
+	}
+	if req.MaxCreateRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.create_revision <= $%d", argNum)
+		args = append(args, req.MaxCreateRevision)
+	}
+
+	query := fmt.Sprintf(`
+		SELECT COUNT(*)
+		FROM kv_latest l
+		LEFT JOIN kv_leases le ON l.lease_id = le.lease_id AND l.lease_id != 0
+		WHERE %s
+	`, whereClause)
+
+	return query, args
+}
+
+// buildOrderByClause builds the ORDER BY clause based on SortTarget and SortOrder.
+func buildOrderByClause(target backend.SortTarget, order backend.SortOrder) string {
+	var primaryCol string
+	switch target {
+	case backend.SortByKey:
+		primaryCol = "l.key"
+	case backend.SortByCreate:
+		primaryCol = "l.create_revision"
+	case backend.SortByMod:
+		primaryCol = "l.mod_revision"
+	case backend.SortByVersion:
+		primaryCol = "l.version"
+	case backend.SortByValue:
+		// Value is in kv_events - use key as fallback since value sort is rare
+		primaryCol = "l.key"
+	default:
+		primaryCol = "l.key"
+	}
+
+	direction := "ASC"
+	if order == backend.SortDescend {
+		direction = "DESC"
+	}
+
+	// Add secondary sort by key for deterministic ordering when primary values are equal
+	if target == backend.SortByKey {
+		return fmt.Sprintf("%s %s", primaryCol, direction)
+	}
+	return fmt.Sprintf("%s %s, l.key %s", primaryCol, direction, direction)
 }
 
 // scanLatestEntriesFromRows scans pgx.Rows into a slice of LatestEntry.

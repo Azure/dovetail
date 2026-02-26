@@ -44,10 +44,10 @@ const (
 	WatermarkSyncInterval = 100 * time.Millisecond
 
 	// StuckWatermarkThreshold is the pending heap size above which we check for stuck watermark
-	StuckWatermarkThreshold = 10000
+	StuckWatermarkThreshold = int64(10000)
 
 	// StuckWatermarkTimeout is how long the watermark must be stuck before recovery
-	StuckWatermarkTimeout = 30 * time.Second
+	StuckWatermarkTimeout = 10 * time.Second
 )
 
 // RevisionSequencer manages revision allocation and visibility watermark using in-memory tracking.
@@ -59,6 +59,10 @@ const (
 // Watermark advancement uses a per-revision min-heap. When a revision is committed
 // or abandoned, it's added to the heap. The watermark advances while heap.min == watermark+1.
 // Stuck watermark detection and recovery handles cases where revisions are never completed.
+//
+// Multi-instance support:
+// - Leader mode: Manages watermark locally and broadcasts via pg_notify('watermark_advance', ...)
+// - Follower mode: Listens for watermark updates via LISTEN watermark_advance
 type RevisionSequencer struct {
 	pool       *pgxpool.Pool
 	instanceID string
@@ -91,6 +95,13 @@ type RevisionSequencer struct {
 	subscribers   []chan int64
 	subscribersMu sync.RWMutex
 
+	// Multi-instance mode: leader broadcasts watermark via pg_notify, follower listens
+	isLeader atomic.Bool
+
+	// Watermark broadcast coalescing - single goroutine broadcasts at most every 10ms
+	// to prevent overwhelming connection pool with pg_notify calls under high write load
+	broadcastCh chan int64
+
 	// Background goroutine control
 	ctx      context.Context
 	cancelFn context.CancelFunc
@@ -107,6 +118,7 @@ func NewRevisionSequencer(pool *pgxpool.Pool, instanceID string) *RevisionSequen
 		bumpCh:        make(chan struct{}, 1),
 		pendingHeap:   make(int64Heap, 0),
 		subscribers:   make([]chan int64, 0),
+		broadcastCh:   make(chan int64, 1000), // Buffered to avoid blocking writers
 	}
 	return s
 }
@@ -169,9 +181,14 @@ func (s *RevisionSequencer) Initialize(ctx context.Context) error {
 	return nil
 }
 
-// Start begins background workers for watermark sync
+// Start begins background workers for watermark sync.
+// By default, starts in leader mode. Call SetLeaderMode(false) and StartFollowerListener()
+// to switch to follower mode after leader election determines this instance is a follower.
 func (s *RevisionSequencer) Start(ctx context.Context) error {
 	s.ctx, s.cancelFn = context.WithCancel(ctx)
+
+	// Default to leader mode until leader election integration (Phase 4)
+	s.isLeader.Store(true)
 
 	// Start background bumper
 	s.wg.Add(1)
@@ -181,8 +198,13 @@ func (s *RevisionSequencer) Start(ctx context.Context) error {
 	s.wg.Add(1)
 	go s.watermarkSyncWorker()
 
+	// Start watermark broadcaster (coalesces pg_notify calls)
+	s.wg.Add(1)
+	go s.watermarkBroadcaster()
+
 	logger.Info("RevisionSequencer started",
 		"instanceID", s.instanceID,
+		"isLeader", s.isLeader.Load(),
 		"upperBound", s.upperBound.Load())
 
 	return nil
@@ -327,14 +349,32 @@ func (s *RevisionSequencer) MarkComplete(rev int64) {
 
 // advanceWatermarkLocked advances the watermark while heap minimum is the next expected revision.
 // Caller must hold s.mu.
+// After advancing, notifies local subscribers and broadcasts to followers via pg_notify if leader.
 func (s *RevisionSequencer) advanceWatermarkLocked() {
-	currentVisible := s.visibleRevision.Load()
+	startVisible := s.visibleRevision.Load()
+	currentVisible := startVisible
 
 	// Advance while heap minimum is the next expected revision
 	for len(s.pendingHeap) > 0 && s.pendingHeap[0] == currentVisible+1 {
 		heap.Pop(&s.pendingHeap)
 		currentVisible++
 		s.visibleRevision.Store(currentVisible)
+	}
+
+	// If watermark advanced, broadcast to followers (if leader)
+	if currentVisible > startVisible {
+		// Local watchers are notified via notifyCommitFn after batch commit.
+		// No need to spawn goroutines here - that caused 80k+ goroutines/sec.
+
+		// If leader, queue watermark for broadcast via dedicated broadcaster goroutine
+		// Non-blocking send ensures writes never block waiting for broadcast
+		if s.isLeader.Load() && s.broadcastCh != nil {
+			select {
+			case s.broadcastCh <- currentVisible:
+			default:
+				// Channel full, latest value will be broadcast by coalescing
+			}
+		}
 	}
 }
 
@@ -391,6 +431,163 @@ func (s *RevisionSequencer) notifySubscribers(newVisible int64) {
 	}
 }
 
+// broadcastWatermark sends a pg_notify to inform followers of the new watermark.
+// Called from watermarkBroadcaster goroutine, not directly from advanceWatermarkLocked.
+func (s *RevisionSequencer) broadcastWatermark(newVisible int64) {
+	if s.pool == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	// Use fmt.Sprintf to convert int64 to string since pg_notify requires text payload
+	payload := fmt.Sprintf("%d", newVisible)
+	_, err := s.pool.Exec(ctx, `SELECT pg_notify('watermark_advance', $1)`, payload)
+	if err != nil {
+		logger.Warn("Failed to broadcast watermark", "watermark", newVisible, "error", err)
+	}
+}
+
+// watermarkBroadcaster coalesces watermark updates and broadcasts at most every 10ms.
+// This prevents overwhelming the connection pool with pg_notify calls under high write load.
+// Instead of spawning a goroutine per watermark advance, this single goroutine:
+// - Receives watermark updates via broadcastCh (non-blocking from writers)
+// - Coalesces multiple updates, keeping only the latest
+// - Broadcasts at most every 10ms via pg_notify
+func (s *RevisionSequencer) watermarkBroadcaster() {
+	defer s.wg.Done()
+
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	var pending int64 = -1
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			// Final broadcast before shutdown
+			if pending >= 0 && s.pool != nil {
+				s.broadcastWatermark(pending)
+			}
+			return
+		case wm := <-s.broadcastCh:
+			// Coalesce: only keep latest watermark value
+			if wm > pending {
+				pending = wm
+			}
+		case <-ticker.C:
+			// Broadcast if we have a pending watermark and we're still the leader
+			if pending >= 0 && s.isLeader.Load() && s.pool != nil {
+				s.broadcastWatermark(pending)
+				pending = -1
+			}
+		}
+	}
+}
+
+// SetLeaderMode sets whether this sequencer is in leader mode.
+// In leader mode, watermark advances are broadcast via pg_notify.
+// In follower mode, the sequencer listens for watermark updates.
+func (s *RevisionSequencer) SetLeaderMode(isLeader bool) {
+	s.isLeader.Store(isLeader)
+	logger.Info("RevisionSequencer mode changed", "isLeader", isLeader, "instanceID", s.instanceID)
+}
+
+// IsLeader returns whether this sequencer is in leader mode.
+func (s *RevisionSequencer) IsLeader() bool {
+	return s.isLeader.Load()
+}
+
+// StartFollowerListener starts the watermark listener for follower mode.
+// This listens for pg_notify('watermark_advance', ...) and updates local watermark.
+// Should be called when this instance becomes a follower.
+func (s *RevisionSequencer) StartFollowerListener(ctx context.Context) error {
+	if s.pool == nil {
+		return fmt.Errorf("pool is nil")
+	}
+
+	s.wg.Add(1)
+	go s.listenForWatermarkUpdates(ctx)
+	return nil
+}
+
+// listenForWatermarkUpdates listens for watermark broadcasts from the leader.
+// Updates local visibleRevision and notifies subscribers when watermark advances.
+func (s *RevisionSequencer) listenForWatermarkUpdates(ctx context.Context) {
+	defer s.wg.Done()
+
+	for {
+		// Acquire a dedicated connection for LISTEN
+		conn, err := s.pool.Acquire(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return // Context cancelled, shutting down
+			}
+			logger.Warn("Failed to acquire connection for watermark listener", "error", err)
+			time.Sleep(time.Second)
+			continue
+		}
+
+		// Clear any existing LISTEN subscriptions on this connection (defensive cleanup)
+		_, _ = conn.Exec(ctx, "UNLISTEN *")
+
+		// Subscribe to watermark notifications
+		_, err = conn.Exec(ctx, "LISTEN watermark_advance")
+		if err != nil {
+			conn.Release()
+			if ctx.Err() != nil {
+				return
+			}
+			logger.Warn("Failed to LISTEN for watermark updates", "error", err)
+			time.Sleep(time.Second)
+			continue
+		}
+
+		logger.Info("Watermark listener started", "instanceID", s.instanceID)
+
+		// Listen for notifications
+		for {
+			notification, err := conn.Conn().WaitForNotification(ctx)
+			if err != nil {
+				conn.Release()
+				if ctx.Err() != nil {
+					return // Context cancelled, shutting down
+				}
+				logger.Warn("Watermark listener error, reconnecting", "error", err)
+				time.Sleep(100 * time.Millisecond)
+				break // Reconnect
+			}
+
+			// Verify this is a watermark notification (defensive check)
+			if notification.Channel != "watermark_advance" {
+				continue
+			}
+
+			// Parse watermark from payload
+			var newWatermark int64
+			if _, err := fmt.Sscanf(notification.Payload, "%d", &newWatermark); err != nil {
+				logger.Warn("Invalid watermark payload", "payload", notification.Payload, "error", err)
+				continue
+			}
+
+			// Update local watermark if it advanced
+			currentVisible := s.visibleRevision.Load()
+			if newWatermark > currentVisible {
+				s.visibleRevision.Store(newWatermark)
+				s.notifySubscribers(newWatermark)
+
+				if logger.IsDebug() {
+					logger.Debug("Watermark updated from leader",
+						"oldWatermark", currentVisible,
+						"newWatermark", newWatermark,
+						"instanceID", s.instanceID)
+				}
+			}
+		}
+	}
+}
+
 // watermarkSyncWorker periodically syncs the in-memory watermark to the database.
 func (s *RevisionSequencer) watermarkSyncWorker() {
 	defer s.wg.Done()
@@ -413,7 +610,6 @@ func (s *RevisionSequencer) watermarkSyncWorker() {
 
 // detectAndRecoverStuckWatermark checks for and recovers from stuck watermark conditions.
 // A watermark is considered stuck when:
-// - pendingHeap size exceeds StuckWatermarkThreshold
 // - visibleRevision hasn't advanced for StuckWatermarkTimeout
 // - There's a gap between visibleRevision+1 and the heap minimum
 func (s *RevisionSequencer) detectAndRecoverStuckWatermark() {
@@ -421,7 +617,6 @@ func (s *RevisionSequencer) detectAndRecoverStuckWatermark() {
 	defer s.mu.Unlock()
 
 	currentVisible := s.visibleRevision.Load()
-	heapSize := len(s.pendingHeap)
 
 	// Update tracking if watermark has advanced
 	if currentVisible != s.lastVisibleRevision {
@@ -430,14 +625,17 @@ func (s *RevisionSequencer) detectAndRecoverStuckWatermark() {
 		return
 	}
 
-	// Check if stuck: large heap, no progress for timeout period, and gap exists
-	if heapSize < StuckWatermarkThreshold {
-		return
-	}
+	// Check if stuck: no progress for timeout period and gap exists
 	if time.Since(s.lastAdvanceTime) < StuckWatermarkTimeout {
 		return
 	}
 	if len(s.pendingHeap) == 0 {
+		return
+	}
+
+	// Don't trigger recovery for small heaps — only when enough revisions
+	// have accumulated to indicate a real stuck watermark vs. normal gaps
+	if int64(len(s.pendingHeap)) < StuckWatermarkThreshold {
 		return
 	}
 
@@ -451,7 +649,7 @@ func (s *RevisionSequencer) detectAndRecoverStuckWatermark() {
 		"visibleRevision", currentVisible,
 		"heapMin", heapMin,
 		"gapSize", gapSize,
-		"pendingHeapSize", heapSize)
+		"pendingHeapSize", len(s.pendingHeap))
 
 	// Force-complete the missing revisions
 	for rev := currentVisible + 1; rev < heapMin; rev++ {
@@ -486,6 +684,36 @@ func (s *RevisionSequencer) syncWatermark() {
 }
 
 // Stats returns statistics about the RevisionSequencer state.
+// NewRevisionSequencerForTest creates a RevisionSequencer for testing purposes.
+// It does not require database initialization but accepts a pool for pg_notify testing.
+func NewRevisionSequencerForTest(pool *pgxpool.Pool, instanceID string) *RevisionSequencer {
+	s := &RevisionSequencer{
+		pool:          pool,
+		instanceID:    instanceID,
+		bumpThreshold: DefaultBumpThreshold,
+		bumpSize:      DefaultBumpSize,
+		bumpCh:        make(chan struct{}, 1),
+		pendingHeap:   make(int64Heap, 0),
+		subscribers:   make([]chan int64, 0),
+		broadcastCh:   make(chan int64, 1000),
+	}
+	// Initialize context for background workers
+	s.ctx, s.cancelFn = context.WithCancel(context.Background())
+
+	// Start watermark broadcaster (needed for pg_notify in multi-instance tests)
+	s.wg.Add(1)
+	go s.watermarkBroadcaster()
+
+	return s
+}
+
+// SetInitialState sets the initial state for testing.
+func (s *RevisionSequencer) SetInitialState(nextRevision, upperBound int64) {
+	s.nextRevision.Store(nextRevision)
+	s.upperBound.Store(upperBound)
+	s.visibleRevision.Store(nextRevision)
+}
+
 func (s *RevisionSequencer) Stats() RevisionSequencerStats {
 	s.mu.Lock()
 	pendingCount := len(s.pendingHeap)

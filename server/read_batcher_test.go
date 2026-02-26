@@ -15,7 +15,7 @@ import (
 // TestNewReadBatcher tests structure creation and configuration
 func TestNewReadBatcher(t *testing.T) {
 	// Create with nil pool (allowed for unit testing structure)
-	rb := NewReadBatcher(nil)
+	rb := NewReadBatcher(nil, 0, 0) // Use defaults
 	defer rb.Close()
 
 	// Verify worker count (configurable via DOVETAIL_READ_WORKERS)
@@ -24,12 +24,12 @@ func TestNewReadBatcher(t *testing.T) {
 		t.Errorf("worker count = %d, want %d", len(rb.workers), expectedWorkers)
 	}
 
-	// Verify config values
-	if rb.maxBatchSize != readBatcherMaxBatchSize {
-		t.Errorf("maxBatchSize = %d, want %d", rb.maxBatchSize, readBatcherMaxBatchSize)
+	// Verify config values (should use defaults when 0 is passed)
+	if rb.maxBatchSize != defaultReadBatchSize {
+		t.Errorf("maxBatchSize = %d, want %d", rb.maxBatchSize, defaultReadBatchSize)
 	}
-	if rb.maxBatchWaitMs != readBatcherMaxBatchWaitMs {
-		t.Errorf("maxBatchWaitMs = %d, want %d", rb.maxBatchWaitMs, readBatcherMaxBatchWaitMs)
+	if rb.maxBatchWaitMs != defaultReadBatchWaitMs {
+		t.Errorf("maxBatchWaitMs = %d, want %d", rb.maxBatchWaitMs, defaultReadBatchWaitMs)
 	}
 
 	// Verify workers are properly initialized
@@ -59,7 +59,7 @@ func TestNewReadBatcher(t *testing.T) {
 
 // TestReadBatcherClose tests graceful shutdown
 func TestReadBatcherClose(t *testing.T) {
-	rb := NewReadBatcher(nil)
+	rb := NewReadBatcher(nil, 0, 0)
 
 	// Close should complete within a reasonable timeout
 	done := make(chan struct{})
@@ -78,7 +78,7 @@ func TestReadBatcherClose(t *testing.T) {
 
 // TestReadBatcherSetMultiplexer tests the setter functionality
 func TestReadBatcherSetMultiplexer(t *testing.T) {
-	rb := NewReadBatcher(nil)
+	rb := NewReadBatcher(nil, 0, 0)
 	defer rb.Close()
 
 	// Initially nil
@@ -96,7 +96,7 @@ func TestReadBatcherSetMultiplexer(t *testing.T) {
 
 // TestReadBatcherSubmitContextCancellation tests context cancellation paths
 func TestReadBatcherSubmitContextCancellation(t *testing.T) {
-	rb := NewReadBatcher(nil)
+	rb := NewReadBatcher(nil, 0, 0)
 	defer rb.Close()
 
 	t.Run("context cancelled before queue", func(t *testing.T) {
@@ -109,14 +109,14 @@ func TestReadBatcherSubmitContextCancellation(t *testing.T) {
 			Limit:    10,
 		}
 
-		_, err := rb.Submit(ctx, query)
+		_, _, _, err := rb.Submit(ctx, query)
 		if err != context.Canceled {
 			t.Errorf("Submit() error = %v, want %v", err, context.Canceled)
 		}
 	})
 
 	t.Run("batcher context cancelled", func(t *testing.T) {
-		rb2 := NewReadBatcher(nil)
+		rb2 := NewReadBatcher(nil, 0, 0)
 		rb2.cancel() // Cancel the batcher's context
 
 		ctx := context.Background()
@@ -126,7 +126,7 @@ func TestReadBatcherSubmitContextCancellation(t *testing.T) {
 			Limit:    10,
 		}
 
-		_, err := rb2.Submit(ctx, query)
+		_, _, _, err := rb2.Submit(ctx, query)
 		if err != context.Canceled {
 			t.Errorf("Submit() error = %v, want %v", err, context.Canceled)
 		}
@@ -223,7 +223,7 @@ func TestQueuedRangeQueryStruct(t *testing.T) {
 
 // TestReadBatchWorkerStruct tests worker field verification
 func TestReadBatchWorkerStruct(t *testing.T) {
-	rb := NewReadBatcher(nil)
+	rb := NewReadBatcher(nil, 0, 0)
 	defer rb.Close()
 
 	for i, worker := range rb.workers {
@@ -247,7 +247,7 @@ func TestReadBatchWorkerStruct(t *testing.T) {
 
 // TestReadBatcherRoundRobin tests that queries are distributed across workers
 func TestReadBatcherRoundRobin(t *testing.T) {
-	rb := NewReadBatcher(nil)
+	rb := NewReadBatcher(nil, 0, 0)
 	defer rb.Close()
 
 	// Track which workers receive queries
@@ -272,11 +272,11 @@ func TestReadBatcherRoundRobin(t *testing.T) {
 
 // TestReadBatcherConstants tests constant values
 func TestReadBatcherConstants(t *testing.T) {
-	if readBatcherMaxBatchSize <= 0 {
-		t.Errorf("readBatcherMaxBatchSize = %d, should be positive", readBatcherMaxBatchSize)
+	if defaultReadBatchSize <= 0 {
+		t.Errorf("defaultReadBatchSize = %d, should be positive", defaultReadBatchSize)
 	}
-	if readBatcherMaxBatchWaitMs <= 0 {
-		t.Errorf("readBatcherMaxBatchWaitMs = %d, should be positive", readBatcherMaxBatchWaitMs)
+	if defaultReadBatchWaitMs <= 0 {
+		t.Errorf("defaultReadBatchWaitMs = %d, should be positive", defaultReadBatchWaitMs)
 	}
 	numWorkers := getReadBatcherNumWorkers()
 	if numWorkers <= 0 {
@@ -286,7 +286,7 @@ func TestReadBatcherConstants(t *testing.T) {
 
 // TestReadBatcherMultipleClose tests that Close can be called safely
 func TestReadBatcherMultipleClose(t *testing.T) {
-	rb := NewReadBatcher(nil)
+	rb := NewReadBatcher(nil, 0, 0)
 
 	// First close should work
 	done := make(chan struct{})
@@ -313,6 +313,10 @@ func TestReadBatcherMultipleClose(t *testing.T) {
 // testPool returns a connection pool for integration tests, or skips the test
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
+
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
 
 	// Check for test database URL
 	dbURL := os.Getenv("TEST_DATABASE_URL")
@@ -413,7 +417,7 @@ func TestReadBatcher_Integration(t *testing.T) {
 	setupTestData(t, pool)
 	defer cleanupTestData(t, pool)
 
-	rb := NewReadBatcher(pool)
+	rb := NewReadBatcher(pool, 0, 0)
 	defer rb.Close()
 
 	t.Run("basic range query", func(t *testing.T) {
@@ -424,7 +428,7 @@ func TestReadBatcher_Integration(t *testing.T) {
 			Limit:    10,
 		}
 
-		entries, err := rb.Submit(ctx, query)
+		entries, _, _, err := rb.Submit(ctx, query)
 		if err != nil {
 			t.Fatalf("Submit() error = %v", err)
 		}
@@ -442,7 +446,7 @@ func TestReadBatcher_Integration(t *testing.T) {
 			Limit:    10,
 		}
 
-		entries, err := rb.Submit(ctx, query)
+		entries, _, _, err := rb.Submit(ctx, query)
 		if err != nil {
 			t.Fatalf("Submit() error = %v", err)
 		}
@@ -460,7 +464,7 @@ func TestReadBatcher_Integration(t *testing.T) {
 			Limit:    2,
 		}
 
-		entries, err := rb.Submit(ctx, query)
+		entries, _, _, err := rb.Submit(ctx, query)
 		if err != nil {
 			t.Fatalf("Submit() error = %v", err)
 		}
@@ -478,7 +482,7 @@ func TestReadBatcher_Integration(t *testing.T) {
 			Limit:    0, // No limit
 		}
 
-		entries, err := rb.Submit(ctx, query)
+		entries, _, _, err := rb.Submit(ctx, query)
 		if err != nil {
 			t.Fatalf("Submit() error = %v", err)
 		}
@@ -496,7 +500,7 @@ func TestReadBatcher_Integration(t *testing.T) {
 			Limit:    10,
 		}
 
-		entries, err := rb.Submit(ctx, query)
+		entries, _, _, err := rb.Submit(ctx, query)
 		if err != nil {
 			t.Fatalf("Submit() error = %v", err)
 		}
@@ -519,7 +523,7 @@ func TestReadBatcherConcurrentQueries(t *testing.T) {
 	setupTestData(t, pool)
 	defer cleanupTestData(t, pool)
 
-	rb := NewReadBatcher(pool)
+	rb := NewReadBatcher(pool, 0, 0)
 	defer rb.Close()
 
 	numGoroutines := 20
@@ -541,7 +545,7 @@ func TestReadBatcherConcurrentQueries(t *testing.T) {
 					Limit:    10,
 				}
 
-				entries, err := rb.Submit(ctx, query)
+				entries, _, _, err := rb.Submit(ctx, query)
 				cancel()
 
 				if err != nil {
@@ -583,7 +587,7 @@ func TestReadBatcherBatchExecution(t *testing.T) {
 	setupTestData(t, pool)
 	defer cleanupTestData(t, pool)
 
-	rb := NewReadBatcher(pool)
+	rb := NewReadBatcher(pool, 0, 0)
 	defer rb.Close()
 
 	// Submit a single query and verify it completes within the batch wait time
@@ -595,7 +599,7 @@ func TestReadBatcherBatchExecution(t *testing.T) {
 		Limit:    10,
 	}
 
-	entries, err := rb.Submit(ctx, query)
+	entries, _, _, err := rb.Submit(ctx, query)
 	elapsed := time.Since(start)
 
 	if err != nil {
@@ -607,7 +611,7 @@ func TestReadBatcherBatchExecution(t *testing.T) {
 	}
 
 	// Should complete within a reasonable time (batch wait + some overhead)
-	maxWait := time.Duration(readBatcherMaxBatchWaitMs*2) * time.Millisecond
+	maxWait := time.Duration(defaultReadBatchWaitMs*2) * time.Millisecond
 	if elapsed > maxWait {
 		t.Errorf("query took %v, expected less than %v", elapsed, maxWait)
 	}
@@ -624,7 +628,7 @@ func TestReadBatcherContextCancellationDuringWait(t *testing.T) {
 	setupTestTable(t, pool)
 	defer cleanupTestData(t, pool)
 
-	rb := NewReadBatcher(pool)
+	rb := NewReadBatcher(pool, 0, 0)
 	defer rb.Close()
 
 	// Create a context that cancels quickly
@@ -638,7 +642,7 @@ func TestReadBatcherContextCancellationDuringWait(t *testing.T) {
 	}
 
 	// The query might complete or be cancelled depending on timing
-	_, err := rb.Submit(ctx, query)
+	_, _, _, err := rb.Submit(ctx, query)
 	if err != nil && err != context.DeadlineExceeded && err != context.Canceled {
 		// Some error is expected due to cancellation, but database errors should not occur
 		t.Logf("Got expected cancellation-related error: %v", err)
@@ -674,7 +678,7 @@ func BenchmarkReadBatcherSubmit(b *testing.B) {
 			[]byte("benchkey"+string(rune('0'+i%10))), int64(i), int64(100+i))
 	}
 
-	rb := NewReadBatcher(pool)
+	rb := NewReadBatcher(pool, 0, 0)
 	defer rb.Close()
 
 	query := RangeQuery{
@@ -686,7 +690,7 @@ func BenchmarkReadBatcherSubmit(b *testing.B) {
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			_, err := rb.Submit(context.Background(), query)
+			_, _, _, err := rb.Submit(context.Background(), query)
 			if err != nil {
 				b.Errorf("Submit error: %v", err)
 			}

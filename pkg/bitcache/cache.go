@@ -162,8 +162,7 @@ func NewBufferPool(initialSize int) *BufferPool {
 // Get retrieves a buffer from the pool, resetting its length to 0
 func (p *BufferPool) Get() []byte {
 	bp := p.pool.Get().(*[]byte)
-	buf := (*bp)[:0] // Reset length but keep capacity
-	return buf
+	return (*bp)[:0] // Reset length but keep capacity
 }
 
 // Put returns a buffer to the pool

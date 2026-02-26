@@ -1,0 +1,128 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"sync"
+
+	"github.com/Azure/dovetail/pkg/logger"
+	pb "github.com/Azure/dovetail/proto"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// RevisionService implements the gRPC RevisionService for leader instances.
+// It wraps the local RevisionSequencer and exposes it over gRPC so followers
+// can allocate revisions and mark them complete through the leader.
+type RevisionService struct {
+	pb.UnimplementedRevisionServiceServer
+
+	sequencer *RevisionSequencer
+	server    *grpc.Server
+	listener  net.Listener
+
+	mu      sync.RWMutex
+	started bool
+	address string
+}
+
+// NewRevisionService creates a new RevisionService wrapping the given sequencer.
+func NewRevisionService(sequencer *RevisionSequencer) *RevisionService {
+	return &RevisionService{
+		sequencer: sequencer,
+	}
+}
+
+// Start starts the gRPC server on the given address.
+func (s *RevisionService) Start(address string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.started {
+		return fmt.Errorf("revision service already started")
+	}
+
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return fmt.Errorf("failed to listen on %s: %w", address, err)
+	}
+
+	s.listener = listener
+	s.address = listener.Addr().String()
+	s.server = grpc.NewServer()
+	pb.RegisterRevisionServiceServer(s.server, s)
+	s.started = true
+
+	go func() {
+		logger.Info("Starting revision gRPC service", "address", s.address)
+		if err := s.server.Serve(listener); err != nil {
+			logger.Error("Revision gRPC service error", "error", err)
+		}
+	}()
+
+	return nil
+}
+
+// Stop gracefully stops the gRPC server.
+func (s *RevisionService) Stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.started {
+		return
+	}
+
+	if s.server != nil {
+		s.server.GracefulStop()
+	}
+	s.started = false
+	logger.Info("Revision gRPC service stopped")
+}
+
+// Address returns the address the server is listening on.
+func (s *RevisionService) Address() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.address
+}
+
+// AllocateRevisions implements the gRPC AllocateRevisions method.
+// It allocates the requested number of revisions from the local sequencer.
+func (s *RevisionService) AllocateRevisions(ctx context.Context, req *pb.AllocateRevisionsRequest) (*pb.AllocateRevisionsResponse, error) {
+	if req.Count <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "count must be positive")
+	}
+
+	start, _, end, err := s.sequencer.AllocateRevisions(ctx, int(req.Count))
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to allocate revisions: %v", err)
+	}
+
+	return &pb.AllocateRevisionsResponse{
+		Start: start,
+		End:   end,
+	}, nil
+}
+
+// MarkComplete implements the gRPC MarkComplete method.
+// It marks the given revisions as complete in the local sequencer.
+func (s *RevisionService) MarkComplete(ctx context.Context, req *pb.MarkCompleteRequest) (*pb.MarkCompleteResponse, error) {
+	for _, rev := range req.Revisions {
+		s.sequencer.MarkComplete(rev)
+	}
+
+	return &pb.MarkCompleteResponse{
+		Watermark: s.sequencer.GetVisibleRevision(),
+	}, nil
+}
+
+// GetWatermark implements the gRPC GetWatermark method.
+// It returns the current visible revision from the local sequencer.
+func (s *RevisionService) GetWatermark(ctx context.Context, req *pb.GetWatermarkRequest) (*pb.GetWatermarkResponse, error) {
+	return &pb.GetWatermarkResponse{
+		Watermark: s.sequencer.GetVisibleRevision(),
+	}, nil
+}

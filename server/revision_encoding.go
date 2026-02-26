@@ -38,6 +38,32 @@ type RevisionEntry struct {
 	PrevKvLease          int64  // Previous event's lease ID
 }
 
+// revisionEntryPool provides reusable RevisionEntry structs to reduce allocations.
+// Used in Unpack() and UnpackPooled() for temporary RevisionEntry structs.
+var revisionEntryPool = sync.Pool{
+	New: func() interface{} {
+		return &RevisionEntry{}
+	},
+}
+
+// AcquireRevisionEntry gets a RevisionEntry from the pool.
+// Caller must call ReleaseRevisionEntry when done.
+func AcquireRevisionEntry() *RevisionEntry {
+	return revisionEntryPool.Get().(*RevisionEntry)
+}
+
+// ReleaseRevisionEntry returns a RevisionEntry to the pool after clearing references.
+func ReleaseRevisionEntry(re *RevisionEntry) {
+	if re == nil {
+		return
+	}
+	// Clear references for GC
+	re.Key = nil
+	re.Value = nil
+	re.PrevKvValue = nil
+	revisionEntryPool.Put(re)
+}
+
 // PackedRevisionEntry provides zero-copy access to a RevisionEntry stored in a packed binary format.
 // The binary layout places all fixed-size fields first for optimal memory alignment:
 //
@@ -194,7 +220,9 @@ func (p PackedRevisionEntry) Size() int {
 	return len(p)
 }
 
-// Unpack creates a RevisionEntry with copied data from the packed format
+// Unpack creates a RevisionEntry with copied data from the packed format.
+// The returned entry is from a pool. Callers should call ReleaseRevisionEntry()
+// when done to return it to the pool for reuse.
 func (p PackedRevisionEntry) Unpack() (*RevisionEntry, error) {
 	if len(p) < fixedHeaderSize {
 		return nil, errors.New("buffer too small")
@@ -214,20 +242,20 @@ func (p PackedRevisionEntry) Unpack() (*RevisionEntry, error) {
 		return nil, fmt.Errorf("buffer too small for declared lengths: %d < %d", len(p), expectedSize)
 	}
 
-	entry := &RevisionEntry{
-		Revision:             p.Revision(),
-		CreateRevision:       p.CreateRevision(),
-		ModRevision:          p.ModRevision(),
-		Version:              p.Version(),
-		Lease:                p.Lease(),
-		EventID:              p.EventID(),
-		PrevEventID:          p.PrevEventID(),
-		Type:                 p.EventType(),
-		PrevKvCreateRevision: p.PrevKvCreateRevision(),
-		PrevKvModRevision:    p.PrevKvModRevision(),
-		PrevKvVersion:        p.PrevKvVersion(),
-		PrevKvLease:          p.PrevKvLease(),
-	}
+	// Get entry from pool to reduce allocations
+	entry := AcquireRevisionEntry()
+	entry.Revision = p.Revision()
+	entry.CreateRevision = p.CreateRevision()
+	entry.ModRevision = p.ModRevision()
+	entry.Version = p.Version()
+	entry.Lease = p.Lease()
+	entry.EventID = p.EventID()
+	entry.PrevEventID = p.PrevEventID()
+	entry.Type = p.EventType()
+	entry.PrevKvCreateRevision = p.PrevKvCreateRevision()
+	entry.PrevKvModRevision = p.PrevKvModRevision()
+	entry.PrevKvVersion = p.PrevKvVersion()
+	entry.PrevKvLease = p.PrevKvLease()
 
 	// Allocate a single slice for all variable-length data
 	totalVarLen := int(keyLen) + int(valueLen) + int(prevKvValueLen)
@@ -246,6 +274,8 @@ func (p PackedRevisionEntry) Unpack() (*RevisionEntry, error) {
 
 	if prevKvValueLen > 0 {
 		entry.PrevKvValue = varData[offset : offset+int(prevKvValueLen)]
+	} else {
+		entry.PrevKvValue = nil
 	}
 
 	return entry, nil

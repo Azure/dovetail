@@ -1,0 +1,233 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"runtime"
+	"time"
+
+	"github.com/Azure/dovetail/pkg/logger"
+
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
+)
+
+// createHTTPServer creates an HTTP server with version and health endpoints
+func (s *Server) createHTTPServer() *http.Server {
+	mux := http.NewServeMux()
+
+	// Version endpoint - similar to etcd's /version endpoint
+	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		version := map[string]interface{}{
+			"etcdcluster": "3.5.0", // etcd API compatibility version
+			"etcdserver":  "3.5.0", // etcd API compatibility version
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(version); err != nil {
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
+	})
+
+	// Health endpoint
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		health := map[string]interface{}{
+			"health": "true",
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(health); err != nil {
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
+	})
+
+	return &http.Server{
+		Handler: mux,
+	}
+}
+
+func isPrefixRange(key, rangeEnd []byte) bool {
+	if len(rangeEnd) == 0 || bytes.Compare(rangeEnd, key) <= 0 {
+		return false
+	}
+
+	// Compare rangeEnd to key with last byte incremented
+	i := len(key) - 1
+	for i >= 0 {
+		if key[i] < 0xFF {
+			// Check if rangeEnd matches key[:i] + (key[i]+1)
+			if len(rangeEnd) != i+1 {
+				return false
+			}
+			for j := 0; j < i; j++ {
+				if key[j] != rangeEnd[j] {
+					return false
+				}
+			}
+			return rangeEnd[i] == key[i]+1
+		}
+		i--
+	}
+
+	// If all bytes are 0xFF, WithPrefix would result in 0x00 (empty rangeEnd)
+	return len(rangeEnd) == 0
+}
+
+func getCallerInfo(ctx context.Context) (string, string, string) {
+	// Get client address from gRPC peer
+	clientAddr := "unknown"
+	if p, ok := peer.FromContext(ctx); ok {
+		clientAddr = p.Addr.String()
+	}
+
+	// Get user agent from gRPC metadata
+	userAgent := "unknown"
+	if ua := metadata.ValueFromIncomingContext(ctx, "user-agent"); len(ua) > 0 {
+		userAgent = ua[0]
+	}
+
+	// Get function name from runtime
+	pc, _, _, ok := runtime.Caller(1)
+	funcName := "unknown"
+	if ok {
+		funcName = runtime.FuncForPC(pc).Name()
+	}
+
+	return clientAddr, userAgent, funcName
+}
+
+func logRPC(ctx context.Context, msg string, args ...any) func(error) {
+	start := time.Now()
+
+	return func(err error) {
+		shouldLog := logger.IsDebug()
+		isSlow := false
+		duration := time.Since(start)
+
+		if duration > slowOperationThreshold {
+			shouldLog = true
+			isSlow = true
+		}
+		rpcStatus := "SUCCESS"
+		errorMsg := ""
+		if err != nil {
+			rpcStatus = "ERROR"
+			errorMsg = fmt.Sprintf(" error=%v", err)
+			shouldLog = true
+		}
+
+		if shouldLog {
+			// Only extract client info when we're going to log
+			clientAddr, userAgent, _ := getCallerInfo(ctx)
+			args := append(args, "client", clientAddr, "user-agent", userAgent,
+				"duration", duration, "status", rpcStatus, "error", errorMsg)
+			if isSlow {
+				// Sample slow request warnings: log every 100th occurrence
+				// to reduce contention under high load
+				count := slowRequestLogCounter.Add(1)
+				if count%100 == 1 {
+					logger.WarnContext(ctx, msg+" (sampled 1/100)", args...)
+				}
+				return
+			}
+			logger.InfoContext(ctx, msg, args...)
+		}
+	}
+}
+
+func newResponseHeaderRevision(clusterInfo clusterInfo, rev int64) *etcdserverpb.ResponseHeader {
+	return &etcdserverpb.ResponseHeader{
+		ClusterId: clusterInfo.clusterId,
+		MemberId:  clusterInfo.memberId,
+		Revision:  rev,
+		RaftTerm:  clusterInfo.raftTerm,
+	}
+}
+
+// comparisonResultOperator returns the operator string for a comparison result.
+func comparisonResultOperator(result etcdserverpb.Compare_CompareResult) string {
+	switch result {
+	case etcdserverpb.Compare_EQUAL:
+		return "=="
+	case etcdserverpb.Compare_GREATER:
+		return ">"
+	case etcdserverpb.Compare_LESS:
+		return "<"
+	case etcdserverpb.Compare_NOT_EQUAL:
+		return "!="
+	default:
+		return "?"
+	}
+}
+
+// formatCompares returns a string representation of the compare clauses for debugging
+func (s *Server) formatCompares(compares []*etcdserverpb.Compare) string {
+	if len(compares) == 0 {
+		return "[]"
+	}
+
+	var parts []string
+	for _, cmp := range compares {
+		var targetStr string
+		switch cmp.Target {
+		case etcdserverpb.Compare_VERSION:
+			targetStr = "VERSION"
+		case etcdserverpb.Compare_CREATE:
+			targetStr = "CREATE"
+		case etcdserverpb.Compare_MOD:
+			targetStr = "MOD"
+		case etcdserverpb.Compare_VALUE:
+			targetStr = "VALUE"
+		case etcdserverpb.Compare_LEASE:
+			targetStr = "LEASE"
+		default:
+			targetStr = fmt.Sprintf("UNKNOWN(%d)", cmp.Target)
+		}
+
+		parts = append(parts, fmt.Sprintf("key=%q target=%s result=%s",
+			string(cmp.Key), targetStr, comparisonResultOperator(cmp.Result)))
+	}
+
+	return fmt.Sprintf("[%s]", parts)
+}
+
+// formatOperations returns a string representation of the operations for debugging
+func (s *Server) formatOperations(operations []*etcdserverpb.RequestOp) string {
+	if len(operations) == 0 {
+		return "[]"
+	}
+
+	var parts []string
+	for _, op := range operations {
+		switch req := op.Request.(type) {
+		case *etcdserverpb.RequestOp_RequestRange:
+			parts = append(parts, fmt.Sprintf("RANGE(key=%q)", string(req.RequestRange.Key)))
+		case *etcdserverpb.RequestOp_RequestPut:
+			parts = append(parts, fmt.Sprintf("PUT(key=%q)", string(req.RequestPut.Key)))
+		case *etcdserverpb.RequestOp_RequestDeleteRange:
+			parts = append(parts, fmt.Sprintf("DELETE(key=%q)", string(req.RequestDeleteRange.Key)))
+		case *etcdserverpb.RequestOp_RequestTxn:
+			parts = append(parts, "TXN(...)")
+		default:
+			parts = append(parts, "UNKNOWN")
+		}
+	}
+
+	return fmt.Sprintf("[%s]", parts)
+}

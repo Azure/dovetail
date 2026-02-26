@@ -7,18 +7,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-)
+	"github.com/Azure/dovetail/pkg/logger"
 
-// Batching sequencer configuration defaults.
-const (
-	// defaultBatchSize is the number of sequence values to pre-allocate per DB call.
-	defaultBatchSize uint64 = 1000
-	// defaultRefillThreshold triggers background refill when this fraction of
-	// the current range remains (0.2 = refill at 20% remaining).
-	defaultRefillThreshold = 0.2
-	// backgroundRefillTimeout is the context timeout for background range fetches.
-	backgroundRefillTimeout = 5 * time.Second
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // BatchingSequencer implements backend.Sequencer with lock-free range-based pre-allocation.
@@ -72,7 +63,7 @@ type BatchingSequencerConfig struct {
 // DefaultBatchingSequencerConfig returns sensible defaults
 func DefaultBatchingSequencerConfig() BatchingSequencerConfig {
 	return BatchingSequencerConfig{
-		BatchSize: defaultBatchSize,
+		BatchSize: 1000,
 	}
 }
 
@@ -83,7 +74,7 @@ func DefaultBatchingSequencerConfig() BatchingSequencerConfig {
 // with each database call.
 func NewBatchingSequencer(pool *pgxpool.Pool, key []byte, config BatchingSequencerConfig) (*BatchingSequencer, error) {
 	if config.BatchSize == 0 {
-		config.BatchSize = defaultBatchSize
+		config.BatchSize = 1000
 	}
 
 	// Create the underlying sequence using the same naming convention
@@ -96,7 +87,7 @@ func NewBatchingSequencer(pool *pgxpool.Pool, key []byte, config BatchingSequenc
 		pool:            pool,
 		seqName:         seq.seqName,
 		batchSize:       config.BatchSize,
-		refillThreshold: defaultRefillThreshold,
+		refillThreshold: 0.2, // Trigger refill at 20% remaining
 	}
 
 	// Initialize observed with current sequence value
@@ -195,7 +186,7 @@ func (s *BatchingSequencer) maybeStartBackgroundRefill(current, end uint64) {
 func (s *BatchingSequencer) backgroundRefill() {
 	defer s.refillInFlight.Store(false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), backgroundRefillTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	// Must hold refillMu to prevent racing with allocateRangeSync
@@ -359,7 +350,10 @@ func (s *BatchingSequencer) SetCurrent(observedRevision uint64) {
 		_, err := s.pool.Exec(ctx, fmt.Sprintf("SELECT setval('%s', $1, true)", s.seqName), int64(observedRevision))
 		if err != nil {
 			// Log error but don't fail - the next allocation will handle it
-			_ = err
+			logger.Warn("Failed to advance PostgreSQL sequence",
+				"sequence", s.seqName,
+				"observedRevision", observedRevision,
+				"error", err)
 		}
 	}
 }

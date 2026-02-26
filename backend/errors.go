@@ -40,3 +40,30 @@ func IsPartitionError(err error) bool {
 
 	return false
 }
+
+// PartitionErrorDetails contains extracted PostgreSQL error fields for diagnostics.
+type PartitionErrorDetails struct {
+	Message        string
+	Detail         string
+	Hint           string
+	Where          string
+	TableName      string
+	ConstraintName string
+}
+
+// ExtractPartitionErrorDetails extracts details from a PostgreSQL partition error.
+// Returns nil if the error is not a pgconn.PgError.
+func ExtractPartitionErrorDetails(err error) *PartitionErrorDetails {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return nil
+	}
+	return &PartitionErrorDetails{
+		Message:        pgErr.Message,
+		Detail:         pgErr.Detail,
+		Hint:           pgErr.Hint,
+		Where:          pgErr.Where,
+		TableName:      pgErr.TableName,
+		ConstraintName: pgErr.ConstraintName,
+	}
+}

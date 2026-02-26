@@ -1,14 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"math/rand"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,9 +24,11 @@ import (
 
 const (
 	// Command queue configuration
-	commandQueueMaxRetries     = 10   // Maximum number of retries for write conflicts
-	commandQueueMaxBatchSize   = 1000 // Maximum number of commands per batch (larger = better throughput, amortizes Pebble commit overhead)
-	commandQueueMaxBatchWaitMs = 10   // Maximum milliseconds to wait before flushing a batch
+	commandQueueMaxRetries = 10 // Maximum number of retries for write conflicts
+
+	// Default batch configuration (used when Options doesn't specify values)
+	defaultWriteBatchSize   = 1000 // Maximum number of commands per batch (larger = better throughput, amortizes Pebble commit overhead)
+	defaultWriteBatchWaitMs = 10   // Maximum milliseconds to wait before flushing a batch
 
 	// Metrics logging interval
 	commandQueueMetricsIntervalSec = 10
@@ -35,8 +38,240 @@ const (
 // Maps are cleared before returning to pool.
 var batchKeysMapPool = sync.Pool{
 	New: func() interface{} {
-		return make(map[string]struct{}, commandQueueMaxBatchSize)
+		return make(map[string]struct{}, defaultWriteBatchSize)
 	},
+}
+
+// batchCommandsPool provides reusable command slices for BatchGroup.
+// Slices are reset to zero length before returning to pool.
+var batchCommandsPool = sync.Pool{
+	New: func() interface{} {
+		s := make([]*QueuedCommand, 0, defaultWriteBatchSize)
+		return &s
+	},
+}
+
+// prefetchedDataPool provides reusable PrefetchedData structs to reduce allocations.
+// PrefetchedData is allocated per key in prefetch operations (~0.6M/5s at load).
+var prefetchedDataPool = sync.Pool{
+	New: func() interface{} {
+		return &PrefetchedData{}
+	},
+}
+
+// returnPrefetchedData returns a PrefetchedData to the pool after clearing references.
+func returnPrefetchedData(pd *PrefetchedData) {
+	if pd == nil {
+		return
+	}
+	pd.Value = nil // Clear reference for GC
+	prefetchedDataPool.Put(pd)
+}
+
+// commandResultsPool provides reusable CommandResult slices to reduce allocations.
+// CommandResult slices are allocated per batch (~100K/5s at load).
+// Uses a wrapper struct to properly track the slice for pooling.
+var commandResultsPool = sync.Pool{
+	New: func() interface{} {
+		return &commandResultsWrapper{
+			results: make([]CommandResult, 0, defaultWriteBatchSize),
+		}
+	},
+}
+
+// commandResultsWrapper wraps a CommandResult slice for proper pooling.
+type commandResultsWrapper struct {
+	results []CommandResult
+}
+
+// acquireCommandResults gets a CommandResult slice from the pool with the given length.
+// Returns the wrapper and the usable slice.
+func acquireCommandResults(length int) (*commandResultsWrapper, []CommandResult) {
+	w := commandResultsPool.Get().(*commandResultsWrapper)
+	if cap(w.results) < length {
+		// Capacity too small, allocate new slice
+		w.results = make([]CommandResult, length)
+	} else {
+		w.results = w.results[:length]
+	}
+	// Clear the slice elements to avoid holding references
+	for i := range w.results {
+		w.results[i] = CommandResult{}
+	}
+	return w, w.results
+}
+
+// releaseCommandResults returns a CommandResult wrapper to the pool.
+func releaseCommandResults(w *commandResultsWrapper) {
+	if w == nil {
+		return
+	}
+	// Clear references for GC
+	for i := range w.results {
+		w.results[i].Result = nil
+		w.results[i].Error = nil
+	}
+	w.results = w.results[:0]
+	commandResultsPool.Put(w)
+}
+
+// userKeysMapPool provides reusable maps for prefetch userKeys to reduce allocations.
+// Maps are cleared before returning to pool.
+var userKeysMapPool = sync.Pool{
+	New: func() interface{} {
+		return make(map[string][]byte, defaultWriteBatchSize)
+	},
+}
+
+// acquireUserKeysMap gets a userKeys map from the pool.
+func acquireUserKeysMap() map[string][]byte {
+	return userKeysMapPool.Get().(map[string][]byte)
+}
+
+// releaseUserKeysMap returns a userKeys map to the pool after clearing it.
+func releaseUserKeysMap(m map[string][]byte) {
+	if m == nil {
+		return
+	}
+	// Clear the map for reuse
+	for k := range m {
+		delete(m, k)
+	}
+	userKeysMapPool.Put(m)
+}
+
+// keysListWrapper provides reusable [][]byte slices for prefetch keysList to reduce allocations.
+// Using a wrapper struct ensures proper pooling (avoids pointer-to-local-slice issues).
+type keysListWrapper struct {
+	keys [][]byte
+}
+
+// keysListPool provides reusable keysListWrapper structs.
+var keysListPool = sync.Pool{
+	New: func() interface{} {
+		return &keysListWrapper{
+			keys: make([][]byte, 0, defaultWriteBatchSize),
+		}
+	},
+}
+
+// acquireKeysList gets a keysList wrapper from the pool.
+func acquireKeysList(capacity int) *keysListWrapper {
+	w := keysListPool.Get().(*keysListWrapper)
+	if cap(w.keys) < capacity {
+		w.keys = make([][]byte, 0, capacity)
+	} else {
+		w.keys = w.keys[:0]
+	}
+	return w
+}
+
+// releaseKeysList returns a keysList wrapper to the pool.
+func releaseKeysList(w *keysListWrapper) {
+	if w == nil {
+		return
+	}
+	// Clear references for GC
+	for i := range w.keys {
+		w.keys[i] = nil
+	}
+	w.keys = w.keys[:0]
+	keysListPool.Put(w)
+}
+
+// returnPrefetchedDataMap returns all PrefetchedData in a map to the pool.
+func returnPrefetchedDataMap(m map[string]*PrefetchedData) {
+	for _, pd := range m {
+		returnPrefetchedData(pd)
+	}
+}
+
+// putCommandPool provides reusable PutCommand structs to reduce allocations.
+// PutCommand is allocated per Put request (~1.1M/5s at load).
+var putCommandPool = sync.Pool{
+	New: func() interface{} {
+		return &PutCommand{
+			keys: make([][]byte, 1), // Pre-allocate for single key
+		}
+	},
+}
+
+// AcquirePutCommand gets a PutCommand from the pool and initializes it.
+func AcquirePutCommand(server *Server, request *etcdserverpb.PutRequest) *PutCommand {
+	cmd := putCommandPool.Get().(*PutCommand)
+	cmd.server = server
+	cmd.request = request
+	if store, ok := server.store.(*Store); ok {
+		cmd.namespace = store.namespace
+	} else {
+		cmd.namespace = ""
+	}
+	cmd.keys[0] = request.Key
+	return cmd
+}
+
+// ReleasePutCommand returns a PutCommand to the pool after clearing references.
+func ReleasePutCommand(cmd *PutCommand) {
+	if cmd == nil {
+		return
+	}
+	cmd.server = nil
+	cmd.request = nil
+	cmd.keys[0] = nil
+	putCommandPool.Put(cmd)
+}
+
+// fnv64a computes FNV-1a hash inline to avoid allocating a hasher per request.
+// This is used for consistent key-based routing to executors.
+func fnv64a(data []byte) uint64 {
+	const (
+		offset64 = 14695981039346656037 // FNV offset basis
+		prime64  = 1099511628211        // FNV prime
+	)
+	h := uint64(offset64)
+	for _, b := range data {
+		h ^= uint64(b)
+		h *= prime64
+	}
+	return h
+}
+
+// queuedCommandPool provides reusable QueuedCommand structs to reduce allocations.
+// The struct is pooled but the ResultCh channel is allocated fresh each time because
+// channels used across goroutines escape to heap regardless of pooling.
+// This hybrid approach still saves the struct allocation while accepting that
+// channel allocation is unavoidable with channel-based signaling.
+var queuedCommandPool = sync.Pool{
+	New: func() interface{} {
+		return &QueuedCommand{
+			keyStrings: make([]string, 0, 4), // Most commands have 1-2 keys
+		}
+	},
+}
+
+// returnQueuedCommand returns a QueuedCommand to the pool after clearing references.
+// The caller MUST NOT use the command after calling this function.
+func returnQueuedCommand(qc *QueuedCommand) {
+	if qc == nil {
+		return
+	}
+	// Release the underlying Command if it's a pooled PutCommand.
+	// This ensures proper cleanup even when context is cancelled and the caller
+	// returns early from Submit() - the executor is the sole owner responsible
+	// for releasing the command.
+	if pc, ok := qc.Command.(*PutCommand); ok {
+		ReleasePutCommand(pc)
+	}
+	// Clear references to allow GC of the command and context.
+	// Note: We intentionally do NOT nil ResultCh here to avoid a race condition where
+	// the submitter is still reading from the channel when the executor returns the
+	// command to the pool. The channel will be overwritten with a fresh one when the
+	// struct is reused, and GC will clean up the old channel at that point.
+	qc.Command = nil
+	qc.Ctx = nil
+	// Reset keyStrings slice (keep capacity)
+	qc.keyStrings = qc.keyStrings[:0]
+	queuedCommandPool.Put(qc)
 }
 
 // CommandQueueMetrics tracks performance metrics for the command queue pipeline.
@@ -62,14 +297,14 @@ type CommandQueueMetrics struct {
 
 // getCommandQueueNumExecutors returns the number of command queue executors.
 // Configurable via DOVETAIL_WRITE_EXECUTORS environment variable.
-// Default is 8 for balanced parallelism with the connection pool. Set to 1 to serialize writes for debugging.
+// Default is 8 for balanced parallelism with connection pool. Set to 1 to serialize writes for debugging.
 func getCommandQueueNumExecutors() int {
 	if v := os.Getenv("DOVETAIL_WRITE_EXECUTORS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 1 {
 			return n
 		}
 	}
-	return 8 // default - balanced parallelism with connection pool
+	return 8
 }
 
 // Command represents an operation that can be executed within a transaction
@@ -95,13 +330,6 @@ type CommandResult struct {
 	Error  error
 }
 
-// failBatch sends the same error result to all commands in a batch.
-func failBatch(commands []*QueuedCommand, err error) {
-	for _, qc := range commands {
-		qc.ResultCh <- CommandResult{Error: err}
-	}
-}
-
 // QueuedCommand wraps a command with its context and result channel
 type QueuedCommand struct {
 	Ctx      context.Context
@@ -113,6 +341,10 @@ type QueuedCommand struct {
 	keyStrings []string
 	// submitTime tracks when the command was submitted for latency analysis
 	submitTime time.Time
+	// returnOnce ensures the command is returned to the pool exactly once.
+	// This allows the executor to return the command after sending the result,
+	// even if the caller's context was cancelled and they abandoned the wait.
+	returnOnce sync.Once
 }
 
 // CommandQueue manages batching and executing commands using round-robin distribution
@@ -175,14 +407,22 @@ type inFlightBatch struct {
 }
 
 // NewCommandQueue creates a new command queue with round-robin distribution
-func NewCommandQueue(s *Server) *CommandQueue {
+func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue {
 	ctx, cancel := context.WithCancel(context.Background())
+
+	// Use defaults if not specified
+	if maxBatchSize <= 0 {
+		maxBatchSize = defaultWriteBatchSize
+	}
+	if maxBatchWaitMs <= 0 {
+		maxBatchWaitMs = defaultWriteBatchWaitMs
+	}
 
 	cq := &CommandQueue{
 		server:         s,
 		maxRetries:     commandQueueMaxRetries,
-		maxBatchSize:   commandQueueMaxBatchSize,
-		maxBatchWaitMs: commandQueueMaxBatchWaitMs,
+		maxBatchSize:   maxBatchSize,
+		maxBatchWaitMs: maxBatchWaitMs,
 		ctx:            ctx,
 		cancel:         cancel,
 		nextExecutor:   0,
@@ -195,7 +435,7 @@ func NewCommandQueue(s *Server) *CommandQueue {
 		},
 	}
 
-	// With RevisionSequencer, transactions commit independently and visibility
+	// With WatermarkManager, transactions commit independently and visibility
 	// is controlled by the database-backed watermark. No commit ordering needed.
 
 	// Create independent executors
@@ -209,21 +449,23 @@ func NewCommandQueue(s *Server) *CommandQueue {
 		"maxBatchWaitMs", cq.maxBatchWaitMs)
 
 	// Limit concurrent in-flight batches per executor to prevent connection pool exhaustion.
-	// With 8 executors and 5 in-flight batches each, max concurrent batches = 40,
+	// With 8 executors and 30 in-flight batches each, max concurrent batches = 240,
 	// which aligns with the ~300 write connections in the pool.
 	const maxInFlightBatchesPerExecutor = 5
 
 	for i := 0; i < numExecutors; i++ {
+		cmdSlicePtr := batchCommandsPool.Get().(*[]*QueuedCommand)
 		executor := &Executor{
 			id:          i,
 			queue:       cq,
 			inputCh:     make(chan *QueuedCommand, cq.maxBatchSize), // Large buffer to avoid blocking
 			ctx:         ctx,
 			inFlightSem: make(chan struct{}, maxInFlightBatchesPerExecutor),
-			activeKeys:  make(map[string]*inFlightBatch, commandQueueMaxBatchSize*maxInFlightBatchesPerExecutor),
+			activeKeys:  make(map[string]*inFlightBatch, cq.maxBatchSize*maxInFlightBatchesPerExecutor),
 			batch: &BatchGroup{
-				commands: make([]*QueuedCommand, 0, cq.maxBatchSize),
-				keys:     batchKeysMapPool.Get().(map[string]struct{}),
+				commands:    (*cmdSlicePtr)[:0], // Reset length, keep capacity
+				commandsPtr: cmdSlicePtr,        // Track original pointer for pool return
+				keys:        batchKeysMapPool.Get().(map[string]struct{}),
 			},
 		}
 
@@ -273,35 +515,33 @@ func (cq *CommandQueue) Close() {
 
 // Submit queues a command for execution and waits for the result
 func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (interface{}, error) {
-	resultCh := make(chan CommandResult, 1)
+	if len(cq.executors) == 0 {
+		return nil, errors.New("no executors available")
+	}
+
+	// Get pooled QueuedCommand to reduce allocations
+	queuedCmd := queuedCommandPool.Get().(*QueuedCommand)
+	queuedCmd.ResultCh = make(chan CommandResult, 1) // Fresh channel each time (channels escape to heap anyway)
+	queuedCmd.Ctx = ctx
+	queuedCmd.Command = cmd
+	queuedCmd.submitTime = time.Now()
+	queuedCmd.returnOnce = sync.Once{} // Reset for reuse from pool
 
 	// Get keys and pre-convert to strings once to avoid repeated allocations
 	// in batch conflict detection (canAddToBatchLocked, addToBatchLocked)
+	// Reuse the pre-allocated keyStrings slice from the pool
 	cmdKeys := cmd.Keys()
-	keyStrings := make([]string, len(cmdKeys))
-	for i, k := range cmdKeys {
-		keyStrings[i] = string(k)
-	}
-
-	queuedCmd := &QueuedCommand{
-		Ctx:        ctx,
-		Command:    cmd,
-		ResultCh:   resultCh,
-		keyStrings: keyStrings,
-		submitTime: time.Now(),
-	}
-
-	if len(cq.executors) == 0 {
-		return nil, errors.New("no executors available")
+	queuedCmd.keyStrings = queuedCmd.keyStrings[:0] // Reset length, keep capacity
+	for _, k := range cmdKeys {
+		queuedCmd.keyStrings = append(queuedCmd.keyStrings, string(k))
 	}
 
 	// Route writes to executors based on key hash to ensure same-key writes
 	// go to the same executor for proper serialization
 	var executorIdx uint64
 	if len(cmdKeys) > 0 {
-		h := fnv.New64a()
-		h.Write(cmdKeys[0])
-		executorIdx = h.Sum64() % uint64(len(cq.executors))
+		// Use inline FNV-1a hash to avoid allocating a hasher per request
+		executorIdx = fnv64a(cmdKeys[0]) % uint64(len(cq.executors))
 	} else {
 		// Fallback to random for commands without keys
 		executorIdx = uint64(rand.Intn(len(cq.executors)))
@@ -313,18 +553,25 @@ func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (interface{}, e
 	case cq.executors[executorIdx].inputCh <- queuedCmd:
 		// Command queued successfully
 	case <-ctx.Done():
+		returnQueuedCommand(queuedCmd)
 		return nil, ctx.Err()
 	case <-cq.ctx.Done():
+		returnQueuedCommand(queuedCmd)
 		return nil, errors.New("command queue closed")
 	}
 
 	// Wait for result
+	// Note: The executor always returns commands to the pool after sending the result,
+	// using returnOnce to ensure single return even if context is cancelled.
 	select {
-	case result := <-resultCh:
+	case result := <-queuedCmd.ResultCh:
+		// Executor will return to pool (or already has via returnOnce)
 		return result.Result, result.Error
 	case <-ctx.Done():
+		// Context cancelled while waiting - executor will return to pool after processing
 		return nil, ctx.Err()
 	case <-cq.ctx.Done():
+		// Command queue closing - executor will return to pool after processing
 		return nil, errors.New("command queue closed")
 	}
 }
@@ -465,10 +712,12 @@ func (e *Executor) executeBatch() {
 	e.batchMu.Lock()
 	batchToExecute := e.batch
 	// Create new batch for next commands - this is immediately available for accumulation
-	// Use pooled map to reduce allocations
+	// Use pooled slice and map to reduce allocations
+	cmdSlicePtr := batchCommandsPool.Get().(*[]*QueuedCommand)
 	e.batch = &BatchGroup{
-		commands: make([]*QueuedCommand, 0, e.queue.maxBatchSize),
-		keys:     batchKeysMapPool.Get().(map[string]struct{}),
+		commands:    (*cmdSlicePtr)[:0], // Reset length, keep capacity
+		commandsPtr: cmdSlicePtr,        // Track original pointer for pool return
+		keys:        batchKeysMapPool.Get().(map[string]struct{}),
 	}
 	e.batchMu.Unlock()
 
@@ -495,11 +744,24 @@ func (e *Executor) executeBatch() {
 		case e.inFlightSem <- struct{}{}:
 			// Acquired slot after waiting
 		case <-e.ctx.Done():
-			// Shutting down - fail all commands in batch
-			failBatch(batchToExecute.commands, errors.New("command queue closed"))
-			// Return the keys map to pool
+			// Shutting down - fail all commands in batch and return to pool
+			for i, qc := range batchToExecute.commands {
+				qc.ResultCh <- CommandResult{Error: errors.New("command queue closed")}
+				// Return to pool - must be outside Do callback to avoid mutex corruption
+				var shouldReturn bool
+				qc.returnOnce.Do(func() {
+					shouldReturn = true
+				})
+				if shouldReturn {
+					returnQueuedCommand(qc)
+				}
+				batchToExecute.commands[i] = nil // Clear for GC
+			}
+			// Return the keys map and commands slice to pool
 			clearStringMap(batchToExecute.keys)
 			batchKeysMapPool.Put(batchToExecute.keys)
+			*batchToExecute.commandsPtr = (*batchToExecute.commandsPtr)[:0]
+			batchCommandsPool.Put(batchToExecute.commandsPtr)
 			return
 		}
 	}
@@ -517,22 +779,21 @@ func (e *Executor) executeBatch() {
 
 	// Find batches we need to wait for using per-key tracking (O(M) vs O(N×M))
 	// For each key in this batch, check if another batch currently owns it
+	// Combined loop builds waitFor directly while tracking seen batches for deduplication
 	e.activeKeysMu.Lock()
-	waitSet := make(map[*inFlightBatch]struct{})
+	seen := make(map[*inFlightBatch]struct{}, 4) // Pre-size for common case: few dependencies
+	var waitFor []chan struct{}
 	for key := range batchToExecute.keys {
 		if owner, exists := e.activeKeys[key]; exists {
-			waitSet[owner] = struct{}{}
+			if _, already := seen[owner]; !already {
+				seen[owner] = struct{}{}
+				waitFor = append(waitFor, owner.done)
+			}
 		}
 		// Register this batch as the new owner of the key
 		e.activeKeys[key] = thisBatch
 	}
 	e.activeKeysMu.Unlock()
-
-	// Collect unique done channels from the waitSet
-	var waitFor []chan struct{}
-	for batch := range waitSet {
-		waitFor = append(waitFor, batch.done)
-	}
 
 	// Track key overlap waits
 	if len(waitFor) > 0 {
@@ -573,10 +834,17 @@ func (e *Executor) executeBatch() {
 			e.activeKeysMu.Unlock()
 			close(thisBatch.done)
 
-			// Return the keys map to pool after batch is done
+			// Return the keys map and commands slice to pool after batch is done
 			// Clear the map before returning to avoid memory leaks
 			clearStringMap(batchToExecute.keys)
 			batchKeysMapPool.Put(batchToExecute.keys)
+			// Return commands slice to pool using the ORIGINAL pointer
+			// (creating a new slice header and returning &newSlice would corrupt the pool)
+			for i := range batchToExecute.commands {
+				batchToExecute.commands[i] = nil
+			}
+			*batchToExecute.commandsPtr = (*batchToExecute.commandsPtr)[:0]
+			batchCommandsPool.Put(batchToExecute.commandsPtr)
 		}()
 
 		e.queue.executeBatchGroup(batchToExecute)
@@ -585,9 +853,7 @@ func (e *Executor) executeBatch() {
 
 // clearStringMap clears all entries from a map[string]struct{}
 func clearStringMap(m map[string]struct{}) {
-	for k := range m {
-		delete(m, k)
-	}
+	clear(m)
 }
 
 // waitForInFlight waits for all in-flight batches to complete
@@ -608,8 +874,115 @@ func (e *Executor) waitForInFlight() {
 
 // BatchGroup represents a group of non-conflicting commands
 type BatchGroup struct {
-	commands []*QueuedCommand
-	keys     map[string]struct{}
+	commands    []*QueuedCommand
+	commandsPtr *[]*QueuedCommand // Original pool pointer for proper return
+	keys        map[string]struct{}
+}
+
+// broadcastError sends the same error to all commands in a batch and returns them to the pool.
+func broadcastError(batch *BatchGroup, err error) {
+	for _, qc := range batch.commands {
+		qc.ResultCh <- CommandResult{Error: err}
+		// Return to pool after sending result (uses Once to handle context cancellation races).
+		// IMPORTANT: returnQueuedCommand must be called OUTSIDE the Do callback, not inside it.
+		// If called inside, the struct goes back to pool while Do's mutex is still held.
+		// Another goroutine can get it, reset returnOnce, and corrupt the mutex state.
+		var shouldReturn bool
+		qc.returnOnce.Do(func() {
+			shouldReturn = true
+		})
+		if shouldReturn {
+			returnQueuedCommand(qc)
+		}
+	}
+}
+
+// broadcastResults sends successful results to all commands in a batch and returns them to the pool.
+func broadcastResults(batch *BatchGroup, results []CommandResult) {
+	for i, qc := range batch.commands {
+		qc.ResultCh <- results[i]
+		// Return to pool after sending result (uses Once to handle context cancellation races).
+		// IMPORTANT: returnQueuedCommand must be called OUTSIDE the Do callback, not inside it.
+		// If called inside, the struct goes back to pool while Do's mutex is still held.
+		// Another goroutine can get it, reset returnOnce, and corrupt the mutex state.
+		var shouldReturn bool
+		qc.returnOnce.Do(func() {
+			shouldReturn = true
+		})
+		if shouldReturn {
+			returnQueuedCommand(qc)
+		}
+	}
+}
+
+// markRevisionsComplete marks allocated revisions as complete via the RevisionClient.
+// Used in defer and retry cleanup to advance the watermark.
+// Uses a background context since this may be called in cleanup paths where the
+// original context is already cancelled.
+func markRevisionsComplete(client RevisionClient, revisions []int64) {
+	if client == nil || len(revisions) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := client.MarkComplete(ctx, revisions); err != nil {
+		logger.Warn("Failed to mark revisions complete", "revisions", len(revisions), "error", err)
+	}
+}
+
+// cacheEventEntries collects and writes event cache entries after successful commit.
+func (cq *CommandQueue) cacheEventEntries(store *Store, txn *Transaction, prefetchCacheWrites []CacheEntry) {
+	if !store.IsCacheOpen() {
+		return
+	}
+
+	// Collect event_id cache entries queued by Transaction.Commit()
+	eventEntries := make([]struct {
+		Key   int64
+		Value []byte
+	}, 0, len(txn.pendingCacheWrites)+len(prefetchCacheWrites))
+
+	// Add event_id cache entries queued by Transaction.Commit()
+	// These were previously written synchronously, causing lock contention
+	for _, entry := range txn.pendingCacheWrites {
+		eventEntries = append(eventEntries, struct {
+			Key   int64
+			Value []byte
+		}{
+			Key:   entry.Key,   // event ID
+			Value: entry.Value, // Already serialized in Transaction.Commit
+		})
+	}
+
+	// Add prefetch cache entries (event_id -> serialized event)
+	// These were previously written synchronously in prefetchKeysFromEvents
+	for _, entry := range prefetchCacheWrites {
+		eventEntries = append(eventEntries, struct {
+			Key   int64
+			Value []byte
+		}{
+			Key:   entry.Key,   // event ID
+			Value: entry.Value, // Already serialized in prefetchKeysFromEvents
+		})
+	}
+
+	// Write to cache synchronously to ensure cache hits on subsequent batches
+	if len(eventEntries) > 0 {
+		if err := store.BatchSetInCache(eventEntries); err != nil {
+			logger.Warn("Failed to cache events",
+				"count", len(eventEntries),
+				"error", err)
+		} else {
+			logger.Debug("Cached events",
+				"txnEntries", len(txn.pendingCacheWrites),
+				"prefetchEntries", len(prefetchCacheWrites),
+				"totalEntries", len(eventEntries))
+		}
+		// MemCache is configured to copy values on Set, so we can safely return buffers to the pool.
+		for _, entry := range eventEntries {
+			returnSerializeBuffer(entry.Value)
+		}
+	}
 }
 
 // executeBatchGroup executes a group of non-conflicting commands in a single backend transaction
@@ -621,18 +994,27 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 
 	// Check for shutdown (context may already be cancelled)
 	if ctx.Err() != nil {
-		failBatch(batch.commands, errors.New("command queue closed"))
+		broadcastError(batch, errors.New("command queue closed"))
 		return
 	}
 
 	store := cq.server.store.(*Store)
-	sequencer := store.revisionSequencer
+	revisionClient := store.revisionClient
 
 	// Track allocated revisions and whether commit succeeded.
 	// Single defer handles ALL cleanup: marks revisions complete, then notifies.
 	// This ensures correct ordering: watermark advances BEFORE watchers are notified.
-	var allocatedRevisions []int64
+	// Pre-allocate once outside the retry loop and reuse by resetting to [:0] on retries.
+	allocatedRevisions := make([]int64, 0, len(batch.commands))
 	var committed bool
+
+	// Cache prefetch results across retries to avoid redundant work.
+	// Prefetch data is read-only metadata (version, create_revision, etc.) that
+	// doesn't change during retries, so we can safely reuse it.
+	// Declared before defer so the closure can capture it.
+	var prefetched map[string]*PrefetchedData
+	var prefetchCacheWrites []CacheEntry
+	var prefetchDone bool
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -640,180 +1022,137 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 		}
 
 		// Mark each allocated revision complete individually (advances watermark)
-		if sequencer != nil {
-			for _, rev := range allocatedRevisions {
-				sequencer.MarkComplete(rev)
-			}
-		}
+		markRevisionsComplete(revisionClient, allocatedRevisions)
 
 		// Notify AFTER watermark advances, only on success
 		if committed && store.notifyCommitFn != nil {
 			store.notifyCommitFn()
 		}
+
+		// Return prefetched data to pool
+		returnPrefetchedDataMap(prefetched)
 	}()
 
-	// Cache prefetch results across retries to avoid redundant work.
-	// Prefetch data is read-only metadata (version, create_revision, etc.) that
-	// doesn't change during retries, so we can safely reuse it.
-	var prefetched map[string]*PrefetchedData
-	var prefetchCacheWrites []CacheEntry
-	var prefetchDone bool
+	// Variables hoisted outside loop for use in success path
+	var txn *Transaction
+	var resultsWrapper *commandResultsWrapper
+	var results []CommandResult
+	var commitSucceeded bool
 
-	var retries int
-
-RETRY:
-	if retries >= cq.maxRetries {
-		// Send error to all commands in batch
-		failBatch(batch.commands, rpctypes.ErrTooManyRequests)
-		return // defer marks allocated revisions complete
-	}
-
-	// Mark previous retry's revisions as complete before allocating new ones.
-	// This advances the watermark for revisions that will never be committed.
-	if retries > 0 && sequencer != nil {
-		for _, rev := range allocatedRevisions {
-			sequencer.MarkComplete(rev)
+	// Retry loop for handling retriable errors (e.g., serialization conflicts)
+	for retries := 0; retries < cq.maxRetries; retries++ {
+		// Mark previous retry's revisions as complete before allocating new ones.
+		// This advances the watermark for revisions that will never be committed.
+		if retries > 0 {
+			markRevisionsComplete(revisionClient, allocatedRevisions)
+			// Release previous results wrapper before acquiring new one
+			releaseCommandResults(resultsWrapper)
 		}
-	}
-	allocatedRevisions = make([]int64, 0, len(batch.commands))
+		// Reset slice to reuse capacity (allocated once before loop)
+		allocatedRevisions = allocatedRevisions[:0]
 
-	// Create transaction without pre-allocated revisions.
-	// Revisions are allocated per-command during execution.
-	txn, err := store.BeginWithRevision(ctx, 0) // revision 0 = placeholder, will be set per-command
-	if err != nil {
-		failBatch(batch.commands, err)
-		return // defer marks allocated revisions complete
-	}
-
-	// Prime the transaction cache with a batch get of all keys
-	// This reduces N individual Get queries to 1 BatchGet query
-	// Also pre-computes version data to eliminate per-command GetLatest() calls
-	// Only do this once - reuse cached results on retries
-	if !prefetchDone {
-		prefetched, prefetchCacheWrites, err = cq.prefetchKeysIntoCache(ctx, store, txn, batch)
+		// Create transaction without pre-allocated revisions.
+		// Revisions are allocated per-command during execution.
+		var err error
+		txn, err = store.BeginWithRevision(ctx, 0) // revision 0 = placeholder, will be set per-command
 		if err != nil {
-			// Rollback and send error to all commands in batch
-			txn.Rollback(ctx)
-			failBatch(batch.commands, err)
+			broadcastError(batch, err)
 			return // defer marks allocated revisions complete
 		}
-		prefetchDone = true
-	}
 
-	// Store prefetched data in the transaction for commands to use
-	txn.prefetchedData = prefetched
-
-	logger.Debug("executing batch group",
-		"commands", len(batch.commands),
-		"prefetched_keys", len(prefetched),
-		"retry", retries)
-
-	// Execute all commands in the batch using the SAME transaction.
-	// Allocate single revision for each command as we execute.
-	results := make([]CommandResult, len(batch.commands))
-	var executeErr error
-
-	for i, qc := range batch.commands {
-		// Allocate single revision for this command
-		revision, _, err := store.NextRevision()
-		if err != nil {
-			executeErr = err
-			break
+		// Prime the transaction cache with a batch get of all keys
+		// This reduces N individual Get queries to 1 BatchGet query
+		// Also pre-computes version data to eliminate per-command GetLatest() calls
+		// Only do this once - reuse cached results on retries
+		if !prefetchDone {
+			prefetched, prefetchCacheWrites, err = cq.prefetchKeysIntoCache(ctx, store, txn, batch)
+			if err != nil {
+				// Rollback and send error to all commands in batch
+				txn.Rollback(ctx)
+				broadcastError(batch, err)
+				return // defer marks allocated revisions complete
+			}
+			prefetchDone = true
 		}
-		allocatedRevisions = append(allocatedRevisions, revision)
 
-		txn.SetRevision(revision)
-		result, err := qc.Command.Execute(qc.Ctx, txn, revision)
-		if err != nil {
-			executeErr = err
-			break
+		// Store prefetched data in the transaction for commands to use
+		txn.prefetchedData = prefetched
+
+		logger.Debug("executing batch group",
+			"commands", len(batch.commands),
+			"prefetched_keys", len(prefetched),
+			"retry", retries)
+
+		// Execute all commands in the batch using the SAME transaction.
+		// Allocate single revision for each command as we execute.
+		// Use pool to reduce allocations (wrapper tracks slice for proper return to pool)
+		resultsWrapper, results = acquireCommandResults(len(batch.commands))
+		var executeErr error
+
+		for i, qc := range batch.commands {
+			// Allocate single revision for this command via RevisionClient
+			revision, _, err := revisionClient.AllocateRevisions(ctx, 1)
+			if err != nil {
+				executeErr = err
+				break
+			}
+			allocatedRevisions = append(allocatedRevisions, revision)
+
+			txn.SetRevision(revision)
+			result, err := qc.Command.Execute(qc.Ctx, txn, revision)
+			if err != nil {
+				executeErr = err
+				break
+			}
+			results[i] = CommandResult{Result: result}
 		}
-		results[i] = CommandResult{Result: result}
-	}
 
-	if executeErr != nil {
-		// Rollback and send error to all commands in batch
-		txn.Rollback(ctx)
-		failBatch(batch.commands, executeErr)
-		return // defer marks allocated revisions complete
-	}
-
-	// Commit the transaction (which commits the backend transaction)
-	if err := txn.Commit(ctx); err != nil {
-		if backend.IsRetriableError(err) {
-			// Rollback the old transaction before retrying.
+		if executeErr != nil {
+			// Rollback and send error to all commands in batch
 			txn.Rollback(ctx)
-			retries++
-			logger.Debug("command batch write conflict, retrying",
-				"num_commands", len(batch.commands),
-				"retry", retries, "revision", txn.Revision(),
-			)
-			goto RETRY
+			broadcastError(batch, executeErr)
+			return // defer marks allocated revisions complete
 		}
 
-		// Rollback for non-retriable errors.
-		txn.Rollback(ctx)
+		// Commit the transaction (which commits the backend transaction)
+		if err := txn.Commit(ctx); err != nil {
+			if backend.IsRetriableError(err) {
+				// Rollback the old transaction before retrying.
+				txn.Rollback(ctx)
+				logger.Debug("command batch write conflict, retrying",
+					"num_commands", len(batch.commands),
+					"retry", retries+1, "revision", txn.Revision(),
+				)
+				continue // retry with next iteration
+			}
 
-		// Send error to all commands in batch
-		failBatch(batch.commands, err)
+			// Rollback for non-retriable errors.
+			txn.Rollback(ctx)
+			broadcastError(batch, err)
+			return // defer marks allocated revisions complete
+		}
+
+		// Commit succeeded - exit retry loop
+		commitSucceeded = true
+		break
+	}
+
+	// Check if we exhausted all retries without success
+	if !commitSucceeded {
+		broadcastError(batch, rpctypes.ErrTooManyRequests)
 		return // defer marks allocated revisions complete
 	}
+
+	// --- Success path ---
 
 	// Send results to each command
-	for i, qc := range batch.commands {
-		qc.ResultCh <- results[i]
-	}
+	broadcastResults(batch, results)
 
-	// After successful commit, collect event_id cache entries and send to cache worker
-	if store.bitcache != nil {
-		// Collect event_id cache entries queued by Transaction.Commit()
-		eventEntries := make([]struct {
-			Key   int64
-			Value []byte
-		}, 0, len(txn.pendingCacheWrites)+len(prefetchCacheWrites))
+	// Return results slice to pool now that we're done with it
+	releaseCommandResults(resultsWrapper)
 
-		// Add event_id cache entries queued by Transaction.Commit()
-		// These were previously written synchronously, causing lock contention
-		for _, entry := range txn.pendingCacheWrites {
-			eventEntries = append(eventEntries, struct {
-				Key   int64
-				Value []byte
-			}{
-				Key:   entry.Key,   // event ID
-				Value: entry.Value, // Already serialized in Transaction.Commit
-			})
-		}
-
-		// Add prefetch cache entries (event_id -> serialized event)
-		// These were previously written synchronously in prefetchKeysFromEvents
-		for _, entry := range prefetchCacheWrites {
-			eventEntries = append(eventEntries, struct {
-				Key   int64
-				Value []byte
-			}{
-				Key:   entry.Key,   // event ID
-				Value: entry.Value, // Already serialized in prefetchKeysFromEvents
-			})
-		}
-
-		// Write to cache synchronously to ensure cache hits on subsequent batches
-		if len(eventEntries) > 0 {
-			if err := store.bitcache.BatchSet(eventEntries); err != nil {
-				logger.Warn("Failed to cache events",
-					"count", len(eventEntries),
-					"error", err)
-			} else {
-				logger.Debug("Cached events",
-					"txnEntries", len(txn.pendingCacheWrites),
-					"prefetchEntries", len(prefetchCacheWrites),
-					"totalEntries", len(eventEntries))
-			}
-			// MemCache is configured to copy values on Set, so we can safely return buffers to the pool.
-			for _, entry := range eventEntries {
-				returnSerializeBuffer(entry.Value)
-			}
-		}
-	}
+	// After successful commit, collect event_id cache entries and write to cache
+	cq.cacheEventEntries(store, txn, prefetchCacheWrites)
 
 	// Determine max revision for logging
 	var maxRevision int64
@@ -848,8 +1187,10 @@ type PrefetchedData struct {
 // Returns: prefetched data, pending cache writes, error
 func (cq *CommandQueue) prefetchKeysIntoCache(ctx context.Context, store *Store, txn *Transaction, batch *BatchGroup) (map[string]*PrefetchedData, []CacheEntry, error) {
 	// Collect all unique user keys from the batch and check if any command needs PrevKv
-	// Pre-allocate with estimated capacity based on command count (typically 1 key per command)
-	userKeys := make(map[string][]byte, len(batch.commands))
+	// Use pooled map to reduce allocations
+	userKeys := acquireUserKeysMap()
+	defer releaseUserKeysMap(userKeys)
+
 	needsPrevKv := false
 	for _, qc := range batch.commands {
 		// Check if this command needs PrevKv (requires value data)
@@ -878,11 +1219,13 @@ func (cq *CommandQueue) prefetchKeysIntoCache(ctx context.Context, store *Store,
 		return make(map[string]*PrefetchedData), nil, nil
 	}
 
-	// Convert userKeys map to slice for batch query
-	keysList := make([][]byte, 0, len(userKeys))
+	// Convert userKeys map to slice for batch query (use pooled slice)
+	keysListWrapper := acquireKeysList(len(userKeys))
+	defer releaseKeysList(keysListWrapper)
 	for _, key := range userKeys {
-		keysList = append(keysList, key)
+		keysListWrapper.keys = append(keysListWrapper.keys, key)
 	}
+	keysList := keysListWrapper.keys
 
 	// Fast path: If no commands need PrevKv, use metadata-only query (no value transfer)
 	if !needsPrevKv {
@@ -910,21 +1253,21 @@ func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Tx
 		return nil, nil, err
 	}
 
-	// Convert metadata to PrefetchedData
+	// Convert metadata to PrefetchedData (using pool to reduce allocations)
 	prefetched := make(map[string]*PrefetchedData, len(metadata))
 	for keyStr, meta := range metadata {
 		// Skip tombstones (deleted keys)
 		if meta.EventType == backend.EventTypeDelete {
 			continue
 		}
-		prefetched[keyStr] = &PrefetchedData{
-			Version:        meta.Version,
-			CreateRevision: meta.CreateRevision,
-			ModRevision:    meta.ModRevision,
-			Lease:          meta.LeaseID,
-			EventID:        meta.EventID,
-			Value:          nil, // No value in metadata-only path
-		}
+		pd := prefetchedDataPool.Get().(*PrefetchedData)
+		pd.Version = meta.Version
+		pd.CreateRevision = meta.CreateRevision
+		pd.ModRevision = meta.ModRevision
+		pd.Lease = meta.LeaseID
+		pd.EventID = meta.EventID
+		pd.Value = nil // No value in metadata-only path
+		prefetched[keyStr] = pd
 	}
 
 	// Add "not found" markers for keys that weren't found (new keys)
@@ -932,10 +1275,14 @@ func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Tx
 	for keyStr := range userKeys {
 		if _, found := prefetched[keyStr]; !found {
 			// Mark as "not found" - Version=0, CreateRevision=0 means new key
-			prefetched[keyStr] = &PrefetchedData{
-				Version:        0,
-				CreateRevision: 0,
-			}
+			pd := prefetchedDataPool.Get().(*PrefetchedData)
+			pd.Version = 0
+			pd.CreateRevision = 0
+			pd.ModRevision = 0
+			pd.Lease = 0
+			pd.EventID = 0
+			pd.Value = nil
+			prefetched[keyStr] = pd
 		}
 	}
 
@@ -946,6 +1293,13 @@ func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Tx
 // serializeEventHeaderSize is the fixed header size for serialized events
 const serializeEventHeaderSize = 8 + 8 + 2 + 8 + 8 + 8 + 8 + 4 + 4 // 54 bytes
 
+// serializeBuffer wraps a byte slice for proper pooling.
+// Using a wrapper struct avoids the heap escape that occurs when returning *[]byte
+// (pointer to local slice variable).
+type serializeBuffer struct {
+	data []byte
+}
+
 // serializeEventPool provides reusable buffers for event serialization.
 // MemCache is configured to copy values on Set, so we can safely return buffers to the pool.
 var serializeEventPool = sync.Pool{
@@ -954,8 +1308,9 @@ var serializeEventPool = sync.Pool{
 		// Profile data shows many events exceed the previous 374 byte capacity,
 		// causing new buffer allocations. 1024 covers most events while keeping
 		// memory overhead reasonable.
-		buf := make([]byte, 0, 1024)
-		return &buf
+		return &serializeBuffer{
+			data: make([]byte, 0, 1024),
+		}
 	},
 }
 
@@ -982,20 +1337,25 @@ func returnBackendEvent(e *backend.Event) {
 // serializeEvent converts a backend.Event to a byte slice for caching.
 // Format: [EventID:8][Revision:8][EventType:2][LeaseID:8][CreateRev:8][ModRev:8][Version:8][KeyLen:4][Key:...][ValueLen:4][Value:...]
 // The returned buffer is from a pool and will be reused after SetInCache copies it.
+// Caller must call returnSerializeBuffer after the data has been copied.
 func serializeEvent(e *backend.Event) []byte {
 	keyLen := len(e.Key)
 	valueLen := len(e.Value)
 	totalLen := serializeEventHeaderSize + keyLen + valueLen
 
-	// Get buffer from pool and resize
-	bufPtr := serializeEventPool.Get().(*[]byte)
-	buf := *bufPtr
+	// Get buffer from pool via wrapper struct (avoids heap escape from *[]byte)
+	sb := serializeEventPool.Get().(*serializeBuffer)
+	buf := sb.data
 	if cap(buf) < totalLen {
 		// Need larger buffer - allocate new one
 		buf = make([]byte, totalLen)
 	} else {
 		buf = buf[:totalLen]
 	}
+	// Wrapper is discarded here. The buffer is returned to caller, who will
+	// call returnSerializeBuffer to create a new wrapper and return to pool.
+	// This design handles buffer resizing correctly - the wrapper is just a
+	// carrier to get/put buffers from the pool without *[]byte heap escape.
 
 	var offset int
 	binary.BigEndian.PutUint64(buf[offset:], uint64(e.EventID))
@@ -1025,10 +1385,13 @@ func serializeEvent(e *backend.Event) []byte {
 
 // returnSerializeBuffer returns a serialization buffer to the pool.
 // Call this after the data has been copied (e.g., after SetInCache).
+// Note: serializeEvent already returns the wrapper to the pool after use,
+// so this function creates a new wrapper for the buffer. This is safe because
+// MemCache copies values on Set, so the original wrapper is no longer needed.
 func returnSerializeBuffer(buf []byte) {
 	if cap(buf) <= 8192 { // Don't pool very large buffers (threshold increased from 4KB to 8KB)
-		b := buf[:0]
-		serializeEventPool.Put(&b)
+		sb := &serializeBuffer{data: buf[:0]}
+		serializeEventPool.Put(sb)
 	}
 }
 
@@ -1119,11 +1482,15 @@ func (cq *CommandQueue) prefetchKeysFromEvents(ctx context.Context, txn backend.
 	eventIDToKey := make(map[int64]string, len(keyToEventID)) // To map results back to keys
 
 	// Collect all event IDs for batch lookup
-	eventIDs := make([]int64, 0, len(keyToEventID))
-	keyStrings := make([]string, 0, len(keyToEventID))
+	// Pre-allocate with exact size to avoid append reallocation
+	n := len(keyToEventID)
+	eventIDs := make([]int64, n)
+	keyStrings := make([]string, n)
+	i := 0
 	for keyStr, eventID := range keyToEventID {
-		eventIDs = append(eventIDs, eventID)
-		keyStrings = append(keyStrings, keyStr)
+		eventIDs[i] = eventID
+		keyStrings[i] = keyStr
+		i++
 	}
 
 	// Single batch cache lookup instead of individual Get() calls
@@ -1157,8 +1524,8 @@ func (cq *CommandQueue) prefetchKeysFromEvents(ctx context.Context, txn backend.
 			return nil, nil, err
 		}
 
-		// Pre-allocate pending cache writes if we have a bitcache
-		if store.bitcache != nil {
+		// Pre-allocate pending cache writes if we have a cache
+		if store.IsCacheOpen() {
 			pendingCacheWrites = make([]CacheEntry, 0, len(fetchedEvents))
 		}
 
@@ -1168,7 +1535,7 @@ func (cq *CommandQueue) prefetchKeysFromEvents(ctx context.Context, txn backend.
 			events[keyStr] = event
 
 			// Queue for async caching (instead of sync SetInCache)
-			if store.bitcache != nil {
+			if store.IsCacheOpen() {
 				pendingCacheWrites = append(pendingCacheWrites, CacheEntry{
 					Key:   eventID,
 					Value: serializeEvent(event),
@@ -1177,21 +1544,27 @@ func (cq *CommandQueue) prefetchKeysFromEvents(ctx context.Context, txn backend.
 		}
 	}
 
-	// Step 3: Convert backend.Event to PrefetchedData
+	// Step 3: Convert backend.Event to PrefetchedData (using pool to reduce allocations)
+	// Note: We extract data from events first, then return events to pool.
+	// pd.Value references the same underlying byte slice as event.Value, which remains
+	// valid after returning the event struct to the pool (pool only clears the reference).
 	prefetched := make(map[string]*PrefetchedData, len(events))
 	for keyStr, event := range events {
-		// Skip tombstones (deleted keys)
+		// Skip tombstones (deleted keys) but still return event to pool
 		if event.EventType == backend.EventTypeDelete {
+			returnBackendEvent(event)
 			continue
 		}
-		prefetched[keyStr] = &PrefetchedData{
-			Version:        event.Version,
-			CreateRevision: event.CreateRevision,
-			ModRevision:    event.ModRevision,
-			Lease:          event.LeaseID,
-			EventID:        event.EventID, // Use EventID for PrevEventID
-			Value:          event.Value,
-		}
+		pd := prefetchedDataPool.Get().(*PrefetchedData)
+		pd.Version = event.Version
+		pd.CreateRevision = event.CreateRevision
+		pd.ModRevision = event.ModRevision
+		pd.Lease = event.LeaseID
+		pd.EventID = event.EventID // Use EventID for PrevEventID
+		pd.Value = event.Value
+		prefetched[keyStr] = pd
+		// Return event to pool after extracting data
+		returnBackendEvent(event)
 	}
 
 	// Add "not found" markers for keys that weren't found (new keys)
@@ -1200,10 +1573,14 @@ func (cq *CommandQueue) prefetchKeysFromEvents(ctx context.Context, txn backend.
 	for keyStr := range userKeys {
 		if _, found := prefetched[keyStr]; !found {
 			// Mark as "not found" - Version=0, CreateRevision=0 means new key
-			prefetched[keyStr] = &PrefetchedData{
-				Version:        0,
-				CreateRevision: 0,
-			}
+			pd := prefetchedDataPool.Get().(*PrefetchedData)
+			pd.Version = 0
+			pd.CreateRevision = 0
+			pd.ModRevision = 0
+			pd.Lease = 0
+			pd.EventID = 0
+			pd.Value = nil
+			prefetched[keyStr] = pd
 			notFoundCount++
 		}
 	}
@@ -1223,8 +1600,8 @@ func (cq *CommandQueue) cacheWorker() {
 		}
 		return
 	}
-	if store.bitcache == nil {
-		logger.Warn("Cache worker: bitcache is nil, draining channel")
+	if !store.IsCacheOpen() {
+		logger.Warn("Cache worker: cache is not open, draining channel")
 		for range cq.cacheCh {
 			// Discard
 		}
@@ -1263,7 +1640,7 @@ func (cq *CommandQueue) cacheWorker() {
 
 		// Batch cache all accumulated events in one operation
 		if len(batchBuffer) > 0 {
-			if err := store.bitcache.BatchSet(batchBuffer); err != nil {
+			if err := store.BatchSetInCache(batchBuffer); err != nil {
 				// Log error but don't fail - caching is best-effort
 				logger.Warn("Failed to batch cache events in cache worker",
 					"count", len(batchBuffer),
@@ -1405,11 +1782,37 @@ func (cq *CommandQueue) logPoolStats() {
 	)
 }
 
+// summarizeInts returns a compact string representation of an int slice
+func summarizeInts(vals []int) string {
+	if len(vals) == 0 {
+		return "[]"
+	}
+	if len(vals) <= 8 {
+		// Show all values for small slices
+		var parts []string
+		for _, v := range vals {
+			parts = append(parts, fmt.Sprintf("%d", v))
+		}
+		return "[" + strings.Join(parts, ",") + "]"
+	}
+	// For large slices, show first 4 and last 4
+	var parts []string
+	for _, v := range vals[:4] {
+		parts = append(parts, fmt.Sprintf("%d", v))
+	}
+	parts = append(parts, "...")
+	for _, v := range vals[len(vals)-4:] {
+		parts = append(parts, fmt.Sprintf("%d", v))
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
 // PutCommand implements Command for Put operations
 type PutCommand struct {
 	server    *Server
 	request   *etcdserverpb.PutRequest
 	namespace string
+	keys      [][]byte // Cached keys slice to avoid allocation on each Keys() call
 }
 
 // NewPutCommand creates a new Put command
@@ -1422,6 +1825,7 @@ func NewPutCommand(server *Server, request *etcdserverpb.PutRequest) *PutCommand
 		server:    server,
 		request:   request,
 		namespace: namespace,
+		keys:      [][]byte{request.Key}, // Allocate once at creation
 	}
 }
 
@@ -1430,6 +1834,10 @@ func (c *PutCommand) Execute(ctx context.Context, txn *Transaction, revision int
 }
 
 func (c *PutCommand) Keys() [][]byte {
+	if c.keys != nil {
+		return c.keys // Return cached slice, no allocation
+	}
+	// Fallback for direct struct creation (e.g., in tests)
 	return [][]byte{c.request.Key}
 }
 
@@ -1445,13 +1853,23 @@ func (c *PutCommand) NeedsPrevKv() bool {
 type DeleteRangeCommand struct {
 	server  *Server
 	request *etcdserverpb.DeleteRangeRequest
+	keys    [][]byte // Cached keys slice to avoid allocation on each Keys() call
 }
 
 // NewDeleteRangeCommand creates a new DeleteRange command
 func NewDeleteRangeCommand(server *Server, request *etcdserverpb.DeleteRangeRequest) *DeleteRangeCommand {
+	// Pre-compute keys once at creation
+	var keys [][]byte
+	if len(request.RangeEnd) == 0 {
+		keys = [][]byte{request.Key}
+	} else {
+		// For range deletes, include both key and rangeEnd to indicate range conflict
+		keys = [][]byte{request.Key, request.RangeEnd}
+	}
 	return &DeleteRangeCommand{
 		server:  server,
 		request: request,
+		keys:    keys,
 	}
 }
 
@@ -1460,10 +1878,13 @@ func (c *DeleteRangeCommand) Execute(ctx context.Context, txn *Transaction, revi
 }
 
 func (c *DeleteRangeCommand) Keys() [][]byte {
+	if c.keys != nil {
+		return c.keys // Return cached slice, no allocation
+	}
+	// Fallback for direct struct creation (e.g., in tests)
 	if len(c.request.RangeEnd) == 0 {
 		return [][]byte{c.request.Key}
 	}
-	// For range deletes, return both key and rangeEnd to indicate range conflict
 	return [][]byte{c.request.Key, c.request.RangeEnd}
 }
 
@@ -1479,14 +1900,18 @@ func (c *DeleteRangeCommand) NeedsPrevKv() bool {
 type TxnCommand struct {
 	server  *Server
 	request *etcdserverpb.TxnRequest
+	keys    [][]byte // Cached keys slice to avoid allocation on each Keys() call
 }
 
 // NewTxnCommand creates a new Txn command
 func NewTxnCommand(server *Server, request *etcdserverpb.TxnRequest) *TxnCommand {
-	return &TxnCommand{
+	cmd := &TxnCommand{
 		server:  server,
 		request: request,
 	}
+	// Pre-compute keys once at creation
+	cmd.keys = cmd.computeKeys()
+	return cmd
 }
 
 func (c *TxnCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (interface{}, error) {
@@ -1558,6 +1983,15 @@ func (c *TxnCommand) Execute(ctx context.Context, txn *Transaction, revision int
 }
 
 func (c *TxnCommand) Keys() [][]byte {
+	if c.keys != nil {
+		return c.keys // Return cached slice, no allocation
+	}
+	// Fallback for direct struct creation (e.g., in tests)
+	return c.computeKeys()
+}
+
+// computeKeys collects all unique keys from Success and Failure operations
+func (c *TxnCommand) computeKeys() [][]byte {
 	keys := make(map[string]struct{})
 	c.collectKeys(c.request.Success, keys)
 	c.collectKeys(c.request.Failure, keys)
@@ -1609,6 +2043,18 @@ func (c *TxnCommand) checkPrevKvInOperations(operations []*etcdserverpb.RequestO
 		case *etcdserverpb.RequestOp_RequestTxn:
 			// Check nested transaction recursively
 			if c.checkPrevKvInOperations(req.RequestTxn.Success) || c.checkPrevKvInOperations(req.RequestTxn.Failure) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Helper function to check if keys overlap (for range operations)
+func keysOverlap(keys1, keys2 [][]byte) bool {
+	for _, k1 := range keys1 {
+		for _, k2 := range keys2 {
+			if bytes.Equal(k1, k2) {
 				return true
 			}
 		}

@@ -304,7 +304,7 @@ func TestMemCache_EvictionReleasesMemory(t *testing.T) {
 	value := make([]byte, 10*1024) // 10KB values
 	numEntries := int(memoryLimit / int64(len(value)))
 
-	for i := 0; i < numEntries*2; i++ { // Write 2x to force evictions
+	for i := 0; i < numEntries*2; i++ { // Write 2x to exceed memory
 		key := int64(i)
 		if err := memCache.Set(key, value); err != nil {
 			t.Fatalf("Failed to set key: %v", err)
@@ -317,13 +317,14 @@ func TestMemCache_EvictionReleasesMemory(t *testing.T) {
 		t.Errorf("Memory used (%d) exceeds limit (%d)", memStats.MemoryUsed, memoryLimit)
 	}
 
-	// Verify evictions occurred
-	if memStats.ForcedEvictions == 0 {
-		t.Error("Expected forced evictions to occur")
+	// With best-effort writes, entries are skipped instead of triggering evictions
+	// Verify that some writes were skipped due to memory pressure
+	if memStats.SkippedWrites == 0 {
+		t.Error("Expected skipped writes to occur when memory is full")
 	}
 
-	t.Logf("Memory used: %d / %d bytes, forced evictions: %d",
-		memStats.MemoryUsed, memoryLimit, memStats.ForcedEvictions)
+	t.Logf("Memory used: %d / %d bytes, skipped writes: %d",
+		memStats.MemoryUsed, memoryLimit, memStats.SkippedWrites)
 }
 
 // =============================================================================

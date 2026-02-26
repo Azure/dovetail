@@ -13,7 +13,6 @@ import (
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
 
-	etcdpb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 )
@@ -234,8 +233,10 @@ func (w *WatcherInfo) LastDeliveredRevision() int64 {
 // SetLastDeliveredRevision updates the highest revision delivered to this watcher.
 // Uses compare-and-swap to ensure we only advance, never go backwards.
 // Thread-safe using atomic operations.
+// Bounded retry with sleep to prevent potential livelock under extreme contention.
 func (w *WatcherInfo) SetLastDeliveredRevision(rev int64) {
-	for {
+	const maxRetries = 100
+	for i := 0; i < maxRetries; i++ {
 		current := atomic.LoadInt64(&w.lastDeliveredRevision)
 		if rev <= current {
 			return // Don't go backwards
@@ -243,7 +244,14 @@ func (w *WatcherInfo) SetLastDeliveredRevision(rev int64) {
 		if atomic.CompareAndSwapInt64(&w.lastDeliveredRevision, current, rev) {
 			return
 		}
+		// Brief sleep to reduce contention
+		if i > 10 {
+			time.Sleep(time.Microsecond * time.Duration(i-10))
+		}
 	}
+	// Log warning but don't fail - the value will be set eventually by another goroutine
+	logger.Warn("SetLastDeliveredRevision: CAS loop exceeded max retries",
+		"watchID", w.watchID, "targetRev", rev, "currentRev", atomic.LoadInt64(&w.lastDeliveredRevision))
 }
 
 // StartRevision returns the revision where this watcher began.
@@ -303,18 +311,6 @@ func (w *WatcherInfo) WatchID() int64 {
 	return w.watchID
 }
 
-// Notification represents an event notification with associated metadata.
-//
-// Currently unused but kept for potential future use in buffering or
-// batching event delivery with response headers.
-type Notification struct {
-	// Header contains response metadata like cluster ID and revision.
-	Header *etcdpb.ResponseHeader
-
-	// Event is the key-value event (PUT or DELETE).
-	Event *mvccpb.Event
-}
-
 // DefaultBroadcaster is the default implementation of the Broadcaster interface.
 //
 // It monitors a Storer for new events and distributes them to registered watchers
@@ -348,11 +344,6 @@ type DefaultBroadcaster struct {
 	// Protected by mu.
 	watchers map[int64]*WatcherInfo
 
-	// messages buffers notifications per watcher. Currently unused but
-	// reserved for potential future batching functionality.
-	// Protected by mu.
-	messages map[int64][]*Notification
-
 	// store is the underlying storage backend being monitored for events.
 	store Storer
 
@@ -384,7 +375,6 @@ func NewBroadcaster(store Storer) Broadcaster {
 	b := &DefaultBroadcaster{
 		store:    store,
 		watchers: make(map[int64]*WatcherInfo),
-		messages: make(map[int64][]*Notification),
 	}
 	return b
 }
@@ -443,8 +433,12 @@ func (b *DefaultBroadcaster) Get(watchID int64) *WatcherInfo {
 // Parameters:
 //   - rev: All watchers with startRev <= rev will receive cancellation
 func (b *DefaultBroadcaster) Cancel(rev int64) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+	// Use full Lock instead of RLock to prevent race with Unregister().
+	// Go maps are NOT safe for concurrent iteration + modification,
+	// even with RLock/Lock separation. Cancel is rare (only during compaction),
+	// so the stricter locking is acceptable.
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	for id, watcher := range b.watchers {
 		if logger.IsDebug() {
 			logger.Debug("DefaultBroadcaster canceling watcher", "watchID", id, "startRev", watcher.StartRevision(), "cancelRev", rev)
@@ -459,12 +453,19 @@ func (b *DefaultBroadcaster) Cancel(rev int64) {
 }
 
 func (b *DefaultBroadcaster) Unregister(id int64) {
-	b.mu.Lock()
-	wi, ok := b.watchers[id]
-	if ok {
-		delete(b.watchers, id)
-	}
-	b.mu.Unlock()
+	// Use anonymous function with defer to ensure lock is released even on panic.
+	// The lock is released before calling wi.Cancel() to avoid holding it
+	// during potentially blocking operations.
+	var wi *WatcherInfo
+	var ok bool
+	func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		wi, ok = b.watchers[id]
+		if ok {
+			delete(b.watchers, id)
+		}
+	}()
 
 	if ok {
 		wi.Cancel()
@@ -1048,17 +1049,6 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 }
 
 // Note: encodeRangePattern is defined in watch_registry.go
-
-// Deprecated: These methods are kept for compatibility but the pattern worker
-// callbacks are no longer used in the simplified broadcaster.
-
-func (b *DefaultBroadcaster) onPatternAdded(pattern *WatchPattern) {
-	// No-op in simplified broadcaster
-}
-
-func (b *DefaultBroadcaster) onPatternRemoved(pattern *WatchPattern) {
-	// No-op in simplified broadcaster
-}
 
 // incrementLastByte increments the last byte of a byte slice
 // Used to convert prefix to range_end for watch patterns

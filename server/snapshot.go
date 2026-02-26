@@ -40,18 +40,6 @@ func (a *TxnSnapshotAdapter) BatchGetLatestEvents(ctx context.Context, keys [][]
 	return a.txn.BatchGetLatestEvents(ctx, keys)
 }
 
-// RangeLatestEvents is not supported for transaction-based snapshots.
-// This method requires snapshot-level access and is not available through transactions.
-func (a *TxnSnapshotAdapter) RangeLatestEvents(ctx context.Context, startKey, endKey []byte, limit int) ([]*backend.Event, error) {
-	return nil, nil
-}
-
-// RangeEventsAtRevision is not supported for transaction-based snapshots.
-// This method requires snapshot-level access and is not available through transactions.
-func (a *TxnSnapshotAdapter) RangeEventsAtRevision(ctx context.Context, startKey, endKey []byte, revision int64, limit int) ([]*backend.Event, error) {
-	return nil, nil
-}
-
 // GetEventAtRevision is not supported for transaction-based snapshots.
 // This method requires snapshot-level access and is not available through transactions.
 func (a *TxnSnapshotAdapter) GetEventAtRevision(ctx context.Context, key []byte, revision int64) (*backend.Event, error) {
@@ -156,6 +144,27 @@ func (a *TxnSnapshotAdapter) GetCompactedRevision(ctx context.Context) (int64, e
 	return a.txn.GetCompactedRevision(ctx)
 }
 
+// RangeLatestWithOptions is not supported for transaction-based snapshots.
+// Use RangeLatestEventIDs instead with manual filtering.
+func (a *TxnSnapshotAdapter) RangeLatestWithOptions(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
+	return nil, 0, false, errors.New("RangeLatestWithOptions not supported on TxnSnapshotAdapter")
+}
+
+// RangeAtRevisionWithOptions is not supported for transaction-based snapshots.
+func (a *TxnSnapshotAdapter) RangeAtRevisionWithOptions(ctx context.Context, revision int64, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
+	return nil, 0, false, errors.New("RangeAtRevisionWithOptions not supported on TxnSnapshotAdapter")
+}
+
+// QueryDeleteCandidates delegates to the underlying transaction.
+func (a *TxnSnapshotAdapter) QueryDeleteCandidates(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64) ([]backend.DeleteCandidate, bool, error) {
+	return a.txn.QueryDeleteCandidates(ctx, startKey, endKey, needPrevKv, limit)
+}
+
+// ForEachDeleteCandidate delegates to the underlying transaction.
+func (a *TxnSnapshotAdapter) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
+	return a.txn.ForEachDeleteCandidate(ctx, startKey, endKey, needPrevKv, fn)
+}
+
 // eventPool is a pool of mvccpb.Event objects to reduce allocations
 var eventPool = sync.Pool{
 	New: func() interface{} {
@@ -163,13 +172,7 @@ var eventPool = sync.Pool{
 	},
 }
 
-// revisionEntryPool is a pool of RevisionEntry objects to reduce allocations
-// Used in snapshotEventToPackedEntry for temporary RevisionEntry structs
-var revisionEntryPool = sync.Pool{
-	New: func() interface{} {
-		return &RevisionEntry{}
-	},
-}
+// Note: revisionEntryPool is defined in revision_encoding.go alongside RevisionEntry
 
 type Snapshot struct {
 	namespace  string
@@ -407,46 +410,6 @@ func snapshotEventToPackedEntry(event *backend.Event) PackedRevisionEntry {
 	return packed
 }
 
-// RangeAtRevision iterates over keys in a range at a specific revision.
-// IMPORTANT: The event passed to f is only valid for the duration of the callback.
-// If you need to retain the event after the callback returns, you must make a copy.
-func (s *Snapshot) RangeAtRevision(ctx context.Context, key []byte, end []byte, revision int64, f func(key []byte, event *mvccpb.Event) (bool, error)) error {
-	// Query kv_events directly
-	events, err := s.snapshot.RangeEventsAtRevision(ctx, key, end, revision, 0)
-	if err != nil {
-		return err
-	}
-	for _, backendEvent := range events {
-		// Convert backend.Event to mvccpb.Event
-		event := eventPool.Get().(*mvccpb.Event)
-		event.Reset()
-		if backendEvent.EventType == backend.EventTypeDelete {
-			event.Type = mvccpb.DELETE
-		} else {
-			event.Type = mvccpb.PUT
-		}
-		event.Kv = &mvccpb.KeyValue{
-			Key:            backendEvent.Key,
-			Value:          backendEvent.Value,
-			CreateRevision: backendEvent.CreateRevision,
-			ModRevision:    backendEvent.ModRevision,
-			Version:        backendEvent.Version,
-			Lease:          backendEvent.LeaseID,
-		}
-
-		cont, err := f(backendEvent.Key, event)
-		eventPool.Put(event)
-
-		if err != nil {
-			return err
-		}
-		if !cont {
-			return nil
-		}
-	}
-	return nil
-}
-
 func (s *Snapshot) GetAtRevision(ctx context.Context, key []byte, revision int64) (*mvccpb.Event, error) {
 	// Query kv_events directly
 	backendEvent, err := s.snapshot.GetEventAtRevision(ctx, key, revision)
@@ -499,6 +462,23 @@ func (s *Snapshot) ListAllLeases(ctx context.Context) ([]*backend.LeaseEntry, er
 // GetKeysForLease returns all keys attached to a lease from kv_key_leases.
 func (s *Snapshot) GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte, error) {
 	return s.snapshot.GetKeysForLease(ctx, leaseID)
+}
+
+// RangeLatestWithOptions performs a range query with SQL-pushed filtering, sorting, and limiting.
+// Returns LatestEntry (key, event_id) pairs for cache-based value fetching.
+func (s *Snapshot) RangeLatestWithOptions(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
+	return s.snapshot.RangeLatestWithOptions(ctx, opts)
+}
+
+// RangeAtRevisionWithOptions performs a historical range query with SQL pushdown.
+// Returns LatestEntry pairs for cache-based value fetching.
+func (s *Snapshot) RangeAtRevisionWithOptions(ctx context.Context, revision int64, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
+	return s.snapshot.RangeAtRevisionWithOptions(ctx, revision, opts)
+}
+
+// GetEventsOrdered fetches events by their IDs from the cache, returning them in input order.
+func (s *Snapshot) GetEventsOrdered(ctx context.Context, entries []backend.LatestEntry) ([]*backend.Event, error) {
+	return s.eventCache.GetEventsOrdered(ctx, s.snapshot, entries)
 }
 
 // NOTE: LeaseKeyMappingIterator has been removed. Lease-key mappings are now
