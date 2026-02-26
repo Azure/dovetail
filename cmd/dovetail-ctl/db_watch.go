@@ -11,12 +11,12 @@ import (
 
 // WatchPatternInfo holds watch pattern information
 type WatchPatternInfo struct {
-	PatternType  int       `json:"pattern_type"`
-	PatternKey   string    `json:"pattern_key"`
-	PatternBase64 string   `json:"pattern_key_base64,omitempty"`
-	InstanceID   string    `json:"instance_id"`
-	HeartbeatAt  time.Time `json:"heartbeat_at"`
-	IsStale      bool      `json:"is_stale"`
+	PatternType   int       `json:"pattern_type"`
+	PatternKey    string    `json:"pattern_key"`
+	PatternBase64 string    `json:"pattern_key_base64,omitempty"`
+	InstanceID    string    `json:"instance_id"`
+	HeartbeatAt   time.Time `json:"heartbeat_at"`
+	IsStale       bool      `json:"is_stale"`
 }
 
 // WatchPatternsResult holds the list of watch patterns
@@ -27,12 +27,12 @@ type WatchPatternsResult struct {
 
 // WatchIndexStats holds watch index statistics
 type WatchIndexStats struct {
-	TotalEntries     int64 `json:"total_entries"`
-	UniquePatterns   int64 `json:"unique_patterns"`
-	MinRevision      int64 `json:"min_revision"`
-	MaxRevision      int64 `json:"max_revision"`
-	IndexSize        int64 `json:"index_size"`
-	SequencesCount   int64 `json:"sequences_count"`
+	TotalEntries   int64 `json:"total_entries"`
+	UniquePatterns int64 `json:"unique_patterns"`
+	MinRevision    int64 `json:"min_revision"`
+	MaxRevision    int64 `json:"max_revision"`
+	IndexSize      int64 `json:"index_size"`
+	SequencesCount int64 `json:"sequences_count"`
 }
 
 // NewDBWatchCommand creates the db watch command

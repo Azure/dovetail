@@ -228,7 +228,7 @@ func (s *Server) LeaseKeepAlive(server etcdserverpb.Lease_LeaseKeepAliveServer) 
 				return status.Errorf(codes.Internal, "failed to update lease: %v", err)
 			}
 
-				if err := txn.Commit(server.Context()); err != nil {
+			if err := txn.Commit(server.Context()); err != nil {
 				return err
 			}
 

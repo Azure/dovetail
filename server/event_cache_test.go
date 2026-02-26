@@ -55,10 +55,10 @@ func TestEventCache_GetEventByID(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name       string
-		eventID    int64
-		event      *backend.Event
-		wantFound  bool
+		name      string
+		eventID   int64
+		event     *backend.Event
+		wantFound bool
 	}{
 		{
 			name:    "existing event",

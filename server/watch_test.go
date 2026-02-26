@@ -11,10 +11,10 @@ func TestEventMatchesWatcher_RevisionFilter(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name       string
-		startRev   int64
-		modRev     int64
-		wantMatch  bool
+		name      string
+		startRev  int64
+		modRev    int64
+		wantMatch bool
 	}{
 		{
 			name:      "modRev equals startRev",
@@ -310,13 +310,13 @@ func TestMatch(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name       string
-		maxRev     int64
-		key        []byte
-		rangeEnd   []byte
-		eventKey   []byte
-		eventRev   int64
-		wantMatch  bool
+		name      string
+		maxRev    int64
+		key       []byte
+		rangeEnd  []byte
+		eventKey  []byte
+		eventRev  int64
+		wantMatch bool
 	}{
 		{
 			name:      "matches exact key",

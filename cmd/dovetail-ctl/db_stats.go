@@ -9,18 +9,18 @@ import (
 
 // DBStats holds comprehensive database statistics
 type DBStats struct {
-	ClusterID           uint64 `json:"cluster_id"`
-	KeyCount            int64  `json:"key_count"`
-	TombstoneCount      int64  `json:"tombstone_count"`
-	EventCount          int64  `json:"event_count"`
-	MinRevision         int64  `json:"min_revision"`
-	MaxRevision         int64  `json:"max_revision"`
-	VisibleRevision     int64  `json:"visible_revision"`
-	CompactedRevision   int64  `json:"compacted_revision"`
-	PartitionCount      int    `json:"partition_count"`
-	ActiveLeaseCount    int64  `json:"active_lease_count"`
-	TotalLeaseCount     int64  `json:"total_lease_count"`
-	TableSizes          map[string]int64 `json:"table_sizes"`
+	ClusterID         uint64           `json:"cluster_id"`
+	KeyCount          int64            `json:"key_count"`
+	TombstoneCount    int64            `json:"tombstone_count"`
+	EventCount        int64            `json:"event_count"`
+	MinRevision       int64            `json:"min_revision"`
+	MaxRevision       int64            `json:"max_revision"`
+	VisibleRevision   int64            `json:"visible_revision"`
+	CompactedRevision int64            `json:"compacted_revision"`
+	PartitionCount    int              `json:"partition_count"`
+	ActiveLeaseCount  int64            `json:"active_lease_count"`
+	TotalLeaseCount   int64            `json:"total_lease_count"`
+	TableSizes        map[string]int64 `json:"table_sizes"`
 }
 
 // DBInfo holds cluster identity information

@@ -205,7 +205,7 @@ type shardPage[V any] struct {
 // cacheShard represents a single shard of the cache with A/B page flipping
 type cacheShard[V any] struct {
 	mu        sync.RWMutex
-	activeIdx atomic.Uint32   // 0 or 1 - index of the active page
+	activeIdx atomic.Uint32    // 0 or 1 - index of the active page
 	pages     [2]*shardPage[V] // A/B pages
 
 	// Existing fields preserved
@@ -223,7 +223,7 @@ type cacheShard[V any] struct {
 // cacheEntry represents a cached key-value pair with generic value type
 // Uses int64 keys (event IDs) for memory efficiency - saves ~50 bytes per entry vs []byte keys
 type cacheEntry[V any] struct {
-	key       int64       // int64 event ID (also used as shard index)
+	key       int64 // int64 event ID (also used as shard index)
 	value     V
 	lruNode   *lruNode[V] // for LRU
 	frequency uint64      // for LFU
@@ -231,11 +231,11 @@ type cacheEntry[V any] struct {
 }
 
 const (
-	defaultShardCount        = 256
-	minEntrySize             = 64            // minimum overhead per entry (struct fields, pointers, etc.)
-	defaultFlushThreshold    = 1024 * 1024   // 1MB per shard
-	defaultFlushInterval     = 10 * time.Millisecond
-	defaultFlushQueueSize    = 512
+	defaultShardCount     = 256
+	minEntrySize          = 64          // minimum overhead per entry (struct fields, pointers, etc.)
+	defaultFlushThreshold = 1024 * 1024 // 1MB per shard
+	defaultFlushInterval  = 10 * time.Millisecond
+	defaultFlushQueueSize = 512
 )
 
 // flushJob represents entries that need to be flushed to disk

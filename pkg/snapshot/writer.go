@@ -32,9 +32,9 @@ type Writer struct {
 // The file is created with 0600 permissions.
 func NewWriter(path string) (*Writer, error) {
 	db, err := bbolt.Open(path, 0600, &bbolt.Options{
-		NoSync:         true, // Sync on close for better write performance
-		NoGrowSync:     true,
-		FreelistType:   bbolt.FreelistMapType,
+		NoSync:          true, // Sync on close for better write performance
+		NoGrowSync:      true,
+		FreelistType:    bbolt.FreelistMapType,
 		InitialMmapSize: 10 * 1024 * 1024, // 10MB initial mmap
 	})
 	if err != nil {

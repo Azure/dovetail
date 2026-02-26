@@ -26,12 +26,12 @@ type PartitionListResult struct {
 
 // PartitionStatusResult holds partition health status
 type PartitionStatusResult struct {
-	Healthy              bool     `json:"healthy"`
-	PartitionCount       int      `json:"partition_count"`
-	MetadataSynced       bool     `json:"metadata_synced"`
-	GapsDetected         bool     `json:"gaps_detected"`
-	Gaps                 []string `json:"gaps,omitempty"`
-	UnreferencedCount    int      `json:"unreferenced_count"`
+	Healthy                bool     `json:"healthy"`
+	PartitionCount         int      `json:"partition_count"`
+	MetadataSynced         bool     `json:"metadata_synced"`
+	GapsDetected           bool     `json:"gaps_detected"`
+	Gaps                   []string `json:"gaps,omitempty"`
+	UnreferencedCount      int      `json:"unreferenced_count"`
 	UnreferencedPartitions []string `json:"unreferenced_partitions,omitempty"`
 }
 
