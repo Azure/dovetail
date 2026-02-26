@@ -331,17 +331,12 @@ func (s *Server) Open(ctx context.Context) error {
 		if defaultBroadcaster, ok := broadcaster.(*DefaultBroadcaster); ok {
 			store.notifyCommitFn = defaultBroadcaster.Notify
 
-			// Pattern callbacks are no longer used in the simplified broadcaster.
-			// Pass nil to disable pattern worker management.
-			store.watchRegistry.SetCallbacks(nil, nil)
-
 			// Configure skipInitialDiscovery for faster test startup
 			if s.opts.SkipInitialDiscovery {
 				store.watchRegistry.SetSkipInitialDiscovery(true)
 			}
 
-			// Open watch registry cluster coordination NOW that callbacks are set
-			// This must be done after SetCallbacks so discovery can trigger pattern workers
+			// Start watch registry cluster coordination
 			if err := store.watchRegistry.Start(ctx); err != nil {
 				return err
 			}

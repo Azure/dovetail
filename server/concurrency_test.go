@@ -169,63 +169,6 @@ func TestSetMaxCommittedRevisionCASContention(t *testing.T) {
 	t.Logf("Completed %d CAS operations in %v", totalOps, time.Since(start))
 }
 
-// TestWatchRegistryCallbacksCompleteBeforeStop tests that fire-and-forget
-// callbacks complete before Stop() returns.
-//
-// The current implementation spawns callbacks with `go wr.onPatternAdded(pattern)`
-// without tracking them in a WaitGroup. This means Stop() can return while
-// callbacks are still running.
-func TestWatchRegistryCallbacksCompleteBeforeStop(t *testing.T) {
-	registry := NewWatchRegistry(nil, "test-instance", "default")
-
-	const numPatterns = 100
-	var callbacksStarted atomic.Int64
-	var callbacksCompleted atomic.Int64
-
-	// Set up callback that takes some time to complete
-	registry.SetCallbacks(
-		func(pattern *WatchPattern) {
-			callbacksStarted.Add(1)
-			time.Sleep(10 * time.Millisecond) // Simulate work
-			callbacksCompleted.Add(1)
-		},
-		func(pattern *WatchPattern) {
-			callbacksStarted.Add(1)
-			time.Sleep(10 * time.Millisecond)
-			callbacksCompleted.Add(1)
-		},
-	)
-
-	// Start the registry
-	ctx, cancel := context.WithCancel(context.Background())
-	registry.ctx = ctx
-	registry.cancelFn = cancel
-
-	// Register many patterns quickly to spawn many callbacks
-	for i := 0; i < numPatterns; i++ {
-		key := []byte{byte(i), byte(i >> 8)}
-		registry.RegisterExact(key)
-	}
-
-	// Give callbacks a chance to start
-	time.Sleep(5 * time.Millisecond)
-
-	// Stop should wait for callbacks to complete
-	// Current implementation does NOT wait, so this test will fail
-	registry.Stop()
-
-	// Check if all callbacks completed
-	started := callbacksStarted.Load()
-	completed := callbacksCompleted.Load()
-
-	if completed < started {
-		t.Errorf("Stop() returned before callbacks completed: started=%d, completed=%d",
-			started, completed)
-	}
-
-	t.Logf("Callbacks: started=%d, completed=%d", started, completed)
-}
-
 // TestWatchRegistryPatternLockMemoryLeak tests that pattern locks are
 // cleaned up when patterns are unregistered.
 //
