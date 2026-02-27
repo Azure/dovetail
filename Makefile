@@ -14,7 +14,7 @@ GO_BUILD := CGO_ENABLED=$(CGO_ENABLED) go build
 # Platforms for cross-compilation
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: all build dovetail dovetail-ctl clean test test-int test-etcd test-all cover fmt vet help cross-compile linux darwin
+.PHONY: all build dovetail dovetail-ctl clean test test-int test-etcd test-all cover fuzz fmt vet help cross-compile linux darwin
 
 # Default target
 all: build
@@ -85,6 +85,12 @@ cover:
 	@echo "Coverage report written to coverage.out"
 	@echo "Run 'go tool cover -html=coverage.out' to view in browser"
 
+# Run fuzz tests (default 30s per package, override with FUZZTIME=60s)
+FUZZTIME ?= 30s
+fuzz:
+	go test ./server/... -fuzz=Fuzz -fuzztime=$(FUZZTIME) -run='^$$'
+	go test ./pkg/snapshot/... -fuzz=Fuzz -fuzztime=$(FUZZTIME) -run='^$$'
+
 # Remove build artifacts
 clean:
 	rm -rf $(BINARY_DIR)
@@ -118,6 +124,7 @@ help:
 	@echo "  test-etcd      Run integration tests with real etcd"
 	@echo "  test-all       Run all tests (unit + integration)"
 	@echo "  cover          Generate coverage report"
+	@echo "  fuzz           Run fuzz tests (default 30s, override: FUZZTIME=60s make fuzz)"
 	@echo ""
 	@echo "Utility:"
 	@echo "  clean          Remove bin/ directory and coverage.out"
