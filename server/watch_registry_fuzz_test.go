@@ -7,6 +7,10 @@ import (
 // FuzzDecodeRangePattern feeds arbitrary bytes into decodeRangePattern to ensure
 // it never panics on malformed input.
 func FuzzDecodeRangePattern(f *testing.F) {
+	if testing.Short() {
+		f.Skip("skipping fuzz test in -short mode")
+	}
+
 	// Seed corpus: encode known-good range patterns
 	patterns := []struct {
 		start, end []byte

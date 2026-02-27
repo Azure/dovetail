@@ -9,6 +9,10 @@ import (
 // FuzzDeserializeEvent feeds arbitrary bytes into deserializeEvent to ensure
 // it never panics on malformed input.
 func FuzzDeserializeEvent(f *testing.F) {
+	if testing.Short() {
+		f.Skip("skipping fuzz test in -short mode")
+	}
+
 	// Seed corpus: serialize known-good events
 	seeds := []*backend.Event{
 		{
@@ -89,6 +93,10 @@ func FuzzDeserializeEvent(f *testing.F) {
 // FuzzEventSerializationRoundTrip verifies that serializing and deserializing
 // a backend.Event produces identical results for any valid input combination.
 func FuzzEventSerializationRoundTrip(f *testing.F) {
+	if testing.Short() {
+		f.Skip("skipping fuzz test in -short mode")
+	}
+
 	f.Add(
 		int64(100), int64(200), uint16(0), int64(0),
 		int64(150), int64(200), int64(1),

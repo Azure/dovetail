@@ -9,6 +9,10 @@ import (
 // FuzzPackedRevisionEntryUnpack feeds arbitrary bytes into Unpack and UnpackPooled
 // to ensure they never panic on malformed input.
 func FuzzPackedRevisionEntryUnpack(f *testing.F) {
+	if testing.Short() {
+		f.Skip("skipping fuzz test in -short mode")
+	}
+
 	// Seed corpus: pack several known-good RevisionEntry structs
 	seeds := []*RevisionEntry{
 		{
@@ -106,6 +110,10 @@ func FuzzPackedRevisionEntryUnpack(f *testing.F) {
 // FuzzRevisionEntryRoundTrip verifies that packing and unpacking a RevisionEntry
 // produces identical results for any valid input combination.
 func FuzzRevisionEntryRoundTrip(f *testing.F) {
+	if testing.Short() {
+		f.Skip("skipping fuzz test in -short mode")
+	}
+
 	// Seed corpus with representative values
 	f.Add(
 		int64(100), int64(50), int64(100), int64(1), int64(0),

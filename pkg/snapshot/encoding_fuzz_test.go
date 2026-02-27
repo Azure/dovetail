@@ -7,6 +7,10 @@ import (
 // FuzzBytesToRev feeds arbitrary bytes into BytesToRev to ensure it never
 // panics on malformed input.
 func FuzzBytesToRev(f *testing.F) {
+	if testing.Short() {
+		f.Skip("skipping fuzz test in -short mode")
+	}
+
 	// Seed corpus: known-good revision keys
 	f.Add(RevToBytes(0, 0))
 	f.Add(RevToBytes(1, 0))
@@ -55,6 +59,10 @@ func FuzzBytesToRev(f *testing.F) {
 // FuzzRevisionRoundTrip verifies that encoding and decoding revisions produces
 // identical results for any valid input combination.
 func FuzzRevisionRoundTrip(f *testing.F) {
+	if testing.Short() {
+		f.Skip("skipping fuzz test in -short mode")
+	}
+
 	f.Add(int64(0), int64(0), false)
 	f.Add(int64(1), int64(0), false)
 	f.Add(int64(100), int64(5), false)
