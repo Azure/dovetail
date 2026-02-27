@@ -1,15 +1,133 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      bump_type:
+        description: "Version bump type"
+        required: true
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Prepare Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      new_version: ${{ steps.version.outputs.new_version }}
+      new_tag: ${{ steps.version.outputs.new_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Verify CI passed on HEAD
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          echo "Checking CI status for commit $sha"
+
+          ci_conclusion=$(gh run list \
+            --workflow=ci.yml \
+            --branch=main \
+            --commit="$sha" \
+            --status=completed \
+            --json conclusion \
+            --jq '.[0].conclusion // empty')
+
+          if [ "$ci_conclusion" != "success" ]; then
+            echo "::error::CI has not passed on commit $sha (got: ${ci_conclusion:-none}). Aborting release."
+            exit 1
+          fi
+          echo "CI passed on $sha"
+
+      - name: Verify E2E passed on HEAD
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          echo "Checking E2E status for commit $sha"
+
+          e2e_conclusion=$(gh run list \
+            --workflow=e2e.yml \
+            --branch=main \
+            --commit="$sha" \
+            --status=completed \
+            --json conclusion \
+            --jq '.[0].conclusion // empty')
+
+          if [ "$e2e_conclusion" != "success" ]; then
+            echo "::error::E2E has not passed on commit $sha (got: ${e2e_conclusion:-none}). Aborting release."
+            exit 1
+          fi
+          echo "E2E passed on $sha"
+
+      - name: Compute next version
+        id: version
+        run: |
+          set -euo pipefail
+          bump_type="${{ inputs.bump_type }}"
+
+          # Find the latest semver tag
+          latest_tag=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || echo "v0.0.0")
+          echo "Latest tag: $latest_tag"
+
+          # Parse major.minor.patch
+          version=${latest_tag#v}
+          IFS='.' read -r major minor patch <<< "$version"
+
+          # Increment based on bump type
+          case "$bump_type" in
+            major)
+              major=$((major + 1))
+              minor=0
+              patch=0
+              ;;
+            minor)
+              minor=$((minor + 1))
+              patch=0
+              ;;
+            patch)
+              patch=$((patch + 1))
+              ;;
+          esac
+
+          new_version="${major}.${minor}.${patch}"
+          new_tag="v${new_version}"
+          echo "New version: $new_version (tag: $new_tag)"
+
+          # Verify tag doesn't already exist
+          if git rev-parse "$new_tag" >/dev/null 2>&1; then
+            echo "::error::Tag $new_tag already exists. Aborting."
+            exit 1
+          fi
+
+          echo "new_version=$new_version" >> "$GITHUB_OUTPUT"
+          echo "new_tag=$new_tag" >> "$GITHUB_OUTPUT"
+
+      - name: Create and push tag
+        run: |
+          set -euo pipefail
+          new_tag="${{ steps.version.outputs.new_tag }}"
+          git tag -a "$new_tag" -m "Release $new_tag"
+          git push origin "$new_tag"
+          echo "Pushed tag $new_tag"
+
   goreleaser:
+    name: GoReleaser
+    needs: [prepare]
     runs-on: ubuntu-latest
     outputs:
       hashes: ${{ steps.hash.outputs.hashes }}
@@ -22,6 +140,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
+          ref: ${{ needs.prepare.outputs.new_tag }}
 
       - name: Set up Go
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
@@ -82,3 +201,4 @@ jobs:
     with:
       base64-subjects: "${{ needs.goreleaser.outputs.hashes }}"
       upload-assets: true
+      private-repository: true
