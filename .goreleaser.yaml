@@ -129,7 +129,25 @@ snapshot:
   version_template: "{{ incpatch .Version }}-dev+{{ .ShortCommit }}"
 
 changelog:
+  use: github
   sort: asc
+  abbrev: 7
+  format: "{{.SHA}}: {{.Message}}{{ if .Logins }} ({{ .Logins | englishJoin }}){{ end }}"
+  groups:
+    - title: "🚀 Features"
+      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      order: 0
+    - title: "🐛 Bug Fixes"
+      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      order: 1
+    - title: "♻️ Refactoring"
+      regexp: '^.*?refactor(\([[:word:]]+\))??!?:.+$'
+      order: 2
+    - title: "📦 Dependencies"
+      regexp: '^.*?(Build\(deps\)|build\(deps\)):.+$'
+      order: 3
+    - title: "📝 Other Changes"
+      order: 999
   filters:
     exclude:
       - "^docs:"
