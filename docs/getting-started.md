@@ -5,7 +5,7 @@ This guide walks through installing and running Dovetail.
 ## Prerequisites
 
 - **PostgreSQL 15+**: For data storage
-- **Go 1.25+**: If building from source
+- **Go 1.26+**: If building from source
 - **Docker**: For containerized deployment
 - **etcdctl**: For interacting with Dovetail (optional)
 
