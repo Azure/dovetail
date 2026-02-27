@@ -20,6 +20,7 @@ jobs:
     name: Prepare Release
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     outputs:
       new_version: ${{ steps.version.outputs.new_version }}
