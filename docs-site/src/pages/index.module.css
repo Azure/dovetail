@@ -6,7 +6,7 @@
   padding: 6rem 0;
   position: relative;
   overflow: hidden;
-  background: #ffffff;
+  background: var(--ifm-background-color);
   text-align: left;
 }
 
@@ -24,8 +24,8 @@
 }
 
 .heroLogo {
-  width: 160px;
-  height: 160px;
+  width: 220px;
+  height: 220px;
   flex-shrink: 0;
 }
 

@@ -8,11 +8,11 @@ import styles from './index.module.css';
 
 function HomepageHeader() {
   const {siteConfig} = useDocusaurusContext();
-  const logoUrl = useBaseUrl('/img/logo.svg');
+  const logoUrl = useBaseUrl('/img/logo.png');
   return (
     <header className={clsx('hero', styles.heroBanner)}>
       <div className={clsx("container", styles.heroContent)}>
-        <img src={logoUrl} alt="Dovetail" className={styles.heroLogo} width="160" height="160" />
+        <img src={logoUrl} alt="Dovetail" className={styles.heroLogo} width="220" height="220" />
         <div>
           <h1 className={styles.heroTitle}>{siteConfig.title}</h1>
           <p className={styles.heroSubtitle}>{siteConfig.tagline}</p>
