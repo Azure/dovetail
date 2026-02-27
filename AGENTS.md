@@ -214,8 +214,8 @@ STRICT ISOLATION RULES:
    - Force push shared branches
    - Rewrite history of branches you do not own
 4. Before starting work:
-   - Pull latest origin/main
-   - Rebase your branch onto origin/main
+   - Run `git fetch origin` to update remote refs
+   - Run `git rebase origin/main` to rebase your branch onto origin/main
 5. Before pushing:
    - Run full test suite
    - Ensure no merge conflicts
@@ -233,8 +233,8 @@ Assume:
 - The branch may change between tasks.
 
 Before every commit:
-- Re-fetch origin
-- Rebase
+- Run `git fetch origin` to update remote refs
+- Run `git rebase origin/main` to rebase
 - Resolve conflicts carefully
 - Re-run tests
 
