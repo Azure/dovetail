@@ -200,7 +200,7 @@ If user instructions conflict with this document: pause, explain the conflict, a
 
 ---
 
-# Multi-Agent Coordination Rules
+## Multi-Agent Coordination Rules
 
 You are one of multiple autonomous agents operating on this repository.
 
