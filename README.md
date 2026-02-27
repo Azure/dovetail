@@ -1,6 +1,6 @@
 <!-- markdownlint-disable MD033 MD041 -->
 <p align="center">
-  <img src="docs-site/static/img/logo.svg" alt="Dovetail" width="120" height="120">
+  <img src="docs-site/static/img/logo.png" alt="Dovetail" width="120" height="120">
 </p>
 
 <h1 align="center">Dovetail</h1>

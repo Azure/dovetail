@@ -75,12 +75,13 @@ const config: Config = {
     // image: 'img/dovetail-social-card.jpg',
     colorMode: {
       respectPrefersColorScheme: true,
+      disableSwitch: true,
     },
     navbar: {
       title: 'Dovetail',
       logo: {
         alt: 'Dovetail Logo',
-        src: 'img/logo.svg',
+        src: 'img/logo.png',
       },
       items: [
         {
