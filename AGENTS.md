@@ -210,18 +210,18 @@ STRICT ISOLATION RULES:
 2. You may only push to branches prefixed with your agent name.
    Example: agent-a/feature-x
 3. You must never:
-    - Push directly to main
-    - Force push shared branches
-    - Rewrite history of branches you do not own
+   - Push directly to main
+   - Force push shared branches
+   - Rewrite history of branches you do not own
 4. Before starting work:
-    - Pull latest origin/main
-    - Rebase your branch onto origin/main
+   - Pull latest origin/main
+   - Rebase your branch onto origin/main
 5. Before pushing:
-    - Run full test suite
-    - Ensure no merge conflicts
+   - Run full test suite
+   - Ensure no merge conflicts
 6. If conflicts exist:
-    - Stop and report
-    - Do not auto-resolve silently
+   - Stop and report
+   - Do not auto-resolve silently
 7. Generated files must not be committed unless explicitly required.
 8. Database migrations must be coordinated and serialized.
 9. Long-running tasks must not assume exclusive repository ownership.
