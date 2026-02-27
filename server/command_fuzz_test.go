@@ -79,14 +79,6 @@ func FuzzDeserializeEvent(f *testing.F) {
 			return // expected for malformed data
 		}
 		defer returnBackendEvent(result)
-
-		// If deserialization succeeded, verify basic invariants
-		if result.Key != nil && len(result.Key) < 0 {
-			t.Fatal("Key has negative length")
-		}
-		if result.Value != nil && len(result.Value) < 0 {
-			t.Fatal("Value has negative length")
-		}
 	})
 }
 

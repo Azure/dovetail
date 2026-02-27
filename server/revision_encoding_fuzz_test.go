@@ -78,12 +78,6 @@ func FuzzPackedRevisionEntryUnpack(f *testing.F) {
 		}
 		defer ReleaseRevisionEntry(result)
 
-		// If Unpack succeeded, verify basic invariants
-		if result.Key == nil && len(packed) > fixedHeaderSize {
-			// Key should be non-nil if there was variable data
-			// (though it can be empty slice)
-		}
-
 		// Test UnpackPooled with the same data - must not panic
 		result2, release, err := packed.UnpackPooled()
 		if err != nil {
