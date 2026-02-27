@@ -121,6 +121,8 @@ jobs:
       - name: Create and push tag
         run: |
           set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           new_tag="${{ steps.version.outputs.new_tag }}"
           git tag -a "$new_tag" -m "Release $new_tag"
           git push origin "$new_tag"
