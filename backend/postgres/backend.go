@@ -75,20 +75,22 @@ const (
 	readPoolStatementCacheSize = 512
 
 	// DefaultWriteMaxConns is the default maximum number of connections in
-	// the write pool. Sized for high write throughput on large PostgreSQL instances.
-	DefaultWriteMaxConns int32 = 300
+	// the write pool. Sized to work with PostgreSQL's default max_connections=100.
+	// Production deployments should tune this higher via --write-pool-max-conns.
+	DefaultWriteMaxConns int32 = 30
 
 	// DefaultWriteMinConns is the default minimum number of connections kept
 	// warm in the write pool to avoid cold-start latency spikes.
-	DefaultWriteMinConns int32 = 150
+	DefaultWriteMinConns int32 = 10
 
 	// DefaultReadMaxConns is the default maximum number of connections in the
-	// read pool. Slightly lower than writes because reads are typically faster.
-	DefaultReadMaxConns int32 = 250
+	// read pool. Sized to work with PostgreSQL's default max_connections=100.
+	// Production deployments should tune this higher via --read-pool-max-conns.
+	DefaultReadMaxConns int32 = 30
 
 	// DefaultReadMinConns is the default minimum number of connections kept
 	// warm in the read pool.
-	DefaultReadMinConns int32 = 100
+	DefaultReadMinConns int32 = 10
 )
 
 // PoolConfig holds connection pool configuration for the PostgreSQL backend
@@ -246,8 +248,8 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		return nil, fmt.Errorf("failed to parse config: %w", err)
 	}
 
-	writeConfig.MaxConns = cfg.WriteMaxConns // Higher for parallel batch commits across executors (default 8, ~37 per executor with headroom)
-	writeConfig.MinConns = cfg.WriteMinConns // Pre-warm for instant availability
+	writeConfig.MaxConns = cfg.WriteMaxConns
+	writeConfig.MinConns = cfg.WriteMinConns
 	writeConfig.MaxConnLifetime = defaultMaxConnLifetime
 	writeConfig.MaxConnLifetimeJitter = defaultMaxConnLifetimeJitter // Prevent thundering herd on connection expiration
 	writeConfig.MaxConnIdleTime = defaultMaxConnIdleTime
@@ -303,8 +305,8 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		return nil, fmt.Errorf("failed to parse read config: %w", err)
 	}
 
-	readConfig.MaxConns = cfg.ReadMaxConns // Proportionally increased for higher write throughput (total ~550)
-	readConfig.MinConns = cfg.ReadMinConns // Increased pre-warming for instant availability
+	readConfig.MaxConns = cfg.ReadMaxConns
+	readConfig.MinConns = cfg.ReadMinConns
 	readConfig.MaxConnLifetime = defaultMaxConnLifetime
 	readConfig.MaxConnLifetimeJitter = defaultMaxConnLifetimeJitter // Prevent thundering herd on connection expiration
 	readConfig.MaxConnIdleTime = defaultMaxConnIdleTime
