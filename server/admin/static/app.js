@@ -90,11 +90,6 @@
     return (ms / 1000).toFixed(2) + 's';
   }
 
-  function fmtDurationNs(ns) {
-    if (ns == null || isNaN(ns)) return '—';
-    return fmtMs(ns / 1e6);
-  }
-
   function fmtTime(ts) {
     var d = new Date(ts);
     return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
