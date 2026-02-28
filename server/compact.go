@@ -108,8 +108,6 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 // Maintains 10 partitions (1M revisions) of headroom.
 // This runs as part of the compaction background worker for postgres backends.
 func (s *Store) maintainPartitions(ctx context.Context) {
-	logger.InfoContext(ctx, "maintainPartitions called")
-
 	// Only postgres backend has partition management
 	pgBackend, ok := s.backend.(*postgres.Backend)
 	if !ok {
@@ -184,7 +182,7 @@ func (s *Store) maintainPartitions(ctx context.Context) {
 		}
 	}
 
-	created, err := pgBackend.EnsurePartitionCoverage(ctx, targetRevision)
+	_, err = pgBackend.EnsurePartitionCoverage(ctx, targetRevision)
 	if err != nil {
 		logger.ErrorContext(ctx, "Failed to ensure partition coverage", "error", err)
 		return
@@ -241,17 +239,6 @@ func (s *Store) maintainPartitions(ctx context.Context) {
 			}
 		}
 	}
-
-	logger.InfoContext(ctx, "Partition maintenance complete",
-		"created", created,
-		"current_revision", currentRevision,
-		"target_revision", targetRevision,
-		"min_partition_boundary", minBoundary,
-		"max_partition_boundary", maxBoundary,
-		"headroom", maxBoundary-currentRevision,
-		"partition_count", len(updatedPartitions),
-		"current_partition", checkPartNum,
-		"max_partition", maxPartNum)
 
 	// Drop old partitions that have no live data
 	// Use actual PostgreSQL boundaries (not metadata) to ensure we have accurate
