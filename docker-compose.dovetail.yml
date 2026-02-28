@@ -16,6 +16,8 @@ services:
       -c wal_buffers=16MB
       -c synchronous_commit=off
       -c checkpoint_completion_target=0.9
+      -c max_wal_size=4GB
+      -c min_wal_size=1GB
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:

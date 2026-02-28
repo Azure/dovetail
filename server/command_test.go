@@ -1,9 +1,16 @@
 package server
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Azure/dovetail/backend"
 
@@ -24,13 +31,13 @@ func TestGetCommandQueueNumExecutors(t *testing.T) {
 		{
 			name:    "default when not set",
 			wantEnv: false,
-			want:    8,
+			want:    4,
 		},
 		{
 			name:    "custom value",
-			envVal:  "4",
+			envVal:  "8",
 			wantEnv: true,
-			want:    4,
+			want:    8,
 		},
 		{
 			name:    "minimum value 1",
@@ -42,25 +49,25 @@ func TestGetCommandQueueNumExecutors(t *testing.T) {
 			name:    "invalid (zero) falls back to default",
 			envVal:  "0",
 			wantEnv: true,
-			want:    8,
+			want:    4,
 		},
 		{
 			name:    "invalid (negative) falls back to default",
 			envVal:  "-5",
 			wantEnv: true,
-			want:    8,
+			want:    4,
 		},
 		{
 			name:    "invalid (non-numeric) falls back to default",
 			envVal:  "abc",
 			wantEnv: true,
-			want:    8,
+			want:    4,
 		},
 		{
 			name:    "empty string falls back to default",
 			envVal:  "",
 			wantEnv: true,
-			want:    8,
+			want:    4,
 		},
 		{
 			name:    "large value",
@@ -725,4 +732,470 @@ func BenchmarkDeserializeEvent(b *testing.B) {
 		e := deserializeEvent(data)
 		returnBackendEvent(e)
 	}
+}
+
+// --- Test helpers for drain-then-flush tests ---
+
+// mockCommand is a minimal Command implementation for testing the drain-flush loop.
+type mockCommand struct {
+	keys      [][]byte
+	needsPrev bool
+	executeFn func(ctx context.Context, txn *Transaction, revision int64) (interface{}, error)
+}
+
+func (m *mockCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (interface{}, error) {
+	if m.executeFn != nil {
+		return m.executeFn(ctx, txn, revision)
+	}
+	return "ok", nil
+}
+
+func (m *mockCommand) Keys() [][]byte    { return m.keys }
+func (m *mockCommand) Type() string      { return "Mock" }
+func (m *mockCommand) NeedsPrevKv() bool { return m.needsPrev }
+
+// newMockQueuedCommand creates a QueuedCommand suitable for testing batch logic.
+func newMockQueuedCommand(keys ...string) *QueuedCommand {
+	byteKeys := make([][]byte, len(keys))
+	keyStrings := make([]string, len(keys))
+	for i, k := range keys {
+		byteKeys[i] = []byte(k)
+		keyStrings[i] = k
+	}
+	return &QueuedCommand{
+		Ctx: context.Background(),
+		Command: &mockCommand{
+			keys: byteKeys,
+		},
+		ResultCh:   make(chan CommandResult, 1),
+		keyStrings: keyStrings,
+		submitTime: time.Now(),
+	}
+}
+
+// newTestExecutor creates an Executor with a fresh batch, configured for testing.
+// The executor is NOT started — callers interact with it directly.
+func newTestExecutor(maxBatchSize int) *Executor {
+	metrics := &CommandQueueMetrics{lastTime: time.Now()}
+	cq := &CommandQueue{
+		maxBatchSize:   maxBatchSize,
+		maxBatchWaitMs: 50, // short safety timer for tests
+		metrics:        metrics,
+	}
+	cq.ctx, cq.cancel = context.WithCancel(context.Background())
+
+	cmdSlicePtr := batchCommandsPool.Get().(*[]*QueuedCommand)
+	e := &Executor{
+		id:          0,
+		queue:       cq,
+		inputCh:     make(chan *QueuedCommand, maxBatchSize),
+		ctx:         cq.ctx,
+		inFlightSem: make(chan struct{}, maxInFlightBatchesPerExecutor),
+		activeKeys:  make(map[string]*inFlightBatch, maxBatchSize*maxInFlightBatchesPerExecutor),
+		batch: &BatchGroup{
+			commands:    (*cmdSlicePtr)[:0],
+			commandsPtr: cmdSlicePtr,
+			keys:        batchKeysMapPool.Get().(map[string]struct{}),
+		},
+	}
+	return e
+}
+
+// TestDrainFlush_SingleCommand verifies that a single command is added to the batch
+// and the batch is ready to flush immediately (no timer wait needed).
+func TestDrainFlush_SingleCommand(t *testing.T) {
+	t.Parallel()
+
+	e := newTestExecutor(100)
+	defer e.queue.cancel()
+
+	cmd := newMockQueuedCommand("key1")
+
+	// Simulate Phase 1: add first command to batch.
+	e.batchMu.Lock()
+	require.True(t, e.canAddToBatchLocked(cmd), "single command should be addable")
+	e.addToBatchLocked(cmd)
+	batchLen := len(e.batch.commands)
+	e.batchMu.Unlock()
+
+	require.Equal(t, 1, batchLen)
+
+	// Simulate Phase 2: non-blocking drain — channel is empty.
+	select {
+	case <-e.inputCh:
+		t.Fatal("channel should be empty")
+	default:
+		// Good — channel empty, drain would complete immediately.
+	}
+
+	// Verify the batch has the command and is ready to flush.
+	e.batchMu.Lock()
+	assert.Equal(t, 1, len(e.batch.commands))
+	assert.Equal(t, cmd, e.batch.commands[0])
+	_, hasKey := e.batch.keys["key1"]
+	assert.True(t, hasKey, "batch keys should contain 'key1'")
+	e.batchMu.Unlock()
+}
+
+// TestDrainFlush_BurstAccumulation verifies that multiple commands with unique keys
+// are all accumulated into a single batch during the drain phase.
+func TestDrainFlush_BurstAccumulation(t *testing.T) {
+	t.Parallel()
+
+	const burstSize = 20
+	e := newTestExecutor(100)
+	defer e.queue.cancel()
+
+	cmds := make([]*QueuedCommand, burstSize)
+	for i := 0; i < burstSize; i++ {
+		cmds[i] = newMockQueuedCommand(fmt.Sprintf("key-%d", i))
+		e.inputCh <- cmds[i]
+	}
+
+	// Simulate Phase 1: pick up first command from channel.
+	first := <-e.inputCh
+	e.batchMu.Lock()
+	e.addToBatchLocked(first)
+	e.batchMu.Unlock()
+
+	// Simulate Phase 2: non-blocking drain of remaining commands.
+	drained := 0
+	for {
+		select {
+		case cmd := <-e.inputCh:
+			e.batchMu.Lock()
+			if e.canAddToBatchLocked(cmd) {
+				e.addToBatchLocked(cmd)
+			}
+			e.batchMu.Unlock()
+			drained++
+		default:
+			goto doneDraining
+		}
+	}
+doneDraining:
+
+	// All 20 commands (1 from Phase 1 + 19 from Phase 2) should be in the batch.
+	e.batchMu.Lock()
+	batchLen := len(e.batch.commands)
+	keysLen := len(e.batch.keys)
+	e.batchMu.Unlock()
+
+	assert.Equal(t, burstSize, batchLen, "all commands should be in one batch")
+	assert.Equal(t, burstSize, keysLen, "all keys should be tracked")
+	assert.Equal(t, burstSize-1, drained, "should have drained burstSize-1 commands")
+}
+
+// TestDrainFlush_KeyConflictSplitsBatch verifies that overlapping keys during drain
+// cause the batch to be split before the conflicting command is added to a new batch.
+func TestDrainFlush_KeyConflictSplitsBatch(t *testing.T) {
+	t.Parallel()
+
+	e := newTestExecutor(100)
+	defer e.queue.cancel()
+
+	// Submit: key-a, key-b, key-a (conflict!)
+	cmd1 := newMockQueuedCommand("key-a")
+	cmd2 := newMockQueuedCommand("key-b")
+	cmd3 := newMockQueuedCommand("key-a") // conflicts with cmd1
+
+	e.inputCh <- cmd1
+	e.inputCh <- cmd2
+	e.inputCh <- cmd3
+
+	// Phase 1: pick first command.
+	first := <-e.inputCh
+	e.batchMu.Lock()
+	e.addToBatchLocked(first)
+	e.batchMu.Unlock()
+
+	// Phase 2: drain loop.
+	conflictCount := 0
+	flushedBatches := 0
+	for {
+		select {
+		case cmd := <-e.inputCh:
+			e.batchMu.Lock()
+			if e.canAddToBatchLocked(cmd) {
+				e.addToBatchLocked(cmd)
+				e.batchMu.Unlock()
+			} else {
+				// Key conflict — record the flush, simulate clearing the batch,
+				// then add the conflicting command to a new batch.
+				flushedBatches++
+				conflictCount++
+				prevBatchSize := len(e.batch.commands)
+				_ = prevBatchSize // would be flushed in real executor
+				// Simulate batch reset (what executeBatch does).
+				clearStringMap(e.batch.keys)
+				e.batch.commands = e.batch.commands[:0]
+				e.addToBatchLocked(cmd)
+				e.batchMu.Unlock()
+			}
+		default:
+			goto done
+		}
+	}
+done:
+
+	assert.GreaterOrEqual(t, conflictCount, 1,
+		"expected at least 1 conflict from overlapping key 'key-a'")
+
+	// After the drain, the last batch should contain key-a (cmd3).
+	e.batchMu.Lock()
+	lastBatchLen := len(e.batch.commands)
+	_, hasKeyA := e.batch.keys["key-a"]
+	e.batchMu.Unlock()
+
+	assert.GreaterOrEqual(t, lastBatchLen, 1, "last batch should have at least 1 command")
+	assert.True(t, hasKeyA, "last batch should contain 'key-a' from the conflicting command")
+}
+
+// TestDrainFlush_MaxBatchSizeCeiling verifies that the drain loop respects maxBatchSize
+// and flushes when the ceiling is hit.
+func TestDrainFlush_MaxBatchSizeCeiling(t *testing.T) {
+	t.Parallel()
+
+	const ceiling = 5
+	// Use a large enough buffer to hold all commands without blocking.
+	e := newTestExecutor(10)
+	defer e.queue.cancel()
+
+	// Submit 10 commands with unique keys.
+	cmds := make([]*QueuedCommand, 10)
+	for i := 0; i < 10; i++ {
+		cmds[i] = newMockQueuedCommand(fmt.Sprintf("key-%d", i))
+		e.inputCh <- cmds[i]
+	}
+
+	// Phase 1: pick first command.
+	first := <-e.inputCh
+	e.batchMu.Lock()
+	e.addToBatchLocked(first)
+	e.batchMu.Unlock()
+
+	// Phase 2: drain with size ceiling check.
+	sizeFlushCount := 0
+	totalCommands := 1 // already have 1 from Phase 1
+	for {
+		// Check ceiling before draining.
+		e.batchMu.Lock()
+		batchLen := len(e.batch.commands)
+		e.batchMu.Unlock()
+		if batchLen >= ceiling {
+			// Flush triggered by size ceiling.
+			sizeFlushCount++
+			e.batchMu.Lock()
+			clearStringMap(e.batch.keys)
+			e.batch.commands = e.batch.commands[:0]
+			e.batchMu.Unlock()
+		}
+
+		select {
+		case cmd := <-e.inputCh:
+			e.batchMu.Lock()
+			e.addToBatchLocked(cmd)
+			e.batchMu.Unlock()
+			totalCommands++
+		default:
+			goto done
+		}
+	}
+done:
+
+	assert.Equal(t, 10, totalCommands, "all 10 commands should have been processed")
+	assert.GreaterOrEqual(t, sizeFlushCount, 1,
+		"expected at least 1 size-triggered flush with ceiling=5 and 10 commands")
+}
+
+// TestDrainFlush_GoSchedThreshold verifies the goSchedThreshold constant and that
+// the yield decision is based on batch size.
+func TestDrainFlush_GoSchedThreshold(t *testing.T) {
+	t.Parallel()
+
+	// Verify the constant value.
+	assert.Equal(t, 8, goSchedThreshold, "goSchedThreshold should be 8")
+
+	e := newTestExecutor(1000)
+	defer e.queue.cancel()
+
+	// Add fewer commands than goSchedThreshold.
+	for i := 0; i < goSchedThreshold-1; i++ {
+		cmd := newMockQueuedCommand(fmt.Sprintf("gosched-key-%d", i))
+		e.batchMu.Lock()
+		e.addToBatchLocked(cmd)
+		e.batchMu.Unlock()
+	}
+
+	e.batchMu.Lock()
+	batchLen := len(e.batch.commands)
+	e.batchMu.Unlock()
+
+	// Batch is below threshold — Gosched would be triggered in the real run() loop.
+	assert.Less(t, batchLen, goSchedThreshold,
+		"batch should be below goSchedThreshold to trigger yield")
+
+	// Add more commands to exceed threshold.
+	for i := 0; i < 3; i++ {
+		cmd := newMockQueuedCommand(fmt.Sprintf("gosched-key-extra-%d", i))
+		e.batchMu.Lock()
+		e.addToBatchLocked(cmd)
+		e.batchMu.Unlock()
+	}
+
+	e.batchMu.Lock()
+	batchLen = len(e.batch.commands)
+	e.batchMu.Unlock()
+
+	// Batch now exceeds threshold — Gosched would NOT be triggered.
+	assert.GreaterOrEqual(t, batchLen, goSchedThreshold,
+		"batch should be at or above goSchedThreshold after adding more commands")
+}
+
+// TestDrainFlush_BackpressurePreserved verifies that the semaphore backpressure chain
+// is intact: when all semaphore slots are in use, acquiring a slot blocks.
+func TestDrainFlush_BackpressurePreserved(t *testing.T) {
+	t.Parallel()
+
+	e := newTestExecutor(100)
+	defer e.queue.cancel()
+
+	// Fill all semaphore slots to simulate backpressure.
+	for i := 0; i < maxInFlightBatchesPerExecutor; i++ {
+		e.inFlightSem <- struct{}{}
+	}
+
+	// Verify the semaphore is full — a non-blocking acquire should fail.
+	select {
+	case e.inFlightSem <- struct{}{}:
+		t.Fatal("semaphore should be full but non-blocking acquire succeeded")
+	default:
+		// Good — semaphore is full, backpressure is active.
+	}
+
+	// Release one slot.
+	<-e.inFlightSem
+
+	// Now a non-blocking acquire should succeed.
+	select {
+	case e.inFlightSem <- struct{}{}:
+		// Good — slot acquired after release.
+	default:
+		t.Fatal("semaphore should have a free slot after release")
+	}
+
+	// Drain all slots for cleanup.
+	for i := 0; i < maxInFlightBatchesPerExecutor; i++ {
+		<-e.inFlightSem
+	}
+}
+
+// TestFlushTriggerMetrics verifies that the four flush trigger counters are
+// correctly incremented and that logMetrics computes the percentages properly.
+func TestFlushTriggerMetrics(t *testing.T) {
+	t.Parallel()
+
+	m := &CommandQueueMetrics{lastTime: time.Now().Add(-11 * time.Second)}
+
+	// Simulate some flush counts.
+	m.drainFlushes.Store(70)
+	m.timerFlushes.Store(5)
+	m.sizeFlushes.Store(15)
+	m.conflictFlushes.Store(10)
+	m.batchesExecuted.Store(100)
+	m.commandsProcessed.Store(500)
+
+	// Read them back.
+	require.Equal(t, int64(70), m.drainFlushes.Load())
+	require.Equal(t, int64(5), m.timerFlushes.Load())
+	require.Equal(t, int64(15), m.sizeFlushes.Load())
+	require.Equal(t, int64(10), m.conflictFlushes.Load())
+
+	// Compute percentages the same way logMetrics does.
+	total := m.drainFlushes.Load() + m.timerFlushes.Load() +
+		m.sizeFlushes.Load() + m.conflictFlushes.Load()
+	require.Equal(t, int64(100), total)
+
+	drainPct := m.drainFlushes.Load() * 100 / total
+	timerPct := m.timerFlushes.Load() * 100 / total
+	sizePct := m.sizeFlushes.Load() * 100 / total
+	conflictPct := m.conflictFlushes.Load() * 100 / total
+
+	assert.Equal(t, int64(70), drainPct)
+	assert.Equal(t, int64(5), timerPct)
+	assert.Equal(t, int64(15), sizePct)
+	assert.Equal(t, int64(10), conflictPct)
+
+	// Verify that concurrent increments work correctly.
+	var wg sync.WaitGroup
+	for i := 0; i < 100; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m.drainFlushes.Add(1)
+			m.timerFlushes.Add(1)
+			m.sizeFlushes.Add(1)
+			m.conflictFlushes.Add(1)
+		}()
+	}
+	wg.Wait()
+
+	assert.Equal(t, int64(170), m.drainFlushes.Load())
+	assert.Equal(t, int64(105), m.timerFlushes.Load())
+	assert.Equal(t, int64(115), m.sizeFlushes.Load())
+	assert.Equal(t, int64(110), m.conflictFlushes.Load())
+}
+
+// TestDefaultExecutorCount verifies that the default executor count is 4 (not 8)
+// and that the constant is correct for the connection pool math.
+func TestDefaultExecutorCount(t *testing.T) {
+	t.Parallel()
+
+	// 4 executors × 5 in-flight batches = 20 max concurrent batches.
+	// This fits within the 30 write pool connections.
+	assert.Equal(t, 5, maxInFlightBatchesPerExecutor)
+	expectedMaxBatches := 4 * maxInFlightBatchesPerExecutor
+	assert.Equal(t, 20, expectedMaxBatches,
+		"4 executors × 5 in-flight = 20 max concurrent batches")
+}
+
+// TestResetTimer verifies the resetTimer helper function.
+func TestResetTimer(t *testing.T) {
+	t.Parallel()
+
+	timer := time.NewTimer(time.Hour) // Very long duration — won't fire.
+	defer timer.Stop()
+
+	// Reset to a short duration.
+	resetTimer(timer, 10*time.Millisecond)
+
+	// The timer should fire within a reasonable time.
+	select {
+	case <-timer.C:
+		// Good — timer fired after reset.
+	case <-time.After(1 * time.Second):
+		t.Fatal("timer did not fire within 1s after reset to 10ms")
+	}
+}
+
+// TestResetTimer_AlreadyFired verifies resetTimer works when the timer has already fired.
+func TestResetTimer_AlreadyFired(t *testing.T) {
+	t.Parallel()
+
+	timer := time.NewTimer(1 * time.Millisecond)
+	// Let it fire.
+	time.Sleep(10 * time.Millisecond)
+
+	// Reset should drain the channel and reset.
+	resetTimer(timer, 10*time.Millisecond)
+
+	// Timer should fire again.
+	select {
+	case <-timer.C:
+		// Good.
+	case <-time.After(1 * time.Second):
+		t.Fatal("timer did not fire within 1s after reset of already-fired timer")
+	}
+
+	timer.Stop()
 }

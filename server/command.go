@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,9 +39,15 @@ const (
 	cacheChannelBufferSize = 10000
 
 	// maxInFlightBatchesPerExecutor limits concurrent in-flight batches per executor
-	// to prevent connection pool exhaustion. With 8 executors and 5 in-flight batches
-	// each, max concurrent batches = 40, well within pool limits.
+	// to prevent connection pool exhaustion. With 4 executors and 5 in-flight batches
+	// each, max concurrent batches = 20, well within pool limits.
 	maxInFlightBatchesPerExecutor = 5
+
+	// goSchedThreshold is the batch size below which the drain loop yields the CPU
+	// once via runtime.Gosched() before flushing. This gives in-flight Submit() calls
+	// a chance to enqueue their commands, improving batch sizes under moderate load.
+	// Inspired by gRPC-Go's loopyWriter pattern. Only one yield per drain cycle.
+	goSchedThreshold = 8
 
 	// batchExecutionTimeout is the context timeout for executing a single batch group.
 	// Prevents infinite retries under sustained contention.
@@ -309,28 +316,38 @@ type CommandQueueMetrics struct {
 	keyOverlapWaits   atomic.Int64
 	semaphoreWaits    atomic.Int64
 
+	// Flush trigger counters - track why batches were flushed
+	drainFlushes    atomic.Int64 // flush triggered by drain completion (channel empty)
+	timerFlushes    atomic.Int64 // flush triggered by safety-net timer
+	sizeFlushes     atomic.Int64 // flush triggered by maxBatchSize ceiling
+	conflictFlushes atomic.Int64 // flush triggered by key conflict during drain
+
 	// Timing (nanoseconds)
 	totalSemWaitNs  atomic.Int64
 	totalExecTimeNs atomic.Int64
 
-	// Snapshot values for rate calculation
-	lastBatches   int64
-	lastCommands  int64
-	lastSemWaitNs int64
-	lastExecNs    int64
-	lastTime      time.Time
+	// Snapshot values for rate calculation (only accessed by metricsLogger goroutine)
+	lastBatches         int64
+	lastCommands        int64
+	lastSemWaitNs       int64
+	lastExecNs          int64
+	lastDrainFlushes    int64
+	lastTimerFlushes    int64
+	lastSizeFlushes     int64
+	lastConflictFlushes int64
+	lastTime            time.Time
 }
 
 // getCommandQueueNumExecutors returns the number of command queue executors.
 // Configurable via DOVETAIL_WRITE_EXECUTORS environment variable.
-// Default is 8 for balanced parallelism with connection pool. Set to 1 to serialize writes for debugging.
+// Default is 4 for balanced parallelism with connection pool. Set to 1 to serialize writes for debugging.
 func getCommandQueueNumExecutors() int {
 	if v := os.Getenv("DOVETAIL_WRITE_EXECUTORS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 1 {
 			return n
 		}
 	}
-	return 8
+	return 4
 }
 
 // Command represents an operation that can be executed within a transaction
@@ -472,10 +489,11 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 	logger.Info("CommandQueue initialized",
 		"executors", numExecutors,
 		"maxBatchSize", cq.maxBatchSize,
-		"maxBatchWaitMs", cq.maxBatchWaitMs)
+		"maxBatchWaitMs", cq.maxBatchWaitMs,
+		"flushMode", "drain-then-flush")
 
 	// Limit concurrent in-flight batches per executor to prevent connection pool exhaustion.
-	// With 8 executors and 5 in-flight batches each, max concurrent batches = 40,
+	// With 4 executors and 5 in-flight batches each, max concurrent batches = 20,
 	// which aligns with the write connections in the pool.
 
 	for i := 0; i < numExecutors; i++ {
@@ -601,94 +619,173 @@ func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (interface{}, e
 	}
 }
 
-// run is the main loop for an independent executor
+// run is the main loop for an independent executor.
+//
+// Uses a "drain-then-flush" (smart batching) pattern inspired by the LMAX Disruptor
+// and gRPC-Go's loopyWriter. Instead of accumulating commands on a fixed timer,
+// the executor:
+//  1. Blocks waiting for the first command (zero CPU when idle)
+//  2. Drains all immediately available commands from the channel (non-blocking)
+//  3. Flushes the batch immediately when the channel is empty
+//
+// This achieves near-zero added latency under low load (single command flushes
+// immediately) and automatic large batches under high load (commands accumulate
+// in the channel while the previous batch executes).
+//
+// A safety-net timer ensures batches flush even if commands trickle in at exactly
+// the rate that prevents the drain loop from completing. In practice this timer
+// almost never fires — the drain loop handles all normal flushing.
 func (e *Executor) run() {
 	defer e.queue.executorWg.Done()
 
-	// Create timer for batch flushing
-	flushInterval := time.Duration(e.queue.maxBatchWaitMs) * time.Millisecond
-	timer := time.NewTimer(flushInterval)
-	defer timer.Stop()
+	// Safety-net timer — prevents theoretical infinite accumulation if commands
+	// arrive at exactly the rate that the drain loop always finds one more.
+	// This is a backstop, not the primary flush mechanism.
+	safetyInterval := time.Duration(e.queue.maxBatchWaitMs) * time.Millisecond
+	safetyTimer := time.NewTimer(safetyInterval)
+	defer safetyTimer.Stop()
 
 	for {
+		// Phase 1: Block waiting for the first command (or shutdown/safety timer).
+		// When idle, the executor consumes zero CPU here.
 		select {
 		case <-e.ctx.Done():
-			// Context cancelled, execute any pending batch
-			e.batchMu.Lock()
-			hasBatch := len(e.batch.commands) > 0
-			e.batchMu.Unlock()
-			if hasBatch {
-				e.executeBatch()
-			}
-			e.waitForInFlight() // Wait for final batch to complete
+			e.flushAndShutdown()
 			return
 
-		case <-timer.C:
-			// Timer expired, flush pending batch if any
+		case <-safetyTimer.C:
+			// Safety-net timer fired — flush any accumulated commands.
 			e.batchMu.Lock()
 			hasBatch := len(e.batch.commands) > 0
 			e.batchMu.Unlock()
-
 			if hasBatch {
 				e.executeBatch()
+				e.queue.metrics.timerFlushes.Add(1)
 			}
-
-			// Reset timer for next batch
-			timer.Reset(flushInterval)
+			safetyTimer.Reset(safetyInterval)
+			continue
 
 		case cmd, ok := <-e.inputCh:
 			if !ok {
-				// Channel closed, execute any pending batch and exit
-				e.batchMu.Lock()
-				hasBatch := len(e.batch.commands) > 0
-				e.batchMu.Unlock()
-				if hasBatch {
-					e.executeBatch()
-				}
-				e.waitForInFlight() // Wait for final batch to complete
+				e.flushAndShutdown()
 				return
 			}
 
-			// Check if we can add to current batch
+			// Add the first command to the batch.
 			e.batchMu.Lock()
-			canAdd := e.canAddToBatchLocked(cmd)
-			if canAdd {
+			if e.canAddToBatchLocked(cmd) {
 				e.addToBatchLocked(cmd)
-				shouldExecute := len(e.batch.commands) >= e.queue.maxBatchSize
-				e.batchMu.Unlock()
-
-				if shouldExecute {
-					e.executeBatch()
-					// Reset timer after executing batch
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					timer.Reset(flushInterval)
-				}
 			} else {
-				// Can't add due to key conflict - execute current batch first
+				// Key conflict with existing batch — flush first, then add.
 				e.batchMu.Unlock()
 				e.executeBatch()
-
-				// Reset timer after executing batch
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				timer.Reset(flushInterval)
-
-				// Now add this command to the new batch
+				e.queue.metrics.conflictFlushes.Add(1)
 				e.batchMu.Lock()
 				e.addToBatchLocked(cmd)
-				e.batchMu.Unlock()
+			}
+			batchLen := len(e.batch.commands)
+			e.batchMu.Unlock()
+
+			// Check if batch is already full after adding the first command.
+			if batchLen >= e.queue.maxBatchSize {
+				e.executeBatch()
+				e.queue.metrics.sizeFlushes.Add(1)
+				resetTimer(safetyTimer, safetyInterval)
+				continue
 			}
 		}
+
+		// Phase 2: Non-blocking drain — pull all immediately available commands.
+		// This is the key insight from the LMAX Disruptor: when the executor was
+		// busy executing the previous batch, commands accumulated in inputCh.
+		// Drain them all into the current batch before flushing.
+		goSchedDone := false
+	draining:
+		for {
+			// Check batch size ceiling before each drain iteration.
+			e.batchMu.Lock()
+			batchLen := len(e.batch.commands)
+			e.batchMu.Unlock()
+			if batchLen >= e.queue.maxBatchSize {
+				e.executeBatch()
+				e.queue.metrics.sizeFlushes.Add(1)
+				resetTimer(safetyTimer, safetyInterval)
+				break draining
+			}
+
+			select {
+			case cmd, ok := <-e.inputCh:
+				if !ok {
+					// Channel closed mid-drain — flush what we have and shut down.
+					e.flushAndShutdown()
+					return
+				}
+
+				e.batchMu.Lock()
+				if e.canAddToBatchLocked(cmd) {
+					e.addToBatchLocked(cmd)
+					e.batchMu.Unlock()
+				} else {
+					// Key conflict — flush current batch, start new one with this command.
+					e.batchMu.Unlock()
+					e.executeBatch()
+					e.queue.metrics.conflictFlushes.Add(1)
+					e.batchMu.Lock()
+					e.addToBatchLocked(cmd)
+					e.batchMu.Unlock()
+				}
+
+			default:
+				// Channel empty — drain complete.
+				// Gosched hint (gRPC-Go technique): if the batch is small, yield
+				// the CPU once to let in-flight Submit() goroutines complete their
+				// channel sends. Re-check the channel after yielding.
+				e.batchMu.Lock()
+				batchLen := len(e.batch.commands)
+				e.batchMu.Unlock()
+				if batchLen < goSchedThreshold && !goSchedDone {
+					goSchedDone = true
+					runtime.Gosched()
+					continue draining
+				}
+				break draining
+			}
+		}
+
+		// Flush whatever the drain loop accumulated.
+		e.batchMu.Lock()
+		hasBatch := len(e.batch.commands) > 0
+		e.batchMu.Unlock()
+		if hasBatch {
+			e.executeBatch()
+			e.queue.metrics.drainFlushes.Add(1)
+		}
+
+		// Reset safety timer after each flush cycle.
+		resetTimer(safetyTimer, safetyInterval)
 	}
+}
+
+// flushAndShutdown executes any pending batch and waits for in-flight batches.
+func (e *Executor) flushAndShutdown() {
+	e.batchMu.Lock()
+	hasBatch := len(e.batch.commands) > 0
+	e.batchMu.Unlock()
+	if hasBatch {
+		e.executeBatch()
+	}
+	e.waitForInFlight()
+}
+
+// resetTimer stops and resets a timer, draining the channel if needed.
+func resetTimer(t *time.Timer, d time.Duration) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	t.Reset(d)
 }
 
 // canAddToBatchLocked checks if a command can be added (must be called with batchMu held)
@@ -1707,6 +1804,10 @@ func (cq *CommandQueue) logMetrics() {
 	semWaits := m.semaphoreWaits.Load()
 	semWaitNs := m.totalSemWaitNs.Load()
 	execNs := m.totalExecTimeNs.Load()
+	drainFlushes := m.drainFlushes.Load()
+	timerFlushes := m.timerFlushes.Load()
+	sizeFlushes := m.sizeFlushes.Load()
+	conflictFlushes := m.conflictFlushes.Load()
 
 	// Calculate deltas since last snapshot
 	elapsed := now.Sub(m.lastTime).Seconds()
@@ -1718,6 +1819,10 @@ func (cq *CommandQueue) logMetrics() {
 	deltaCommands := commands - m.lastCommands
 	deltaSemWaitNs := semWaitNs - m.lastSemWaitNs
 	deltaExecNs := execNs - m.lastExecNs
+	deltaDrainFlushes := drainFlushes - m.lastDrainFlushes
+	deltaTimerFlushes := timerFlushes - m.lastTimerFlushes
+	deltaSizeFlushes := sizeFlushes - m.lastSizeFlushes
+	deltaConflictFlushes := conflictFlushes - m.lastConflictFlushes
 
 	// Calculate rates
 	batchesPerSec := float64(deltaBatches) / elapsed
@@ -1750,11 +1855,29 @@ func (cq *CommandQueue) logMetrics() {
 		avgExecTimeMs = float64(deltaExecNs) / float64(deltaBatches) / 1e6
 	}
 
+	// Build flush trigger breakdown
+	totalFlushes := deltaDrainFlushes + deltaTimerFlushes + deltaSizeFlushes + deltaConflictFlushes
+	var flushTrigger string
+	if totalFlushes > 0 {
+		flushTrigger = fmt.Sprintf("drain=%d%% timer=%d%% size=%d%% conflict=%d%%",
+			deltaDrainFlushes*100/totalFlushes,
+			deltaTimerFlushes*100/totalFlushes,
+			deltaSizeFlushes*100/totalFlushes,
+			deltaConflictFlushes*100/totalFlushes,
+		)
+	} else {
+		flushTrigger = "none"
+	}
+
 	// Update last snapshot
 	m.lastBatches = batches
 	m.lastCommands = commands
 	m.lastSemWaitNs = semWaitNs
 	m.lastExecNs = execNs
+	m.lastDrainFlushes = drainFlushes
+	m.lastTimerFlushes = timerFlushes
+	m.lastSizeFlushes = sizeFlushes
+	m.lastConflictFlushes = conflictFlushes
 	m.lastTime = now
 
 	// Skip logging if no activity
@@ -1770,6 +1893,7 @@ func (cq *CommandQueue) logMetrics() {
 		"keyOverlap%", fmt.Sprintf("%.1f", keyOverlapPct),
 		"semWait", fmt.Sprintf("%.2fms", avgSemWaitMs),
 		"execTime", fmt.Sprintf("%.2fms", avgExecTimeMs),
+		"flushTrigger", flushTrigger,
 	)
 
 	// Log connection pool stats if available
