@@ -15,6 +15,7 @@ import (
 	postgresbackend "github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
 	"github.com/Azure/dovetail/server"
+	"github.com/Azure/dovetail/server/admin"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -50,6 +51,7 @@ var (
 var (
 	port           string
 	pprofPort      string
+	pprofAddress   string
 	namespace      string
 	certFile       string
 	keyFile        string
@@ -82,6 +84,10 @@ var (
 	leaderHeartbeatInterval string
 	leaderLeaseTimeout      string
 	grpcAddress             string
+	// Admin UI configuration
+	adminEnabled        bool
+	adminMetricsDir     string
+	adminMetricsMaxDisk int64
 )
 
 // envVarBindings defines the mapping from CLI flag names to environment variables.
@@ -90,6 +96,7 @@ var envVarBindings = []envVarBinding{
 	// Network
 	{flag: "port", envVar: "DOVETAIL_PORT"},
 	{flag: "pprof-port", envVar: "DOVETAIL_PPROF_PORT"},
+	{flag: "pprof-address", envVar: "DOVETAIL_PPROF_ADDRESS"},
 	{flag: "namespace", envVar: "DOVETAIL_NAMESPACE"},
 
 	// TLS
@@ -129,6 +136,11 @@ var envVarBindings = []envVarBinding{
 	{flag: "leader-heartbeat-interval", envVar: "DOVETAIL_LEADER_HEARTBEAT_INTERVAL"},
 	{flag: "leader-lease-timeout", envVar: "DOVETAIL_LEADER_LEASE_TIMEOUT"},
 	{flag: "grpc-address", envVar: "DOVETAIL_GRPC_ADDRESS"},
+
+	// Admin UI
+	{flag: "admin-ui", envVar: "DOVETAIL_ADMIN_UI"},
+	{flag: "admin-metrics-dir", envVar: "DOVETAIL_ADMIN_METRICS_DIR"},
+	{flag: "admin-metrics-max-disk", envVar: "DOVETAIL_ADMIN_METRICS_MAX_DISK"},
 }
 
 // envVarBinding maps a cobra flag name to its corresponding environment variable.
@@ -273,7 +285,8 @@ func main() {
 
 	// Add flags
 	rootCmd.Flags().StringVar(&port, "port", "3379", "Port to listen on")
-	rootCmd.Flags().StringVar(&pprofPort, "pprof-port", "6060", "Port for pprof server on localhost")
+	rootCmd.Flags().StringVar(&pprofPort, "pprof-port", "6060", "Port for pprof server (default: 6060)")
+	rootCmd.Flags().StringVar(&pprofAddress, "pprof-address", "localhost", "Address for pprof/admin server to bind to (default: localhost)")
 	rootCmd.Flags().StringVar(&namespace, "namespace", "", "Namespace for this dovetail instance (required)")
 	rootCmd.Flags().StringVar(&certFile, "cert-file", "", "TLS certificate file")
 	rootCmd.Flags().StringVar(&keyFile, "key-file", "", "TLS key file")
@@ -314,6 +327,11 @@ func main() {
 	rootCmd.Flags().StringVar(&leaderHeartbeatInterval, "leader-heartbeat-interval", "1s", "Interval between leader heartbeats (default: 1s)")
 	rootCmd.Flags().StringVar(&leaderLeaseTimeout, "leader-lease-timeout", "5s", "Timeout before leader lease expires (default: 5s)")
 	rootCmd.Flags().StringVar(&grpcAddress, "grpc-address", ":50051", "Address for gRPC server (used for leader coordination)")
+
+	// Admin UI flags
+	rootCmd.Flags().BoolVar(&adminEnabled, "admin-ui", true, "Enable the embedded admin dashboard on the pprof port")
+	rootCmd.Flags().StringVar(&adminMetricsDir, "admin-metrics-dir", "/tmp/dovetail-admin-metrics", "Directory for admin metrics storage")
+	rootCmd.Flags().Int64Var(&adminMetricsMaxDisk, "admin-metrics-max-disk", 64*1024*1024, "Maximum disk usage for admin metrics store in bytes (default: 64MB)")
 
 	if err := rootCmd.Execute(); err != nil {
 		logger.Error("command execution failed", "error", err)
@@ -356,21 +374,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 	// Set the CPU profiling rate for better sampling
 	runtime.SetCPUProfileRate(defaultProfileRate)
-
-	// Open pprof server on localhost
-	var pprofServer *http.Server
-	if pprofPort != "" {
-		pprofServer = &http.Server{
-			Addr:    fmt.Sprintf("localhost:%s", pprofPort),
-			Handler: nil, // Use default mux which has pprof handlers registered
-		}
-		go func() {
-			logger.Info("Starting pprof server", "addr", pprofServer.Addr)
-			if err := pprofServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				logger.Error("pprof server error", "error", err)
-			}
-		}()
-	}
 
 	var backendImpl backend.Backend
 
@@ -431,6 +434,10 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// Request limits
 		MaxRequestBytes: maxRequestBytes,
 		MaxDeleteRange:  maxDeleteRange,
+		// Admin UI configuration
+		AdminEnabled:        adminEnabled,
+		AdminMetricsDir:     fmt.Sprintf("%s/%s", adminMetricsDir, namespace),
+		AdminMetricsMaxDisk: adminMetricsMaxDisk,
 	}
 
 	server, err := server.NewServer(opts)
@@ -442,6 +449,43 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to open server: %w", err)
 	}
 	logger.Info("Server listening", "port", port, "namespace", namespace)
+
+	// Start pprof + admin dashboard server.
+	// Must happen after server.Open() so the admin store is initialized.
+	// Flag values already include env-var overrides from PersistentPreRunE.
+	var pprofServer *http.Server
+	if pprofPort != "" {
+		mux := http.NewServeMux()
+
+		// Register pprof handlers (normally on DefaultServeMux via net/http/pprof init)
+		mux.HandleFunc("/debug/pprof/", http.DefaultServeMux.ServeHTTP)
+
+		// Register admin dashboard handler if enabled
+		if opts.AdminEnabled {
+			adminHandler := admin.NewHandler(server.GetAdminStore())
+			mux.Handle("/admin/", adminHandler)
+			// Redirect root to admin dashboard for convenience
+			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/" {
+					http.Redirect(w, r, "/admin/", http.StatusFound)
+					return
+				}
+				http.NotFound(w, r)
+			})
+			logger.Info("Admin dashboard enabled", "url", fmt.Sprintf("http://%s:%s/admin/", pprofAddress, pprofPort))
+		}
+
+		pprofServer = &http.Server{
+			Addr:    fmt.Sprintf("%s:%s", pprofAddress, pprofPort),
+			Handler: mux,
+		}
+		go func() {
+			logger.Info("Starting pprof server", "addr", pprofServer.Addr)
+			if err := pprofServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logger.Error("pprof server error", "error", err)
+			}
+		}()
+	}
 
 	// Wait for control-c to be pressed
 	c := make(chan os.Signal, 1)

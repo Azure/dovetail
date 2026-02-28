@@ -68,6 +68,9 @@ func (m *mockMaintenanceStorer) UnregisterExactWatch(key []byte)        {}
 func (m *mockMaintenanceStorer) UnregisterPrefixWatch(prefix []byte)    {}
 func (m *mockMaintenanceStorer) UnregisterRangeWatch(start, end []byte) {}
 func (m *mockMaintenanceStorer) WatchRegistryStats() WatchStats         { return WatchStats{} }
+func (m *mockMaintenanceStorer) WatchRegistryPatternStats() []WatchPatternInfo {
+	return nil
+}
 
 // mockSnapshotExporter implements snapshotExporter for testing.
 type mockSnapshotExporter struct {

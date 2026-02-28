@@ -1,0 +1,140 @@
+// Package admin provides the embedded admin dashboard for Dovetail.
+// It serves API endpoints for metrics data and a single-page static UI
+// that renders charts using Apache ECharts.
+package admin
+
+import (
+	"encoding/json"
+	"io/fs"
+	"net/http"
+	"time"
+
+	"github.com/Azure/dovetail/pkg/adminstore"
+)
+
+// Handler serves the admin dashboard and its API endpoints.
+type Handler struct {
+	store *adminstore.Store
+	mux   *http.ServeMux
+}
+
+// NewHandler creates a new admin dashboard handler.
+// If store is nil, the API will return empty results.
+func NewHandler(store *adminstore.Store) *Handler {
+	h := &Handler{
+		store: store,
+		mux:   http.NewServeMux(),
+	}
+
+	// API endpoints
+	h.mux.HandleFunc("/admin/api/metrics", h.handleMetrics)
+	h.mux.HandleFunc("/admin/api/metrics/history", h.handleHistory)
+
+	// Static files (strip /admin/ prefix so static/index.html serves at /admin/index.html)
+	staticSub, _ := fs.Sub(staticFS, "static")
+	fileServer := http.FileServer(http.FS(staticSub))
+	h.mux.Handle("/admin/", http.StripPrefix("/admin/", fileServer))
+
+	return h
+}
+
+// ServeHTTP implements http.Handler.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mux.ServeHTTP(w, r)
+}
+
+// categories is the list of metric categories to include in the latest snapshot.
+var categories = []string{
+	"rpc",
+	"cmdq",
+	"pool",
+	"watch",
+	"cache",
+	"revision",
+	"keyspace",
+	"partition",
+}
+
+// handleMetrics returns the latest snapshot for all categories.
+// GET /admin/api/metrics
+func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	result := make(map[string]json.RawMessage, len(categories))
+
+	if h.store != nil {
+		for _, cat := range categories {
+			data, err := h.store.ReadLatest(cat)
+			if err != nil || data == nil {
+				continue
+			}
+			result[cat] = json.RawMessage(data)
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(result)
+}
+
+// handleHistory returns time-series data for a category over a duration.
+// GET /admin/api/metrics/history?category=rpc&duration=5m
+func (h *Handler) handleHistory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	category := r.URL.Query().Get("category")
+	if category == "" {
+		http.Error(w, "category parameter required", http.StatusBadRequest)
+		return
+	}
+
+	// Parse duration (default 5 minutes)
+	durationStr := r.URL.Query().Get("duration")
+	dur := 5 * time.Minute
+	if durationStr != "" {
+		parsed, err := time.ParseDuration(durationStr)
+		if err != nil {
+			http.Error(w, "invalid duration parameter", http.StatusBadRequest)
+			return
+		}
+		dur = parsed
+	}
+
+	// Cap at 24 hours
+	if dur > 24*time.Hour {
+		dur = 24 * time.Hour
+	}
+
+	since := time.Now().Add(-dur)
+
+	type historyEntry struct {
+		Timestamp time.Time       `json:"ts"`
+		Data      json.RawMessage `json:"data"`
+	}
+
+	var entries []historyEntry
+
+	if h.store != nil {
+		raw, err := h.store.ReadRange(category, since)
+		if err == nil {
+			for _, e := range raw {
+				entries = append(entries, historyEntry{
+					Timestamp: e.Timestamp,
+					Data:      json.RawMessage(e.Data),
+				})
+			}
+		}
+	}
+
+	if entries == nil {
+		entries = []historyEntry{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(entries)
+}
