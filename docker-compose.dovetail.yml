@@ -33,8 +33,11 @@ services:
     container_name: dovetail-server
     ports:
       - "3379:3379"
+      - "6060:6060"
     environment:
       - LOG_LEVEL=INFO
+      # Bind pprof/admin UI to all interfaces so it's reachable from the host
+      - DOVETAIL_PPROF_ADDRESS=0.0.0.0
       # Serialization options for debugging (0 = use defaults, 1 = serialize)
       - DOVETAIL_WRITE_EXECUTORS=0
       - DOVETAIL_READ_WORKERS=0

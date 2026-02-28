@@ -91,6 +91,7 @@ type Storer interface {
 	UnregisterPrefixWatch(prefix []byte)
 	UnregisterRangeWatch(start, end []byte)
 	WatchRegistryStats() WatchStats
+	WatchRegistryPatternStats() []WatchPatternInfo
 }
 
 type KeyGetter interface {
@@ -696,6 +697,11 @@ func (s *Store) UnregisterRangeWatch(start, end []byte) {
 // WatchRegistryStats returns statistics about registered watches
 func (s *Store) WatchRegistryStats() WatchStats {
 	return s.watchRegistry.Stats()
+}
+
+// WatchRegistryPatternStats returns per-pattern detail for every registered watch.
+func (s *Store) WatchRegistryPatternStats() []WatchPatternInfo {
+	return s.watchRegistry.PatternStats()
 }
 
 // Cache helper methods

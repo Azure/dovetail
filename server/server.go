@@ -17,6 +17,7 @@ import (
 
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/backend/postgres"
+	"github.com/Azure/dovetail/pkg/adminstore"
 	"github.com/Azure/dovetail/pkg/logger"
 
 	"github.com/soheilhy/cmux"
@@ -108,6 +109,11 @@ type Options struct {
 	// Request limits
 	MaxRequestBytes int64 // Maximum size of any request in bytes (default 1.5 MiB)
 	MaxDeleteRange  int64 // Maximum keys per DeleteRange operation (0 = unlimited)
+
+	// Admin UI configuration
+	AdminEnabled        bool   // Enable the embedded admin dashboard (default true)
+	AdminMetricsDir     string // Directory for admin metrics PebbleDB store
+	AdminMetricsMaxDisk int64  // Max disk usage for admin metrics store in bytes (0 = default 64 MB)
 }
 
 type clusterInfo struct {
@@ -137,6 +143,18 @@ type Server struct {
 
 	maintenanceHandler etcdserverpb.MaintenanceServer
 	clusterHandler     etcdserverpb.ClusterServer
+
+	// metricsRecorder tracks per-RPC latency and error data for the admin dashboard.
+	// Nil when the admin UI is disabled.
+	metricsRecorder *MetricsRecorder
+
+	// adminStore is the PebbleDB-backed metrics store for the admin dashboard.
+	// Nil when the admin UI is disabled.
+	adminStore *adminstore.Store
+
+	// adminCollector gathers metrics and writes them to adminStore.
+	// Nil when the admin UI is disabled.
+	adminCollector *AdminCollector
 
 	wg sync.WaitGroup
 }
@@ -176,6 +194,11 @@ func NewServer(opts *Options) (*Server, error) {
 
 	// Initialize command queue for batching operations
 	s.commandQueue = NewCommandQueue(s, opts.WriteBatchSize, opts.WriteBatchWaitMs)
+
+	// Initialize metrics recorder when admin UI is enabled
+	if opts.AdminEnabled {
+		s.metricsRecorder = NewMetricsRecorder()
+	}
 
 	return s, nil
 }
@@ -297,6 +320,20 @@ func (s *Server) Open(ctx context.Context) error {
 		return err
 	}
 	logger.InfoContext(ctx, "Server opened", "section", "store", "duration", time.Since(storeStart))
+
+	// Initialize admin metrics store and collector when admin UI is enabled
+	if s.opts.AdminEnabled && s.opts.AdminMetricsDir != "" {
+		adminStart := time.Now()
+		store, err := adminstore.Open(s.opts.AdminMetricsDir, s.opts.AdminMetricsMaxDisk)
+		if err != nil {
+			logger.WarnContext(ctx, "Failed to open admin metrics store, admin UI metrics disabled", "error", err)
+		} else {
+			s.adminStore = store
+			s.adminCollector = NewAdminCollector(store, s, s.metricsRecorder)
+			s.adminCollector.Start(ctx)
+			logger.InfoContext(ctx, "Server opened", "section", "admin_metrics", "duration", time.Since(adminStart))
+		}
+	}
 
 	// Start cache worker now that bitcache is initialized
 	s.commandQueue.StartCacheWorker()
@@ -454,7 +491,23 @@ func (s *Server) Close() error {
 	// Wait for all goroutines (like leaseExpirationWorker) to finish
 	s.wg.Wait()
 
+	// Stop admin collector and close admin store after all goroutines are done
+	if s.adminCollector != nil {
+		s.adminCollector.Stop()
+	}
+	if s.adminStore != nil {
+		if err := s.adminStore.Close(); err != nil {
+			logger.Error("failed to close admin metrics store", "error", err)
+		}
+	}
+
 	return nil
+}
+
+// GetAdminStore returns the admin metrics store, or nil if admin UI is disabled.
+// Used by the admin HTTP handler to serve dashboard API endpoints.
+func (s *Server) GetAdminStore() *adminstore.Store {
+	return s.adminStore
 }
 
 // gRPC interceptors for error logging
@@ -504,6 +557,11 @@ func (s *Server) errorLoggingUnaryInterceptor(
 			"user-agent", userAgent,
 			"duration", duration,
 		)
+	}
+
+	// Record metrics for admin dashboard
+	if s.metricsRecorder != nil {
+		s.metricsRecorder.Record(info.FullMethod, duration, err)
 	}
 
 	return resp, err
@@ -572,6 +630,11 @@ func (s *Server) errorLoggingStreamInterceptor(
 			"is_client_stream", info.IsClientStream,
 			"is_server_stream", info.IsServerStream,
 		)
+	}
+
+	// Record metrics for admin dashboard
+	if s.metricsRecorder != nil {
+		s.metricsRecorder.Record(info.FullMethod, duration, err)
 	}
 
 	return err

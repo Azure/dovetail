@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
@@ -528,6 +530,75 @@ func (wr *WatchRegistry) Stats() WatchStats {
 	stats.TotalWatches = stats.ExactWatches + stats.PrefixWatches + stats.RangeWatches
 
 	return stats
+}
+
+// WatchPatternInfo holds per-pattern details for the admin dashboard.
+type WatchPatternInfo struct {
+	Type  WatchPatternType
+	Key   string // human-readable display key
+	Count int    // local watcher ref count
+}
+
+// PatternStats returns per-pattern detail for every registered watch.
+// The caller receives a snapshot safe to use without locks.
+func (wr *WatchRegistry) PatternStats() []WatchPatternInfo {
+	wr.mu.RLock()
+	defer wr.mu.RUnlock()
+
+	total := len(wr.exactWatches) + len(wr.prefixWatches) + len(wr.rangeWatches)
+	if total == 0 {
+		return nil
+	}
+
+	out := make([]WatchPatternInfo, 0, total)
+
+	for _, p := range wr.exactWatches {
+		out = append(out, WatchPatternInfo{
+			Type:  WatchPatternExact,
+			Key:   sanitizeWatchKey(string(p.Key)),
+			Count: p.refCount,
+		})
+	}
+
+	for _, p := range wr.prefixWatches {
+		out = append(out, WatchPatternInfo{
+			Type:  WatchPatternPrefix,
+			Key:   sanitizeWatchKey(string(p.Prefix)),
+			Count: p.refCount,
+		})
+	}
+
+	for _, p := range wr.rangeWatches {
+		key := sanitizeWatchKey(string(p.RangeStart)) + " → " + sanitizeWatchKey(string(p.RangeEnd))
+		out = append(out, WatchPatternInfo{
+			Type:  WatchPatternRange,
+			Key:   key,
+			Count: p.refCount,
+		})
+	}
+
+	return out
+}
+
+// sanitizeWatchKey replaces control characters and truncates long keys for display.
+func sanitizeWatchKey(s string) string {
+	const maxLen = 120
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.IsControl(r) && r != '/' {
+			b.WriteString("\\x")
+			b.WriteByte("0123456789abcdef"[byte(r)>>4])
+			b.WriteByte("0123456789abcdef"[byte(r)&0x0f])
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	result := b.String()
+	if len(result) > maxLen {
+		return result[:maxLen] + "…"
+	}
+	return result
 }
 
 // --- Cluster Coordination Methods ---

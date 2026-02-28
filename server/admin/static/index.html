@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dovetail Admin</title>
+  <link rel="icon" type="image/x-icon" href="favicon.ico">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="header">
+  <img src="logo.png" alt="Dovetail">
+  <h1>Dovetail Admin</h1>
+  <span class="subtitle"><span class="status-dot"></span>Auto-refresh 5s</span>
+</div>
+
+<div class="dashboard" id="dashboard">
+
+  <!-- Overview -->
+  <section class="section">
+    <h2 class="section-title">Overview</h2>
+    <div class="section-grid section-grid-3">
+
+      <!-- Revision card -->
+      <div class="card" id="revision-card">
+        <div class="card-header">
+          <span class="card-title">Revision</span>
+        </div>
+        <div class="card-subtitle">Current write position in the event log. Compacted = oldest retained.</div>
+        <div class="stat-grid" id="revision-stats">
+          <div class="stat"><div class="stat-value primary" id="rev-current">—</div><div class="stat-label">Current</div></div>
+          <div class="stat"><div class="stat-value" id="rev-compacted">—</div><div class="stat-label">Compacted</div></div>
+          <div class="stat"><div class="stat-value" id="rev-committed">—</div><div class="stat-label">Committed</div></div>
+        </div>
+      </div>
+
+      <!-- Watch registry card -->
+      <div class="card" id="watch-card">
+        <div class="card-header">
+          <span class="card-title">Watch Registry</span>
+        </div>
+        <div class="card-subtitle">Active watch subscriptions from Kubernetes controllers. Higher = more active controllers.</div>
+        <div class="stat-grid" id="watch-stats">
+          <div class="stat"><div class="stat-value primary" id="watch-total">—</div><div class="stat-label">Total</div></div>
+          <div class="stat"><div class="stat-value" id="watch-exact">—</div><div class="stat-label">Exact</div></div>
+          <div class="stat"><div class="stat-value" id="watch-prefix">—</div><div class="stat-label">Prefix</div></div>
+          <div class="stat"><div class="stat-value" id="watch-range">—</div><div class="stat-label">Range</div></div>
+        </div>
+        <div id="watch-patterns"></div>
+      </div>
+
+      <!-- Cache card -->
+      <div class="card" id="cache-card">
+        <div class="card-header">
+          <span class="card-title">Cache</span>
+          <span class="card-badge" id="cache-status">—</span>
+        </div>
+        <div class="card-subtitle">In-memory key cache. Higher reads vs writes = effective caching.</div>
+        <div class="stat-grid" id="cache-stats">
+          <div class="stat"><div class="stat-value primary" id="cache-keys">—</div><div class="stat-label">Keys</div></div>
+          <div class="stat"><div class="stat-value" id="cache-data-size">—</div><div class="stat-label">Data Size</div></div>
+          <div class="stat"><div class="stat-value success" id="cache-reads">—</div><div class="stat-label">Reads</div></div>
+          <div class="stat"><div class="stat-value" id="cache-writes">—</div><div class="stat-label">Writes</div></div>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- RPC Performance -->
+  <section class="section">
+    <h2 class="section-title">RPC Performance</h2>
+    <div class="section-grid section-grid-1">
+
+      <!-- RPC Latencies card -->
+      <div class="card" id="rpc-card">
+        <div class="card-header">
+          <span class="card-title">RPC Latencies</span>
+          <span class="card-badge" id="rpc-method-count">0 methods</span>
+        </div>
+        <div class="card-subtitle">Per-operation response times. p95 &gt; 100ms may indicate database pressure.</div>
+        <div class="table-scroll">
+          <table class="data-table" id="rpc-table">
+            <thead>
+              <tr>
+                <th>Method</th>
+                <th>Count</th>
+                <th>Errors</th>
+                <th>p50</th>
+                <th>p95</th>
+                <th>p99</th>
+                <th>Avg</th>
+              </tr>
+            </thead>
+            <tbody id="rpc-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- RPC Per-Method Charts card -->
+      <div class="card" id="rpc-charts-card">
+        <div class="card-header">
+          <span class="card-title">RPC Latency Charts</span>
+        </div>
+        <div class="card-subtitle">Per-method latency time series (p50/p95/p99) and latency distribution heatmaps.</div>
+        <div id="rpc-charts"></div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- Infrastructure -->
+  <section class="section">
+    <h2 class="section-title">Infrastructure</h2>
+    <div class="section-grid section-grid-2">
+
+      <!-- Write Pipeline card -->
+      <div class="card" id="throughput-card">
+        <div class="card-header">
+          <span class="card-title">Write Pipeline</span>
+        </div>
+        <div class="card-subtitle">Write throughput and batching efficiency. High contention indicates hot-key pressure.</div>
+        <div class="stat-grid" id="cmdq-stats">
+          <div class="stat"><div class="stat-value primary" id="cmdq-writes-sec">—</div><div class="stat-label">Writes/sec</div></div>
+          <div class="stat"><div class="stat-value" id="cmdq-avg-batch">—</div><div class="stat-label">Avg Batch</div></div>
+          <div class="stat"><div class="stat-value" id="cmdq-avg-latency">—</div><div class="stat-label">Avg Latency</div></div>
+          <div class="stat"><div class="stat-value warning" id="cmdq-contention">—</div><div class="stat-label">Contention</div></div>
+        </div>
+        <div class="chart-container" id="cmdq-chart"></div>
+      </div>
+
+      <!-- Connection pool card -->
+      <div class="card" id="pool-card">
+        <div class="card-header">
+          <span class="card-title">Connection Pools</span>
+        </div>
+        <div class="card-subtitle">PostgreSQL connections. Busy ≈ Total signals pool exhaustion risk.</div>
+        <div class="stat-grid" id="pool-stats">
+          <div class="stat"><div class="stat-value primary" id="pool-write-total">—</div><div class="stat-label">Write Total</div></div>
+          <div class="stat"><div class="stat-value warning" id="pool-write-acquired">—</div><div class="stat-label">Write Busy</div></div>
+          <div class="stat"><div class="stat-value primary" id="pool-read-total">—</div><div class="stat-label">Read Total</div></div>
+          <div class="stat"><div class="stat-value warning" id="pool-read-acquired">—</div><div class="stat-label">Read Busy</div></div>
+        </div>
+        <div class="chart-container" id="pool-chart"></div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- Storage -->
+  <section class="section">
+    <h2 class="section-title">Storage</h2>
+    <div class="section-grid section-grid-2">
+
+      <!-- Key space card -->
+      <div class="card" id="keyspace-card">
+        <div class="card-header">
+          <span class="card-title">Key Space</span>
+          <span class="card-badge" id="keyspace-total">0 keys</span>
+        </div>
+        <div class="card-subtitle">Distribution of Kubernetes resources stored in the database.</div>
+        <div id="keyspace-bars"></div>
+        <div class="chart-container-tall" id="keyspace-chart"></div>
+      </div>
+
+      <!-- Partitions card -->
+      <div class="card" id="partition-card">
+        <div class="card-header">
+          <span class="card-title">Partitions</span>
+          <span class="card-badge" id="partition-count">0</span>
+        </div>
+        <div class="card-subtitle">PostgreSQL table partitions by revision range. Active partition (green) receives writes. Row counts are estimates from pg_class.</div>
+        <div class="partition-bar" id="partition-bar"></div>
+        <div class="table-scroll" style="margin-top:12px">
+          <table class="data-table" id="partition-table">
+            <thead>
+              <tr><th>Name</th><th>Min Rev</th><th>Max Rev</th><th>Range</th><th>Est. Rows</th></tr>
+            </thead>
+            <tbody id="partition-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+</div>
+
+<script src="echarts.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

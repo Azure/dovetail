@@ -45,6 +45,9 @@ func (m *mockBroadcasterStorer) UnregisterExactWatch(key []byte)        {}
 func (m *mockBroadcasterStorer) UnregisterPrefixWatch(prefix []byte)    {}
 func (m *mockBroadcasterStorer) UnregisterRangeWatch(start, end []byte) {}
 func (m *mockBroadcasterStorer) WatchRegistryStats() WatchStats         { return WatchStats{} }
+func (m *mockBroadcasterStorer) WatchRegistryPatternStats() []WatchPatternInfo {
+	return nil
+}
 
 func (m *mockBroadcasterStorer) Snapshot(ctx context.Context) (*Snapshot, error) {
 	if m.snapshotFn != nil {

@@ -38,6 +38,7 @@ func (m *mockStorer) UnregisterExactWatch(_ []byte)                  {}
 func (m *mockStorer) UnregisterPrefixWatch(_ []byte)                 {}
 func (m *mockStorer) UnregisterRangeWatch(_, _ []byte)               {}
 func (m *mockStorer) WatchRegistryStats() WatchStats                 { return WatchStats{} }
+func (m *mockStorer) WatchRegistryPatternStats() []WatchPatternInfo  { return nil }
 
 func TestClusterHandler_MemberList(t *testing.T) {
 	t.Parallel()
