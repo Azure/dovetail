@@ -169,3 +169,78 @@ func TestEnvVarNotSetUsesConfigLevel(t *testing.T) {
 		t.Error("Expected logger to have DEBUG level from config when no environment variable is set")
 	}
 }
+
+func TestDovetailLogLevelEnvVar(t *testing.T) {
+	// Skip if either env var is set externally
+	if os.Getenv("LOG_LEVEL") != "" || os.Getenv("DOVETAIL_LOG_LEVEL") != "" {
+		t.Skip("LOG_LEVEL or DOVETAIL_LOG_LEVEL environment variable is set, skipping.")
+	}
+
+	// Save and restore both env vars
+	origLogLevel := os.Getenv("LOG_LEVEL")
+	origDovetailLevel := os.Getenv("DOVETAIL_LOG_LEVEL")
+	defer func() {
+		if origLogLevel != "" {
+			os.Setenv("LOG_LEVEL", origLogLevel)
+		} else {
+			os.Unsetenv("LOG_LEVEL")
+		}
+		if origDovetailLevel != "" {
+			os.Setenv("DOVETAIL_LOG_LEVEL", origDovetailLevel)
+		} else {
+			os.Unsetenv("DOVETAIL_LOG_LEVEL")
+		}
+	}()
+
+	t.Run("DOVETAIL_LOG_LEVEL used when LOG_LEVEL not set", func(t *testing.T) {
+		os.Unsetenv("LOG_LEVEL")
+		os.Setenv("DOVETAIL_LOG_LEVEL", "DEBUG")
+
+		level, isSet := parseLevelFromEnvWithFlag()
+		if level != LevelDebug {
+			t.Errorf("parseLevelFromEnvWithFlag() level = %v, want %v", level, LevelDebug)
+		}
+		if !isSet {
+			t.Error("parseLevelFromEnvWithFlag() isSet = false, want true")
+		}
+	})
+
+	t.Run("DOVETAIL_LOG_LEVEL takes precedence over LOG_LEVEL", func(t *testing.T) {
+		os.Setenv("LOG_LEVEL", "ERROR")
+		os.Setenv("DOVETAIL_LOG_LEVEL", "DEBUG")
+
+		level, isSet := parseLevelFromEnvWithFlag()
+		if level != LevelDebug {
+			t.Errorf("parseLevelFromEnvWithFlag() level = %v, want %v (DOVETAIL_LOG_LEVEL should take precedence)", level, LevelDebug)
+		}
+		if !isSet {
+			t.Error("parseLevelFromEnvWithFlag() isSet = false, want true")
+		}
+	})
+
+	t.Run("LOG_LEVEL used as fallback when DOVETAIL_LOG_LEVEL not set", func(t *testing.T) {
+		os.Unsetenv("DOVETAIL_LOG_LEVEL")
+		os.Setenv("LOG_LEVEL", "WARN")
+
+		level, isSet := parseLevelFromEnvWithFlag()
+		if level != LevelWarn {
+			t.Errorf("parseLevelFromEnvWithFlag() level = %v, want %v", level, LevelWarn)
+		}
+		if !isSet {
+			t.Error("parseLevelFromEnvWithFlag() isSet = false, want true")
+		}
+	})
+
+	t.Run("neither env var set returns default", func(t *testing.T) {
+		os.Unsetenv("LOG_LEVEL")
+		os.Unsetenv("DOVETAIL_LOG_LEVEL")
+
+		level, isSet := parseLevelFromEnvWithFlag()
+		if level != LevelInfo {
+			t.Errorf("parseLevelFromEnvWithFlag() level = %v, want %v", level, LevelInfo)
+		}
+		if isSet {
+			t.Error("parseLevelFromEnvWithFlag() isSet = true, want false")
+		}
+	})
+}

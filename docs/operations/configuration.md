@@ -2,64 +2,120 @@
 
 This document provides a complete reference for Dovetail configuration options.
 
+Every CLI flag can also be set via a `DOVETAIL_*` environment variable. Precedence:
+**explicit CLI flag > environment variable > compiled default**.
+
+When running as a systemd service, all configuration is typically done through
+`/etc/default/dovetail`. See [Deployment](deployment.md) for details.
+
 ## Command-Line Flags
 
 ### Required Flags
 
-| Flag | Description |
-|------|-------------|
-| `--namespace` | Namespace identifier for this instance. Must contain only letters, numbers, and hyphens. |
-| `--postgres-dsn` | PostgreSQL connection string (required when using postgres backend) |
+| Flag | Environment Variable | Description |
+|------|---------------------|-------------|
+| `--namespace` | `DOVETAIL_NAMESPACE` | Namespace identifier for this instance. Must contain only letters, numbers, and hyphens. |
+| `--postgres-dsn` | `DOVETAIL_POSTGRES_DSN` | PostgreSQL connection string (visible in `ps` — use DSN file in production) |
+| `--postgres-dsn-file` | `DOVETAIL_POSTGRES_DSN_FILE` | Path to file containing PostgreSQL connection string (recommended for production) |
+
+> **Note:** Setting both a DSN string and a DSN file (by any combination of flags
+> and environment variables) is a configuration error — the service will refuse to start.
 
 ### Network Flags
 
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--port` | `3379` | Port for gRPC/HTTP server |
-| `--pprof-port` | `6060` | Port for pprof server (localhost only). Set empty to disable. |
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--port` | `DOVETAIL_PORT` | `3379` | Port for gRPC/HTTP server |
+| `--pprof-port` | `DOVETAIL_PPROF_PORT` | `6060` | Port for pprof server (localhost only). Set empty to disable. |
 
 ### Backend Flags
 
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--backend` | `postgres` | Backend type. Currently only `postgres` is supported. |
-| `--postgres-dsn` | | PostgreSQL connection string |
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--backend` | `DOVETAIL_BACKEND` | `postgres` | Backend type. Currently only `postgres` is supported. |
 
 ### TLS Flags
 
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--cert-file` | | Path to TLS certificate file |
-| `--key-file` | | Path to TLS private key file |
-| `--trusted-ca-file` | | Path to CA certificate for client verification |
-| `--client-cert-auth` | `false` | Enable client certificate authentication |
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--cert-file` | `DOVETAIL_CERT_FILE` | | Path to TLS certificate file |
+| `--key-file` | `DOVETAIL_KEY_FILE` | | Path to TLS private key file |
+| `--trusted-ca-file` | `DOVETAIL_TRUSTED_CA_FILE` | | Path to CA certificate for client verification |
+| `--client-cert-auth` | `DOVETAIL_CLIENT_CERT_AUTH` | `false` | Enable client certificate authentication |
 
 ### Cache Flags
 
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--cache-dir` | `/tmp/dovetail-cache` | Directory for disk cache storage |
-| `--cache-memory-size` | `0` | Maximum memory for cache in bytes (0 = unlimited) |
-| `--cache-segment-size` | `67108864` | Cache segment size in bytes (64 MB) |
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--cache-dir` | `DOVETAIL_CACHE_DIR` | `/tmp/dovetail-cache` | Directory for disk cache storage |
+| `--cache-memory-size` | `DOVETAIL_CACHE_MEMORY_SIZE` | `0` | Maximum memory for cache in bytes (0 = unlimited) |
+| `--cache-segment-size` | `DOVETAIL_CACHE_SEGMENT_SIZE` | `67108864` | Cache segment size in bytes (64 MB) |
 
-## Environment Variables
+### Request Limit Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--max-request-bytes` | `DOVETAIL_MAX_REQUEST_BYTES` | `1572864` | Maximum size of any request in bytes (1.5 MiB) |
+| `--max-delete-range` | `DOVETAIL_MAX_DELETE_RANGE` | `100000` | Maximum keys to delete in a single DeleteRange (0 = unlimited) |
+
+### Connection Pool Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--write-pool-max-conns` | `DOVETAIL_WRITE_POOL_MAX_CONNS` | `30` | Maximum connections in write pool |
+| `--write-pool-min-conns` | `DOVETAIL_WRITE_POOL_MIN_CONNS` | `10` | Minimum connections in write pool |
+| `--read-pool-max-conns` | `DOVETAIL_READ_POOL_MAX_CONNS` | `30` | Maximum connections in read pool |
+| `--read-pool-min-conns` | `DOVETAIL_READ_POOL_MIN_CONNS` | `10` | Minimum connections in read pool |
+
+### Batching Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--write-batch-size` | `DOVETAIL_WRITE_BATCH_SIZE` | `1000` | Maximum commands per write batch |
+| `--write-batch-wait-ms` | `DOVETAIL_WRITE_BATCH_WAIT_MS` | `10` | Maximum wait time (ms) before flushing write batch |
+| `--read-batch-size` | `DOVETAIL_READ_BATCH_SIZE` | `500` | Maximum queries per read batch |
+| `--read-batch-wait-ms` | `DOVETAIL_READ_BATCH_WAIT_MS` | `5` | Maximum wait time (ms) before flushing read batch |
+
+### Leader Election Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--leader-heartbeat-interval` | `DOVETAIL_LEADER_HEARTBEAT_INTERVAL` | `1s` | Interval between leader heartbeats |
+| `--leader-lease-timeout` | `DOVETAIL_LEADER_LEASE_TIMEOUT` | `5s` | Timeout before leader lease expires |
+| `--grpc-address` | `DOVETAIL_GRPC_ADDRESS` | `:50051` | Address for gRPC server (leader coordination) |
+
+### Logging Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--json-logs` | `DOVETAIL_JSON_LOGS` | `false` | Output logs as JSON instead of human-readable format |
+
+## Environment-Only Variables
+
+These variables are read directly by internal packages and have no corresponding
+CLI flags. They are documented in `/etc/default/dovetail`.
 
 ### Performance Tuning
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DOVETAIL_WRITE_EXECUTORS` | `4` | Number of parallel write executors |
+| `DOVETAIL_WRITE_EXECUTORS` | `8` | Number of parallel write executors |
 | `DOVETAIL_READ_WORKERS` | `4` | Number of read batch workers |
-| `DOVETAIL_RANGE_MULTIPLEXER_WORKERS` | `0` | Workers for range query multiplexer (0 = disabled) |
+| `DOVETAIL_RANGE_MULTIPLEXER_WORKERS` | `4` | Workers for range query multiplexer |
 | `DOVETAIL_PROGRESS_INTERVAL` | `5s` | Interval for watch progress notifications |
 
-**Note:** For numeric environment variables, a value of `0` means "use default" or "disabled" depending on the variable. Explicitly setting a value overrides the default behavior.
+### PostgreSQL Tuning
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DOVETAIL_SYNC_COMMIT` | _(unset — PostgreSQL default)_ | PostgreSQL `synchronous_commit` setting: `on`, `off`, or `local` |
 
 ### Logging
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `LOG_LEVEL` | `INFO` | Logging level (DEBUG, INFO, WARN, ERROR) |
+| `DOVETAIL_LOG_LEVEL` | `INFO` | Logging level (DEBUG, INFO, WARN, ERROR). Takes precedence over `LOG_LEVEL`. |
+| `LOG_LEVEL` | `INFO` | Logging level (legacy; use `DOVETAIL_LOG_LEVEL` for new deployments) |
 
 ## PostgreSQL DSN Format
 

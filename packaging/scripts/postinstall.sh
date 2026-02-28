@@ -5,11 +5,17 @@ set -e
 mkdir -p /etc/dovetail
 mkdir -p /var/lib/dovetail/cache
 
-# Set ownership
+# Set ownership and permissions
 chown -R dovetail:dovetail /var/lib/dovetail
 chown -R dovetail:dovetail /etc/dovetail
 chmod 750 /var/lib/dovetail
 chmod 750 /etc/dovetail
+
+# Ensure the environment file has correct permissions (readable by service only)
+if [ -f /etc/default/dovetail ]; then
+    chown root:dovetail /etc/default/dovetail
+    chmod 0640 /etc/default/dovetail
+fi
 
 # Reload systemd and enable service
 systemctl daemon-reload
@@ -21,9 +27,10 @@ echo "Dovetail has been installed successfully!"
 echo "=========================================="
 echo ""
 echo "Before starting the service, configure it by editing:"
-echo "  /etc/systemd/system/dovetail.service"
+echo "  /etc/default/dovetail"
 echo ""
-echo "At minimum, update the --postgres-dsn flag with your PostgreSQL connection string."
+echo "At minimum, set DOVETAIL_NAMESPACE and one of:"
+echo "  DOVETAIL_POSTGRES_DSN or DOVETAIL_POSTGRES_DSN_FILE"
 echo ""
 echo "Then start the service with:"
 echo "  sudo systemctl start dovetail"

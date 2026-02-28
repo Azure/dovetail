@@ -100,36 +100,35 @@ volumes:
 
 ### Systemd Service
 
-Create `/etc/systemd/system/dovetail.service`:
-
-```ini
-[Unit]
-Description=Dovetail etcd-compatible server
-After=network.target postgresql.service
-Requires=postgresql.service
-
-[Service]
-Type=simple
-User=dovetail
-Group=dovetail
-ExecStart=/usr/local/bin/dovetail \
-    --namespace=default \
-    --postgres-dsn=postgres://dovetail:password@localhost:5432/dovetail?sslmode=disable \
-    --cache-dir=/var/lib/dovetail/cache
-Restart=always
-RestartSec=5
-LimitNOFILE=65536
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Enable and start:
+Dovetail ships with a systemd unit and environment file when installed from the
+deb/rpm package. All configuration is via `/etc/default/dovetail`:
 
 ```bash
-sudo systemctl daemon-reload
+# 1. Edit the environment file (at minimum: DOVETAIL_NAMESPACE and DSN)
+sudo vim /etc/default/dovetail
+
+# 2. Enable and start
 sudo systemctl enable dovetail
 sudo systemctl start dovetail
+
+# 3. Check status
+sudo systemctl status dovetail
+journalctl -u dovetail -f
+```
+
+The unit file lives at `/usr/lib/systemd/system/dovetail.service` (vendor
+location). To override specific directives without editing the vendor file:
+
+```bash
+sudo systemctl edit dovetail
+# This creates /etc/systemd/system/dovetail.service.d/override.conf
+```
+
+Example override — increase the file descriptor limit:
+
+```ini
+[Service]
+LimitNOFILE=131072
 ```
 
 ## Multi-Instance Deployment
@@ -292,11 +291,12 @@ stringData:
 
 | Variable | Description |
 |----------|-------------|
-| `DOVETAIL_WRITE_EXECUTORS` | Number of write executors (default: 4) |
+| `DOVETAIL_WRITE_EXECUTORS` | Number of write executors (default: 8) |
 | `DOVETAIL_READ_WORKERS` | Number of read workers (default: 4) |
-| `DOVETAIL_RANGE_MULTIPLEXER_WORKERS` | Workers for range query multiplexer (default: 0, disabled) |
+| `DOVETAIL_RANGE_MULTIPLEXER_WORKERS` | Workers for range query multiplexer (default: 4) |
 | `DOVETAIL_PROGRESS_INTERVAL` | Interval for watch progress notifications (default: 5s) |
-| `LOG_LEVEL` | Logging level (DEBUG, INFO, WARN, ERROR) |
+| `DOVETAIL_LOG_LEVEL` | Logging level: DEBUG, INFO, WARN, ERROR (default: INFO) |
+| `LOG_LEVEL` | Logging level (legacy; `DOVETAIL_LOG_LEVEL` takes precedence) |
 
 ## TLS Configuration
 

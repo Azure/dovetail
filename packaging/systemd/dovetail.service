@@ -1,6 +1,6 @@
 [Unit]
 Description=Dovetail etcd-compatible server backed by PostgreSQL
-Documentation=https://github.com/OWNER/dovetail
+Documentation=https://github.com/Azure/dovetail
 After=network-online.target
 Wants=network-online.target
 
@@ -9,11 +9,13 @@ Type=simple
 User=dovetail
 Group=dovetail
 
-# Edit the flags below to configure dovetail for your environment
-ExecStart=/usr/bin/dovetail \
-    --namespace=default \
-    --postgres-dsn=postgres://dovetail:password@localhost:5432/dovetail?sslmode=disable \
-    --cache-dir=/var/lib/dovetail/cache
+# All configuration comes from environment variables.
+# Edit /etc/default/dovetail — do not edit this unit file directly.
+# To override specific directives, use:
+#   sudo systemctl edit dovetail
+# which creates /etc/systemd/system/dovetail.service.d/override.conf
+EnvironmentFile=/etc/default/dovetail
+ExecStart=/usr/bin/dovetail
 
 Restart=always
 RestartSec=5
@@ -24,7 +26,29 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+# Allow writing to cache and data directories
 ReadWritePaths=/var/lib/dovetail
+
+# Capabilities: none needed for a userspace TCP server
+CapabilityBoundingSet=
+AmbientCapabilities=
 
 [Install]
 WantedBy=multi-user.target
