@@ -61,10 +61,14 @@ type Config struct {
 	DisableAsync bool     // Disable async logging (for testing)
 }
 
-// parseLevelFromEnv parses the LOG_LEVEL environment variable and returns the corresponding level
-// Returns the level and a boolean indicating if the env var was set
+// parseLevelFromEnv parses the log level from environment variables and returns the corresponding level.
+// Precedence: DOVETAIL_LOG_LEVEL > LOG_LEVEL.
+// Returns the level and a boolean indicating if any env var was set.
 func parseLevelFromEnvWithFlag() (Level, bool) {
-	levelStr := os.Getenv("LOG_LEVEL")
+	levelStr := os.Getenv("DOVETAIL_LOG_LEVEL")
+	if levelStr == "" {
+		levelStr = os.Getenv("LOG_LEVEL")
+	}
 	if levelStr == "" {
 		return LevelInfo, false // not set
 	}

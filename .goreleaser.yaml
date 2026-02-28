@@ -75,7 +75,10 @@ nfpms:
       - dovetail-ctl
     contents:
       - src: packaging/systemd/dovetail.service
-        dst: /etc/systemd/system/dovetail.service
+        dst: /usr/lib/systemd/system/dovetail.service
+        type: "config|noreplace"
+      - src: packaging/default/dovetail
+        dst: /etc/default/dovetail
         type: "config|noreplace"
     scripts:
       preinstall: packaging/scripts/preinstall.sh

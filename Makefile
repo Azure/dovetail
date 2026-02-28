@@ -14,7 +14,7 @@ GO_BUILD := CGO_ENABLED=$(CGO_ENABLED) go build
 # Platforms for cross-compilation
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: all build dovetail dovetail-ctl clean test test-int test-etcd test-all cover fuzz fmt vet help cross-compile linux darwin
+.PHONY: all build dovetail dovetail-ctl clean test test-int test-etcd test-all cover fuzz fmt vet help cross-compile linux darwin packages
 
 # Default target
 all: build
@@ -64,6 +64,10 @@ darwin:
 		CGO_ENABLED=$(CGO_ENABLED) GOOS=darwin GOARCH=$$arch go build -o $(BINARY_DIR)/dovetail-ctl-darwin-$$arch $(DOVETAIL_CTL_SRC); \
 	done
 
+# Build deb/rpm packages using goreleaser snapshot (requires goreleaser)
+packages:
+	goreleaser release --snapshot --clean --skip=sign,publish,docker
+
 # Run unit tests (short mode)
 test:
 	go test ./... -v -short -count=1
@@ -94,6 +98,7 @@ fuzz:
 # Remove build artifacts
 clean:
 	rm -rf $(BINARY_DIR)
+	rm -rf dist
 	rm -f coverage.out
 
 # Format code
@@ -118,6 +123,9 @@ help:
 	@echo "  linux          Build both binaries for linux (amd64 + arm64)"
 	@echo "  darwin         Build both binaries for darwin/macOS (amd64 + arm64)"
 	@echo ""
+	@echo "Packaging:"
+	@echo "  packages       Build deb/rpm packages via goreleaser snapshot (requires goreleaser)"
+	@echo ""
 	@echo "Test:"
 	@echo "  test           Run unit tests (short mode)"
 	@echo "  test-int       Run integration tests (no etcd)"
@@ -127,7 +135,7 @@ help:
 	@echo "  fuzz           Run fuzz tests (default 30s, override: FUZZTIME=60s make fuzz)"
 	@echo ""
 	@echo "Utility:"
-	@echo "  clean          Remove bin/ directory and coverage.out"
+	@echo "  clean          Remove bin/, dist/ directories and coverage.out"
 	@echo "  fmt            Run go fmt"
 	@echo "  vet            Run go vet"
 	@echo "  help           Show this help message"

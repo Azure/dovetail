@@ -1,0 +1,495 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// newTestCmd creates a cobra command with all dovetail flags registered,
+// suitable for testing resolveEnvVars and resolvePostgresDSN.
+func newTestCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:  "test",
+		RunE: func(cmd *cobra.Command, args []string) error { return nil },
+	}
+
+	cmd.Flags().StringVar(&port, "port", "3379", "")
+	cmd.Flags().StringVar(&pprofPort, "pprof-port", "6060", "")
+	cmd.Flags().StringVar(&namespace, "namespace", "", "")
+	cmd.Flags().StringVar(&certFile, "cert-file", "", "")
+	cmd.Flags().StringVar(&keyFile, "key-file", "", "")
+	cmd.Flags().BoolVar(&clientCertAuth, "client-cert-auth", false, "")
+	cmd.Flags().StringVar(&trustedCAFile, "trusted-ca-file", "", "")
+	cmd.Flags().StringVar(&backendType, "backend", "postgres", "")
+	cmd.Flags().StringVar(&postgresDSN, "postgres-dsn", "", "")
+	cmd.Flags().StringVar(&postgresDSNFile, "postgres-dsn-file", "", "")
+	cmd.Flags().StringVar(&cacheDir, "cache-dir", "/tmp/dovetail-cache", "")
+	cmd.Flags().Int64Var(&cacheMemorySize, "cache-memory-size", 0, "")
+	cmd.Flags().Int64Var(&cacheSegmentSize, "cache-segment-size", 64*1024*1024, "")
+	cmd.PersistentFlags().BoolVar(&jsonLogs, "json-logs", false, "")
+	cmd.Flags().Int64Var(&maxRequestBytes, "max-request-bytes", defaultMaxRequestBytes, "")
+	cmd.Flags().Int64Var(&maxDeleteRange, "max-delete-range", defaultMaxDeleteRange, "")
+	cmd.Flags().Int32Var(&writePoolMaxConns, "write-pool-max-conns", 30, "")
+	cmd.Flags().Int32Var(&writePoolMinConns, "write-pool-min-conns", 10, "")
+	cmd.Flags().Int32Var(&readPoolMaxConns, "read-pool-max-conns", 30, "")
+	cmd.Flags().Int32Var(&readPoolMinConns, "read-pool-min-conns", 10, "")
+	cmd.Flags().IntVar(&writeBatchSize, "write-batch-size", 1000, "")
+	cmd.Flags().IntVar(&writeBatchWaitMs, "write-batch-wait-ms", 10, "")
+	cmd.Flags().IntVar(&readBatchSize, "read-batch-size", 500, "")
+	cmd.Flags().IntVar(&readBatchWaitMs, "read-batch-wait-ms", 5, "")
+	cmd.Flags().StringVar(&leaderHeartbeatInterval, "leader-heartbeat-interval", "1s", "")
+	cmd.Flags().StringVar(&leaderLeaseTimeout, "leader-lease-timeout", "5s", "")
+	cmd.Flags().StringVar(&grpcAddress, "grpc-address", ":50051", "")
+
+	return cmd
+}
+
+// resetFlags resets all global flag variables to their zero values.
+func resetFlags() {
+	port = ""
+	pprofPort = ""
+	namespace = ""
+	certFile = ""
+	keyFile = ""
+	clientCertAuth = false
+	trustedCAFile = ""
+	backendType = ""
+	postgresDSN = ""
+	postgresDSNFile = ""
+	cacheDir = ""
+	cacheMemorySize = 0
+	cacheSegmentSize = 0
+	jsonLogs = false
+	maxRequestBytes = 0
+	maxDeleteRange = 0
+	writePoolMaxConns = 0
+	writePoolMinConns = 0
+	readPoolMaxConns = 0
+	readPoolMinConns = 0
+	writeBatchSize = 0
+	writeBatchWaitMs = 0
+	readBatchSize = 0
+	readBatchWaitMs = 0
+	leaderHeartbeatInterval = ""
+	leaderLeaseTimeout = ""
+	grpcAddress = ""
+}
+
+// Note: Tests that use t.Setenv cannot use t.Parallel() — this is a Go testing
+// framework restriction. Only tests that don't modify the environment use t.Parallel().
+
+func TestResolveEnvVars(t *testing.T) {
+	tests := []struct {
+		name      string
+		envVars   map[string]string
+		cliArgs   []string
+		checkFlag string
+		want      string
+	}{
+		{
+			name:      "env var used when flag not set",
+			envVars:   map[string]string{"DOVETAIL_PORT": "2379"},
+			cliArgs:   nil,
+			checkFlag: "port",
+			want:      "2379",
+		},
+		{
+			name:      "explicit flag overrides env var",
+			envVars:   map[string]string{"DOVETAIL_PORT": "2379"},
+			cliArgs:   []string{"--port=9999"},
+			checkFlag: "port",
+			want:      "9999",
+		},
+		{
+			name:      "default used when neither flag nor env var set",
+			checkFlag: "port",
+			want:      "3379",
+		},
+		{
+			name:      "string env var for namespace",
+			envVars:   map[string]string{"DOVETAIL_NAMESPACE": "prod-cluster"},
+			checkFlag: "namespace",
+			want:      "prod-cluster",
+		},
+		{
+			name:      "bool env var true",
+			envVars:   map[string]string{"DOVETAIL_CLIENT_CERT_AUTH": "true"},
+			checkFlag: "client-cert-auth",
+			want:      "true",
+		},
+		{
+			name:      "bool env var false",
+			envVars:   map[string]string{"DOVETAIL_CLIENT_CERT_AUTH": "false"},
+			checkFlag: "client-cert-auth",
+			want:      "false",
+		},
+		{
+			name:      "int64 env var for max-request-bytes",
+			envVars:   map[string]string{"DOVETAIL_MAX_REQUEST_BYTES": "4194304"},
+			checkFlag: "max-request-bytes",
+			want:      "4194304",
+		},
+		{
+			name:      "int32 env var for write-pool-max-conns",
+			envVars:   map[string]string{"DOVETAIL_WRITE_POOL_MAX_CONNS": "50"},
+			checkFlag: "write-pool-max-conns",
+			want:      "50",
+		},
+		{
+			name:      "int env var for write-batch-size",
+			envVars:   map[string]string{"DOVETAIL_WRITE_BATCH_SIZE": "2000"},
+			checkFlag: "write-batch-size",
+			want:      "2000",
+		},
+		{
+			name:      "cache-dir env var",
+			envVars:   map[string]string{"DOVETAIL_CACHE_DIR": "/var/lib/dovetail/cache"},
+			checkFlag: "cache-dir",
+			want:      "/var/lib/dovetail/cache",
+		},
+		{
+			name:      "grpc-address env var",
+			envVars:   map[string]string{"DOVETAIL_GRPC_ADDRESS": "0.0.0.0:50051"},
+			checkFlag: "grpc-address",
+			want:      "0.0.0.0:50051",
+		},
+		{
+			name:      "json-logs env var",
+			envVars:   map[string]string{"DOVETAIL_JSON_LOGS": "true"},
+			checkFlag: "json-logs",
+			want:      "true",
+		},
+		{
+			name:      "leader-heartbeat-interval env var",
+			envVars:   map[string]string{"DOVETAIL_LEADER_HEARTBEAT_INTERVAL": "2s"},
+			checkFlag: "leader-heartbeat-interval",
+			want:      "2s",
+		},
+		{
+			name:      "pprof-port env var",
+			envVars:   map[string]string{"DOVETAIL_PPROF_PORT": "7070"},
+			checkFlag: "pprof-port",
+			want:      "7070",
+		},
+		{
+			name:      "cert-file env var",
+			envVars:   map[string]string{"DOVETAIL_CERT_FILE": "/etc/dovetail/server.crt"},
+			checkFlag: "cert-file",
+			want:      "/etc/dovetail/server.crt",
+		},
+		{
+			name:      "backend env var",
+			envVars:   map[string]string{"DOVETAIL_BACKEND": "postgres"},
+			checkFlag: "backend",
+			want:      "postgres",
+		},
+		{
+			name:      "max-delete-range env var",
+			envVars:   map[string]string{"DOVETAIL_MAX_DELETE_RANGE": "50000"},
+			checkFlag: "max-delete-range",
+			want:      "50000",
+		},
+		{
+			name:      "read-pool-max-conns env var",
+			envVars:   map[string]string{"DOVETAIL_READ_POOL_MAX_CONNS": "60"},
+			checkFlag: "read-pool-max-conns",
+			want:      "60",
+		},
+		{
+			name:      "read-batch-size env var",
+			envVars:   map[string]string{"DOVETAIL_READ_BATCH_SIZE": "1000"},
+			checkFlag: "read-batch-size",
+			want:      "1000",
+		},
+		{
+			name:      "leader-lease-timeout env var",
+			envVars:   map[string]string{"DOVETAIL_LEADER_LEASE_TIMEOUT": "10s"},
+			checkFlag: "leader-lease-timeout",
+			want:      "10s",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetFlags()
+			cmd := newTestCmd()
+
+			// Set env vars
+			for k, v := range tt.envVars {
+				t.Setenv(k, v)
+			}
+
+			// Parse CLI args (simulates command-line usage)
+			if len(tt.cliArgs) > 0 {
+				require.NoError(t, cmd.ParseFlags(tt.cliArgs))
+			}
+
+			// Run the resolver
+			err := resolveEnvVars(cmd)
+			require.NoError(t, err)
+
+			// Look up the flag value, checking both Flags() and PersistentFlags()
+			f := lookupFlag(cmd, tt.checkFlag)
+			require.NotNil(t, f, "flag %q not found", tt.checkFlag)
+			assert.Equal(t, tt.want, f.Value.String())
+		})
+	}
+}
+
+func TestResolveEnvVars_InvalidValues(t *testing.T) {
+	tests := []struct {
+		name    string
+		envVars map[string]string
+		wantErr string
+	}{
+		{
+			name:    "invalid bool env var",
+			envVars: map[string]string{"DOVETAIL_CLIENT_CERT_AUTH": "notabool"},
+			wantErr: "DOVETAIL_CLIENT_CERT_AUTH",
+		},
+		{
+			name:    "invalid int64 env var",
+			envVars: map[string]string{"DOVETAIL_MAX_REQUEST_BYTES": "notanumber"},
+			wantErr: "DOVETAIL_MAX_REQUEST_BYTES",
+		},
+		{
+			name:    "invalid int32 env var",
+			envVars: map[string]string{"DOVETAIL_WRITE_POOL_MAX_CONNS": "abc"},
+			wantErr: "DOVETAIL_WRITE_POOL_MAX_CONNS",
+		},
+		{
+			name:    "invalid int env var",
+			envVars: map[string]string{"DOVETAIL_WRITE_BATCH_SIZE": "xyz"},
+			wantErr: "DOVETAIL_WRITE_BATCH_SIZE",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetFlags()
+			cmd := newTestCmd()
+
+			for k, v := range tt.envVars {
+				t.Setenv(k, v)
+			}
+
+			err := resolveEnvVars(cmd)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
+func TestResolveEnvVars_AllBindings(t *testing.T) {
+	t.Parallel()
+
+	// Verify that every entry in envVarBindings corresponds to a registered flag
+	resetFlags()
+	cmd := newTestCmd()
+	for _, b := range envVarBindings {
+		t.Run(b.flag, func(t *testing.T) {
+			t.Parallel()
+			f := cmd.Flags().Lookup(b.flag)
+			if f == nil {
+				f = cmd.PersistentFlags().Lookup(b.flag)
+			}
+			require.NotNil(t, f, "flag %q referenced in envVarBindings but not registered on command", b.flag)
+		})
+	}
+}
+
+func TestResolvePostgresDSN(t *testing.T) {
+	tests := []struct {
+		name       string
+		cliArgs    []string
+		envVars    map[string]string
+		setupFiles func(t *testing.T, tmpDir string) // optional setup for file-based tests
+		wantDSN    string
+		wantSource string
+		wantErr    string
+	}{
+		{
+			name:       "DSN from flag",
+			cliArgs:    []string{"--postgres-dsn=postgres://flag@localhost/db"},
+			wantDSN:    "postgres://flag@localhost/db",
+			wantSource: "flag",
+		},
+		{
+			name:       "DSN from env var",
+			envVars:    map[string]string{"DOVETAIL_POSTGRES_DSN": "postgres://env@localhost/db"},
+			wantDSN:    "postgres://env@localhost/db",
+			wantSource: "environment",
+		},
+		{
+			name:       "DSN flag overrides DSN env var",
+			cliArgs:    []string{"--postgres-dsn=postgres://flag@localhost/db"},
+			envVars:    map[string]string{"DOVETAIL_POSTGRES_DSN": "postgres://env@localhost/db"},
+			wantDSN:    "postgres://flag@localhost/db",
+			wantSource: "flag",
+		},
+		{
+			name:    "neither DSN nor DSN file set",
+			wantErr: "postgres DSN required",
+		},
+		{
+			name:    "DSN file does not exist",
+			cliArgs: []string{"--postgres-dsn-file=/nonexistent/path/dsn"},
+			wantErr: "failed to read postgres DSN file",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetFlags()
+			cmd := newTestCmd()
+
+			for k, v := range tt.envVars {
+				t.Setenv(k, v)
+			}
+
+			if len(tt.cliArgs) > 0 {
+				require.NoError(t, cmd.ParseFlags(tt.cliArgs))
+			}
+
+			dsn, source, err := resolvePostgresDSN(cmd)
+
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantDSN, dsn)
+			assert.Equal(t, tt.wantSource, source)
+		})
+	}
+}
+
+func TestResolvePostgresDSN_FileFlag(t *testing.T) {
+	resetFlags()
+	cmd := newTestCmd()
+
+	tmpDir := t.TempDir()
+	dsnFile := filepath.Join(tmpDir, "postgres-dsn")
+	require.NoError(t, os.WriteFile(dsnFile, []byte("postgres://file@localhost/db\n"), 0640))
+
+	require.NoError(t, cmd.ParseFlags([]string{"--postgres-dsn-file=" + dsnFile}))
+
+	dsn, source, err := resolvePostgresDSN(cmd)
+	require.NoError(t, err)
+	assert.Equal(t, "postgres://file@localhost/db", dsn)
+	assert.Contains(t, source, "file")
+}
+
+func TestResolvePostgresDSN_FileEnvVar(t *testing.T) {
+	resetFlags()
+	cmd := newTestCmd()
+
+	tmpDir := t.TempDir()
+	dsnFile := filepath.Join(tmpDir, "postgres-dsn")
+	require.NoError(t, os.WriteFile(dsnFile, []byte("postgres://envfile@localhost/db\n"), 0640))
+
+	t.Setenv("DOVETAIL_POSTGRES_DSN_FILE", dsnFile)
+
+	dsn, source, err := resolvePostgresDSN(cmd)
+	require.NoError(t, err)
+	assert.Equal(t, "postgres://envfile@localhost/db", dsn)
+	assert.Contains(t, source, "file")
+}
+
+func TestResolvePostgresDSN_EmptyFile(t *testing.T) {
+	resetFlags()
+	cmd := newTestCmd()
+
+	tmpDir := t.TempDir()
+	dsnFile := filepath.Join(tmpDir, "postgres-dsn-empty")
+	require.NoError(t, os.WriteFile(dsnFile, []byte("  \n  "), 0640))
+
+	require.NoError(t, cmd.ParseFlags([]string{"--postgres-dsn-file=" + dsnFile}))
+
+	_, _, err := resolvePostgresDSN(cmd)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is empty")
+}
+
+func TestResolvePostgresDSN_ConflictDSNFlagAndFileEnv(t *testing.T) {
+	resetFlags()
+	cmd := newTestCmd()
+
+	tmpDir := t.TempDir()
+	dsnFile := filepath.Join(tmpDir, "postgres-dsn")
+	require.NoError(t, os.WriteFile(dsnFile, []byte("postgres://file@localhost/db"), 0640))
+
+	require.NoError(t, cmd.ParseFlags([]string{"--postgres-dsn=postgres://flag@localhost/db"}))
+	t.Setenv("DOVETAIL_POSTGRES_DSN_FILE", dsnFile)
+
+	_, _, err := resolvePostgresDSN(cmd)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "conflicting configuration")
+}
+
+func TestResolvePostgresDSN_ConflictBothEnvVars(t *testing.T) {
+	resetFlags()
+	cmd := newTestCmd()
+
+	tmpDir := t.TempDir()
+	dsnFile := filepath.Join(tmpDir, "postgres-dsn")
+	require.NoError(t, os.WriteFile(dsnFile, []byte("postgres://file@localhost/db"), 0640))
+
+	t.Setenv("DOVETAIL_POSTGRES_DSN", "postgres://env@localhost/db")
+	t.Setenv("DOVETAIL_POSTGRES_DSN_FILE", dsnFile)
+
+	_, _, err := resolvePostgresDSN(cmd)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "conflicting configuration")
+}
+
+func TestResolvePostgresDSN_ConflictDSNEnvAndFileFlag(t *testing.T) {
+	resetFlags()
+	cmd := newTestCmd()
+
+	tmpDir := t.TempDir()
+	dsnFile := filepath.Join(tmpDir, "postgres-dsn")
+	require.NoError(t, os.WriteFile(dsnFile, []byte("postgres://file@localhost/db"), 0640))
+
+	require.NoError(t, cmd.ParseFlags([]string{"--postgres-dsn-file=" + dsnFile}))
+	t.Setenv("DOVETAIL_POSTGRES_DSN", "postgres://env@localhost/db")
+
+	_, _, err := resolvePostgresDSN(cmd)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "conflicting configuration")
+}
+
+func TestIsValidNamespace(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		namespace string
+		want      bool
+	}{
+		{name: "valid lowercase", namespace: "production", want: true},
+		{name: "valid with hyphens", namespace: "k3s-cluster-1", want: true},
+		{name: "valid uppercase", namespace: "MyCluster", want: true},
+		{name: "valid numbers only", namespace: "123", want: true},
+		{name: "empty string", namespace: "", want: false},
+		{name: "contains underscore", namespace: "my_cluster", want: false},
+		{name: "contains dot", namespace: "my.cluster", want: false},
+		{name: "contains space", namespace: "my cluster", want: false},
+		{name: "contains slash", namespace: "my/cluster", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := isValidNamespace(tt.namespace)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}

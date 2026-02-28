@@ -1,0 +1,166 @@
+# /etc/default/dovetail — Environment configuration for the Dovetail service
+#
+# This file is read by the dovetail.service systemd unit via EnvironmentFile=.
+# Uncomment and edit values below to configure Dovetail. Lines beginning with
+# '#' are ignored. After editing, restart the service:
+#
+#   sudo systemctl restart dovetail
+#
+# Precedence: CLI flag > environment variable > compiled default.
+# See https://github.com/Azure/dovetail for full documentation.
+
+# =============================================================================
+# REQUIRED — The service will not start without these
+# =============================================================================
+
+# Namespace identifier for this Dovetail instance. Must contain only letters,
+# numbers, and hyphens (e.g., "prod", "k3s-cluster-1").
+#DOVETAIL_NAMESPACE=
+
+# PostgreSQL connection string. Use EXACTLY ONE of the two options below.
+#
+# Option 1: Inline DSN (visible in environment — avoid on shared hosts)
+#DOVETAIL_POSTGRES_DSN=postgres://dovetail:password@localhost:5432/dovetail?sslmode=disable
+#
+# Option 2: Path to a file containing the DSN (recommended for production).
+# The file should contain a single line with the connection string.
+# Permissions should be 0640 root:dovetail.
+#DOVETAIL_POSTGRES_DSN_FILE=/etc/dovetail/postgres-dsn
+#
+# WARNING: Setting both DOVETAIL_POSTGRES_DSN and DOVETAIL_POSTGRES_DSN_FILE
+# is a configuration error — the service will refuse to start.
+
+# =============================================================================
+# NETWORK
+# =============================================================================
+
+# Port for the gRPC/HTTP server.
+#DOVETAIL_PORT=3379
+
+# Port for the pprof debug server (binds to localhost only).
+# Set to empty string to disable: DOVETAIL_PPROF_PORT=
+#DOVETAIL_PPROF_PORT=6060
+
+# =============================================================================
+# BACKEND
+# =============================================================================
+
+# Backend storage type. Currently only "postgres" is supported.
+#DOVETAIL_BACKEND=postgres
+
+# =============================================================================
+# TLS
+# =============================================================================
+
+# Path to TLS certificate file (PEM-encoded).
+#DOVETAIL_CERT_FILE=
+
+# Path to TLS private key file (PEM-encoded).
+#DOVETAIL_KEY_FILE=
+
+# Enable mutual TLS — require client certificates.
+#DOVETAIL_CLIENT_CERT_AUTH=false
+
+# Path to CA certificate for verifying client certificates.
+#DOVETAIL_TRUSTED_CA_FILE=
+
+# =============================================================================
+# CACHE
+# =============================================================================
+
+# Directory for the disk-backed event cache. Each namespace gets a subdirectory.
+#DOVETAIL_CACHE_DIR=/var/lib/dovetail/cache
+
+# Maximum memory for the in-memory cache index, in bytes. 0 = unlimited.
+#DOVETAIL_CACHE_MEMORY_SIZE=0
+
+# Segment size for cache files, in bytes (default: 64 MB).
+#DOVETAIL_CACHE_SEGMENT_SIZE=67108864
+
+# =============================================================================
+# LOGGING
+# =============================================================================
+
+# Log output format. Set to "true" for JSON (recommended for production log
+# aggregation). Default is human-readable console format.
+#DOVETAIL_JSON_LOGS=false
+
+# Log level: DEBUG, INFO, WARN, ERROR.
+# DOVETAIL_LOG_LEVEL takes precedence over LOG_LEVEL if both are set.
+#DOVETAIL_LOG_LEVEL=INFO
+#LOG_LEVEL=INFO
+
+# =============================================================================
+# REQUEST LIMITS
+# =============================================================================
+
+# Maximum size of any gRPC request body, in bytes (default: 1.5 MiB).
+# Matches etcd's default for compatibility.
+#DOVETAIL_MAX_REQUEST_BYTES=1572864
+
+# Maximum number of keys a single DeleteRange operation may remove.
+# 0 = unlimited. Default cap prevents accidental mass-deletion.
+#DOVETAIL_MAX_DELETE_RANGE=100000
+
+# =============================================================================
+# CONNECTION POOL TUNING
+# =============================================================================
+
+# Write pool — used for transactions and write operations.
+#DOVETAIL_WRITE_POOL_MAX_CONNS=30
+#DOVETAIL_WRITE_POOL_MIN_CONNS=10
+
+# Read pool — used for range queries and read operations.
+#DOVETAIL_READ_POOL_MAX_CONNS=30
+#DOVETAIL_READ_POOL_MIN_CONNS=10
+
+# =============================================================================
+# BATCHING
+# =============================================================================
+
+# Write batching — groups multiple write commands into a single transaction.
+#DOVETAIL_WRITE_BATCH_SIZE=1000
+#DOVETAIL_WRITE_BATCH_WAIT_MS=10
+
+# Read batching — groups multiple range queries into a single round trip.
+#DOVETAIL_READ_BATCH_SIZE=500
+#DOVETAIL_READ_BATCH_WAIT_MS=5
+
+# =============================================================================
+# LEADER ELECTION
+# =============================================================================
+
+# Interval between leader heartbeats (Go duration syntax).
+#DOVETAIL_LEADER_HEARTBEAT_INTERVAL=1s
+
+# Timeout before a leader lease expires (Go duration syntax).
+#DOVETAIL_LEADER_LEASE_TIMEOUT=5s
+
+# Address for the internal gRPC server used for leader coordination.
+#DOVETAIL_GRPC_ADDRESS=:50051
+
+# =============================================================================
+# ADVANCED TUNING (env-only — no corresponding CLI flags)
+# =============================================================================
+# These variables are read directly by internal packages. They do not have
+# corresponding --flag equivalents.
+
+# Number of parallel write executors. Higher values increase write throughput
+# but use more connections. Set to 1 to serialize writes for debugging.
+#DOVETAIL_WRITE_EXECUTORS=8
+
+# Number of read batcher worker goroutines.
+#DOVETAIL_READ_WORKERS=4
+
+# Number of range query multiplexer workers. Higher values improve range query
+# parallelism at the cost of more connection usage.
+#DOVETAIL_RANGE_MULTIPLEXER_WORKERS=4
+
+# Interval for sending watch progress notifications (Go duration syntax).
+#DOVETAIL_PROGRESS_INTERVAL=5s
+
+# PostgreSQL synchronous_commit setting for the write connection pool.
+# "on"    = wait for WAL flush (default, safe)
+# "off"   = don't wait for WAL flush (faster, risk of losing last few ms on crash)
+# "local" = wait for local WAL flush only (no replica wait)
+#DOVETAIL_SYNC_COMMIT=

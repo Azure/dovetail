@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +17,7 @@ import (
 	"github.com/Azure/dovetail/server"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 const (
@@ -84,13 +84,169 @@ var (
 	grpcAddress             string
 )
 
+// envVarBindings defines the mapping from CLI flag names to environment variables.
+// Flags not listed here are handled specially (e.g., postgres-dsn, postgres-dsn-file).
+var envVarBindings = []envVarBinding{
+	// Network
+	{flag: "port", envVar: "DOVETAIL_PORT"},
+	{flag: "pprof-port", envVar: "DOVETAIL_PPROF_PORT"},
+	{flag: "namespace", envVar: "DOVETAIL_NAMESPACE"},
+
+	// TLS
+	{flag: "cert-file", envVar: "DOVETAIL_CERT_FILE"},
+	{flag: "key-file", envVar: "DOVETAIL_KEY_FILE"},
+	{flag: "client-cert-auth", envVar: "DOVETAIL_CLIENT_CERT_AUTH"},
+	{flag: "trusted-ca-file", envVar: "DOVETAIL_TRUSTED_CA_FILE"},
+
+	// Backend
+	{flag: "backend", envVar: "DOVETAIL_BACKEND"},
+
+	// Cache
+	{flag: "cache-dir", envVar: "DOVETAIL_CACHE_DIR"},
+	{flag: "cache-memory-size", envVar: "DOVETAIL_CACHE_MEMORY_SIZE"},
+	{flag: "cache-segment-size", envVar: "DOVETAIL_CACHE_SEGMENT_SIZE"},
+
+	// Logging
+	{flag: "json-logs", envVar: "DOVETAIL_JSON_LOGS"},
+
+	// Request limits
+	{flag: "max-request-bytes", envVar: "DOVETAIL_MAX_REQUEST_BYTES"},
+	{flag: "max-delete-range", envVar: "DOVETAIL_MAX_DELETE_RANGE"},
+
+	// Connection pools
+	{flag: "write-pool-max-conns", envVar: "DOVETAIL_WRITE_POOL_MAX_CONNS"},
+	{flag: "write-pool-min-conns", envVar: "DOVETAIL_WRITE_POOL_MIN_CONNS"},
+	{flag: "read-pool-max-conns", envVar: "DOVETAIL_READ_POOL_MAX_CONNS"},
+	{flag: "read-pool-min-conns", envVar: "DOVETAIL_READ_POOL_MIN_CONNS"},
+
+	// Batching
+	{flag: "write-batch-size", envVar: "DOVETAIL_WRITE_BATCH_SIZE"},
+	{flag: "write-batch-wait-ms", envVar: "DOVETAIL_WRITE_BATCH_WAIT_MS"},
+	{flag: "read-batch-size", envVar: "DOVETAIL_READ_BATCH_SIZE"},
+	{flag: "read-batch-wait-ms", envVar: "DOVETAIL_READ_BATCH_WAIT_MS"},
+
+	// Leader election
+	{flag: "leader-heartbeat-interval", envVar: "DOVETAIL_LEADER_HEARTBEAT_INTERVAL"},
+	{flag: "leader-lease-timeout", envVar: "DOVETAIL_LEADER_LEASE_TIMEOUT"},
+	{flag: "grpc-address", envVar: "DOVETAIL_GRPC_ADDRESS"},
+}
+
+// envVarBinding maps a cobra flag name to its corresponding environment variable.
+type envVarBinding struct {
+	flag   string
+	envVar string
+}
+
+// lookupFlag finds a flag by name, checking both the local and persistent flag
+// sets. During Execute(), cobra merges persistent flags into Flags(), but direct
+// callers (e.g., tests) may not trigger that merge.
+func lookupFlag(cmd *cobra.Command, name string) *pflag.Flag {
+	if f := cmd.Flags().Lookup(name); f != nil {
+		return f
+	}
+	return cmd.PersistentFlags().Lookup(name)
+}
+
+// resolveEnvVars populates cobra flags from environment variables for any flag
+// that was not explicitly set on the command line.
+// Precedence: explicit CLI flag > environment variable > compiled default.
+func resolveEnvVars(cmd *cobra.Command) error {
+	for _, b := range envVarBindings {
+		f := lookupFlag(cmd, b.flag)
+		if f == nil {
+			return fmt.Errorf("bug: flag %q referenced in envVarBindings but not registered", b.flag)
+		}
+		if f.Changed {
+			continue // Explicit CLI flag takes precedence
+		}
+		v := os.Getenv(b.envVar)
+		if v == "" {
+			continue // Env var not set, use compiled default
+		}
+		if err := f.Value.Set(v); err != nil {
+			return fmt.Errorf("invalid value %q for environment variable %s: %w", v, b.envVar, err)
+		}
+	}
+	return nil
+}
+
+// resolvePostgresDSN resolves the PostgreSQL connection string from all possible
+// sources with conflict detection.
+//
+// Each source is resolved independently via flag > env > default:
+//   - DSN string: --postgres-dsn flag > DOVETAIL_POSTGRES_DSN env
+//   - DSN file:   --postgres-dsn-file flag > DOVETAIL_POSTGRES_DSN_FILE env
+//
+// If both a DSN string and DSN file are effectively set, a configuration error
+// is returned. Exactly one must be provided.
+func resolvePostgresDSN(cmd *cobra.Command) (dsn string, source string, err error) {
+	// Resolve effective DSN string: flag > env > empty
+	effectiveDSN := postgresDSN
+	dsnSource := "flag"
+	if effectiveDSN == "" {
+		if envDSN := os.Getenv("DOVETAIL_POSTGRES_DSN"); envDSN != "" {
+			effectiveDSN = envDSN
+			dsnSource = "environment"
+		}
+	}
+
+	// Resolve effective DSN file: flag > env > empty
+	effectiveDSNFile := postgresDSNFile
+	dsnFileSource := "flag"
+	if effectiveDSNFile == "" {
+		if envFile := os.Getenv("DOVETAIL_POSTGRES_DSN_FILE"); envFile != "" {
+			effectiveDSNFile = envFile
+			dsnFileSource = "environment"
+		}
+	}
+
+	// Conflict detection: both sources set is an error
+	if effectiveDSN != "" && effectiveDSNFile != "" {
+		return "", "", fmt.Errorf("conflicting configuration: both postgres DSN (%s) and postgres DSN file (%s) are set; specify exactly one",
+			dsnSource, dsnFileSource)
+	}
+
+	// Return DSN string if set
+	if effectiveDSN != "" {
+		return effectiveDSN, dsnSource, nil
+	}
+
+	// Read DSN from file if set
+	if effectiveDSNFile != "" {
+		data, err := os.ReadFile(effectiveDSNFile)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to read postgres DSN file %q: %w", effectiveDSNFile, err)
+		}
+		fileDSN := strings.TrimSpace(string(data))
+		if fileDSN == "" {
+			return "", "", fmt.Errorf("postgres DSN file %q is empty", effectiveDSNFile)
+		}
+		return fileDSN, "file (" + dsnFileSource + ")", nil
+	}
+
+	return "", "", fmt.Errorf("postgres DSN required: use --postgres-dsn, --postgres-dsn-file, DOVETAIL_POSTGRES_DSN, or DOVETAIL_POSTGRES_DSN_FILE")
+}
+
 func main() {
 	rootCmd := &cobra.Command{
 		Use:     "dovetail",
 		Short:   "Dovetail etcd-compatible server",
 		Long:    "Dovetail is an etcd-compatible server backed by PostgreSQL for distributed key-value storage",
 		Version: fmt.Sprintf("%s (commit: %s, built: %s)", version, commit, date),
-		PersistentPreRun: func(cmd *cobra.Command, args []string) {
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			// Resolve environment variables into flags before any processing.
+			// Precedence: explicit CLI flag > env var > compiled default.
+			if err := resolveEnvVars(cmd); err != nil {
+				return err
+			}
+
+			// Validate required flags after env-var resolution.
+			// We cannot use cobra's MarkFlagRequired because it checks
+			// before PreRunE, which is before env vars are resolved.
+			if namespace == "" {
+				return fmt.Errorf("namespace is required: use --namespace or DOVETAIL_NAMESPACE")
+			}
+
 			// Configure logger with request-id as a priority key
 			// This runs after flags are parsed so jsonLogs is available
 			loggerConfig := &logger.Config{
@@ -109,6 +265,8 @@ func main() {
 
 			// Setup signal handler for runtime log level changes
 			logger.SetupSignalHandler()
+
+			return nil
 		},
 		RunE: runServer,
 	}
@@ -157,9 +315,6 @@ func main() {
 	rootCmd.Flags().StringVar(&leaderLeaseTimeout, "leader-lease-timeout", "5s", "Timeout before leader lease expires (default: 5s)")
 	rootCmd.Flags().StringVar(&grpcAddress, "grpc-address", ":50051", "Address for gRPC server (used for leader coordination)")
 
-	// Mark namespace as required
-	rootCmd.MarkFlagRequired("namespace")
-
 	if err := rootCmd.Execute(); err != nil {
 		logger.Error("command execution failed", "error", err)
 		os.Exit(1)
@@ -177,54 +332,6 @@ func isValidNamespace(namespace string) bool {
 		}
 	}
 	return true
-}
-
-// resolveInt32 returns the env var value if set, otherwise the flag default
-func resolveInt32(envVar string, flagValue int32) int32 {
-	if v := os.Getenv(envVar); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 32); err == nil {
-			return int32(n)
-		}
-	}
-	return flagValue
-}
-
-// resolveInt returns the env var value if set, otherwise the flag default
-func resolveInt(envVar string, flagValue int) int {
-	if v := os.Getenv(envVar); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			return n
-		}
-	}
-	return flagValue
-}
-
-// resolvePostgresDSN returns the DSN and its source with precedence: flag > file > env var
-func resolvePostgresDSN() (dsn string, source string, err error) {
-	// 1. Command-line flag (highest precedence)
-	if postgresDSN != "" {
-		return postgresDSN, "flag", nil
-	}
-
-	// 2. File-based secret
-	if postgresDSNFile != "" {
-		data, err := os.ReadFile(postgresDSNFile)
-		if err != nil {
-			return "", "", fmt.Errorf("failed to read postgres DSN file %q: %w", postgresDSNFile, err)
-		}
-		dsn := strings.TrimSpace(string(data))
-		if dsn == "" {
-			return "", "", fmt.Errorf("postgres DSN file %q is empty", postgresDSNFile)
-		}
-		return dsn, "file", nil
-	}
-
-	// 3. Environment variable
-	if envDSN := os.Getenv("DOVETAIL_POSTGRES_DSN"); envDSN != "" {
-		return envDSN, "environment", nil
-	}
-
-	return "", "", fmt.Errorf("postgres DSN required: use --postgres-dsn, --postgres-dsn-file, or DOVETAIL_POSTGRES_DSN environment variable")
 }
 
 func runServer(cmd *cobra.Command, args []string) error {
@@ -269,18 +376,19 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 	switch backendType {
 	case "postgres":
-		// Resolve DSN with precedence: flag > file > env var
-		dsn, dsnSource, err := resolvePostgresDSN()
+		// Resolve DSN with conflict detection
+		dsn, dsnSource, err := resolvePostgresDSN(cmd)
 		if err != nil {
 			return err
 		}
 
-		// Build pool configuration from flags (with env var fallback)
+		// Build pool configuration from resolved flag values.
+		// The PreRunE hook has already applied env var overrides to the flags.
 		poolCfg := postgresbackend.PoolConfig{
-			WriteMaxConns: resolveInt32("DOVETAIL_WRITE_POOL_MAX_CONNS", writePoolMaxConns),
-			WriteMinConns: resolveInt32("DOVETAIL_WRITE_POOL_MIN_CONNS", writePoolMinConns),
-			ReadMaxConns:  resolveInt32("DOVETAIL_READ_POOL_MAX_CONNS", readPoolMaxConns),
-			ReadMinConns:  resolveInt32("DOVETAIL_READ_POOL_MIN_CONNS", readPoolMinConns),
+			WriteMaxConns: writePoolMaxConns,
+			WriteMinConns: writePoolMinConns,
+			ReadMaxConns:  readPoolMaxConns,
+			ReadMinConns:  readPoolMinConns,
 		}
 
 		pgBackend, err := postgresbackend.NewBackend(dsn, poolCfg)
@@ -315,11 +423,11 @@ func runServer(cmd *cobra.Command, args []string) error {
 		CacheDir:         namespacedCacheDir,
 		CacheMemorySize:  cacheMemorySize,
 		CacheSegmentSize: cacheSegmentSize,
-		// Batching configuration (with env var fallback)
-		WriteBatchSize:   resolveInt("DOVETAIL_WRITE_BATCH_SIZE", writeBatchSize),
-		WriteBatchWaitMs: resolveInt("DOVETAIL_WRITE_BATCH_WAIT_MS", writeBatchWaitMs),
-		ReadBatchSize:    resolveInt("DOVETAIL_READ_BATCH_SIZE", readBatchSize),
-		ReadBatchWaitMs:  resolveInt("DOVETAIL_READ_BATCH_WAIT_MS", readBatchWaitMs),
+		// Batching configuration (resolved by PreRunE hook)
+		WriteBatchSize:   writeBatchSize,
+		WriteBatchWaitMs: writeBatchWaitMs,
+		ReadBatchSize:    readBatchSize,
+		ReadBatchWaitMs:  readBatchWaitMs,
 		// Request limits
 		MaxRequestBytes: maxRequestBytes,
 		MaxDeleteRange:  maxDeleteRange,
