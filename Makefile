@@ -89,11 +89,22 @@ cover:
 	@echo "Coverage report written to coverage.out"
 	@echo "Run 'go tool cover -html=coverage.out' to view in browser"
 
-# Run fuzz tests (default 30s per package, override with FUZZTIME=60s)
+# Run fuzz tests (default 30s per target, override with FUZZTIME=60s)
+# Go's -fuzz flag requires matching exactly one fuzz function per invocation.
+# Update these lists when adding new fuzz tests.
 FUZZTIME ?= 30s
+SERVER_FUZZ_TARGETS := FuzzDeserializeEvent FuzzEventSerializationRoundTrip FuzzPackedRevisionEntryUnpack FuzzRevisionEntryRoundTrip FuzzDecodeRangePattern
+SNAPSHOT_FUZZ_TARGETS := FuzzBytesToRev FuzzRevisionRoundTrip
+
 fuzz:
-	go test ./server/... -fuzz=Fuzz -fuzztime=$(FUZZTIME) -run='^$$'
-	go test ./pkg/snapshot/... -fuzz=Fuzz -fuzztime=$(FUZZTIME) -run='^$$'
+	@for target in $(SERVER_FUZZ_TARGETS); do \
+		echo "Fuzzing server/$$target..."; \
+		go test ./server -fuzz="^$$target$$" -fuzztime=$(FUZZTIME) -run='^$$' || exit 1; \
+	done
+	@for target in $(SNAPSHOT_FUZZ_TARGETS); do \
+		echo "Fuzzing pkg/snapshot/$$target..."; \
+		go test ./pkg/snapshot -fuzz="^$$target$$" -fuzztime=$(FUZZTIME) -run='^$$' || exit 1; \
+	done
 
 # Remove build artifacts
 clean:
