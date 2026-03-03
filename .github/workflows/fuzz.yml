@@ -23,9 +23,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package:
-          - ./server/...
-          - ./pkg/snapshot/...
+        # Each fuzz target must run individually because Go's -fuzz flag
+        # requires matching exactly one fuzz function per invocation.
+        include:
+          # server package
+          - package: ./server
+            fuzz-target: FuzzDeserializeEvent
+          - package: ./server
+            fuzz-target: FuzzEventSerializationRoundTrip
+          - package: ./server
+            fuzz-target: FuzzPackedRevisionEntryUnpack
+          - package: ./server
+            fuzz-target: FuzzRevisionEntryRoundTrip
+          - package: ./server
+            fuzz-target: FuzzDecodeRangePattern
+          # pkg/snapshot package
+          - package: ./pkg/snapshot
+            fuzz-target: FuzzBytesToRev
+          - package: ./pkg/snapshot
+            fuzz-target: FuzzRevisionRoundTrip
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -36,12 +52,12 @@ jobs:
           go-version-file: go.mod
 
       - name: Run fuzz tests
-        run: go test ${{ matrix.package }} -fuzz=Fuzz -fuzztime=60s -run='^$$'
+        run: go test ${{ matrix.package }} -fuzz='^${{ matrix.fuzz-target }}$' -fuzztime=60s -run='^$$'
 
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: fuzz-crashers-${{ strategy.job-index }}
+          name: fuzz-crashers-${{ matrix.fuzz-target }}
           path: '**/testdata/fuzz/'
           retention-days: 30
