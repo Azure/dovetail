@@ -19,10 +19,13 @@ import (
 // ============================================================
 
 // mockBroadcasterStorer implements a minimal Storer for broadcaster testing.
+// Also implements WatermarkSubscriber so the broadcaster can subscribe to
+// watermark updates without needing a real RevisionSequencer.
 type mockBroadcasterStorer struct {
 	snapshotFn     func(ctx context.Context) (*Snapshot, error)
 	safeRevisionFn func() int64
 	revisionFn     func() int64
+	watermarkCh    chan int64 // if non-nil, returned by SubscribeWatermark
 }
 
 func (m *mockBroadcasterStorer) Open(ctx context.Context) error { panic("not implemented") }
@@ -70,6 +73,17 @@ func (m *mockBroadcasterStorer) Revision() int64 {
 	}
 	return 0
 }
+
+func (m *mockBroadcasterStorer) SubscribeWatermark() chan int64 {
+	if m.watermarkCh != nil {
+		return m.watermarkCh
+	}
+	// Return a buffered channel so the broadcaster's settle-wait loop
+	// immediately falls through to the time.After(settleWait) case.
+	return make(chan int64, 1)
+}
+
+func (m *mockBroadcasterStorer) UnsubscribeWatermark(ch chan int64) {}
 
 // mockBackendSnapshot implements backend.Snapshot for testing
 type mockBackendSnapshot struct {

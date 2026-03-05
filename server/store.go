@@ -117,6 +117,15 @@ type Snapshotter interface {
 	Snapshot(ctx context.Context) (*Snapshot, error)
 }
 
+// WatermarkSubscriber provides a channel-based subscription for watermark updates.
+// Implementations return a buffered channel that receives notifications when the
+// safe revision (watermark) advances. Used by the broadcaster to efficiently wait
+// for revisions to become visible instead of polling.
+type WatermarkSubscriber interface {
+	SubscribeWatermark() chan int64
+	UnsubscribeWatermark(ch chan int64)
+}
+
 type Store struct {
 	backend    backend.Backend
 	namespace  string
@@ -148,10 +157,6 @@ type Store struct {
 
 	// Compacted revision cached in memory for fast access
 	compactedRevision int64
-
-	// Callback to notify when a backend transaction is committed
-	// This is used to trigger the broadcaster to immediately process new events
-	notifyCommitFn func()
 
 	// test hook: if non-nil, used to persist compacted revision instead of real txn logic
 	setCompactedRevisionFn func(ctx context.Context, revision int64) error
@@ -382,11 +387,8 @@ func (s *Store) Open(ctx context.Context) error {
 		// after leader election in server.go. The leader keeps LocalRevisionClient.
 		s.revisionClient = NewLocalRevisionClient(s.revisionSequencer)
 
-		// If no leader election, start leader workers immediately (single-instance mode).
-		// With leader election, workers are started by the OnBecomeLeader callback.
-		if s.leaderElection == nil {
-			s.revisionSequencer.StartLeaderWorkers()
-		}
+		// Leader workers (watermark broadcasting, sequence bumping, etc.) are started
+		// by the OnBecomeLeader callback in startCompactionWorker.
 
 		logger.InfoContext(ctx, "Store opened", "section", "revision_sequencer", "duration", time.Since(revisionSequencerStart))
 	}
@@ -402,10 +404,9 @@ func (s *Store) Open(ctx context.Context) error {
 
 	// Note: WatchRegistry.Start() is called later in server.go after callbacks are set
 
-	// Start background compaction worker
-	// If leader election is configured, only start compaction on the leader
+	// Start background compaction worker, gated on leadership.
+	// Register callbacks for leadership changes so compaction only runs on the leader.
 	if s.leaderElection != nil {
-		// Register callbacks for leadership changes
 		s.leaderElection.OnBecomeLeader(s.startCompactionWorker)
 		s.leaderElection.OnLoseLeadership(s.stopCompactionWorker)
 
@@ -413,9 +414,6 @@ func (s *Store) Open(ctx context.Context) error {
 		if s.leaderElection.IsLeader() {
 			s.startCompactionWorker()
 		}
-	} else {
-		// No leader election - run compaction on all instances (backwards compatible)
-		s.startCompactionWorker()
 	}
 
 	// Start async watch index worker
@@ -941,6 +939,25 @@ func (s *Store) GetRevisionSequencer() *RevisionSequencer {
 	return s.revisionSequencer
 }
 
+// SubscribeWatermark creates a channel that receives watermark (safe revision) updates.
+// Callers must call UnsubscribeWatermark when done to prevent leaks.
+// Returns nil if RevisionSequencer is not available.
+func (s *Store) SubscribeWatermark() chan int64 {
+	if s.revisionSequencer == nil {
+		return nil
+	}
+	return s.revisionSequencer.Subscribe()
+}
+
+// UnsubscribeWatermark removes a watermark subscriber channel.
+// Safe to call with nil or already-unsubscribed channels.
+func (s *Store) UnsubscribeWatermark(ch chan int64) {
+	if s.revisionSequencer == nil || ch == nil {
+		return
+	}
+	s.revisionSequencer.Unsubscribe(ch)
+}
+
 // GetRevisionClient returns the store's RevisionClient for revision allocation.
 // This abstracts local vs. remote revision operations for multi-instance support.
 // Returns nil if RevisionClient is not available (non-postgres backends).
@@ -968,7 +985,7 @@ func (s *Store) SetLeaderElection(le *LeaderElection) {
 }
 
 // startCompactionWorker starts the background compaction worker.
-// Called when this instance becomes the leader or on startup if no leader election.
+// Called via OnBecomeLeader callback when this instance wins leadership.
 func (s *Store) startCompactionWorker() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -980,18 +997,14 @@ func (s *Store) startCompactionWorker() {
 
 	// Start RevisionSequencer leader workers for watermark broadcasting, sequence bumping, etc.
 	if s.revisionSequencer != nil {
-		// ReInitialize the sequencer when becoming leader after a leadership transition.
-		// This resets the pending heap, queries the actual max committed revision,
-		// and gets a fresh allocation block from the DB sequence.
-		// Only needed when leader election is active (not on first startup where
-		// Initialize() was already called).
-		if s.leaderElection != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			if err := s.revisionSequencer.ReInitialize(ctx); err != nil {
-				logger.Error("Failed to reinitialize revision sequencer on leadership gain", "error", err)
-			}
-			cancel()
+		// ReInitialize the sequencer to reset the pending heap, query the actual
+		// max committed revision, and get a fresh allocation block from the DB sequence.
+		// On first startup this is redundant with Initialize() but harmless (idempotent).
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := s.revisionSequencer.ReInitialize(ctx); err != nil {
+			logger.Error("Failed to reinitialize revision sequencer on leadership gain", "error", err)
 		}
+		cancel()
 
 		s.revisionSequencer.StartLeaderWorkers()
 	}

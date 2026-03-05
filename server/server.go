@@ -392,21 +392,16 @@ func (s *Server) Open(ctx context.Context) error {
 	broadcaster := NewBroadcasterFn(s.store)
 	s.broadcaster = broadcaster
 
-	// Set up callback to notify broadcaster when backend transactions commit
-	// This allows the broadcaster to immediately process new events instead of waiting for the next poll
+	// Configure watch registry and start cluster coordination
 	if store, ok := s.store.(*Store); ok {
-		if defaultBroadcaster, ok := broadcaster.(*DefaultBroadcaster); ok {
-			store.notifyCommitFn = defaultBroadcaster.Notify
+		// Configure skipInitialDiscovery for faster test startup
+		if s.opts.SkipInitialDiscovery {
+			store.watchRegistry.SetSkipInitialDiscovery(true)
+		}
 
-			// Configure skipInitialDiscovery for faster test startup
-			if s.opts.SkipInitialDiscovery {
-				store.watchRegistry.SetSkipInitialDiscovery(true)
-			}
-
-			// Start watch registry cluster coordination
-			if err := store.watchRegistry.Start(ctx); err != nil {
-				return err
-			}
+		// Start watch registry cluster coordination
+		if err := store.watchRegistry.Start(ctx); err != nil {
+			return err
 		}
 	}
 
@@ -490,11 +485,6 @@ func (s *Server) Open(ctx context.Context) error {
 	}
 
 	logger.InfoContext(ctx, "Server startup complete", "duration", time.Since(serverOpenStart))
-
-	// No leader election - run lease expiration unconditionally (backwards compatible)
-	if s.leaderElection == nil {
-		s.startLeaseExpirationWorker(ctx)
-	}
 
 	s.wg.Add(1)
 	go func() {

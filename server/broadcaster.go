@@ -416,11 +416,13 @@ func (b *DefaultBroadcaster) Open(ctx context.Context) error {
 		return err
 	}
 
-	// Start watermark subscriber using the channel-based Subscribe API.
+	// Start watermark subscriber using the WatermarkSubscriber interface.
 	// This goroutine receives watermark updates and notifies all watchers.
-	if store, ok := b.store.(*Store); ok && store.GetRevisionSequencer() != nil {
-		b.wg.Add(1)
-		go b.watermarkSubscriber(ctx, store)
+	if ws, ok := b.store.(WatermarkSubscriber); ok {
+		if ch := ws.SubscribeWatermark(); ch != nil {
+			b.wg.Add(1)
+			go b.watermarkSubscriber(ctx, ws, ch)
+		}
 	}
 
 	// Start periodic progress notification sender
@@ -563,40 +565,23 @@ func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 
 // waitForSafeRevision blocks until SafeRevision() >= targetRev or a timeout/cancellation occurs.
 // On a follower instance the watermark (SafeRevision) is propagated asynchronously from the leader
-// via pg_notify. If the RevisionSequencer is available we subscribe to its watermark updates for
-// prompt notification; otherwise we fall back to polling every 100ms.
+// via pg_notify. Subscribes to watermark updates via the WatermarkSubscriber interface for
+// prompt notification.
 // Returns the safe revision once it is >= targetRev, or an error on timeout/cancellation.
 func (b *DefaultBroadcaster) waitForSafeRevision(ctx context.Context, targetRev int64) (int64, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, historicalEventsWatermarkTimeout)
 	defer cancel()
 
-	// Try to subscribe to watermark updates for faster notification.
+	// Subscribe to watermark updates for efficient notification.
 	var subCh chan int64
-	if store, ok := b.store.(*Store); ok {
-		if seq := store.GetRevisionSequencer(); seq != nil {
-			subCh = seq.Subscribe()
-			defer seq.Unsubscribe(subCh)
+	if ws, ok := b.store.(WatermarkSubscriber); ok {
+		subCh = ws.SubscribeWatermark()
+		if subCh != nil {
+			defer ws.UnsubscribeWatermark(subCh)
 		}
 	}
 
-	// If no subscription available, fall back to polling.
-	if subCh == nil {
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			if rev := b.store.SafeRevision(); rev >= targetRev {
-				return rev, nil
-			}
-			select {
-			case <-waitCtx.Done():
-				return 0, fmt.Errorf("timed out waiting for safe revision to reach %d (current: %d): %w",
-					targetRev, b.store.SafeRevision(), waitCtx.Err())
-			case <-ticker.C:
-			}
-		}
-	}
-
-	// Subscription-based wait: check after each watermark notification.
+	// Wait for safe revision using subscription notifications.
 	for {
 		if rev := b.store.SafeRevision(); rev >= targetRev {
 			return rev, nil
@@ -633,10 +618,10 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 
 	// Subscribe to watermark updates so we can wait efficiently for advances.
 	var subCh chan int64
-	if store, ok := b.store.(*Store); ok {
-		if seq := store.GetRevisionSequencer(); seq != nil {
-			subCh = seq.Subscribe()
-			defer seq.Unsubscribe(subCh)
+	if ws, ok := b.store.(WatermarkSubscriber); ok {
+		subCh = ws.SubscribeWatermark()
+		if subCh != nil {
+			defer ws.UnsubscribeWatermark(subCh)
 		}
 	}
 
@@ -779,37 +764,27 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 		// we are done. On followers the watermark arrives asynchronously via
 		// pg_notify so we need to give it a chance to catch up.
 		advanced := false
-		if subCh != nil {
-			// Use subscriber channel for fast notification.
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-w.ctx.Done():
-				return w.ctx.Err()
-			case <-subCh:
-				// Drain additional notifications.
-				for {
-					select {
-					case <-subCh:
-					default:
-						goto drained
-					}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-w.ctx.Done():
+			return w.ctx.Err()
+		case <-subCh:
+			// Drain additional notifications.
+			for {
+				select {
+				case <-subCh:
+				default:
+					goto drained
 				}
-			drained:
-				if newSafe := b.store.SafeRevision(); newSafe > safeRev {
-					safeRev = newSafe
-					advanced = true
-				}
-			case <-time.After(settleWait):
-				// No advance within settle window.
 			}
-		} else {
-			// No subscription — poll once after a brief wait.
-			time.Sleep(settleWait)
+		drained:
 			if newSafe := b.store.SafeRevision(); newSafe > safeRev {
 				safeRev = newSafe
 				advanced = true
 			}
+		case <-time.After(settleWait):
+			// No advance within settle window.
 		}
 
 		if !advanced {
@@ -1063,11 +1038,9 @@ func (b *DefaultBroadcaster) Close() {
 // watermarkSubscriber subscribes to watermark updates and notifies all watchers.
 // This ensures watch events are delivered promptly when the watermark advances,
 // rather than waiting for the 100ms watcher ticker.
-func (b *DefaultBroadcaster) watermarkSubscriber(ctx context.Context, store *Store) {
+func (b *DefaultBroadcaster) watermarkSubscriber(ctx context.Context, ws WatermarkSubscriber, ch chan int64) {
 	defer b.wg.Done()
-	seq := store.GetRevisionSequencer()
-	ch := seq.Subscribe()
-	defer seq.Unsubscribe(ch)
+	defer ws.UnsubscribeWatermark(ch)
 
 	for {
 		select {
