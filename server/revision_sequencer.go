@@ -44,10 +44,10 @@ const (
 	WatermarkSyncInterval = 100 * time.Millisecond
 
 	// StuckWatermarkThreshold is the pending heap size above which we check for stuck watermark
-	StuckWatermarkThreshold = int64(10000)
+	StuckWatermarkThreshold = int64(100)
 
 	// StuckWatermarkTimeout is how long the watermark must be stuck before recovery
-	StuckWatermarkTimeout = 10 * time.Second
+	StuckWatermarkTimeout = 5 * time.Second
 
 	// broadcastChannelBufferSize is the capacity of the broadcastCh channel
 	// used by the watermark broadcaster. Buffered to avoid blocking writers.
@@ -255,6 +255,12 @@ func (s *RevisionSequencer) AllocateRevisions(ctx context.Context, n int) (start
 	// Wait if exceeded upper bound (rare - only happens if bump is slow)
 	if end > upperBound {
 		if err := s.waitForBump(ctx); err != nil {
+			// Mark leaked revisions complete to prevent watermark gaps.
+			// Without this, the reserved-but-unused revisions create permanent
+			// holes in the watermark min-heap, causing SafeRevision() to stall.
+			for rev := start; rev <= end; rev++ {
+				s.MarkComplete(rev)
+			}
 			return 0, 0, 0, err
 		}
 	}

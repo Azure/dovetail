@@ -71,6 +71,7 @@ func (m *mockMaintenanceStorer) WatchRegistryStats() WatchStats         { return
 func (m *mockMaintenanceStorer) WatchRegistryPatternStats() []WatchPatternInfo {
 	return nil
 }
+func (m *mockMaintenanceStorer) DatabaseSize(_ context.Context) (int64, error) { return 0, nil }
 
 // mockSnapshotExporter implements snapshotExporter for testing.
 type mockSnapshotExporter struct {

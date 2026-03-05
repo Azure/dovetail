@@ -1124,11 +1124,9 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 	revisionClient := store.revisionClient
 
 	// Track allocated revisions and whether commit succeeded.
-	// Single defer handles ALL cleanup: marks revisions complete, then notifies.
-	// This ensures correct ordering: watermark advances BEFORE watchers are notified.
 	// Pre-allocate once outside the retry loop and reuse by resetting to [:0] on retries.
 	allocatedRevisions := make([]int64, 0, len(batch.commands))
-	var committed bool
+	var revisionsCompleted bool
 
 	// Cache prefetch results across retries to avoid redundant work.
 	// Prefetch data is read-only metadata (version, create_revision, etc.) that
@@ -1143,12 +1141,10 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 			logger.Error("Panic in batch execution", "panic", r)
 		}
 
-		// Mark each allocated revision complete individually (advances watermark)
-		markRevisionsComplete(revisionClient, allocatedRevisions)
-
-		// Notify AFTER watermark advances, only on success
-		if committed && store.notifyCommitFn != nil {
-			store.notifyCommitFn()
+		// Mark each allocated revision complete individually (advances watermark).
+		// Skip if already done in the success path.
+		if !revisionsCompleted {
+			markRevisionsComplete(revisionClient, allocatedRevisions)
 		}
 
 		// Return prefetched data to pool
@@ -1267,6 +1263,17 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 
 	// --- Success path ---
 
+	// Advance watermark BEFORE broadcasting results to clients.
+	// This ensures that a client doing an immediate follow-up Range sees
+	// Header.Revision >= CreateRevision (SafeRevision has advanced).
+	markRevisionsComplete(revisionClient, allocatedRevisions)
+	revisionsCompleted = true
+
+	// Notify watchers AFTER watermark advances
+	if store.notifyCommitFn != nil {
+		store.notifyCommitFn()
+	}
+
 	// Send results to each command
 	broadcastResults(batch, results)
 
@@ -1288,10 +1295,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 			"maxRevision", maxRevision,
 			"allocatedRevisions", len(allocatedRevisions))
 	}
-
-	// Mark as committed so defer will notify watchers after marking revisions complete
-	committed = true
-	// Function ends, defer runs: marks complete THEN notifies (in correct order)
+	// Function ends, defer runs: cleanup only (revisions already completed)
 }
 
 // PrefetchedData holds pre-computed data for a key to avoid GetLatest() calls during execution

@@ -607,6 +607,16 @@ func (b *Backend) GetPool() *pgxpool.Pool {
 	return b.pool
 }
 
+// DatabaseSize returns the total size of the current database in bytes.
+func (b *Backend) DatabaseSize(ctx context.Context) (int64, error) {
+	var size int64
+	err := b.readPool.QueryRow(ctx, "SELECT pg_database_size(current_database())").Scan(&size)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get database size: %w", err)
+	}
+	return size, nil
+}
+
 // GetReadPool returns the read connection pool for read-heavy operations
 func (b *Backend) GetReadPool() *pgxpool.Pool {
 	return b.readPool
