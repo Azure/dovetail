@@ -43,17 +43,32 @@ func (s *maintenanceHandler) Alarm(_ context.Context, _ *etcdserverpb.AlarmReque
 func (s *maintenanceHandler) Status(ctx context.Context, _ *etcdserverpb.StatusRequest) (resp *etcdserverpb.StatusResponse, err error) {
 	defer logRPC(ctx, "Status")(err)
 
+	revision := s.store.Revision()
+
+	dbSize, err := s.store.DatabaseSize(ctx)
+	if err != nil {
+		// Log but don't fail — return a fallback size of 1 to avoid
+		// etcdctl's divide-by-zero when DbSize is 0.
+		logger.WarnContext(ctx, "Failed to get database size", "error", err)
+		dbSize = 1
+		err = nil
+	}
+
+	// DbSizeQuota of 8GB matches etcd's default quota.
+	const dbSizeQuota = 8 * 1024 * 1024 * 1024
+
 	return &etcdserverpb.StatusResponse{
-		Header:           newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+		Header:           newResponseHeaderRevision(s.clusterInfo, revision),
 		Version:          version.Version,
-		DbSize:           0,
+		DbSize:           dbSize,
 		Leader:           s.clusterInfo.memberId,
-		RaftIndex:        0,
+		RaftIndex:        uint64(revision),
 		RaftTerm:         s.clusterInfo.raftTerm,
-		RaftAppliedIndex: 0,
+		RaftAppliedIndex: uint64(revision),
 		Errors:           nil,
-		DbSizeInUse:      0,
+		DbSizeInUse:      dbSize,
 		IsLearner:        false,
+		DbSizeQuota:      dbSizeQuota,
 	}, nil
 }
 

@@ -48,6 +48,7 @@ func (m *mockBroadcasterStorer) WatchRegistryStats() WatchStats         { return
 func (m *mockBroadcasterStorer) WatchRegistryPatternStats() []WatchPatternInfo {
 	return nil
 }
+func (m *mockBroadcasterStorer) DatabaseSize(_ context.Context) (int64, error) { return 0, nil }
 
 func (m *mockBroadcasterStorer) Snapshot(ctx context.Context) (*Snapshot, error) {
 	if m.snapshotFn != nil {
