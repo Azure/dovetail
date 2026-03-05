@@ -114,6 +114,9 @@ type Options struct {
 	AdminEnabled        bool   // Enable the embedded admin dashboard (default true)
 	AdminMetricsDir     string // Directory for admin metrics PebbleDB store
 	AdminMetricsMaxDisk int64  // Max disk usage for admin metrics store in bytes (0 = default 64 MB)
+
+	// Leader election configuration (always-on)
+	LeaderElection *LeaderElectionConfig
 }
 
 type clusterInfo struct {
@@ -155,6 +158,20 @@ type Server struct {
 	// adminCollector gathers metrics and writes them to adminStore.
 	// Nil when the admin UI is disabled.
 	adminCollector *AdminCollector
+
+	// leaderElection manages leader election for multi-instance support.
+	// Always initialized when LeaderElectionConfig is provided in Options.
+	leaderElection *LeaderElection
+
+	// revisionService exposes RevisionSequencer over gRPC for follower instances.
+	// Started when this instance becomes leader, stopped when leadership is lost.
+	revisionService *RevisionService
+
+	// leaseExpirationCtx/Cancel control the lease expiration worker lifecycle.
+	// When leader election is active, the worker only runs on the leader.
+	leaseExpirationCtx    context.Context
+	leaseExpirationCancel context.CancelFunc
+	leaseExpirationMu     sync.Mutex
 
 	wg sync.WaitGroup
 }
@@ -198,6 +215,19 @@ func NewServer(opts *Options) (*Server, error) {
 	// Initialize metrics recorder when admin UI is enabled
 	if opts.AdminEnabled {
 		s.metricsRecorder = NewMetricsRecorder()
+	}
+
+	// Initialize leader election (always-on).
+	// Must be set on the store before Open() so compaction gating sees it.
+	if opts.LeaderElection != nil {
+		if pgBackend, ok := opts.Backend.(*postgres.Backend); ok {
+			le := NewLeaderElection(pgBackend.GetPool(), instanceID, opts.LeaderElection)
+			s.leaderElection = le
+
+			if concreteStore, ok := store.(*Store); ok {
+				concreteStore.SetLeaderElection(le)
+			}
+		}
 	}
 
 	return s, nil
@@ -384,11 +414,87 @@ func (s *Server) Open(ctx context.Context) error {
 		return err
 	}
 	logger.InfoContext(ctx, "Server opened", "section", "broadcaster", "duration", time.Since(broadcasterStart))
+
+	// Start leader election after store is open (needs postgres pool and revision sequencer).
+	// Leadership callbacks wire revision service start/stop and revision client swapping.
+	if s.leaderElection != nil {
+		leStart := time.Now()
+		if concreteStore, ok := s.store.(*Store); ok && concreteStore.revisionSequencer != nil {
+			// Create revision service (wraps local sequencer, started/stopped by callbacks)
+			s.revisionService = NewRevisionService(concreteStore.revisionSequencer)
+
+			grpcAddr := s.opts.LeaderElection.GRPCAddress
+
+			// On become leader: start revision service, set local revision client
+			s.leaderElection.OnBecomeLeader(func() {
+				if err := s.revisionService.Start(grpcAddr); err != nil {
+					logger.Error("Failed to start revision service", "error", err)
+					return
+				}
+				concreteStore.SetRevisionClient(NewLocalRevisionClient(concreteStore.revisionSequencer))
+				logger.Info("Leader: revision service started", "address", grpcAddr)
+			})
+
+			// On lose leadership: stop revision service, switch to remote revision client.
+			// During shutdown (ctx cancelled), skip creating remote client — no point
+			// connecting to a new leader when we're going away.
+			s.leaderElection.OnLoseLeadership(func() {
+				s.revisionService.Stop()
+				if ctx.Err() != nil {
+					return
+				}
+				remote := NewRemoteRevisionClient(s.leaderElection)
+				if err := remote.Start(ctx); err != nil {
+					logger.Warn("Failed to connect remote revision client to leader", "error", err)
+				}
+				concreteStore.SetRevisionClient(remote)
+				logger.Info("Follower: switched to remote revision client")
+			})
+		}
+
+		// Gate lease expiration on leadership — only the leader should expire leases
+		// to prevent duplicate expirations across instances.
+		// Registered before Start() so callbacks fire if leadership is claimed on startup.
+		s.leaderElection.OnBecomeLeader(func() {
+			s.startLeaseExpirationWorker(ctx)
+		})
+		s.leaderElection.OnLoseLeadership(func() {
+			s.stopLeaseExpirationWorker()
+		})
+
+		if err := s.leaderElection.Start(ctx); err != nil {
+			return fmt.Errorf("failed to start leader election: %w", err)
+		}
+
+		// If we didn't claim leadership on startup, explicitly enter follower mode.
+		// OnLoseLeadership only fires on transitions (had leadership → lost it),
+		// so the initial loser needs explicit setup.
+		if !s.leaderElection.IsLeader() {
+			if concreteStore, ok := s.store.(*Store); ok && concreteStore.revisionSequencer != nil {
+				// Start listening for watermark updates from leader via pg_notify
+				if err := concreteStore.revisionSequencer.StartFollowerListener(ctx); err != nil {
+					logger.Warn("Failed to start follower watermark listener", "error", err)
+				}
+
+				// Route revision allocation to leader via gRPC
+				remote := NewRemoteRevisionClient(s.leaderElection)
+				if err := remote.Start(ctx); err != nil {
+					logger.Warn("Failed to connect remote revision client to leader", "error", err)
+				}
+				concreteStore.SetRevisionClient(remote)
+				logger.Info("Follower: initialized on startup (not leader)")
+			}
+		}
+
+		logger.InfoContext(ctx, "Server opened", "section", "leader_election", "duration", time.Since(leStart))
+	}
+
 	logger.InfoContext(ctx, "Server startup complete", "duration", time.Since(serverOpenStart))
 
-	s.wg.Add(1)
-	// Open the lease expiration background goroutine using the same context
-	go s.leaseExpirationWorker(ctx)
+	// No leader election - run lease expiration unconditionally (backwards compatible)
+	if s.leaderElection == nil {
+		s.startLeaseExpirationWorker(ctx)
+	}
 
 	s.wg.Add(1)
 	go func() {
@@ -467,8 +573,11 @@ func (s *Server) Close() error {
 	defer shutdownCancel()
 	s.httpServer.Shutdown(shutdownCtx)
 
-	// Close the broadcaster
-	s.broadcaster.Close()
+	// Close the broadcaster before closing the store to ensure all goroutines
+	// using snapshots are finished
+	if s.broadcaster != nil {
+		s.broadcaster.Close()
+	}
 
 	// Now close the multiplexer after servers have stopped
 	s.mux.Close()
@@ -476,10 +585,26 @@ func (s *Server) Close() error {
 	// Cancel the context first to signal all goroutines to stop
 	s.cancelFn()
 
-	// Close the broadcaster before closing the store to ensure all goroutines
-	// using snapshots are finished
-	if s.broadcaster != nil {
-		s.broadcaster.Close()
+	// Mark store as shutting down BEFORE stopping leader election.
+	// When leaderElection.Stop() fires OnLoseLeadership callbacks, the store's
+	// stopCompactionWorker checks closed.Load() to skip starting follower listeners.
+	if concreteStore, ok := s.store.(*Store); ok {
+		concreteStore.closed.Store(true)
+	}
+
+	// Stop leader election before closing store (releases leadership, stops heartbeats)
+	if s.leaderElection != nil {
+		if err := s.leaderElection.Stop(); err != nil {
+			logger.Error("failed to stop leader election", "error", err)
+		}
+	}
+
+	// Stop lease expiration worker
+	s.stopLeaseExpirationWorker()
+
+	// Stop revision service (gRPC server for follower->leader communication)
+	if s.revisionService != nil {
+		s.revisionService.Stop()
 	}
 
 	// Close the store BEFORE waiting for goroutines. This is critical because:
@@ -644,6 +769,38 @@ func (s *Server) setCommonHeaders(hdr *etcdserverpb.ResponseHeader) {
 	hdr.RaftTerm = 1
 	hdr.ClusterId = s.clusterId
 	hdr.MemberId = s.memberId
+}
+
+// startLeaseExpirationWorker starts the background lease expiration worker.
+// Called when this instance becomes the leader, or unconditionally when no leader election.
+func (s *Server) startLeaseExpirationWorker(ctx context.Context) {
+	s.leaseExpirationMu.Lock()
+	defer s.leaseExpirationMu.Unlock()
+
+	// Already running?
+	if s.leaseExpirationCancel != nil {
+		return
+	}
+
+	s.leaseExpirationCtx, s.leaseExpirationCancel = context.WithCancel(ctx)
+	s.wg.Add(1)
+	go s.leaseExpirationWorker(s.leaseExpirationCtx)
+
+	logger.Info("Lease expiration worker started (leader)")
+}
+
+// stopLeaseExpirationWorker stops the background lease expiration worker.
+// Called when this instance loses leadership or during shutdown.
+func (s *Server) stopLeaseExpirationWorker() {
+	s.leaseExpirationMu.Lock()
+	defer s.leaseExpirationMu.Unlock()
+
+	if s.leaseExpirationCancel != nil {
+		s.leaseExpirationCancel()
+		s.leaseExpirationCancel = nil
+		s.leaseExpirationCtx = nil
+		logger.Info("Lease expiration worker stopped")
+	}
 }
 
 // leaseExpirationWorker is the background worker that manages lease expiration

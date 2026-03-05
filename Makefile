@@ -14,7 +14,7 @@ GO_BUILD := CGO_ENABLED=$(CGO_ENABLED) go build
 # Platforms for cross-compilation
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: all build dovetail dovetail-ctl clean test test-int test-etcd test-all cover fuzz fmt vet help cross-compile linux darwin packages
+.PHONY: all build dovetail dovetail-ctl clean test test-int test-etcd test-multi test-all cover fuzz fmt vet help cross-compile linux darwin packages
 
 # Default target
 all: build
@@ -80,6 +80,10 @@ test-int:
 test-etcd:
 	ETCD=1 go test ./test -v -count=1
 
+# Run integration tests with 2 dovetail instances (multi-instance mode)
+test-multi:
+	DOVETAIL_INSTANCES=2 go test ./test -v -count=1
+
 # Run all tests (unit + integration without etcd)
 test-all: test test-int
 
@@ -141,6 +145,7 @@ help:
 	@echo "  test           Run unit tests (short mode)"
 	@echo "  test-int       Run integration tests (no etcd)"
 	@echo "  test-etcd      Run integration tests with real etcd"
+	@echo "  test-multi     Run integration tests with 2 dovetail instances"
 	@echo "  test-all       Run all tests (unit + integration)"
 	@echo "  cover          Generate coverage report"
 	@echo "  fuzz           Run fuzz tests (default 30s, override: FUZZTIME=60s make fuzz)"

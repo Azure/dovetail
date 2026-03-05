@@ -1121,7 +1121,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 	}
 
 	store := cq.server.store.(*Store)
-	revisionClient := store.revisionClient
+	revisionClient := store.GetRevisionClient()
 
 	// Track allocated revisions and whether commit succeeded.
 	// Pre-allocate once outside the retry loop and reuse by resetting to [:0] on retries.

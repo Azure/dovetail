@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
 	"os"
 	"sort"
@@ -29,6 +30,13 @@ const (
 	// historicalEventsTimeout is the context timeout when acquiring a snapshot
 	// to stream historical events to a newly registered watcher.
 	historicalEventsTimeout = 5 * time.Second
+
+	// historicalEventsWatermarkTimeout is how long sendHistoricalEvents will wait
+	// for the watermark (SafeRevision) to catch up to the watcher's startRev.
+	// On follower instances, the watermark is updated asynchronously via pg_notify,
+	// so it may lag behind. This timeout ensures we don't wait forever if the
+	// watermark never advances (e.g., leader failure).
+	historicalEventsWatermarkTimeout = 30 * time.Second
 
 	// pollEventsSnapshotTimeout is the context timeout when acquiring a snapshot
 	// during the watcher's periodic poll for new events.
@@ -553,123 +561,265 @@ func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 	}
 }
 
+// waitForSafeRevision blocks until SafeRevision() >= targetRev or a timeout/cancellation occurs.
+// On a follower instance the watermark (SafeRevision) is propagated asynchronously from the leader
+// via pg_notify. If the RevisionSequencer is available we subscribe to its watermark updates for
+// prompt notification; otherwise we fall back to polling every 100ms.
+// Returns the safe revision once it is >= targetRev, or an error on timeout/cancellation.
+func (b *DefaultBroadcaster) waitForSafeRevision(ctx context.Context, targetRev int64) (int64, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, historicalEventsWatermarkTimeout)
+	defer cancel()
+
+	// Try to subscribe to watermark updates for faster notification.
+	var subCh chan int64
+	if store, ok := b.store.(*Store); ok {
+		if seq := store.GetRevisionSequencer(); seq != nil {
+			subCh = seq.Subscribe()
+			defer seq.Unsubscribe(subCh)
+		}
+	}
+
+	// If no subscription available, fall back to polling.
+	if subCh == nil {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if rev := b.store.SafeRevision(); rev >= targetRev {
+				return rev, nil
+			}
+			select {
+			case <-waitCtx.Done():
+				return 0, fmt.Errorf("timed out waiting for safe revision to reach %d (current: %d): %w",
+					targetRev, b.store.SafeRevision(), waitCtx.Err())
+			case <-ticker.C:
+			}
+		}
+	}
+
+	// Subscription-based wait: check after each watermark notification.
+	for {
+		if rev := b.store.SafeRevision(); rev >= targetRev {
+			return rev, nil
+		}
+		select {
+		case <-waitCtx.Done():
+			return 0, fmt.Errorf("timed out waiting for safe revision to reach %d (current: %d): %w",
+				targetRev, b.store.SafeRevision(), waitCtx.Err())
+		case <-subCh:
+			// Watermark advanced — re-check.
+		}
+	}
+}
+
 // sendHistoricalEvents sends events from kv_events table for watchers with startRev > 0.
 // This handles the case where events were written before the watch pattern was registered.
 // Events are scanned from startRev to SafeRevision() and delivered to the watcher.
+//
+// On follower instances, SafeRevision (the watermark) is updated asynchronously via pg_notify
+// and may lag behind the actual committed revisions. This method waits for the watermark to
+// reach startRev before scanning, so that the full historical range is available.
 func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *WatcherInfo) error {
-	// Get a snapshot with timeout
-	snapCtx, cancel := context.WithTimeout(ctx, historicalEventsTimeout)
-	snap, err := b.store.Snapshot(snapCtx)
-	cancel()
-	if err != nil {
-		return err
-	}
-	defer snap.Close()
-
+	// Wait for SafeRevision to reach startRev before scanning.
+	// On the leader this is typically already satisfied; on followers the watermark
+	// propagates asynchronously via pg_notify so we may need to wait.
 	safeRev := b.store.SafeRevision()
-
-	// Collect events from the revision range
-	type eventInfo struct {
-		revision int64
-		eventID  int64
-		event    mvccpb.Event
+	if safeRev < w.startRev {
+		var err error
+		safeRev, err = b.waitForSafeRevision(ctx, w.startRev)
+		if err != nil {
+			return err
+		}
 	}
-	var allEvents []eventInfo
 
-	snap.Revisions(ctx, w.startRev, safeRev, func(key []byte, entry PackedRevisionEntry) (bool, error) {
-		// Build event from PackedRevisionEntry
-		var currentValue []byte
-		if entry.EventType() == mvccpb.DELETE {
-			currentValue = nil
-		} else {
-			currentValue = entry.Value()
+	// Subscribe to watermark updates so we can wait efficiently for advances.
+	var subCh chan int64
+	if store, ok := b.store.(*Store); ok {
+		if seq := store.GetRevisionSequencer(); seq != nil {
+			subCh = seq.Subscribe()
+			defer seq.Unsubscribe(subCh)
+		}
+	}
+
+	// Scan kv_events iteratively until SafeRevision stabilises.
+	//
+	// On follower instances, the watermark (SafeRevision) advances asynchronously
+	// via pg_notify. A single scan from [startRev, safeRev] may not cover all
+	// pre-existing events because the watermark may still be catching up. Events
+	// in the gap between the end of the historical scan and the actual latest
+	// committed revision exist in kv_events but NOT in kv_watch_index (the watch
+	// pattern was registered after those events were committed), so pollEvents
+	// cannot pick them up.
+	//
+	// To bridge this gap we re-read SafeRevision after each scan pass. If it has
+	// advanced we take a new snapshot and scan the newly visible range. After each
+	// pass, we briefly wait for the next watermark notification (or a short timeout)
+	// before deciding whether to stop. This converges quickly: on the leader it is
+	// a single pass; on followers it typically takes 1-3 passes as pg_notify
+	// updates arrive.
+	scanFrom := w.startRev
+	const settleWait = 200 * time.Millisecond
+
+	for {
+		// Re-read SafeRevision to pick up any advances since the last check.
+		if latest := b.store.SafeRevision(); latest > safeRev {
+			safeRev = latest
 		}
 
-		event := &mvccpb.Event{
-			Type: entry.EventType(),
-			Kv: &mvccpb.KeyValue{
-				Key:            append([]byte(nil), entry.Key()...),
-				Value:          append([]byte(nil), currentValue...),
-				CreateRevision: entry.CreateRevision(),
-				ModRevision:    entry.ModRevision(),
-				Version:        entry.Version(),
-				Lease:          entry.Lease(),
-			},
+		if scanFrom > safeRev {
+			break // nothing new to scan
 		}
 
-		// Populate PrevKv if requested by the watcher
-		if w.PrevKv() {
-			if entry.HasPrevKv() {
-				event.PrevKv = &mvccpb.KeyValue{
-					Key:            append([]byte(nil), entry.Key()...),
-					Value:          append([]byte(nil), entry.PrevKvValue()...),
-					CreateRevision: entry.PrevKvCreateRevision(),
-					ModRevision:    entry.PrevKvModRevision(),
-					Version:        entry.PrevKvVersion(),
-					Lease:          entry.PrevKvLease(),
-				}
+		// Get a snapshot with timeout
+		snapCtx, cancel := context.WithTimeout(ctx, historicalEventsTimeout)
+		snap, err := b.store.Snapshot(snapCtx)
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		// Collect events from the revision range
+		type eventInfo struct {
+			revision int64
+			eventID  int64
+			event    mvccpb.Event
+		}
+		var passEvents []eventInfo
+
+		snap.Revisions(ctx, scanFrom, safeRev, func(key []byte, entry PackedRevisionEntry) (bool, error) {
+			var currentValue []byte
+			if entry.EventType() == mvccpb.DELETE {
+				currentValue = nil
+			} else {
+				currentValue = entry.Value()
 			}
 
-			// For DELETE events where PrevKv is not available, construct from stored value
-			if entry.EventType() == mvccpb.DELETE && event.PrevKv == nil && len(entry.Value()) > 0 {
-				event.PrevKv = &mvccpb.KeyValue{
+			event := &mvccpb.Event{
+				Type: entry.EventType(),
+				Kv: &mvccpb.KeyValue{
 					Key:            append([]byte(nil), entry.Key()...),
-					Value:          append([]byte(nil), entry.Value()...),
+					Value:          append([]byte(nil), currentValue...),
 					CreateRevision: entry.CreateRevision(),
-					ModRevision:    entry.CreateRevision(),
+					ModRevision:    entry.ModRevision(),
 					Version:        entry.Version(),
 					Lease:          entry.Lease(),
+				},
+			}
+
+			if w.PrevKv() {
+				if entry.HasPrevKv() {
+					event.PrevKv = &mvccpb.KeyValue{
+						Key:            append([]byte(nil), entry.Key()...),
+						Value:          append([]byte(nil), entry.PrevKvValue()...),
+						CreateRevision: entry.PrevKvCreateRevision(),
+						ModRevision:    entry.PrevKvModRevision(),
+						Version:        entry.PrevKvVersion(),
+						Lease:          entry.PrevKvLease(),
+					}
+				}
+
+				if entry.EventType() == mvccpb.DELETE && event.PrevKv == nil && len(entry.Value()) > 0 {
+					event.PrevKv = &mvccpb.KeyValue{
+						Key:            append([]byte(nil), entry.Key()...),
+						Value:          append([]byte(nil), entry.Value()...),
+						CreateRevision: entry.CreateRevision(),
+						ModRevision:    entry.CreateRevision(),
+						Version:        entry.Version(),
+						Lease:          entry.Lease(),
+					}
 				}
 			}
-		}
 
-		if event.Kv == nil {
-			return true, nil
-		}
-
-		// Only include events that match this watcher
-		if b.eventMatchesWatcher(event, w) {
-			if !w.PrevKv() {
-				event.PrevKv = nil
+			if event.Kv == nil {
+				return true, nil
 			}
 
-			allEvents = append(allEvents, eventInfo{
-				revision: event.Kv.ModRevision,
-				eventID:  entry.EventID(),
-				event:    *event,
-			})
-		}
-		return true, nil
-	})
+			if b.eventMatchesWatcher(event, w) {
+				if !w.PrevKv() {
+					event.PrevKv = nil
+				}
+				passEvents = append(passEvents, eventInfo{
+					revision: event.Kv.ModRevision,
+					eventID:  entry.EventID(),
+					event:    *event,
+				})
+			}
+			return true, nil
+		})
+		snap.Close()
 
-	// Sort events by revision, then by eventID for deterministic ordering
-	sort.Slice(allEvents, func(i, j int) bool {
-		if allEvents[i].revision != allEvents[j].revision {
-			return allEvents[i].revision < allEvents[j].revision
-		}
-		return allEvents[i].eventID < allEvents[j].eventID
-	})
+		// Sort events by revision, then by eventID for deterministic ordering
+		sort.Slice(passEvents, func(i, j int) bool {
+			if passEvents[i].revision != passEvents[j].revision {
+				return passEvents[i].revision < passEvents[j].revision
+			}
+			return passEvents[i].eventID < passEvents[j].eventID
+		})
 
-	// Deliver events to the watcher
-	for _, info := range allEvents {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-w.ctx.Done():
-			return w.ctx.Err()
-		case w.ch <- info.event:
-			w.SetLastDeliveredRevision(info.revision)
-		default:
-			// Channel full - unregister slow watcher
-			logger.Warn("Watcher channel full during historical replay, unregistering",
-				"watchID", w.WatchID())
-			b.Unregister(w.WatchID())
-			return nil
+		// Deliver events to the watcher
+		for _, info := range passEvents {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-w.ctx.Done():
+				return w.ctx.Err()
+			case w.ch <- info.event:
+				w.SetLastDeliveredRevision(info.revision)
+			default:
+				logger.Warn("Watcher channel full during historical replay, unregistering",
+					"watchID", w.WatchID())
+				b.Unregister(w.WatchID())
+				return nil
+			}
+		}
+
+		// Advance scanFrom past what we just scanned
+		scanFrom = safeRev + 1
+
+		// Wait briefly for the watermark to advance further before deciding
+		// we are done. On followers the watermark arrives asynchronously via
+		// pg_notify so we need to give it a chance to catch up.
+		advanced := false
+		if subCh != nil {
+			// Use subscriber channel for fast notification.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-w.ctx.Done():
+				return w.ctx.Err()
+			case <-subCh:
+				// Drain additional notifications.
+				for {
+					select {
+					case <-subCh:
+					default:
+						goto drained
+					}
+				}
+			drained:
+				if newSafe := b.store.SafeRevision(); newSafe > safeRev {
+					safeRev = newSafe
+					advanced = true
+				}
+			case <-time.After(settleWait):
+				// No advance within settle window.
+			}
+		} else {
+			// No subscription — poll once after a brief wait.
+			time.Sleep(settleWait)
+			if newSafe := b.store.SafeRevision(); newSafe > safeRev {
+				safeRev = newSafe
+				advanced = true
+			}
+		}
+
+		if !advanced {
+			break
 		}
 	}
 
-	// Update lastDeliveredRevision to safeRev so we transition smoothly to watch index
-	if len(allEvents) == 0 {
+	// Update lastDeliveredRevision to safeRev so we transition smoothly to watch index.
+	// Only do this if no events were delivered (otherwise it was already set per-event).
+	if w.LastDeliveredRevision() < safeRev {
 		w.SetLastDeliveredRevision(safeRev)
 	}
 

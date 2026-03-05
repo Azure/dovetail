@@ -28,8 +28,8 @@ COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 # Copy the binary from builder stage
 COPY --from=builder /app/dovetail /dovetail
 
-# Expose the default port
-EXPOSE 3379
+# Expose the etcd client API port and the internal gRPC port
+EXPOSE 3379 50051
 
 # Run the application
 ENTRYPOINT ["/dovetail"]

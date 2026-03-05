@@ -175,7 +175,7 @@ func TestSetMaxCommittedRevisionCASContention(t *testing.T) {
 // The current implementation creates mutex entries in patternLocks map
 // on-demand but never removes them, causing a memory leak.
 func TestWatchRegistryPatternLockMemoryLeak(t *testing.T) {
-	registry := NewWatchRegistry(nil, "test-instance", "default")
+	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
 
 	const numPatterns = 1000
 
@@ -284,7 +284,7 @@ func TestBroadcasterRegisterUnregisterRace(t *testing.T) {
 // TestWatchRegistryConcurrentRegisterUnregister tests for race conditions
 // when registering and unregistering patterns concurrently.
 func TestWatchRegistryConcurrentRegisterUnregister(t *testing.T) {
-	registry := NewWatchRegistry(nil, "test-instance", "default")
+	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
 
 	const numGoroutines = 10
 	const numOperations = 500

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -879,7 +880,7 @@ func TestServer_Watch(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("Watch", func(t *testing.T) {
-		ctx, cancelFn := context.WithTimeout(ctx, 5*time.Second)
+		ctx, cancelFn := context.WithTimeout(ctx, watchTimeout())
 		defer cancelFn()
 
 		w := clientv3.NewWatcher(cli)
@@ -905,7 +906,7 @@ func TestServer_Watch(t *testing.T) {
 	})
 
 	t.Run("WatchRevision", func(t *testing.T) {
-		ctx, cancelFn := context.WithTimeout(ctx, 5*time.Second)
+		ctx, cancelFn := context.WithTimeout(ctx, watchTimeout())
 		defer cancelFn()
 		pr, err := cli.Put(ctx, t.Name(), "bar")
 		require.NoError(t, err)
@@ -924,7 +925,7 @@ func TestServer_Watch(t *testing.T) {
 	})
 
 	t.Run("WatchWithPrefix", func(t *testing.T) {
-		ctx, cancelFn := context.WithTimeout(ctx, 5*time.Second)
+		ctx, cancelFn := context.WithTimeout(ctx, watchTimeout())
 		defer cancelFn()
 
 		w := clientv3.NewWatcher(cli)
@@ -953,7 +954,7 @@ func TestServer_Watch(t *testing.T) {
 	})
 
 	t.Run("WatchWithRange", func(t *testing.T) {
-		ctx, cancelFn := context.WithTimeout(ctx, 5*time.Second)
+		ctx, cancelFn := context.WithTimeout(ctx, watchTimeout())
 		defer cancelFn()
 
 		w := clientv3.NewWatcher(cli)
@@ -2334,6 +2335,34 @@ func checkDockerRunning(t *testing.T) {
 	}
 }
 
+// isMultiInstance returns true when running in multi-instance test mode
+// (i.e. DOVETAIL_INSTANCES=2 or 3).
+func isMultiInstance() bool {
+	n := os.Getenv("DOVETAIL_INSTANCES")
+	return n == "2" || n == "3"
+}
+
+// watchTimeout returns a suitable timeout for watch-based tests.
+// Multi-instance mode uses a longer timeout because cross-instance event
+// delivery involves extra pg_notify round-trips for pattern discovery and
+// watermark synchronisation.
+func watchTimeout() time.Duration {
+	if isMultiInstance() {
+		return 15 * time.Second
+	}
+	return 5 * time.Second
+}
+
+// shortWatchTimeout returns a shorter timeout used for inner event-wait
+// loops inside watch tests (e.g. time.After inside a select). It scales
+// with watchTimeout but is shorter.
+func shortWatchTimeout() time.Duration {
+	if isMultiInstance() {
+		return 5 * time.Second
+	}
+	return 2 * time.Second
+}
+
 func mustSetup(t *testing.T) *clientv3.Client {
 	if testing.Short() {
 		t.Skip("skipping integration test")
@@ -2342,6 +2371,11 @@ func mustSetup(t *testing.T) *clientv3.Client {
 	// Check if Docker is running for dovetail tests
 	if os.Getenv("ETCD") != "1" {
 		checkDockerRunning(t)
+	}
+
+	// Multi-instance mode: DOVETAIL_INSTANCES=2 or 3
+	if n := os.Getenv("DOVETAIL_INSTANCES"); n == "2" || n == "3" {
+		return mustSetupMultiPostgres(t)
 	}
 
 	switch os.Getenv("BACKEND") {
@@ -2432,6 +2466,11 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 		CacheDir:             "",      // Empty CacheDir skips disk-based bitcache for faster tests
 		SkipInitialDiscovery: true,    // Skip initial WatchRegistry discovery for faster startup
 		MaxRequestBytes:      1572864, // 1.5 MiB, matches etcd default
+		LeaderElection: &server.LeaderElectionConfig{
+			HeartbeatInterval: 1 * time.Second,
+			LeaseTimeout:      5 * time.Second,
+			GRPCAddress:       "127.0.0.1:50051",
+		},
 	})
 	require.NoError(t, err)
 
@@ -2472,6 +2511,115 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 	// Reduced safety check: 50ms instead of 100ms
 	time.Sleep(50 * time.Millisecond)
 
+	return cli
+}
+
+// mustSetupMultiPostgres spins up N dovetail server instances sharing one PostgreSQL
+// database. N is determined by DOVETAIL_INSTANCES (2 or 3). The client is configured
+// with all endpoints so it can reach any instance. Leader election stabilisation
+// is awaited before returning.
+//
+// Fixed port allocation:
+//
+//	Instance 1: etcd=3379, gRPC=50051
+//	Instance 2: etcd=3380, gRPC=50052
+//	Instance 3: etcd=3381, gRPC=50053
+func mustSetupMultiPostgres(t *testing.T) *clientv3.Client {
+	t.Helper()
+
+	// Acquire the test lock to prevent parallel execution
+	testMutex.Lock()
+	t.Cleanup(func() {
+		testMutex.Unlock()
+	})
+
+	n, err := strconv.Atoi(os.Getenv("DOVETAIL_INSTANCES"))
+	require.NoError(t, err)
+	require.True(t, n >= 2 && n <= 3, "DOVETAIL_INSTANCES must be 2 or 3")
+
+	ctx := context.Background()
+
+	// Use shared PostgreSQL container (started by TestMain)
+	pg := GetSharedPostgres(ctx)
+
+	// Clear any existing data between tests
+	_ = pg.ClearData()
+
+	// Base ports
+	const baseEtcdPort = 3379
+	const baseGRPCPort = 50051
+
+	var servers []*server.Server
+	var endpoints []string
+
+	for i := 0; i < n; i++ {
+		etcdPort := baseEtcdPort + i
+		grpcPort := baseGRPCPort + i
+
+		// Create a separate backend per instance (separate connection pools)
+		be, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
+		require.NoError(t, err)
+
+		s, err := server.NewServer(&server.Options{
+			Port:                 strconv.Itoa(etcdPort),
+			Backend:              be,
+			MaxWatchBatchSize:    1,
+			CacheDir:             "",
+			SkipInitialDiscovery: true,
+			MaxRequestBytes:      1572864,
+			LeaderElection: &server.LeaderElectionConfig{
+				HeartbeatInterval: 1 * time.Second,
+				LeaseTimeout:      5 * time.Second,
+				GRPCAddress:       fmt.Sprintf("127.0.0.1:%d", grpcPort),
+			},
+		})
+		require.NoError(t, err)
+
+		// Retry opening the server (port might still be releasing)
+		var openErr error
+		maxRetries := 3
+		for attempt := 0; attempt < maxRetries; attempt++ {
+			openErr = s.Open(ctx)
+			if openErr == nil {
+				break
+			}
+			if attempt < maxRetries-1 {
+				waitTime := time.Duration(attempt+1) * 2 * time.Second
+				t.Logf("Instance %d: failed to open (attempt %d/%d): %v. Retrying in %v...",
+					i+1, attempt+1, maxRetries, openErr, waitTime)
+				time.Sleep(waitTime)
+			}
+		}
+		require.NoError(t, openErr, "Instance %d: failed to open after %d attempts", i+1, maxRetries)
+
+		servers = append(servers, s)
+		endpoints = append(endpoints, fmt.Sprintf("127.0.0.1:%d", etcdPort))
+	}
+
+	// Wait for leader election to stabilize — at least one instance should become leader
+	t.Log("Waiting for leader election to stabilize...")
+	time.Sleep(3 * time.Second)
+
+	// Create etcd client with all endpoints
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:   endpoints,
+		DialTimeout: 5 * time.Second,
+	})
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		cli.Close()
+		// Close all servers in reverse order
+		for i := len(servers) - 1; i >= 0; i-- {
+			servers[i].Close()
+		}
+	})
+
+	// Quick smoke test: verify the cluster is responsive
+	_, err = cli.Get(ctx, "health-check")
+	require.NoError(t, err, "Multi-instance cluster is not responsive")
+
+	t.Logf("Multi-instance setup complete: %d instances, endpoints=%v", n, endpoints)
 	return cli
 }
 

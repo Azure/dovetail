@@ -35,6 +35,7 @@ services:
     container_name: dovetail-server
     ports:
       - "3379:3379"
+      - "50051:50051"
       - "6060:6060"
     environment:
       - LOG_LEVEL=INFO
@@ -50,6 +51,7 @@ services:
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
       - --namespace=dovetail
       - --cache-memory-size=4294967296
+      - --grpc-address=dovetail-server:50051
     depends_on:
       postgres:
         condition: service_healthy

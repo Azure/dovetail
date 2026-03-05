@@ -10,6 +10,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
 )
@@ -114,6 +116,7 @@ type WatchRegistry struct {
 
 	// Cluster coordination
 	store                     *Store
+	pool                      *pgxpool.Pool // For pg_notify LISTEN/NOTIFY
 	instanceID                string
 	namespace                 string
 	registryHeartbeatInterval time.Duration
@@ -129,14 +132,16 @@ type WatchRegistry struct {
 	skipInitialDiscovery bool // Skip the initial discovery scan on startup for faster tests
 }
 
-// NewWatchRegistry creates a new watch registry with cluster coordination
-func NewWatchRegistry(store *Store, instanceID string, namespace string) *WatchRegistry {
+// NewWatchRegistry creates a new watch registry with cluster coordination.
+// The pool parameter is optional and enables reactive pattern discovery via pg_notify.
+func NewWatchRegistry(store *Store, pool *pgxpool.Pool, instanceID string, namespace string) *WatchRegistry {
 	return &WatchRegistry{
 		exactWatches:              make(map[string]*WatchPattern),
 		prefixWatches:             make(map[string]*WatchPattern),
 		rangeWatches:              make(map[string]*WatchPattern),
 		patternLocks:              make(map[string]*sync.Mutex),
 		store:                     store,
+		pool:                      pool,
 		instanceID:                instanceID,
 		namespace:                 namespace,
 		registryHeartbeatInterval: defaultRegistryHeartbeatInterval,
@@ -168,6 +173,9 @@ func (wr *WatchRegistry) Start(ctx context.Context) error {
 
 	// Open discovery loop
 	wr.startDiscoveryLoop()
+
+	// Open reactive pattern change listener (pg_notify-based)
+	wr.startPatternChangeListener()
 
 	// Open cleanup loop
 	wr.startCleanupLoop()
@@ -204,13 +212,13 @@ func (wr *WatchRegistry) Stop() error {
 // RegisterExact registers an exact key watch locally and in the cluster
 func (wr *WatchRegistry) RegisterExact(key []byte) {
 	wr.mu.Lock()
-	defer wr.mu.Unlock()
 
 	keyStr := string(key)
 	if pattern, exists := wr.exactWatches[keyStr]; exists {
 		// Pattern already exists, just increment ref count
 		pattern.refCount++
 		logger.Debug("WatchRegistry: Incremented refCount for exact watch", "key", keyStr, "refCount", pattern.refCount)
+		wr.mu.Unlock()
 	} else {
 		// Create new pattern with ref count of 1
 		pattern := &WatchPattern{
@@ -219,21 +227,25 @@ func (wr *WatchRegistry) RegisterExact(key []byte) {
 			refCount: 1,
 		}
 		wr.exactWatches[keyStr] = pattern
+		wr.mu.Unlock()
 
-		// Register in the backend for cluster visibility
-		go wr.registerPatternInBackend(key, nil)
+		// Register in the backend synchronously for cluster visibility.
+		// Synchronous registration ensures the pattern is in the DB (and pg_notify sent)
+		// before the watch response is sent to the client, preventing a race where
+		// a Put arrives at the leader before the pattern is discovered.
+		wr.registerPatternInBackend(key, nil)
 	}
 }
 
 // RegisterPrefix registers a prefix watch locally and in the cluster
 func (wr *WatchRegistry) RegisterPrefix(prefix []byte) {
 	wr.mu.Lock()
-	defer wr.mu.Unlock()
 
 	prefixStr := string(prefix)
 	if pattern, exists := wr.prefixWatches[prefixStr]; exists {
 		// Pattern already exists, just increment ref count
 		pattern.refCount++
+		wr.mu.Unlock()
 	} else {
 		// Create new pattern with ref count of 1
 		pattern := &WatchPattern{
@@ -242,23 +254,24 @@ func (wr *WatchRegistry) RegisterPrefix(prefix []byte) {
 			refCount: 1,
 		}
 		wr.prefixWatches[prefixStr] = pattern
+		wr.mu.Unlock()
 
-		// Register in the backend for cluster visibility
+		// Register in the backend synchronously for cluster visibility
 		rangeEnd := incrementLastByte(append([]byte{}, prefix...))
-		go wr.registerPatternInBackend(prefix, rangeEnd)
+		wr.registerPatternInBackend(prefix, rangeEnd)
 	}
 }
 
 // RegisterRange registers a range watch locally and in the cluster
 func (wr *WatchRegistry) RegisterRange(start, end []byte) {
 	wr.mu.Lock()
-	defer wr.mu.Unlock()
 
 	// Create a stable key for the range
 	rangeKey := string(start) + "\x00" + string(end)
 	if pattern, exists := wr.rangeWatches[rangeKey]; exists {
 		// Pattern already exists, just increment ref count
 		pattern.refCount++
+		wr.mu.Unlock()
 	} else {
 		// Create new pattern with ref count of 1
 		pattern := &WatchPattern{
@@ -268,9 +281,10 @@ func (wr *WatchRegistry) RegisterRange(start, end []byte) {
 			refCount:   1,
 		}
 		wr.rangeWatches[rangeKey] = pattern
+		wr.mu.Unlock()
 
-		// Register in the backend for cluster visibility
-		go wr.registerPatternInBackend(start, end)
+		// Register in the backend synchronously for cluster visibility
+		wr.registerPatternInBackend(start, end)
 	}
 }
 
@@ -604,6 +618,7 @@ func sanitizeWatchKey(s string) string {
 // --- Cluster Coordination Methods ---
 
 // registerPatternInBackend writes a pattern registration to the backend
+// and broadcasts a notification to other instances for immediate discovery.
 func (wr *WatchRegistry) registerPatternInBackend(key []byte, rangeEnd []byte) error {
 	if wr.store == nil {
 		return nil // Skip for tests
@@ -635,6 +650,9 @@ func (wr *WatchRegistry) registerPatternInBackend(key []byte, rangeEnd []byte) e
 		logger.Error("WatchRegistry: Failed to commit registry to the backend", "error", err)
 		return err
 	}
+
+	// Broadcast pattern change to other instances for immediate discovery
+	wr.broadcastPatternChange(ctx)
 
 	return nil
 }
@@ -834,6 +852,98 @@ func (wr *WatchRegistry) startDiscoveryLoop() {
 			}
 		}
 	}()
+}
+
+// broadcastPatternChange sends a pg_notify to inform other instances of a watch pattern change.
+// This enables reactive discovery so other instances can immediately pick up new patterns
+// without waiting for the periodic discovery interval.
+func (wr *WatchRegistry) broadcastPatternChange(ctx context.Context) {
+	if wr.pool == nil {
+		return // No pool (non-postgres backend or tests)
+	}
+	_, err := wr.pool.Exec(ctx, `SELECT pg_notify('watch_pattern_changed', $1)`, wr.instanceID)
+	if err != nil {
+		logger.Warn("WatchRegistry: Failed to broadcast pattern change", "error", err)
+	}
+}
+
+// startPatternChangeListener starts a background goroutine that LISTENs for
+// watch_pattern_changed notifications via pg_notify. When a notification is received,
+// it triggers immediate cluster pattern discovery, enabling sub-second cross-instance
+// watch pattern propagation.
+func (wr *WatchRegistry) startPatternChangeListener() {
+	if wr.pool == nil {
+		return // No pool (non-postgres backend or tests)
+	}
+
+	wr.wg.Add(1)
+	go wr.listenForPatternChanges()
+}
+
+// listenForPatternChanges listens for pg_notify('watch_pattern_changed', ...) and triggers
+// immediate discovery when a notification is received. Reconnects automatically on error.
+func (wr *WatchRegistry) listenForPatternChanges() {
+	defer wr.wg.Done()
+
+	for {
+		// Acquire a dedicated connection for LISTEN
+		conn, err := wr.pool.Acquire(wr.ctx)
+		if err != nil {
+			if wr.ctx.Err() != nil {
+				return // Context cancelled, shutting down
+			}
+			logger.Warn("WatchRegistry: Failed to acquire connection for pattern listener", "error", err)
+			time.Sleep(time.Second)
+			continue
+		}
+
+		// Clear any existing LISTEN subscriptions on this connection
+		_, _ = conn.Exec(wr.ctx, "UNLISTEN *")
+
+		// Subscribe to pattern change notifications
+		_, err = conn.Exec(wr.ctx, "LISTEN watch_pattern_changed")
+		if err != nil {
+			conn.Release()
+			if wr.ctx.Err() != nil {
+				return
+			}
+			logger.Warn("WatchRegistry: Failed to LISTEN for pattern changes", "error", err)
+			time.Sleep(time.Second)
+			continue
+		}
+
+		logger.Info("WatchRegistry: Pattern change listener started", "instanceID", wr.instanceID)
+
+		// Listen for notifications
+		for {
+			notification, err := conn.Conn().WaitForNotification(wr.ctx)
+			if err != nil {
+				conn.Release()
+				if wr.ctx.Err() != nil {
+					return // Context cancelled, shutting down
+				}
+				logger.Warn("WatchRegistry: Pattern listener error, reconnecting", "error", err)
+				time.Sleep(time.Second)
+				break // Reconnect
+			}
+
+			if notification.Channel != "watch_pattern_changed" {
+				continue
+			}
+
+			// Skip notifications from our own instance
+			if notification.Payload == wr.instanceID {
+				continue
+			}
+
+			logger.Debug("WatchRegistry: Received pattern change notification",
+				"fromInstance", notification.Payload,
+				"instanceID", wr.instanceID)
+
+			// Trigger immediate discovery
+			wr.discoverClusterPatterns()
+		}
+	}
 }
 
 // discoverClusterPatterns scans the backend and creates local patterns for active cluster patterns

@@ -5,7 +5,7 @@ import (
 )
 
 func TestWatchRegistryExact(t *testing.T) {
-	registry := NewWatchRegistry(nil, "test-instance", "default")
+	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
 	namespace := "default"
 	key := []byte("/foo/bar")
 
@@ -38,7 +38,7 @@ func TestWatchRegistryExact(t *testing.T) {
 }
 
 func TestWatchRegistryPrefix(t *testing.T) {
-	registry := NewWatchRegistry(nil, "test-instance", "default")
+	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
 	namespace := "default"
 
 	prefix := []byte("/foo/")
@@ -77,7 +77,7 @@ func TestWatchRegistryPrefix(t *testing.T) {
 }
 
 func TestWatchRegistryRange(t *testing.T) {
-	registry := NewWatchRegistry(nil, "test-instance", "default")
+	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
 	namespace := "default"
 
 	start := []byte("/foo/")
@@ -119,7 +119,7 @@ func TestWatchRegistryRange(t *testing.T) {
 }
 
 func TestWatchRegistryMultipleMatches(t *testing.T) {
-	registry := NewWatchRegistry(nil, "test-instance", "default")
+	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
 	namespace := "default"
 	key := []byte("/foo/bar")
 
@@ -138,7 +138,7 @@ func TestWatchRegistryMultipleMatches(t *testing.T) {
 }
 
 func TestWatchRegistryStats(t *testing.T) {
-	registry := NewWatchRegistry(nil, "test-instance", "default")
+	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
 
 	// Register various watches
 	registry.RegisterExact([]byte("/foo"))
@@ -165,7 +165,7 @@ func TestWatchRegistryStats(t *testing.T) {
 }
 
 func TestWatchRegistryDuplicateRegistration(t *testing.T) {
-	registry := NewWatchRegistry(nil, "test-instance", "default")
+	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
 
 	key := []byte("/foo")
 	prefix := []byte("/foo/")
@@ -195,7 +195,7 @@ func TestWatchRegistryDuplicateRegistration(t *testing.T) {
 }
 
 func TestWatchRegistryMatch(t *testing.T) {
-	registry := NewWatchRegistry(nil, "test-instance", "default")
+	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
 	namespace := "default"
 	key := []byte("/foo/bar")
 
@@ -221,7 +221,7 @@ func TestWatchRegistryMatch(t *testing.T) {
 }
 
 func TestWatchRegistryMatchNoMatches(t *testing.T) {
-	registry := NewWatchRegistry(nil, "test-instance", "default")
+	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
 	namespace := "default"
 	key := []byte("/unmatched/key")
 
@@ -237,7 +237,7 @@ func TestWatchRegistryMatchNoMatches(t *testing.T) {
 }
 
 func TestWatchRegistryConcurrency(t *testing.T) {
-	registry := NewWatchRegistry(nil, "test-instance", "default")
+	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
 	namespace := "default"
 
 	// Test concurrent registration and matching

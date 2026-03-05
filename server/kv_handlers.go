@@ -247,6 +247,14 @@ func (s *Server) Compact(ctx context.Context, request *etcdserverpb.CompactionRe
 	currentRevision := s.store.Revision()
 	currentCompacted := s.store.CompactedRevision()
 
+	// In multi-instance mode, SafeRevision() (watermark from leader) may be ahead
+	// of this instance's local maxCommittedRevision. Use the higher value to avoid
+	// incorrectly rejecting valid compaction requests as "future revision".
+	safeRevision := s.store.SafeRevision()
+	if safeRevision > currentRevision {
+		currentRevision = safeRevision
+	}
+
 	// Validate the revision
 	if compactRevision <= 0 || compactRevision == currentCompacted {
 		return nil, rpctypes.ErrGRPCCompacted

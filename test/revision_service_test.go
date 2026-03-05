@@ -184,12 +184,12 @@ func TestWatermarkBroadcasting(t *testing.T) {
 	// Create leader sequencer with real pool (in leader mode)
 	leaderSequencer := server.NewRevisionSequencerForTest(pg.Pool(), "leader-instance")
 	leaderSequencer.SetInitialState(0, 100000)
-	leaderSequencer.SetLeaderMode(true)
+	// NewRevisionSequencerForTest already starts leader workers
 
 	// Create follower sequencer with real pool (in follower mode)
 	followerSequencer := server.NewRevisionSequencerForTest(pg.Pool(), "follower-instance")
 	followerSequencer.SetInitialState(0, 100000) // Same initial state
-	followerSequencer.SetLeaderMode(false)
+	followerSequencer.StopLeaderWorkers()        // Switch to follower mode
 
 	// Start follower's watermark listener
 	err := followerSequencer.StartFollowerListener(ctx)
