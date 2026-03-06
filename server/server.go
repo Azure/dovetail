@@ -135,9 +135,6 @@ type Server struct {
 
 	clusterInfo clusterInfo
 
-	clusterId uint64
-	memberId  uint64
-
 	store       Storer
 	broadcaster Broadcaster
 	instanceID  string // Instance ID for multi-instance lease expiration tracking
@@ -178,8 +175,8 @@ type Server struct {
 
 func NewServer(opts *Options) (*Server, error) {
 	info := clusterInfo{
-		clusterId: rand.Uint64(),
-		memberId:  opts.Backend.GetClusterID(),
+		clusterId: opts.Backend.GetClusterID(),
+		memberId:  rand.Uint64(),
 		namespace: opts.Namespace,
 		raftTerm:  1,
 	}
@@ -193,8 +190,6 @@ func NewServer(opts *Options) (*Server, error) {
 	s := &Server{
 		opts:        opts,
 		clusterInfo: info,
-		memberId:    rand.Uint64(),
-		clusterId:   opts.Backend.GetClusterID(),
 		store:       store,
 		instanceID:  instanceID,
 
@@ -756,9 +751,9 @@ func (s *Server) errorLoggingStreamInterceptor(
 }
 
 func (s *Server) setCommonHeaders(hdr *etcdserverpb.ResponseHeader) {
-	hdr.RaftTerm = 1
-	hdr.ClusterId = s.clusterId
-	hdr.MemberId = s.memberId
+	hdr.RaftTerm = s.clusterInfo.raftTerm
+	hdr.ClusterId = s.clusterInfo.clusterId
+	hdr.MemberId = s.clusterInfo.memberId
 }
 
 // startLeaseExpirationWorker starts the background lease expiration worker.
