@@ -1214,11 +1214,15 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 		for i, qc := range batch.commands {
 			// Allocate single revision for this command via RevisionClient
 			revision, _, err := revisionClient.AllocateRevisions(ctx, 1)
+			if revision > 0 {
+				// Track even on error — AllocateRevisions consumes the slot
+				// atomically, so we must MarkComplete to avoid watermark holes.
+				allocatedRevisions = append(allocatedRevisions, revision)
+			}
 			if err != nil {
 				executeErr = err
 				break
 			}
-			allocatedRevisions = append(allocatedRevisions, revision)
 
 			txn.SetRevision(revision)
 			result, err := qc.Command.Execute(qc.Ctx, txn, revision)

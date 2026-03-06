@@ -119,8 +119,10 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 
 			startRev := t.CreateRequest.StartRevision
 			if startRev == 0 {
-				// If no start revision is specified, start watching from the latest revision
-				startRev = s.store.Revision() + 1
+				// Use SafeRevision so the watcher's lastDeliveredRevision doesn't
+				// start ahead of the watermark, which would block pollEvents until
+				// the watermark catches up to MaxCommittedRevision under load.
+				startRev = s.store.SafeRevision() + 1
 			}
 
 			watchID = s.broadcaster.RegisterWithFilter(
