@@ -1267,12 +1267,6 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 	// Advance watermark BEFORE broadcasting results to clients.
 	// This ensures that a client doing an immediate follow-up Range sees
 	// Header.Revision >= CreateRevision (SafeRevision has advanced).
-	markRevisionsComplete(revisionClient, allocatedRevisions)
-	revisionsCompleted = true
-
-	// Advance watermark BEFORE broadcasting results to clients.
-	// This ensures that a client doing an immediate follow-up Range sees
-	// Header.Revision >= CreateRevision (SafeRevision has advanced).
 	// markRevisionsComplete triggers notifySubscribers → watermarkSubscriber → Notify
 	// which wakes all watchers to check for new events.
 	markRevisionsComplete(revisionClient, allocatedRevisions)

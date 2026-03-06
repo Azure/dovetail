@@ -3,14 +3,16 @@ package server
 import (
 	"container/heap"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/Azure/dovetail/pkg/logger"
-
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/puddle/v2"
+
+	"github.com/Azure/dovetail/pkg/logger"
 )
 
 // int64Heap implements heap.Interface for int64 values (min-heap).
@@ -125,6 +127,9 @@ type RevisionSequencer struct {
 	leaderCtx    context.Context
 	leaderCancel context.CancelFunc
 	leaderWg     sync.WaitGroup
+
+	// skipDBSync disables database watermark syncing (used in tests without schema)
+	skipDBSync bool
 }
 
 // NewRevisionSequencer creates a new RevisionSequencer
@@ -798,6 +803,10 @@ func (s *RevisionSequencer) detectAndRecoverStuckWatermark() {
 
 // syncWatermark updates the database watermark table with the in-memory value.
 func (s *RevisionSequencer) syncWatermark() {
+	if s.skipDBSync {
+		return
+	}
+
 	visible := s.visibleRevision.Load()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -809,7 +818,7 @@ func (s *RevisionSequencer) syncWatermark() {
 		WHERE id = true
 	`, visible)
 
-	if err != nil {
+	if err != nil && !errors.Is(err, puddle.ErrClosedPool) {
 		logger.Warn("Failed to sync watermark", "error", err, "visible", visible)
 	}
 }
@@ -827,6 +836,7 @@ func NewRevisionSequencerForTest(pool *pgxpool.Pool, instanceID string) *Revisio
 		pendingHeap:   make(int64Heap, 0),
 		subscribers:   make([]chan int64, 0),
 		broadcastCh:   make(chan int64, 1000),
+		skipDBSync:    true,
 	}
 	// Initialize context for background workers
 	s.ctx, s.cancelFn = context.WithCancel(context.Background())

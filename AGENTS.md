@@ -26,8 +26,12 @@ Build flag: `CGO_ENABLED=0` always.
 make test           # Unit tests: go test ./... -v -short -count=1
 make test-int       # Integration tests against local dovetail/postgres: go test -v -count=1 ./test
 make test-etcd      # Integration tests against real etcd: ETCD=1 go test -v -count=1 ./test
+make test-multi     # Integration tests with 2 dovetail instances: DOVETAIL_INSTANCES=2 go test -v -count=1 ./test
 make test-all       # Unit + integration (no etcd)
 make cover          # Coverage report → coverage.out
+make fuzz           # Fuzz tests (default 30s per target, override: FUZZTIME=60s make fuzz)
+make e2e-kubeadm    # K8s e2e via kubeadm: build → start → verify → teardown
+make e2e-k3s        # K8s e2e via k3s: build → start → verify → teardown
 ```
 
 **Run integration tests directly:**

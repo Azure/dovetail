@@ -157,14 +157,16 @@ func TestWatch_Comprehensive(t *testing.T) {
 
 		key := fmt.Sprintf("delete-watch-%d", time.Now().UnixNano())
 
-		// Set initial value
-		_, err := cli.Put(ctx, key, "to-delete")
+		// Set initial value and capture its revision so we can watch from after it.
+		// In multi-instance mode, a follower's safe revision may lag behind the leader,
+		// so a watch with startRevision=0 ("current") could see the PUT as a new event.
+		putResp, err := cli.Put(ctx, key, "to-delete")
 		require.NoError(t, err)
 
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV())
+		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV(), clientv3.WithRev(putResp.Header.Revision+1))
 		time.Sleep(50 * time.Millisecond)
 
 		// Delete the key
@@ -937,14 +939,16 @@ func TestWatch_PrevKv_Comprehensive(t *testing.T) {
 
 		key := fmt.Sprintf("prevkv-delete-%d", time.Now().UnixNano())
 
-		// Set initial value before watching
-		_, err := cli.Put(ctx, key, "will-be-updated")
+		// Set initial value before watching and capture its revision.
+		// In multi-instance mode, a follower's safe revision may lag behind the leader,
+		// so a watch with startRevision=0 ("current") could see this PUT as a new event.
+		putResp, err := cli.Put(ctx, key, "will-be-updated")
 		require.NoError(t, err)
 
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV())
+		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV(), clientv3.WithRev(putResp.Header.Revision+1))
 		time.Sleep(50 * time.Millisecond)
 
 		var wg sync.WaitGroup

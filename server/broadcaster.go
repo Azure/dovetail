@@ -604,6 +604,21 @@ func (b *DefaultBroadcaster) waitForSafeRevision(ctx context.Context, targetRev 
 // and may lag behind the actual committed revisions. This method waits for the watermark to
 // reach startRev before scanning, so that the full historical range is available.
 func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *WatcherInfo) error {
+	// Fast path: if startRev is beyond the highest committed revision, there are
+	// no historical events to deliver. This handles clients reconnecting with
+	// stale cached revisions after a database reset (e.g., docker-compose down -v).
+	// Without this check, waitForSafeRevision blocks for 30s then times out,
+	// leaving the watcher with lastDeliveredRevision = startRev-1 which makes it
+	// deaf to all live events until the database revision catches up.
+	if w.startRev > b.store.Revision() {
+		// Use atomic store directly instead of SetLastDeliveredRevision because
+		// the CAS-based setter only advances and never goes backwards. Here we
+		// need to reset from startRev-1 (the initial value) down to SafeRevision
+		// so the live polling loop starts from the right position.
+		atomic.StoreInt64(&w.lastDeliveredRevision, b.store.SafeRevision())
+		return nil
+	}
+
 	// Wait for SafeRevision to reach startRev before scanning.
 	// On the leader this is typically already satisfied; on followers the watermark
 	// propagates asynchronously via pg_notify so we may need to wait.
