@@ -22,6 +22,21 @@ const (
 	watchFlushTickerInterval = 250 * time.Millisecond
 )
 
+// watchHeaderRevision computes the correct Header.Revision for a watch response.
+// In multi-instance mode, events may be committed by a different instance whose
+// revisions have not yet been reflected in the local store.Revision() (which
+// tracks only locally-committed revisions). The etcd contract requires
+// Header.Revision >= max(event.Kv.ModRevision) for all events in the response.
+func watchHeaderRevision(storeRevision int64, events []*mvccpb.Event) int64 {
+	rev := storeRevision
+	for _, evt := range events {
+		if evt.Kv != nil && evt.Kv.ModRevision > rev {
+			rev = evt.Kv.ModRevision
+		}
+	}
+	return rev
+}
+
 // Watch watches for events happening or that have happened. Both input and output
 // are streams; the input stream is for creating and canceling watchers and the output
 // stream sends events. One watch Server can watch on multiple key ranges, streaming events
@@ -287,7 +302,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 			if len(batch) > 0 {
 				response := etcdserverpb.WatchResponse{
 					Header: &etcdserverpb.ResponseHeader{
-						Revision: s.store.Revision(),
+						Revision: watchHeaderRevision(s.store.Revision(), batch),
 					},
 					WatchId: watchID,
 					Events:  batch,
@@ -308,7 +323,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 			for len(batch) > s.opts.MaxWatchBatchSize && s.opts.MaxWatchBatchSize > 0 {
 				response := etcdserverpb.WatchResponse{
 					Header: &etcdserverpb.ResponseHeader{
-						Revision: s.store.Revision(),
+						Revision: watchHeaderRevision(s.store.Revision(), batch[:s.opts.MaxWatchBatchSize]),
 					},
 					WatchId: watchID,
 					Events:  batch[:s.opts.MaxWatchBatchSize],
@@ -327,7 +342,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 
 			response := &etcdserverpb.WatchResponse{
 				Header: &etcdserverpb.ResponseHeader{
-					Revision: s.store.Revision(),
+					Revision: watchHeaderRevision(s.store.Revision(), batch),
 				},
 				WatchId: watchID,
 				Events:  batch,
@@ -421,7 +436,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 				}
 				response := &etcdserverpb.WatchResponse{
 					Header: &etcdserverpb.ResponseHeader{
-						Revision: s.store.Revision(),
+						Revision: watchHeaderRevision(s.store.Revision(), batch),
 					},
 					WatchId: watchID,
 					Events:  batch,
@@ -446,7 +461,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 
 				response := etcdserverpb.WatchResponse{
 					Header: &etcdserverpb.ResponseHeader{
-						Revision: s.store.Revision(),
+						Revision: watchHeaderRevision(s.store.Revision(), batch[:s.opts.MaxWatchBatchSize]),
 					},
 					WatchId: watchID,
 					Events:  batch[:s.opts.MaxWatchBatchSize],
@@ -464,7 +479,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 			if len(batch) > 0 {
 				response := etcdserverpb.WatchResponse{
 					Header: &etcdserverpb.ResponseHeader{
-						Revision: s.store.Revision(),
+						Revision: watchHeaderRevision(s.store.Revision(), batch),
 					},
 					WatchId: watchID,
 					Events:  batch,
@@ -496,7 +511,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 			if len(batch) > 0 {
 				response := etcdserverpb.WatchResponse{
 					Header: &etcdserverpb.ResponseHeader{
-						Revision: s.store.Revision(),
+						Revision: watchHeaderRevision(s.store.Revision(), batch),
 					},
 					WatchId: watchID,
 					Events:  batch,

@@ -3,14 +3,16 @@ package server
 import (
 	"container/heap"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/Azure/dovetail/pkg/logger"
-
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/puddle/v2"
+
+	"github.com/Azure/dovetail/pkg/logger"
 )
 
 // int64Heap implements heap.Interface for int64 values (min-heap).
@@ -118,6 +120,16 @@ type RevisionSequencer struct {
 	ctx      context.Context
 	cancelFn context.CancelFunc
 	wg       sync.WaitGroup
+
+	// Leader-only goroutine control (backgroundBumper, watermarkSyncWorker, watermarkBroadcaster)
+	// These use a separate context/WaitGroup so they can be started/stopped independently
+	// on leadership transitions without stopping the entire sequencer.
+	leaderCtx    context.Context
+	leaderCancel context.CancelFunc
+	leaderWg     sync.WaitGroup
+
+	// skipDBSync disables database watermark syncing (used in tests without schema)
+	skipDBSync bool
 }
 
 // NewRevisionSequencer creates a new RevisionSequencer
@@ -159,10 +171,12 @@ func (s *RevisionSequencer) Initialize(ctx context.Context) error {
 	s.lastAdvanceTime = time.Now()
 
 	// Ensure sequence is at least maxRevision, then get initial upper bound.
+	// Uses GREATEST to avoid resetting the sequence backwards when multiple instances
+	// call Initialize() concurrently on the same shared PostgreSQL sequence.
 	// On restart, setting to maxRevision is safe because any uncommitted transactions
 	// from before the crash were rolled back by PostgreSQL, so re-allocating those
 	// revision numbers is safe (no transaction will ever commit them).
-	_, err = s.pool.Exec(ctx, `SELECT setval('revision_seq', $1)`, maxRevision)
+	_, err = s.pool.Exec(ctx, `SELECT setval('revision_seq', GREATEST($1::bigint, (SELECT last_value FROM revision_seq)))`, maxRevision)
 	if err != nil {
 		return fmt.Errorf("failed to sync revision sequence: %w", err)
 	}
@@ -193,26 +207,16 @@ func (s *RevisionSequencer) Initialize(ctx context.Context) error {
 	return nil
 }
 
-// Start begins background workers for watermark sync.
-// By default, starts in leader mode. Call SetLeaderMode(false) and StartFollowerListener()
-// to switch to follower mode after leader election determines this instance is a follower.
+// Start initializes the sequencer context for background operations.
+// Does NOT start leader-only workers (backgroundBumper, watermarkSyncWorker, watermarkBroadcaster).
+// Call StartLeaderWorkers() when this instance becomes the leader, or when running
+// in single-instance mode without leader election.
 func (s *RevisionSequencer) Start(ctx context.Context) error {
 	s.ctx, s.cancelFn = context.WithCancel(ctx)
 
-	// Default to leader mode until leader election integration (Phase 4)
-	s.isLeader.Store(true)
-
-	// Start background bumper
-	s.wg.Add(1)
-	go s.backgroundBumper()
-
-	// Start watermark sync worker (syncs to DB)
-	s.wg.Add(1)
-	go s.watermarkSyncWorker()
-
-	// Start watermark broadcaster (coalesces pg_notify calls)
-	s.wg.Add(1)
-	go s.watermarkBroadcaster()
+	// Default to follower mode. Leader election callbacks will call
+	// StartLeaderWorkers() if this instance wins the election.
+	s.isLeader.Store(false)
 
 	logger.Info("RevisionSequencer started",
 		"instanceID", s.instanceID,
@@ -224,11 +228,17 @@ func (s *RevisionSequencer) Start(ctx context.Context) error {
 
 // Stop gracefully shuts down the RevisionSequencer
 func (s *RevisionSequencer) Stop() error {
+	// Stop leader workers first (if running) — cancels leaderCtx which is a child of s.ctx
+	s.StopLeaderWorkers()
+
+	// Cancel sequencer context (stops follower listener and any other sequencer-level goroutines)
 	s.cancelFn()
 	s.wg.Wait()
 
-	// Final watermark sync before shutdown
-	s.syncWatermark()
+	// Final watermark sync before shutdown (only meaningful if was leader)
+	if s.isLeader.Load() {
+		s.syncWatermark()
+	}
 
 	logger.Info("RevisionSequencer stopped", "instanceID", s.instanceID)
 	return nil
@@ -298,12 +308,12 @@ func (s *RevisionSequencer) waitForBump(ctx context.Context) error {
 }
 
 // backgroundBumper bumps the sequence when signaled.
-// Runs as a background goroutine, proactively maintaining headroom.
+// Runs as a leader-only background goroutine, proactively maintaining headroom.
 func (s *RevisionSequencer) backgroundBumper() {
-	defer s.wg.Done()
+	defer s.leaderWg.Done()
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-s.leaderCtx.Done():
 			return
 		case <-s.bumpCh:
 			// Check if bump is actually needed
@@ -311,14 +321,14 @@ func (s *RevisionSequencer) backgroundBumper() {
 				continue // False alarm, already bumped
 			}
 
-			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+			ctx, cancel := context.WithTimeout(s.leaderCtx, 5*time.Second)
 			var newUpperBound int64
 			err := s.pool.QueryRow(ctx, `SELECT nextval('revision_seq')`).Scan(&newUpperBound)
 			cancel()
 
 			if err != nil {
 				// Check if context was cancelled (shutdown)
-				if s.ctx.Err() != nil {
+				if s.leaderCtx.Err() != nil {
 					return
 				}
 				logger.Warn("Failed to bump revision sequence", "error", err)
@@ -379,10 +389,11 @@ func (s *RevisionSequencer) advanceWatermarkLocked() {
 		s.visibleRevision.Store(currentVisible)
 	}
 
-	// If watermark advanced, notify local subscribers and broadcast to followers
+	// If watermark advanced, notify local subscribers and broadcast to followers.
+	// Local subscribers must always be notified here because MarkComplete can arrive
+	// via gRPC from followers, not just from local batch commits.
 	if currentVisible > startVisible {
-		// Notify local watermarkSubscriber so watchers poll promptly.
-		// notifySubscribers uses non-blocking sends, so this is cheap.
+		// Notify local subscribers (pattern workers, watchers)
 		s.notifySubscribers(currentVisible)
 
 		// If leader, queue watermark for broadcast via dedicated broadcaster goroutine
@@ -475,7 +486,7 @@ func (s *RevisionSequencer) broadcastWatermark(newVisible int64) {
 // - Coalesces multiple updates, keeping only the latest
 // - Broadcasts at most every 10ms via pg_notify
 func (s *RevisionSequencer) watermarkBroadcaster() {
-	defer s.wg.Done()
+	defer s.leaderWg.Done()
 
 	ticker := time.NewTicker(broadcastTickerInterval)
 	defer ticker.Stop()
@@ -484,7 +495,7 @@ func (s *RevisionSequencer) watermarkBroadcaster() {
 
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-s.leaderCtx.Done():
 			// Final broadcast before shutdown
 			if pending >= 0 && s.pool != nil {
 				s.broadcastWatermark(pending)
@@ -505,12 +516,118 @@ func (s *RevisionSequencer) watermarkBroadcaster() {
 	}
 }
 
-// SetLeaderMode sets whether this sequencer is in leader mode.
-// In leader mode, watermark advances are broadcast via pg_notify.
-// In follower mode, the sequencer listens for watermark updates.
-func (s *RevisionSequencer) SetLeaderMode(isLeader bool) {
-	s.isLeader.Store(isLeader)
-	logger.Info("RevisionSequencer mode changed", "isLeader", isLeader, "instanceID", s.instanceID)
+// StartLeaderWorkers starts the leader-only background goroutines:
+// backgroundBumper (allocates sequence blocks from DB), watermarkSyncWorker (syncs to DB),
+// and watermarkBroadcaster (pg_notify to followers).
+// Called when this instance becomes the leader. Safe to call multiple times — subsequent
+// calls are no-ops if workers are already running.
+func (s *RevisionSequencer) StartLeaderWorkers() {
+	if s.isLeader.Load() {
+		return // Already running
+	}
+
+	s.leaderCtx, s.leaderCancel = context.WithCancel(s.ctx)
+	s.isLeader.Store(true)
+
+	s.leaderWg.Add(3)
+	go s.backgroundBumper()
+	go s.watermarkSyncWorker()
+	go s.watermarkBroadcaster()
+
+	logger.Info("Leader workers started", "instanceID", s.instanceID)
+}
+
+// StopLeaderWorkers stops the leader-only background goroutines.
+// Called when this instance loses leadership. Safe to call multiple times or when
+// workers are not running — subsequent calls are no-ops.
+func (s *RevisionSequencer) StopLeaderWorkers() {
+	if !s.isLeader.Load() {
+		return // Not running
+	}
+
+	s.isLeader.Store(false)
+	if s.leaderCancel != nil {
+		s.leaderCancel()
+		s.leaderWg.Wait()
+		s.leaderCancel = nil
+	}
+
+	logger.Info("Leader workers stopped", "instanceID", s.instanceID)
+}
+
+// ReInitialize resets the sequencer state for a new leader.
+// Called from startCompactionWorker when this instance becomes the leader.
+//
+// A new leader cannot trust the previous leader's allocated revision range because:
+// - The old leader may have allocated revisions that were never committed
+// - The old leader's pending heap contains stale entries
+// - The DB sequence may be ahead of the actual max committed revision
+//
+// This method:
+// 1. Drains the pendingHeap (stale entries from old allocation range)
+// 2. Resets stuck detection state
+// 3. Queries MAX(revision) FROM kv_events to find actual max committed revision
+// 4. Resets the DB sequence to that value and gets a fresh allocation block
+// 5. Updates all in-memory state (nextRevision, upperBound, visibleRevision)
+func (s *RevisionSequencer) ReInitialize(ctx context.Context) error {
+	s.mu.Lock()
+
+	// 1. Drain the pending heap — all entries are stale from old allocation
+	s.pendingHeap = s.pendingHeap[:0]
+
+	// 2. Reset stuck detection state
+	s.lastVisibleRevision = s.visibleRevision.Load()
+	s.lastAdvanceTime = time.Now()
+
+	s.mu.Unlock()
+
+	// 3. Query max committed revision from events table
+	var maxRevision int64
+	err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(MAX(revision), 0) FROM kv_events
+	`).Scan(&maxRevision)
+	if err != nil {
+		return fmt.Errorf("failed to query max revision: %w", err)
+	}
+
+	// Ensure revision is at least 1 (etcd convention)
+	if maxRevision == 0 {
+		maxRevision = 1
+	}
+
+	// 4. Reset DB sequence to max committed revision and get a fresh block
+	_, err = s.pool.Exec(ctx, `SELECT setval('revision_seq', $1)`, maxRevision)
+	if err != nil {
+		return fmt.Errorf("failed to reset revision sequence: %w", err)
+	}
+
+	var upperBound int64
+	err = s.pool.QueryRow(ctx, `SELECT nextval('revision_seq')`).Scan(&upperBound)
+	if err != nil {
+		return fmt.Errorf("failed to get new upper bound: %w", err)
+	}
+
+	// 5. Update in-memory state
+	s.nextRevision.Store(maxRevision)
+	s.upperBound.Store(upperBound)
+	s.visibleRevision.Store(maxRevision)
+
+	// 6. Sync watermark to DB
+	_, err = s.pool.Exec(ctx, `
+		UPDATE revision_watermark
+		SET visible_revision = GREATEST(visible_revision, $1), updated_at = now()
+		WHERE id = true
+	`, maxRevision)
+	if err != nil {
+		return fmt.Errorf("failed to sync watermark after reinitialize: %w", err)
+	}
+
+	logger.Info("RevisionSequencer reinitialized (new leader)",
+		"instanceID", s.instanceID,
+		"maxRevision", maxRevision,
+		"upperBound", upperBound)
+
+	return nil
 }
 
 // IsLeader returns whether this sequencer is in leader mode.
@@ -609,14 +726,14 @@ func (s *RevisionSequencer) listenForWatermarkUpdates(ctx context.Context) {
 
 // watermarkSyncWorker periodically syncs the in-memory watermark to the database.
 func (s *RevisionSequencer) watermarkSyncWorker() {
-	defer s.wg.Done()
+	defer s.leaderWg.Done()
 
 	ticker := time.NewTicker(WatermarkSyncInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-s.leaderCtx.Done():
 			// Final sync before shutdown
 			s.syncWatermark()
 			return
@@ -686,6 +803,10 @@ func (s *RevisionSequencer) detectAndRecoverStuckWatermark() {
 
 // syncWatermark updates the database watermark table with the in-memory value.
 func (s *RevisionSequencer) syncWatermark() {
+	if s.skipDBSync {
+		return
+	}
+
 	visible := s.visibleRevision.Load()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -697,7 +818,7 @@ func (s *RevisionSequencer) syncWatermark() {
 		WHERE id = true
 	`, visible)
 
-	if err != nil {
+	if err != nil && !errors.Is(err, puddle.ErrClosedPool) {
 		logger.Warn("Failed to sync watermark", "error", err, "visible", visible)
 	}
 }
@@ -715,13 +836,13 @@ func NewRevisionSequencerForTest(pool *pgxpool.Pool, instanceID string) *Revisio
 		pendingHeap:   make(int64Heap, 0),
 		subscribers:   make([]chan int64, 0),
 		broadcastCh:   make(chan int64, 1000),
+		skipDBSync:    true,
 	}
 	// Initialize context for background workers
 	s.ctx, s.cancelFn = context.WithCancel(context.Background())
 
-	// Start watermark broadcaster (needed for pg_notify in multi-instance tests)
-	s.wg.Add(1)
-	go s.watermarkBroadcaster()
+	// Start leader workers for testing (tests run as leader by default)
+	s.StartLeaderWorkers()
 
 	return s
 }

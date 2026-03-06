@@ -440,6 +440,24 @@ func runServer(cmd *cobra.Command, args []string) error {
 		AdminMetricsMaxDisk: adminMetricsMaxDisk,
 	}
 
+	// Build leader election configuration from flags (always-on).
+	// Leader election is enabled for all instances; a single instance
+	// simply elects itself immediately.
+	leConfig := &server.LeaderElectionConfig{
+		GRPCAddress: grpcAddress,
+	}
+	if d, err := time.ParseDuration(leaderHeartbeatInterval); err == nil {
+		leConfig.HeartbeatInterval = d
+	} else {
+		return fmt.Errorf("invalid leader-heartbeat-interval %q: %w", leaderHeartbeatInterval, err)
+	}
+	if d, err := time.ParseDuration(leaderLeaseTimeout); err == nil {
+		leConfig.LeaseTimeout = d
+	} else {
+		return fmt.Errorf("invalid leader-lease-timeout %q: %w", leaderLeaseTimeout, err)
+	}
+	opts.LeaderElection = leConfig
+
 	server, err := server.NewServer(opts)
 	if err != nil {
 		return fmt.Errorf("failed to create server: %w", err)

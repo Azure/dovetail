@@ -1121,9 +1121,9 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 	}
 
 	store := cq.server.store.(*Store)
-	revisionClient := store.revisionClient
+	revisionClient := store.GetRevisionClient()
 
-	// Track allocated revisions and whether commit succeeded.
+	// Track allocated revisions and whether they've been completed in the success path.
 	// Pre-allocate once outside the retry loop and reuse by resetting to [:0] on retries.
 	allocatedRevisions := make([]int64, 0, len(batch.commands))
 	var revisionsCompleted bool
@@ -1142,7 +1142,8 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 		}
 
 		// Mark each allocated revision complete individually (advances watermark).
-		// Skip if already done in the success path.
+		// Skip if already done in the success path (which marks them complete
+		// before broadcasting results, so clients see updated SafeRevision).
 		if !revisionsCompleted {
 			markRevisionsComplete(revisionClient, allocatedRevisions)
 		}
@@ -1266,13 +1267,10 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 	// Advance watermark BEFORE broadcasting results to clients.
 	// This ensures that a client doing an immediate follow-up Range sees
 	// Header.Revision >= CreateRevision (SafeRevision has advanced).
+	// markRevisionsComplete triggers notifySubscribers → watermarkSubscriber → Notify
+	// which wakes all watchers to check for new events.
 	markRevisionsComplete(revisionClient, allocatedRevisions)
 	revisionsCompleted = true
-
-	// Notify watchers AFTER watermark advances
-	if store.notifyCommitFn != nil {
-		store.notifyCommitFn()
-	}
 
 	// Send results to each command
 	broadcastResults(batch, results)

@@ -19,10 +19,13 @@ import (
 // ============================================================
 
 // mockBroadcasterStorer implements a minimal Storer for broadcaster testing.
+// Also implements WatermarkSubscriber so the broadcaster can subscribe to
+// watermark updates without needing a real RevisionSequencer.
 type mockBroadcasterStorer struct {
 	snapshotFn     func(ctx context.Context) (*Snapshot, error)
 	safeRevisionFn func() int64
 	revisionFn     func() int64
+	watermarkCh    chan int64 // if non-nil, returned by SubscribeWatermark
 }
 
 func (m *mockBroadcasterStorer) Open(ctx context.Context) error { panic("not implemented") }
@@ -70,6 +73,17 @@ func (m *mockBroadcasterStorer) Revision() int64 {
 	}
 	return 0
 }
+
+func (m *mockBroadcasterStorer) SubscribeWatermark() chan int64 {
+	if m.watermarkCh != nil {
+		return m.watermarkCh
+	}
+	// Return a buffered channel so the broadcaster's settle-wait loop
+	// immediately falls through to the time.After(settleWait) case.
+	return make(chan int64, 1)
+}
+
+func (m *mockBroadcasterStorer) UnsubscribeWatermark(ch chan int64) {}
 
 // mockBackendSnapshot implements backend.Snapshot for testing
 type mockBackendSnapshot struct {
@@ -3467,5 +3481,51 @@ func TestPollEvents_ScanWatchIndexError(t *testing.T) {
 	_, err = b.pollEvents(ctx, watcher)
 	if err == nil {
 		t.Error("pollEvents() expected error, got nil")
+	}
+}
+
+func TestSendHistoricalEvents_FutureStartRevision(t *testing.T) {
+	t.Parallel()
+
+	// Store with revision=5 and safeRevision=5 — simulates a fresh database.
+	// No snapshot/backend needed because the fast-path returns before any DB access.
+	store := &mockBroadcasterStorer{
+		revisionFn:     func() int64 { return 5 },
+		safeRevisionFn: func() int64 { return 5 },
+	}
+
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	err := b.Open(ctx)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer b.Close()
+
+	// startRev=100 is far beyond the current revision of 5.
+	// This simulates a client reconnecting with a stale cached revision
+	// after a database reset (e.g., docker-compose down -v).
+	watcher := NewWatcherInfo(1, 100, []byte("key"), nil, false, false, nil)
+
+	start := time.Now()
+	err = b.sendHistoricalEvents(ctx, watcher)
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("sendHistoricalEvents() error = %v", err)
+	}
+
+	// The fast-path should set lastDeliveredRevision to SafeRevision (5),
+	// not startRev-1 (99), so the watcher can receive live events immediately.
+	if watcher.LastDeliveredRevision() != 5 {
+		t.Errorf("LastDeliveredRevision() = %d, want 5", watcher.LastDeliveredRevision())
+	}
+
+	// The fast-path should return nearly instantly, not block for 30s.
+	if elapsed > time.Second {
+		t.Errorf("sendHistoricalEvents() took %v, expected < 1s", elapsed)
 	}
 }

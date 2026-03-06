@@ -117,6 +117,15 @@ type Snapshotter interface {
 	Snapshot(ctx context.Context) (*Snapshot, error)
 }
 
+// WatermarkSubscriber provides a channel-based subscription for watermark updates.
+// Implementations return a buffered channel that receives notifications when the
+// safe revision (watermark) advances. Used by the broadcaster to efficiently wait
+// for revisions to become visible instead of polling.
+type WatermarkSubscriber interface {
+	SubscribeWatermark() chan int64
+	UnsubscribeWatermark(ch chan int64)
+}
+
 type Store struct {
 	backend    backend.Backend
 	namespace  string
@@ -149,10 +158,6 @@ type Store struct {
 	// Compacted revision cached in memory for fast access
 	compactedRevision int64
 
-	// Callback to notify when a backend transaction is committed
-	// This is used to trigger the broadcaster to immediately process new events
-	notifyCommitFn func()
-
 	// test hook: if non-nil, used to persist compacted revision instead of real txn logic
 	setCompactedRevisionFn func(ctx context.Context, revision int64) error
 
@@ -174,9 +179,10 @@ type Store struct {
 
 	// RevisionClient abstracts revision allocation for multi-instance support.
 	// Leader instances use LocalRevisionClient (direct sequencer access).
-	// Follower instances will use RemoteRevisionClient (gRPC to leader).
-	// For now, all instances use LocalRevisionClient until leader election is integrated.
-	revisionClient RevisionClient
+	// Follower instances use RemoteRevisionClient (gRPC to leader).
+	// Protected by revisionClientMu for safe swapping during leadership transitions.
+	revisionClient   RevisionClient
+	revisionClientMu sync.RWMutex
 
 	// LeaderElection for multi-instance coordination.
 	// When set, certain background workers (compaction) only run on the leader.
@@ -185,6 +191,10 @@ type Store struct {
 	// Compaction worker control - allows stopping compaction when losing leadership
 	compactionCtx    context.Context
 	compactionCancel context.CancelFunc
+
+	// pool holds the PostgreSQL connection pool for pg_notify operations.
+	// nil for non-postgres backends.
+	pool *pgxpool.Pool
 }
 
 // WatchIndexWrite represents a watch index entry to be written asynchronously.
@@ -215,7 +225,13 @@ func NewStore(be backend.Backend, namespace string, cacheDir string, cacheMemory
 	}
 
 	// Create watch registry with cluster coordination
-	store.watchRegistry = NewWatchRegistry(store, instanceID, namespace)
+	// Pass pool for reactive pattern discovery via pg_notify when using postgres
+	var pool *pgxpool.Pool
+	if pgBackend, ok := be.(*postgres.Backend); ok {
+		pool = pgBackend.GetPool()
+	}
+	store.pool = pool
+	store.watchRegistry = NewWatchRegistry(store, pool, instanceID, namespace)
 
 	return store
 }
@@ -367,9 +383,12 @@ func (s *Store) Open(ctx context.Context) error {
 		}
 
 		// Initialize RevisionClient using local sequencer.
-		// For multi-instance support, followers will use RemoteRevisionClient (gRPC to leader).
-		// This will be updated when leader election is integrated in Phase 4.
+		// For multi-instance deployments, the follower will switch to RemoteRevisionClient
+		// after leader election in server.go. The leader keeps LocalRevisionClient.
 		s.revisionClient = NewLocalRevisionClient(s.revisionSequencer)
+
+		// Leader workers (watermark broadcasting, sequence bumping, etc.) are started
+		// by the OnBecomeLeader callback in startCompactionWorker.
 
 		logger.InfoContext(ctx, "Store opened", "section", "revision_sequencer", "duration", time.Since(revisionSequencerStart))
 	}
@@ -385,10 +404,9 @@ func (s *Store) Open(ctx context.Context) error {
 
 	// Note: WatchRegistry.Start() is called later in server.go after callbacks are set
 
-	// Start background compaction worker
-	// If leader election is configured, only start compaction on the leader
+	// Start background compaction worker, gated on leadership.
+	// Register callbacks for leadership changes so compaction only runs on the leader.
 	if s.leaderElection != nil {
-		// Register callbacks for leadership changes
 		s.leaderElection.OnBecomeLeader(s.startCompactionWorker)
 		s.leaderElection.OnLoseLeadership(s.stopCompactionWorker)
 
@@ -396,14 +414,24 @@ func (s *Store) Open(ctx context.Context) error {
 		if s.leaderElection.IsLeader() {
 			s.startCompactionWorker()
 		}
-	} else {
-		// No leader election - run compaction on all instances (backwards compatible)
-		s.startCompactionWorker()
 	}
 
 	// Start async watch index worker
 	s.wg.Add(1)
 	go s.watchIndexWorker(ctx)
+
+	// Start watermark→maxCommittedRevision sync worker for multi-instance support.
+	// On followers, maxCommittedRevision only updates from local transaction commits,
+	// but the watermark (visibleRevision) advances via pg_notify from the leader.
+	// This goroutine bridges the gap: it subscribes to watermark updates and advances
+	// maxCommittedRevision so that Range/Put/Watch response headers reflect the true
+	// cluster-wide committed state.
+	s.startWatermarkRevisionSyncer(ctx)
+
+	// Start compaction listener for cross-instance compaction propagation.
+	// All instances (leader and followers) listen for compaction_advance notifications
+	// so their in-memory compactedRevision stays in sync with the leader.
+	s.startCompactionListener(ctx)
 
 	return nil
 }
@@ -422,8 +450,11 @@ func (s *Store) Close() error {
 	}
 
 	// Close revision client (for remote clients, closes gRPC connection)
-	if s.revisionClient != nil {
-		if err := s.revisionClient.Close(); err != nil {
+	s.revisionClientMu.RLock()
+	rc := s.revisionClient
+	s.revisionClientMu.RUnlock()
+	if rc != nil {
+		if err := rc.Close(); err != nil {
 			logger.Error("Failed to close revision client", "error", err)
 		}
 	}
@@ -644,6 +675,9 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 
 	// Update cached value after successful commit
 	atomic.StoreInt64(&s.compactedRevision, revision)
+
+	// Broadcast compaction advance to other instances via pg_notify
+	s.broadcastCompaction(revision)
 
 	// Clean up old watch index entries using a separate write transaction.
 	// This is non-fatal - we log warnings but don't fail the compaction.
@@ -905,11 +939,42 @@ func (s *Store) GetRevisionSequencer() *RevisionSequencer {
 	return s.revisionSequencer
 }
 
+// SubscribeWatermark creates a channel that receives watermark (safe revision) updates.
+// Callers must call UnsubscribeWatermark when done to prevent leaks.
+// Returns nil if RevisionSequencer is not available.
+func (s *Store) SubscribeWatermark() chan int64 {
+	if s.revisionSequencer == nil {
+		return nil
+	}
+	return s.revisionSequencer.Subscribe()
+}
+
+// UnsubscribeWatermark removes a watermark subscriber channel.
+// Safe to call with nil or already-unsubscribed channels.
+func (s *Store) UnsubscribeWatermark(ch chan int64) {
+	if s.revisionSequencer == nil || ch == nil {
+		return
+	}
+	s.revisionSequencer.Unsubscribe(ch)
+}
+
 // GetRevisionClient returns the store's RevisionClient for revision allocation.
 // This abstracts local vs. remote revision operations for multi-instance support.
 // Returns nil if RevisionClient is not available (non-postgres backends).
+// Thread-safe: uses RLock to allow concurrent reads during leadership transitions.
 func (s *Store) GetRevisionClient() RevisionClient {
+	s.revisionClientMu.RLock()
+	defer s.revisionClientMu.RUnlock()
 	return s.revisionClient
+}
+
+// SetRevisionClient atomically swaps the revision client.
+// Called during leadership transitions to switch between local and remote clients.
+// The old client is NOT closed here — the caller is responsible for closing it.
+func (s *Store) SetRevisionClient(client RevisionClient) {
+	s.revisionClientMu.Lock()
+	defer s.revisionClientMu.Unlock()
+	s.revisionClient = client
 }
 
 // SetLeaderElection sets the leader election instance for multi-instance coordination.
@@ -920,7 +985,7 @@ func (s *Store) SetLeaderElection(le *LeaderElection) {
 }
 
 // startCompactionWorker starts the background compaction worker.
-// Called when this instance becomes the leader or on startup if no leader election.
+// Called via OnBecomeLeader callback when this instance wins leadership.
 func (s *Store) startCompactionWorker() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -930,9 +995,18 @@ func (s *Store) startCompactionWorker() {
 		return
 	}
 
-	// Set RevisionSequencer to leader mode for watermark broadcasting
+	// Start RevisionSequencer leader workers for watermark broadcasting, sequence bumping, etc.
 	if s.revisionSequencer != nil {
-		s.revisionSequencer.SetLeaderMode(true)
+		// ReInitialize the sequencer to reset the pending heap, query the actual
+		// max committed revision, and get a fresh allocation block from the DB sequence.
+		// On first startup this is redundant with Initialize() but harmless (idempotent).
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := s.revisionSequencer.ReInitialize(ctx); err != nil {
+			logger.Error("Failed to reinitialize revision sequencer on leadership gain", "error", err)
+		}
+		cancel()
+
+		s.revisionSequencer.StartLeaderWorkers()
 	}
 
 	// Create a cancellable context for the compaction worker
@@ -960,14 +1034,155 @@ func (s *Store) stopCompactionWorker() {
 	// Only switch to follower mode if not shutting down
 	// During shutdown, we don't want to start new listeners
 	if !s.closed.Load() && s.revisionSequencer != nil {
-		s.revisionSequencer.SetLeaderMode(false)
-		// Start follower listener in background (non-blocking)
-		go func() {
-			ctx := context.Background()
-			if err := s.revisionSequencer.StartFollowerListener(ctx); err != nil {
-				logger.Warn("Failed to start follower watermark listener", "error", err)
+		s.revisionSequencer.StopLeaderWorkers()
+		// StartFollowerListener is non-blocking (starts its own tracked goroutine internally)
+		ctx := context.Background()
+		if err := s.revisionSequencer.StartFollowerListener(ctx); err != nil {
+			logger.Warn("Failed to start follower watermark listener", "error", err)
+		}
+	}
+}
+
+// startWatermarkRevisionSyncer starts a background goroutine that subscribes
+// to watermark (visibleRevision) updates and advances maxCommittedRevision.
+// This is essential for multi-instance support: on a follower, transactions are
+// committed by the leader, so the follower's maxCommittedRevision never advances
+// from local commits. The watermark is propagated via pg_notify, and this goroutine
+// ensures maxCommittedRevision stays in sync so that Range/Put/Watch response
+// headers report the correct cluster-wide committed revision.
+func (s *Store) startWatermarkRevisionSyncer(ctx context.Context) {
+	if s.revisionSequencer == nil {
+		return
+	}
+
+	s.wg.Add(1)
+	go s.watermarkRevisionSyncer(ctx)
+}
+
+// watermarkRevisionSyncer subscribes to watermark updates from the RevisionSequencer
+// and advances maxCommittedRevision accordingly. Runs until the context is cancelled.
+func (s *Store) watermarkRevisionSyncer(ctx context.Context) {
+	defer s.wg.Done()
+
+	ch := s.revisionSequencer.Subscribe()
+	defer s.revisionSequencer.Unsubscribe(ch)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case watermark, ok := <-ch:
+			if !ok {
+				return // Channel closed
 			}
-		}()
+			s.SetMaxCommittedRevision(watermark)
+		}
+	}
+}
+
+// broadcastCompaction sends a pg_notify to inform other instances of a compaction advance.
+// Called after SetCompactedRevision() successfully commits the new value.
+func (s *Store) broadcastCompaction(revision int64) {
+	if s.pool == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	payload := fmt.Sprintf("%d", revision)
+	_, err := s.pool.Exec(ctx, `SELECT pg_notify('compaction_advance', $1)`, payload)
+	if err != nil {
+		logger.Warn("Failed to broadcast compaction advance", "revision", revision, "error", err)
+	}
+}
+
+// startCompactionListener starts a background goroutine that listens for
+// compaction_advance pg_notify messages and updates the in-memory compactedRevision.
+// This ensures all instances (leader and followers) stay in sync with compaction state.
+// Should be called once during Open() for postgres backends.
+func (s *Store) startCompactionListener(ctx context.Context) {
+	if s.pool == nil {
+		return
+	}
+
+	s.wg.Add(1)
+	go s.listenForCompactionUpdates(ctx)
+}
+
+// listenForCompactionUpdates listens for compaction_advance notifications from PostgreSQL.
+// Updates the in-memory compactedRevision when another instance advances compaction.
+// Auto-reconnects on connection failures.
+func (s *Store) listenForCompactionUpdates(ctx context.Context) {
+	defer s.wg.Done()
+
+	for {
+		// Acquire a dedicated connection for LISTEN
+		conn, err := s.pool.Acquire(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return // Context cancelled, shutting down
+			}
+			logger.Warn("Failed to acquire connection for compaction listener", "error", err)
+			time.Sleep(time.Second)
+			continue
+		}
+
+		// Clear any existing LISTEN subscriptions on this connection (defensive cleanup)
+		_, _ = conn.Exec(ctx, "UNLISTEN *")
+
+		// Subscribe to compaction notifications
+		_, err = conn.Exec(ctx, "LISTEN compaction_advance")
+		if err != nil {
+			conn.Release()
+			if ctx.Err() != nil {
+				return
+			}
+			logger.Warn("Failed to LISTEN for compaction updates", "error", err)
+			time.Sleep(time.Second)
+			continue
+		}
+
+		logger.Info("Compaction listener started", "instanceID", s.instanceID)
+
+		// Listen for notifications
+		for {
+			notification, err := conn.Conn().WaitForNotification(ctx)
+			if err != nil {
+				conn.Release()
+				if ctx.Err() != nil {
+					return // Context cancelled, shutting down
+				}
+				logger.Warn("Compaction listener error, reconnecting", "error", err)
+				time.Sleep(100 * time.Millisecond)
+				break // Reconnect
+			}
+
+			// Verify this is a compaction notification (defensive check)
+			if notification.Channel != "compaction_advance" {
+				continue
+			}
+
+			// Parse revision from payload
+			var newCompactedRevision int64
+			if _, err := fmt.Sscanf(notification.Payload, "%d", &newCompactedRevision); err != nil {
+				logger.Warn("Invalid compaction payload", "payload", notification.Payload, "error", err)
+				continue
+			}
+
+			// Update local compacted revision if it advanced
+			currentCompacted := atomic.LoadInt64(&s.compactedRevision)
+			if newCompactedRevision > currentCompacted {
+				atomic.StoreInt64(&s.compactedRevision, newCompactedRevision)
+
+				if logger.IsDebug() {
+					logger.Debug("Compacted revision updated from notification",
+						"oldCompactedRevision", currentCompacted,
+						"newCompactedRevision", newCompactedRevision,
+						"instanceID", s.instanceID)
+				}
+			}
+		}
 	}
 }
 

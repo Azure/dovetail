@@ -172,6 +172,11 @@ func (p *postgres) ClearData() error {
 		return fmt.Errorf("failed to truncate kv_key_leases: %w", err)
 	}
 
+	// Clear leader election state so new tests start with a clean slate
+	if _, err := p.pool.Exec(ctx, "DELETE FROM cluster_leader"); err != nil {
+		return fmt.Errorf("failed to clear cluster_leader: %w", err)
+	}
+
 	// Reset compaction metadata
 	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE kv_compaction"); err != nil {
 		return fmt.Errorf("failed to truncate kv_compaction: %w", err)

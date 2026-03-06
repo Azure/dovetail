@@ -1,0 +1,101 @@
+# Multi-instance Dovetail deployment for HA/scalability testing.
+# Two Dovetail instances share a single PostgreSQL database.
+#
+# Port allocation:
+#   Instance 1: etcd=3379, gRPC=50051
+#   Instance 2: etcd=3380, gRPC=50052
+#
+# Each container listens internally on 3379 (etcd) and 50051 (gRPC).
+# Different host port mappings expose each instance externally.
+#
+# Usage:
+#   docker-compose -f docker-compose.multi.yml up -d
+#   docker-compose -f docker-compose.multi.yml down -v
+
+services:
+  postgres:
+    image: postgres:15
+    container_name: dovetail-multi-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=dovetail
+    command: >
+      postgres
+      -c max_connections=500
+      -c shared_buffers=256MB
+      -c work_mem=16MB
+      -c wal_buffers=16MB
+      -c synchronous_commit=off
+      -c checkpoint_completion_target=0.9
+      -c max_wal_size=4GB
+      -c min_wal_size=1GB
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - dovetail-multi-net
+
+  dovetail-1:
+    build: .
+    container_name: dovetail-1
+    ports:
+      - "3379:3379"
+      - "50051:50051"
+      - "6060:6060"
+    environment:
+      - LOG_LEVEL=INFO
+      - DOVETAIL_PPROF_ADDRESS=0.0.0.0
+    command:
+      - --port=3379
+      - --backend=postgres
+      - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
+      - --namespace=dovetail
+      - --cache-memory-size=4294967296
+      - --grpc-address=dovetail-1:50051
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - dovetail-multi-net
+
+  dovetail-2:
+    build: .
+    container_name: dovetail-2
+    ports:
+      - "3380:3379"
+      - "50052:50051"
+      - "6061:6060"
+    environment:
+      - LOG_LEVEL=INFO
+      - DOVETAIL_PPROF_ADDRESS=0.0.0.0
+    command:
+      - --port=3379
+      - --backend=postgres
+      - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
+      - --namespace=dovetail
+      - --cache-memory-size=4294967296
+      - --grpc-address=dovetail-2:50051
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - dovetail-multi-net
+
+volumes:
+  postgres-data:
+
+networks:
+  dovetail-multi-net:
+    driver: bridge
+    name: dovetail-multi-net
