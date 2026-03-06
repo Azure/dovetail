@@ -29,10 +29,13 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 		return nil, err
 	}
 
-	// Use SafeRevision for response header to prevent clients from getting a revision
-	// with uncommitted gaps below it. This ensures watch continuity when parallel
-	// batches commit out of order.
-	responseRevision := s.store.SafeRevision()
+	// Use Revision (MaxCommittedRevision) for response header. This ensures
+	// Header.Revision >= CreateRevision/ModRevision for all returned KVs,
+	// which is an etcd invariant that kube-apiserver relies on. SafeRevision
+	// (watermark) can lag behind when parallel batches commit out of order,
+	// causing Header.Revision < KV revisions. Watchers already handle gaps
+	// below MaxCommittedRevision via waitForSafeRevision.
+	responseRevision := s.store.Revision()
 	resp, err = s.executeRangeInTxn(ctx, request, responseRevision)
 	if err != nil {
 		return nil, err
