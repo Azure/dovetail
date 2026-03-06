@@ -3,6 +3,7 @@
 # Tests the minimum etcd functionality required by kube-apiserver
 # Usage: ./etcd-test.sh <endpoint>
 # Example: ./etcd-test.sh http://57.154.51.176:3379
+# A go implementation of this test exists already. This can be later removed if we want to maintain a single version, but for now it's useful to have a simple bash script that can be easily run and debugged without needing to compile Go code.
 
 set -uo pipefail
 
