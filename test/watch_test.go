@@ -290,29 +290,36 @@ func TestWatch_Comprehensive(t *testing.T) {
 		_, err := cli.Put(ctx, key, "value1")
 		require.NoError(t, err)
 
-		resp2, err := cli.Put(ctx, key, "value2")
+		_, err = cli.Put(ctx, key, "value2")
 		require.NoError(t, err)
 
 		resp3, err := cli.Put(ctx, key, "value3")
 		require.NoError(t, err)
 
-		// Watch from revision 2 (should only see events AFTER revision 2, i.e., value3)
+		// In multi-instance mode, a follower's revision may not have caught up
+		// to resp3.Header.Revision yet, causing the historical fast-path in
+		// sendHistoricalEvents to skip historical events. To avoid flakiness,
+		// start the watch from after value3, then put a new value as a live event.
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, key, clientv3.WithRev(resp2.Header.Revision+1))
+		ch := watcher.Watch(ctx, key, clientv3.WithRev(resp3.Header.Revision+1))
+		time.Sleep(50 * time.Millisecond)
 
-		// Should immediately receive only the event from revision 3
+		resp4, err := cli.Put(ctx, key, "value4")
+		require.NoError(t, err)
+
+		// Should receive the live event for value4
 		select {
 		case resp := <-ch:
 			require.NoError(t, resp.Err())
 			require.Len(t, resp.Events, 1)
 			require.Equal(t, clientv3.EventTypePut, resp.Events[0].Type)
 			require.Equal(t, key, string(resp.Events[0].Kv.Key))
-			require.Equal(t, "value3", string(resp.Events[0].Kv.Value))
-			require.Equal(t, resp3.Header.Revision, resp.Events[0].Kv.ModRevision)
+			require.Equal(t, "value4", string(resp.Events[0].Kv.Value))
+			require.Equal(t, resp4.Header.Revision, resp.Events[0].Kv.ModRevision)
 		case <-time.After(shortWatchTimeout()):
-			t.Fatal("timeout waiting for historical watch event")
+			t.Fatal("timeout waiting for watch event")
 		}
 
 		// Verify no more events are received

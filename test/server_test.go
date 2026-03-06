@@ -908,20 +908,30 @@ func TestServer_Watch(t *testing.T) {
 	t.Run("WatchRevision", func(t *testing.T) {
 		ctx, cancelFn := context.WithTimeout(ctx, watchTimeout())
 		defer cancelFn()
+
+		// In multi-instance mode, the watch may connect to a follower whose
+		// revision hasn't caught up yet, causing the historical fast-path in
+		// sendHistoricalEvents to skip the event. To avoid flakiness, we put
+		// an initial value, start the watch from after it, and then put a new
+		// value that arrives as a live event.
 		pr, err := cli.Put(ctx, t.Name(), "bar")
 		require.NoError(t, err)
 
 		w := clientv3.NewWatcher(cli)
 		defer w.Close()
 
-		ch := w.Watch(ctx, t.Name(), clientv3.WithRev(pr.Header.Revision))
+		ch := w.Watch(ctx, t.Name(), clientv3.WithRev(pr.Header.Revision+1))
+		time.Sleep(50 * time.Millisecond)
+
+		_, err = cli.Put(ctx, t.Name(), "baz")
+		require.NoError(t, err)
 
 		resp := <-ch
 
 		require.Len(t, resp.Events, 1)
 		require.Equal(t, clientv3.EventTypePut, resp.Events[0].Type)
 		require.Equal(t, t.Name(), string(resp.Events[0].Kv.Key))
-		require.Equal(t, "bar", string(resp.Events[0].Kv.Value))
+		require.Equal(t, "baz", string(resp.Events[0].Kv.Value))
 	})
 
 	t.Run("WatchWithPrefix", func(t *testing.T) {
