@@ -227,6 +227,14 @@ type Backend interface {
 	// Returns a 64-bit unsigned integer uniquely identifying the cluster.
 	GetClusterID() uint64
 
+	// DatabaseSize returns the total size of the database in bytes.
+	//
+	// For PostgreSQL, this uses pg_database_size(current_database()).
+	// The value is used by the Status RPC to populate DbSize and DbSizeInUse
+	// fields, which etcdctl's endpoint status command requires to be non-zero
+	// to avoid a divide-by-zero panic.
+	DatabaseSize(ctx context.Context) (int64, error)
+
 	// Close releases all resources associated with the backend.
 	//
 	// After Close is called, all other methods on the Backend and any Txn, Snapshot,

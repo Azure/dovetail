@@ -83,6 +83,9 @@ type Storer interface {
 	// Compaction
 	CompactEvents(ctx context.Context, compactedRevision int64) error
 
+	// Database info
+	DatabaseSize(ctx context.Context) (int64, error)
+
 	// Watch registry methods
 	RegisterExactWatch(key []byte)
 	RegisterPrefixWatch(prefix []byte)
@@ -243,6 +246,11 @@ func (s *Store) MinRevision() int64 {
 // This is used by the broadcaster to determine which events are safe to deliver.
 func (s *Store) SafeRevision() int64 {
 	return s.revisionSequencer.SafeRevision()
+}
+
+// DatabaseSize returns the total size of the database in bytes.
+func (s *Store) DatabaseSize(ctx context.Context) (int64, error) {
+	return s.backend.DatabaseSize(ctx)
 }
 
 // RevisionSequencer returns the store's revision sequencer.
