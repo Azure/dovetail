@@ -115,7 +115,30 @@ func (s *Server) LeaseRevoke(ctx context.Context, request *etcdserverpb.LeaseRev
 	// Retry loop to handle write conflicts with concurrent LeaseKeepAlive operations
 	retryCount := 0
 
+	// Track allocated revision so we can mark it complete on all exit paths.
+	// Lease operations bypass the CommandQueue which normally handles this.
+	// Without MarkComplete, the watermark gets permanently stuck.
+	var leaseRevision int64
+	defer func() {
+		if leaseRevision > 0 {
+			if store, ok := s.store.(*Store); ok {
+				if rc := store.GetRevisionClient(); rc != nil {
+					markRevisionsComplete(rc, []int64{leaseRevision})
+				}
+			}
+		}
+	}()
+
 RETRY:
+	// Mark previous retry's revision complete before allocating a new one
+	if leaseRevision > 0 {
+		if store, ok := s.store.(*Store); ok {
+			if rc := store.GetRevisionClient(); rc != nil {
+				markRevisionsComplete(rc, []int64{leaseRevision})
+				leaseRevision = 0
+			}
+		}
+	}
 	retryCount++
 	if retryCount > maxLeaseRetries {
 		logger.WarnContext(ctx, "LeaseRevoke: exceeded max retries due to write conflicts",
@@ -156,6 +179,7 @@ RETRY:
 			if err != nil {
 				return nil, status.Errorf(codes.Internal, "failed to allocate revision: %v", err)
 			}
+			leaseRevision = revision
 			txn.SetRevision(revision)
 		}
 	}
@@ -544,7 +568,30 @@ func (s *Server) expireLeases(ctx context.Context) (bool, error) {
 	// Retry loop to handle write conflicts when expiring leases
 	retryCount := 0
 
+	// Track allocated revision so we can mark it complete on all exit paths.
+	// Lease expiry bypasses the CommandQueue which normally handles this.
+	// Without MarkComplete, the watermark gets permanently stuck.
+	var leaseRevision int64
+	defer func() {
+		if leaseRevision > 0 {
+			if store, ok := s.store.(*Store); ok {
+				if rc := store.GetRevisionClient(); rc != nil {
+					markRevisionsComplete(rc, []int64{leaseRevision})
+				}
+			}
+		}
+	}()
+
 RETRY:
+	// Mark previous retry's revision complete before allocating a new one
+	if leaseRevision > 0 {
+		if store, ok := s.store.(*Store); ok {
+			if rc := store.GetRevisionClient(); rc != nil {
+				markRevisionsComplete(rc, []int64{leaseRevision})
+				leaseRevision = 0
+			}
+		}
+	}
 	retryCount++
 	if retryCount > maxLeaseRetries {
 		logger.WarnContext(ctx, "expireLeases: exceeded max retries due to write conflicts",
@@ -572,6 +619,7 @@ RETRY:
 			if err != nil {
 				return false, fmt.Errorf("failed to allocate revision: %w", err)
 			}
+			leaseRevision = revision
 			txn.SetRevision(revision)
 		}
 	}

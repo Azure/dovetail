@@ -7,7 +7,7 @@ set -euo pipefail
 
 # Default values
 LOCATION="westus3"
-VM_SIZE="Standard_D2s_v3"
+VM_SIZE="Standard_D2s_v5"
 POSTGRES_SKU="Standard_D2ds_v4"
 SSH_KEY_PATH=""
 SSH_KEY_PATH_USER_PROVIDED=false
@@ -536,6 +536,43 @@ else
         --output none
 fi
 
+# 8c. Add deployer's IP to NSG for SSH and Dovetail access
+DEPLOYER_IP=$(curl -s --max-time 10 ifconfig.me 2>/dev/null || true)
+if [[ -n "$DEPLOYER_IP" ]]; then
+    log "Detected deployer IP: $DEPLOYER_IP"
+
+    # Allow SSH from deployer IP
+    log "Adding NSG rule: AllowSSH from $DEPLOYER_IP"
+    az network nsg rule create \
+        --resource-group "$RESOURCE_GROUP" \
+        --nsg-name "$NSG_NAME" \
+        --name "AllowSSH" \
+        --priority 110 \
+        --direction Inbound \
+        --access Allow \
+        --protocol Tcp \
+        --source-address-prefixes "${DEPLOYER_IP}/32" \
+        --destination-port-ranges 22 \
+        --output none 2>/dev/null || log "AllowSSH rule already exists, skipping..."
+
+    # Allow Dovetail (etcd) port from deployer IP
+    log "Adding NSG rule: AllowDovetail from $DEPLOYER_IP"
+    az network nsg rule create \
+        --resource-group "$RESOURCE_GROUP" \
+        --nsg-name "$NSG_NAME" \
+        --name "AllowDovetail" \
+        --priority 120 \
+        --direction Inbound \
+        --access Allow \
+        --protocol Tcp \
+        --source-address-prefixes "${DEPLOYER_IP}/32" \
+        --destination-port-ranges 3379 \
+        --output none 2>/dev/null || log "AllowDovetail rule already exists, skipping..."
+else
+    warn "Could not detect deployer IP. SSH and Dovetail NSG rules not added."
+    warn "You may need to manually add rules for your IP to the NSG."
+fi
+
 # Get the public IP address
 VM_PUBLIC_IP=$(az network public-ip show \
     --resource-group "$RESOURCE_GROUP" \
@@ -583,6 +620,58 @@ VM_PUBLIC_IP=$(az network public-ip show \
 # Save credentials
 save_credentials "$PG_HOST" "$VM_PUBLIC_IP"
 
+# 10. Build and deploy dovetail binary
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+DOVETAIL_BINARY="$PROJECT_DIR/bin/dovetail"
+
+log "Building dovetail binary..."
+(cd "$PROJECT_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/dovetail ./cmd/dovetail)
+
+if [[ ! -f "$DOVETAIL_BINARY" ]]; then
+    error "Build failed: $DOVETAIL_BINARY not found"
+fi
+
+log "Waiting for VM SSH to become available..."
+for i in $(seq 1 30); do
+    if ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 "azureuser@${VM_PUBLIC_IP}" "true" 2>/dev/null; then
+        break
+    fi
+    if [[ $i -eq 30 ]]; then
+        error "Timed out waiting for SSH on $VM_PUBLIC_IP"
+    fi
+    sleep 5
+done
+
+log "Copying dovetail binary to VM..."
+scp -o StrictHostKeyChecking=no "$DOVETAIL_BINARY" "azureuser@${VM_PUBLIC_IP}:/tmp/dovetail"
+
+log "Installing dovetail binary and starting service..."
+ssh -o StrictHostKeyChecking=no "azureuser@${VM_PUBLIC_IP}" "
+    sudo mv /tmp/dovetail /usr/local/bin/dovetail &&
+    sudo chmod +x /usr/local/bin/dovetail &&
+    sudo systemctl daemon-reload &&
+    sudo systemctl enable dovetail &&
+    sudo systemctl restart dovetail
+"
+
+# 11. Verify dovetail is running
+log "Waiting for dovetail to start..."
+for i in $(seq 1 30); do
+    HEALTH=$(curl -s --max-time 5 "http://${VM_PUBLIC_IP}:3379/health" 2>/dev/null || true)
+    if [[ "$HEALTH" == *'"health":"true"'* ]]; then
+        log "Dovetail health check passed!"
+        break
+    fi
+    if [[ $i -eq 30 ]]; then
+        warn "Health check timed out. Check service logs: ssh azureuser@${VM_PUBLIC_IP} 'sudo journalctl -u dovetail -n 50'"
+        break
+    fi
+    sleep 2
+done
+
+VERSION=$(curl -s --max-time 5 "http://${VM_PUBLIC_IP}:3379/version" 2>/dev/null || true)
+
 # Output summary
 echo ""
 echo -e "${GREEN}Deployment complete!${NC}"
@@ -590,11 +679,8 @@ echo "========================================="
 echo "PostgreSQL: $PG_HOST"
 echo "VM Public IP: $VM_PUBLIC_IP"
 echo "SSH: ssh azureuser@$VM_PUBLIC_IP"
-echo ""
-echo "To deploy dovetail:"
-echo "1. scp ./bin/dovetail azureuser@${VM_PUBLIC_IP}:/tmp/"
-echo "2. ssh azureuser@${VM_PUBLIC_IP}"
-echo "3. sudo mv /tmp/dovetail /usr/local/bin/ && sudo chmod +x /usr/local/bin/dovetail"
-echo "4. sudo systemctl enable dovetail && sudo systemctl start dovetail"
+echo "Dovetail: http://${VM_PUBLIC_IP}:3379"
+[[ -n "$VERSION" ]] && echo "Version: $VERSION"
+echo "Health: $HEALTH"
 echo "========================================="
 echo "Credentials saved to: $CREDENTIALS_FILE"

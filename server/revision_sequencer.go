@@ -379,10 +379,11 @@ func (s *RevisionSequencer) advanceWatermarkLocked() {
 		s.visibleRevision.Store(currentVisible)
 	}
 
-	// If watermark advanced, broadcast to followers (if leader)
+	// If watermark advanced, notify local subscribers and broadcast to followers
 	if currentVisible > startVisible {
-		// Local watchers are notified via notifyCommitFn after batch commit.
-		// No need to spawn goroutines here - that caused 80k+ goroutines/sec.
+		// Notify local watermarkSubscriber so watchers poll promptly.
+		// notifySubscribers uses non-blocking sends, so this is cheap.
+		s.notifySubscribers(currentVisible)
 
 		// If leader, queue watermark for broadcast via dedicated broadcaster goroutine
 		// Non-blocking send ensures writes never block waiting for broadcast
