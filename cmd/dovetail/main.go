@@ -88,6 +88,13 @@ var (
 	adminEnabled        bool
 	adminMetricsDir     string
 	adminMetricsMaxDisk int64
+	// Worker tuning (promoted from env-only)
+	writeExecutors   int
+	readWorkers      int
+	rangeMuxWorkers  int
+	progressInterval string
+	syncCommit       string
+	logLevel         string
 )
 
 // envVarBindings defines the mapping from CLI flag names to environment variables.
@@ -141,6 +148,14 @@ var envVarBindings = []envVarBinding{
 	{flag: "admin-ui", envVar: "DOVETAIL_ADMIN_UI"},
 	{flag: "admin-metrics-dir", envVar: "DOVETAIL_ADMIN_METRICS_DIR"},
 	{flag: "admin-metrics-max-disk", envVar: "DOVETAIL_ADMIN_METRICS_MAX_DISK"},
+
+	// Worker tuning
+	{flag: "write-executors", envVar: "DOVETAIL_WRITE_EXECUTORS"},
+	{flag: "read-workers", envVar: "DOVETAIL_READ_WORKERS"},
+	{flag: "range-mux-workers", envVar: "DOVETAIL_RANGE_MULTIPLEXER_WORKERS"},
+	{flag: "progress-interval", envVar: "DOVETAIL_PROGRESS_INTERVAL"},
+	{flag: "sync-commit", envVar: "DOVETAIL_SYNC_COMMIT"},
+	{flag: "log-level", envVar: "DOVETAIL_LOG_LEVEL"},
 }
 
 // envVarBinding maps a cobra flag name to its corresponding environment variable.
@@ -262,7 +277,7 @@ func main() {
 			// Configure logger with request-id as a priority key
 			// This runs after flags are parsed so jsonLogs is available
 			loggerConfig := &logger.Config{
-				Level:        logger.LevelInfo,
+				Level:        logger.ParseLevel(logLevel),
 				Output:       os.Stdout,
 				AddSource:    false,
 				TimeFormat:   "2006-01-02T15:04:05.000000Z",
@@ -333,6 +348,14 @@ func main() {
 	rootCmd.Flags().StringVar(&adminMetricsDir, "admin-metrics-dir", "/tmp/dovetail-admin-metrics", "Directory for admin metrics storage")
 	rootCmd.Flags().Int64Var(&adminMetricsMaxDisk, "admin-metrics-max-disk", 64*1024*1024, "Maximum disk usage for admin metrics store in bytes (default: 64MB)")
 
+	// Worker tuning flags (promoted from env-only variables)
+	rootCmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "Number of parallel write executors (default: 4)")
+	rootCmd.Flags().IntVar(&readWorkers, "read-workers", 4, "Number of read batcher worker goroutines (default: 4)")
+	rootCmd.Flags().IntVar(&rangeMuxWorkers, "range-mux-workers", 4, "Number of range query multiplexer workers (default: 4)")
+	rootCmd.Flags().StringVar(&progressInterval, "progress-interval", "5s", "Interval for sending watch progress notifications (default: 5s)")
+	rootCmd.Flags().StringVar(&syncCommit, "sync-commit", "", "PostgreSQL synchronous_commit setting for writes (on/off/local)")
+	rootCmd.PersistentFlags().StringVar(&logLevel, "log-level", "INFO", "Log level: DEBUG, INFO, WARN, ERROR (default: INFO)")
+
 	if err := rootCmd.Execute(); err != nil {
 		logger.Error("command execution failed", "error", err)
 		os.Exit(1)
@@ -388,10 +411,12 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// Build pool configuration from resolved flag values.
 		// The PreRunE hook has already applied env var overrides to the flags.
 		poolCfg := postgresbackend.PoolConfig{
-			WriteMaxConns: writePoolMaxConns,
-			WriteMinConns: writePoolMinConns,
-			ReadMaxConns:  readPoolMaxConns,
-			ReadMinConns:  readPoolMinConns,
+			WriteMaxConns:   writePoolMaxConns,
+			WriteMinConns:   writePoolMinConns,
+			ReadMaxConns:    readPoolMaxConns,
+			ReadMinConns:    readPoolMinConns,
+			SyncCommit:      syncCommit,
+			RangeMuxWorkers: rangeMuxWorkers,
 		}
 
 		pgBackend, err := postgresbackend.NewBackend(dsn, poolCfg)
@@ -411,6 +436,12 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 	// Use namespace as subdirectory within cache directory to support multiple instances
 	namespacedCacheDir := fmt.Sprintf("%s/%s", cacheDir, namespace)
+
+	// Parse progress interval duration
+	progressIntervalDuration, err := time.ParseDuration(progressInterval)
+	if err != nil {
+		return fmt.Errorf("invalid progress-interval %q: %w", progressInterval, err)
+	}
 
 	opts := &server.Options{
 		Port:              port,
@@ -438,6 +469,12 @@ func runServer(cmd *cobra.Command, args []string) error {
 		AdminEnabled:        adminEnabled,
 		AdminMetricsDir:     fmt.Sprintf("%s/%s", adminMetricsDir, namespace),
 		AdminMetricsMaxDisk: adminMetricsMaxDisk,
+		// Worker tuning
+		WriteExecutors:   writeExecutors,
+		ReadWorkers:      readWorkers,
+		RangeMuxWorkers:  rangeMuxWorkers,
+		ProgressInterval: progressIntervalDuration,
+		SyncCommit:       syncCommit,
 	}
 
 	// Build leader election configuration from flags (always-on).

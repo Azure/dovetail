@@ -3,8 +3,6 @@ package postgres
 import (
 	"context"
 	"fmt"
-	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -101,6 +99,14 @@ type PoolConfig struct {
 	WriteMinConns int32
 	ReadMaxConns  int32
 	ReadMinConns  int32
+
+	// SyncCommit controls PostgreSQL synchronous_commit for the write pool.
+	// Valid values: "on" (default), "off", "local". Empty string means no override.
+	SyncCommit string
+
+	// RangeMuxWorkers is the number of range query multiplexer workers.
+	// 0 means use the compiled default (4).
+	RangeMuxWorkers int
 }
 
 // DefaultPoolConfig returns the default pool configuration
@@ -173,18 +179,6 @@ func returnPooledEvent(e *Event) {
 	e.PrevKvVersion = 0
 	e.PrevKvLease = 0
 	eventPool.Put(e)
-}
-
-// getRangeMultiplexerNumWorkers returns the number of range multiplexer workers.
-// Configurable via DOVETAIL_RANGE_MULTIPLEXER_WORKERS environment variable.
-// Default is 4. Set to 1 to serialize range queries for debugging.
-func getRangeMultiplexerNumWorkers() int {
-	if v := os.Getenv("DOVETAIL_RANGE_MULTIPLEXER_WORKERS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 1 {
-			return n
-		}
-	}
-	return defaultRangeMultiplexerWorkers
 }
 
 // prewarmPool synchronously establishes MinConns connections in the pool.
@@ -272,13 +266,13 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	}
 	writeConfig.ConnConfig.RuntimeParams["application_name"] = "dovetail-write"
 
-	// DOVETAIL_SYNC_COMMIT controls PostgreSQL synchronous_commit setting.
+	// SyncCommit controls PostgreSQL synchronous_commit setting.
 	// "off" = don't wait for WAL flush (faster, risk of losing last few ms of data on crash)
 	// "on" = wait for WAL flush (default, safe)
 	// "local" = wait for local WAL flush only (no replica wait)
-	if syncCommit := os.Getenv("DOVETAIL_SYNC_COMMIT"); syncCommit != "" {
-		writeConfig.ConnConfig.RuntimeParams["synchronous_commit"] = syncCommit
-		logger.Info("PostgreSQL synchronous_commit override", "value", syncCommit)
+	if cfg.SyncCommit != "" {
+		writeConfig.ConnConfig.RuntimeParams["synchronous_commit"] = cfg.SyncCommit
+		logger.Info("PostgreSQL synchronous_commit override", "value", cfg.SyncCommit)
 	}
 	writePool, err := pgxpool.NewWithConfig(context.Background(), writeConfig)
 	if err != nil {
@@ -381,9 +375,12 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 
 	// Initialize the range query multiplexer with dedicated connections.
 	// This reduces connection acquisition overhead and improves statement cache hits.
-	numMultiplexerWorkers := getRangeMultiplexerNumWorkers()
+	numMultiplexerWorkers := cfg.RangeMuxWorkers
+	if numMultiplexerWorkers <= 0 {
+		numMultiplexerWorkers = defaultRangeMultiplexerWorkers
+	}
 	rmConfig := DefaultRangeMultiplexerConfig()
-	rmConfig.NumWorkers = numMultiplexerWorkers // Configurable via DOVETAIL_RANGE_MULTIPLEXER_WORKERS
+	rmConfig.NumWorkers = numMultiplexerWorkers
 	b.rangeMultiplexer = NewRangeQueryMultiplexer(readPool, rmConfig)
 
 	logger.Info("RangeMultiplexer initialized",

@@ -7,9 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
-	"os"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -338,14 +336,11 @@ type CommandQueueMetrics struct {
 	lastTime            time.Time
 }
 
-// getCommandQueueNumExecutors returns the number of command queue executors.
-// Configurable via DOVETAIL_WRITE_EXECUTORS environment variable.
+// getCommandQueueNumExecutors returns the number of command queue executors from Options.
 // Default is 4 for balanced parallelism with connection pool. Set to 1 to serialize writes for debugging.
-func getCommandQueueNumExecutors() int {
-	if v := os.Getenv("DOVETAIL_WRITE_EXECUTORS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 1 {
-			return n
-		}
+func getCommandQueueNumExecutors(opts *Options) int {
+	if opts != nil && opts.WriteExecutors >= 1 {
+		return opts.WriteExecutors
 	}
 	return 4
 }
@@ -483,7 +478,7 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 
 	// Create independent executors
 	// Keep this small to avoid overwhelming the backend and reduce deadlock potential
-	numExecutors := getCommandQueueNumExecutors()
+	numExecutors := getCommandQueueNumExecutors(s.opts)
 	cq.executors = make([]*Executor, numExecutors)
 
 	logger.Info("CommandQueue initialized",

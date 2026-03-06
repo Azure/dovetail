@@ -41,6 +41,9 @@
 # Set to empty string to disable: DOVETAIL_PPROF_PORT=
 #DOVETAIL_PPROF_PORT=6060
 
+# Address for the pprof/admin server to bind to.
+#DOVETAIL_PPROF_ADDRESS=localhost
+
 # =============================================================================
 # BACKEND
 # =============================================================================
@@ -76,6 +79,19 @@
 
 # Segment size for cache files, in bytes (default: 64 MB).
 #DOVETAIL_CACHE_SEGMENT_SIZE=67108864
+
+# =============================================================================
+# ADMIN DASHBOARD
+# =============================================================================
+
+# Enable the embedded admin dashboard on the pprof port.
+#DOVETAIL_ADMIN_UI=true
+
+# Directory for admin metrics storage. Each namespace gets a subdirectory.
+#DOVETAIL_ADMIN_METRICS_DIR=/tmp/dovetail-admin-metrics
+
+# Maximum disk usage for admin metrics store, in bytes (default: 64 MB).
+#DOVETAIL_ADMIN_METRICS_MAX_DISK=67108864
 
 # =============================================================================
 # LOGGING
@@ -140,27 +156,32 @@
 #DOVETAIL_GRPC_ADDRESS=:50051
 
 # =============================================================================
-# ADVANCED TUNING (env-only — no corresponding CLI flags)
+# ADVANCED TUNING
 # =============================================================================
-# These variables are read directly by internal packages. They do not have
-# corresponding --flag equivalents.
+# These variables have corresponding CLI flags (--write-executors, etc.).
+# Set here for systemd, or use the CLI flag directly.
 
 # Number of parallel write executors. Higher values increase write throughput
 # but use more connections. Set to 1 to serialize writes for debugging.
+# CLI flag: --write-executors
 #DOVETAIL_WRITE_EXECUTORS=8
 
 # Number of read batcher worker goroutines.
+# CLI flag: --read-workers
 #DOVETAIL_READ_WORKERS=4
 
 # Number of range query multiplexer workers. Higher values improve range query
 # parallelism at the cost of more connection usage.
+# CLI flag: --range-mux-workers
 #DOVETAIL_RANGE_MULTIPLEXER_WORKERS=4
 
 # Interval for sending watch progress notifications (Go duration syntax).
+# CLI flag: --progress-interval
 #DOVETAIL_PROGRESS_INTERVAL=5s
 
 # PostgreSQL synchronous_commit setting for the write connection pool.
 # "on"    = wait for WAL flush (default, safe)
 # "off"   = don't wait for WAL flush (faster, risk of losing last few ms on crash)
 # "local" = wait for local WAL flush only (no replica wait)
+# CLI flag: --sync-commit
 #DOVETAIL_SYNC_COMMIT=

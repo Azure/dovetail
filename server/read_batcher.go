@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,14 +28,11 @@ const (
 	scanLatestEntriesInitialCapacity = 100
 )
 
-// getReadBatcherNumWorkers returns the number of read batcher workers.
-// Configurable via DOVETAIL_READ_WORKERS environment variable.
+// getReadBatcherNumWorkers returns the number of read batcher workers from the configured value.
 // Default is 4. Set to 1 to serialize reads for debugging.
-func getReadBatcherNumWorkers() int {
-	if v := os.Getenv("DOVETAIL_READ_WORKERS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 1 {
-			return n
-		}
+func getReadBatcherNumWorkers(readWorkers int) int {
+	if readWorkers >= 1 {
+		return readWorkers
 	}
 	return defaultReadWorkers
 }
@@ -98,7 +93,7 @@ type ReadBatchWorker struct {
 }
 
 // NewReadBatcher creates a new ReadBatcher
-func NewReadBatcher(readPool *pgxpool.Pool, maxBatchSize, maxBatchWaitMs int) *ReadBatcher {
+func NewReadBatcher(readPool *pgxpool.Pool, maxBatchSize, maxBatchWaitMs, readWorkers int) *ReadBatcher {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	// Use defaults if not specified
@@ -119,7 +114,7 @@ func NewReadBatcher(readPool *pgxpool.Pool, maxBatchSize, maxBatchWaitMs int) *R
 	}
 
 	// Create independent workers
-	numWorkers := getReadBatcherNumWorkers()
+	numWorkers := getReadBatcherNumWorkers(readWorkers)
 	rb.workers = make([]*ReadBatchWorker, numWorkers)
 
 	logger.Info("ReadBatcher initialized",

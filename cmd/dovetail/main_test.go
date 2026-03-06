@@ -49,6 +49,12 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&adminEnabled, "admin-ui", true, "")
 	cmd.Flags().StringVar(&adminMetricsDir, "admin-metrics-dir", "/tmp/dovetail-admin-metrics", "")
 	cmd.Flags().Int64Var(&adminMetricsMaxDisk, "admin-metrics-max-disk", 64*1024*1024, "")
+	cmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "")
+	cmd.Flags().IntVar(&readWorkers, "read-workers", 4, "")
+	cmd.Flags().IntVar(&rangeMuxWorkers, "range-mux-workers", 4, "")
+	cmd.Flags().StringVar(&progressInterval, "progress-interval", "5s", "")
+	cmd.Flags().StringVar(&syncCommit, "sync-commit", "", "")
+	cmd.PersistentFlags().StringVar(&logLevel, "log-level", "INFO", "")
 
 	return cmd
 }
@@ -86,6 +92,12 @@ func resetFlags() {
 	adminEnabled = false
 	adminMetricsDir = ""
 	adminMetricsMaxDisk = 0
+	writeExecutors = 0
+	readWorkers = 0
+	rangeMuxWorkers = 0
+	progressInterval = ""
+	syncCommit = ""
+	logLevel = ""
 }
 
 // Note: Tests that use t.Setenv cannot use t.Parallel() — this is a Go testing

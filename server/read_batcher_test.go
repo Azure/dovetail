@@ -15,11 +15,11 @@ import (
 // TestNewReadBatcher tests structure creation and configuration
 func TestNewReadBatcher(t *testing.T) {
 	// Create with nil pool (allowed for unit testing structure)
-	rb := NewReadBatcher(nil, 0, 0) // Use defaults
+	rb := NewReadBatcher(nil, 0, 0, 0) // Use defaults
 	defer rb.Close()
 
-	// Verify worker count (configurable via DOVETAIL_READ_WORKERS)
-	expectedWorkers := getReadBatcherNumWorkers()
+	// Verify worker count (configurable via --read-workers flag)
+	expectedWorkers := getReadBatcherNumWorkers(0)
 	if len(rb.workers) != expectedWorkers {
 		t.Errorf("worker count = %d, want %d", len(rb.workers), expectedWorkers)
 	}
@@ -59,7 +59,7 @@ func TestNewReadBatcher(t *testing.T) {
 
 // TestReadBatcherClose tests graceful shutdown
 func TestReadBatcherClose(t *testing.T) {
-	rb := NewReadBatcher(nil, 0, 0)
+	rb := NewReadBatcher(nil, 0, 0, 0)
 
 	// Close should complete within a reasonable timeout
 	done := make(chan struct{})
@@ -78,7 +78,7 @@ func TestReadBatcherClose(t *testing.T) {
 
 // TestReadBatcherSetMultiplexer tests the setter functionality
 func TestReadBatcherSetMultiplexer(t *testing.T) {
-	rb := NewReadBatcher(nil, 0, 0)
+	rb := NewReadBatcher(nil, 0, 0, 0)
 	defer rb.Close()
 
 	// Initially nil
@@ -96,7 +96,7 @@ func TestReadBatcherSetMultiplexer(t *testing.T) {
 
 // TestReadBatcherSubmitContextCancellation tests context cancellation paths
 func TestReadBatcherSubmitContextCancellation(t *testing.T) {
-	rb := NewReadBatcher(nil, 0, 0)
+	rb := NewReadBatcher(nil, 0, 0, 0)
 	defer rb.Close()
 
 	t.Run("context cancelled before queue", func(t *testing.T) {
@@ -116,7 +116,7 @@ func TestReadBatcherSubmitContextCancellation(t *testing.T) {
 	})
 
 	t.Run("batcher context cancelled", func(t *testing.T) {
-		rb2 := NewReadBatcher(nil, 0, 0)
+		rb2 := NewReadBatcher(nil, 0, 0, 0)
 		rb2.cancel() // Cancel the batcher's context
 
 		ctx := context.Background()
@@ -223,7 +223,7 @@ func TestQueuedRangeQueryStruct(t *testing.T) {
 
 // TestReadBatchWorkerStruct tests worker field verification
 func TestReadBatchWorkerStruct(t *testing.T) {
-	rb := NewReadBatcher(nil, 0, 0)
+	rb := NewReadBatcher(nil, 0, 0, 0)
 	defer rb.Close()
 
 	for i, worker := range rb.workers {
@@ -247,7 +247,7 @@ func TestReadBatchWorkerStruct(t *testing.T) {
 
 // TestReadBatcherRoundRobin tests that queries are distributed across workers
 func TestReadBatcherRoundRobin(t *testing.T) {
-	rb := NewReadBatcher(nil, 0, 0)
+	rb := NewReadBatcher(nil, 0, 0, 0)
 	defer rb.Close()
 
 	// Track which workers receive queries
@@ -278,7 +278,7 @@ func TestReadBatcherConstants(t *testing.T) {
 	if defaultReadBatchWaitMs <= 0 {
 		t.Errorf("defaultReadBatchWaitMs = %d, should be positive", defaultReadBatchWaitMs)
 	}
-	numWorkers := getReadBatcherNumWorkers()
+	numWorkers := getReadBatcherNumWorkers(0)
 	if numWorkers <= 0 {
 		t.Errorf("getReadBatcherNumWorkers() = %d, should be positive", numWorkers)
 	}
@@ -286,7 +286,7 @@ func TestReadBatcherConstants(t *testing.T) {
 
 // TestReadBatcherMultipleClose tests that Close can be called safely
 func TestReadBatcherMultipleClose(t *testing.T) {
-	rb := NewReadBatcher(nil, 0, 0)
+	rb := NewReadBatcher(nil, 0, 0, 0)
 
 	// First close should work
 	done := make(chan struct{})
@@ -417,7 +417,7 @@ func TestReadBatcher_Integration(t *testing.T) {
 	setupTestData(t, pool)
 	defer cleanupTestData(t, pool)
 
-	rb := NewReadBatcher(pool, 0, 0)
+	rb := NewReadBatcher(pool, 0, 0, 0)
 	defer rb.Close()
 
 	t.Run("basic range query", func(t *testing.T) {
@@ -523,7 +523,7 @@ func TestReadBatcherConcurrentQueries(t *testing.T) {
 	setupTestData(t, pool)
 	defer cleanupTestData(t, pool)
 
-	rb := NewReadBatcher(pool, 0, 0)
+	rb := NewReadBatcher(pool, 0, 0, 0)
 	defer rb.Close()
 
 	numGoroutines := 20
@@ -587,7 +587,7 @@ func TestReadBatcherBatchExecution(t *testing.T) {
 	setupTestData(t, pool)
 	defer cleanupTestData(t, pool)
 
-	rb := NewReadBatcher(pool, 0, 0)
+	rb := NewReadBatcher(pool, 0, 0, 0)
 	defer rb.Close()
 
 	// Submit a single query and verify it completes within the batch wait time
@@ -628,7 +628,7 @@ func TestReadBatcherContextCancellationDuringWait(t *testing.T) {
 	setupTestTable(t, pool)
 	defer cleanupTestData(t, pool)
 
-	rb := NewReadBatcher(pool, 0, 0)
+	rb := NewReadBatcher(pool, 0, 0, 0)
 	defer rb.Close()
 
 	// Create a context that cancels quickly
@@ -678,7 +678,7 @@ func BenchmarkReadBatcherSubmit(b *testing.B) {
 			[]byte("benchkey"+string(rune('0'+i%10))), int64(i), int64(100+i))
 	}
 
-	rb := NewReadBatcher(pool, 0, 0)
+	rb := NewReadBatcher(pool, 0, 0, 0)
 	defer rb.Close()
 
 	query := RangeQuery{

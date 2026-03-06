@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"fmt"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,38 +43,16 @@ type LeaderElectionConfig struct {
 	GRPCAddress string
 }
 
-// NewLeaderElectionConfig creates a new LeaderElectionConfig with defaults,
-// overridden by environment variables if set.
+// NewLeaderElectionConfig creates a new LeaderElectionConfig with defaults.
+// Configuration is handled via CLI flags (--leader-heartbeat-interval,
+// --leader-lease-timeout, --grpc-address) and their corresponding
+// DOVETAIL_* env vars through the standard flag binding system.
 func NewLeaderElectionConfig() *LeaderElectionConfig {
-	config := &LeaderElectionConfig{
+	return &LeaderElectionConfig{
 		HeartbeatInterval: DefaultLeaderHeartbeatInterval,
 		LeaseTimeout:      DefaultLeaderLeaseTimeout,
 		GRPCAddress:       defaultGRPCAddress,
 	}
-
-	if v := os.Getenv("DOVETAIL_LEADER_HEARTBEAT_INTERVAL"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			config.HeartbeatInterval = d
-		} else {
-			logger.Warn("Invalid DOVETAIL_LEADER_HEARTBEAT_INTERVAL, using default",
-				"value", v, "default", DefaultLeaderHeartbeatInterval)
-		}
-	}
-
-	if v := os.Getenv("DOVETAIL_LEADER_LEASE_TIMEOUT"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			config.LeaseTimeout = d
-		} else {
-			logger.Warn("Invalid DOVETAIL_LEADER_LEASE_TIMEOUT, using default",
-				"value", v, "default", DefaultLeaderLeaseTimeout)
-		}
-	}
-
-	if v := os.Getenv("DOVETAIL_GRPC_ADDRESS"); v != "" {
-		config.GRPCAddress = v
-	}
-
-	return config
 }
 
 // LeaderInfo contains information about the current cluster leader.

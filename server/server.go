@@ -115,6 +115,13 @@ type Options struct {
 	AdminMetricsDir     string // Directory for admin metrics PebbleDB store
 	AdminMetricsMaxDisk int64  // Max disk usage for admin metrics store in bytes (0 = default 64 MB)
 
+	// Worker tuning
+	WriteExecutors   int           // Number of parallel write executors (default 4)
+	ReadWorkers      int           // Number of read batcher workers (default 4)
+	RangeMuxWorkers  int           // Number of range query multiplexer workers (default 4)
+	ProgressInterval time.Duration // Interval for watch progress notifications (default 5s)
+	SyncCommit       string        // PostgreSQL synchronous_commit setting ("on"/"off"/"local")
+
 	// Leader election configuration (always-on)
 	LeaderElection *LeaderElectionConfig
 }
@@ -376,7 +383,7 @@ func (s *Server) Open(ctx context.Context) error {
 	readBatcherStart := time.Now()
 	if store, ok := s.store.(*Store); ok {
 		if pgBackend, ok := store.backend.(*postgres.Backend); ok {
-			store.readBatcher = NewReadBatcher(pgBackend.GetReadPool(), s.opts.ReadBatchSize, s.opts.ReadBatchWaitMs)
+			store.readBatcher = NewReadBatcher(pgBackend.GetReadPool(), s.opts.ReadBatchSize, s.opts.ReadBatchWaitMs, s.opts.ReadWorkers)
 			// Wire the range query multiplexer for reduced connection overhead
 			// This routes range queries through dedicated long-lived connections
 			if multiplexer := pgBackend.GetRangeMultiplexer(); multiplexer != nil {
@@ -392,6 +399,12 @@ func (s *Server) Open(ctx context.Context) error {
 
 	broadcasterStart := time.Now()
 	broadcaster := NewBroadcasterFn(s.store)
+	// Configure progress interval from opts if specified
+	if s.opts.ProgressInterval > 0 {
+		if db, ok := broadcaster.(*DefaultBroadcaster); ok {
+			db.progressInterval = s.opts.ProgressInterval
+		}
+	}
 	s.broadcaster = broadcaster
 
 	// Configure watch registry and start cluster coordination

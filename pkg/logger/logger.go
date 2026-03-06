@@ -64,6 +64,9 @@ type Config struct {
 // parseLevelFromEnv parses the log level from environment variables and returns the corresponding level.
 // Precedence: DOVETAIL_LOG_LEVEL > LOG_LEVEL.
 // Returns the level and a boolean indicating if any env var was set.
+//
+// Deprecated: This function reads env vars directly. New code should use ParseLevel
+// with a value resolved through the CLI flag / env var binding system.
 func parseLevelFromEnvWithFlag() (Level, bool) {
 	levelStr := os.Getenv("DOVETAIL_LOG_LEVEL")
 	if levelStr == "" {
@@ -73,17 +76,24 @@ func parseLevelFromEnvWithFlag() (Level, bool) {
 		return LevelInfo, false // not set
 	}
 
-	switch strings.ToUpper(strings.TrimSpace(levelStr)) {
+	return ParseLevel(levelStr), true
+}
+
+// ParseLevel converts a string log level name to a Level constant.
+// Recognized values (case-insensitive): DEBUG, INFO, WARN, WARNING, ERROR.
+// Unknown values default to LevelInfo.
+func ParseLevel(s string) Level {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
 	case "DEBUG":
-		return LevelDebug, true
+		return LevelDebug
 	case "INFO":
-		return LevelInfo, true
+		return LevelInfo
 	case "WARN", "WARNING":
-		return LevelWarn, true
+		return LevelWarn
 	case "ERROR":
-		return LevelError, true
+		return LevelError
 	default:
-		return LevelInfo, true // fallback to info if unknown level
+		return LevelInfo
 	}
 }
 
