@@ -287,7 +287,11 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 		batch  []*mvccpb.Event
 		maxRev int64
 	)
-	flushTicker := time.NewTicker(watchFlushTickerInterval)
+	flushInterval := watchFlushTickerInterval
+	if s.opts.WatchFlushInterval > 0 {
+		flushInterval = s.opts.WatchFlushInterval
+	}
+	flushTicker := time.NewTicker(flushInterval)
 	defer flushTicker.Stop()
 
 	watcherInfo := s.broadcaster.Get(watchID)

@@ -119,6 +119,9 @@ func getCallerInfo(ctx context.Context) (string, string, string) {
 	return clientAddr, userAgent, funcName
 }
 
+// logRPC is a package-level function for logging RPC calls from non-Server types
+// (e.g., maintenanceHandler). Uses package-level defaults for thresholds.
+// Server methods should use s.logRPC() instead, which reads from opts.
 func logRPC(ctx context.Context, msg string, args ...any) func(error) {
 	start := time.Now()
 
@@ -145,11 +148,59 @@ func logRPC(ctx context.Context, msg string, args ...any) func(error) {
 			args := append(args, "client", clientAddr, "user-agent", userAgent,
 				"duration", duration, "status", rpcStatus, "error", errorMsg)
 			if isSlow {
-				// Sample slow request warnings: log every 100th occurrence
-				// to reduce contention under high load
 				count := slowRequestLogCounter.Add(1)
 				if count%slowRequestLogSamplingRate == 1 {
 					logger.WarnContext(ctx, fmt.Sprintf("%s (sampled 1/%d)", msg, slowRequestLogSamplingRate), args...)
+				}
+				return
+			}
+			logger.InfoContext(ctx, msg, args...)
+		}
+	}
+}
+
+// logRPC is a method on *Server that reads slow operation threshold and
+// sampling rate from opts, falling back to package constants.
+func (s *Server) logRPC(ctx context.Context, msg string, args ...any) func(error) {
+	start := time.Now()
+
+	threshold := slowOperationThreshold
+	if s.opts.SlowOperationThreshold > 0 {
+		threshold = s.opts.SlowOperationThreshold
+	}
+	samplingRate := slowRequestLogSamplingRate
+	if s.opts.SlowRequestLogRate > 0 {
+		samplingRate = s.opts.SlowRequestLogRate
+	}
+
+	return func(err error) {
+		shouldLog := logger.IsDebug()
+		isSlow := false
+		duration := time.Since(start)
+
+		if duration > threshold {
+			shouldLog = true
+			isSlow = true
+		}
+		rpcStatus := "SUCCESS"
+		errorMsg := ""
+		if err != nil {
+			rpcStatus = "ERROR"
+			errorMsg = fmt.Sprintf(" error=%v", err)
+			shouldLog = true
+		}
+
+		if shouldLog {
+			// Only extract client info when we're going to log
+			clientAddr, userAgent, _ := getCallerInfo(ctx)
+			args := append(args, "client", clientAddr, "user-agent", userAgent,
+				"duration", duration, "status", rpcStatus, "error", errorMsg)
+			if isSlow {
+				// Sample slow request warnings: log every Nth occurrence
+				// to reduce contention under high load
+				count := slowRequestLogCounter.Add(1)
+				if count%uint64(samplingRate) == 1 {
+					logger.WarnContext(ctx, fmt.Sprintf("%s (sampled 1/%d)", msg, samplingRate), args...)
 				}
 				return
 			}

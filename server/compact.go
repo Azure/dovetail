@@ -45,7 +45,11 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 	signal.Notify(compactionSignal, syscall.SIGUSR2)
 	defer signal.Stop(compactionSignal)
 
-	t := time.NewTicker(compactionTickerInterval)
+	interval := compactionTickerInterval
+	if s.compactionInterval > 0 {
+		interval = s.compactionInterval
+	}
+	t := time.NewTicker(interval)
 	defer t.Stop()
 
 	logger.InfoContext(ctx, "Background compaction worker started")
@@ -92,7 +96,11 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 			s.maintainPartitions(ctx)
 
 			// Auto-advance compacted revision to keep it reasonably current
-			newCompactRev := s.Revision() - autoAdvanceCompactedGap
+			gap := int64(autoAdvanceCompactedGap)
+			if s.compactionGap > 0 {
+				gap = s.compactionGap
+			}
+			newCompactRev := s.Revision() - gap
 			if newCompactRev > s.CompactedRevision() {
 				if err := s.SetCompactedRevision(ctx, newCompactRev); err != nil {
 					logger.WarnContext(ctx, "Background compaction failed for revision", "revision", newCompactRev, "error", err.Error())

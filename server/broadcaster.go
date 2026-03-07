@@ -388,6 +388,18 @@ type DefaultBroadcaster struct {
 	// Defaults to progressNotificationInterval (5s).
 	progressInterval time.Duration
 
+	// watcherEventBufSize is the capacity of each watcher's event channel.
+	// Defaults to watcherEventChannelBufferSize (10240).
+	watcherEventBufSize int
+
+	// watcherPollDuration is how often a watcher's poll loop checks for new events.
+	// Defaults to watcherPollInterval (100ms).
+	watcherPollDuration time.Duration
+
+	// historicalEventsTimeoutDuration is the context timeout for historical event snapshot acquisition.
+	// Defaults to historicalEventsTimeout (5s).
+	historicalEventsTimeoutDuration time.Duration
+
 	// ctx is the broadcaster's main context
 	ctx context.Context
 
@@ -406,9 +418,12 @@ type DefaultBroadcaster struct {
 // Returns a Broadcaster interface that can be used to register watchers.
 func NewBroadcaster(store Storer) Broadcaster {
 	b := &DefaultBroadcaster{
-		store:            store,
-		watchers:         make(map[int64]*WatcherInfo),
-		progressInterval: progressNotificationInterval,
+		store:                           store,
+		watchers:                        make(map[int64]*WatcherInfo),
+		progressInterval:                progressNotificationInterval,
+		watcherEventBufSize:             watcherEventChannelBufferSize,
+		watcherPollDuration:             watcherPollInterval,
+		historicalEventsTimeoutDuration: historicalEventsTimeout,
 	}
 	return b
 }
@@ -442,6 +457,11 @@ func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rang
 
 	b.watchID++
 	watcherInfo := NewWatcherInfo(b.watchID, startRev, key, rangeEnd, prevKv, progressNotify, filters)
+
+	// Override the default channel buffer size with the broadcaster's configured value
+	if b.watcherEventBufSize > 0 && b.watcherEventBufSize != watcherEventChannelBufferSize {
+		watcherInfo.ch = make(chan mvccpb.Event, b.watcherEventBufSize)
+	}
 
 	b.watchers[b.watchID] = watcherInfo
 
@@ -527,7 +547,7 @@ func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 		}
 	}
 
-	ticker := time.NewTicker(watcherPollInterval)
+	ticker := time.NewTicker(b.watcherPollDuration)
 	defer ticker.Stop()
 
 	for {
@@ -674,7 +694,7 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 		}
 
 		// Get a snapshot with timeout
-		snapCtx, cancel := context.WithTimeout(ctx, historicalEventsTimeout)
+		snapCtx, cancel := context.WithTimeout(ctx, b.historicalEventsTimeoutDuration)
 		snap, err := b.store.Snapshot(snapCtx)
 		cancel()
 		if err != nil {

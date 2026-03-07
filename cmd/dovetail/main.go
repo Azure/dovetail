@@ -95,6 +95,50 @@ var (
 	progressInterval string
 	syncCommit       string
 	logLevel         string
+	// gRPC server tuning (C1)
+	slowOperationThresholdFlag      string
+	grpcInitialWindowSize           int32
+	grpcInitialConnWindowSize       int32
+	grpcStreamWorkers               uint32
+	grpcKeepaliveMaxIdle            string
+	grpcKeepaliveMaxAge             string
+	grpcKeepaliveMaxAgeGrace        string
+	grpcKeepaliveTime               string
+	grpcKeepaliveTimeout            string
+	grpcKeepaliveEnforcementMinTime string
+	// Command queue tuning (C2)
+	writeMaxRetries         int
+	writeMaxInflightBatches int
+	writeBatchTimeout       string
+	cacheChannelBufferSize  int
+	// Watch system tuning (C3)
+	watcherEventBufferSize   int
+	watcherPollInterval      string
+	watcherHistoricalTimeout string
+	watchFlushInterval       string
+	maxWatchBatchSize        int
+	// Watch registry tuning (C4)
+	registryHeartbeatInterval string
+	registryCleanupInterval   string
+	registryTTL               string
+	// Revision sequencer tuning (C5)
+	sequenceBumpSize        int64
+	sequenceBumpThreshold   int64
+	watermarkSyncInterval   string
+	stuckWatermarkThreshold int64
+	stuckWatermarkTimeout   string
+	// Compaction tuning (C6)
+	compactionInterval string
+	compactionGap      int64
+	// Lease management (C7)
+	maxLeaseTTL              int64
+	maxExpiredLeasesPerCycle int
+	// RPC timeouts (C8)
+	putTimeout string
+	txnTimeout string
+	// Profiling and logging (C16/C17)
+	profileRate        int
+	slowRequestLogRate int
 )
 
 // envVarBindings defines the mapping from CLI flag names to environment variables.
@@ -156,6 +200,59 @@ var envVarBindings = []envVarBinding{
 	{flag: "progress-interval", envVar: "DOVETAIL_PROGRESS_INTERVAL"},
 	{flag: "sync-commit", envVar: "DOVETAIL_SYNC_COMMIT"},
 	{flag: "log-level", envVar: "DOVETAIL_LOG_LEVEL"},
+
+	// gRPC server tuning (C1)
+	{flag: "slow-operation-threshold", envVar: "DOVETAIL_SLOW_OPERATION_THRESHOLD"},
+	{flag: "grpc-initial-window-size", envVar: "DOVETAIL_GRPC_INITIAL_WINDOW_SIZE"},
+	{flag: "grpc-initial-conn-window-size", envVar: "DOVETAIL_GRPC_INITIAL_CONN_WINDOW_SIZE"},
+	{flag: "grpc-stream-workers", envVar: "DOVETAIL_GRPC_STREAM_WORKERS"},
+	{flag: "grpc-keepalive-max-idle", envVar: "DOVETAIL_GRPC_KEEPALIVE_MAX_IDLE"},
+	{flag: "grpc-keepalive-max-age", envVar: "DOVETAIL_GRPC_KEEPALIVE_MAX_AGE"},
+	{flag: "grpc-keepalive-max-age-grace", envVar: "DOVETAIL_GRPC_KEEPALIVE_MAX_AGE_GRACE"},
+	{flag: "grpc-keepalive-time", envVar: "DOVETAIL_GRPC_KEEPALIVE_TIME"},
+	{flag: "grpc-keepalive-timeout", envVar: "DOVETAIL_GRPC_KEEPALIVE_TIMEOUT"},
+	{flag: "grpc-keepalive-enforcement-min-time", envVar: "DOVETAIL_GRPC_KEEPALIVE_ENFORCEMENT_MIN_TIME"},
+
+	// Command queue tuning (C2)
+	{flag: "write-max-retries", envVar: "DOVETAIL_WRITE_MAX_RETRIES"},
+	{flag: "write-max-inflight-batches", envVar: "DOVETAIL_WRITE_MAX_INFLIGHT_BATCHES"},
+	{flag: "write-batch-timeout", envVar: "DOVETAIL_WRITE_BATCH_TIMEOUT"},
+	{flag: "cache-channel-buffer-size", envVar: "DOVETAIL_CACHE_CHANNEL_BUFFER_SIZE"},
+
+	// Watch system tuning (C3)
+	{flag: "watcher-event-buffer-size", envVar: "DOVETAIL_WATCHER_EVENT_BUFFER_SIZE"},
+	{flag: "watcher-poll-interval", envVar: "DOVETAIL_WATCHER_POLL_INTERVAL"},
+	{flag: "watcher-historical-timeout", envVar: "DOVETAIL_WATCHER_HISTORICAL_TIMEOUT"},
+	{flag: "watch-flush-interval", envVar: "DOVETAIL_WATCH_FLUSH_INTERVAL"},
+	{flag: "max-watch-batch-size", envVar: "DOVETAIL_MAX_WATCH_BATCH_SIZE"},
+
+	// Watch registry tuning (C4)
+	{flag: "registry-heartbeat-interval", envVar: "DOVETAIL_REGISTRY_HEARTBEAT_INTERVAL"},
+	{flag: "registry-cleanup-interval", envVar: "DOVETAIL_REGISTRY_CLEANUP_INTERVAL"},
+	{flag: "registry-ttl", envVar: "DOVETAIL_REGISTRY_TTL"},
+
+	// Revision sequencer tuning (C5)
+	{flag: "sequence-bump-size", envVar: "DOVETAIL_SEQUENCE_BUMP_SIZE"},
+	{flag: "sequence-bump-threshold", envVar: "DOVETAIL_SEQUENCE_BUMP_THRESHOLD"},
+	{flag: "watermark-sync-interval", envVar: "DOVETAIL_WATERMARK_SYNC_INTERVAL"},
+	{flag: "stuck-watermark-threshold", envVar: "DOVETAIL_STUCK_WATERMARK_THRESHOLD"},
+	{flag: "stuck-watermark-timeout", envVar: "DOVETAIL_STUCK_WATERMARK_TIMEOUT"},
+
+	// Compaction tuning (C6)
+	{flag: "compaction-interval", envVar: "DOVETAIL_COMPACTION_INTERVAL"},
+	{flag: "compaction-gap", envVar: "DOVETAIL_COMPACTION_GAP"},
+
+	// Lease management (C7)
+	{flag: "max-lease-ttl", envVar: "DOVETAIL_MAX_LEASE_TTL"},
+	{flag: "max-expired-leases-per-cycle", envVar: "DOVETAIL_MAX_EXPIRED_LEASES_PER_CYCLE"},
+
+	// RPC timeouts (C8)
+	{flag: "put-timeout", envVar: "DOVETAIL_PUT_TIMEOUT"},
+	{flag: "txn-timeout", envVar: "DOVETAIL_TXN_TIMEOUT"},
+
+	// Profiling and logging (C16/C17)
+	{flag: "profile-rate", envVar: "DOVETAIL_PROFILE_RATE"},
+	{flag: "slow-request-log-rate", envVar: "DOVETAIL_SLOW_REQUEST_LOG_RATE"},
 }
 
 // envVarBinding maps a cobra flag name to its corresponding environment variable.
@@ -356,6 +453,59 @@ func main() {
 	rootCmd.Flags().StringVar(&syncCommit, "sync-commit", "", "PostgreSQL synchronous_commit setting for writes (on/off/local)")
 	rootCmd.PersistentFlags().StringVar(&logLevel, "log-level", "INFO", "Log level: DEBUG, INFO, WARN, ERROR (default: INFO)")
 
+	// gRPC server tuning flags (C1)
+	rootCmd.Flags().StringVar(&slowOperationThresholdFlag, "slow-operation-threshold", "250ms", "Threshold for logging slow gRPC operations (default: 250ms)")
+	rootCmd.Flags().Int32Var(&grpcInitialWindowSize, "grpc-initial-window-size", 64*1024, "Per-stream gRPC flow control window size in bytes (default: 65536)")
+	rootCmd.Flags().Int32Var(&grpcInitialConnWindowSize, "grpc-initial-conn-window-size", 512*1024, "Per-connection gRPC flow control window size in bytes (default: 524288)")
+	rootCmd.Flags().Uint32Var(&grpcStreamWorkers, "grpc-stream-workers", 64, "Number of goroutines for processing gRPC streams (default: 64)")
+	rootCmd.Flags().StringVar(&grpcKeepaliveMaxIdle, "grpc-keepalive-max-idle", "15m", "Max idle time before gRPC server sends GoAway (default: 15m)")
+	rootCmd.Flags().StringVar(&grpcKeepaliveMaxAge, "grpc-keepalive-max-age", "30m", "Max connection age before forced close (default: 30m)")
+	rootCmd.Flags().StringVar(&grpcKeepaliveMaxAgeGrace, "grpc-keepalive-max-age-grace", "5m", "Grace period for in-flight RPCs after max age (default: 5m)")
+	rootCmd.Flags().StringVar(&grpcKeepaliveTime, "grpc-keepalive-time", "5s", "Interval between server keepalive pings (default: 5s)")
+	rootCmd.Flags().StringVar(&grpcKeepaliveTimeout, "grpc-keepalive-timeout", "1s", "Timeout waiting for keepalive ping ack (default: 1s)")
+	rootCmd.Flags().StringVar(&grpcKeepaliveEnforcementMinTime, "grpc-keepalive-enforcement-min-time", "5s", "Min interval between client pings (default: 5s)")
+
+	// Command queue tuning flags (C2)
+	rootCmd.Flags().IntVar(&writeMaxRetries, "write-max-retries", 10, "Max retries for write conflicts (default: 10)")
+	rootCmd.Flags().IntVar(&writeMaxInflightBatches, "write-max-inflight-batches", 5, "Max concurrent in-flight batches per executor (default: 5)")
+	rootCmd.Flags().StringVar(&writeBatchTimeout, "write-batch-timeout", "30s", "Context timeout for executing a single batch group (default: 30s)")
+	rootCmd.Flags().IntVar(&cacheChannelBufferSize, "cache-channel-buffer-size", 10000, "Capacity of the async cache write channel (default: 10000)")
+
+	// Watch system tuning flags (C3)
+	rootCmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", 10*1024, "Capacity of each watcher's event channel (default: 10240)")
+	rootCmd.Flags().StringVar(&watcherPollInterval, "watcher-poll-interval", "100ms", "How often a watcher polls for new events (default: 100ms)")
+	rootCmd.Flags().StringVar(&watcherHistoricalTimeout, "watcher-historical-timeout", "5s", "Timeout for historical event snapshot acquisition (default: 5s)")
+	rootCmd.Flags().StringVar(&watchFlushInterval, "watch-flush-interval", "250ms", "How often watch responses flush accumulated events (default: 250ms)")
+	rootCmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "Maximum events per watch response message (default: 1000)")
+
+	// Watch registry tuning flags (C4)
+	rootCmd.Flags().StringVar(&registryHeartbeatInterval, "registry-heartbeat-interval", "10s", "How often each instance heartbeats watch patterns (default: 10s)")
+	rootCmd.Flags().StringVar(&registryCleanupInterval, "registry-cleanup-interval", "30s", "How often the registry scans for stale patterns (default: 30s)")
+	rootCmd.Flags().StringVar(&registryTTL, "registry-ttl", "1h", "How long a pattern registration remains valid (default: 1h)")
+
+	// Revision sequencer tuning flags (C5)
+	rootCmd.Flags().Int64Var(&sequenceBumpSize, "sequence-bump-size", 100000, "How much to increment the sequence when bumping (default: 100000)")
+	rootCmd.Flags().Int64Var(&sequenceBumpThreshold, "sequence-bump-threshold", 50000, "How close to upperBound before triggering a bump (default: 50000)")
+	rootCmd.Flags().StringVar(&watermarkSyncInterval, "watermark-sync-interval", "100ms", "How often the watermark is synced to the database (default: 100ms)")
+	rootCmd.Flags().Int64Var(&stuckWatermarkThreshold, "stuck-watermark-threshold", 100, "Pending heap size above which we check for stuck watermark (default: 100)")
+	rootCmd.Flags().StringVar(&stuckWatermarkTimeout, "stuck-watermark-timeout", "5s", "How long the watermark must be stuck before recovery (default: 5s)")
+
+	// Compaction tuning flags (C6)
+	rootCmd.Flags().StringVar(&compactionInterval, "compaction-interval", "3s", "How often the background compaction worker runs (default: 3s)")
+	rootCmd.Flags().Int64Var(&compactionGap, "compaction-gap", 100000, "Revisions behind current at which compacted revision is auto-advanced (default: 100000)")
+
+	// Lease management flags (C7)
+	rootCmd.Flags().Int64Var(&maxLeaseTTL, "max-lease-ttl", 9000000000, "Maximum lease TTL in seconds (default: 9000000000)")
+	rootCmd.Flags().IntVar(&maxExpiredLeasesPerCycle, "max-expired-leases-per-cycle", 1000, "Max expired leases processed per expiry cycle (default: 1000)")
+
+	// RPC timeout flags (C8)
+	rootCmd.Flags().StringVar(&putTimeout, "put-timeout", "10s", "Context timeout for Put RPC (default: 10s)")
+	rootCmd.Flags().StringVar(&txnTimeout, "txn-timeout", "10s", "Context timeout for Txn RPC (default: 10s)")
+
+	// Profiling and logging flags (C16/C17)
+	rootCmd.Flags().IntVar(&profileRate, "profile-rate", defaultProfileRate, "Sampling rate for block/mutex/CPU profiling (default: 100)")
+	rootCmd.Flags().IntVar(&slowRequestLogRate, "slow-request-log-rate", 100, "Log every Nth slow request to reduce log volume (default: 100)")
+
 	if err := rootCmd.Execute(); err != nil {
 		logger.Error("command execution failed", "error", err)
 		os.Exit(1)
@@ -375,6 +525,15 @@ func isValidNamespace(namespace string) bool {
 	return true
 }
 
+// parseDuration is a helper that parses a Go duration string with a descriptive flag name for errors.
+func parseDuration(flagName, value string) (time.Duration, error) {
+	d, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", flagName, value, err)
+	}
+	return d, nil
+}
+
 func runServer(cmd *cobra.Command, args []string) error {
 	// Validate namespace contains only letters, numbers, and hyphens
 	if !isValidNamespace(namespace) {
@@ -383,10 +542,10 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 	// Configure runtime for better pprof data collection
 	// Enable block profiling to see goroutines blocked on synchronization primitives
-	runtime.SetBlockProfileRate(defaultProfileRate)
+	runtime.SetBlockProfileRate(profileRate)
 
 	// Enable mutex profiling to see contention on mutexes
-	runtime.SetMutexProfileFraction(defaultProfileRate)
+	runtime.SetMutexProfileFraction(profileRate)
 
 	// Force garbage collection to ensure all goroutines are properly tracked
 	runtime.GC()
@@ -396,7 +555,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 	runtime.GOMAXPROCS(runtime.NumCPU())
 
 	// Set the CPU profiling rate for better sampling
-	runtime.SetCPUProfileRate(defaultProfileRate)
+	runtime.SetCPUProfileRate(profileRate)
 
 	var backendImpl backend.Backend
 
@@ -437,16 +596,100 @@ func runServer(cmd *cobra.Command, args []string) error {
 	// Use namespace as subdirectory within cache directory to support multiple instances
 	namespacedCacheDir := fmt.Sprintf("%s/%s", cacheDir, namespace)
 
-	// Parse progress interval duration
-	progressIntervalDuration, err := time.ParseDuration(progressInterval)
+	// Parse all duration-typed flags
+	progressIntervalDuration, err := parseDuration("progress-interval", progressInterval)
 	if err != nil {
-		return fmt.Errorf("invalid progress-interval %q: %w", progressInterval, err)
+		return err
+	}
+	slowOpThreshold, err := parseDuration("slow-operation-threshold", slowOperationThresholdFlag)
+	if err != nil {
+		return err
+	}
+	grpcKAMaxIdle, err := parseDuration("grpc-keepalive-max-idle", grpcKeepaliveMaxIdle)
+	if err != nil {
+		return err
+	}
+	grpcKAMaxAge, err := parseDuration("grpc-keepalive-max-age", grpcKeepaliveMaxAge)
+	if err != nil {
+		return err
+	}
+	grpcKAMaxAgeGrace, err := parseDuration("grpc-keepalive-max-age-grace", grpcKeepaliveMaxAgeGrace)
+	if err != nil {
+		return err
+	}
+	grpcKATime, err := parseDuration("grpc-keepalive-time", grpcKeepaliveTime)
+	if err != nil {
+		return err
+	}
+	grpcKATimeout, err := parseDuration("grpc-keepalive-timeout", grpcKeepaliveTimeout)
+	if err != nil {
+		return err
+	}
+	grpcKAEnforcementMinTime, err := parseDuration("grpc-keepalive-enforcement-min-time", grpcKeepaliveEnforcementMinTime)
+	if err != nil {
+		return err
+	}
+	writeBatchTimeoutDuration, err := parseDuration("write-batch-timeout", writeBatchTimeout)
+	if err != nil {
+		return err
+	}
+	watcherPollDuration, err := parseDuration("watcher-poll-interval", watcherPollInterval)
+	if err != nil {
+		return err
+	}
+	watcherHistTimeoutDuration, err := parseDuration("watcher-historical-timeout", watcherHistoricalTimeout)
+	if err != nil {
+		return err
+	}
+	watchFlushDuration, err := parseDuration("watch-flush-interval", watchFlushInterval)
+	if err != nil {
+		return err
+	}
+	regHeartbeatDuration, err := parseDuration("registry-heartbeat-interval", registryHeartbeatInterval)
+	if err != nil {
+		return err
+	}
+	regCleanupDuration, err := parseDuration("registry-cleanup-interval", registryCleanupInterval)
+	if err != nil {
+		return err
+	}
+	regTTLDuration, err := parseDuration("registry-ttl", registryTTL)
+	if err != nil {
+		return err
+	}
+	wmSyncDuration, err := parseDuration("watermark-sync-interval", watermarkSyncInterval)
+	if err != nil {
+		return err
+	}
+	stuckWmTimeoutDuration, err := parseDuration("stuck-watermark-timeout", stuckWatermarkTimeout)
+	if err != nil {
+		return err
+	}
+	compactionIntervalDuration, err := parseDuration("compaction-interval", compactionInterval)
+	if err != nil {
+		return err
+	}
+	putTimeoutDuration, err := parseDuration("put-timeout", putTimeout)
+	if err != nil {
+		return err
+	}
+	txnTimeoutDuration, err := parseDuration("txn-timeout", txnTimeout)
+	if err != nil {
+		return err
+	}
+
+	// Cross-field validations
+	if sequenceBumpThreshold >= sequenceBumpSize {
+		return fmt.Errorf("--sequence-bump-threshold (%d) must be less than --sequence-bump-size (%d)", sequenceBumpThreshold, sequenceBumpSize)
+	}
+	if regTTLDuration <= regHeartbeatDuration {
+		return fmt.Errorf("--registry-ttl (%s) must be greater than --registry-heartbeat-interval (%s)", regTTLDuration, regHeartbeatDuration)
 	}
 
 	opts := &server.Options{
 		Port:              port,
 		Backend:           backendImpl,
-		MaxWatchBatchSize: defaultMaxWatchBatchSize,
+		MaxWatchBatchSize: maxWatchBatchSize,
 		Namespace:         namespace,
 		// TLS configuration
 		CertFile:       certFile,
@@ -475,6 +718,49 @@ func runServer(cmd *cobra.Command, args []string) error {
 		RangeMuxWorkers:  rangeMuxWorkers,
 		ProgressInterval: progressIntervalDuration,
 		SyncCommit:       syncCommit,
+		// gRPC server tuning (C1)
+		SlowOperationThreshold:          slowOpThreshold,
+		GRPCInitialWindowSize:           grpcInitialWindowSize,
+		GRPCInitialConnWindowSize:       grpcInitialConnWindowSize,
+		GRPCStreamWorkers:               grpcStreamWorkers,
+		GRPCKeepaliveMaxIdle:            grpcKAMaxIdle,
+		GRPCKeepaliveMaxAge:             grpcKAMaxAge,
+		GRPCKeepaliveMaxAgeGrace:        grpcKAMaxAgeGrace,
+		GRPCKeepaliveTime:               grpcKATime,
+		GRPCKeepaliveTimeout:            grpcKATimeout,
+		GRPCKeepaliveEnforcementMinTime: grpcKAEnforcementMinTime,
+		// Command queue tuning (C2)
+		WriteMaxRetries:         writeMaxRetries,
+		WriteMaxInflightBatches: writeMaxInflightBatches,
+		WriteBatchTimeout:       writeBatchTimeoutDuration,
+		CacheChannelBufferSize:  cacheChannelBufferSize,
+		// Watch system tuning (C3)
+		WatcherEventBufferSize:   watcherEventBufferSize,
+		WatcherPollInterval:      watcherPollDuration,
+		WatcherHistoricalTimeout: watcherHistTimeoutDuration,
+		WatchFlushInterval:       watchFlushDuration,
+		// Watch registry tuning (C4)
+		RegistryHeartbeatInterval: regHeartbeatDuration,
+		RegistryCleanupInterval:   regCleanupDuration,
+		RegistryTTL:               regTTLDuration,
+		// Revision sequencer tuning (C5)
+		SequenceBumpSize:        sequenceBumpSize,
+		SequenceBumpThreshold:   sequenceBumpThreshold,
+		WatermarkSyncInterval:   wmSyncDuration,
+		StuckWatermarkThreshold: stuckWatermarkThreshold,
+		StuckWatermarkTimeout:   stuckWmTimeoutDuration,
+		// Compaction tuning (C6)
+		CompactionInterval: compactionIntervalDuration,
+		CompactionGap:      compactionGap,
+		// Lease management (C7)
+		MaxLeaseTTL:              maxLeaseTTL,
+		MaxExpiredLeasesPerCycle: maxExpiredLeasesPerCycle,
+		// RPC timeouts (C8)
+		PutTimeout: putTimeoutDuration,
+		TxnTimeout: txnTimeoutDuration,
+		// Profiling and logging (C16/C17)
+		ProfileRate:        profileRate,
+		SlowRequestLogRate: slowRequestLogRate,
 	}
 
 	// Build leader election configuration from flags (always-on).

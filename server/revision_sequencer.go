@@ -100,8 +100,11 @@ type RevisionSequencer struct {
 	visibleRevision atomic.Int64
 
 	// Stuck watermark detection
-	lastVisibleRevision int64
-	lastAdvanceTime     time.Time
+	lastVisibleRevision     int64
+	lastAdvanceTime         time.Time
+	watermarkSyncInterval   time.Duration // How often the watermark is synced to the database
+	stuckWatermarkThreshold int64         // Pending heap size above which we check for stuck watermark
+	stuckWatermarkTimeout   time.Duration // How long the watermark must be stuck before recovery
 
 	// Channel-based subscribers for watermark notifications.
 	// Each subscriber gets a buffered channel; non-blocking sends ensure no goroutine explosion.
@@ -135,14 +138,17 @@ type RevisionSequencer struct {
 // NewRevisionSequencer creates a new RevisionSequencer
 func NewRevisionSequencer(pool *pgxpool.Pool, instanceID string) *RevisionSequencer {
 	s := &RevisionSequencer{
-		pool:          pool,
-		instanceID:    instanceID,
-		bumpThreshold: DefaultBumpThreshold,
-		bumpSize:      DefaultBumpSize,
-		bumpCh:        make(chan struct{}, 1),
-		pendingHeap:   make(int64Heap, 0),
-		subscribers:   make([]chan int64, 0),
-		broadcastCh:   make(chan int64, broadcastChannelBufferSize), // Buffered to avoid blocking writers
+		pool:                    pool,
+		instanceID:              instanceID,
+		bumpThreshold:           DefaultBumpThreshold,
+		bumpSize:                DefaultBumpSize,
+		bumpCh:                  make(chan struct{}, 1),
+		pendingHeap:             make(int64Heap, 0),
+		subscribers:             make([]chan int64, 0),
+		broadcastCh:             make(chan int64, broadcastChannelBufferSize), // Buffered to avoid blocking writers
+		watermarkSyncInterval:   WatermarkSyncInterval,
+		stuckWatermarkThreshold: StuckWatermarkThreshold,
+		stuckWatermarkTimeout:   StuckWatermarkTimeout,
 	}
 	return s
 }
@@ -728,7 +734,7 @@ func (s *RevisionSequencer) listenForWatermarkUpdates(ctx context.Context) {
 func (s *RevisionSequencer) watermarkSyncWorker() {
 	defer s.leaderWg.Done()
 
-	ticker := time.NewTicker(WatermarkSyncInterval)
+	ticker := time.NewTicker(s.watermarkSyncInterval)
 	defer ticker.Stop()
 
 	for {
@@ -762,7 +768,7 @@ func (s *RevisionSequencer) detectAndRecoverStuckWatermark() {
 	}
 
 	// Check if stuck: no progress for timeout period and gap exists
-	if time.Since(s.lastAdvanceTime) < StuckWatermarkTimeout {
+	if time.Since(s.lastAdvanceTime) < s.stuckWatermarkTimeout {
 		return
 	}
 	if len(s.pendingHeap) == 0 {
@@ -771,7 +777,7 @@ func (s *RevisionSequencer) detectAndRecoverStuckWatermark() {
 
 	// Don't trigger recovery for small heaps — only when enough revisions
 	// have accumulated to indicate a real stuck watermark vs. normal gaps
-	if int64(len(s.pendingHeap)) < StuckWatermarkThreshold {
+	if int64(len(s.pendingHeap)) < s.stuckWatermarkThreshold {
 		return
 	}
 

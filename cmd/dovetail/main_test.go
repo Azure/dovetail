@@ -56,6 +56,59 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&syncCommit, "sync-commit", "", "")
 	cmd.PersistentFlags().StringVar(&logLevel, "log-level", "INFO", "")
 
+	// gRPC server tuning (C1)
+	cmd.Flags().StringVar(&slowOperationThresholdFlag, "slow-operation-threshold", "250ms", "")
+	cmd.Flags().Int32Var(&grpcInitialWindowSize, "grpc-initial-window-size", 64*1024, "")
+	cmd.Flags().Int32Var(&grpcInitialConnWindowSize, "grpc-initial-conn-window-size", 512*1024, "")
+	cmd.Flags().Uint32Var(&grpcStreamWorkers, "grpc-stream-workers", 64, "")
+	cmd.Flags().StringVar(&grpcKeepaliveMaxIdle, "grpc-keepalive-max-idle", "15m", "")
+	cmd.Flags().StringVar(&grpcKeepaliveMaxAge, "grpc-keepalive-max-age", "30m", "")
+	cmd.Flags().StringVar(&grpcKeepaliveMaxAgeGrace, "grpc-keepalive-max-age-grace", "5m", "")
+	cmd.Flags().StringVar(&grpcKeepaliveTime, "grpc-keepalive-time", "5s", "")
+	cmd.Flags().StringVar(&grpcKeepaliveTimeout, "grpc-keepalive-timeout", "1s", "")
+	cmd.Flags().StringVar(&grpcKeepaliveEnforcementMinTime, "grpc-keepalive-enforcement-min-time", "5s", "")
+
+	// Command queue tuning (C2)
+	cmd.Flags().IntVar(&writeMaxRetries, "write-max-retries", 10, "")
+	cmd.Flags().IntVar(&writeMaxInflightBatches, "write-max-inflight-batches", 5, "")
+	cmd.Flags().StringVar(&writeBatchTimeout, "write-batch-timeout", "30s", "")
+	cmd.Flags().IntVar(&cacheChannelBufferSize, "cache-channel-buffer-size", 10000, "")
+
+	// Watch system tuning (C3)
+	cmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", 10*1024, "")
+	cmd.Flags().StringVar(&watcherPollInterval, "watcher-poll-interval", "100ms", "")
+	cmd.Flags().StringVar(&watcherHistoricalTimeout, "watcher-historical-timeout", "5s", "")
+	cmd.Flags().StringVar(&watchFlushInterval, "watch-flush-interval", "250ms", "")
+	cmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "")
+
+	// Watch registry tuning (C4)
+	cmd.Flags().StringVar(&registryHeartbeatInterval, "registry-heartbeat-interval", "10s", "")
+	cmd.Flags().StringVar(&registryCleanupInterval, "registry-cleanup-interval", "30s", "")
+	cmd.Flags().StringVar(&registryTTL, "registry-ttl", "1h", "")
+
+	// Revision sequencer tuning (C5)
+	cmd.Flags().Int64Var(&sequenceBumpSize, "sequence-bump-size", 100000, "")
+	cmd.Flags().Int64Var(&sequenceBumpThreshold, "sequence-bump-threshold", 50000, "")
+	cmd.Flags().StringVar(&watermarkSyncInterval, "watermark-sync-interval", "100ms", "")
+	cmd.Flags().Int64Var(&stuckWatermarkThreshold, "stuck-watermark-threshold", 100, "")
+	cmd.Flags().StringVar(&stuckWatermarkTimeout, "stuck-watermark-timeout", "5s", "")
+
+	// Compaction tuning (C6)
+	cmd.Flags().StringVar(&compactionInterval, "compaction-interval", "3s", "")
+	cmd.Flags().Int64Var(&compactionGap, "compaction-gap", 100000, "")
+
+	// Lease management (C7)
+	cmd.Flags().Int64Var(&maxLeaseTTL, "max-lease-ttl", 9000000000, "")
+	cmd.Flags().IntVar(&maxExpiredLeasesPerCycle, "max-expired-leases-per-cycle", 1000, "")
+
+	// RPC timeouts (C8)
+	cmd.Flags().StringVar(&putTimeout, "put-timeout", "10s", "")
+	cmd.Flags().StringVar(&txnTimeout, "txn-timeout", "10s", "")
+
+	// Profiling and logging (C16/C17)
+	cmd.Flags().IntVar(&profileRate, "profile-rate", defaultProfileRate, "")
+	cmd.Flags().IntVar(&slowRequestLogRate, "slow-request-log-rate", 100, "")
+
 	return cmd
 }
 
@@ -98,6 +151,50 @@ func resetFlags() {
 	progressInterval = ""
 	syncCommit = ""
 	logLevel = ""
+	// gRPC server tuning (C1)
+	slowOperationThresholdFlag = ""
+	grpcInitialWindowSize = 0
+	grpcInitialConnWindowSize = 0
+	grpcStreamWorkers = 0
+	grpcKeepaliveMaxIdle = ""
+	grpcKeepaliveMaxAge = ""
+	grpcKeepaliveMaxAgeGrace = ""
+	grpcKeepaliveTime = ""
+	grpcKeepaliveTimeout = ""
+	grpcKeepaliveEnforcementMinTime = ""
+	// Command queue tuning (C2)
+	writeMaxRetries = 0
+	writeMaxInflightBatches = 0
+	writeBatchTimeout = ""
+	cacheChannelBufferSize = 0
+	// Watch system tuning (C3)
+	watcherEventBufferSize = 0
+	watcherPollInterval = ""
+	watcherHistoricalTimeout = ""
+	watchFlushInterval = ""
+	maxWatchBatchSize = 0
+	// Watch registry tuning (C4)
+	registryHeartbeatInterval = ""
+	registryCleanupInterval = ""
+	registryTTL = ""
+	// Revision sequencer tuning (C5)
+	sequenceBumpSize = 0
+	sequenceBumpThreshold = 0
+	watermarkSyncInterval = ""
+	stuckWatermarkThreshold = 0
+	stuckWatermarkTimeout = ""
+	// Compaction tuning (C6)
+	compactionInterval = ""
+	compactionGap = 0
+	// Lease management (C7)
+	maxLeaseTTL = 0
+	maxExpiredLeasesPerCycle = 0
+	// RPC timeouts (C8)
+	putTimeout = ""
+	txnTimeout = ""
+	// Profiling and logging (C16/C17)
+	profileRate = 0
+	slowRequestLogRate = 0
 }
 
 // Note: Tests that use t.Setenv cannot use t.Parallel() — this is a Go testing

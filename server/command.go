@@ -400,6 +400,7 @@ type CommandQueue struct {
 	// Batch processing configuration
 	maxBatchSize   int
 	maxBatchWaitMs int
+	batchTimeout   time.Duration // Context timeout for executing a single batch group
 
 	// Background cache processing
 	cacheCh chan []struct {
@@ -456,9 +457,29 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 		maxBatchWaitMs = defaultWriteBatchWaitMs
 	}
 
+	// Resolve configurable values from opts, falling back to package-level defaults
+	maxRetries := commandQueueMaxRetries
+	cacheChBufSize := cacheChannelBufferSize
+	maxInflight := maxInFlightBatchesPerExecutor
+	batchTimeout := batchExecutionTimeout
+	if s.opts != nil {
+		if s.opts.WriteMaxRetries > 0 {
+			maxRetries = s.opts.WriteMaxRetries
+		}
+		if s.opts.CacheChannelBufferSize > 0 {
+			cacheChBufSize = s.opts.CacheChannelBufferSize
+		}
+		if s.opts.WriteMaxInflightBatches > 0 {
+			maxInflight = s.opts.WriteMaxInflightBatches
+		}
+		if s.opts.WriteBatchTimeout > 0 {
+			batchTimeout = s.opts.WriteBatchTimeout
+		}
+	}
+
 	cq := &CommandQueue{
 		server:         s,
-		maxRetries:     commandQueueMaxRetries,
+		maxRetries:     maxRetries,
 		maxBatchSize:   maxBatchSize,
 		maxBatchWaitMs: maxBatchWaitMs,
 		ctx:            ctx,
@@ -467,10 +488,11 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 		cacheCh: make(chan []struct {
 			Key   int64
 			Value []byte
-		}, cacheChannelBufferSize), // Large buffer for high throughput with multiple cache workers
+		}, cacheChBufSize), // Large buffer for high throughput with multiple cache workers
 		metrics: &CommandQueueMetrics{
 			lastTime: time.Now(),
 		},
+		batchTimeout: batchTimeout,
 	}
 
 	// With WatermarkManager, transactions commit independently and visibility
@@ -498,8 +520,8 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 			queue:       cq,
 			inputCh:     make(chan *QueuedCommand, cq.maxBatchSize), // Large buffer to avoid blocking
 			ctx:         ctx,
-			inFlightSem: make(chan struct{}, maxInFlightBatchesPerExecutor),
-			activeKeys:  make(map[string]*inFlightBatch, cq.maxBatchSize*maxInFlightBatchesPerExecutor),
+			inFlightSem: make(chan struct{}, maxInflight),
+			activeKeys:  make(map[string]*inFlightBatch, cq.maxBatchSize*maxInflight),
 			batch: &BatchGroup{
 				commands:    (*cmdSlicePtr)[:0], // Reset length, keep capacity
 				commandsPtr: cmdSlicePtr,        // Track original pointer for pool return
@@ -1106,7 +1128,7 @@ func (cq *CommandQueue) cacheEventEntries(store *Store, txn *Transaction, prefet
 func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 	// Use cq.ctx as parent so shutdown cancellation propagates to all operations.
 	// The timeout prevents infinite retries under sustained contention.
-	ctx, cancel := context.WithTimeout(cq.ctx, batchExecutionTimeout)
+	ctx, cancel := context.WithTimeout(cq.ctx, cq.batchTimeout)
 	defer cancel()
 
 	// Check for shutdown (context may already be cancelled)

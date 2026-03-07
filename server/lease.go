@@ -46,7 +46,7 @@ func (s *Server) LeaseGrant(ctx context.Context, request *etcdserverpb.LeaseGran
 	ctx, cancelFn := context.WithTimeout(ctx, leaseGrantTimeout)
 	defer cancelFn()
 
-	defer logRPC(ctx, "LeaseGrant", "leaseID", request.ID, "ttl", request.TTL)(err)
+	defer s.logRPC(ctx, "LeaseGrant", "leaseID", request.ID, "ttl", request.TTL)(err)
 
 	// Retry loop to handle write conflicts
 	retryCount := 0
@@ -74,8 +74,12 @@ RETRY:
 	}(txn)
 
 	// Validate TTL bounds (matching etcd behavior)
-	if request.TTL > MaxLeaseTTL {
-		return nil, status.Errorf(codes.OutOfRange, "lease TTL too large: %d > %d", request.TTL, MaxLeaseTTL)
+	maxTTL := MaxLeaseTTL
+	if s.opts.MaxLeaseTTL > 0 {
+		maxTTL = s.opts.MaxLeaseTTL
+	}
+	if request.TTL > maxTTL {
+		return nil, status.Errorf(codes.OutOfRange, "lease TTL too large: %d > %d", request.TTL, maxTTL)
 	}
 
 	ttl := request.TTL
@@ -106,7 +110,7 @@ RETRY:
 }
 
 func (s *Server) LeaseRevoke(ctx context.Context, request *etcdserverpb.LeaseRevokeRequest) (resp *etcdserverpb.LeaseRevokeResponse, err error) {
-	defer logRPC(ctx, "LeaseRevoke", "leaseID", request.ID)(err)
+	defer s.logRPC(ctx, "LeaseRevoke", "leaseID", request.ID)(err)
 
 	// Retry loop to handle write conflicts with concurrent LeaseKeepAlive operations
 	retryCount := 0
@@ -302,7 +306,7 @@ func (s *Server) LeaseKeepAlive(server etcdserverpb.Lease_LeaseKeepAliveServer) 
 }
 
 func (s *Server) LeaseTimeToLive(ctx context.Context, request *etcdserverpb.LeaseTimeToLiveRequest) (resp *etcdserverpb.LeaseTimeToLiveResponse, err error) {
-	defer logRPC(ctx, "LeaseTimeToLive", "leaseID", request.ID)(err)
+	defer s.logRPC(ctx, "LeaseTimeToLive", "leaseID", request.ID)(err)
 
 	// Create snapshot for consistent reads
 	snapshot, err := s.store.Snapshot(ctx)
@@ -374,7 +378,7 @@ func (s *Server) LeaseTimeToLive(ctx context.Context, request *etcdserverpb.Leas
 }
 
 func (s *Server) LeaseLeases(ctx context.Context, _ *etcdserverpb.LeaseLeasesRequest) (resp *etcdserverpb.LeaseLeasesResponse, err error) {
-	defer logRPC(ctx, "LeaseLeases")(err)
+	defer s.logRPC(ctx, "LeaseLeases")(err)
 
 	snapshot, err := s.store.Snapshot(ctx)
 	if err != nil {
@@ -544,7 +548,11 @@ func (s *Server) expireLeases(ctx context.Context) (bool, error) {
 
 	// Use SQL WHERE expires_at <= now() with a LIMIT instead of fetching all
 	// leases and filtering in Go. This pushes the expiry check to the database.
-	expiredEntries, err := snapshot.GetExpiredLeases(ctx, maxExpiredLeasesPerCycle)
+	maxPerCycle := maxExpiredLeasesPerCycle
+	if s.opts.MaxExpiredLeasesPerCycle > 0 {
+		maxPerCycle = s.opts.MaxExpiredLeasesPerCycle
+	}
+	expiredEntries, err := snapshot.GetExpiredLeases(ctx, maxPerCycle)
 	if err != nil {
 		return false, err
 	}

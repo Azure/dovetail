@@ -195,6 +195,17 @@ type Store struct {
 	// pool holds the PostgreSQL connection pool for pg_notify operations.
 	// nil for non-postgres backends.
 	pool *pgxpool.Pool
+
+	// Configurable compaction parameters (set from Server.opts before Open)
+	compactionInterval time.Duration // How often background compaction runs (0 = use package default)
+	compactionGap      int64         // Revisions behind current for auto-compaction (0 = use package default)
+
+	// Configurable revision sequencer parameters (set from Server.opts before Open)
+	sequenceBumpSize        int64         // Sequence bump increment (0 = use package default)
+	sequenceBumpThreshold   int64         // How close to upperBound before bumping (0 = use package default)
+	watermarkSyncInterval   time.Duration // Watermark sync interval (0 = use package default)
+	stuckWatermarkThreshold int64         // Stuck watermark pending heap threshold (0 = use package default)
+	stuckWatermarkTimeout   time.Duration // Stuck watermark timeout (0 = use package default)
 }
 
 // WatchIndexWrite represents a watch index entry to be written asynchronously.
@@ -375,6 +386,24 @@ func (s *Store) Open(ctx context.Context) error {
 
 		revisionSequencerStart := time.Now()
 		s.revisionSequencer = NewRevisionSequencer(pgBackend.GetPool(), s.instanceID)
+
+		// Override sequencer defaults from Store config fields (set from Server.opts)
+		if s.sequenceBumpSize > 0 {
+			s.revisionSequencer.bumpSize = s.sequenceBumpSize
+		}
+		if s.sequenceBumpThreshold > 0 {
+			s.revisionSequencer.bumpThreshold = s.sequenceBumpThreshold
+		}
+		if s.watermarkSyncInterval > 0 {
+			s.revisionSequencer.watermarkSyncInterval = s.watermarkSyncInterval
+		}
+		if s.stuckWatermarkThreshold > 0 {
+			s.revisionSequencer.stuckWatermarkThreshold = s.stuckWatermarkThreshold
+		}
+		if s.stuckWatermarkTimeout > 0 {
+			s.revisionSequencer.stuckWatermarkTimeout = s.stuckWatermarkTimeout
+		}
+
 		if err := s.revisionSequencer.Initialize(ctx); err != nil {
 			return fmt.Errorf("failed to initialize revision sequencer: %w", err)
 		}
