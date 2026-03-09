@@ -138,8 +138,8 @@ func (s *Store) maintainPartitions(ctx context.Context) {
 		currentRevision = 1
 	}
 
-	// Target: cover current revision + 1M headroom (10 partitions)
-	targetRevision := currentRevision + postgres.PartitionHeadroom
+	// Target: cover current revision + headroom
+	targetRevision := currentRevision + pgBackend.PartitionHeadroomValue()
 
 	// Get ACTUAL partitions from PostgreSQL (not potentially-stale metadata)
 	actualPartitions, err := pgBackend.GetActualPartitionBoundaries(ctx)
@@ -167,10 +167,10 @@ func (s *Store) maintainPartitions(ctx context.Context) {
 	// This provides a hard floor of 3 partitions ahead regardless of headroom settings.
 	const minPartitionsAhead = 3
 
-	currentPartNum := int((currentRevision - 1) / postgres.PartitionSize)
+	currentPartNum := int((currentRevision - 1) / pgBackend.PartitionSizeValue())
 	var maxPartitionNum int
 	for _, p := range actualPartitions {
-		partNum := int((p.MaxRevision - 1) / postgres.PartitionSize)
+		partNum := int((p.MaxRevision - 1) / pgBackend.PartitionSizeValue())
 		if partNum > maxPartitionNum {
 			maxPartitionNum = partNum
 		}
@@ -179,7 +179,7 @@ func (s *Store) maintainPartitions(ctx context.Context) {
 	partitionsAhead := maxPartitionNum - currentPartNum
 	if partitionsAhead < minPartitionsAhead {
 		// Force creation of additional partitions to meet minimum
-		minTargetRevision := int64(currentPartNum+minPartitionsAhead+1) * postgres.PartitionSize
+		minTargetRevision := int64(currentPartNum+minPartitionsAhead+1) * pgBackend.PartitionSizeValue()
 		if minTargetRevision > targetRevision {
 			targetRevision = minTargetRevision
 			logger.InfoContext(ctx, "Increasing target for minimum partition guarantee",
@@ -210,11 +210,11 @@ func (s *Store) maintainPartitions(ctx context.Context) {
 	}
 
 	// Check for gaps in partition coverage from current position to max
-	checkPartNum := int((currentRevision - 1) / postgres.PartitionSize)
-	maxPartNum := int((maxBoundary - 1) / postgres.PartitionSize)
+	checkPartNum := int((currentRevision - 1) / pgBackend.PartitionSizeValue())
+	maxPartNum := int((maxBoundary - 1) / pgBackend.PartitionSizeValue())
 	partitionSet := make(map[int]bool)
 	for _, p := range updatedPartitions {
-		partNum := int((p.MaxRevision - 1) / postgres.PartitionSize)
+		partNum := int((p.MaxRevision - 1) / pgBackend.PartitionSizeValue())
 		partitionSet[partNum] = true
 	}
 
@@ -234,8 +234,8 @@ func (s *Store) maintainPartitions(ctx context.Context) {
 
 		// Fill the gaps immediately rather than just logging
 		for _, partNum := range missingPartitions {
-			minNeeded := int64(partNum)*postgres.PartitionSize + 1
-			maxNeeded := int64(partNum+1) * postgres.PartitionSize
+			minNeeded := int64(partNum)*pgBackend.PartitionSizeValue() + 1
+			maxNeeded := int64(partNum+1) * pgBackend.PartitionSizeValue()
 			name := fmt.Sprintf("kv_events_r%04d", partNum)
 			if err := pgBackend.CreatePartition(ctx, name, minNeeded, maxNeeded); err != nil {
 				logger.ErrorContext(ctx, "Failed to fill partition gap",
@@ -258,9 +258,9 @@ func (s *Store) maintainPartitions(ctx context.Context) {
 		return
 	}
 
-	// Safety buffer: don't drop partitions within 300K revisions of current position
+	// Safety buffer: don't drop partitions within 3 partition-sizes of current position
 	// This prevents race conditions where revision advances faster than expected
-	const partitionSafetyBuffer = int64(3 * postgres.PartitionSize) // 300K revisions
+	partitionSafetyBuffer := int64(3) * pgBackend.PartitionSizeValue()
 
 	for _, p := range partitionsForCleanup {
 		// Skip partitions that are ahead of or within safety buffer of current position

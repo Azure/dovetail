@@ -139,6 +139,33 @@ var (
 	// Profiling and logging (C16/C17)
 	profileRate        int
 	slowRequestLogRate int
+	// Connection pool lifetime/health (C9)
+	poolMaxConnLifetime       string
+	poolMaxConnLifetimeJitter string
+	poolMaxConnIdleTime       string
+	poolHealthCheckPeriod     string
+	writePoolStatementCache   int
+	readPoolStatementCache    int
+	// Range multiplexer tuning (C10)
+	rangeMuxBatchSize   int
+	rangeMuxBatchWait   string
+	rangeMuxInputBuffer int
+	// Key lookup batcher tuning (C11)
+	keyLookupWorkers     int
+	keyLookupBatchSize   int
+	keyLookupBatchWait   string
+	keyLookupInputBuffer int
+	// Sequencer tuning (C12)
+	sequencerBatchSize uint64
+	// Cache tuning (C13)
+	cacheMaxDiskUsage int64
+	cacheShardCount   int
+	// Maintenance tuning (C14)
+	dbSizeQuota       int64
+	snapshotChunkSize int
+	// Partition tuning (C15)
+	partitionSize     int64
+	partitionHeadroom int64
 )
 
 // envVarBindings defines the mapping from CLI flag names to environment variables.
@@ -253,6 +280,40 @@ var envVarBindings = []envVarBinding{
 	// Profiling and logging (C16/C17)
 	{flag: "profile-rate", envVar: "DOVETAIL_PROFILE_RATE"},
 	{flag: "slow-request-log-rate", envVar: "DOVETAIL_SLOW_REQUEST_LOG_RATE"},
+
+	// Connection pool lifetime/health (C9)
+	{flag: "pool-max-conn-lifetime", envVar: "DOVETAIL_POOL_MAX_CONN_LIFETIME"},
+	{flag: "pool-max-conn-lifetime-jitter", envVar: "DOVETAIL_POOL_MAX_CONN_LIFETIME_JITTER"},
+	{flag: "pool-max-conn-idle-time", envVar: "DOVETAIL_POOL_MAX_CONN_IDLE_TIME"},
+	{flag: "pool-health-check-period", envVar: "DOVETAIL_POOL_HEALTH_CHECK_PERIOD"},
+	{flag: "write-pool-statement-cache", envVar: "DOVETAIL_WRITE_POOL_STATEMENT_CACHE"},
+	{flag: "read-pool-statement-cache", envVar: "DOVETAIL_READ_POOL_STATEMENT_CACHE"},
+
+	// Range multiplexer tuning (C10)
+	{flag: "range-mux-batch-size", envVar: "DOVETAIL_RANGE_MUX_BATCH_SIZE"},
+	{flag: "range-mux-batch-wait", envVar: "DOVETAIL_RANGE_MUX_BATCH_WAIT"},
+	{flag: "range-mux-input-buffer", envVar: "DOVETAIL_RANGE_MUX_INPUT_BUFFER"},
+
+	// Key lookup batcher tuning (C11)
+	{flag: "key-lookup-workers", envVar: "DOVETAIL_KEY_LOOKUP_WORKERS"},
+	{flag: "key-lookup-batch-size", envVar: "DOVETAIL_KEY_LOOKUP_BATCH_SIZE"},
+	{flag: "key-lookup-batch-wait", envVar: "DOVETAIL_KEY_LOOKUP_BATCH_WAIT"},
+	{flag: "key-lookup-input-buffer", envVar: "DOVETAIL_KEY_LOOKUP_INPUT_BUFFER"},
+
+	// Sequencer tuning (C12)
+	{flag: "sequencer-batch-size", envVar: "DOVETAIL_SEQUENCER_BATCH_SIZE"},
+
+	// Cache tuning (C13)
+	{flag: "cache-max-disk-usage", envVar: "DOVETAIL_CACHE_MAX_DISK_USAGE"},
+	{flag: "cache-shard-count", envVar: "DOVETAIL_CACHE_SHARD_COUNT"},
+
+	// Maintenance tuning (C14)
+	{flag: "db-size-quota", envVar: "DOVETAIL_DB_SIZE_QUOTA"},
+	{flag: "snapshot-chunk-size", envVar: "DOVETAIL_SNAPSHOT_CHUNK_SIZE"},
+
+	// Partition tuning (C15)
+	{flag: "partition-size", envVar: "DOVETAIL_PARTITION_SIZE"},
+	{flag: "partition-headroom", envVar: "DOVETAIL_PARTITION_HEADROOM"},
 }
 
 // envVarBinding maps a cobra flag name to its corresponding environment variable.
@@ -506,6 +567,40 @@ func main() {
 	rootCmd.Flags().IntVar(&profileRate, "profile-rate", defaultProfileRate, "Sampling rate for block/mutex/CPU profiling (default: 100)")
 	rootCmd.Flags().IntVar(&slowRequestLogRate, "slow-request-log-rate", 100, "Log every Nth slow request to reduce log volume (default: 100)")
 
+	// Connection pool lifetime/health flags (C9)
+	rootCmd.Flags().StringVar(&poolMaxConnLifetime, "pool-max-conn-lifetime", "30m", "Max lifetime of a connection before replacement (default: 30m)")
+	rootCmd.Flags().StringVar(&poolMaxConnLifetimeJitter, "pool-max-conn-lifetime-jitter", "5m", "Randomness added to conn lifetimes to prevent thundering herd (default: 5m)")
+	rootCmd.Flags().StringVar(&poolMaxConnIdleTime, "pool-max-conn-idle-time", "10m", "Max idle time before a connection is closed (default: 10m)")
+	rootCmd.Flags().StringVar(&poolHealthCheckPeriod, "pool-health-check-period", "30s", "Interval between health checks on idle connections (default: 30s)")
+	rootCmd.Flags().IntVar(&writePoolStatementCache, "write-pool-statement-cache", 256, "Prepared statements cached per write connection (default: 256)")
+	rootCmd.Flags().IntVar(&readPoolStatementCache, "read-pool-statement-cache", 512, "Prepared statements cached per read connection (default: 512)")
+
+	// Range multiplexer tuning flags (C10)
+	rootCmd.Flags().IntVar(&rangeMuxBatchSize, "range-mux-batch-size", 500, "Max queries per range multiplexer batch before flush (default: 500)")
+	rootCmd.Flags().StringVar(&rangeMuxBatchWait, "range-mux-batch-wait", "2ms", "Max time to wait before flushing range multiplexer batch (default: 2ms)")
+	rootCmd.Flags().IntVar(&rangeMuxInputBuffer, "range-mux-input-buffer", 1000, "Input channel buffer size per range multiplexer worker (default: 1000)")
+
+	// Key lookup batcher tuning flags (C11)
+	rootCmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 4, "Number of dedicated key lookup workers (default: 4)")
+	rootCmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 100, "Max keys per key lookup batch before flush (default: 100)")
+	rootCmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "1ms", "Max time to wait before flushing key lookup batch (default: 1ms)")
+	rootCmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 5000, "Input channel buffer size per key lookup worker (default: 5000)")
+
+	// Sequencer tuning flags (C12)
+	rootCmd.Flags().Uint64Var(&sequencerBatchSize, "sequencer-batch-size", 1000, "Sequence IDs allocated per batch from PostgreSQL (default: 1000)")
+
+	// Cache tuning flags (C13)
+	rootCmd.Flags().Int64Var(&cacheMaxDiskUsage, "cache-max-disk-usage", 10737418240, "Maximum disk space for on-disk cache in bytes (default: 10 GB)")
+	rootCmd.Flags().IntVar(&cacheShardCount, "cache-shard-count", 128, "Number of shards in in-memory cache (default: 128, must be power of 2)")
+
+	// Maintenance tuning flags (C14)
+	rootCmd.Flags().Int64Var(&dbSizeQuota, "db-size-quota", 8589934592, "Database size quota reported in Status RPC in bytes (default: 8 GB)")
+	rootCmd.Flags().IntVar(&snapshotChunkSize, "snapshot-chunk-size", 65536, "Size of each chunk when streaming snapshots in bytes (default: 64 KB)")
+
+	// Partition tuning flags (C15)
+	rootCmd.Flags().Int64Var(&partitionSize, "partition-size", 1000000, "Number of revisions per partition (default: 1000000)")
+	rootCmd.Flags().Int64Var(&partitionHeadroom, "partition-headroom", 10000000, "Target buffer of revisions ahead of current position (default: 10000000)")
+
 	if err := rootCmd.Execute(); err != nil {
 		logger.Error("command execution failed", "error", err)
 		os.Exit(1)
@@ -559,44 +654,9 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 	var backendImpl backend.Backend
 
-	switch backendType {
-	case "postgres":
-		// Resolve DSN with conflict detection
-		dsn, dsnSource, err := resolvePostgresDSN(cmd)
-		if err != nil {
-			return err
-		}
-
-		// Build pool configuration from resolved flag values.
-		// The PreRunE hook has already applied env var overrides to the flags.
-		poolCfg := postgresbackend.PoolConfig{
-			WriteMaxConns:   writePoolMaxConns,
-			WriteMinConns:   writePoolMinConns,
-			ReadMaxConns:    readPoolMaxConns,
-			ReadMinConns:    readPoolMinConns,
-			SyncCommit:      syncCommit,
-			RangeMuxWorkers: rangeMuxWorkers,
-		}
-
-		pgBackend, err := postgresbackend.NewBackend(dsn, poolCfg)
-		if err != nil {
-			return fmt.Errorf("failed to create postgres backend: %w", err)
-		}
-		backendImpl = pgBackend
-		logger.Info("Using PostgreSQL backend", "dsn_source", dsnSource,
-			"writePoolMaxConns", poolCfg.WriteMaxConns,
-			"writePoolMinConns", poolCfg.WriteMinConns,
-			"readPoolMaxConns", poolCfg.ReadMaxConns,
-			"readPoolMinConns", poolCfg.ReadMinConns)
-
-	default:
-		return fmt.Errorf("unsupported backend type: %s (supported: postgres)", backendType)
-	}
-
-	// Use namespace as subdirectory within cache directory to support multiple instances
-	namespacedCacheDir := fmt.Sprintf("%s/%s", cacheDir, namespace)
-
-	// Parse all duration-typed flags
+	// Parse all duration-typed flags before constructing backend or server options.
+	// This ensures all duration values are validated up front and available for
+	// both PoolConfig (backend) and server.Options construction.
 	progressIntervalDuration, err := parseDuration("progress-interval", progressInterval)
 	if err != nil {
 		return err
@@ -677,6 +737,30 @@ func runServer(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	poolMaxConnLifetimeDuration, err := parseDuration("pool-max-conn-lifetime", poolMaxConnLifetime)
+	if err != nil {
+		return err
+	}
+	poolMaxConnLifetimeJitterDuration, err := parseDuration("pool-max-conn-lifetime-jitter", poolMaxConnLifetimeJitter)
+	if err != nil {
+		return err
+	}
+	poolMaxConnIdleTimeDuration, err := parseDuration("pool-max-conn-idle-time", poolMaxConnIdleTime)
+	if err != nil {
+		return err
+	}
+	poolHealthCheckPeriodDuration, err := parseDuration("pool-health-check-period", poolHealthCheckPeriod)
+	if err != nil {
+		return err
+	}
+	rangeMuxBatchWaitDuration, err := parseDuration("range-mux-batch-wait", rangeMuxBatchWait)
+	if err != nil {
+		return err
+	}
+	keyLookupBatchWaitDuration, err := parseDuration("key-lookup-batch-wait", keyLookupBatchWait)
+	if err != nil {
+		return err
+	}
 
 	// Cross-field validations
 	if sequenceBumpThreshold >= sequenceBumpSize {
@@ -685,6 +769,68 @@ func runServer(cmd *cobra.Command, args []string) error {
 	if regTTLDuration <= regHeartbeatDuration {
 		return fmt.Errorf("--registry-ttl (%s) must be greater than --registry-heartbeat-interval (%s)", regTTLDuration, regHeartbeatDuration)
 	}
+	if partitionHeadroom < partitionSize {
+		return fmt.Errorf("--partition-headroom (%d) must be greater than or equal to --partition-size (%d)", partitionHeadroom, partitionSize)
+	}
+	if partitionSize < 100000 {
+		return fmt.Errorf("--partition-size (%d) must be at least 100000", partitionSize)
+	}
+	if cacheShardCount > 0 && (cacheShardCount&(cacheShardCount-1)) != 0 {
+		return fmt.Errorf("--cache-shard-count (%d) must be a power of 2", cacheShardCount)
+	}
+
+	switch backendType {
+	case "postgres":
+		// Resolve DSN with conflict detection
+		dsn, dsnSource, err := resolvePostgresDSN(cmd)
+		if err != nil {
+			return err
+		}
+
+		// Build pool configuration from resolved flag values.
+		// The PreRunE hook has already applied env var overrides to the flags.
+		poolCfg := postgresbackend.PoolConfig{
+			WriteMaxConns:           writePoolMaxConns,
+			WriteMinConns:           writePoolMinConns,
+			ReadMaxConns:            readPoolMaxConns,
+			ReadMinConns:            readPoolMinConns,
+			SyncCommit:              syncCommit,
+			RangeMuxWorkers:         rangeMuxWorkers,
+			MaxConnLifetime:         poolMaxConnLifetimeDuration,
+			MaxConnLifetimeJitter:   poolMaxConnLifetimeJitterDuration,
+			MaxConnIdleTime:         poolMaxConnIdleTimeDuration,
+			HealthCheckPeriod:       poolHealthCheckPeriodDuration,
+			WriteStatementCacheSize: writePoolStatementCache,
+			ReadStatementCacheSize:  readPoolStatementCache,
+			RangeMuxBatchSize:       rangeMuxBatchSize,
+			RangeMuxBatchWait:       rangeMuxBatchWaitDuration,
+			RangeMuxInputBuffer:     rangeMuxInputBuffer,
+			KeyLookupWorkers:        keyLookupWorkers,
+			KeyLookupBatchSize:      keyLookupBatchSize,
+			KeyLookupBatchWait:      keyLookupBatchWaitDuration,
+			KeyLookupInputBuffer:    keyLookupInputBuffer,
+			SequencerBatchSize:      sequencerBatchSize,
+			PartitionSize:           partitionSize,
+			PartitionHeadroom:       partitionHeadroom,
+		}
+
+		pgBackend, err := postgresbackend.NewBackend(dsn, poolCfg)
+		if err != nil {
+			return fmt.Errorf("failed to create postgres backend: %w", err)
+		}
+		backendImpl = pgBackend
+		logger.Info("Using PostgreSQL backend", "dsn_source", dsnSource,
+			"writePoolMaxConns", poolCfg.WriteMaxConns,
+			"writePoolMinConns", poolCfg.WriteMinConns,
+			"readPoolMaxConns", poolCfg.ReadMaxConns,
+			"readPoolMinConns", poolCfg.ReadMinConns)
+
+	default:
+		return fmt.Errorf("unsupported backend type: %s (supported: postgres)", backendType)
+	}
+
+	// Use namespace as subdirectory within cache directory to support multiple instances
+	namespacedCacheDir := fmt.Sprintf("%s/%s", cacheDir, namespace)
 
 	opts := &server.Options{
 		Port:              port,
@@ -761,6 +907,33 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// Profiling and logging (C16/C17)
 		ProfileRate:        profileRate,
 		SlowRequestLogRate: slowRequestLogRate,
+		// Connection pool lifetime/health (C9)
+		PoolMaxConnLifetime:       poolMaxConnLifetimeDuration,
+		PoolMaxConnLifetimeJitter: poolMaxConnLifetimeJitterDuration,
+		PoolMaxConnIdleTime:       poolMaxConnIdleTimeDuration,
+		PoolHealthCheckPeriod:     poolHealthCheckPeriodDuration,
+		WritePoolStatementCache:   writePoolStatementCache,
+		ReadPoolStatementCache:    readPoolStatementCache,
+		// Range multiplexer tuning (C10)
+		RangeMuxBatchSize:   rangeMuxBatchSize,
+		RangeMuxBatchWait:   rangeMuxBatchWaitDuration,
+		RangeMuxInputBuffer: rangeMuxInputBuffer,
+		// Key lookup batcher tuning (C11)
+		KeyLookupWorkers:     keyLookupWorkers,
+		KeyLookupBatchSize:   keyLookupBatchSize,
+		KeyLookupBatchWait:   keyLookupBatchWaitDuration,
+		KeyLookupInputBuffer: keyLookupInputBuffer,
+		// Sequencer tuning (C12)
+		SequencerBatchSize: sequencerBatchSize,
+		// Cache tuning (C13)
+		CacheMaxDiskUsage: cacheMaxDiskUsage,
+		CacheShardCount:   cacheShardCount,
+		// Maintenance tuning (C14)
+		DbSizeQuota:       dbSizeQuota,
+		SnapshotChunkSize: snapshotChunkSize,
+		// Partition tuning (C15)
+		PartitionSize:     partitionSize,
+		PartitionHeadroom: partitionHeadroom,
 	}
 
 	// Build leader election configuration from flags (always-on).

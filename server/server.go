@@ -174,6 +174,40 @@ type Options struct {
 	ProfileRate        int // Sampling rate for block/mutex/CPU profiling (default 100)
 	SlowRequestLogRate int // Log every Nth slow request to reduce log volume (default 100)
 
+	// Connection pool tuning (C9)
+	PoolMaxConnLifetime       time.Duration // Max lifetime of a connection before replacement (default 30m)
+	PoolMaxConnLifetimeJitter time.Duration // Randomness added to conn lifetimes (default 5m)
+	PoolMaxConnIdleTime       time.Duration // Max idle time before connection is closed (default 10m)
+	PoolHealthCheckPeriod     time.Duration // Interval between health checks on idle connections (default 30s)
+	WritePoolStatementCache   int           // Prepared statements cached per write connection (default 256)
+	ReadPoolStatementCache    int           // Prepared statements cached per read connection (default 512)
+
+	// Range multiplexer tuning (C10)
+	RangeMuxBatchSize   int           // Max queries per batch before flush (default 500)
+	RangeMuxBatchWait   time.Duration // Max time to wait before flush (default 2ms)
+	RangeMuxInputBuffer int           // Input channel buffer size per worker (default 1000)
+
+	// Key lookup batcher tuning (C11)
+	KeyLookupWorkers     int           // Number of dedicated key lookup workers (default 4)
+	KeyLookupBatchSize   int           // Max keys per batch before flush (default 100)
+	KeyLookupBatchWait   time.Duration // Max time to wait before flush (default 1ms)
+	KeyLookupInputBuffer int           // Input channel buffer size per worker (default 5000)
+
+	// Sequencer tuning (C12)
+	SequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (default 1000)
+
+	// Cache tuning (C13)
+	CacheMaxDiskUsage int64 // Maximum disk space for on-disk cache in bytes (default 10 GB)
+	CacheShardCount   int   // Number of shards in in-memory cache (default 128, must be power of 2)
+
+	// Maintenance tuning (C14)
+	DbSizeQuota       int64 // Database size quota reported in Status RPC in bytes (default 8 GB)
+	SnapshotChunkSize int   // Size of each chunk when streaming snapshots in bytes (default 64 KB)
+
+	// Partition tuning (C15)
+	PartitionSize     int64 // Number of revisions per partition (default 1000000)
+	PartitionHeadroom int64 // Target buffer of revisions ahead of current position (default 10000000)
+
 	// Leader election configuration (always-on)
 	LeaderElection *LeaderElectionConfig
 }
@@ -257,6 +291,9 @@ func NewServer(opts *Options) (*Server, error) {
 		concreteStore.watermarkSyncInterval = opts.WatermarkSyncInterval
 		concreteStore.stuckWatermarkThreshold = opts.StuckWatermarkThreshold
 		concreteStore.stuckWatermarkTimeout = opts.StuckWatermarkTimeout
+		concreteStore.cacheMaxDiskUsage = opts.CacheMaxDiskUsage
+		concreteStore.cacheShardCount = opts.CacheShardCount
+		concreteStore.sequencerBatchSize = opts.SequencerBatchSize
 	}
 
 	// Generate instance ID for multi-instance lease expiration tracking
@@ -271,8 +308,10 @@ func NewServer(opts *Options) (*Server, error) {
 		leaseExpiredCache: make(map[int64]leaseExpiredEntry),
 
 		maintenanceHandler: &maintenanceHandler{
-			clusterInfo: info,
-			store:       store,
+			clusterInfo:    info,
+			store:          store,
+			snapshotChSize: opts.SnapshotChunkSize,
+			dbSizeQuota:    opts.DbSizeQuota,
 		},
 		clusterHandler: &clusterHandler{
 			clusterInfo: info,

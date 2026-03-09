@@ -365,3 +365,114 @@
 # Log every Nth slow request to reduce log volume.
 # CLI flag: --slow-request-log-rate
 #DOVETAIL_SLOW_REQUEST_LOG_RATE=100
+
+# =============================================================================
+# CONNECTION POOL LIFETIME & HEALTH (C9)
+# =============================================================================
+
+# Max lifetime of a connection before replacement (Go duration syntax).
+# Prevents stale connections from accumulating.
+# CLI flag: --pool-max-conn-lifetime
+#DOVETAIL_POOL_MAX_CONN_LIFETIME=30m
+
+# Randomness added to connection lifetimes to prevent all connections
+# from expiring simultaneously (thundering herd).
+# CLI flag: --pool-max-conn-lifetime-jitter
+#DOVETAIL_POOL_MAX_CONN_LIFETIME_JITTER=5m
+
+# Max idle time before a connection is closed, freeing PostgreSQL resources.
+# CLI flag: --pool-max-conn-idle-time
+#DOVETAIL_POOL_MAX_CONN_IDLE_TIME=10m
+
+# Interval between health checks on idle connections in the pool.
+# CLI flag: --pool-health-check-period
+#DOVETAIL_POOL_HEALTH_CHECK_PERIOD=30s
+
+# Prepared statements cached per write pool connection.
+# CLI flag: --write-pool-statement-cache
+#DOVETAIL_WRITE_POOL_STATEMENT_CACHE=256
+
+# Prepared statements cached per read pool connection.
+# CLI flag: --read-pool-statement-cache
+#DOVETAIL_READ_POOL_STATEMENT_CACHE=512
+
+# =============================================================================
+# RANGE MULTIPLEXER TUNING (C10)
+# =============================================================================
+
+# Max queries per range multiplexer batch before flush.
+# CLI flag: --range-mux-batch-size
+#DOVETAIL_RANGE_MUX_BATCH_SIZE=500
+
+# Max time to wait before flushing range multiplexer batch (Go duration syntax).
+# CLI flag: --range-mux-batch-wait
+#DOVETAIL_RANGE_MUX_BATCH_WAIT=2ms
+
+# Input channel buffer size per range multiplexer worker.
+# CLI flag: --range-mux-input-buffer
+#DOVETAIL_RANGE_MUX_INPUT_BUFFER=1000
+
+# =============================================================================
+# KEY LOOKUP BATCHER TUNING (C11)
+# =============================================================================
+
+# Number of dedicated key lookup workers.
+# CLI flag: --key-lookup-workers
+#DOVETAIL_KEY_LOOKUP_WORKERS=4
+
+# Max keys per key lookup batch before flush.
+# CLI flag: --key-lookup-batch-size
+#DOVETAIL_KEY_LOOKUP_BATCH_SIZE=100
+
+# Max time to wait before flushing key lookup batch (Go duration syntax).
+# CLI flag: --key-lookup-batch-wait
+#DOVETAIL_KEY_LOOKUP_BATCH_WAIT=1ms
+
+# Input channel buffer size per key lookup worker.
+# CLI flag: --key-lookup-input-buffer
+#DOVETAIL_KEY_LOOKUP_INPUT_BUFFER=5000
+
+# =============================================================================
+# SEQUENCER TUNING (C12)
+# =============================================================================
+
+# Sequence IDs allocated per batch from PostgreSQL.
+# CLI flag: --sequencer-batch-size
+#DOVETAIL_SEQUENCER_BATCH_SIZE=1000
+
+# =============================================================================
+# CACHE TUNING (C13)
+# =============================================================================
+
+# Maximum disk space for on-disk cache in bytes (default: 10 GB).
+# CLI flag: --cache-max-disk-usage
+#DOVETAIL_CACHE_MAX_DISK_USAGE=10737418240
+
+# Number of shards in in-memory cache. Must be a power of 2.
+# CLI flag: --cache-shard-count
+#DOVETAIL_CACHE_SHARD_COUNT=128
+
+# =============================================================================
+# MAINTENANCE TUNING (C14)
+# =============================================================================
+
+# Database size quota reported in Status RPC in bytes (default: 8 GB).
+# CLI flag: --db-size-quota
+#DOVETAIL_DB_SIZE_QUOTA=8589934592
+
+# Size of each chunk when streaming snapshots in bytes (default: 64 KB).
+# CLI flag: --snapshot-chunk-size
+#DOVETAIL_SNAPSHOT_CHUNK_SIZE=65536
+
+# =============================================================================
+# PARTITION TUNING (C15)
+# =============================================================================
+
+# Number of revisions per partition (minimum: 100000).
+# CLI flag: --partition-size
+#DOVETAIL_PARTITION_SIZE=1000000
+
+# Target buffer of revisions ahead of current position.
+# Must be greater than or equal to --partition-size.
+# CLI flag: --partition-headroom
+#DOVETAIL_PARTITION_HEADROOM=10000000

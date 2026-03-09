@@ -28,15 +28,21 @@ type CacheManager struct {
 	cacheDir    string
 	memorySize  int64
 	segmentSize int64
+
+	// Configurable limits (0 = use compiled default)
+	maxDiskUsage int64 // Maximum disk space for the on-disk cache (default: 10 GB)
+	shardCount   int   // Number of shards in the in-memory cache (default: 128)
 }
 
 // NewCacheManager creates a new CacheManager with the given configuration.
 // The cache is not opened until Open() is called.
-func NewCacheManager(cacheDir string, memorySize, segmentSize int64) *CacheManager {
+func NewCacheManager(cacheDir string, memorySize, segmentSize int64, maxDiskUsage int64, shardCount int) *CacheManager {
 	return &CacheManager{
-		cacheDir:    cacheDir,
-		memorySize:  memorySize,
-		segmentSize: segmentSize,
+		cacheDir:     cacheDir,
+		memorySize:   memorySize,
+		segmentSize:  segmentSize,
+		maxDiskUsage: maxDiskUsage,
+		shardCount:   shardCount,
 	}
 }
 
@@ -54,8 +60,12 @@ func (cm *CacheManager) Open(ctx context.Context) error {
 	}
 
 	// Configure bitcache (Pebble-based)
+	maxDisk := int64(defaultCacheMaxDiskUsage)
+	if cm.maxDiskUsage > 0 {
+		maxDisk = cm.maxDiskUsage
+	}
 	cacheConfig := bitcache.DiskCacheConfig{
-		MaxDiskUsage: defaultCacheMaxDiskUsage,
+		MaxDiskUsage: maxDisk,
 	}
 
 	// Create bitcache with ByteSliceMarshaler for []byte values
@@ -65,10 +75,14 @@ func (cm *CacheManager) Open(ctx context.Context) error {
 	}
 
 	// Wrap with memory cache layer
+	shards := defaultMemCacheShardCount
+	if cm.shardCount > 0 {
+		shards = cm.shardCount
+	}
 	memCache, err := bitcache.NewMemCache[[]byte](diskCache, bitcache.MemCacheConfig{
 		MaxMemoryBytes: cm.memorySize,
 		EvictionPolicy: bitcache.EvictionLFU,
-		ShardCount:     defaultMemCacheShardCount,
+		ShardCount:     shards,
 		// CopyValue copies byte slices before storing, allowing callers to
 		// return serialization buffers to the pool after Set/BatchSet returns.
 		CopyValue: func(v []byte) []byte {

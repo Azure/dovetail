@@ -109,6 +109,40 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&profileRate, "profile-rate", defaultProfileRate, "")
 	cmd.Flags().IntVar(&slowRequestLogRate, "slow-request-log-rate", 100, "")
 
+	// Connection pool lifetime/health (C9)
+	cmd.Flags().StringVar(&poolMaxConnLifetime, "pool-max-conn-lifetime", "30m", "")
+	cmd.Flags().StringVar(&poolMaxConnLifetimeJitter, "pool-max-conn-lifetime-jitter", "5m", "")
+	cmd.Flags().StringVar(&poolMaxConnIdleTime, "pool-max-conn-idle-time", "10m", "")
+	cmd.Flags().StringVar(&poolHealthCheckPeriod, "pool-health-check-period", "30s", "")
+	cmd.Flags().IntVar(&writePoolStatementCache, "write-pool-statement-cache", 256, "")
+	cmd.Flags().IntVar(&readPoolStatementCache, "read-pool-statement-cache", 512, "")
+
+	// Range multiplexer tuning (C10)
+	cmd.Flags().IntVar(&rangeMuxBatchSize, "range-mux-batch-size", 500, "")
+	cmd.Flags().StringVar(&rangeMuxBatchWait, "range-mux-batch-wait", "2ms", "")
+	cmd.Flags().IntVar(&rangeMuxInputBuffer, "range-mux-input-buffer", 1000, "")
+
+	// Key lookup batcher tuning (C11)
+	cmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 4, "")
+	cmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 100, "")
+	cmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "1ms", "")
+	cmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 5000, "")
+
+	// Sequencer tuning (C12)
+	cmd.Flags().Uint64Var(&sequencerBatchSize, "sequencer-batch-size", 1000, "")
+
+	// Cache tuning (C13)
+	cmd.Flags().Int64Var(&cacheMaxDiskUsage, "cache-max-disk-usage", 10737418240, "")
+	cmd.Flags().IntVar(&cacheShardCount, "cache-shard-count", 128, "")
+
+	// Maintenance tuning (C14)
+	cmd.Flags().Int64Var(&dbSizeQuota, "db-size-quota", 8589934592, "")
+	cmd.Flags().IntVar(&snapshotChunkSize, "snapshot-chunk-size", 65536, "")
+
+	// Partition tuning (C15)
+	cmd.Flags().Int64Var(&partitionSize, "partition-size", 1000000, "")
+	cmd.Flags().Int64Var(&partitionHeadroom, "partition-headroom", 10000000, "")
+
 	return cmd
 }
 
@@ -195,6 +229,33 @@ func resetFlags() {
 	// Profiling and logging (C16/C17)
 	profileRate = 0
 	slowRequestLogRate = 0
+	// Connection pool lifetime/health (C9)
+	poolMaxConnLifetime = ""
+	poolMaxConnLifetimeJitter = ""
+	poolMaxConnIdleTime = ""
+	poolHealthCheckPeriod = ""
+	writePoolStatementCache = 0
+	readPoolStatementCache = 0
+	// Range multiplexer tuning (C10)
+	rangeMuxBatchSize = 0
+	rangeMuxBatchWait = ""
+	rangeMuxInputBuffer = 0
+	// Key lookup batcher tuning (C11)
+	keyLookupWorkers = 0
+	keyLookupBatchSize = 0
+	keyLookupBatchWait = ""
+	keyLookupInputBuffer = 0
+	// Sequencer tuning (C12)
+	sequencerBatchSize = 0
+	// Cache tuning (C13)
+	cacheMaxDiskUsage = 0
+	cacheShardCount = 0
+	// Maintenance tuning (C14)
+	dbSizeQuota = 0
+	snapshotChunkSize = 0
+	// Partition tuning (C15)
+	partitionSize = 0
+	partitionHeadroom = 0
 }
 
 // Note: Tests that use t.Setenv cannot use t.Parallel() — this is a Go testing

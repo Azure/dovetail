@@ -19,6 +19,9 @@ type SequenceManager struct {
 	// Snowflake-style ID generator for globally unique, monotonically increasing IDs
 	flake *goflake.Flake
 
+	// Configurable sequencer batch size (0 = use backend default)
+	sequencerBatchSize uint64
+
 	// Pattern sequencers for assigning watch event sequence numbers using the backend sequences
 	// These are shared across transactions for efficiency
 	patternSequencers   map[string]backend.Sequencer
@@ -27,16 +30,17 @@ type SequenceManager struct {
 
 // NewSequenceManager creates a new SequenceManager.
 // Returns an error if the flake generator cannot be created.
-func NewSequenceManager(be backend.Backend) (*SequenceManager, error) {
+func NewSequenceManager(be backend.Backend, sequencerBatchSize uint64) (*SequenceManager, error) {
 	flake, err := goflake.New()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create flake generator: %w", err)
 	}
 
 	return &SequenceManager{
-		backend:           be,
-		patternSequencers: make(map[string]backend.Sequencer),
-		flake:             flake,
+		backend:            be,
+		patternSequencers:  make(map[string]backend.Sequencer),
+		flake:              flake,
+		sequencerBatchSize: sequencerBatchSize,
 	}, nil
 }
 
@@ -104,7 +108,11 @@ func (sm *SequenceManager) getOrCreateSequencer(seqKey []byte) (backend.Sequence
 		// PostgreSQL backend - use batching sequencer for reduced connection pressure
 		// The batching sequencer pre-allocates ranges of sequence values,
 		// reducing DB calls from 1-per-revision to 1-per-batch (default 1000)
-		seq, err = postgres.NewBatchingSequencer(be.GetPool(), seqKey, postgres.DefaultBatchingSequencerConfig())
+		cfg := postgres.DefaultBatchingSequencerConfig()
+		if sm.sequencerBatchSize > 0 {
+			cfg.BatchSize = sm.sequencerBatchSize
+		}
+		seq, err = postgres.NewBatchingSequencer(be.GetPool(), seqKey, cfg)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create postgres batching sequencer: %w", err)
 		}

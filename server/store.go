@@ -206,6 +206,13 @@ type Store struct {
 	watermarkSyncInterval   time.Duration // Watermark sync interval (0 = use package default)
 	stuckWatermarkThreshold int64         // Stuck watermark pending heap threshold (0 = use package default)
 	stuckWatermarkTimeout   time.Duration // Stuck watermark timeout (0 = use package default)
+
+	// Configurable cache parameters (set from Server.opts before Open, threaded to CacheManager)
+	cacheMaxDiskUsage int64 // Maximum disk space for the on-disk cache (0 = use package default)
+	cacheShardCount   int   // Number of shards in the in-memory cache (0 = use package default)
+
+	// Configurable sequencer parameters (set from Server.opts before Open, threaded to SequenceManager)
+	sequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (0 = use package default)
 }
 
 // WatchIndexWrite represents a watch index entry to be written asynchronously.
@@ -221,7 +228,7 @@ func NewStore(be backend.Backend, namespace string, cacheDir string, cacheMemory
 	hostname, _ := os.Hostname()
 	instanceID := fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), time.Now().UnixNano())
 
-	sequenceManager, err := NewSequenceManager(be)
+	sequenceManager, err := NewSequenceManager(be, 0) // sequencerBatchSize set later via Store config
 	if err != nil {
 		panic(fmt.Sprintf("failed to create sequence manager: %v", err))
 	}
@@ -231,8 +238,8 @@ func NewStore(be backend.Backend, namespace string, cacheDir string, cacheMemory
 		namespace:       namespace,
 		instanceID:      instanceID,
 		sequenceManager: sequenceManager,
-		cacheManager:    NewCacheManager(cacheDir, cacheMemorySize, cacheSegmentSize),
-		watchIndexCh:    make(chan []WatchIndexWrite, watchIndexChannelBufferSize), // Large buffer for async watch writes
+		cacheManager:    NewCacheManager(cacheDir, cacheMemorySize, cacheSegmentSize, 0, 0), // cache params set later via Store config
+		watchIndexCh:    make(chan []WatchIndexWrite, watchIndexChannelBufferSize),          // Large buffer for async watch writes
 	}
 
 	// Create watch registry with cluster coordination
@@ -364,6 +371,19 @@ func (s *Store) Open(ctx context.Context) error {
 
 	ctx, cancelFn := context.WithCancel(ctx)
 	s.cancelFn = cancelFn
+
+	// Propagate configurable parameters to sub-components before they are used.
+	// These values are set on the Store struct from Server.opts in NewServer()
+	// after NewStore() returns, so we push them here in Open() before first use.
+	if s.cacheMaxDiskUsage > 0 {
+		s.cacheManager.maxDiskUsage = s.cacheMaxDiskUsage
+	}
+	if s.cacheShardCount > 0 {
+		s.cacheManager.shardCount = s.cacheShardCount
+	}
+	if s.sequencerBatchSize > 0 {
+		s.sequenceManager.sequencerBatchSize = s.sequencerBatchSize
+	}
 
 	// Initialize RevisionSequencer for postgres backends
 	// Uses in-memory block allocation and range tracking for high performance.
