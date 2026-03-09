@@ -496,8 +496,8 @@ func createSchema(pool *pgxpool.Pool) error {
 	_, err = pool.Exec(ctx, fmt.Sprintf(`
 		CREATE SEQUENCE IF NOT EXISTS revision_seq
 			INCREMENT BY %d
-			START WITH 0
-			MINVALUE 0
+			START WITH 1
+			MINVALUE 1
 			NO CYCLE
 	`, PartitionSize))
 	if err != nil {
