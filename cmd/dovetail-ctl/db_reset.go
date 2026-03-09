@@ -140,7 +140,7 @@ func runDBReset(flags dbFlags, confirmClusterID uint64) error {
 	fmt.Printf("  Reset compaction metadata\n")
 
 	// Reset revision sequence
-	_, err = tx.Exec(ctx, "SELECT setval('revision_seq', 0, false)")
+	_, err = tx.Exec(ctx, "SELECT setval('revision_seq', 1, false)")
 	if err != nil {
 		return fmt.Errorf("failed to reset revision sequence: %w", err)
 	}

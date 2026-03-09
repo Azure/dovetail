@@ -49,8 +49,8 @@ func testPartitionSetup(t *testing.T, ctx context.Context, b *Backend) {
 	_, err = b.pool.Exec(ctx, `
 		CREATE SEQUENCE IF NOT EXISTS revision_seq
 			INCREMENT BY 1000000
-			START WITH 0
-			MINVALUE 0
+			START WITH 1
+			MINVALUE 1
 			NO CYCLE
 	`)
 	if err != nil {

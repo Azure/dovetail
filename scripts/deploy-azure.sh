@@ -648,6 +648,8 @@ scp -o StrictHostKeyChecking=no "$DOVETAIL_BINARY" "azureuser@${VM_PUBLIC_IP}:/t
 
 log "Installing dovetail binary and starting service..."
 ssh -o StrictHostKeyChecking=no "azureuser@${VM_PUBLIC_IP}" "
+    sudo mkdir -p /var/lib/dovetail/cache &&
+    sudo chown -R dovetail:dovetail /var/lib/dovetail &&
     sudo mv /tmp/dovetail /usr/local/bin/dovetail &&
     sudo chmod +x /usr/local/bin/dovetail &&
     sudo systemctl daemon-reload &&

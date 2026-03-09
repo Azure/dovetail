@@ -121,7 +121,7 @@ func createSchema(pool *pgxpool.Pool) error {
 	// Partition naming: kv_events_r{NNNN} where r prefix indicates revision-based.
 	// Partition boundaries use exclusive upper bound (PostgreSQL RANGE semantics).
 	for i := int64(0); i < initialPartitionCount; i++ {
-		pName := fmt.Sprintf("kv_events_r%04d", i+1)
+		pName := fmt.Sprintf("kv_events_r%04d", i)
 		pMin := i*PartitionSize + 1
 		pMax := (i+1)*PartitionSize + 1 // exclusive upper bound
 
@@ -452,7 +452,7 @@ func createSchema(pool *pgxpool.Pool) error {
 	// Insert initial partition metadata (revision-based, PartitionSize per partition).
 	// Metadata boundaries use inclusive upper bound (unlike DDL which uses exclusive).
 	for i := int64(0); i < initialPartitionCount; i++ {
-		pName := fmt.Sprintf("kv_events_r%04d", i+1)
+		pName := fmt.Sprintf("kv_events_r%04d", i)
 		pMin := i*PartitionSize + 1
 		pMax := (i + 1) * PartitionSize // inclusive upper bound
 
