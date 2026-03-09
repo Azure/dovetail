@@ -530,6 +530,10 @@ type Snapshot interface {
 	// Returns nil if leases aren't supported by this backend.
 	ListAllLeases(ctx context.Context) ([]*LeaseEntry, error)
 
+	// GetExpiredLeases returns leases whose expires_at <= now(), limited to
+	// at most limit results (ordered by lease_id). A limit of 0 returns all.
+	GetExpiredLeases(ctx context.Context, limit int) ([]*LeaseEntry, error)
+
 	// GetLeaseNew retrieves lease information from the kv_leases table.
 	// Returns nil if the lease doesn't exist.
 	GetLeaseNew(ctx context.Context, leaseID int64) (*LeaseEntry, error)

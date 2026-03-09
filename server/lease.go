@@ -33,10 +33,6 @@ const (
 	// during lease key expiry and lease expiration checks.
 	leaseSnapshotTimeout = 500 * time.Millisecond
 
-	// expiredLeasesInitialCapacity is the initial slice capacity for collecting
-	// expired lease IDs during the expiry scan.
-	expiredLeasesInitialCapacity = 100
-
 	// maxExpiredLeasesPerCycle is the maximum number of expired leases processed
 	// in a single expiry cycle, preventing long-running transactions.
 	maxExpiredLeasesPerCycle = 1000
@@ -185,7 +181,18 @@ RETRY:
 	}
 
 	// Use the same transaction to expire the lease keys
-	if err := s.ExpireLeaseKeys(ctx, txn, request.ID); err != nil {
+	snapCtx, snapCancel := context.WithTimeout(ctx, leaseSnapshotTimeout)
+	revokeSnapshot, snapErr := s.store.Snapshot(snapCtx)
+	snapCancel()
+	if snapErr != nil {
+		if err := txn.Rollback(ctx); err != nil {
+			logger.WarnContext(ctx, "failed to rollback transaction", "error", err)
+		}
+		return nil, status.Errorf(codes.Internal, "failed to get snapshot for lease revoke: %v", snapErr)
+	}
+	defer revokeSnapshot.Close()
+
+	if err := s.ExpireLeaseKeys(ctx, txn, revokeSnapshot, request.ID); err != nil {
 		if err := txn.Rollback(ctx); err != nil {
 			logger.WarnContext(ctx, "failed to rollback transaction", "error", err)
 		}
@@ -446,9 +453,10 @@ func (s *Server) getKeysForLease(ctx context.Context, snapshot *Snapshot, leaseI
 	return keys, nil
 }
 
-// ExpireLeaseKeys finds and deletes all keys associated with an expired lease
-// This function uses the kv_key_leases table for fast lookup
-func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, leaseID int64) error {
+// ExpireLeaseKeys finds and deletes all keys associated with an expired lease.
+// The caller must provide a snapshot for key lookups; this avoids acquiring a
+// separate read-pool connection per lease during bulk expiration.
+func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, snapshot *Snapshot, leaseID int64) error {
 	// Get all keys attached to this lease from kv_key_leases
 	keys, err := txn.GetKeysForLease(ctx, leaseID)
 	if err != nil {
@@ -458,14 +466,6 @@ func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, leaseID 
 	var keysToDelete [][]byte
 	var kvsToDelete []mvccpb.KeyValue
 	var entriesToDelete []PackedRevisionEntry
-
-	snapCtx, cancel := context.WithTimeout(ctx, leaseSnapshotTimeout)
-	snapshot, err := s.store.Snapshot(snapCtx)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("failed to get snapshot for lease expiry: %w", err)
-	}
-	defer snapshot.Close()
 
 	// Check each key to see if it should be deleted
 	for _, key := range keys {
@@ -529,7 +529,9 @@ func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, leaseID 
 	return nil
 }
 
-// expireLeases checks and expires leases that have expired
+// expireLeases checks and expires leases that have expired.
+// A single snapshot is shared across the entire cycle to avoid acquiring
+// N read-pool connections (one per ExpireLeaseKeys call).
 func (s *Server) expireLeases(ctx context.Context) (bool, error) {
 	snapCtx, cancel := context.WithTimeout(ctx, leaseSnapshotTimeout)
 	snapshot, err := s.store.Snapshot(snapCtx)
@@ -540,29 +542,21 @@ func (s *Server) expireLeases(ctx context.Context) (bool, error) {
 	}
 	defer snapshot.Close()
 
-	now := time.Now().UTC()
-
-	// Get all leases using snapshot
-	allLeases, err := snapshot.ListAllLeases(ctx)
+	// Use SQL WHERE expires_at <= now() with a LIMIT instead of fetching all
+	// leases and filtering in Go. This pushes the expiry check to the database.
+	expiredEntries, err := snapshot.GetExpiredLeases(ctx, maxExpiredLeasesPerCycle)
 	if err != nil {
 		return false, err
 	}
 
-	expiredLeases := make([]int64, 0, expiredLeasesInitialCapacity)
-
-	// Check which leases have expired
-	for _, lease := range allLeases {
-		if lease.ExpiresAt.Before(now) {
-			expiredLeases = append(expiredLeases, lease.LeaseID)
-		}
-		if len(expiredLeases) >= maxExpiredLeasesPerCycle {
-			break
-		}
+	// Return early if no leases expired
+	if len(expiredEntries) == 0 {
+		return false, nil
 	}
 
-	// Return early if no leases expired
-	if len(expiredLeases) == 0 {
-		return false, nil
+	expiredLeases := make([]int64, len(expiredEntries))
+	for i, entry := range expiredEntries {
+		expiredLeases[i] = entry.LeaseID
 	}
 
 	// Retry loop to handle write conflicts when expiring leases
@@ -624,9 +618,9 @@ RETRY:
 		}
 	}
 
-	// Expire each expired lease in the transaction
+	// Expire each expired lease in the transaction, reusing the same snapshot
 	for _, leaseID := range expiredLeases {
-		if err := s.ExpireLeaseKeys(ctx, txn, leaseID); err != nil {
+		if err := s.ExpireLeaseKeys(ctx, txn, snapshot, leaseID); err != nil {
 			logger.ErrorContext(ctx, "ExpireLeaseKeys", "error", err, "leaseID", leaseID)
 		}
 	}

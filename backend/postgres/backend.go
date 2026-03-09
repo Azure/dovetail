@@ -84,9 +84,11 @@ const (
 	DefaultWriteMinConns int32 = 10
 
 	// DefaultReadMaxConns is the default maximum number of connections in the
-	// read pool. Sized to work with PostgreSQL's default max_connections=100.
-	// Production deployments should tune this higher via --read-pool-max-conns.
-	DefaultReadMaxConns int32 = 30
+	// read pool. The read pool must accommodate dedicated connections held by
+	// infrastructure workers (RangeQueryMultiplexer, KeyLookupBatcher) plus
+	// dynamic connections for user requests and background tasks.
+	// Production deployments should tune PostgreSQL max_connections accordingly.
+	DefaultReadMaxConns int32 = 50
 
 	// DefaultReadMinConns is the default minimum number of connections kept
 	// warm in the read pool.
