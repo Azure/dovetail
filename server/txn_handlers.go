@@ -25,7 +25,19 @@ const (
 	// leaseExpiredCheckTimeout is the context timeout for querying the database
 	// to check whether a lease has expired during transaction validation.
 	leaseExpiredCheckTimeout = 500 * time.Millisecond
+
+	// leaseExpiredCacheTTL is how long a cached lease-expired result is considered
+	// valid.  A short TTL avoids opening a new snapshot (read-pool connection) for
+	// every key with a lease during range queries and Txn comparisons, while still
+	// detecting expiry within a bounded delay.
+	leaseExpiredCacheTTL = 2 * time.Second
 )
+
+// leaseExpiredEntry is a short-lived cache entry for isLeaseExpired results.
+type leaseExpiredEntry struct {
+	expired  bool
+	cachedAt time.Time
+}
 
 func (s *Server) Txn(ctx context.Context, request *etcdserverpb.TxnRequest) (resp *etcdserverpb.TxnResponse, err error) {
 	ctx, cancel := context.WithTimeout(ctx, txnTimeout)
@@ -143,13 +155,25 @@ func (s *Server) evaluateComparison(ctx context.Context, txn *Transaction, cmp *
 }
 
 // isLeaseExpired returns true if the lease does not exist or has expired.
-// For multi-instance support, this queries the database directly instead of using an in-memory map.
+// Results are cached for leaseExpiredCacheTTL to avoid opening a new snapshot
+// (read-pool connection) for every key with a lease during range queries and
+// Txn comparisons.
 func (s *Server) isLeaseExpired(leaseID int64) bool {
 	if leaseID == 0 {
 		return false
 	}
 
-	// Query the database to check lease status
+	now := time.Now()
+
+	// Fast path: check the cache under a read lock.
+	s.leaseExpiredCacheMu.RLock()
+	entry, ok := s.leaseExpiredCache[leaseID]
+	s.leaseExpiredCacheMu.RUnlock()
+	if ok && now.Sub(entry.cachedAt) < leaseExpiredCacheTTL {
+		return entry.expired
+	}
+
+	// Slow path: query the database.
 	ctx, cancel := context.WithTimeout(context.Background(), leaseExpiredCheckTimeout)
 	defer cancel()
 
@@ -163,10 +187,20 @@ func (s *Server) isLeaseExpired(leaseID int64) bool {
 	expires, _, err := snapshot.GetLease(ctx, leaseID)
 	if err != nil || expires == -1 {
 		// Lease not found or error - treat as expired
+		s.cacheLeaseExpired(leaseID, true, now)
 		return true
 	}
 
-	return time.Now().UTC().Unix() > expires
+	expired := now.UTC().Unix() > expires
+	s.cacheLeaseExpired(leaseID, expired, now)
+	return expired
+}
+
+// cacheLeaseExpired stores a lease-expired result in the short-lived cache.
+func (s *Server) cacheLeaseExpired(leaseID int64, expired bool, now time.Time) {
+	s.leaseExpiredCacheMu.Lock()
+	s.leaseExpiredCache[leaseID] = leaseExpiredEntry{expired: expired, cachedAt: now}
+	s.leaseExpiredCacheMu.Unlock()
 }
 
 // evaluateComparisonWithDetails evaluates a comparison and returns both result and detailed info for logging

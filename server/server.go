@@ -170,6 +170,12 @@ type Server struct {
 	leaseExpirationCancel context.CancelFunc
 	leaseExpirationMu     sync.Mutex
 
+	// leaseExpiredCache is a short-lived cache for isLeaseExpired results,
+	// avoiding a new read-pool snapshot per key during range queries and Txn
+	// comparisons. Protected by leaseExpiredCacheMu.
+	leaseExpiredCacheMu sync.RWMutex
+	leaseExpiredCache   map[int64]leaseExpiredEntry
+
 	wg sync.WaitGroup
 }
 
@@ -188,10 +194,11 @@ func NewServer(opts *Options) (*Server, error) {
 	instanceID := fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), time.Now().UnixNano())
 
 	s := &Server{
-		opts:        opts,
-		clusterInfo: info,
-		store:       store,
-		instanceID:  instanceID,
+		opts:              opts,
+		clusterInfo:       info,
+		store:             store,
+		instanceID:        instanceID,
+		leaseExpiredCache: make(map[int64]leaseExpiredEntry),
 
 		maintenanceHandler: &maintenanceHandler{
 			clusterInfo: info,

@@ -109,6 +109,10 @@ func (m *mockSnapshotExporter) ListAllLeases(ctx context.Context) ([]*backend.Le
 	return m.leases, nil
 }
 
+func (m *mockSnapshotExporter) GetExpiredLeases(ctx context.Context, limit int) ([]*backend.LeaseEntry, error) {
+	return nil, nil
+}
+
 func (m *mockSnapshotExporter) Close() error { return nil }
 
 // Methods required by backend.Snapshot but not used by Snapshot - return nil/empty.

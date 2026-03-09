@@ -111,7 +111,7 @@
 #DOVETAIL_WRITE_POOL_MIN_CONNS=10
 
 # Read pool — used for range queries and read operations.
-#DOVETAIL_READ_POOL_MAX_CONNS=30
+#DOVETAIL_READ_POOL_MAX_CONNS=50
 #DOVETAIL_READ_POOL_MIN_CONNS=10
 
 # =============================================================================

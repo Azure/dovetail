@@ -683,18 +683,26 @@ func (s *Snapshot) GetLeaseNew(ctx context.Context, leaseID int64) (*LeaseEntry,
 	return &lease, nil
 }
 
-// GetExpiredLeases returns all leases that have expired.
-func (s *Snapshot) GetExpiredLeases(ctx context.Context) ([]*LeaseEntry, error) {
+// GetExpiredLeases returns all leases that have expired, limited to at most
+// limit results (ordered by lease_id). A limit of 0 returns all.
+func (s *Snapshot) GetExpiredLeases(ctx context.Context, limit int) ([]*LeaseEntry, error) {
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
 
-	rows, err := s.tx.Query(ctx, `
+	query := `
 		SELECT lease_id, ttl_seconds, expires_at
 		FROM kv_leases
 		WHERE expires_at <= now()
 		ORDER BY lease_id
-	`)
+	`
+	var args []any
+	if limit > 0 {
+		query += ` LIMIT $1`
+		args = append(args, limit)
+	}
+
+	rows, err := s.tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query expired leases: %w", err)
 	}

@@ -151,6 +151,10 @@ func (m *mockBackendSnapshot) ListAllLeases(ctx context.Context) ([]*backend.Lea
 	return nil, nil
 }
 
+func (m *mockBackendSnapshot) GetExpiredLeases(ctx context.Context, limit int) ([]*backend.LeaseEntry, error) {
+	return nil, nil
+}
+
 func (m *mockBackendSnapshot) GetLeaseNew(ctx context.Context, leaseID int64) (*backend.LeaseEntry, error) {
 	return nil, nil
 }

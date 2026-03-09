@@ -107,6 +107,12 @@ func (a *TxnSnapshotAdapter) ListAllLeases(ctx context.Context) ([]*backend.Leas
 	return nil, errors.New("ListAllLeases not supported on TxnSnapshotAdapter")
 }
 
+// GetExpiredLeases is not supported for transaction-based snapshots.
+// Expired lease queries require snapshot-level access and are not available through transactions.
+func (a *TxnSnapshotAdapter) GetExpiredLeases(ctx context.Context, limit int) ([]*backend.LeaseEntry, error) {
+	return nil, errors.New("GetExpiredLeases not supported on TxnSnapshotAdapter")
+}
+
 // GetLeaseNew retrieves lease information. Delegates to the underlying transaction.
 func (a *TxnSnapshotAdapter) GetLeaseNew(ctx context.Context, leaseID int64) (*backend.LeaseEntry, error) {
 	return a.txn.GetLeaseNew(ctx, leaseID)
@@ -457,6 +463,12 @@ func (s *Snapshot) GetLease(ctx context.Context, leaseID int64) (int64, int64, e
 // ListAllLeases returns all active leases from the backend.
 func (s *Snapshot) ListAllLeases(ctx context.Context) ([]*backend.LeaseEntry, error) {
 	return s.snapshot.ListAllLeases(ctx)
+}
+
+// GetExpiredLeases returns leases whose expires_at <= now(), limited to at most
+// limit results. A limit of 0 returns all.
+func (s *Snapshot) GetExpiredLeases(ctx context.Context, limit int) ([]*backend.LeaseEntry, error) {
+	return s.snapshot.GetExpiredLeases(ctx, limit)
 }
 
 // GetKeysForLease returns all keys attached to a lease from kv_key_leases.
