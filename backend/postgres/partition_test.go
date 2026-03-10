@@ -578,3 +578,290 @@ func TestEnsurePartitionCoverage_Idempotent(t *testing.T) {
 
 	t.Logf("First call created %d, second call created %d", created1, created2)
 }
+
+// ============================================================
+// createSchema Initial Partition Naming Tests
+// ============================================================
+
+// TestCreateSchema_InitialPartitionNaming verifies that createSchema creates
+// 0-indexed partitions (kv_events_r0000 through kv_events_r0005) on a fresh database.
+func TestCreateSchema_InitialPartitionNaming(t *testing.T) {
+	pool := testPool(t)
+	defer pool.Close()
+
+	ctx := context.Background()
+
+	// Drop everything to simulate a fresh database.
+	// Must drop partitions before the parent table.
+	rows, _ := pool.Query(ctx, `
+		SELECT c.relname FROM pg_inherits i
+		JOIN pg_class c ON c.oid = i.inhrelid
+		WHERE i.inhparent = 'kv_events'::regclass
+	`)
+	if rows != nil {
+		var names []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err == nil {
+				names = append(names, name)
+			}
+		}
+		rows.Close()
+		for _, name := range names {
+			pool.Exec(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", name))
+		}
+	}
+	pool.Exec(ctx, "DROP TABLE IF EXISTS kv_events CASCADE")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS kv_latest")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS kv_partitions")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS revision_watermark")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS cluster_leader")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS cluster_metadata")
+	pool.Exec(ctx, "DROP SEQUENCE IF EXISTS revision_seq")
+
+	// Run createSchema on a fresh database
+	err := createSchema(pool)
+	if err != nil {
+		t.Fatalf("createSchema failed: %v", err)
+	}
+
+	// Query actual partition boundaries from PostgreSQL system catalog
+	b := &Backend{pool: pool}
+	partitions, err := b.GetActualPartitionBoundaries(ctx)
+	if err != nil {
+		t.Fatalf("GetActualPartitionBoundaries failed: %v", err)
+	}
+
+	if len(partitions) != int(initialPartitionCount) {
+		t.Fatalf("Expected %d partitions, got %d", initialPartitionCount, len(partitions))
+	}
+
+	// Verify 0-indexed naming and correct boundaries
+	for i := int64(0); i < initialPartitionCount; i++ {
+		expectedName := fmt.Sprintf("kv_events_r%04d", i)
+		expectedMin := i*PartitionSize + 1
+		expectedMax := (i + 1) * PartitionSize
+
+		p := partitions[i]
+		if p.Name != expectedName {
+			t.Errorf("Partition %d: expected name %s, got %s", i, expectedName, p.Name)
+		}
+		if p.MinRevision != expectedMin {
+			t.Errorf("Partition %d (%s): expected min %d, got %d", i, p.Name, expectedMin, p.MinRevision)
+		}
+		if p.MaxRevision != expectedMax {
+			t.Errorf("Partition %d (%s): expected max %d, got %d", i, p.Name, expectedMax, p.MaxRevision)
+		}
+	}
+
+	// Verify kv_partitions metadata matches
+	metaRows, err := pool.Query(ctx, `
+		SELECT partition_name, min_revision, max_revision
+		FROM kv_partitions ORDER BY min_revision
+	`)
+	if err != nil {
+		t.Fatalf("Failed to query kv_partitions: %v", err)
+	}
+	defer metaRows.Close()
+
+	var metaCount int
+	for metaRows.Next() {
+		var name string
+		var min, max int64
+		if err := metaRows.Scan(&name, &min, &max); err != nil {
+			t.Fatalf("Failed to scan metadata row: %v", err)
+		}
+
+		expectedName := fmt.Sprintf("kv_events_r%04d", metaCount)
+		expectedMin := int64(metaCount)*PartitionSize + 1
+		expectedMax := int64(metaCount+1) * PartitionSize
+
+		if name != expectedName {
+			t.Errorf("Metadata %d: expected name %s, got %s", metaCount, expectedName, name)
+		}
+		if min != expectedMin {
+			t.Errorf("Metadata %d: expected min %d, got %d", metaCount, expectedMin, min)
+		}
+		if max != expectedMax {
+			t.Errorf("Metadata %d: expected max %d, got %d", metaCount, expectedMax, max)
+		}
+		metaCount++
+	}
+
+	if metaCount != int(initialPartitionCount) {
+		t.Errorf("Expected %d metadata rows, got %d", initialPartitionCount, metaCount)
+	}
+}
+
+// TestCreateSchema_SkipsWhenPartitionsExist verifies that createSchema does NOT create
+// new partitions when partitions already exist (e.g., from an older 1-indexed schema).
+func TestCreateSchema_SkipsWhenPartitionsExist(t *testing.T) {
+	pool := testPool(t)
+	defer pool.Close()
+
+	ctx := context.Background()
+
+	// First, create a fresh schema to get all tables in place
+	// Drop everything first
+	rows, _ := pool.Query(ctx, `
+		SELECT c.relname FROM pg_inherits i
+		JOIN pg_class c ON c.oid = i.inhrelid
+		WHERE i.inhparent = 'kv_events'::regclass
+	`)
+	if rows != nil {
+		var names []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err == nil {
+				names = append(names, name)
+			}
+		}
+		rows.Close()
+		for _, name := range names {
+			pool.Exec(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", name))
+		}
+	}
+	pool.Exec(ctx, "DROP TABLE IF EXISTS kv_events CASCADE")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS kv_latest")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS kv_partitions")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS revision_watermark")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS cluster_leader")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS cluster_metadata")
+	pool.Exec(ctx, "DROP SEQUENCE IF EXISTS revision_seq")
+
+	// Create schema to get all tables
+	if err := createSchema(pool); err != nil {
+		t.Fatalf("Initial createSchema failed: %v", err)
+	}
+
+	// Record the partitions created by first call
+	b := &Backend{pool: pool}
+	partitionsBefore, err := b.GetActualPartitionBoundaries(ctx)
+	if err != nil {
+		t.Fatalf("GetActualPartitionBoundaries failed: %v", err)
+	}
+
+	if len(partitionsBefore) != int(initialPartitionCount) {
+		t.Fatalf("Expected %d partitions after first createSchema, got %d",
+			initialPartitionCount, len(partitionsBefore))
+	}
+
+	// Run createSchema again — should skip partition creation
+	if err := createSchema(pool); err != nil {
+		t.Fatalf("Second createSchema failed: %v", err)
+	}
+
+	// Verify no additional partitions were created
+	partitionsAfter, err := b.GetActualPartitionBoundaries(ctx)
+	if err != nil {
+		t.Fatalf("GetActualPartitionBoundaries after second call failed: %v", err)
+	}
+
+	if len(partitionsAfter) != len(partitionsBefore) {
+		t.Errorf("Expected %d partitions after second createSchema, got %d",
+			len(partitionsBefore), len(partitionsAfter))
+	}
+
+	// Verify partition names are unchanged (still 0-indexed from first call)
+	for i, p := range partitionsAfter {
+		if p.Name != partitionsBefore[i].Name {
+			t.Errorf("Partition %d name changed: %s → %s", i, partitionsBefore[i].Name, p.Name)
+		}
+		if p.MinRevision != partitionsBefore[i].MinRevision || p.MaxRevision != partitionsBefore[i].MaxRevision {
+			t.Errorf("Partition %d boundaries changed: [%d,%d] → [%d,%d]",
+				i, partitionsBefore[i].MinRevision, partitionsBefore[i].MaxRevision,
+				p.MinRevision, p.MaxRevision)
+		}
+	}
+}
+
+// TestCreateSchema_SkipsWithLegacy1IndexedPartitions verifies that createSchema does NOT
+// create 0-indexed partitions when 1-indexed partitions already exist from an older schema.
+func TestCreateSchema_SkipsWithLegacy1IndexedPartitions(t *testing.T) {
+	pool := testPool(t)
+	defer pool.Close()
+
+	ctx := context.Background()
+
+	// Drop everything to start fresh
+	rows, _ := pool.Query(ctx, `
+		SELECT c.relname FROM pg_inherits i
+		JOIN pg_class c ON c.oid = i.inhrelid
+		WHERE i.inhparent = 'kv_events'::regclass
+	`)
+	if rows != nil {
+		var names []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err == nil {
+				names = append(names, name)
+			}
+		}
+		rows.Close()
+		for _, name := range names {
+			pool.Exec(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", name))
+		}
+	}
+	pool.Exec(ctx, "DROP TABLE IF EXISTS kv_events CASCADE")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS kv_latest")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS kv_partitions")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS revision_watermark")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS cluster_leader")
+	pool.Exec(ctx, "DROP TABLE IF EXISTS cluster_metadata")
+	pool.Exec(ctx, "DROP SEQUENCE IF EXISTS revision_seq")
+
+	// Manually create the kv_events parent table
+	_, err := pool.Exec(ctx, `
+		CREATE TABLE kv_events (
+			event_id BIGINT NOT NULL,
+			revision BIGINT NOT NULL,
+			key BYTEA NOT NULL,
+			value BYTEA,
+			event_type SMALLINT NOT NULL,
+			lease_id BIGINT,
+			create_revision BIGINT,
+			mod_revision BIGINT,
+			version BIGINT,
+			prev_event_id BIGINT,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			PRIMARY KEY (revision, event_id)
+		) PARTITION BY RANGE (revision)
+	`)
+	if err != nil {
+		t.Fatalf("Failed to create kv_events: %v", err)
+	}
+
+	// Create a single 1-indexed partition (simulating legacy schema)
+	_, err = pool.Exec(ctx, `
+		CREATE TABLE kv_events_r0001
+		PARTITION OF kv_events
+		FOR VALUES FROM (1) TO (1000001)
+	`)
+	if err != nil {
+		t.Fatalf("Failed to create legacy partition: %v", err)
+	}
+
+	// Run createSchema — should detect existing partitions and skip creation
+	if err := createSchema(pool); err != nil {
+		t.Fatalf("createSchema failed with legacy partitions: %v", err)
+	}
+
+	// Verify only the legacy partition exists (no 0-indexed ones created)
+	b := &Backend{pool: pool}
+	partitions, err := b.GetActualPartitionBoundaries(ctx)
+	if err != nil {
+		t.Fatalf("GetActualPartitionBoundaries failed: %v", err)
+	}
+
+	if len(partitions) != 1 {
+		t.Fatalf("Expected 1 partition (legacy only), got %d", len(partitions))
+	}
+
+	if partitions[0].Name != "kv_events_r0001" {
+		t.Errorf("Expected legacy partition kv_events_r0001, got %s", partitions[0].Name)
+	}
+	if partitions[0].MinRevision != 1 || partitions[0].MaxRevision != 1_000_000 {
+		t.Errorf("Legacy partition has wrong boundaries: [%d, %d]",
+			partitions[0].MinRevision, partitions[0].MaxRevision)
+	}
+}
