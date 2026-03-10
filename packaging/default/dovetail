@@ -15,16 +15,19 @@
 
 # Namespace identifier for this Dovetail instance. Must contain only letters,
 # numbers, and hyphens (e.g., "prod", "k3s-cluster-1").
+# CLI flag: --namespace
 #DOVETAIL_NAMESPACE=
 
 # PostgreSQL connection string. Use EXACTLY ONE of the two options below.
 #
 # Option 1: Inline DSN (visible in environment — avoid on shared hosts)
+# CLI flag: --postgres-dsn
 #DOVETAIL_POSTGRES_DSN=postgres://dovetail:password@localhost:5432/dovetail?sslmode=disable
 #
 # Option 2: Path to a file containing the DSN (recommended for production).
 # The file should contain a single line with the connection string.
 # Permissions should be 0640 root:dovetail.
+# CLI flag: --postgres-dsn-file
 #DOVETAIL_POSTGRES_DSN_FILE=/etc/dovetail/postgres-dsn
 #
 # WARNING: Setting both DOVETAIL_POSTGRES_DSN and DOVETAIL_POSTGRES_DSN_FILE
@@ -35,13 +38,16 @@
 # =============================================================================
 
 # Port for the gRPC/HTTP server.
+# CLI flag: --port
 #DOVETAIL_PORT=3379
 
 # Port for the pprof debug server (binds to localhost only).
 # Set to empty string to disable: DOVETAIL_PPROF_PORT=
+# CLI flag: --pprof-port
 #DOVETAIL_PPROF_PORT=6060
 
 # Address for the pprof/admin server to bind to.
+# CLI flag: --pprof-address
 #DOVETAIL_PPROF_ADDRESS=localhost
 
 # =============================================================================
@@ -49,6 +55,7 @@
 # =============================================================================
 
 # Backend storage type. Currently only "postgres" is supported.
+# CLI flag: --backend
 #DOVETAIL_BACKEND=postgres
 
 # =============================================================================
@@ -56,15 +63,19 @@
 # =============================================================================
 
 # Path to TLS certificate file (PEM-encoded).
+# CLI flag: --cert-file
 #DOVETAIL_CERT_FILE=
 
 # Path to TLS private key file (PEM-encoded).
+# CLI flag: --key-file
 #DOVETAIL_KEY_FILE=
 
 # Enable mutual TLS — require client certificates.
+# CLI flag: --client-cert-auth
 #DOVETAIL_CLIENT_CERT_AUTH=false
 
 # Path to CA certificate for verifying client certificates.
+# CLI flag: --trusted-ca-file
 #DOVETAIL_TRUSTED_CA_FILE=
 
 # =============================================================================
@@ -72,12 +83,17 @@
 # =============================================================================
 
 # Directory for the disk-backed event cache. Each namespace gets a subdirectory.
+# Compiled default is /tmp/dovetail-cache; /var/lib/dovetail/cache is recommended
+# for production deployments.
+# CLI flag: --cache-dir
 #DOVETAIL_CACHE_DIR=/var/lib/dovetail/cache
 
 # Maximum memory for the in-memory cache index, in bytes. 0 = unlimited.
+# CLI flag: --cache-memory-size
 #DOVETAIL_CACHE_MEMORY_SIZE=0
 
 # Segment size for cache files, in bytes (default: 64 MB).
+# CLI flag: --cache-segment-size
 #DOVETAIL_CACHE_SEGMENT_SIZE=67108864
 
 # =============================================================================
@@ -85,12 +101,15 @@
 # =============================================================================
 
 # Enable the embedded admin dashboard on the pprof port.
+# CLI flag: --admin-ui
 #DOVETAIL_ADMIN_UI=true
 
 # Directory for admin metrics storage. Each namespace gets a subdirectory.
+# CLI flag: --admin-metrics-dir
 #DOVETAIL_ADMIN_METRICS_DIR=/tmp/dovetail-admin-metrics
 
 # Maximum disk usage for admin metrics store, in bytes (default: 64 MB).
+# CLI flag: --admin-metrics-max-disk
 #DOVETAIL_ADMIN_METRICS_MAX_DISK=67108864
 
 # =============================================================================
@@ -99,10 +118,12 @@
 
 # Log output format. Set to "true" for JSON (recommended for production log
 # aggregation). Default is human-readable console format.
+# CLI flag: --json-logs
 #DOVETAIL_JSON_LOGS=false
 
 # Log level: DEBUG, INFO, WARN, ERROR.
 # DOVETAIL_LOG_LEVEL takes precedence over LOG_LEVEL if both are set.
+# CLI flag: --log-level
 #DOVETAIL_LOG_LEVEL=INFO
 #LOG_LEVEL=INFO
 
@@ -112,10 +133,12 @@
 
 # Maximum size of any gRPC request body, in bytes (default: 1.5 MiB).
 # Matches etcd's default for compatibility.
+# CLI flag: --max-request-bytes
 #DOVETAIL_MAX_REQUEST_BYTES=1572864
 
 # Maximum number of keys a single DeleteRange operation may remove.
 # 0 = unlimited. Default cap prevents accidental mass-deletion.
+# CLI flag: --max-delete-range
 #DOVETAIL_MAX_DELETE_RANGE=100000
 
 # =============================================================================
@@ -123,11 +146,15 @@
 # =============================================================================
 
 # Write pool — used for transactions and write operations.
+# CLI flag: --write-pool-max-conns
 #DOVETAIL_WRITE_POOL_MAX_CONNS=30
+# CLI flag: --write-pool-min-conns
 #DOVETAIL_WRITE_POOL_MIN_CONNS=10
 
 # Read pool — used for range queries and read operations.
+# CLI flag: --read-pool-max-conns
 #DOVETAIL_READ_POOL_MAX_CONNS=50
+# CLI flag: --read-pool-min-conns
 #DOVETAIL_READ_POOL_MIN_CONNS=10
 
 # =============================================================================
@@ -135,11 +162,15 @@
 # =============================================================================
 
 # Write batching — groups multiple write commands into a single transaction.
+# CLI flag: --write-batch-size
 #DOVETAIL_WRITE_BATCH_SIZE=1000
+# CLI flag: --write-batch-wait-ms
 #DOVETAIL_WRITE_BATCH_WAIT_MS=10
 
 # Read batching — groups multiple range queries into a single round trip.
+# CLI flag: --read-batch-size
 #DOVETAIL_READ_BATCH_SIZE=500
+# CLI flag: --read-batch-wait-ms
 #DOVETAIL_READ_BATCH_WAIT_MS=5
 
 # =============================================================================
@@ -147,24 +178,25 @@
 # =============================================================================
 
 # Interval between leader heartbeats (Go duration syntax).
+# CLI flag: --leader-heartbeat-interval
 #DOVETAIL_LEADER_HEARTBEAT_INTERVAL=1s
 
 # Timeout before a leader lease expires (Go duration syntax).
+# CLI flag: --leader-lease-timeout
 #DOVETAIL_LEADER_LEASE_TIMEOUT=5s
 
 # Address for the internal gRPC server used for leader coordination.
+# CLI flag: --grpc-address
 #DOVETAIL_GRPC_ADDRESS=:50051
 
 # =============================================================================
-# ADVANCED TUNING
+# WORKER TUNING
 # =============================================================================
-# These variables have corresponding CLI flags (--write-executors, etc.).
-# Set here for systemd, or use the CLI flag directly.
 
 # Number of parallel write executors. Higher values increase write throughput
 # but use more connections. Set to 1 to serialize writes for debugging.
 # CLI flag: --write-executors
-#DOVETAIL_WRITE_EXECUTORS=8
+#DOVETAIL_WRITE_EXECUTORS=4
 
 # Number of read batcher worker goroutines.
 # CLI flag: --read-workers
@@ -367,7 +399,7 @@
 #DOVETAIL_SLOW_REQUEST_LOG_RATE=100
 
 # =============================================================================
-# CONNECTION POOL LIFETIME & HEALTH (C9)
+# CONNECTION POOL LIFETIME & HEALTH
 # =============================================================================
 
 # Max lifetime of a connection before replacement (Go duration syntax).
@@ -397,7 +429,7 @@
 #DOVETAIL_READ_POOL_STATEMENT_CACHE=512
 
 # =============================================================================
-# RANGE MULTIPLEXER TUNING (C10)
+# RANGE MULTIPLEXER TUNING
 # =============================================================================
 
 # Max queries per range multiplexer batch before flush.
@@ -413,7 +445,7 @@
 #DOVETAIL_RANGE_MUX_INPUT_BUFFER=1000
 
 # =============================================================================
-# KEY LOOKUP BATCHER TUNING (C11)
+# KEY LOOKUP BATCHER TUNING
 # =============================================================================
 
 # Number of dedicated key lookup workers.
@@ -433,7 +465,7 @@
 #DOVETAIL_KEY_LOOKUP_INPUT_BUFFER=5000
 
 # =============================================================================
-# SEQUENCER TUNING (C12)
+# SEQUENCER TUNING
 # =============================================================================
 
 # Sequence IDs allocated per batch from PostgreSQL.
@@ -441,7 +473,7 @@
 #DOVETAIL_SEQUENCER_BATCH_SIZE=1000
 
 # =============================================================================
-# CACHE TUNING (C13)
+# CACHE TUNING
 # =============================================================================
 
 # Maximum disk space for on-disk cache in bytes (default: 10 GB).
@@ -453,7 +485,7 @@
 #DOVETAIL_CACHE_SHARD_COUNT=128
 
 # =============================================================================
-# MAINTENANCE TUNING (C14)
+# MAINTENANCE TUNING
 # =============================================================================
 
 # Database size quota reported in Status RPC in bytes (default: 8 GB).
@@ -465,7 +497,7 @@
 #DOVETAIL_SNAPSHOT_CHUNK_SIZE=65536
 
 # =============================================================================
-# PARTITION TUNING (C15)
+# PARTITION TUNING
 # =============================================================================
 
 # Number of revisions per partition (minimum: 100000).

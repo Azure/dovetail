@@ -1,7 +1,7 @@
 # Tuning Parameters Plan — Expose All Hardcoded Constants as CLI Flags
 
 **Branch:** `build-agent/expose-all-tuning-params`  
-**Status:** In Progress  
+**Status:** Complete  
 **Last Updated:** 2026-03-09
 
 ---
@@ -131,11 +131,11 @@ Watch and cache flags were handled as part of Steps 3 and 4 respectively.
 - [x] Verify all watch-related flags landed in Step 3
 - [x] Verify all cache-related flags landed in Step 4
 
-### Step 6: Update documentation — NOT STARTED
+### Step 6: Update documentation — COMPLETED
 
-- [ ] Update `docs/operations/configuration.md` with new flags
-- [ ] Update `docs-site/docs/admin-guide/configuration.md`
-- [ ] Review `--help` output for completeness and clarity
+- [x] Update `docs/operations/configuration.md` with all ~93 flags, cross-field validations, and examples
+- [x] Update `docs-site/docs/admin-guide/configuration.md` to match (Docusaurus formatting)
+- [x] All flags documented with flag name, env var, default, and description
 
 ---
 
@@ -201,8 +201,10 @@ These are internal implementation details that do not warrant external configura
 |--------|-------------|------|
 | `8fa64ec` | feat: promote env-only tuning variables to CLI flags and fix systemd env file gaps | 1 & 2 |
 | `bfb18d6` | feat: expose gRPC, server, write-path, watch, sequencer, compaction, and lease tuning as CLI flags | 3 |
+| _(Step 4)_ | feat: expose backend pool, partition, cache, and maintenance tuning as CLI flags | 4 |
+| _(Step 6)_ | docs: update configuration reference with all ~93 CLI flags | 6 |
 
-Branch is ahead of `origin/main` by 2 commits. Has NOT been pushed yet. Working tree is clean. All tests pass.
+Branch is ahead of `origin/main` by 4 commits. Has NOT been pushed yet.
 
 ---
 
