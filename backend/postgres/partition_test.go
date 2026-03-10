@@ -620,7 +620,7 @@ func TestCreateSchema_InitialPartitionNaming(t *testing.T) {
 	pool.Exec(ctx, "DROP SEQUENCE IF EXISTS revision_seq")
 
 	// Run createSchema on a fresh database
-	err := createSchema(pool)
+	err := createSchema(pool, PartitionSize)
 	if err != nil {
 		t.Fatalf("createSchema failed: %v", err)
 	}
@@ -730,7 +730,7 @@ func TestCreateSchema_SkipsWhenPartitionsExist(t *testing.T) {
 	pool.Exec(ctx, "DROP SEQUENCE IF EXISTS revision_seq")
 
 	// Create schema to get all tables
-	if err := createSchema(pool); err != nil {
+	if err := createSchema(pool, PartitionSize); err != nil {
 		t.Fatalf("Initial createSchema failed: %v", err)
 	}
 
@@ -747,7 +747,7 @@ func TestCreateSchema_SkipsWhenPartitionsExist(t *testing.T) {
 	}
 
 	// Run createSchema again — should skip partition creation
-	if err := createSchema(pool); err != nil {
+	if err := createSchema(pool, PartitionSize); err != nil {
 		t.Fatalf("Second createSchema failed: %v", err)
 	}
 
@@ -842,7 +842,7 @@ func TestCreateSchema_SkipsWithLegacy1IndexedPartitions(t *testing.T) {
 	}
 
 	// Run createSchema — should detect existing partitions and skip creation
-	if err := createSchema(pool); err != nil {
+	if err := createSchema(pool, PartitionSize); err != nil {
 		t.Fatalf("createSchema failed with legacy partitions: %v", err)
 	}
 

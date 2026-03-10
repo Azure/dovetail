@@ -1,7 +1,6 @@
 package server
 
 import (
-	"os"
 	"testing"
 	"time"
 )
@@ -10,11 +9,6 @@ import (
 
 func TestLeaderElectionConfig_Defaults(t *testing.T) {
 	t.Parallel()
-
-	// Clear any env vars that might be set
-	os.Unsetenv("DOVETAIL_LEADER_HEARTBEAT_INTERVAL")
-	os.Unsetenv("DOVETAIL_LEADER_LEASE_TIMEOUT")
-	os.Unsetenv("DOVETAIL_GRPC_ADDRESS")
 
 	config := NewLeaderElectionConfig()
 
@@ -31,70 +25,35 @@ func TestLeaderElectionConfig_Defaults(t *testing.T) {
 	}
 }
 
-func TestLeaderElectionConfig_EnvOverrides(t *testing.T) {
-	// Save and restore original env vars
-	origHeartbeat := os.Getenv("DOVETAIL_LEADER_HEARTBEAT_INTERVAL")
-	origTimeout := os.Getenv("DOVETAIL_LEADER_LEASE_TIMEOUT")
-	origGRPC := os.Getenv("DOVETAIL_GRPC_ADDRESS")
-	defer func() {
-		if origHeartbeat != "" {
-			os.Setenv("DOVETAIL_LEADER_HEARTBEAT_INTERVAL", origHeartbeat)
-		} else {
-			os.Unsetenv("DOVETAIL_LEADER_HEARTBEAT_INTERVAL")
-		}
-		if origTimeout != "" {
-			os.Setenv("DOVETAIL_LEADER_LEASE_TIMEOUT", origTimeout)
-		} else {
-			os.Unsetenv("DOVETAIL_LEADER_LEASE_TIMEOUT")
-		}
-		if origGRPC != "" {
-			os.Setenv("DOVETAIL_GRPC_ADDRESS", origGRPC)
-		} else {
-			os.Unsetenv("DOVETAIL_GRPC_ADDRESS")
-		}
-	}()
+func TestLeaderElectionConfig_FieldOverrides(t *testing.T) {
+	t.Parallel()
 
-	t.Run("heartbeat interval from env", func(t *testing.T) {
-		os.Setenv("DOVETAIL_LEADER_HEARTBEAT_INTERVAL", "500ms")
-		os.Unsetenv("DOVETAIL_LEADER_LEASE_TIMEOUT")
-		os.Unsetenv("DOVETAIL_GRPC_ADDRESS")
-
+	// Configuration is now handled via CLI flags and the standard flag binding
+	// system, not direct env var reads. Verify that fields can be set directly.
+	t.Run("heartbeat interval override", func(t *testing.T) {
+		t.Parallel()
 		config := NewLeaderElectionConfig()
+		config.HeartbeatInterval = 500 * time.Millisecond
 		if config.HeartbeatInterval != 500*time.Millisecond {
 			t.Errorf("HeartbeatInterval = %v, want 500ms", config.HeartbeatInterval)
 		}
 	})
 
-	t.Run("lease timeout from env", func(t *testing.T) {
-		os.Unsetenv("DOVETAIL_LEADER_HEARTBEAT_INTERVAL")
-		os.Setenv("DOVETAIL_LEADER_LEASE_TIMEOUT", "10s")
-		os.Unsetenv("DOVETAIL_GRPC_ADDRESS")
-
+	t.Run("lease timeout override", func(t *testing.T) {
+		t.Parallel()
 		config := NewLeaderElectionConfig()
+		config.LeaseTimeout = 10 * time.Second
 		if config.LeaseTimeout != 10*time.Second {
 			t.Errorf("LeaseTimeout = %v, want 10s", config.LeaseTimeout)
 		}
 	})
 
-	t.Run("grpc address from env", func(t *testing.T) {
-		os.Unsetenv("DOVETAIL_LEADER_HEARTBEAT_INTERVAL")
-		os.Unsetenv("DOVETAIL_LEADER_LEASE_TIMEOUT")
-		os.Setenv("DOVETAIL_GRPC_ADDRESS", ":9999")
-
+	t.Run("grpc address override", func(t *testing.T) {
+		t.Parallel()
 		config := NewLeaderElectionConfig()
+		config.GRPCAddress = ":9999"
 		if config.GRPCAddress != ":9999" {
 			t.Errorf("GRPCAddress = %q, want %q", config.GRPCAddress, ":9999")
-		}
-	})
-
-	t.Run("invalid duration uses default", func(t *testing.T) {
-		os.Setenv("DOVETAIL_LEADER_HEARTBEAT_INTERVAL", "not-a-duration")
-		os.Unsetenv("DOVETAIL_LEADER_LEASE_TIMEOUT")
-		os.Unsetenv("DOVETAIL_GRPC_ADDRESS")
-
-		config := NewLeaderElectionConfig()
-		if config.HeartbeatInterval != DefaultLeaderHeartbeatInterval {
-			t.Errorf("HeartbeatInterval = %v, want default %v", config.HeartbeatInterval, DefaultLeaderHeartbeatInterval)
 		}
 	})
 }
@@ -262,10 +221,6 @@ func TestNewLeaderElection(t *testing.T) {
 
 	t.Run("uses default config when nil", func(t *testing.T) {
 		t.Parallel()
-		// Clear env vars to ensure defaults
-		os.Unsetenv("DOVETAIL_LEADER_HEARTBEAT_INTERVAL")
-		os.Unsetenv("DOVETAIL_LEADER_LEASE_TIMEOUT")
-		os.Unsetenv("DOVETAIL_GRPC_ADDRESS")
 
 		le := NewLeaderElection(nil, "test-instance", nil)
 

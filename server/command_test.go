@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"sync"
 	"testing"
 	"time"
@@ -18,74 +17,49 @@ import (
 )
 
 func TestGetCommandQueueNumExecutors(t *testing.T) {
-	// Save original env and restore after test
-	origVal := os.Getenv("DOVETAIL_WRITE_EXECUTORS")
-	defer os.Setenv("DOVETAIL_WRITE_EXECUTORS", origVal)
+	t.Parallel()
 
 	tests := []struct {
-		name    string
-		envVal  string
-		want    int
-		wantEnv bool // whether to set env var
+		name string
+		opts *Options
+		want int
 	}{
 		{
-			name:    "default when not set",
-			wantEnv: false,
-			want:    4,
+			name: "default when opts is nil",
+			opts: nil,
+			want: 4,
 		},
 		{
-			name:    "custom value",
-			envVal:  "8",
-			wantEnv: true,
-			want:    8,
+			name: "default when WriteExecutors is zero",
+			opts: &Options{WriteExecutors: 0},
+			want: 4,
 		},
 		{
-			name:    "minimum value 1",
-			envVal:  "1",
-			wantEnv: true,
-			want:    1,
+			name: "custom value",
+			opts: &Options{WriteExecutors: 8},
+			want: 8,
 		},
 		{
-			name:    "invalid (zero) falls back to default",
-			envVal:  "0",
-			wantEnv: true,
-			want:    4,
+			name: "minimum value 1",
+			opts: &Options{WriteExecutors: 1},
+			want: 1,
 		},
 		{
-			name:    "invalid (negative) falls back to default",
-			envVal:  "-5",
-			wantEnv: true,
-			want:    4,
+			name: "negative falls back to default",
+			opts: &Options{WriteExecutors: -5},
+			want: 4,
 		},
 		{
-			name:    "invalid (non-numeric) falls back to default",
-			envVal:  "abc",
-			wantEnv: true,
-			want:    4,
-		},
-		{
-			name:    "empty string falls back to default",
-			envVal:  "",
-			wantEnv: true,
-			want:    4,
-		},
-		{
-			name:    "large value",
-			envVal:  "100",
-			wantEnv: true,
-			want:    100,
+			name: "large value",
+			opts: &Options{WriteExecutors: 100},
+			want: 100,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.wantEnv {
-				os.Setenv("DOVETAIL_WRITE_EXECUTORS", tt.envVal)
-			} else {
-				os.Unsetenv("DOVETAIL_WRITE_EXECUTORS")
-			}
-
-			got := getCommandQueueNumExecutors()
+			t.Parallel()
+			got := getCommandQueueNumExecutors(tt.opts)
 			if got != tt.want {
 				t.Errorf("getCommandQueueNumExecutors() = %d, want %d", got, tt.want)
 			}

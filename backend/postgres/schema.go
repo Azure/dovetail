@@ -36,7 +36,7 @@ const (
 	initialPartitionCount = 6
 )
 
-func createSchema(pool *pgxpool.Pool) error {
+func createSchema(pool *pgxpool.Pool, partitionSize int64) error {
 	start := time.Now()
 	ctx := context.Background()
 
@@ -134,8 +134,8 @@ func createSchema(pool *pgxpool.Pool) error {
 	if !hasPartitions {
 		for i := int64(0); i < initialPartitionCount; i++ {
 			pName := fmt.Sprintf("kv_events_r%04d", i)
-			pMin := i*PartitionSize + 1
-			pMax := (i+1)*PartitionSize + 1 // exclusive upper bound
+			pMin := i*partitionSize + 1
+			pMax := (i+1)*partitionSize + 1 // exclusive upper bound
 
 			var partitionExists bool
 			_ = pool.QueryRow(ctx, `
@@ -462,15 +462,15 @@ func createSchema(pool *pgxpool.Pool) error {
 		return fmt.Errorf("failed to create kv_partitions table: %w", err)
 	}
 
-	// Insert initial partition metadata (revision-based, PartitionSize per partition).
+	// Insert initial partition metadata (revision-based, partitionSize per partition).
 	// Metadata boundaries use inclusive upper bound (unlike DDL which uses exclusive).
 	// Guarded by hasPartitions: skip on existing databases to avoid duplicate metadata
 	// when upgrading from 1-indexed to 0-indexed naming.
 	if !hasPartitions {
 		for i := int64(0); i < initialPartitionCount; i++ {
 			pName := fmt.Sprintf("kv_events_r%04d", i)
-			pMin := i*PartitionSize + 1
-			pMax := (i + 1) * PartitionSize // inclusive upper bound
+			pMin := i*partitionSize + 1
+			pMax := (i + 1) * partitionSize // inclusive upper bound
 
 			_, _ = pool.Exec(ctx, `
 				INSERT INTO kv_partitions (partition_name, min_revision, max_revision)
@@ -508,7 +508,7 @@ func createSchema(pool *pgxpool.Pool) error {
 	`)
 
 	// Create revision sequence for block allocation.
-	// Uses INCREMENT BY PartitionSize for efficient block allocation via nextval().
+	// Uses INCREMENT BY partitionSize for efficient block allocation via nextval().
 	// Sequences provide better performance than single-row table patterns for this use case.
 	_, err = pool.Exec(ctx, fmt.Sprintf(`
 		CREATE SEQUENCE IF NOT EXISTS revision_seq
@@ -516,7 +516,7 @@ func createSchema(pool *pgxpool.Pool) error {
 			START WITH 0
 			MINVALUE 0
 			NO CYCLE
-	`, PartitionSize))
+	`, partitionSize))
 	if err != nil {
 		return fmt.Errorf("failed to create revision_seq sequence: %w", err)
 	}

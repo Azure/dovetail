@@ -40,12 +40,15 @@ func TestRevisionSequencerStats(t *testing.T) {
 
 func newTestRevisionSequencer() *RevisionSequencer {
 	s := &RevisionSequencer{
-		instanceID:    "test-instance",
-		bumpThreshold: DefaultBumpThreshold,
-		bumpSize:      DefaultBumpSize,
-		bumpCh:        make(chan struct{}, 1),
-		pendingHeap:   make(int64Heap, 0),
-		subscribers:   make([]chan int64, 0),
+		instanceID:              "test-instance",
+		bumpThreshold:           DefaultBumpThreshold,
+		bumpSize:                DefaultBumpSize,
+		bumpCh:                  make(chan struct{}, 1),
+		pendingHeap:             make(int64Heap, 0),
+		subscribers:             make([]chan int64, 0),
+		watermarkSyncInterval:   WatermarkSyncInterval,
+		stuckWatermarkThreshold: StuckWatermarkThreshold,
+		stuckWatermarkTimeout:   StuckWatermarkTimeout,
 	}
 	return s
 }

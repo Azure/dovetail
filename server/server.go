@@ -31,44 +31,6 @@ import (
 const (
 	slowOperationThreshold = 250 * time.Millisecond
 
-	// grpcInitialWindowSize is the per-stream flow control window size for gRPC.
-	// 64 KiB balances throughput with memory overhead per stream.
-	grpcInitialWindowSize = 64 * 1024
-
-	// grpcInitialConnWindowSize is the per-connection flow control window size for gRPC.
-	// 512 KiB allows aggregate throughput across all streams on a connection.
-	grpcInitialConnWindowSize = 512 * 1024
-
-	// grpcNumStreamWorkers is the number of goroutines used to process gRPC streams.
-	// 64 workers allow high concurrency for watch and range streaming RPCs.
-	grpcNumStreamWorkers = 64
-
-	// keepaliveMaxConnectionIdle is the maximum time a gRPC connection can sit idle
-	// before the server sends a GoAway. 15 minutes avoids premature closure of
-	// infrequently-used connections while reclaiming truly abandoned ones.
-	keepaliveMaxConnectionIdle = 15 * time.Minute
-
-	// keepaliveMaxConnectionAge is the maximum age of a gRPC connection before the
-	// server forces it to close. 30 minutes ensures periodic re-balancing across
-	// server instances in a cluster.
-	keepaliveMaxConnectionAge = 30 * time.Minute
-
-	// keepaliveMaxConnectionAgeGrace is the grace period allowed for in-flight RPCs
-	// to complete after MaxConnectionAge is reached.
-	keepaliveMaxConnectionAgeGrace = 5 * time.Minute
-
-	// keepaliveTime is how often the server sends keepalive pings to detect dead
-	// connections. 5 seconds provides timely detection without excessive network overhead.
-	keepaliveTime = 5 * time.Second
-
-	// keepaliveTimeout is how long the server waits for a keepalive ping ack before
-	// considering the connection dead.
-	keepaliveTimeout = 1 * time.Second
-
-	// keepaliveEnforcementMinTime is the minimum interval the server allows between
-	// client-initiated keepalive pings. Pings more frequent than this are rejected.
-	keepaliveEnforcementMinTime = 5 * time.Second
-
 	// httpShutdownTimeout is the maximum time allowed for in-flight HTTP requests
 	// to complete during server shutdown.
 	httpShutdownTimeout = 2 * time.Second
@@ -114,6 +76,99 @@ type Options struct {
 	AdminEnabled        bool   // Enable the embedded admin dashboard (default true)
 	AdminMetricsDir     string // Directory for admin metrics PebbleDB store
 	AdminMetricsMaxDisk int64  // Max disk usage for admin metrics store in bytes (0 = default 64 MB)
+
+	// Worker tuning
+	WriteExecutors   int           // Number of parallel write executors (default 4)
+	ReadWorkers      int           // Number of read batcher workers (default 4)
+	RangeMuxWorkers  int           // Number of range query multiplexer workers (default 4)
+	ProgressInterval time.Duration // Interval for watch progress notifications (default 5s)
+	SyncCommit       string        // PostgreSQL synchronous_commit setting ("on"/"off"/"local")
+
+	// gRPC server tuning (C1)
+	SlowOperationThreshold          time.Duration // Threshold for logging slow gRPC operations (default 250ms)
+	GRPCInitialWindowSize           int32         // Per-stream flow control window size (default 64 KiB)
+	GRPCInitialConnWindowSize       int32         // Per-connection flow control window size (default 512 KiB)
+	GRPCStreamWorkers               uint32        // Number of goroutines for processing gRPC streams (default 64)
+	GRPCKeepaliveMaxIdle            time.Duration // Max idle time before GoAway (default 15m)
+	GRPCKeepaliveMaxAge             time.Duration // Max connection age before forced close (default 30m)
+	GRPCKeepaliveMaxAgeGrace        time.Duration // Grace period for in-flight RPCs after max age (default 5m)
+	GRPCKeepaliveTime               time.Duration // Interval between server keepalive pings (default 5s)
+	GRPCKeepaliveTimeout            time.Duration // Timeout waiting for keepalive ping ack (default 1s)
+	GRPCKeepaliveEnforcementMinTime time.Duration // Min interval between client pings (default 5s)
+
+	// Command queue tuning (C2)
+	WriteMaxRetries         int           // Max retries for write conflicts (default 10)
+	WriteMaxInflightBatches int           // Max concurrent in-flight batches per executor (default 5)
+	WriteBatchTimeout       time.Duration // Context timeout for executing a single batch group (default 30s)
+	CacheChannelBufferSize  int           // Capacity of the async cache write channel (default 10000)
+
+	// Watch system tuning (C3)
+	WatcherEventBufferSize   int           // Capacity of each watcher's event channel (default 10240)
+	WatcherPollInterval      time.Duration // How often a watcher polls for new events (default 100ms)
+	WatcherHistoricalTimeout time.Duration // Timeout for historical event snapshot acquisition (default 5s)
+	WatchFlushInterval       time.Duration // How often watch responses flush accumulated events (default 250ms)
+
+	// Watch registry tuning (C4)
+	RegistryHeartbeatInterval time.Duration // How often each instance heartbeats watch patterns (default 10s)
+	RegistryCleanupInterval   time.Duration // How often the registry scans for stale patterns (default 30s)
+	RegistryTTL               time.Duration // How long a pattern registration remains valid (default 1h)
+
+	// Revision sequencer tuning (C5)
+	SequenceBumpSize        int64         // How much to increment the sequence when bumping (default 100000)
+	SequenceBumpThreshold   int64         // How close to upperBound before triggering a bump (default 50000)
+	WatermarkSyncInterval   time.Duration // How often the watermark is synced to the database (default 100ms)
+	StuckWatermarkThreshold int64         // Pending heap size above which we check for stuck watermark (default 100)
+	StuckWatermarkTimeout   time.Duration // How long the watermark must be stuck before recovery (default 5s)
+
+	// Compaction tuning (C6)
+	CompactionInterval time.Duration // How often the background compaction worker runs (default 3s)
+	CompactionGap      int64         // Revisions behind current at which compacted revision is auto-advanced (default 100000)
+
+	// Lease management (C7)
+	MaxLeaseTTL              int64 // Maximum lease TTL in seconds (default 9000000000)
+	MaxExpiredLeasesPerCycle int   // Max expired leases processed per expiry cycle (default 1000)
+
+	// RPC timeouts (C8)
+	PutTimeout time.Duration // Context timeout for Put RPC (default 10s)
+	TxnTimeout time.Duration // Context timeout for Txn RPC (default 10s)
+
+	// Profiling and logging (C16/C17)
+	ProfileRate        int // Sampling rate for block/mutex/CPU profiling (default 100)
+	SlowRequestLogRate int // Log every Nth slow request to reduce log volume (default 100)
+
+	// Connection pool tuning (C9)
+	PoolMaxConnLifetime       time.Duration // Max lifetime of a connection before replacement (default 30m)
+	PoolMaxConnLifetimeJitter time.Duration // Randomness added to conn lifetimes (default 5m)
+	PoolMaxConnIdleTime       time.Duration // Max idle time before connection is closed (default 10m)
+	PoolHealthCheckPeriod     time.Duration // Interval between health checks on idle connections (default 30s)
+	WritePoolStatementCache   int           // Prepared statements cached per write connection (default 256)
+	ReadPoolStatementCache    int           // Prepared statements cached per read connection (default 512)
+
+	// Range multiplexer tuning (C10)
+	RangeMuxBatchSize   int           // Max queries per batch before flush (default 500)
+	RangeMuxBatchWait   time.Duration // Max time to wait before flush (default 2ms)
+	RangeMuxInputBuffer int           // Input channel buffer size per worker (default 1000)
+
+	// Key lookup batcher tuning (C11)
+	KeyLookupWorkers     int           // Number of dedicated key lookup workers (default 4)
+	KeyLookupBatchSize   int           // Max keys per batch before flush (default 100)
+	KeyLookupBatchWait   time.Duration // Max time to wait before flush (default 1ms)
+	KeyLookupInputBuffer int           // Input channel buffer size per worker (default 5000)
+
+	// Sequencer tuning (C12)
+	SequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (default 1000)
+
+	// Cache tuning (C13)
+	CacheMaxDiskUsage int64 // Maximum disk space for on-disk cache in bytes (default 10 GB)
+	CacheShardCount   int   // Number of shards in in-memory cache (default 128, must be power of 2)
+
+	// Maintenance tuning (C14)
+	DbSizeQuota       int64 // Database size quota reported in Status RPC in bytes (default 8 GB)
+	SnapshotChunkSize int   // Size of each chunk when streaming snapshots in bytes (default 64 KB)
+
+	// Partition tuning (C15)
+	PartitionSize     int64 // Number of revisions per partition (default 1000000)
+	PartitionHeadroom int64 // Target buffer of revisions ahead of current position (default 10000000)
 
 	// Leader election configuration (always-on)
 	LeaderElection *LeaderElectionConfig
@@ -189,6 +244,20 @@ func NewServer(opts *Options) (*Server, error) {
 
 	store := NewStore(opts.Backend, opts.Namespace, opts.CacheDir, opts.CacheMemorySize, opts.CacheSegmentSize)
 
+	// Wire configurable tuning parameters to the concrete Store before Open() is called.
+	if concreteStore, ok := store.(*Store); ok {
+		concreteStore.compactionInterval = opts.CompactionInterval
+		concreteStore.compactionGap = opts.CompactionGap
+		concreteStore.sequenceBumpSize = opts.SequenceBumpSize
+		concreteStore.sequenceBumpThreshold = opts.SequenceBumpThreshold
+		concreteStore.watermarkSyncInterval = opts.WatermarkSyncInterval
+		concreteStore.stuckWatermarkThreshold = opts.StuckWatermarkThreshold
+		concreteStore.stuckWatermarkTimeout = opts.StuckWatermarkTimeout
+		concreteStore.cacheMaxDiskUsage = opts.CacheMaxDiskUsage
+		concreteStore.cacheShardCount = opts.CacheShardCount
+		concreteStore.sequencerBatchSize = opts.SequencerBatchSize
+	}
+
 	// Generate instance ID for multi-instance lease expiration tracking
 	hostname, _ := os.Hostname()
 	instanceID := fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), time.Now().UnixNano())
@@ -201,8 +270,10 @@ func NewServer(opts *Options) (*Server, error) {
 		leaseExpiredCache: make(map[int64]leaseExpiredEntry),
 
 		maintenanceHandler: &maintenanceHandler{
-			clusterInfo: info,
-			store:       store,
+			clusterInfo:    info,
+			store:          store,
+			snapshotChSize: opts.SnapshotChunkSize,
+			dbSizeQuota:    opts.DbSizeQuota,
 		},
 		clusterHandler: &clusterHandler{
 			clusterInfo: info,
@@ -319,18 +390,18 @@ func (s *Server) Open(ctx context.Context) error {
 	grpcServer := grpc.NewServer(
 		grpc.UnaryInterceptor(s.errorLoggingUnaryInterceptor),
 		grpc.StreamInterceptor(s.errorLoggingStreamInterceptor),
-		grpc.InitialWindowSize(grpcInitialWindowSize),
-		grpc.InitialConnWindowSize(grpcInitialConnWindowSize),
-		grpc.NumStreamWorkers(grpcNumStreamWorkers),
+		grpc.InitialWindowSize(s.opts.GRPCInitialWindowSize),
+		grpc.InitialConnWindowSize(s.opts.GRPCInitialConnWindowSize),
+		grpc.NumStreamWorkers(s.opts.GRPCStreamWorkers),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
-			MaxConnectionIdle:     keepaliveMaxConnectionIdle,
-			MaxConnectionAge:      keepaliveMaxConnectionAge,
-			MaxConnectionAgeGrace: keepaliveMaxConnectionAgeGrace,
-			Time:                  keepaliveTime,
-			Timeout:               keepaliveTimeout,
+			MaxConnectionIdle:     s.opts.GRPCKeepaliveMaxIdle,
+			MaxConnectionAge:      s.opts.GRPCKeepaliveMaxAge,
+			MaxConnectionAgeGrace: s.opts.GRPCKeepaliveMaxAgeGrace,
+			Time:                  s.opts.GRPCKeepaliveTime,
+			Timeout:               s.opts.GRPCKeepaliveTimeout,
 		}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
-			MinTime:             keepaliveEnforcementMinTime,
+			MinTime:             s.opts.GRPCKeepaliveEnforcementMinTime,
 			PermitWithoutStream: true, // Allow pings even when no active streams
 		}),
 	)
@@ -376,7 +447,7 @@ func (s *Server) Open(ctx context.Context) error {
 	readBatcherStart := time.Now()
 	if store, ok := s.store.(*Store); ok {
 		if pgBackend, ok := store.backend.(*postgres.Backend); ok {
-			store.readBatcher = NewReadBatcher(pgBackend.GetReadPool(), s.opts.ReadBatchSize, s.opts.ReadBatchWaitMs)
+			store.readBatcher = NewReadBatcher(pgBackend.GetReadPool(), s.opts.ReadBatchSize, s.opts.ReadBatchWaitMs, s.opts.ReadWorkers)
 			// Wire the range query multiplexer for reduced connection overhead
 			// This routes range queries through dedicated long-lived connections
 			if multiplexer := pgBackend.GetRangeMultiplexer(); multiplexer != nil {
@@ -392,6 +463,21 @@ func (s *Server) Open(ctx context.Context) error {
 
 	broadcasterStart := time.Now()
 	broadcaster := NewBroadcasterFn(s.store)
+	// Configure broadcaster settings from opts if specified
+	if db, ok := broadcaster.(*DefaultBroadcaster); ok {
+		if s.opts.ProgressInterval > 0 {
+			db.progressInterval = s.opts.ProgressInterval
+		}
+		if s.opts.WatcherEventBufferSize > 0 {
+			db.watcherEventBufSize = s.opts.WatcherEventBufferSize
+		}
+		if s.opts.WatcherPollInterval > 0 {
+			db.watcherPollDuration = s.opts.WatcherPollInterval
+		}
+		if s.opts.WatcherHistoricalTimeout > 0 {
+			db.historicalEventsTimeoutDuration = s.opts.WatcherHistoricalTimeout
+		}
+	}
 	s.broadcaster = broadcaster
 
 	// Configure watch registry and start cluster coordination
@@ -399,6 +485,17 @@ func (s *Server) Open(ctx context.Context) error {
 		// Configure skipInitialDiscovery for faster test startup
 		if s.opts.SkipInitialDiscovery {
 			store.watchRegistry.SetSkipInitialDiscovery(true)
+		}
+
+		// Wire watch registry intervals from opts
+		if s.opts.RegistryHeartbeatInterval > 0 {
+			store.watchRegistry.registryHeartbeatInterval = s.opts.RegistryHeartbeatInterval
+		}
+		if s.opts.RegistryCleanupInterval > 0 {
+			store.watchRegistry.registryCleanupInterval = s.opts.RegistryCleanupInterval
+		}
+		if s.opts.RegistryTTL > 0 {
+			store.watchRegistry.registryTTL = s.opts.RegistryTTL
 		}
 
 		// Start watch registry cluster coordination
@@ -720,7 +817,7 @@ func (s *Server) errorLoggingStreamInterceptor(
 			"is_client_stream", info.IsClientStream,
 			"is_server_stream", info.IsServerStream,
 		)
-	} else if duration > slowOperationThreshold {
+	} else if duration > s.slowOperationThresholdValue() {
 		if info.FullMethod == "/etcdserverpb.Watch/Watch" {
 			return nil
 		}
@@ -761,6 +858,15 @@ func (s *Server) setCommonHeaders(hdr *etcdserverpb.ResponseHeader) {
 	hdr.RaftTerm = s.clusterInfo.raftTerm
 	hdr.ClusterId = s.clusterInfo.clusterId
 	hdr.MemberId = s.clusterInfo.memberId
+}
+
+// slowOperationThresholdValue returns the configured slow operation threshold,
+// falling back to the package constant if not set.
+func (s *Server) slowOperationThresholdValue() time.Duration {
+	if s.opts.SlowOperationThreshold > 0 {
+		return s.opts.SlowOperationThreshold
+	}
+	return slowOperationThreshold
 }
 
 // startLeaseExpirationWorker starts the background lease expiration worker.

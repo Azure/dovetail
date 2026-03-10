@@ -15,16 +15,19 @@
 
 # Namespace identifier for this Dovetail instance. Must contain only letters,
 # numbers, and hyphens (e.g., "prod", "k3s-cluster-1").
+# CLI flag: --namespace
 #DOVETAIL_NAMESPACE=
 
 # PostgreSQL connection string. Use EXACTLY ONE of the two options below.
 #
 # Option 1: Inline DSN (visible in environment — avoid on shared hosts)
+# CLI flag: --postgres-dsn
 #DOVETAIL_POSTGRES_DSN=postgres://dovetail:password@localhost:5432/dovetail?sslmode=disable
 #
 # Option 2: Path to a file containing the DSN (recommended for production).
 # The file should contain a single line with the connection string.
 # Permissions should be 0640 root:dovetail.
+# CLI flag: --postgres-dsn-file
 #DOVETAIL_POSTGRES_DSN_FILE=/etc/dovetail/postgres-dsn
 #
 # WARNING: Setting both DOVETAIL_POSTGRES_DSN and DOVETAIL_POSTGRES_DSN_FILE
@@ -35,17 +38,24 @@
 # =============================================================================
 
 # Port for the gRPC/HTTP server.
+# CLI flag: --port
 #DOVETAIL_PORT=3379
 
 # Port for the pprof debug server (binds to localhost only).
 # Set to empty string to disable: DOVETAIL_PPROF_PORT=
+# CLI flag: --pprof-port
 #DOVETAIL_PPROF_PORT=6060
+
+# Address for the pprof/admin server to bind to.
+# CLI flag: --pprof-address
+#DOVETAIL_PPROF_ADDRESS=localhost
 
 # =============================================================================
 # BACKEND
 # =============================================================================
 
 # Backend storage type. Currently only "postgres" is supported.
+# CLI flag: --backend
 #DOVETAIL_BACKEND=postgres
 
 # =============================================================================
@@ -53,15 +63,19 @@
 # =============================================================================
 
 # Path to TLS certificate file (PEM-encoded).
+# CLI flag: --cert-file
 #DOVETAIL_CERT_FILE=
 
 # Path to TLS private key file (PEM-encoded).
+# CLI flag: --key-file
 #DOVETAIL_KEY_FILE=
 
 # Enable mutual TLS — require client certificates.
+# CLI flag: --client-cert-auth
 #DOVETAIL_CLIENT_CERT_AUTH=false
 
 # Path to CA certificate for verifying client certificates.
+# CLI flag: --trusted-ca-file
 #DOVETAIL_TRUSTED_CA_FILE=
 
 # =============================================================================
@@ -69,13 +83,34 @@
 # =============================================================================
 
 # Directory for the disk-backed event cache. Each namespace gets a subdirectory.
+# Compiled default is /tmp/dovetail-cache; /var/lib/dovetail/cache is recommended
+# for production deployments.
+# CLI flag: --cache-dir
 #DOVETAIL_CACHE_DIR=/var/lib/dovetail/cache
 
 # Maximum memory for the in-memory cache index, in bytes. 0 = unlimited.
+# CLI flag: --cache-memory-size
 #DOVETAIL_CACHE_MEMORY_SIZE=0
 
 # Segment size for cache files, in bytes (default: 64 MB).
+# CLI flag: --cache-segment-size
 #DOVETAIL_CACHE_SEGMENT_SIZE=67108864
+
+# =============================================================================
+# ADMIN DASHBOARD
+# =============================================================================
+
+# Enable the embedded admin dashboard on the pprof port.
+# CLI flag: --admin-ui
+#DOVETAIL_ADMIN_UI=true
+
+# Directory for admin metrics storage. Each namespace gets a subdirectory.
+# CLI flag: --admin-metrics-dir
+#DOVETAIL_ADMIN_METRICS_DIR=/tmp/dovetail-admin-metrics
+
+# Maximum disk usage for admin metrics store, in bytes (default: 64 MB).
+# CLI flag: --admin-metrics-max-disk
+#DOVETAIL_ADMIN_METRICS_MAX_DISK=67108864
 
 # =============================================================================
 # LOGGING
@@ -83,10 +118,12 @@
 
 # Log output format. Set to "true" for JSON (recommended for production log
 # aggregation). Default is human-readable console format.
+# CLI flag: --json-logs
 #DOVETAIL_JSON_LOGS=false
 
 # Log level: DEBUG, INFO, WARN, ERROR.
 # DOVETAIL_LOG_LEVEL takes precedence over LOG_LEVEL if both are set.
+# CLI flag: --log-level
 #DOVETAIL_LOG_LEVEL=INFO
 #LOG_LEVEL=INFO
 
@@ -96,10 +133,12 @@
 
 # Maximum size of any gRPC request body, in bytes (default: 1.5 MiB).
 # Matches etcd's default for compatibility.
+# CLI flag: --max-request-bytes
 #DOVETAIL_MAX_REQUEST_BYTES=1572864
 
 # Maximum number of keys a single DeleteRange operation may remove.
 # 0 = unlimited. Default cap prevents accidental mass-deletion.
+# CLI flag: --max-delete-range
 #DOVETAIL_MAX_DELETE_RANGE=100000
 
 # =============================================================================
@@ -107,11 +146,15 @@
 # =============================================================================
 
 # Write pool — used for transactions and write operations.
+# CLI flag: --write-pool-max-conns
 #DOVETAIL_WRITE_POOL_MAX_CONNS=30
+# CLI flag: --write-pool-min-conns
 #DOVETAIL_WRITE_POOL_MIN_CONNS=10
 
 # Read pool — used for range queries and read operations.
+# CLI flag: --read-pool-max-conns
 #DOVETAIL_READ_POOL_MAX_CONNS=50
+# CLI flag: --read-pool-min-conns
 #DOVETAIL_READ_POOL_MIN_CONNS=10
 
 # =============================================================================
@@ -119,11 +162,15 @@
 # =============================================================================
 
 # Write batching — groups multiple write commands into a single transaction.
+# CLI flag: --write-batch-size
 #DOVETAIL_WRITE_BATCH_SIZE=1000
+# CLI flag: --write-batch-wait-ms
 #DOVETAIL_WRITE_BATCH_WAIT_MS=10
 
 # Read batching — groups multiple range queries into a single round trip.
+# CLI flag: --read-batch-size
 #DOVETAIL_READ_BATCH_SIZE=500
+# CLI flag: --read-batch-wait-ms
 #DOVETAIL_READ_BATCH_WAIT_MS=5
 
 # =============================================================================
@@ -131,36 +178,333 @@
 # =============================================================================
 
 # Interval between leader heartbeats (Go duration syntax).
+# CLI flag: --leader-heartbeat-interval
 #DOVETAIL_LEADER_HEARTBEAT_INTERVAL=1s
 
 # Timeout before a leader lease expires (Go duration syntax).
+# CLI flag: --leader-lease-timeout
 #DOVETAIL_LEADER_LEASE_TIMEOUT=5s
 
 # Address for the internal gRPC server used for leader coordination.
+# CLI flag: --grpc-address
 #DOVETAIL_GRPC_ADDRESS=:50051
 
 # =============================================================================
-# ADVANCED TUNING (env-only — no corresponding CLI flags)
+# WORKER TUNING
 # =============================================================================
-# These variables are read directly by internal packages. They do not have
-# corresponding --flag equivalents.
 
 # Number of parallel write executors. Higher values increase write throughput
 # but use more connections. Set to 1 to serialize writes for debugging.
-#DOVETAIL_WRITE_EXECUTORS=8
+# CLI flag: --write-executors
+#DOVETAIL_WRITE_EXECUTORS=4
 
 # Number of read batcher worker goroutines.
+# CLI flag: --read-workers
 #DOVETAIL_READ_WORKERS=4
 
 # Number of range query multiplexer workers. Higher values improve range query
 # parallelism at the cost of more connection usage.
+# CLI flag: --range-mux-workers
 #DOVETAIL_RANGE_MULTIPLEXER_WORKERS=4
 
 # Interval for sending watch progress notifications (Go duration syntax).
+# CLI flag: --progress-interval
 #DOVETAIL_PROGRESS_INTERVAL=5s
 
 # PostgreSQL synchronous_commit setting for the write connection pool.
 # "on"    = wait for WAL flush (default, safe)
 # "off"   = don't wait for WAL flush (faster, risk of losing last few ms on crash)
 # "local" = wait for local WAL flush only (no replica wait)
+# CLI flag: --sync-commit
 #DOVETAIL_SYNC_COMMIT=
+
+# =============================================================================
+# gRPC SERVER TUNING
+# =============================================================================
+
+# Threshold for logging slow gRPC operations (Go duration syntax).
+# Operations exceeding this are logged at WARN level.
+# CLI flag: --slow-operation-threshold
+#DOVETAIL_SLOW_OPERATION_THRESHOLD=250ms
+
+# Per-stream gRPC flow control window size in bytes.
+# CLI flag: --grpc-initial-window-size
+#DOVETAIL_GRPC_INITIAL_WINDOW_SIZE=65536
+
+# Per-connection gRPC flow control window size in bytes.
+# CLI flag: --grpc-initial-conn-window-size
+#DOVETAIL_GRPC_INITIAL_CONN_WINDOW_SIZE=524288
+
+# Number of goroutines for processing gRPC streams.
+# CLI flag: --grpc-stream-workers
+#DOVETAIL_GRPC_STREAM_WORKERS=64
+
+# Max idle time before gRPC server sends GoAway (Go duration syntax).
+# CLI flag: --grpc-keepalive-max-idle
+#DOVETAIL_GRPC_KEEPALIVE_MAX_IDLE=15m
+
+# Max connection age before forced close (Go duration syntax).
+# CLI flag: --grpc-keepalive-max-age
+#DOVETAIL_GRPC_KEEPALIVE_MAX_AGE=30m
+
+# Grace period for in-flight RPCs after max age (Go duration syntax).
+# CLI flag: --grpc-keepalive-max-age-grace
+#DOVETAIL_GRPC_KEEPALIVE_MAX_AGE_GRACE=5m
+
+# Interval between server keepalive pings (Go duration syntax).
+# CLI flag: --grpc-keepalive-time
+#DOVETAIL_GRPC_KEEPALIVE_TIME=5s
+
+# Timeout waiting for keepalive ping ack (Go duration syntax).
+# CLI flag: --grpc-keepalive-timeout
+#DOVETAIL_GRPC_KEEPALIVE_TIMEOUT=1s
+
+# Minimum interval between client pings before server treats as abuse.
+# CLI flag: --grpc-keepalive-enforcement-min-time
+#DOVETAIL_GRPC_KEEPALIVE_ENFORCEMENT_MIN_TIME=5s
+
+# =============================================================================
+# COMMAND QUEUE TUNING
+# =============================================================================
+
+# Max retries for write conflicts.
+# CLI flag: --write-max-retries
+#DOVETAIL_WRITE_MAX_RETRIES=10
+
+# Max concurrent in-flight batches per executor.
+# CLI flag: --write-max-inflight-batches
+#DOVETAIL_WRITE_MAX_INFLIGHT_BATCHES=5
+
+# Context timeout for executing a single batch group (Go duration syntax).
+# CLI flag: --write-batch-timeout
+#DOVETAIL_WRITE_BATCH_TIMEOUT=30s
+
+# Capacity of the async cache write channel.
+# CLI flag: --cache-channel-buffer-size
+#DOVETAIL_CACHE_CHANNEL_BUFFER_SIZE=10000
+
+# =============================================================================
+# WATCH SYSTEM TUNING
+# =============================================================================
+
+# Capacity of each watcher's event channel.
+# CLI flag: --watcher-event-buffer-size
+#DOVETAIL_WATCHER_EVENT_BUFFER_SIZE=10240
+
+# How often a watcher polls for new events (Go duration syntax).
+# CLI flag: --watcher-poll-interval
+#DOVETAIL_WATCHER_POLL_INTERVAL=100ms
+
+# Timeout for historical event snapshot acquisition (Go duration syntax).
+# CLI flag: --watcher-historical-timeout
+#DOVETAIL_WATCHER_HISTORICAL_TIMEOUT=5s
+
+# How often watch responses flush accumulated events (Go duration syntax).
+# CLI flag: --watch-flush-interval
+#DOVETAIL_WATCH_FLUSH_INTERVAL=250ms
+
+# Maximum events per watch response message.
+# CLI flag: --max-watch-batch-size
+#DOVETAIL_MAX_WATCH_BATCH_SIZE=1000
+
+# =============================================================================
+# WATCH REGISTRY TUNING
+# =============================================================================
+
+# How often each instance heartbeats watch patterns (Go duration syntax).
+# CLI flag: --registry-heartbeat-interval
+#DOVETAIL_REGISTRY_HEARTBEAT_INTERVAL=10s
+
+# How often the registry scans for stale patterns (Go duration syntax).
+# CLI flag: --registry-cleanup-interval
+#DOVETAIL_REGISTRY_CLEANUP_INTERVAL=30s
+
+# How long a pattern registration remains valid (Go duration syntax).
+# Must be greater than --registry-heartbeat-interval.
+# CLI flag: --registry-ttl
+#DOVETAIL_REGISTRY_TTL=1h
+
+# =============================================================================
+# REVISION SEQUENCER TUNING
+# =============================================================================
+
+# How much to increment the sequence when bumping.
+# CLI flag: --sequence-bump-size
+#DOVETAIL_SEQUENCE_BUMP_SIZE=100000
+
+# How close to upperBound before triggering a bump.
+# Must be less than --sequence-bump-size.
+# CLI flag: --sequence-bump-threshold
+#DOVETAIL_SEQUENCE_BUMP_THRESHOLD=50000
+
+# How often the watermark is synced to the database (Go duration syntax).
+# CLI flag: --watermark-sync-interval
+#DOVETAIL_WATERMARK_SYNC_INTERVAL=100ms
+
+# Pending heap size above which we check for stuck watermark.
+# CLI flag: --stuck-watermark-threshold
+#DOVETAIL_STUCK_WATERMARK_THRESHOLD=100
+
+# How long the watermark must be stuck before recovery (Go duration syntax).
+# CLI flag: --stuck-watermark-timeout
+#DOVETAIL_STUCK_WATERMARK_TIMEOUT=5s
+
+# =============================================================================
+# COMPACTION TUNING
+# =============================================================================
+
+# How often the background compaction worker runs (Go duration syntax).
+# CLI flag: --compaction-interval
+#DOVETAIL_COMPACTION_INTERVAL=3s
+
+# Revisions behind current at which compacted revision is auto-advanced.
+# CLI flag: --compaction-gap
+#DOVETAIL_COMPACTION_GAP=100000
+
+# =============================================================================
+# LEASE MANAGEMENT
+# =============================================================================
+
+# Maximum lease TTL in seconds.
+# CLI flag: --max-lease-ttl
+#DOVETAIL_MAX_LEASE_TTL=9000000000
+
+# Max expired leases processed per expiry cycle.
+# CLI flag: --max-expired-leases-per-cycle
+#DOVETAIL_MAX_EXPIRED_LEASES_PER_CYCLE=1000
+
+# =============================================================================
+# RPC TIMEOUTS
+# =============================================================================
+
+# Context timeout for Put RPC (Go duration syntax).
+# CLI flag: --put-timeout
+#DOVETAIL_PUT_TIMEOUT=10s
+
+# Context timeout for Txn RPC (Go duration syntax).
+# CLI flag: --txn-timeout
+#DOVETAIL_TXN_TIMEOUT=10s
+
+# =============================================================================
+# PROFILING & LOGGING
+# =============================================================================
+
+# Sampling rate for block/mutex/CPU profiling via pprof.
+# Higher values give finer detail at the cost of more overhead.
+# CLI flag: --profile-rate
+#DOVETAIL_PROFILE_RATE=100
+
+# Log every Nth slow request to reduce log volume.
+# CLI flag: --slow-request-log-rate
+#DOVETAIL_SLOW_REQUEST_LOG_RATE=100
+
+# =============================================================================
+# CONNECTION POOL LIFETIME & HEALTH
+# =============================================================================
+
+# Max lifetime of a connection before replacement (Go duration syntax).
+# Prevents stale connections from accumulating.
+# CLI flag: --pool-max-conn-lifetime
+#DOVETAIL_POOL_MAX_CONN_LIFETIME=30m
+
+# Randomness added to connection lifetimes to prevent all connections
+# from expiring simultaneously (thundering herd).
+# CLI flag: --pool-max-conn-lifetime-jitter
+#DOVETAIL_POOL_MAX_CONN_LIFETIME_JITTER=5m
+
+# Max idle time before a connection is closed, freeing PostgreSQL resources.
+# CLI flag: --pool-max-conn-idle-time
+#DOVETAIL_POOL_MAX_CONN_IDLE_TIME=10m
+
+# Interval between health checks on idle connections in the pool.
+# CLI flag: --pool-health-check-period
+#DOVETAIL_POOL_HEALTH_CHECK_PERIOD=30s
+
+# Prepared statements cached per write pool connection.
+# CLI flag: --write-pool-statement-cache
+#DOVETAIL_WRITE_POOL_STATEMENT_CACHE=256
+
+# Prepared statements cached per read pool connection.
+# CLI flag: --read-pool-statement-cache
+#DOVETAIL_READ_POOL_STATEMENT_CACHE=512
+
+# =============================================================================
+# RANGE MULTIPLEXER TUNING
+# =============================================================================
+
+# Max queries per range multiplexer batch before flush.
+# CLI flag: --range-mux-batch-size
+#DOVETAIL_RANGE_MUX_BATCH_SIZE=500
+
+# Max time to wait before flushing range multiplexer batch (Go duration syntax).
+# CLI flag: --range-mux-batch-wait
+#DOVETAIL_RANGE_MUX_BATCH_WAIT=2ms
+
+# Input channel buffer size per range multiplexer worker.
+# CLI flag: --range-mux-input-buffer
+#DOVETAIL_RANGE_MUX_INPUT_BUFFER=1000
+
+# =============================================================================
+# KEY LOOKUP BATCHER TUNING
+# =============================================================================
+
+# Number of dedicated key lookup workers.
+# CLI flag: --key-lookup-workers
+#DOVETAIL_KEY_LOOKUP_WORKERS=4
+
+# Max keys per key lookup batch before flush.
+# CLI flag: --key-lookup-batch-size
+#DOVETAIL_KEY_LOOKUP_BATCH_SIZE=100
+
+# Max time to wait before flushing key lookup batch (Go duration syntax).
+# CLI flag: --key-lookup-batch-wait
+#DOVETAIL_KEY_LOOKUP_BATCH_WAIT=1ms
+
+# Input channel buffer size per key lookup worker.
+# CLI flag: --key-lookup-input-buffer
+#DOVETAIL_KEY_LOOKUP_INPUT_BUFFER=5000
+
+# =============================================================================
+# SEQUENCER TUNING
+# =============================================================================
+
+# Sequence IDs allocated per batch from PostgreSQL.
+# CLI flag: --sequencer-batch-size
+#DOVETAIL_SEQUENCER_BATCH_SIZE=1000
+
+# =============================================================================
+# CACHE TUNING
+# =============================================================================
+
+# Maximum disk space for on-disk cache in bytes (default: 10 GB).
+# CLI flag: --cache-max-disk-usage
+#DOVETAIL_CACHE_MAX_DISK_USAGE=10737418240
+
+# Number of shards in in-memory cache. Must be a power of 2.
+# CLI flag: --cache-shard-count
+#DOVETAIL_CACHE_SHARD_COUNT=128
+
+# =============================================================================
+# MAINTENANCE TUNING
+# =============================================================================
+
+# Database size quota reported in Status RPC in bytes (default: 8 GB).
+# CLI flag: --db-size-quota
+#DOVETAIL_DB_SIZE_QUOTA=8589934592
+
+# Size of each chunk when streaming snapshots in bytes (default: 64 KB).
+# CLI flag: --snapshot-chunk-size
+#DOVETAIL_SNAPSHOT_CHUNK_SIZE=65536
+
+# =============================================================================
+# PARTITION TUNING
+# =============================================================================
+
+# Number of revisions per partition (minimum: 100000).
+# CLI flag: --partition-size
+#DOVETAIL_PARTITION_SIZE=1000000
+
+# Target buffer of revisions ahead of current position.
+# Must be greater than or equal to --partition-size.
+# CLI flag: --partition-headroom
+#DOVETAIL_PARTITION_HEADROOM=10000000

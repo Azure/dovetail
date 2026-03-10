@@ -195,6 +195,24 @@ type Store struct {
 	// pool holds the PostgreSQL connection pool for pg_notify operations.
 	// nil for non-postgres backends.
 	pool *pgxpool.Pool
+
+	// Configurable compaction parameters (set from Server.opts before Open)
+	compactionInterval time.Duration // How often background compaction runs (0 = use package default)
+	compactionGap      int64         // Revisions behind current for auto-compaction (0 = use package default)
+
+	// Configurable revision sequencer parameters (set from Server.opts before Open)
+	sequenceBumpSize        int64         // Sequence bump increment (0 = use package default)
+	sequenceBumpThreshold   int64         // How close to upperBound before bumping (0 = use package default)
+	watermarkSyncInterval   time.Duration // Watermark sync interval (0 = use package default)
+	stuckWatermarkThreshold int64         // Stuck watermark pending heap threshold (0 = use package default)
+	stuckWatermarkTimeout   time.Duration // Stuck watermark timeout (0 = use package default)
+
+	// Configurable cache parameters (set from Server.opts before Open, threaded to CacheManager)
+	cacheMaxDiskUsage int64 // Maximum disk space for the on-disk cache (0 = use package default)
+	cacheShardCount   int   // Number of shards in the in-memory cache (0 = use package default)
+
+	// Configurable sequencer parameters (set from Server.opts before Open, threaded to SequenceManager)
+	sequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (0 = use package default)
 }
 
 // WatchIndexWrite represents a watch index entry to be written asynchronously.
@@ -210,7 +228,7 @@ func NewStore(be backend.Backend, namespace string, cacheDir string, cacheMemory
 	hostname, _ := os.Hostname()
 	instanceID := fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), time.Now().UnixNano())
 
-	sequenceManager, err := NewSequenceManager(be)
+	sequenceManager, err := NewSequenceManager(be, 0) // sequencerBatchSize set later via Store config
 	if err != nil {
 		panic(fmt.Sprintf("failed to create sequence manager: %v", err))
 	}
@@ -220,8 +238,8 @@ func NewStore(be backend.Backend, namespace string, cacheDir string, cacheMemory
 		namespace:       namespace,
 		instanceID:      instanceID,
 		sequenceManager: sequenceManager,
-		cacheManager:    NewCacheManager(cacheDir, cacheMemorySize, cacheSegmentSize),
-		watchIndexCh:    make(chan []WatchIndexWrite, watchIndexChannelBufferSize), // Large buffer for async watch writes
+		cacheManager:    NewCacheManager(cacheDir, cacheMemorySize, cacheSegmentSize, 0, 0), // cache params set later via Store config
+		watchIndexCh:    make(chan []WatchIndexWrite, watchIndexChannelBufferSize),          // Large buffer for async watch writes
 	}
 
 	// Create watch registry with cluster coordination
@@ -354,6 +372,19 @@ func (s *Store) Open(ctx context.Context) error {
 	ctx, cancelFn := context.WithCancel(ctx)
 	s.cancelFn = cancelFn
 
+	// Propagate configurable parameters to sub-components before they are used.
+	// These values are set on the Store struct from Server.opts in NewServer()
+	// after NewStore() returns, so we push them here in Open() before first use.
+	if s.cacheMaxDiskUsage > 0 {
+		s.cacheManager.maxDiskUsage = s.cacheMaxDiskUsage
+	}
+	if s.cacheShardCount > 0 {
+		s.cacheManager.shardCount = s.cacheShardCount
+	}
+	if s.sequencerBatchSize > 0 {
+		s.sequenceManager.sequencerBatchSize = s.sequencerBatchSize
+	}
+
 	// Initialize RevisionSequencer for postgres backends
 	// Uses in-memory block allocation and range tracking for high performance.
 	// Only allocates blocks from DB, all range state is tracked in memory.
@@ -375,6 +406,24 @@ func (s *Store) Open(ctx context.Context) error {
 
 		revisionSequencerStart := time.Now()
 		s.revisionSequencer = NewRevisionSequencer(pgBackend.GetPool(), s.instanceID)
+
+		// Override sequencer defaults from Store config fields (set from Server.opts)
+		if s.sequenceBumpSize > 0 {
+			s.revisionSequencer.bumpSize = s.sequenceBumpSize
+		}
+		if s.sequenceBumpThreshold > 0 {
+			s.revisionSequencer.bumpThreshold = s.sequenceBumpThreshold
+		}
+		if s.watermarkSyncInterval > 0 {
+			s.revisionSequencer.watermarkSyncInterval = s.watermarkSyncInterval
+		}
+		if s.stuckWatermarkThreshold > 0 {
+			s.revisionSequencer.stuckWatermarkThreshold = s.stuckWatermarkThreshold
+		}
+		if s.stuckWatermarkTimeout > 0 {
+			s.revisionSequencer.stuckWatermarkTimeout = s.stuckWatermarkTimeout
+		}
+
 		if err := s.revisionSequencer.Initialize(ctx); err != nil {
 			return fmt.Errorf("failed to initialize revision sequencer: %w", err)
 		}

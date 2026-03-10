@@ -8,7 +8,7 @@ import (
 func TestNewSequenceManager(t *testing.T) {
 	t.Parallel()
 
-	sm, err := NewSequenceManager(nil)
+	sm, err := NewSequenceManager(nil, 0)
 	if err != nil {
 		t.Fatalf("NewSequenceManager() error = %v", err)
 	}
@@ -28,7 +28,7 @@ func TestNewSequenceManager(t *testing.T) {
 func TestSequenceManager_NextSequence(t *testing.T) {
 	t.Parallel()
 
-	sm, err := NewSequenceManager(nil)
+	sm, err := NewSequenceManager(nil, 0)
 	if err != nil {
 		t.Fatalf("NewSequenceManager() error = %v", err)
 	}
@@ -50,7 +50,7 @@ func TestSequenceManager_NextSequence(t *testing.T) {
 func TestSequenceManager_NextSequence_Monotonic(t *testing.T) {
 	t.Parallel()
 
-	sm, err := NewSequenceManager(nil)
+	sm, err := NewSequenceManager(nil, 0)
 	if err != nil {
 		t.Fatalf("NewSequenceManager() error = %v", err)
 	}
@@ -72,7 +72,7 @@ func TestSequenceManager_NextSequence_Monotonic(t *testing.T) {
 func TestSequenceManager_NextSequence_Concurrent(t *testing.T) {
 	t.Parallel()
 
-	sm, err := NewSequenceManager(nil)
+	sm, err := NewSequenceManager(nil, 0)
 	if err != nil {
 		t.Fatalf("NewSequenceManager() error = %v", err)
 	}
@@ -119,7 +119,7 @@ func TestSequenceManager_NextSequence_Concurrent(t *testing.T) {
 func TestSequenceManager_Close(t *testing.T) {
 	t.Parallel()
 
-	sm, err := NewSequenceManager(nil)
+	sm, err := NewSequenceManager(nil, 0)
 	if err != nil {
 		t.Fatalf("NewSequenceManager() error = %v", err)
 	}
@@ -140,7 +140,7 @@ func TestSequenceManager_Close(t *testing.T) {
 func TestSequenceManager_GetCurrentSequence_NilBackend(t *testing.T) {
 	t.Parallel()
 
-	sm, err := NewSequenceManager(nil)
+	sm, err := NewSequenceManager(nil, 0)
 	if err != nil {
 		t.Fatalf("NewSequenceManager() error = %v", err)
 	}

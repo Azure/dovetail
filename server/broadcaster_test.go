@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"errors"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1791,11 +1790,7 @@ func TestWatcherLoop_WatcherCancelled(t *testing.T) {
 // ============================================================
 
 func TestSendPeriodicProgress(t *testing.T) {
-	// NOTE: Not parallel because it modifies env var
-	// Set a very short progress interval for testing
-	oldVal := os.Getenv("DOVETAIL_PROGRESS_INTERVAL")
-	os.Setenv("DOVETAIL_PROGRESS_INTERVAL", "50ms")
-	defer os.Setenv("DOVETAIL_PROGRESS_INTERVAL", oldVal)
+	t.Parallel()
 
 	store := &mockBroadcasterStorer{
 		revisionFn:     func() int64 { return 100 },
@@ -1806,6 +1801,7 @@ func TestSendPeriodicProgress(t *testing.T) {
 	}
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.progressInterval = 50 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1838,17 +1834,13 @@ func TestSendPeriodicProgress(t *testing.T) {
 func TestSendPeriodicProgress_NoWatchers(t *testing.T) {
 	t.Parallel()
 
-	// Set a very short progress interval for testing
-	oldVal := os.Getenv("DOVETAIL_PROGRESS_INTERVAL")
-	os.Setenv("DOVETAIL_PROGRESS_INTERVAL", "50ms")
-	defer os.Setenv("DOVETAIL_PROGRESS_INTERVAL", oldVal)
-
 	store := &mockBroadcasterStorer{
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 	}
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.progressInterval = 50 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -1867,11 +1859,6 @@ func TestSendPeriodicProgress_NoWatchers(t *testing.T) {
 func TestSendPeriodicProgress_ProgressNotifyDisabled(t *testing.T) {
 	t.Parallel()
 
-	// Set a very short progress interval for testing
-	oldVal := os.Getenv("DOVETAIL_PROGRESS_INTERVAL")
-	os.Setenv("DOVETAIL_PROGRESS_INTERVAL", "50ms")
-	defer os.Setenv("DOVETAIL_PROGRESS_INTERVAL", oldVal)
-
 	store := &mockBroadcasterStorer{
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
@@ -1881,6 +1868,7 @@ func TestSendPeriodicProgress_ProgressNotifyDisabled(t *testing.T) {
 	}
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.progressInterval = 50 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1904,12 +1892,8 @@ func TestSendPeriodicProgress_ProgressNotifyDisabled(t *testing.T) {
 	}
 }
 
-func TestSendPeriodicProgress_EnvInterval(t *testing.T) {
-	// NOTE: Not parallel because it modifies env var
-	// Test with valid env interval
-	oldVal := os.Getenv("DOVETAIL_PROGRESS_INTERVAL")
-	os.Setenv("DOVETAIL_PROGRESS_INTERVAL", "25ms")
-	defer os.Setenv("DOVETAIL_PROGRESS_INTERVAL", oldVal)
+func TestSendPeriodicProgress_CustomInterval(t *testing.T) {
+	t.Parallel()
 
 	store := &mockBroadcasterStorer{
 		revisionFn:     func() int64 { return 100 },
@@ -1920,6 +1904,7 @@ func TestSendPeriodicProgress_EnvInterval(t *testing.T) {
 	}
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.progressInterval = 25 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1943,12 +1928,8 @@ func TestSendPeriodicProgress_EnvInterval(t *testing.T) {
 	}
 }
 
-func TestSendPeriodicProgress_InvalidEnvInterval(t *testing.T) {
-	// NOTE: Not parallel because it modifies env var
-	// Test with invalid env interval - should use default
-	oldVal := os.Getenv("DOVETAIL_PROGRESS_INTERVAL")
-	os.Setenv("DOVETAIL_PROGRESS_INTERVAL", "invalid")
-	defer os.Setenv("DOVETAIL_PROGRESS_INTERVAL", oldVal)
+func TestSendPeriodicProgress_ZeroIntervalUsesDefault(t *testing.T) {
+	t.Parallel()
 
 	store := &mockBroadcasterStorer{
 		revisionFn:     func() int64 { return 100 },
@@ -1956,10 +1937,12 @@ func TestSendPeriodicProgress_InvalidEnvInterval(t *testing.T) {
 	}
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	// Set zero interval - should use default and not panic
+	b.progressInterval = 0
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// Should not panic with invalid interval
+	// Should not panic with zero interval
 	err := b.Open(ctx)
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)
@@ -2932,11 +2915,7 @@ func TestWatcherLoop_HistoricalThenLive(t *testing.T) {
 }
 
 func TestSendPeriodicProgress_ChannelFull(t *testing.T) {
-	// NOTE: Not parallel because it modifies env var
-	// Set a very short progress interval for testing
-	oldVal := os.Getenv("DOVETAIL_PROGRESS_INTERVAL")
-	os.Setenv("DOVETAIL_PROGRESS_INTERVAL", "25ms")
-	defer os.Setenv("DOVETAIL_PROGRESS_INTERVAL", oldVal)
+	t.Parallel()
 
 	store := &mockBroadcasterStorer{
 		revisionFn:     func() int64 { return 100 },
@@ -2947,6 +2926,7 @@ func TestSendPeriodicProgress_ChannelFull(t *testing.T) {
 	}
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.progressInterval = 25 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -3260,10 +3240,7 @@ func TestWatcherLoop_DrainNotifications(t *testing.T) {
 }
 
 func TestSendPeriodicProgress_ContextCancelledInLoop(t *testing.T) {
-	// NOTE: Not parallel because it modifies env var
-	oldVal := os.Getenv("DOVETAIL_PROGRESS_INTERVAL")
-	os.Setenv("DOVETAIL_PROGRESS_INTERVAL", "25ms")
-	defer os.Setenv("DOVETAIL_PROGRESS_INTERVAL", oldVal)
+	t.Parallel()
 
 	store := &mockBroadcasterStorer{
 		revisionFn:     func() int64 { return 100 },
@@ -3274,6 +3251,7 @@ func TestSendPeriodicProgress_ContextCancelledInLoop(t *testing.T) {
 	}
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.progressInterval = 25 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
 

@@ -49,6 +49,99 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&adminEnabled, "admin-ui", true, "")
 	cmd.Flags().StringVar(&adminMetricsDir, "admin-metrics-dir", "/tmp/dovetail-admin-metrics", "")
 	cmd.Flags().Int64Var(&adminMetricsMaxDisk, "admin-metrics-max-disk", 64*1024*1024, "")
+	cmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "")
+	cmd.Flags().IntVar(&readWorkers, "read-workers", 4, "")
+	cmd.Flags().IntVar(&rangeMuxWorkers, "range-mux-workers", 4, "")
+	cmd.Flags().StringVar(&progressInterval, "progress-interval", "5s", "")
+	cmd.Flags().StringVar(&syncCommit, "sync-commit", "", "")
+	cmd.PersistentFlags().StringVar(&logLevel, "log-level", "INFO", "")
+
+	// gRPC server tuning (C1)
+	cmd.Flags().StringVar(&slowOperationThresholdFlag, "slow-operation-threshold", "250ms", "")
+	cmd.Flags().Int32Var(&grpcInitialWindowSize, "grpc-initial-window-size", 64*1024, "")
+	cmd.Flags().Int32Var(&grpcInitialConnWindowSize, "grpc-initial-conn-window-size", 512*1024, "")
+	cmd.Flags().Uint32Var(&grpcStreamWorkers, "grpc-stream-workers", 64, "")
+	cmd.Flags().StringVar(&grpcKeepaliveMaxIdle, "grpc-keepalive-max-idle", "15m", "")
+	cmd.Flags().StringVar(&grpcKeepaliveMaxAge, "grpc-keepalive-max-age", "30m", "")
+	cmd.Flags().StringVar(&grpcKeepaliveMaxAgeGrace, "grpc-keepalive-max-age-grace", "5m", "")
+	cmd.Flags().StringVar(&grpcKeepaliveTime, "grpc-keepalive-time", "5s", "")
+	cmd.Flags().StringVar(&grpcKeepaliveTimeout, "grpc-keepalive-timeout", "1s", "")
+	cmd.Flags().StringVar(&grpcKeepaliveEnforcementMinTime, "grpc-keepalive-enforcement-min-time", "5s", "")
+
+	// Command queue tuning (C2)
+	cmd.Flags().IntVar(&writeMaxRetries, "write-max-retries", 10, "")
+	cmd.Flags().IntVar(&writeMaxInflightBatches, "write-max-inflight-batches", 5, "")
+	cmd.Flags().StringVar(&writeBatchTimeout, "write-batch-timeout", "30s", "")
+	cmd.Flags().IntVar(&cacheChannelBufferSize, "cache-channel-buffer-size", 10000, "")
+
+	// Watch system tuning (C3)
+	cmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", 10*1024, "")
+	cmd.Flags().StringVar(&watcherPollInterval, "watcher-poll-interval", "100ms", "")
+	cmd.Flags().StringVar(&watcherHistoricalTimeout, "watcher-historical-timeout", "5s", "")
+	cmd.Flags().StringVar(&watchFlushInterval, "watch-flush-interval", "250ms", "")
+	cmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "")
+
+	// Watch registry tuning (C4)
+	cmd.Flags().StringVar(&registryHeartbeatInterval, "registry-heartbeat-interval", "10s", "")
+	cmd.Flags().StringVar(&registryCleanupInterval, "registry-cleanup-interval", "30s", "")
+	cmd.Flags().StringVar(&registryTTL, "registry-ttl", "1h", "")
+
+	// Revision sequencer tuning (C5)
+	cmd.Flags().Int64Var(&sequenceBumpSize, "sequence-bump-size", 100000, "")
+	cmd.Flags().Int64Var(&sequenceBumpThreshold, "sequence-bump-threshold", 50000, "")
+	cmd.Flags().StringVar(&watermarkSyncInterval, "watermark-sync-interval", "100ms", "")
+	cmd.Flags().Int64Var(&stuckWatermarkThreshold, "stuck-watermark-threshold", 100, "")
+	cmd.Flags().StringVar(&stuckWatermarkTimeout, "stuck-watermark-timeout", "5s", "")
+
+	// Compaction tuning (C6)
+	cmd.Flags().StringVar(&compactionInterval, "compaction-interval", "3s", "")
+	cmd.Flags().Int64Var(&compactionGap, "compaction-gap", 100000, "")
+
+	// Lease management (C7)
+	cmd.Flags().Int64Var(&maxLeaseTTL, "max-lease-ttl", 9000000000, "")
+	cmd.Flags().IntVar(&maxExpiredLeasesPerCycle, "max-expired-leases-per-cycle", 1000, "")
+
+	// RPC timeouts (C8)
+	cmd.Flags().StringVar(&putTimeout, "put-timeout", "10s", "")
+	cmd.Flags().StringVar(&txnTimeout, "txn-timeout", "10s", "")
+
+	// Profiling and logging (C16/C17)
+	cmd.Flags().IntVar(&profileRate, "profile-rate", defaultProfileRate, "")
+	cmd.Flags().IntVar(&slowRequestLogRate, "slow-request-log-rate", 100, "")
+
+	// Connection pool lifetime/health (C9)
+	cmd.Flags().StringVar(&poolMaxConnLifetime, "pool-max-conn-lifetime", "30m", "")
+	cmd.Flags().StringVar(&poolMaxConnLifetimeJitter, "pool-max-conn-lifetime-jitter", "5m", "")
+	cmd.Flags().StringVar(&poolMaxConnIdleTime, "pool-max-conn-idle-time", "10m", "")
+	cmd.Flags().StringVar(&poolHealthCheckPeriod, "pool-health-check-period", "30s", "")
+	cmd.Flags().IntVar(&writePoolStatementCache, "write-pool-statement-cache", 256, "")
+	cmd.Flags().IntVar(&readPoolStatementCache, "read-pool-statement-cache", 512, "")
+
+	// Range multiplexer tuning (C10)
+	cmd.Flags().IntVar(&rangeMuxBatchSize, "range-mux-batch-size", 500, "")
+	cmd.Flags().StringVar(&rangeMuxBatchWait, "range-mux-batch-wait", "2ms", "")
+	cmd.Flags().IntVar(&rangeMuxInputBuffer, "range-mux-input-buffer", 1000, "")
+
+	// Key lookup batcher tuning (C11)
+	cmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 4, "")
+	cmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 100, "")
+	cmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "1ms", "")
+	cmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 5000, "")
+
+	// Sequencer tuning (C12)
+	cmd.Flags().Uint64Var(&sequencerBatchSize, "sequencer-batch-size", 1000, "")
+
+	// Cache tuning (C13)
+	cmd.Flags().Int64Var(&cacheMaxDiskUsage, "cache-max-disk-usage", 10737418240, "")
+	cmd.Flags().IntVar(&cacheShardCount, "cache-shard-count", 128, "")
+
+	// Maintenance tuning (C14)
+	cmd.Flags().Int64Var(&dbSizeQuota, "db-size-quota", 8589934592, "")
+	cmd.Flags().IntVar(&snapshotChunkSize, "snapshot-chunk-size", 65536, "")
+
+	// Partition tuning (C15)
+	cmd.Flags().Int64Var(&partitionSize, "partition-size", 1000000, "")
+	cmd.Flags().Int64Var(&partitionHeadroom, "partition-headroom", 10000000, "")
 
 	return cmd
 }
@@ -86,6 +179,83 @@ func resetFlags() {
 	adminEnabled = false
 	adminMetricsDir = ""
 	adminMetricsMaxDisk = 0
+	writeExecutors = 0
+	readWorkers = 0
+	rangeMuxWorkers = 0
+	progressInterval = ""
+	syncCommit = ""
+	logLevel = ""
+	// gRPC server tuning (C1)
+	slowOperationThresholdFlag = ""
+	grpcInitialWindowSize = 0
+	grpcInitialConnWindowSize = 0
+	grpcStreamWorkers = 0
+	grpcKeepaliveMaxIdle = ""
+	grpcKeepaliveMaxAge = ""
+	grpcKeepaliveMaxAgeGrace = ""
+	grpcKeepaliveTime = ""
+	grpcKeepaliveTimeout = ""
+	grpcKeepaliveEnforcementMinTime = ""
+	// Command queue tuning (C2)
+	writeMaxRetries = 0
+	writeMaxInflightBatches = 0
+	writeBatchTimeout = ""
+	cacheChannelBufferSize = 0
+	// Watch system tuning (C3)
+	watcherEventBufferSize = 0
+	watcherPollInterval = ""
+	watcherHistoricalTimeout = ""
+	watchFlushInterval = ""
+	maxWatchBatchSize = 0
+	// Watch registry tuning (C4)
+	registryHeartbeatInterval = ""
+	registryCleanupInterval = ""
+	registryTTL = ""
+	// Revision sequencer tuning (C5)
+	sequenceBumpSize = 0
+	sequenceBumpThreshold = 0
+	watermarkSyncInterval = ""
+	stuckWatermarkThreshold = 0
+	stuckWatermarkTimeout = ""
+	// Compaction tuning (C6)
+	compactionInterval = ""
+	compactionGap = 0
+	// Lease management (C7)
+	maxLeaseTTL = 0
+	maxExpiredLeasesPerCycle = 0
+	// RPC timeouts (C8)
+	putTimeout = ""
+	txnTimeout = ""
+	// Profiling and logging (C16/C17)
+	profileRate = 0
+	slowRequestLogRate = 0
+	// Connection pool lifetime/health (C9)
+	poolMaxConnLifetime = ""
+	poolMaxConnLifetimeJitter = ""
+	poolMaxConnIdleTime = ""
+	poolHealthCheckPeriod = ""
+	writePoolStatementCache = 0
+	readPoolStatementCache = 0
+	// Range multiplexer tuning (C10)
+	rangeMuxBatchSize = 0
+	rangeMuxBatchWait = ""
+	rangeMuxInputBuffer = 0
+	// Key lookup batcher tuning (C11)
+	keyLookupWorkers = 0
+	keyLookupBatchSize = 0
+	keyLookupBatchWait = ""
+	keyLookupInputBuffer = 0
+	// Sequencer tuning (C12)
+	sequencerBatchSize = 0
+	// Cache tuning (C13)
+	cacheMaxDiskUsage = 0
+	cacheShardCount = 0
+	// Maintenance tuning (C14)
+	dbSizeQuota = 0
+	snapshotChunkSize = 0
+	// Partition tuning (C15)
+	partitionSize = 0
+	partitionHeadroom = 0
 }
 
 // Note: Tests that use t.Setenv cannot use t.Parallel() — this is a Go testing

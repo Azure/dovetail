@@ -270,9 +270,9 @@ func (b *Backend) EnsurePartitionCoverage(ctx context.Context, targetRevision in
 			gapStart := expectedMin
 			gapEnd := covered[i].min - 1
 			// Calculate partition numbers for logging
-			gapStartPartNum := int((gapStart - 1) / PartitionSize)
-			gapEndPartNum := int((gapEnd - 1) / PartitionSize)
-			currentPartNum := int((currentRevision - 1) / PartitionSize)
+			gapStartPartNum := int((gapStart - 1) / b.partitionSize)
+			gapEndPartNum := int((gapEnd - 1) / b.partitionSize)
+			currentPartNum := int((currentRevision - 1) / b.partitionSize)
 
 			// Only log if gap includes current or future partitions - historical gaps are expected
 			// and unfillable since revisions have moved past them
@@ -290,12 +290,12 @@ func (b *Backend) EnsurePartitionCoverage(ctx context.Context, targetRevision in
 	var toCreate []partitionSpec
 
 	// Only check forward coverage from currentRevision to targetRevision
-	startPartNum := int((currentRevision - 1) / PartitionSize)
-	endPartNum := int((targetRevision - 1) / PartitionSize)
+	startPartNum := int((currentRevision - 1) / b.partitionSize)
+	endPartNum := int((targetRevision - 1) / b.partitionSize)
 
 	for partNum := startPartNum; partNum <= endPartNum; partNum++ {
-		minNeeded := int64(partNum)*PartitionSize + 1
-		maxNeeded := int64(partNum+1) * PartitionSize
+		minNeeded := int64(partNum)*b.partitionSize + 1
+		maxNeeded := int64(partNum+1) * b.partitionSize
 
 		// Check if exact partition boundaries exist (not just any covering range)
 		// This prevents the bug where a partition with misaligned boundaries

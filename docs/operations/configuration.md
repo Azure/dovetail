@@ -2,7 +2,7 @@
 
 This document provides a complete reference for Dovetail configuration options.
 
-Every CLI flag can also be set via a `DOVETAIL_*` environment variable. Precedence:
+Every CLI flag has a corresponding `DOVETAIL_*` environment variable. Precedence:
 **explicit CLI flag > environment variable > compiled default**.
 
 When running as a systemd service, all configuration is typically done through
@@ -27,6 +27,7 @@ When running as a systemd service, all configuration is typically done through
 |------|---------------------|---------|-------------|
 | `--port` | `DOVETAIL_PORT` | `3379` | Port for gRPC/HTTP server |
 | `--pprof-port` | `DOVETAIL_PPROF_PORT` | `6060` | Port for pprof server (localhost only). Set empty to disable. |
+| `--pprof-address` | `DOVETAIL_PPROF_ADDRESS` | `localhost` | Address for pprof/admin server to bind to |
 
 ### Backend Flags
 
@@ -51,6 +52,14 @@ When running as a systemd service, all configuration is typically done through
 | `--cache-memory-size` | `DOVETAIL_CACHE_MEMORY_SIZE` | `0` | Maximum memory for cache in bytes (0 = unlimited) |
 | `--cache-segment-size` | `DOVETAIL_CACHE_SEGMENT_SIZE` | `67108864` | Cache segment size in bytes (64 MB) |
 
+### Admin Dashboard Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--admin-ui` | `DOVETAIL_ADMIN_UI` | `true` | Enable the embedded admin dashboard on the pprof port |
+| `--admin-metrics-dir` | `DOVETAIL_ADMIN_METRICS_DIR` | `/tmp/dovetail-admin-metrics` | Directory for admin metrics storage |
+| `--admin-metrics-max-disk` | `DOVETAIL_ADMIN_METRICS_MAX_DISK` | `67108864` | Maximum disk usage for admin metrics store in bytes (64 MB) |
+
 ### Request Limit Flags
 
 | Flag | Environment Variable | Default | Description |
@@ -64,7 +73,7 @@ When running as a systemd service, all configuration is typically done through
 |------|---------------------|---------|-------------|
 | `--write-pool-max-conns` | `DOVETAIL_WRITE_POOL_MAX_CONNS` | `30` | Maximum connections in write pool |
 | `--write-pool-min-conns` | `DOVETAIL_WRITE_POOL_MIN_CONNS` | `10` | Minimum connections in write pool |
-| `--read-pool-max-conns` | `DOVETAIL_READ_POOL_MAX_CONNS` | `30` | Maximum connections in read pool |
+| `--read-pool-max-conns` | `DOVETAIL_READ_POOL_MAX_CONNS` | `50` | Maximum connections in read pool |
 | `--read-pool-min-conns` | `DOVETAIL_READ_POOL_MIN_CONNS` | `10` | Minimum connections in read pool |
 
 ### Batching Flags
@@ -89,33 +98,186 @@ When running as a systemd service, all configuration is typically done through
 | Flag | Environment Variable | Default | Description |
 |------|---------------------|---------|-------------|
 | `--json-logs` | `DOVETAIL_JSON_LOGS` | `false` | Output logs as JSON instead of human-readable format |
+| `--log-level` | `DOVETAIL_LOG_LEVEL` | `INFO` | Log level: DEBUG, INFO, WARN, ERROR |
 
-## Environment-Only Variables
+### Worker Tuning Flags
 
-These variables are read directly by internal packages and have no corresponding
-CLI flags. They are documented in `/etc/default/dovetail`.
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--write-executors` | `DOVETAIL_WRITE_EXECUTORS` | `4` | Number of parallel write executors |
+| `--read-workers` | `DOVETAIL_READ_WORKERS` | `4` | Number of read batcher worker goroutines |
+| `--range-mux-workers` | `DOVETAIL_RANGE_MULTIPLEXER_WORKERS` | `4` | Number of range query multiplexer workers |
+| `--progress-interval` | `DOVETAIL_PROGRESS_INTERVAL` | `5s` | Interval for watch progress notifications |
+| `--sync-commit` | `DOVETAIL_SYNC_COMMIT` | _(unset)_ | PostgreSQL `synchronous_commit` setting: `on`, `off`, or `local` |
 
-### Performance Tuning
+### gRPC Server Tuning Flags
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `DOVETAIL_WRITE_EXECUTORS` | `8` | Number of parallel write executors |
-| `DOVETAIL_READ_WORKERS` | `4` | Number of read batch workers |
-| `DOVETAIL_RANGE_MULTIPLEXER_WORKERS` | `4` | Workers for range query multiplexer |
-| `DOVETAIL_PROGRESS_INTERVAL` | `5s` | Interval for watch progress notifications |
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--slow-operation-threshold` | `DOVETAIL_SLOW_OPERATION_THRESHOLD` | `250ms` | Threshold for logging slow gRPC operations |
+| `--grpc-initial-window-size` | `DOVETAIL_GRPC_INITIAL_WINDOW_SIZE` | `65536` | Per-stream gRPC flow control window size in bytes (64 KB) |
+| `--grpc-initial-conn-window-size` | `DOVETAIL_GRPC_INITIAL_CONN_WINDOW_SIZE` | `524288` | Per-connection gRPC flow control window size in bytes (512 KB) |
+| `--grpc-stream-workers` | `DOVETAIL_GRPC_STREAM_WORKERS` | `64` | Number of goroutines for processing gRPC streams |
+| `--grpc-keepalive-max-idle` | `DOVETAIL_GRPC_KEEPALIVE_MAX_IDLE` | `15m` | Max idle time before gRPC server sends GoAway |
+| `--grpc-keepalive-max-age` | `DOVETAIL_GRPC_KEEPALIVE_MAX_AGE` | `30m` | Max connection age before forced close |
+| `--grpc-keepalive-max-age-grace` | `DOVETAIL_GRPC_KEEPALIVE_MAX_AGE_GRACE` | `5m` | Grace period for in-flight RPCs after max age |
+| `--grpc-keepalive-time` | `DOVETAIL_GRPC_KEEPALIVE_TIME` | `5s` | Interval between server keepalive pings |
+| `--grpc-keepalive-timeout` | `DOVETAIL_GRPC_KEEPALIVE_TIMEOUT` | `1s` | Timeout waiting for keepalive ping ack |
+| `--grpc-keepalive-enforcement-min-time` | `DOVETAIL_GRPC_KEEPALIVE_ENFORCEMENT_MIN_TIME` | `5s` | Minimum interval between client pings |
 
-### PostgreSQL Tuning
+### Command Queue Tuning Flags
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `DOVETAIL_SYNC_COMMIT` | _(unset — PostgreSQL default)_ | PostgreSQL `synchronous_commit` setting: `on`, `off`, or `local` |
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--write-max-retries` | `DOVETAIL_WRITE_MAX_RETRIES` | `10` | Max retries for write conflicts |
+| `--write-max-inflight-batches` | `DOVETAIL_WRITE_MAX_INFLIGHT_BATCHES` | `5` | Max concurrent in-flight batches per executor |
+| `--write-batch-timeout` | `DOVETAIL_WRITE_BATCH_TIMEOUT` | `30s` | Context timeout for executing a single batch group |
+| `--cache-channel-buffer-size` | `DOVETAIL_CACHE_CHANNEL_BUFFER_SIZE` | `10000` | Capacity of the async cache write channel |
 
-### Logging
+### Watch System Tuning Flags
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `DOVETAIL_LOG_LEVEL` | `INFO` | Logging level (DEBUG, INFO, WARN, ERROR). Takes precedence over `LOG_LEVEL`. |
-| `LOG_LEVEL` | `INFO` | Logging level (legacy; use `DOVETAIL_LOG_LEVEL` for new deployments) |
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--watcher-event-buffer-size` | `DOVETAIL_WATCHER_EVENT_BUFFER_SIZE` | `10240` | Capacity of each watcher's event channel |
+| `--watcher-poll-interval` | `DOVETAIL_WATCHER_POLL_INTERVAL` | `100ms` | How often a watcher polls for new events |
+| `--watcher-historical-timeout` | `DOVETAIL_WATCHER_HISTORICAL_TIMEOUT` | `5s` | Timeout for historical event snapshot acquisition |
+| `--watch-flush-interval` | `DOVETAIL_WATCH_FLUSH_INTERVAL` | `250ms` | How often watch responses flush accumulated events |
+| `--max-watch-batch-size` | `DOVETAIL_MAX_WATCH_BATCH_SIZE` | `1000` | Maximum events per watch response message |
+
+### Watch Registry Tuning Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--registry-heartbeat-interval` | `DOVETAIL_REGISTRY_HEARTBEAT_INTERVAL` | `10s` | How often each instance heartbeats watch patterns |
+| `--registry-cleanup-interval` | `DOVETAIL_REGISTRY_CLEANUP_INTERVAL` | `30s` | How often the registry scans for stale patterns |
+| `--registry-ttl` | `DOVETAIL_REGISTRY_TTL` | `1h` | How long a pattern registration remains valid |
+
+### Revision Sequencer Tuning Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--sequence-bump-size` | `DOVETAIL_SEQUENCE_BUMP_SIZE` | `100000` | How much to increment the sequence when bumping |
+| `--sequence-bump-threshold` | `DOVETAIL_SEQUENCE_BUMP_THRESHOLD` | `50000` | How close to upperBound before triggering a bump |
+| `--watermark-sync-interval` | `DOVETAIL_WATERMARK_SYNC_INTERVAL` | `100ms` | How often the watermark is synced to the database |
+| `--stuck-watermark-threshold` | `DOVETAIL_STUCK_WATERMARK_THRESHOLD` | `100` | Pending heap size above which we check for stuck watermark |
+| `--stuck-watermark-timeout` | `DOVETAIL_STUCK_WATERMARK_TIMEOUT` | `5s` | How long the watermark must be stuck before recovery |
+
+### Compaction Tuning Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--compaction-interval` | `DOVETAIL_COMPACTION_INTERVAL` | `3s` | How often the background compaction worker runs |
+| `--compaction-gap` | `DOVETAIL_COMPACTION_GAP` | `100000` | Revisions behind current at which compacted revision is auto-advanced |
+
+### Lease Management Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--max-lease-ttl` | `DOVETAIL_MAX_LEASE_TTL` | `9000000000` | Maximum lease TTL in seconds |
+| `--max-expired-leases-per-cycle` | `DOVETAIL_MAX_EXPIRED_LEASES_PER_CYCLE` | `1000` | Max expired leases processed per expiry cycle |
+
+### RPC Timeout Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--put-timeout` | `DOVETAIL_PUT_TIMEOUT` | `10s` | Context timeout for Put RPC |
+| `--txn-timeout` | `DOVETAIL_TXN_TIMEOUT` | `10s` | Context timeout for Txn RPC |
+
+### Profiling & Logging Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--profile-rate` | `DOVETAIL_PROFILE_RATE` | `100` | Sampling rate for block/mutex/CPU profiling |
+| `--slow-request-log-rate` | `DOVETAIL_SLOW_REQUEST_LOG_RATE` | `100` | Log every Nth slow request to reduce log volume |
+
+### Connection Pool Lifetime & Health Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--pool-max-conn-lifetime` | `DOVETAIL_POOL_MAX_CONN_LIFETIME` | `30m` | Max lifetime of a connection before replacement |
+| `--pool-max-conn-lifetime-jitter` | `DOVETAIL_POOL_MAX_CONN_LIFETIME_JITTER` | `5m` | Randomness added to conn lifetimes to prevent thundering herd |
+| `--pool-max-conn-idle-time` | `DOVETAIL_POOL_MAX_CONN_IDLE_TIME` | `10m` | Max idle time before a connection is closed |
+| `--pool-health-check-period` | `DOVETAIL_POOL_HEALTH_CHECK_PERIOD` | `30s` | Interval between health checks on idle connections |
+| `--write-pool-statement-cache` | `DOVETAIL_WRITE_POOL_STATEMENT_CACHE` | `256` | Prepared statements cached per write connection |
+| `--read-pool-statement-cache` | `DOVETAIL_READ_POOL_STATEMENT_CACHE` | `512` | Prepared statements cached per read connection |
+
+### Range Multiplexer Tuning Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--range-mux-batch-size` | `DOVETAIL_RANGE_MUX_BATCH_SIZE` | `500` | Max queries per range multiplexer batch before flush |
+| `--range-mux-batch-wait` | `DOVETAIL_RANGE_MUX_BATCH_WAIT` | `2ms` | Max time to wait before flushing range multiplexer batch |
+| `--range-mux-input-buffer` | `DOVETAIL_RANGE_MUX_INPUT_BUFFER` | `1000` | Input channel buffer size per range multiplexer worker |
+
+### Key Lookup Batcher Tuning Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--key-lookup-workers` | `DOVETAIL_KEY_LOOKUP_WORKERS` | `4` | Number of dedicated key lookup workers |
+| `--key-lookup-batch-size` | `DOVETAIL_KEY_LOOKUP_BATCH_SIZE` | `100` | Max keys per key lookup batch before flush |
+| `--key-lookup-batch-wait` | `DOVETAIL_KEY_LOOKUP_BATCH_WAIT` | `1ms` | Max time to wait before flushing key lookup batch |
+| `--key-lookup-input-buffer` | `DOVETAIL_KEY_LOOKUP_INPUT_BUFFER` | `5000` | Input channel buffer size per key lookup worker |
+
+### Sequencer Tuning Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--sequencer-batch-size` | `DOVETAIL_SEQUENCER_BATCH_SIZE` | `1000` | Sequence IDs allocated per batch from PostgreSQL |
+
+### Cache Tuning Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--cache-max-disk-usage` | `DOVETAIL_CACHE_MAX_DISK_USAGE` | `10737418240` | Maximum disk space for on-disk cache in bytes (10 GB) |
+| `--cache-shard-count` | `DOVETAIL_CACHE_SHARD_COUNT` | `128` | Number of shards in in-memory cache (must be power of 2) |
+
+### Maintenance Tuning Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--db-size-quota` | `DOVETAIL_DB_SIZE_QUOTA` | `8589934592` | Database size quota reported in Status RPC in bytes (8 GB) |
+| `--snapshot-chunk-size` | `DOVETAIL_SNAPSHOT_CHUNK_SIZE` | `65536` | Size of each chunk when streaming snapshots in bytes (64 KB) |
+
+### Partition Tuning Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--partition-size` | `DOVETAIL_PARTITION_SIZE` | `1000000` | Number of revisions per partition (minimum: 100000) |
+| `--partition-headroom` | `DOVETAIL_PARTITION_HEADROOM` | `10000000` | Target buffer of revisions ahead of current position |
+
+## Configuration Validation
+
+### Cross-Field Validations
+
+Dovetail validates flag combinations at startup and rejects invalid configurations
+with clear error messages:
+
+| Constraint | Rule |
+|-----------|------|
+| Sequence bump | `--sequence-bump-threshold` must be less than `--sequence-bump-size` |
+| Watch registry | `--registry-ttl` must be greater than `--registry-heartbeat-interval` |
+| Partitions | `--partition-headroom` must be ≥ `--partition-size` |
+| Partition minimum | `--partition-size` must be ≥ 100,000 |
+| Cache shards | `--cache-shard-count` must be a power of 2 |
+| DSN exclusivity | `--postgres-dsn` and `--postgres-dsn-file` are mutually exclusive |
+
+### Namespace Validation
+
+Namespace must:
+- Not be empty
+- Contain only letters (a-z, A-Z), numbers (0-9), and hyphens (-)
+
+Invalid namespaces:
+- `my_namespace` (underscore not allowed)
+- `my.namespace` (dot not allowed)
+- `` (empty)
+
+### DSN Validation
+
+The PostgreSQL DSN is validated at startup. Common errors:
+- Missing host or database name
+- Invalid SSL mode
+- Certificate file not found
 
 ## PostgreSQL DSN Format
 
@@ -245,10 +407,10 @@ Control parallelism for write operations:
 
 ```bash
 # Serialize writes (debugging)
-export DOVETAIL_WRITE_EXECUTORS=1
+dovetail --write-executors=1 ...
 
 # High parallelism
-export DOVETAIL_WRITE_EXECUTORS=8
+dovetail --write-executors=8 ...
 ```
 
 ### Read Workers
@@ -257,10 +419,10 @@ Control parallelism for read batching:
 
 ```bash
 # Fewer workers (less memory)
-export DOVETAIL_READ_WORKERS=2
+dovetail --read-workers=2 ...
 
 # More workers (higher throughput)
-export DOVETAIL_READ_WORKERS=8
+dovetail --read-workers=8 ...
 ```
 
 ## Example Configurations
@@ -358,26 +520,6 @@ go tool pprof http://localhost:6060/debug/pprof/heap
 # Goroutine dump
 curl http://localhost:6060/debug/pprof/goroutine?debug=2
 ```
-
-## Configuration Validation
-
-### Namespace Validation
-
-Namespace must:
-- Not be empty
-- Contain only letters (a-z, A-Z), numbers (0-9), and hyphens (-)
-
-Invalid namespaces:
-- `my_namespace` (underscore not allowed)
-- `my.namespace` (dot not allowed)
-- `` (empty)
-
-### DSN Validation
-
-The PostgreSQL DSN is validated at startup. Common errors:
-- Missing host or database name
-- Invalid SSL mode
-- Certificate file not found
 
 ## Next Steps
 

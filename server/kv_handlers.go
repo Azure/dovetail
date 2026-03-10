@@ -21,7 +21,7 @@ const (
 
 func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) (resp *etcdserverpb.RangeResponse, err error) {
 	ctx = logger.WithRequestID(ctx, ulid.Make().String())
-	defer logRPC(ctx, "Range", "key", string(request.Key), "end", string(request.RangeEnd), "limit", request.Limit, "revision", request.Revision)(err)
+	defer s.logRPC(ctx, "Range", "key", string(request.Key), "end", string(request.RangeEnd), "limit", request.Limit, "revision", request.Revision)(err)
 
 	// Check if the requested revision has been compacted
 	if request.Revision != 0 && request.Revision < s.store.CompactedRevision() {
@@ -46,10 +46,14 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 }
 
 func (s *Server) Put(ctx context.Context, request *etcdserverpb.PutRequest) (resp *etcdserverpb.PutResponse, err error) {
-	ctx, cancel := context.WithTimeout(ctx, putTimeout)
+	timeout := putTimeout
+	if s.opts.PutTimeout > 0 {
+		timeout = s.opts.PutTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	defer logRPC(ctx, "Put", "key", string(request.Key), "prevKv", request.PrevKv, "lease", request.Lease)(err)
+	defer s.logRPC(ctx, "Put", "key", string(request.Key), "prevKv", request.PrevKv, "lease", request.Lease)(err)
 
 	// Validate request size (matches etcd --max-request-bytes behavior)
 	if s.opts.MaxRequestBytes > 0 {
@@ -193,7 +197,7 @@ func (s *Server) putWithLock(ctx context.Context, txn *Transaction, request *etc
 }
 
 func (s *Server) DeleteRange(ctx context.Context, request *etcdserverpb.DeleteRangeRequest) (resp *etcdserverpb.DeleteRangeResponse, err error) {
-	defer logRPC(ctx, "DeleteRange", "key", string(request.Key), "end", string(request.RangeEnd), "prevKv", request.PrevKv)(err)
+	defer s.logRPC(ctx, "DeleteRange", "key", string(request.Key), "end", string(request.RangeEnd), "prevKv", request.PrevKv)(err)
 
 	// Submit command to queue for batched execution
 	cmd := NewDeleteRangeCommand(s, request)
@@ -244,7 +248,7 @@ func (s *Server) deleteKey(ctx context.Context, prev mvccpb.KeyValue, prevEventI
 }
 
 func (s *Server) Compact(ctx context.Context, request *etcdserverpb.CompactionRequest) (resp *etcdserverpb.CompactionResponse, err error) {
-	defer logRPC(ctx, "Compact", "revision", request.Revision)(err)
+	defer s.logRPC(ctx, "Compact", "revision", request.Revision)(err)
 
 	compactRevision := request.Revision
 	currentRevision := s.store.Revision()

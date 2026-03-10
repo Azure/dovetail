@@ -30,8 +30,10 @@ type snapshotExporter interface {
 }
 
 type maintenanceHandler struct {
-	clusterInfo clusterInfo
-	store       Storer
+	clusterInfo    clusterInfo
+	store          Storer
+	snapshotChSize int   // Snapshot streaming chunk size (0 = use package default)
+	dbSizeQuota    int64 // Database size quota reported in Status (0 = use package default)
 }
 
 func (s *maintenanceHandler) Alarm(_ context.Context, _ *etcdserverpb.AlarmRequest) (*etcdserverpb.AlarmResponse, error) {
@@ -55,7 +57,10 @@ func (s *maintenanceHandler) Status(ctx context.Context, _ *etcdserverpb.StatusR
 	}
 
 	// DbSizeQuota of 8GB matches etcd's default quota.
-	const dbSizeQuota = 8 * 1024 * 1024 * 1024
+	dbQuota := int64(8 * 1024 * 1024 * 1024)
+	if s.dbSizeQuota > 0 {
+		dbQuota = s.dbSizeQuota
+	}
 
 	return &etcdserverpb.StatusResponse{
 		Header:           newResponseHeaderRevision(s.clusterInfo, revision),
@@ -68,7 +73,7 @@ func (s *maintenanceHandler) Status(ctx context.Context, _ *etcdserverpb.StatusR
 		Errors:           nil,
 		DbSizeInUse:      dbSize,
 		IsLearner:        false,
-		DbSizeQuota:      dbSizeQuota,
+		DbSizeQuota:      dbQuota,
 	}, nil
 }
 
@@ -232,7 +237,11 @@ func (s *maintenanceHandler) Snapshot(req *etcdserverpb.SnapshotRequest, stream 
 
 	// Calculate SHA256 hash while streaming
 	h := sha256.New()
-	buf := make([]byte, snapshotChunkSize)
+	chunkSize := snapshotChunkSize
+	if s.snapshotChSize > 0 {
+		chunkSize = s.snapshotChSize
+	}
+	buf := make([]byte, chunkSize)
 	var bytesSent int64
 
 	for {

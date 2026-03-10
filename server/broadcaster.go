@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"os"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -44,7 +43,7 @@ const (
 
 	// progressNotificationInterval is the default interval between progress
 	// notification heartbeats sent to watchers with progressNotify enabled.
-	// Overridable via DOVETAIL_PROGRESS_INTERVAL env var.
+	// Overridable via --progress-interval flag / DOVETAIL_PROGRESS_INTERVAL env var.
 	progressNotificationInterval = 5 * time.Second
 )
 
@@ -385,6 +384,22 @@ type DefaultBroadcaster struct {
 	// Used during shutdown to wait for clean exit.
 	wg sync.WaitGroup
 
+	// progressInterval is the interval between periodic progress notifications.
+	// Defaults to progressNotificationInterval (5s).
+	progressInterval time.Duration
+
+	// watcherEventBufSize is the capacity of each watcher's event channel.
+	// Defaults to watcherEventChannelBufferSize (10240).
+	watcherEventBufSize int
+
+	// watcherPollDuration is how often a watcher's poll loop checks for new events.
+	// Defaults to watcherPollInterval (100ms).
+	watcherPollDuration time.Duration
+
+	// historicalEventsTimeoutDuration is the context timeout for historical event snapshot acquisition.
+	// Defaults to historicalEventsTimeout (5s).
+	historicalEventsTimeoutDuration time.Duration
+
 	// ctx is the broadcaster's main context
 	ctx context.Context
 
@@ -403,8 +418,12 @@ type DefaultBroadcaster struct {
 // Returns a Broadcaster interface that can be used to register watchers.
 func NewBroadcaster(store Storer) Broadcaster {
 	b := &DefaultBroadcaster{
-		store:    store,
-		watchers: make(map[int64]*WatcherInfo),
+		store:                           store,
+		watchers:                        make(map[int64]*WatcherInfo),
+		progressInterval:                progressNotificationInterval,
+		watcherEventBufSize:             watcherEventChannelBufferSize,
+		watcherPollDuration:             watcherPollInterval,
+		historicalEventsTimeoutDuration: historicalEventsTimeout,
 	}
 	return b
 }
@@ -438,6 +457,11 @@ func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rang
 
 	b.watchID++
 	watcherInfo := NewWatcherInfo(b.watchID, startRev, key, rangeEnd, prevKv, progressNotify, filters)
+
+	// Override the default channel buffer size with the broadcaster's configured value
+	if b.watcherEventBufSize > 0 && b.watcherEventBufSize != watcherEventChannelBufferSize {
+		watcherInfo.ch = make(chan mvccpb.Event, b.watcherEventBufSize)
+	}
 
 	b.watchers[b.watchID] = watcherInfo
 
@@ -523,7 +547,7 @@ func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 		}
 	}
 
-	ticker := time.NewTicker(watcherPollInterval)
+	ticker := time.NewTicker(b.watcherPollDuration)
 	defer ticker.Stop()
 
 	for {
@@ -670,7 +694,7 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 		}
 
 		// Get a snapshot with timeout
-		snapCtx, cancel := context.WithTimeout(ctx, historicalEventsTimeout)
+		snapCtx, cancel := context.WithTimeout(ctx, b.historicalEventsTimeoutDuration)
 		snap, err := b.store.Snapshot(snapCtx)
 		cancel()
 		if err != nil {
@@ -1151,13 +1175,10 @@ func (b *DefaultBroadcaster) eventMatchesWatcher(evt *mvccpb.Event, watcher *Wat
 func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 	defer b.wg.Done()
 
-	// Use a shorter interval for testing, but can be configured for production
-	// etcd's default is 10 minutes, but we'll use 5 seconds for better testability
-	interval := progressNotificationInterval
-	if envInterval := os.Getenv("DOVETAIL_PROGRESS_INTERVAL"); envInterval != "" {
-		if parsed, err := time.ParseDuration(envInterval); err == nil {
-			interval = parsed
-		}
+	// Use the configured interval (set from Options.ProgressInterval or default 5s)
+	interval := b.progressInterval
+	if interval <= 0 {
+		interval = progressNotificationInterval
 	}
 
 	t := time.NewTicker(interval)

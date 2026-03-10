@@ -3,8 +3,6 @@ package postgres
 import (
 	"context"
 	"fmt"
-	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -101,6 +99,42 @@ type PoolConfig struct {
 	WriteMinConns int32
 	ReadMaxConns  int32
 	ReadMinConns  int32
+
+	// SyncCommit controls PostgreSQL synchronous_commit for the write pool.
+	// Valid values: "on" (default), "off", "local". Empty string means no override.
+	SyncCommit string
+
+	// RangeMuxWorkers is the number of range query multiplexer workers.
+	// 0 means use the compiled default (4).
+	RangeMuxWorkers int
+
+	// Connection pool lifetime/health tuning (0 = use compiled default)
+	MaxConnLifetime       time.Duration // Max lifetime of a connection before replacement (default: 30m)
+	MaxConnLifetimeJitter time.Duration // Randomness added to conn lifetimes to prevent thundering herd (default: 5m)
+	MaxConnIdleTime       time.Duration // Max idle time before a connection is closed (default: 10m)
+	HealthCheckPeriod     time.Duration // Interval between health checks on idle connections (default: 30s)
+
+	// Statement cache sizes (0 = use compiled default)
+	WriteStatementCacheSize int // Prepared statements cached per write connection (default: 256)
+	ReadStatementCacheSize  int // Prepared statements cached per read connection (default: 512)
+
+	// Range multiplexer config (0 = use compiled default)
+	RangeMuxBatchSize   int           // Max queries per batch before flush (default: 500)
+	RangeMuxBatchWait   time.Duration // Max time to wait before flush (default: 2ms)
+	RangeMuxInputBuffer int           // Input channel buffer size per worker (default: 1000)
+
+	// Key lookup batcher config (0 = use compiled default)
+	KeyLookupWorkers     int           // Number of dedicated key lookup workers (default: 4)
+	KeyLookupBatchSize   int           // Max keys per batch before flush (default: 100)
+	KeyLookupBatchWait   time.Duration // Max time to wait before flush (default: 1ms)
+	KeyLookupInputBuffer int           // Input channel buffer size per worker (default: 5000)
+
+	// Sequencer batch size (0 = use compiled default)
+	SequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (default: 1000)
+
+	// Partition configuration (0 = use compiled default)
+	PartitionSize     int64 // Number of revisions per partition (default: 1000000)
+	PartitionHeadroom int64 // Target buffer of revisions ahead of current position (default: 10000000)
 }
 
 // DefaultPoolConfig returns the default pool configuration
@@ -175,18 +209,6 @@ func returnPooledEvent(e *Event) {
 	eventPool.Put(e)
 }
 
-// getRangeMultiplexerNumWorkers returns the number of range multiplexer workers.
-// Configurable via DOVETAIL_RANGE_MULTIPLEXER_WORKERS environment variable.
-// Default is 4. Set to 1 to serialize range queries for debugging.
-func getRangeMultiplexerNumWorkers() int {
-	if v := os.Getenv("DOVETAIL_RANGE_MULTIPLEXER_WORKERS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 1 {
-			return n
-		}
-	}
-	return defaultRangeMultiplexerWorkers
-}
-
 // prewarmPool synchronously establishes MinConns connections in the pool.
 // This ensures connections are ready before accepting requests.
 func prewarmPool(ctx context.Context, pool *pgxpool.Pool, count int32) error {
@@ -209,17 +231,20 @@ func prewarmPool(ctx context.Context, pool *pgxpool.Pool, count int32) error {
 
 // Backend implements the backend.Backend interface for PostgreSQL
 type Backend struct {
-	pool             *pgxpool.Pool          // Write pool - for transactions and writes
-	readPool         *pgxpool.Pool          // Read pool - dedicated for snapshots/reads (higher concurrency)
-	rangeMultiplexer *RangeQueryMultiplexer // Multiplexer for range queries (reduces connection overhead)
-	keyLookupBatcher *KeyLookupBatcher      // Batcher for single-key lookups (reduces connection overhead)
-	clusterID        uint64
-	ctx              context.Context    // Backend-level context for cancellation
-	cancel           context.CancelFunc // Cancel function to stop pending operations
-	cleanupCh        chan *cleanupItem  // Channel for async snapshot cleanup
-	cleanupWg        sync.WaitGroup     // WaitGroup for graceful shutdown of cleanup workers
-	closed           atomic.Bool        // Flag to track if backend is closed
-	cleanupFallbacks atomic.Int64       // Count of synchronous fallbacks when channel full
+	pool               *pgxpool.Pool          // Write pool - for transactions and writes
+	readPool           *pgxpool.Pool          // Read pool - dedicated for snapshots/reads (higher concurrency)
+	rangeMultiplexer   *RangeQueryMultiplexer // Multiplexer for range queries (reduces connection overhead)
+	keyLookupBatcher   *KeyLookupBatcher      // Batcher for single-key lookups (reduces connection overhead)
+	clusterID          uint64
+	ctx                context.Context    // Backend-level context for cancellation
+	cancel             context.CancelFunc // Cancel function to stop pending operations
+	cleanupCh          chan *cleanupItem  // Channel for async snapshot cleanup
+	cleanupWg          sync.WaitGroup     // WaitGroup for graceful shutdown of cleanup workers
+	closed             atomic.Bool        // Flag to track if backend is closed
+	cleanupFallbacks   atomic.Int64       // Count of synchronous fallbacks when channel full
+	partitionSize      int64              // Configurable partition size (revisions per partition)
+	partitionHeadroom  int64              // Configurable partition headroom (target buffer ahead)
+	sequencerBatchSize uint64             // Configurable sequencer batch size (0 = use default)
 }
 
 // cleanupItem holds the resources to be cleaned up asynchronously
@@ -250,12 +275,38 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		return nil, fmt.Errorf("failed to parse config: %w", err)
 	}
 
+	// Resolve pool lifetime/health settings with zero-value fallback to compiled defaults
+	maxConnLifetime := cfg.MaxConnLifetime
+	if maxConnLifetime == 0 {
+		maxConnLifetime = defaultMaxConnLifetime
+	}
+	maxConnLifetimeJitter := cfg.MaxConnLifetimeJitter
+	if maxConnLifetimeJitter == 0 {
+		maxConnLifetimeJitter = defaultMaxConnLifetimeJitter
+	}
+	maxConnIdleTime := cfg.MaxConnIdleTime
+	if maxConnIdleTime == 0 {
+		maxConnIdleTime = defaultMaxConnIdleTime
+	}
+	healthCheckPeriod := cfg.HealthCheckPeriod
+	if healthCheckPeriod == 0 {
+		healthCheckPeriod = defaultHealthCheckPeriod
+	}
+	writeStmtCacheSize := cfg.WriteStatementCacheSize
+	if writeStmtCacheSize == 0 {
+		writeStmtCacheSize = writePoolStatementCacheSize
+	}
+	readStmtCacheSize := cfg.ReadStatementCacheSize
+	if readStmtCacheSize == 0 {
+		readStmtCacheSize = readPoolStatementCacheSize
+	}
+
 	writeConfig.MaxConns = cfg.WriteMaxConns
 	writeConfig.MinConns = cfg.WriteMinConns
-	writeConfig.MaxConnLifetime = defaultMaxConnLifetime
-	writeConfig.MaxConnLifetimeJitter = defaultMaxConnLifetimeJitter // Prevent thundering herd on connection expiration
-	writeConfig.MaxConnIdleTime = defaultMaxConnIdleTime
-	writeConfig.HealthCheckPeriod = defaultHealthCheckPeriod // Detect dead connections after postgres restart
+	writeConfig.MaxConnLifetime = maxConnLifetime
+	writeConfig.MaxConnLifetimeJitter = maxConnLifetimeJitter // Prevent thundering herd on connection expiration
+	writeConfig.MaxConnIdleTime = maxConnIdleTime
+	writeConfig.HealthCheckPeriod = healthCheckPeriod // Detect dead connections after postgres restart
 
 	// Safety net: if caller doesn't provide context timeout, connection acquisition
 	// won't block indefinitely. This prevents deadlocks when all connections are in use.
@@ -265,20 +316,20 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 
 	// Enable statement caching for reduced query parsing overhead
 	writeConfig.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
-	writeConfig.ConnConfig.StatementCacheCapacity = writePoolStatementCacheSize
+	writeConfig.ConnConfig.StatementCacheCapacity = writeStmtCacheSize
 
 	if writeConfig.ConnConfig.RuntimeParams == nil {
 		writeConfig.ConnConfig.RuntimeParams = make(map[string]string)
 	}
 	writeConfig.ConnConfig.RuntimeParams["application_name"] = "dovetail-write"
 
-	// DOVETAIL_SYNC_COMMIT controls PostgreSQL synchronous_commit setting.
+	// SyncCommit controls PostgreSQL synchronous_commit setting.
 	// "off" = don't wait for WAL flush (faster, risk of losing last few ms of data on crash)
 	// "on" = wait for WAL flush (default, safe)
 	// "local" = wait for local WAL flush only (no replica wait)
-	if syncCommit := os.Getenv("DOVETAIL_SYNC_COMMIT"); syncCommit != "" {
-		writeConfig.ConnConfig.RuntimeParams["synchronous_commit"] = syncCommit
-		logger.Info("PostgreSQL synchronous_commit override", "value", syncCommit)
+	if cfg.SyncCommit != "" {
+		writeConfig.ConnConfig.RuntimeParams["synchronous_commit"] = cfg.SyncCommit
+		logger.Info("PostgreSQL synchronous_commit override", "value", cfg.SyncCommit)
 	}
 	writePool, err := pgxpool.NewWithConfig(context.Background(), writeConfig)
 	if err != nil {
@@ -309,14 +360,14 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 
 	readConfig.MaxConns = cfg.ReadMaxConns
 	readConfig.MinConns = cfg.ReadMinConns
-	readConfig.MaxConnLifetime = defaultMaxConnLifetime
-	readConfig.MaxConnLifetimeJitter = defaultMaxConnLifetimeJitter // Prevent thundering herd on connection expiration
-	readConfig.MaxConnIdleTime = defaultMaxConnIdleTime
-	readConfig.HealthCheckPeriod = defaultHealthCheckPeriod // Detect dead connections after postgres restart
+	readConfig.MaxConnLifetime = maxConnLifetime
+	readConfig.MaxConnLifetimeJitter = maxConnLifetimeJitter // Prevent thundering herd on connection expiration
+	readConfig.MaxConnIdleTime = maxConnIdleTime
+	readConfig.HealthCheckPeriod = healthCheckPeriod // Detect dead connections after postgres restart
 
 	// Enable statement caching for reduced query parsing overhead
 	readConfig.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
-	readConfig.ConnConfig.StatementCacheCapacity = readPoolStatementCacheSize // Higher for read-heavy workloads
+	readConfig.ConnConfig.StatementCacheCapacity = readStmtCacheSize // Higher for read-heavy workloads
 
 	if readConfig.ConnConfig.RuntimeParams == nil {
 		readConfig.ConnConfig.RuntimeParams = make(map[string]string)
@@ -353,8 +404,18 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		return nil, fmt.Errorf("failed to ping postgres (read pool): %w", err)
 	}
 
+	// Resolve partition configuration with zero-value fallback
+	resolvedPartitionSize := cfg.PartitionSize
+	if resolvedPartitionSize == 0 {
+		resolvedPartitionSize = PartitionSize
+	}
+	resolvedPartitionHeadroom := cfg.PartitionHeadroom
+	if resolvedPartitionHeadroom == 0 {
+		resolvedPartitionHeadroom = PartitionHeadroom
+	}
+
 	// Create schema using write pool
-	if err := createSchema(writePool); err != nil {
+	if err := createSchema(writePool, resolvedPartitionSize); err != nil {
 		writePool.Close()
 		readPool.Close()
 		cancel()
@@ -371,19 +432,34 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	}
 
 	b := &Backend{
-		pool:      writePool,
-		readPool:  readPool,
-		clusterID: clusterID,
-		ctx:       opCtx,
-		cancel:    cancel,
-		cleanupCh: make(chan *cleanupItem, defaultCleanupChannelBufferSize), // Large buffer to prevent blocking on Rollback
+		pool:               writePool,
+		readPool:           readPool,
+		clusterID:          clusterID,
+		ctx:                opCtx,
+		cancel:             cancel,
+		cleanupCh:          make(chan *cleanupItem, defaultCleanupChannelBufferSize), // Large buffer to prevent blocking on Rollback
+		partitionSize:      resolvedPartitionSize,
+		partitionHeadroom:  resolvedPartitionHeadroom,
+		sequencerBatchSize: cfg.SequencerBatchSize,
 	}
 
 	// Initialize the range query multiplexer with dedicated connections.
 	// This reduces connection acquisition overhead and improves statement cache hits.
-	numMultiplexerWorkers := getRangeMultiplexerNumWorkers()
+	numMultiplexerWorkers := cfg.RangeMuxWorkers
+	if numMultiplexerWorkers <= 0 {
+		numMultiplexerWorkers = defaultRangeMultiplexerWorkers
+	}
 	rmConfig := DefaultRangeMultiplexerConfig()
-	rmConfig.NumWorkers = numMultiplexerWorkers // Configurable via DOVETAIL_RANGE_MULTIPLEXER_WORKERS
+	rmConfig.NumWorkers = numMultiplexerWorkers
+	if cfg.RangeMuxBatchSize > 0 {
+		rmConfig.MaxBatchSize = cfg.RangeMuxBatchSize
+	}
+	if cfg.RangeMuxBatchWait > 0 {
+		rmConfig.MaxBatchWait = cfg.RangeMuxBatchWait
+	}
+	if cfg.RangeMuxInputBuffer > 0 {
+		rmConfig.InputBufferSize = cfg.RangeMuxInputBuffer
+	}
 	b.rangeMultiplexer = NewRangeQueryMultiplexer(readPool, rmConfig)
 
 	logger.Info("RangeMultiplexer initialized",
@@ -394,6 +470,18 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	// Initialize the key lookup batcher for single-key Get operations.
 	// Batches multiple single-key lookups into single WHERE key = ANY($1) queries.
 	klbConfig := DefaultKeyLookupBatcherConfig()
+	if cfg.KeyLookupWorkers > 0 {
+		klbConfig.NumWorkers = cfg.KeyLookupWorkers
+	}
+	if cfg.KeyLookupBatchSize > 0 {
+		klbConfig.MaxBatchSize = cfg.KeyLookupBatchSize
+	}
+	if cfg.KeyLookupBatchWait > 0 {
+		klbConfig.MaxBatchWait = cfg.KeyLookupBatchWait
+	}
+	if cfg.KeyLookupInputBuffer > 0 {
+		klbConfig.InputBufferSize = cfg.KeyLookupInputBuffer
+	}
 	b.keyLookupBatcher = NewKeyLookupBatcher(readPool, klbConfig)
 
 	logger.Info("KeyLookupBatcher initialized",
@@ -816,6 +904,21 @@ func (b *Backend) GetVersion(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 	return version, nil
+}
+
+// PartitionSizeValue returns the configured partition size (revisions per partition).
+func (b *Backend) PartitionSizeValue() int64 {
+	return b.partitionSize
+}
+
+// PartitionHeadroomValue returns the configured partition headroom.
+func (b *Backend) PartitionHeadroomValue() int64 {
+	return b.partitionHeadroom
+}
+
+// SequencerBatchSize returns the configured sequencer batch size (0 = use default).
+func (b *Backend) SequencerBatchSize() uint64 {
+	return b.sequencerBatchSize
 }
 
 // Type aliases to backend types for backward compatibility.

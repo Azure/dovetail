@@ -40,7 +40,11 @@ type leaseExpiredEntry struct {
 }
 
 func (s *Server) Txn(ctx context.Context, request *etcdserverpb.TxnRequest) (resp *etcdserverpb.TxnResponse, err error) {
-	ctx, cancel := context.WithTimeout(ctx, txnTimeout)
+	timeout := txnTimeout
+	if s.opts.TxnTimeout > 0 {
+		timeout = s.opts.TxnTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	if logger.IsDebug() {
@@ -51,7 +55,7 @@ func (s *Server) Txn(ctx context.Context, request *etcdserverpb.TxnRequest) (res
 		successStr := s.formatOperations(request.Success)
 		failureStr := s.formatOperations(request.Failure)
 
-		defer logRPC(ctx, "Txn", "compares", comparesStr, "success", successStr, "failures", failureStr)(err)
+		defer s.logRPC(ctx, "Txn", "compares", comparesStr, "success", successStr, "failures", failureStr)(err)
 	}
 
 	// Validate total request size across all operations

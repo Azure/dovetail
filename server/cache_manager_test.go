@@ -33,7 +33,7 @@ func TestNewCacheManager(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			cm := NewCacheManager(tt.cacheDir, tt.memorySize, tt.segmentSize)
+			cm := NewCacheManager(tt.cacheDir, tt.memorySize, tt.segmentSize, 0, 0)
 			if cm == nil {
 				t.Fatal("NewCacheManager returned nil")
 			}
@@ -53,7 +53,7 @@ func TestNewCacheManager(t *testing.T) {
 func TestCacheManager_OpenClose_Disabled(t *testing.T) {
 	t.Parallel()
 
-	cm := NewCacheManager("", 0, 0)
+	cm := NewCacheManager("", 0, 0, 0, 0)
 	ctx := context.Background()
 
 	// Open should succeed when disabled
@@ -75,7 +75,7 @@ func TestCacheManager_OpenClose_Enabled(t *testing.T) {
 	t.Parallel()
 
 	cacheDir := filepath.Join(t.TempDir(), "cache")
-	cm := NewCacheManager(cacheDir, 1024*1024, 64*1024)
+	cm := NewCacheManager(cacheDir, 1024*1024, 64*1024, 0, 0)
 	ctx := context.Background()
 
 	if err := cm.Open(ctx); err != nil {
@@ -123,7 +123,7 @@ func TestCacheManager_IsEnabled(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			cm := NewCacheManager(tt.cacheDir, 0, 0)
+			cm := NewCacheManager(tt.cacheDir, 0, 0, 0, 0)
 			if got := cm.IsEnabled(); got != tt.want {
 				t.Errorf("IsEnabled() = %v, want %v", got, tt.want)
 			}
@@ -134,7 +134,7 @@ func TestCacheManager_IsEnabled(t *testing.T) {
 func TestCacheManager_GetSet_Disabled(t *testing.T) {
 	t.Parallel()
 
-	cm := NewCacheManager("", 0, 0)
+	cm := NewCacheManager("", 0, 0, 0, 0)
 
 	// Get should return false when disabled
 	val, found := cm.Get(123)
@@ -155,7 +155,7 @@ func TestCacheManager_GetSet_Enabled(t *testing.T) {
 	t.Parallel()
 
 	cacheDir := filepath.Join(t.TempDir(), "cache")
-	cm := NewCacheManager(cacheDir, 1024*1024, 64*1024)
+	cm := NewCacheManager(cacheDir, 1024*1024, 64*1024, 0, 0)
 	ctx := context.Background()
 
 	if err := cm.Open(ctx); err != nil {
@@ -188,7 +188,7 @@ func TestCacheManager_GetSet_Enabled(t *testing.T) {
 func TestCacheManager_BatchGetSet_Disabled(t *testing.T) {
 	t.Parallel()
 
-	cm := NewCacheManager("", 0, 0)
+	cm := NewCacheManager("", 0, 0, 0, 0)
 
 	// BatchGet should return empty results when disabled
 	ids := []int64{1, 2, 3}
@@ -222,7 +222,7 @@ func TestCacheManager_BatchGetSet_Enabled(t *testing.T) {
 	t.Parallel()
 
 	cacheDir := filepath.Join(t.TempDir(), "cache")
-	cm := NewCacheManager(cacheDir, 1024*1024, 64*1024)
+	cm := NewCacheManager(cacheDir, 1024*1024, 64*1024, 0, 0)
 	ctx := context.Background()
 
 	if err := cm.Open(ctx); err != nil {
@@ -272,7 +272,7 @@ func TestCacheManager_BatchGetSet_Enabled(t *testing.T) {
 func TestCacheManager_Stats_Disabled(t *testing.T) {
 	t.Parallel()
 
-	cm := NewCacheManager("", 0, 0)
+	cm := NewCacheManager("", 0, 0, 0, 0)
 
 	stats := cm.Stats()
 	// Should return empty stats when disabled
@@ -285,7 +285,7 @@ func TestCacheManager_Stats_Enabled(t *testing.T) {
 	t.Parallel()
 
 	cacheDir := filepath.Join(t.TempDir(), "cache")
-	cm := NewCacheManager(cacheDir, 1024*1024, 64*1024)
+	cm := NewCacheManager(cacheDir, 1024*1024, 64*1024, 0, 0)
 	ctx := context.Background()
 
 	if err := cm.Open(ctx); err != nil {
@@ -310,7 +310,7 @@ func TestCacheManager_Stats_Enabled(t *testing.T) {
 func TestCacheManager_CloseNil(t *testing.T) {
 	t.Parallel()
 
-	cm := NewCacheManager("", 0, 0)
+	cm := NewCacheManager("", 0, 0, 0, 0)
 
 	// Close on nil cache should not error
 	if err := cm.Close(); err != nil {

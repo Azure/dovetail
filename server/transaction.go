@@ -479,7 +479,7 @@ func (t *Transaction) handlePartitionError(ctx context.Context, err error, req *
 		if _, scanErr := fmt.Sscanf(pgErrDetails.Detail,
 			"Partition key of the failing row contains (revision) = (%d)",
 			&failingRevision); scanErr == nil && failingRevision > 0 {
-			failingPartNum = int((failingRevision - 1) / postgres.PartitionSize)
+			failingPartNum = int((failingRevision - 1) / pgBackend.PartitionSizeValue())
 		}
 	}
 
@@ -498,8 +498,8 @@ func (t *Transaction) handlePartitionError(ctx context.Context, err error, req *
 	}
 
 	// Which partitions does the batch span?
-	batchStartPart := int((batchMinRevision - 1) / postgres.PartitionSize)
-	batchEndPart := int((batchMaxRevision - 1) / postgres.PartitionSize)
+	batchStartPart := int((batchMinRevision - 1) / pgBackend.PartitionSizeValue())
+	batchEndPart := int((batchMaxRevision - 1) / pgBackend.PartitionSizeValue())
 
 	// Get ALL actual partitions from PostgreSQL
 	partitions, partErr := pgBackend.GetActualPartitionBoundaries(ctx)
@@ -509,7 +509,7 @@ func (t *Transaction) handlePartitionError(ctx context.Context, err error, req *
 	var partitionList []string
 	var maxPartNum int
 	for _, p := range partitions {
-		partNum := int((p.MaxRevision - 1) / postgres.PartitionSize)
+		partNum := int((p.MaxRevision - 1) / pgBackend.PartitionSizeValue())
 		partitionSet[partNum] = true
 		partitionList = append(partitionList,
 			fmt.Sprintf("%s[%d-%d]", p.Name, p.MinRevision, p.MaxRevision))
@@ -574,8 +574,8 @@ func (t *Transaction) handlePartitionError(ctx context.Context, err error, req *
 	// Recovery: First, create partition for the ACTUAL failing revision (most critical)
 	if failingRevision > 0 && !partitionSet[failingPartNum] {
 		name := fmt.Sprintf("kv_events_r%04d", failingPartNum)
-		minNeeded := int64(failingPartNum)*postgres.PartitionSize + 1
-		maxNeeded := int64(failingPartNum+1) * postgres.PartitionSize
+		minNeeded := int64(failingPartNum)*pgBackend.PartitionSizeValue() + 1
+		maxNeeded := int64(failingPartNum+1) * pgBackend.PartitionSizeValue()
 		if createErr := pgBackend.CreatePartition(ctx, name, minNeeded, maxNeeded); createErr == nil {
 			logger.WarnContext(ctx, "Created partition for failing revision recovery",
 				"partition", name,
@@ -593,8 +593,8 @@ func (t *Transaction) handlePartitionError(ctx context.Context, err error, req *
 	// Recovery: Create missing partitions for the batch range
 	for _, partNum := range missingPartitions {
 		name := fmt.Sprintf("kv_events_r%04d", partNum)
-		minNeeded := int64(partNum)*postgres.PartitionSize + 1
-		maxNeeded := int64(partNum+1) * postgres.PartitionSize
+		minNeeded := int64(partNum)*pgBackend.PartitionSizeValue() + 1
+		maxNeeded := int64(partNum+1) * pgBackend.PartitionSizeValue()
 		if createErr := pgBackend.CreatePartition(ctx, name, minNeeded, maxNeeded); createErr == nil {
 			logger.WarnContext(ctx, "Created missing partition for batch recovery",
 				"partition", name,
@@ -608,7 +608,7 @@ func (t *Transaction) handlePartitionError(ctx context.Context, err error, req *
 	}
 
 	// Also create headroom partitions based on batch max revision
-	targetRevision := batchMaxRevision + postgres.PartitionHeadroom*2
+	targetRevision := batchMaxRevision + pgBackend.PartitionHeadroomValue()*2
 	if _, createErr := pgBackend.EnsurePartitionCoverage(ctx, targetRevision); createErr == nil {
 		logger.WarnContext(ctx, "Created partition headroom after exhaustion error",
 			"target_revision", targetRevision)
