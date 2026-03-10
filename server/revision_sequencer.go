@@ -834,15 +834,18 @@ func (s *RevisionSequencer) syncWatermark() {
 // It does not require database initialization but accepts a pool for pg_notify testing.
 func NewRevisionSequencerForTest(pool *pgxpool.Pool, instanceID string) *RevisionSequencer {
 	s := &RevisionSequencer{
-		pool:          pool,
-		instanceID:    instanceID,
-		bumpThreshold: DefaultBumpThreshold,
-		bumpSize:      DefaultBumpSize,
-		bumpCh:        make(chan struct{}, 1),
-		pendingHeap:   make(int64Heap, 0),
-		subscribers:   make([]chan int64, 0),
-		broadcastCh:   make(chan int64, 1000),
-		skipDBSync:    true,
+		pool:                    pool,
+		instanceID:              instanceID,
+		bumpThreshold:           DefaultBumpThreshold,
+		bumpSize:                DefaultBumpSize,
+		bumpCh:                  make(chan struct{}, 1),
+		pendingHeap:             make(int64Heap, 0),
+		subscribers:             make([]chan int64, 0),
+		broadcastCh:             make(chan int64, 1000),
+		watermarkSyncInterval:   WatermarkSyncInterval,
+		stuckWatermarkThreshold: StuckWatermarkThreshold,
+		stuckWatermarkTimeout:   StuckWatermarkTimeout,
+		skipDBSync:              true,
 	}
 	// Initialize context for background workers
 	s.ctx, s.cancelFn = context.WithCancel(context.Background())
