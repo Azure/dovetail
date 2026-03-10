@@ -115,33 +115,46 @@ func createSchema(pool *pgxpool.Pool) error {
 		return fmt.Errorf("failed to create kv_events table: %w", err)
 	}
 
+	// Check if any partitions already exist on kv_events. If so, skip initial
+	// partition creation entirely. This handles upgrades from older schemas that
+	// used 1-indexed naming (r0001) — the existing partitions are functional
+	// regardless of naming since PostgreSQL routes by range boundaries, not names.
+	var hasPartitions bool
+	_ = pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_inherits
+			WHERE inhparent = 'kv_events'::regclass
+		)
+	`).Scan(&hasPartitions)
+
 	// Create initial partitions (PartitionSize revisions each).
-	// Check if partition already exists first, since CREATE TABLE IF NOT EXISTS
-	// doesn't work correctly with PARTITION OF when the table already exists.
-	// Partition naming: kv_events_r{NNNN} where r prefix indicates revision-based.
+	// Uses 0-indexed naming: kv_events_r{NNNN} where NNNN = partition number.
+	// Partition 0 covers [1, PartitionSize], partition 1 covers [PartitionSize+1, 2*PartitionSize], etc.
 	// Partition boundaries use exclusive upper bound (PostgreSQL RANGE semantics).
-	for i := int64(0); i < initialPartitionCount; i++ {
-		pName := fmt.Sprintf("kv_events_r%04d", i+1)
-		pMin := i*PartitionSize + 1
-		pMax := (i+1)*PartitionSize + 1 // exclusive upper bound
+	if !hasPartitions {
+		for i := int64(0); i < initialPartitionCount; i++ {
+			pName := fmt.Sprintf("kv_events_r%04d", i)
+			pMin := i*PartitionSize + 1
+			pMax := (i+1)*PartitionSize + 1 // exclusive upper bound
 
-		var partitionExists bool
-		_ = pool.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1 FROM pg_inherits i
-				JOIN pg_class c ON i.inhrelid = c.oid
-				WHERE c.relname = $1
-			)
-		`, pName).Scan(&partitionExists)
+			var partitionExists bool
+			_ = pool.QueryRow(ctx, `
+				SELECT EXISTS (
+					SELECT 1 FROM pg_inherits i
+					JOIN pg_class c ON i.inhrelid = c.oid
+					WHERE c.relname = $1
+				)
+			`, pName).Scan(&partitionExists)
 
-		if !partitionExists {
-			_, err = pool.Exec(ctx, fmt.Sprintf(`
-				CREATE TABLE IF NOT EXISTS %s
-				PARTITION OF kv_events
-				FOR VALUES FROM (%d) TO (%d)
-			`, pName, pMin, pMax))
-			if err != nil {
-				return fmt.Errorf("failed to create %s partition: %w", pName, err)
+			if !partitionExists {
+				_, err = pool.Exec(ctx, fmt.Sprintf(`
+					CREATE TABLE IF NOT EXISTS %s
+					PARTITION OF kv_events
+					FOR VALUES FROM (%d) TO (%d)
+				`, pName, pMin, pMax))
+				if err != nil {
+					return fmt.Errorf("failed to create %s partition: %w", pName, err)
+				}
 			}
 		}
 	}
@@ -451,16 +464,20 @@ func createSchema(pool *pgxpool.Pool) error {
 
 	// Insert initial partition metadata (revision-based, PartitionSize per partition).
 	// Metadata boundaries use inclusive upper bound (unlike DDL which uses exclusive).
-	for i := int64(0); i < initialPartitionCount; i++ {
-		pName := fmt.Sprintf("kv_events_r%04d", i+1)
-		pMin := i*PartitionSize + 1
-		pMax := (i + 1) * PartitionSize // inclusive upper bound
+	// Guarded by hasPartitions: skip on existing databases to avoid duplicate metadata
+	// when upgrading from 1-indexed to 0-indexed naming.
+	if !hasPartitions {
+		for i := int64(0); i < initialPartitionCount; i++ {
+			pName := fmt.Sprintf("kv_events_r%04d", i)
+			pMin := i*PartitionSize + 1
+			pMax := (i + 1) * PartitionSize // inclusive upper bound
 
-		_, _ = pool.Exec(ctx, `
-			INSERT INTO kv_partitions (partition_name, min_revision, max_revision)
-			VALUES ($1, $2, $3)
-			ON CONFLICT (partition_name) DO NOTHING
-		`, pName, pMin, pMax)
+			_, _ = pool.Exec(ctx, `
+				INSERT INTO kv_partitions (partition_name, min_revision, max_revision)
+				VALUES ($1, $2, $3)
+				ON CONFLICT (partition_name) DO NOTHING
+			`, pName, pMin, pMax)
+		}
 	}
 	logger.Debug("Schema: created metadata tables", "duration", time.Since(start))
 
