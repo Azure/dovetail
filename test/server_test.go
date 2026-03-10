@@ -2245,61 +2245,71 @@ func TestServer_Compact(t *testing.T) {
 	})
 
 	t.Run("CompactActuallyDeletesEvents", func(t *testing.T) {
+		// In multi-instance mode, compaction state is propagated via pg_notify
+		// which is asynchronous. Use a single-endpoint client so that Compact
+		// and subsequent reads hit the same instance's compactedRevision.
+		epCli, err := clientv3.New(clientv3.Config{
+			Endpoints:   []string{cli.Endpoints()[0]},
+			DialTimeout: 5 * time.Second,
+		})
+		require.NoError(t, err)
+		defer epCli.Close()
+
 		keyPrefix := t.Name() + "/"
 
 		// Create a simple scenario with clear before/after behavior
 		// Key1: 3 revisions
-		resp1, err := cli.Put(ctx, keyPrefix+"key1", "value1-v1")
+		resp1, err := epCli.Put(ctx, keyPrefix+"key1", "value1-v1")
 		require.NoError(t, err)
 		rev1 := resp1.Header.Revision
 
-		resp2, err := cli.Put(ctx, keyPrefix+"key1", "value1-v2")
+		resp2, err := epCli.Put(ctx, keyPrefix+"key1", "value1-v2")
 		require.NoError(t, err)
 		rev2 := resp2.Header.Revision
 
-		resp3, err := cli.Put(ctx, keyPrefix+"key1", "value1-v3")
+		resp3, err := epCli.Put(ctx, keyPrefix+"key1", "value1-v3")
 		require.NoError(t, err)
 		rev3 := resp3.Header.Revision
 
 		// Create a key with an intermediate revision that we can test
-		resp4, err := cli.Put(ctx, keyPrefix+"key2", "value2-v1")
+		resp4, err := epCli.Put(ctx, keyPrefix+"key2", "value2-v1")
 		require.NoError(t, err)
 		rev4 := resp4.Header.Revision
 
 		// Create more revisions to have a clear gap
-		resp5, err := cli.Put(ctx, keyPrefix+"key1", "value1-v4")
+		resp5, err := epCli.Put(ctx, keyPrefix+"key1", "value1-v4")
 		require.NoError(t, err)
 		rev5 := resp5.Header.Revision
 
 		// Before compaction, verify we can read historical revisions
-		_, err = cli.Get(ctx, keyPrefix+"key1", clientv3.WithRev(rev1))
+		_, err = epCli.Get(ctx, keyPrefix+"key1", clientv3.WithRev(rev1))
 		require.NoError(t, err, "Should be able to read rev1 before compaction")
 
-		_, err = cli.Get(ctx, keyPrefix+"key1", clientv3.WithRev(rev2))
+		_, err = epCli.Get(ctx, keyPrefix+"key1", clientv3.WithRev(rev2))
 		require.NoError(t, err, "Should be able to read rev2 before compaction")
 
-		_, err = cli.Get(ctx, keyPrefix+"key2", clientv3.WithRev(rev4))
+		_, err = epCli.Get(ctx, keyPrefix+"key2", clientv3.WithRev(rev4))
 		require.NoError(t, err, "Should be able to read rev4 before compaction")
 
 		// Compact up to rev3 (this should make rev1, rev2, rev3 inaccessible)
-		_, err = cli.Compact(ctx, rev3)
+		_, err = epCli.Compact(ctx, rev3)
 		require.NoError(t, err)
 
 		// After compaction, old revisions should be inaccessible
-		_, err = cli.Get(ctx, keyPrefix+"key1", clientv3.WithRev(rev1))
+		_, err = epCli.Get(ctx, keyPrefix+"key1", clientv3.WithRev(rev1))
 		require.Error(t, err, "rev1 should be compacted")
 		require.Contains(t, err.Error(), "required revision has been compacted")
 
-		_, err = cli.Get(ctx, keyPrefix+"key1", clientv3.WithRev(rev2))
+		_, err = epCli.Get(ctx, keyPrefix+"key1", clientv3.WithRev(rev2))
 		require.Error(t, err, "rev2 should be compacted")
 		require.Contains(t, err.Error(), "required revision has been compacted")
 
 		// The compact revision itself should still be accessible (this is etcd's behavior)
-		_, err = cli.Get(ctx, keyPrefix+"key1", clientv3.WithRev(rev3))
+		_, err = epCli.Get(ctx, keyPrefix+"key1", clientv3.WithRev(rev3))
 		require.NoError(t, err, "rev3 (compact revision) should still be accessible")
 
 		// But newer revisions should still be accessible
-		_, err = cli.Get(ctx, keyPrefix+"key2", clientv3.WithRev(rev4))
+		_, err = epCli.Get(ctx, keyPrefix+"key2", clientv3.WithRev(rev4))
 		if rev4 > rev3 {
 			require.NoError(t, err, "rev4 should still be accessible if it's newer than compact revision")
 		} else {
@@ -2308,31 +2318,31 @@ func TestServer_Compact(t *testing.T) {
 			require.Contains(t, err.Error(), "required revision has been compacted")
 		}
 
-		_, err = cli.Get(ctx, keyPrefix+"key1", clientv3.WithRev(rev5))
+		_, err = epCli.Get(ctx, keyPrefix+"key1", clientv3.WithRev(rev5))
 		require.NoError(t, err, "rev5 should still be accessible")
 
 		// Current values should still be accessible (latest values preserved)
-		getResp, err := cli.Get(ctx, keyPrefix+"key1")
+		getResp, err := epCli.Get(ctx, keyPrefix+"key1")
 		require.NoError(t, err)
 		require.Len(t, getResp.Kvs, 1)
 		require.Equal(t, "value1-v4", string(getResp.Kvs[0].Value))
 
-		getResp, err = cli.Get(ctx, keyPrefix+"key2")
+		getResp, err = epCli.Get(ctx, keyPrefix+"key2")
 		require.NoError(t, err)
 		require.Len(t, getResp.Kvs, 1)
 		require.Equal(t, "value2-v1", string(getResp.Kvs[0].Value))
 
 		// Test that prefix queries at compacted revisions fail
-		_, err = cli.Get(ctx, keyPrefix, clientv3.WithPrefix(), clientv3.WithRev(rev1))
+		_, err = epCli.Get(ctx, keyPrefix, clientv3.WithPrefix(), clientv3.WithRev(rev1))
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "required revision has been compacted")
 
-		_, err = cli.Get(ctx, keyPrefix, clientv3.WithPrefix(), clientv3.WithRev(rev2))
+		_, err = epCli.Get(ctx, keyPrefix, clientv3.WithPrefix(), clientv3.WithRev(rev2))
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "required revision has been compacted")
 
 		// But prefix queries at newer revisions should work
-		_, err = cli.Get(ctx, keyPrefix, clientv3.WithPrefix(), clientv3.WithRev(rev5))
+		_, err = epCli.Get(ctx, keyPrefix, clientv3.WithPrefix(), clientv3.WithRev(rev5))
 		require.NoError(t, err)
 	})
 }
