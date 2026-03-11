@@ -22,10 +22,10 @@ Also fix gaps in the systemd environment file (`/etc/default/dovetail`) and prom
 - **Invalid values are rejected at startup** with clear error messages (not clamped).
 - **Cross-field validations required:**
   - `--sequence-bump-threshold` < `--sequence-bump-size`
-  - `--revision-block-size` >= 100
-  - `--compaction-batch-size` >= 100
+  - `--partition-headroom` >= `--partition-size`
   - `--registry-ttl` > `--registry-heartbeat-interval`
   - `--cache-shard-count` must be power of 2
+  - `--partition-size` >= 100000 (safety minimum)
 - Defaults must exactly match current hardcoded values — zero behavioral change on upgrade.
 - The `envVarBindings` pattern in `cmd/dovetail/main.go` is the canonical mechanism for flag<->env var binding.
 - Use the existing naming conventions (`--kebab-case` flags, `DOVETAIL_SCREAMING_SNAKE` env vars).
@@ -74,12 +74,16 @@ Also fix gaps in the systemd environment file (`/etc/default/dovetail`) and prom
 
 ### Step 4: Expose backend & write path tuning — COMPLETED
 
-~20 new flags covering backend pool, range mux, key lookup, sequencer batch, cache, maintenance, and compaction.
+~20 new flags covering backend pool, range mux, key lookup, sequencer batch, cache, maintenance, and partitions.
 
 - [x] Extend `PoolConfig` struct in `backend/postgres/backend.go` with ~14 new fields
 - [x] Modify `NewBackend()` to read from config with zero-value fallback
-- [x] Store `RevisionBlockSize`/`CompactionBatchSize` on Backend struct
-- [x] Replace all `RevisionBlockSize`/`CompactionBatchSize` constant references across compaction code
+- [x] Store `PartitionSize`/`PartitionHeadroom` on Backend struct
+- [x] Replace all `PartitionSize`/`PartitionHeadroom` constant references (~30 sites):
+  - [x] `backend/postgres/partitions.go` (7 refs)
+  - [x] `backend/postgres/schema.go` (5 refs)
+  - [x] `server/compact.go` (8 refs)
+  - [x] `server/transaction.go` (8 refs)
 - [x] Thread range mux config from `PoolConfig` -> `NewBackend()` -> `rmConfig`
 - [x] Thread key lookup config from `PoolConfig` -> `NewBackend()` -> key lookup batcher
 - [x] Thread sequencer batch size from Store config -> `NewBatchingSequencer()`
@@ -88,9 +92,9 @@ Also fix gaps in the systemd environment file (`/etc/default/dovetail`) and prom
 - [x] Add ~20 new fields to `server.Options` struct
 - [x] `main.go`: global vars, envVarBindings, flag registrations, duration parsing, validations, wiring
 - [x] Cross-field validations:
-  - [x] `--revision-block-size` >= 100
-  - [x] `--compaction-batch-size` >= 100
+  - [x] `--partition-headroom` >= `--partition-size`
   - [x] `--cache-shard-count` must be power of 2
+  - [x] `--partition-size` >= 100000
 - [x] Update `main_test.go` (`newTestCmd` + `resetFlags`)
 - [x] Update `packaging/default/dovetail`
 - [x] Run `make fmt`, `make vet`, `make test` — all green
@@ -117,8 +121,8 @@ Also fix gaps in the systemd environment file (`/etc/default/dovetail`) and prom
 | `--cache-shard-count` | `DOVETAIL_CACHE_SHARD_COUNT` | `128` | `server/cache_manager.go:21` |
 | `--db-size-quota` | `DOVETAIL_DB_SIZE_QUOTA` | `8589934592` (8GB) | `server/maintenance.go:58` |
 | `--snapshot-chunk-size` | `DOVETAIL_SNAPSHOT_CHUNK_SIZE` | `65536` (64KB) | `server/maintenance.go:22` |
-| `--revision-block-size` | `DOVETAIL_REVISION_BLOCK_SIZE` | `10000` | `backend/postgres/backend.go:23` |
-| `--compaction-batch-size` | `DOVETAIL_COMPACTION_BATCH_SIZE` | `1000` | `backend/postgres/backend.go:27` |
+| `--partition-size` | `DOVETAIL_PARTITION_SIZE` | `1000000` | `backend/postgres/backend.go:23` |
+| `--partition-headroom` | `DOVETAIL_PARTITION_HEADROOM` | `10000000` | `backend/postgres/backend.go:27` |
 
 ### Step 5: Expose watch & cache tuning — COMPLETED (FOLDED INTO STEPS 3-4)
 
@@ -170,12 +174,16 @@ Watch and cache flags were handled as part of Steps 3 and 4 respectively.
 - `RangeMultiplexerConfig`, `KeyLookupBatcherConfig`, `BatchingSequencerConfig` all have `DefaultXxxConfig()` functions with zero-value fallback.
 - `CacheManager.Open()` uses `defaultCacheMaxDiskUsage` and `defaultMemCacheShardCount` — needs to accept from Store config fields.
 - `maintenance.go` uses `snapshotChunkSize` (64KB) and `dbSizeQuota` (8GB) as inline constants.
-- `RevisionBlockSize` (10K) and `CompactionBatchSize` (1K) are configurable on the `Backend` struct in `backend/postgres/backend.go`, used across compaction code.
+- `PartitionSize` (1M) and `PartitionHeadroom` (10M) are exported constants in `backend/postgres/backend.go` used in ~30+ locations across `partitions.go`, `schema.go`, `compact.go`, `transaction.go`.
 
-### RevisionBlockSize/CompactionBatchSize Usage
+### PartitionSize/PartitionHeadroom Usage (~30 references)
 
-- `server/compact.go` — row-level DELETE compaction in batches
-- `backend/postgres/backend.go` — configuration defaults and validation
+- `backend/postgres/partitions.go` (7 refs) — partition gap detection, creation loops
+- `backend/postgres/schema.go` (5 refs) — initial partition creation, sequence INCREMENT BY
+- `server/compact.go` (8 refs) — maintainPartitions, partition management, safety buffer
+- `server/transaction.go` (8 refs) — partition error recovery, auto-creation
+
+Making these runtime-configurable requires storing them on the `Backend` struct and passing through to all consumers. `schema.go` usage (initial partition creation + sequence INCREMENT BY) is particularly tricky since it runs at `NewBackend()` time.
 
 ---
 
@@ -193,7 +201,7 @@ These are internal implementation details that do not warrant external configura
 |--------|-------------|------|
 | `8fa64ec` | feat: promote env-only tuning variables to CLI flags and fix systemd env file gaps | 1 & 2 |
 | `bfb18d6` | feat: expose gRPC, server, write-path, watch, sequencer, compaction, and lease tuning as CLI flags | 3 |
-| _(Step 4)_ | feat: expose backend pool, compaction, cache, and maintenance tuning as CLI flags | 4 |
+| _(Step 4)_ | feat: expose backend pool, partition, cache, and maintenance tuning as CLI flags | 4 |
 | _(Step 6)_ | docs: update configuration reference with all ~93 CLI flags | 6 |
 
 Branch is ahead of `origin/main` by 4 commits. Has NOT been pushed yet.
