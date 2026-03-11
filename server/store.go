@@ -12,11 +12,8 @@ import (
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/bitcache"
 	"github.com/Azure/dovetail/pkg/logger"
-	"github.com/Azure/dovetail/pkg/partmap"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-
-	"go.etcd.io/etcd/api/v3/mvccpb"
 )
 
 const (
@@ -93,26 +90,6 @@ type Storer interface {
 	WatchRegistryPatternStats() []WatchPatternInfo
 }
 
-type KeyGetter interface {
-	AppliedRevision() int64
-	Get(ctx context.Context, key []byte) ([]byte, error)
-	GetLease(ctx context.Context, id int64) (int64, int64, error)
-	GetAtRevision(ctx context.Context, key []byte, revision int64) (*mvccpb.Event, error)
-	GetLatest(ctx context.Context, key []byte) (*mvccpb.Event, error)
-	RangePrefix(ctx context.Context, key []byte, fn func(key []byte, packed PackedRevisionEntry) (bool, error)) error
-	Range(ctx context.Context, minKey, maxKey []byte, fn func(key []byte, event *mvccpb.Event) (bool, error)) error
-}
-
-type Revisioner interface {
-	Revision() int64
-	CompactedRevision() int64
-	AppliedRevision() int64
-}
-
-type Snapshotter interface {
-	Snapshot(ctx context.Context) (*Snapshot, error)
-}
-
 // WatermarkSubscriber provides a channel-based subscription for watermark updates.
 // Implementations return a buffered channel that receives notifications when the
 // safe revision (watermark) advances. Used by the broadcaster to efficiently wait
@@ -146,10 +123,6 @@ type Store struct {
 	// This is used by EnsureReadConsistency to wait only for revisions that have
 	// actually been committed, avoiding waiting for uncommitted future revisions
 	maxCommittedRevision int64
-
-	// Minimum revision currently stored in the index (populated at startup from DiskIndex)
-	// This is used during compaction to avoid scanning below this revision
-	minRevision int64
 
 	// Compacted revision cached in memory for fast access
 	compactedRevision int64
@@ -272,10 +245,6 @@ func (s *Store) MaxCommittedRevision() int64 {
 	return atomic.LoadInt64(&s.maxCommittedRevision)
 }
 
-func (s *Store) MinRevision() int64 {
-	return atomic.LoadInt64(&s.minRevision)
-}
-
 // SafeRevision returns the highest revision where all revisions <= it have completed.
 // Events at or below this revision are guaranteed to have all lower revisions committed.
 // This is used by the broadcaster to determine which events are safe to deliver.
@@ -286,12 +255,6 @@ func (s *Store) SafeRevision() int64 {
 // DatabaseSize returns the total size of the database in bytes.
 func (s *Store) DatabaseSize(ctx context.Context) (int64, error) {
 	return s.backend.DatabaseSize(ctx)
-}
-
-// RevisionSequencer returns the store's revision sequencer.
-// Used for testing and diagnostics.
-func (s *Store) RevisionSequencer() *RevisionSequencer {
-	return s.revisionSequencer
 }
 
 func (s *Store) SetMaxCommittedRevision(revision int64) {
@@ -324,8 +287,6 @@ func (s *Store) Open(ctx context.Context) error {
 	defer snapshot.Close()
 	logger.InfoContext(ctx, "Store opened", "section", "snapshot", "duration", time.Since(snapshotStart))
 
-	var minRevision int64
-
 	initRevisionStart := time.Now()
 	// For postgres backends, use efficient direct queries on kv_events table
 	// This avoids full table scans by using MAX/MIN aggregate queries (O(log n) with B-tree index)
@@ -335,14 +296,6 @@ func (s *Store) Open(ctx context.Context) error {
 			s.SetMaxCommittedRevision(maxRev)
 			logger.InfoContext(ctx, "Initialized revision from backend (postgres)",
 				"revision", maxRev)
-		}
-
-		// Get min revision using efficient aggregate query
-		if minRev, err := pgSnapshot.GetMinRevision(ctx); err == nil && minRev > 0 {
-			minRevision = minRev
-			atomic.StoreInt64(&s.minRevision, minRevision)
-			logger.InfoContext(ctx, "Initialized minRevision from backend (postgres)",
-				"minRevision", minRevision)
 		}
 	}
 
@@ -360,7 +313,6 @@ func (s *Store) Open(ctx context.Context) error {
 	logger.InfoContext(ctx, "Store opened", "section", "init_revision", "duration", time.Since(initRevisionStart))
 
 	logger.InfoContext(ctx, "Store opened", "namespace", s.namespace,
-		"minRevision", minRevision,
 		"revision", s.Revision(),
 		"compactedRevision", compactedRev)
 
@@ -576,19 +528,12 @@ func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transac
 		watchRegistry:      s.watchRegistry,
 		committed:          make(chan struct{}),
 		transactionManager: s,
-		txnCache:           partmap.NewMap[[]byte](1),
 		store:              s,
 		pendingLatest:      make(map[string]*pendingEntry, pendingLatestMapPreSize), // Pre-size to reduce rehashing
 		queuedEntries:      make([]queuedEntry, 0, queuedEntriesPreAllocCapacity),   // Pre-allocate for typical batch size
 	}
 
 	return t, nil
-}
-
-// SequencerFactory is an interface for backends that can create native sequencers
-type SequencerFactory interface {
-	// GetPool returns the connection pool for creating native sequencers
-	GetPool() *pgxpool.Pool
 }
 
 // NextSequence allocates and returns the next sequence number for a pattern.
@@ -946,13 +891,6 @@ func (s *Store) QueueWatchIndexWrites(writes []WatchIndexWrite) {
 	}
 }
 
-// GetRevisionSequencer returns the store's RevisionSequencer for direct access.
-// This is used by the broadcaster for watermark notifications.
-// Returns nil if RevisionSequencer is not available (non-postgres backends).
-func (s *Store) GetRevisionSequencer() *RevisionSequencer {
-	return s.revisionSequencer
-}
-
 // SubscribeWatermark creates a channel that receives watermark (safe revision) updates.
 // Callers must call UnsubscribeWatermark when done to prevent leaks.
 // Returns nil if RevisionSequencer is not available.
@@ -1198,25 +1136,6 @@ func (s *Store) listenForCompactionUpdates(ctx context.Context) {
 			}
 		}
 	}
-}
-
-// SubscribeToWatermark creates a new channel that receives watermark updates.
-// Returns nil if RevisionSequencer is not available (non-postgres backends).
-// Callers must call UnsubscribeFromWatermark when done to prevent leaks.
-func (s *Store) SubscribeToWatermark() chan int64 {
-	if s.revisionSequencer == nil {
-		return nil
-	}
-	return s.revisionSequencer.Subscribe()
-}
-
-// UnsubscribeFromWatermark removes a subscriber channel and closes it.
-// Safe to call with nil or if RevisionSequencer is not available.
-func (s *Store) UnsubscribeFromWatermark(ch chan int64) {
-	if s.revisionSequencer == nil || ch == nil {
-		return
-	}
-	s.revisionSequencer.Unsubscribe(ch)
 }
 
 // RangeLatestMultiplexed performs a range query using the ReadBatcher for reduced connection overhead.
