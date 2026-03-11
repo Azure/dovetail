@@ -746,28 +746,6 @@ func (b *Backend) GetLatestEventDirect(ctx context.Context, key []byte) (*backen
 	return &event, true, nil
 }
 
-// GetEventByIDDirect fetches an event by ID using a direct pool query.
-// This avoids acquiring a dedicated connection, reducing pool contention.
-func (b *Backend) GetEventByIDDirect(ctx context.Context, eventID int64) (*backend.Event, error) {
-	var event backend.Event
-	err := b.readPool.QueryRow(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_events
-		WHERE event_id = $1
-	`, eventID).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-
-	if err == pgx.ErrNoRows {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to get event by ID direct: %w", err)
-	}
-
-	return &event, nil
-}
-
 // Close releases all resources
 func (b *Backend) Close() error {
 	b.cancel() // Cancel all pending operations, signals cleanup workers to drain
@@ -810,26 +788,6 @@ func (b *Backend) Close() error {
 		// the context so operations will fail. Just continue.
 	}
 	return nil
-}
-
-// GetVersion returns the version number stored in metadata, or 0 if not set
-func (b *Backend) GetVersion(ctx context.Context) (uint64, error) {
-	var version uint64
-	err := b.pool.QueryRow(ctx, "SELECT COALESCE((SELECT version FROM metadata WHERE id = 1), 0)").Scan(&version)
-	if err != nil {
-		return 0, err
-	}
-	return version, nil
-}
-
-// RevisionBlockSizeValue returns the configured revision block size.
-func (b *Backend) RevisionBlockSizeValue() int64 {
-	return b.revisionBlockSize
-}
-
-// SequencerBatchSize returns the configured sequencer batch size (0 = use default).
-func (b *Backend) SequencerBatchSize() uint64 {
-	return b.sequencerBatchSize
 }
 
 // Type aliases to backend types for backward compatibility.

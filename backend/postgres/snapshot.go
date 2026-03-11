@@ -13,28 +13,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// PostgresSnapshot extends backend.Snapshot with postgres-specific optimizations for the
-// kv_events/kv_latest tables. Server layer can type-assert to this interface
-// to use postgres-native operations that bypass the legacy kv table.
-type PostgresSnapshot interface {
-	backend.Snapshot
-
-	// Read path - joins kv_latest with kv_events
-	GetLatestEvent(ctx context.Context, key []byte) (*Event, error)
-	BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map[string]*Event, error)
-
-	// Historical revision queries
-	GetEventsByRevisionRange(ctx context.Context, minRevision, maxRevision int64) ([]*Event, error)
-
-	// Split read path for caching - separate queries on kv_latest and kv_events
-	GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error)
-	RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]LatestEntry, error)
-	BatchGetLatestEventIDs(ctx context.Context, keys [][]byte) (map[string]int64, error)
-	BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error)
-}
-
-// Ensure Snapshot implements PostgresSnapshot
-var _ PostgresSnapshot = (*Snapshot)(nil)
 var _ backend.Snapshot = (*Snapshot)(nil)
 
 // Snapshot implements the backend.Snapshot interface with true snapshot isolation.
@@ -437,120 +415,6 @@ func (s *Snapshot) RangeLatestEventIDsIter(ctx context.Context, startKey, endKey
 	return iter, nil
 }
 
-// GetEvent retrieves the latest value for a key by joining kv_latest with kv_events.
-// Returns nil if the key doesn't exist or is a tombstone (deleted).
-func (s *Snapshot) GetEvent(ctx context.Context, key []byte) (*Event, error) {
-	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
-	}
-
-	var event Event
-	err := s.tx.QueryRow(ctx, `
-		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
-		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
-		FROM kv_latest l
-		JOIN kv_events e ON l.event_id = e.event_id
-		WHERE l.key = $1
-	`, key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil // Key doesn't exist
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to get event: %w", err)
-	}
-
-	// Return nil if it's a tombstone (delete event)
-	if event.EventType == EventTypeDelete {
-		return nil, nil
-	}
-
-	return &event, nil
-}
-
-// RangeEvents retrieves events for a key range by joining kv_latest with kv_events.
-// Filters out tombstones using the denormalized event_type in kv_latest.
-func (s *Snapshot) RangeEvents(ctx context.Context, startKey, endKey []byte, limit int) ([]*Event, error) {
-	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
-	}
-
-	var query string
-	var args []interface{}
-
-	if len(endKey) == 0 {
-		if limit > 0 {
-			query = `
-				SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
-				       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
-				FROM kv_latest l
-				JOIN kv_events e ON l.event_id = e.event_id
-				WHERE l.key >= $1 AND l.event_type = 0
-				ORDER BY l.key
-				LIMIT $2
-			`
-			args = []interface{}{startKey, limit}
-		} else {
-			query = `
-				SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
-				       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
-				FROM kv_latest l
-				JOIN kv_events e ON l.event_id = e.event_id
-				WHERE l.key >= $1 AND l.event_type = 0
-				ORDER BY l.key
-			`
-			args = []interface{}{startKey}
-		}
-	} else {
-		if limit > 0 {
-			query = `
-				SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
-				       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
-				FROM kv_latest l
-				JOIN kv_events e ON l.event_id = e.event_id
-				WHERE l.key >= $1 AND l.key < $2 AND l.event_type = 0
-				ORDER BY l.key
-				LIMIT $3
-			`
-			args = []interface{}{startKey, endKey, limit}
-		} else {
-			query = `
-				SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
-				       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
-				FROM kv_latest l
-				JOIN kv_events e ON l.event_id = e.event_id
-				WHERE l.key >= $1 AND l.key < $2 AND l.event_type = 0
-				ORDER BY l.key
-			`
-			args = []interface{}{startKey, endKey}
-		}
-	}
-
-	rows, err := s.tx.Query(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query range events: %w", err)
-	}
-	defer rows.Close()
-
-	var events []*Event
-	for rows.Next() {
-		event := &Event{}
-		err := rows.Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-			&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan event row: %w", err)
-		}
-		events = append(events, event)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("range events row iteration error: %w", err)
-	}
-
-	return events, nil
-}
-
 // GetEventAtRevision retrieves the event for a key at a specific revision.
 // Queries kv_events directly for revision <= requested.
 func (s *Snapshot) GetEventAtRevision(ctx context.Context, key []byte, revision int64) (*Event, error) {
@@ -861,22 +725,6 @@ func (s *Snapshot) ScanWatchIndexAll(ctx context.Context, minRevision, maxRevisi
 		rows:  rows,
 		valid: false,
 	}, nil
-}
-
-// DeleteWatchIndexByRevision deletes all watch index entries with revision < maxRevision.
-func (s *Snapshot) DeleteWatchIndexByRevision(ctx context.Context, maxRevision int64) (int64, error) {
-	if s.closed {
-		return 0, fmt.Errorf("snapshot is closed")
-	}
-
-	result, err := s.tx.Exec(ctx, `
-		DELETE FROM kv_watch_index WHERE revision < $1
-	`, maxRevision)
-	if err != nil {
-		return 0, fmt.Errorf("failed to delete watch index entries: %w", err)
-	}
-
-	return result.RowsAffected(), nil
 }
 
 // ListWatchPatterns returns all registered watch patterns in the cluster.

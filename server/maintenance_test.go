@@ -176,10 +176,6 @@ func (m *mockSnapshotExporter) ScanWatchIndexAll(ctx context.Context, minRevisio
 	return nil, nil
 }
 
-func (m *mockSnapshotExporter) DeleteWatchIndexByRevision(ctx context.Context, maxRevision int64) (int64, error) {
-	return 0, nil
-}
-
 func (m *mockSnapshotExporter) ListWatchPatterns(ctx context.Context) ([]*backend.WatchPatternRegistration, error) {
 	return nil, nil
 }

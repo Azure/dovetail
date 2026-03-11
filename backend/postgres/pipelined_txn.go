@@ -539,17 +539,6 @@ func (t *PipelinedTxn) CleanupStaleWatchPatterns(ctx context.Context, olderThan 
 	return result.RowsAffected(), nil
 }
 
-// DeleteWatchIndexByRevision deletes all watch index entries with revision < maxRevision.
-func (t *PipelinedTxn) DeleteWatchIndexByRevision(ctx context.Context, maxRevision int64) (int64, error) {
-	result, err := t.conn.Exec(ctx, `
-		DELETE FROM kv_watch_index WHERE revision < $1
-	`, maxRevision)
-	if err != nil {
-		return 0, fmt.Errorf("failed to delete watch index entries: %w", err)
-	}
-	return result.RowsAffected(), nil
-}
-
 // GetCompactedRevision retrieves the compacted revision from storage.
 func (t *PipelinedTxn) GetCompactedRevision(ctx context.Context) (int64, error) {
 	var revision int64

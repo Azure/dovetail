@@ -381,10 +381,6 @@ type Txn interface {
 	// Returns the number of patterns removed.
 	CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error)
 
-	// DeleteWatchIndexByRevision deletes all watch index entries with revision < maxRevision.
-	// Used during compaction to clean up old entries.
-	DeleteWatchIndexByRevision(ctx context.Context, maxRevision int64) (int64, error)
-
 	// ============================================================
 	// Compacted Revision Operations
 	// ============================================================
@@ -557,10 +553,6 @@ type Snapshot interface {
 	// Caller must call Close() on the iterator when done.
 	ScanWatchIndexAll(ctx context.Context, minRevision, maxRevision int64) (WatchIndexIterator, error)
 
-	// DeleteWatchIndexByRevision deletes all watch index entries with revision < maxRevision.
-	// Used during compaction to clean up old entries.
-	DeleteWatchIndexByRevision(ctx context.Context, maxRevision int64) (int64, error)
-
 	// ============================================================
 	// Watch Registry Operations
 	// ============================================================
@@ -704,20 +696,6 @@ type PipelinedBackend interface {
 	BeginPipelined(ctx context.Context) (PipelinedTxn, error)
 }
 
-// PooledBackend is implemented by backends that expose connection pools.
-// This allows the server layer to create optimized read paths.
-type PooledBackend interface {
-	Backend
-
-	// GetReadPool returns the read connection pool.
-	// The returned value is implementation-specific (e.g., *pgxpool.Pool).
-	GetReadPool() interface{}
-
-	// GetRangeMultiplexer returns the range query multiplexer if available.
-	// The returned value is implementation-specific.
-	GetRangeMultiplexer() interface{}
-}
-
 // StatelessSnapshot is a read-only view without transaction overhead.
 // Unlike regular Snapshot which starts a transaction, this runs queries
 // directly for higher throughput at the cost of no isolation guarantees.
@@ -758,10 +736,6 @@ type DirectQueryBackend interface {
 	// This avoids acquiring a dedicated connection, reducing pool contention.
 	// Returns (event, found, error). Returns (nil, false, nil) if key not found.
 	GetLatestEventDirect(ctx context.Context, key []byte) (*Event, bool, error)
-
-	// GetEventByIDDirect fetches an event by ID using a direct pool query.
-	// Returns nil if not found.
-	GetEventByIDDirect(ctx context.Context, eventID int64) (*Event, error)
 }
 
 // EventFetcher is implemented by types that can fetch events by ID.
