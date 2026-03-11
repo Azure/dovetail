@@ -17,9 +17,9 @@ import (
 
 // Revision block allocation constants.
 const (
-	// DefaultRevisionBlockSize is the default number of revisions allocated per
+	// defaultRevisionBlockSize is the default number of revisions allocated per
 	// sequence block via nextval().
-	DefaultRevisionBlockSize int64 = 10_000
+	defaultRevisionBlockSize int64 = 10_000
 )
 
 // Connection pool and backend configuration constants.
@@ -400,7 +400,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	// Resolve revision block size with zero-value fallback
 	resolvedRevisionBlockSize := cfg.RevisionBlockSize
 	if resolvedRevisionBlockSize == 0 {
-		resolvedRevisionBlockSize = DefaultRevisionBlockSize
+		resolvedRevisionBlockSize = defaultRevisionBlockSize
 	}
 
 	// Create schema using write pool
