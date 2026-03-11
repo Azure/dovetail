@@ -129,6 +129,12 @@ func (a *TxnSnapshotAdapter) ScanWatchIndex(ctx context.Context, patternType bac
 	return nil, errors.New("ScanWatchIndex not supported on TxnSnapshotAdapter")
 }
 
+// ScanWatchIndexAll is not supported for transaction-based snapshots.
+// Watch index scanning requires snapshot-level access.
+func (a *TxnSnapshotAdapter) ScanWatchIndexAll(ctx context.Context, minRevision, maxRevision int64) (backend.WatchIndexIterator, error) {
+	return nil, errors.New("ScanWatchIndexAll not supported on TxnSnapshotAdapter")
+}
+
 // DeleteWatchIndexByRevision is not supported for transaction-based snapshots.
 // Watch index deletion requires snapshot-level access.
 func (a *TxnSnapshotAdapter) DeleteWatchIndexByRevision(ctx context.Context, maxRevision int64) (int64, error) {

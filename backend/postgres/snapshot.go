@@ -836,6 +836,33 @@ func (s *Snapshot) ScanWatchIndex(ctx context.Context, patternType backend.Watch
 	}, nil
 }
 
+// ScanWatchIndexAll returns an iterator over watch index entries across ALL patterns
+// within the given revision range. Entries are ordered by (pattern_type, pattern_key,
+// revision, sequence) for efficient fan-out to watchers grouped by pattern.
+// Uses the existing kv_watch_index_revision_idx on (revision) for the range filter.
+func (s *Snapshot) ScanWatchIndexAll(ctx context.Context, minRevision, maxRevision int64) (backend.WatchIndexIterator, error) {
+	if s.closed {
+		return nil, fmt.Errorf("snapshot is closed")
+	}
+
+	rows, err := s.tx.Query(ctx, `
+		SELECT pattern_type, pattern_key, revision, sequence, event_key, event_type,
+		       event_value, create_revision, mod_revision, version, COALESCE(lease_id, 0), event_id, COALESCE(prev_event_id, 0)
+		FROM kv_watch_index
+		WHERE revision >= $1
+		  AND revision <= $2
+		ORDER BY pattern_type, pattern_key, revision, sequence
+	`, minRevision, maxRevision)
+	if err != nil {
+		return nil, fmt.Errorf("failed to scan watch index all: %w", err)
+	}
+
+	return &WatchIndexIteratorImpl{
+		rows:  rows,
+		valid: false,
+	}, nil
+}
+
 // DeleteWatchIndexByRevision deletes all watch index entries with revision < maxRevision.
 func (s *Snapshot) DeleteWatchIndexByRevision(ctx context.Context, maxRevision int64) (int64, error) {
 	if s.closed {
