@@ -550,6 +550,14 @@ type Snapshot interface {
 	// Caller must call Close() on the iterator when done.
 	ScanWatchIndex(ctx context.Context, patternType WatchPatternType, patternKey []byte, minRevision, maxRevision int64) (WatchIndexIterator, error)
 
+	// ScanWatchIndexAll returns an iterator over watch index entries across ALL patterns
+	// within the given revision range. Entries are ordered by (pattern_type, pattern_key,
+	// revision, sequence) so the caller can fan out results to matching watchers efficiently.
+	// This is used by the broadcaster's single poll loop to bulk-read events for all watchers
+	// in one DB round-trip, keeping connection usage at O(1) regardless of watcher count.
+	// Caller must call Close() on the iterator when done.
+	ScanWatchIndexAll(ctx context.Context, minRevision, maxRevision int64) (WatchIndexIterator, error)
+
 	// DeleteWatchIndexByRevision deletes all watch index entries with revision < maxRevision.
 	// Used during compaction to clean up old entries.
 	DeleteWatchIndexByRevision(ctx context.Context, maxRevision int64) (int64, error)
