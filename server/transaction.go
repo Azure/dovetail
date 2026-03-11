@@ -2,16 +2,13 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
 
-	"github.com/oklog/ulid/v2"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 )
 
@@ -614,18 +611,4 @@ func (t *Transaction) Revision() int64 {
 // to update the transaction's current revision before executing each command.
 func (t *Transaction) SetRevision(revision int64) {
 	t.revision = revision
-}
-
-// Generate a new ULID
-func newULID() (string, error) {
-	// Create a new entropy source
-	entropy := ulid.Monotonic(rand.Reader, 0)
-
-	// Generate a new ULID
-	id, err := ulid.New(ulid.Timestamp(time.Now()), entropy)
-	if err != nil {
-		return "", err
-	}
-
-	return id.String(), nil
 }
