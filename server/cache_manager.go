@@ -32,6 +32,19 @@ type CacheManager struct {
 	// Configurable limits (0 = use compiled default)
 	maxDiskUsage int64 // Maximum disk space for the on-disk cache (default: 10 GB)
 	shardCount   int   // Number of shards in the in-memory cache (default: 128)
+
+	// diskEnabled controls whether the Pebble disk cache layer is active.
+	// When false, only the in-memory MemCache layer is used; the backing
+	// DiskCache is replaced with a no-op stub. Default is true.
+	diskEnabled *bool // nil = default (true)
+
+	// Pebble disk cache tuning (0 = use compiled default)
+	diskMemTableSize                int   // Pebble memtable size in bytes
+	diskMemTableStopWritesThreshold int   // Number of memtables before write stall
+	diskMaxConcurrentCompactions    int   // Maximum concurrent compaction operations
+	diskL0CompactionThreshold       int   // L0 files triggering compaction
+	diskL0StopWritesThreshold       int   // L0 files triggering write stall
+	diskCacheSize                   int64 // Pebble block cache size in bytes
 }
 
 // NewCacheManager creates a new CacheManager with the given configuration.
@@ -59,19 +72,36 @@ func (cm *CacheManager) Open(ctx context.Context) error {
 		return fmt.Errorf("failed to create cache directory: %w", err)
 	}
 
-	// Configure bitcache (Pebble-based)
-	maxDisk := int64(defaultCacheMaxDiskUsage)
-	if cm.maxDiskUsage > 0 {
-		maxDisk = cm.maxDiskUsage
-	}
-	cacheConfig := bitcache.DiskCacheConfig{
-		MaxDiskUsage: maxDisk,
-	}
+	// Determine whether the Pebble disk cache layer is enabled.
+	// Default is true; setting --cache-disk-enabled=false uses only MemCache.
+	useDisk := cm.diskEnabled == nil || *cm.diskEnabled
 
-	// Create bitcache with ByteSliceMarshaler for []byte values
-	diskCache, err := bitcache.NewDiskCacheWithConfig(cm.cacheDir, cacheConfig, bitcache.ByteSliceMarshaler{})
-	if err != nil {
-		return fmt.Errorf("failed to create bitcache: %w", err)
+	// Create the backing cache — either Pebble or a no-op stub.
+	var backing bitcache.Cache[[]byte]
+	if useDisk {
+		maxDisk := int64(defaultCacheMaxDiskUsage)
+		if cm.maxDiskUsage > 0 {
+			maxDisk = cm.maxDiskUsage
+		}
+		cacheConfig := bitcache.DiskCacheConfig{
+			MaxDiskUsage:                maxDisk,
+			MemTableSize:                cm.diskMemTableSize,
+			MemTableStopWritesThreshold: cm.diskMemTableStopWritesThreshold,
+			MaxConcurrentCompactions:    cm.diskMaxConcurrentCompactions,
+			L0CompactionThreshold:       cm.diskL0CompactionThreshold,
+			L0StopWritesThreshold:       cm.diskL0StopWritesThreshold,
+			CacheSize:                   cm.diskCacheSize,
+		}
+
+		diskCache, err := bitcache.NewDiskCacheWithConfig(cm.cacheDir, cacheConfig, bitcache.ByteSliceMarshaler{})
+		if err != nil {
+			return fmt.Errorf("failed to create bitcache: %w", err)
+		}
+		backing = diskCache
+		logger.InfoContext(ctx, "Disk cache enabled (Pebble)", "dir", cm.cacheDir)
+	} else {
+		backing = bitcache.NewNoOpCache[[]byte]()
+		logger.InfoContext(ctx, "Disk cache disabled, using memory-only cache")
 	}
 
 	// Wrap with memory cache layer
@@ -79,7 +109,7 @@ func (cm *CacheManager) Open(ctx context.Context) error {
 	if cm.shardCount > 0 {
 		shards = cm.shardCount
 	}
-	memCache, err := bitcache.NewMemCache[[]byte](diskCache, bitcache.MemCacheConfig{
+	memCache, err := bitcache.NewMemCache[[]byte](backing, bitcache.MemCacheConfig{
 		MaxMemoryBytes: cm.memorySize,
 		EvictionPolicy: bitcache.EvictionLFU,
 		ShardCount:     shards,
@@ -90,7 +120,7 @@ func (cm *CacheManager) Open(ctx context.Context) error {
 		},
 	})
 	if err != nil {
-		diskCache.Close()
+		backing.Close()
 		return fmt.Errorf("failed to create memory cache: %w", err)
 	}
 

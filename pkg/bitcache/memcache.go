@@ -296,6 +296,12 @@ func estimateValueSize[V any](value V) int64 {
 		return int64(sizer.Size())
 	}
 
+	// Fast path for []byte — the dominant value type in Dovetail's cache.
+	// Avoids reflect.ValueOf() overhead on the hot path.
+	if b, ok := any(value).([]byte); ok {
+		return int64(unsafe.Sizeof(value)) + int64(len(b))
+	}
+
 	// Fall back to unsafe.Sizeof
 	// Note: This gives size of the value itself, not deep size for pointers/slices
 	// For []byte specifically, this only counts the slice header, not the data
@@ -561,8 +567,16 @@ func (s *cacheShard[V]) shouldFlush(threshold int64) bool {
 	return s.dirty.Load() && s.memorySize.Load() >= threshold
 }
 
-// swapAndCollect atomically collects entries and clears the page for async flushing.
-// Returns entries for workers to flush (restores async flush to prevent coordinator blocking).
+// swapAndCollect atomically swaps the active page and collects entries for
+// async flushing. The shard write lock (s.mu) is held only for the O(1) swap
+// operation, not for the O(entries) collection walk, minimizing writer stalls.
+//
+// Flow:
+//  1. Acquire flushMu (prevents concurrent swaps on this shard).
+//  2. Acquire s.mu — swap activeIdx and install a fresh page (O(1)).
+//  3. Release s.mu — writers can resume immediately on the new page.
+//  4. Walk the old page outside s.mu to collect entries and adjust memory.
+//  5. Release flushMu.
 func (s *cacheShard[V]) swapAndCollect() []struct {
 	Key   int64
 	Value V
@@ -574,48 +588,59 @@ func (s *cacheShard[V]) swapAndCollect() []struct {
 		return nil // Nothing to flush
 	}
 
+	// --- Critical section: O(1) under shard write lock ---
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	oldIdx := s.activeIdx.Load()
 	oldPage := s.pages[oldIdx]
 
 	if oldPage == nil || len(oldPage.entries) == 0 {
 		s.dirty.Store(false)
+		s.memorySize.Store(0)
+		s.mu.Unlock()
 		return nil
 	}
 
-	// Collect entries for flushing (copies slice headers, keeps byte data alive)
+	// Install a fresh page at the old index. Swap activeIdx so new writers
+	// target the other slot which already has the (now stale) inactive page,
+	// but we overwrite oldIdx with a clean page so the next swap cycle has
+	// a clean target. The key insight: after the swap, the old page at
+	// oldIdx is only reachable by readers (via inactivePage()) and by us.
+	s.pages[oldIdx] = &shardPage[V]{
+		entries: make(map[int64]*cacheEntry[V], 64),
+		lruList: newLRUList[V](),
+	}
+	newIdx := 1 - oldIdx
+	s.activeIdx.Store(newIdx)
+	s.dirty.Store(false)
+	s.memorySize.Store(0)
+
+	s.mu.Unlock()
+	// --- End critical section ---
+
+	// Walk old page outside s.mu — O(entries) but writers are not blocked.
+	// Readers may still access oldPage via inactivePage() until the next
+	// swap cycle replaces it. This is safe because we only read entry data.
 	entries := make([]struct {
 		Key   int64
 		Value V
 	}, 0, len(oldPage.entries))
 
+	var freedBytes int64
 	for _, entry := range oldPage.entries {
 		if entry != nil {
 			entries = append(entries, struct {
 				Key   int64
 				Value V
 			}{Key: entry.key, Value: entry.value})
+			freedBytes += entry.size
 		}
 	}
 
-	// Clear the old page - entries will be GC'd (no pooling)
-	for _, entry := range oldPage.entries {
-		if entry != nil {
-			if entry.lruNode != nil {
-				oldPage.lruList.remove(entry.lruNode)
-			}
-			s.memCache.memoryUsed.Add(-entry.size)
-		}
+	// Batch-decrement global memory counter once (cheaper than per-entry atomic ops).
+	if freedBytes > 0 {
+		s.memCache.memoryUsed.Add(-freedBytes)
 	}
-
-	// Reuse the existing map to avoid allocating new maps on every swap.
-	clear(oldPage.entries)
-	oldPage.lruList = newLRUList[V]()
-
-	s.dirty.Store(false)
-	s.memorySize.Store(0)
 
 	// Return entries for async flush by workers (NOT inline BatchSet)
 	return entries

@@ -123,10 +123,10 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&rangeMuxInputBuffer, "range-mux-input-buffer", 1000, "")
 
 	// Key lookup batcher tuning (C11)
-	cmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 4, "")
-	cmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 100, "")
-	cmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "1ms", "")
-	cmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 5000, "")
+	cmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 8, "")
+	cmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 500, "")
+	cmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "2ms", "")
+	cmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 10000, "")
 
 	// Sequencer tuning (C12)
 	cmd.Flags().Uint64Var(&sequencerBatchSize, "sequencer-batch-size", 1000, "")
@@ -134,6 +134,15 @@ func newTestCmd() *cobra.Command {
 	// Cache tuning (C13)
 	cmd.Flags().Int64Var(&cacheMaxDiskUsage, "cache-max-disk-usage", 10737418240, "")
 	cmd.Flags().IntVar(&cacheShardCount, "cache-shard-count", 128, "")
+
+	// Pebble disk cache tuning (C18)
+	cmd.Flags().BoolVar(&cacheDiskEnabled, "cache-disk-enabled", true, "")
+	cmd.Flags().IntVar(&cacheDiskMemTableSize, "cache-disk-memtable-size", 0, "")
+	cmd.Flags().IntVar(&cacheDiskMemTableStopWritesThreshold, "cache-disk-memtable-stop-writes-threshold", 0, "")
+	cmd.Flags().IntVar(&cacheDiskMaxConcurrentCompactions, "cache-disk-max-concurrent-compactions", 0, "")
+	cmd.Flags().IntVar(&cacheDiskL0CompactionThreshold, "cache-disk-l0-compaction-threshold", 0, "")
+	cmd.Flags().IntVar(&cacheDiskL0StopWritesThreshold, "cache-disk-l0-stop-writes-threshold", 0, "")
+	cmd.Flags().Int64Var(&cacheDiskCacheSize, "cache-disk-cache-size", 0, "")
 
 	// Maintenance tuning (C14)
 	cmd.Flags().Int64Var(&dbSizeQuota, "db-size-quota", 8589934592, "")
@@ -250,6 +259,14 @@ func resetFlags() {
 	// Cache tuning (C13)
 	cacheMaxDiskUsage = 0
 	cacheShardCount = 0
+	// Pebble disk cache tuning (C18)
+	cacheDiskEnabled = false
+	cacheDiskMemTableSize = 0
+	cacheDiskMemTableStopWritesThreshold = 0
+	cacheDiskMaxConcurrentCompactions = 0
+	cacheDiskL0CompactionThreshold = 0
+	cacheDiskL0StopWritesThreshold = 0
+	cacheDiskCacheSize = 0
 	// Maintenance tuning (C14)
 	dbSizeQuota = 0
 	snapshotChunkSize = 0

@@ -23,16 +23,28 @@ const (
 	defaultDiskCheckInterval = 1 * time.Minute
 
 	// defaultMemTableSize is the Pebble memtable size. Larger values batch
-	// more writes in memory before flushing to L0 (4 MB).
-	defaultMemTableSize = 4 << 20
+	// more writes in memory before flushing to L0 (32 MB).
+	defaultMemTableSize = 32 << 20
 
 	// defaultL0CompactionThreshold is the number of L0 files that triggers
 	// Pebble compaction. Lower values keep read amplification down.
-	defaultL0CompactionThreshold = 4
+	defaultL0CompactionThreshold = 8
 
 	// defaultBlockCacheSize is the Pebble block cache size. A larger cache
 	// reduces disk I/O and shard lock contention (256 MB).
 	defaultBlockCacheSize = 256 * 1024 * 1024
+
+	// defaultMemTableStopWritesThreshold is the number of memtables allowed
+	// before Pebble stalls writes waiting for flush. With 4 flush workers,
+	// the default Pebble value of 2 is too low, causing write stalls when
+	// only 1 active + 1 frozen memtable are available. Setting to 4 matches
+	// the AdminStore configuration and allows 1 active + 3 queued memtables.
+	defaultMemTableStopWritesThreshold = 4
+
+	// defaultMaxConcurrentCompactions is the maximum number of concurrent
+	// compaction operations Pebble will run. Higher values speed up compaction
+	// at the cost of more CPU and I/O bandwidth.
+	defaultMaxConcurrentCompactions = 2
 
 	// maxOpenFiles caps the number of file descriptors Pebble keeps open.
 	maxOpenFiles = 500
@@ -104,12 +116,28 @@ type DiskCacheConfig struct {
 	DiskCheckInterval time.Duration
 
 	// MemTableSize is the size of Pebble's memtable in bytes
-	// If 0, defaults to 4MB
+	// If 0, defaults to 32MB
 	MemTableSize int
 
+	// MemTableStopWritesThreshold is the number of memtables allowed before
+	// Pebble stalls writes. Must be >= 2. With flush workers, this should be
+	// high enough to avoid stalls (default 4 = 1 active + 3 queued).
+	// If 0, defaults to 4.
+	MemTableStopWritesThreshold int
+
+	// MaxConcurrentCompactions is the maximum number of concurrent compaction
+	// operations. Higher values speed up compaction at the cost of more CPU/IO.
+	// If 0, defaults to 2.
+	MaxConcurrentCompactions int
+
 	// L0CompactionThreshold is the number of L0 files that triggers compaction
-	// If 0, defaults to 4
+	// If 0, defaults to 8
 	L0CompactionThreshold int
+
+	// L0StopWritesThreshold is the number of L0 files at which Pebble stalls
+	// writes until compaction catches up. If 0, defaults to
+	// L0CompactionThreshold * l0StopWritesMultiplier (3x).
+	L0StopWritesThreshold int
 
 	// CacheSize is the size of Pebble's block cache in bytes
 	// A larger cache reduces disk I/O and lock contention on cache shards
@@ -134,8 +162,17 @@ func NewDiskCacheWithConfig[V any](dir string, config DiskCacheConfig, marshaler
 	if config.MemTableSize <= 0 {
 		config.MemTableSize = defaultMemTableSize
 	}
+	if config.MemTableStopWritesThreshold <= 0 {
+		config.MemTableStopWritesThreshold = defaultMemTableStopWritesThreshold
+	}
+	if config.MaxConcurrentCompactions <= 0 {
+		config.MaxConcurrentCompactions = defaultMaxConcurrentCompactions
+	}
 	if config.L0CompactionThreshold <= 0 {
 		config.L0CompactionThreshold = defaultL0CompactionThreshold
+	}
+	if config.L0StopWritesThreshold <= 0 {
+		config.L0StopWritesThreshold = config.L0CompactionThreshold * l0StopWritesMultiplier
 	}
 	if config.CacheSize <= 0 {
 		config.CacheSize = defaultBlockCacheSize
@@ -148,11 +185,13 @@ func NewDiskCacheWithConfig[V any](dir string, config DiskCacheConfig, marshaler
 
 	// Configure Pebble options optimized for cache workload (no durability needed)
 	opts := &pebble.Options{
-		Cache:                 blockCache,
-		MaxOpenFiles:          maxOpenFiles,
-		MemTableSize:          uint64(config.MemTableSize),
-		L0CompactionThreshold: config.L0CompactionThreshold,
-		L0StopWritesThreshold: config.L0CompactionThreshold * l0StopWritesMultiplier,
+		Cache:                       blockCache,
+		MaxOpenFiles:                maxOpenFiles,
+		MemTableSize:                uint64(config.MemTableSize),
+		MemTableStopWritesThreshold: config.MemTableStopWritesThreshold,
+		MaxConcurrentCompactions:    func() int { return config.MaxConcurrentCompactions },
+		L0CompactionThreshold:       config.L0CompactionThreshold,
+		L0StopWritesThreshold:       config.L0StopWritesThreshold,
 		Levels: []pebble.LevelOptions{
 			{TargetFileSize: targetFileSize},
 		},

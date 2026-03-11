@@ -450,19 +450,19 @@
 
 # Number of dedicated key lookup workers.
 # CLI flag: --key-lookup-workers
-#DOVETAIL_KEY_LOOKUP_WORKERS=4
+#DOVETAIL_KEY_LOOKUP_WORKERS=8
 
 # Max keys per key lookup batch before flush.
 # CLI flag: --key-lookup-batch-size
-#DOVETAIL_KEY_LOOKUP_BATCH_SIZE=100
+#DOVETAIL_KEY_LOOKUP_BATCH_SIZE=500
 
 # Max time to wait before flushing key lookup batch (Go duration syntax).
 # CLI flag: --key-lookup-batch-wait
-#DOVETAIL_KEY_LOOKUP_BATCH_WAIT=1ms
+#DOVETAIL_KEY_LOOKUP_BATCH_WAIT=2ms
 
 # Input channel buffer size per key lookup worker.
 # CLI flag: --key-lookup-input-buffer
-#DOVETAIL_KEY_LOOKUP_INPUT_BUFFER=5000
+#DOVETAIL_KEY_LOOKUP_INPUT_BUFFER=10000
 
 # =============================================================================
 # SEQUENCER TUNING
@@ -483,6 +483,44 @@
 # Number of shards in in-memory cache. Must be a power of 2.
 # CLI flag: --cache-shard-count
 #DOVETAIL_CACHE_SHARD_COUNT=128
+
+# =============================================================================
+# PEBBLE DISK CACHE TUNING
+# =============================================================================
+
+# Enable or disable the Pebble disk cache layer. When false, only the in-memory
+# MemCache layer is used; entries are lost on restart. Default is true.
+# CLI flag: --cache-disk-enabled
+#DOVETAIL_CACHE_DISK_ENABLED=true
+
+# Pebble memtable size in bytes. Larger values batch more writes before flushing
+# to L0 (default: 32 MB).
+# CLI flag: --cache-disk-memtable-size
+#DOVETAIL_CACHE_DISK_MEMTABLE_SIZE=33554432
+
+# Number of memtables allowed before Pebble stalls writes. Must be >= 2.
+# With 4 flush workers, the Pebble default of 2 is too low (default: 4).
+# CLI flag: --cache-disk-memtable-stop-writes-threshold
+#DOVETAIL_CACHE_DISK_MEMTABLE_STOP_WRITES_THRESHOLD=4
+
+# Maximum concurrent compaction operations. Higher values speed up compaction
+# at the cost of more CPU and I/O (default: 2).
+# CLI flag: --cache-disk-max-concurrent-compactions
+#DOVETAIL_CACHE_DISK_MAX_CONCURRENT_COMPACTIONS=2
+
+# Number of L0 files that triggers compaction (default: 8).
+# CLI flag: --cache-disk-l0-compaction-threshold
+#DOVETAIL_CACHE_DISK_L0_COMPACTION_THRESHOLD=8
+
+# Number of L0 files at which Pebble stalls writes. 0 = auto
+# (L0CompactionThreshold * 3, i.e. 24 with default settings).
+# CLI flag: --cache-disk-l0-stop-writes-threshold
+#DOVETAIL_CACHE_DISK_L0_STOP_WRITES_THRESHOLD=0
+
+# Pebble block cache size in bytes. A larger cache reduces disk I/O for reads
+# (default: 256 MB).
+# CLI flag: --cache-disk-cache-size
+#DOVETAIL_CACHE_DISK_CACHE_SIZE=268435456
 
 # =============================================================================
 # MAINTENANCE TUNING

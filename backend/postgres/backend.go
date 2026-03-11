@@ -119,10 +119,10 @@ type PoolConfig struct {
 	RangeMuxInputBuffer int           // Input channel buffer size per worker (default: 1000)
 
 	// Key lookup batcher config (0 = use compiled default)
-	KeyLookupWorkers     int           // Number of dedicated key lookup workers (default: 4)
-	KeyLookupBatchSize   int           // Max keys per batch before flush (default: 100)
-	KeyLookupBatchWait   time.Duration // Max time to wait before flush (default: 1ms)
-	KeyLookupInputBuffer int           // Input channel buffer size per worker (default: 5000)
+	KeyLookupWorkers     int           // Number of dedicated key lookup workers (default: 8)
+	KeyLookupBatchSize   int           // Max keys per batch before flush (default: 500)
+	KeyLookupBatchWait   time.Duration // Max time to wait before flush (default: 2ms)
+	KeyLookupInputBuffer int           // Input channel buffer size per worker (default: 10000)
 
 	// Sequencer batch size (0 = use compiled default)
 	SequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (default: 1000)
@@ -709,6 +709,15 @@ func (b *Backend) PoolStats() (write, read *pgxpool.Stat) {
 // GetRangeMultiplexer returns the range query multiplexer for efficient batched reads
 func (b *Backend) GetRangeMultiplexer() *RangeQueryMultiplexer {
 	return b.rangeMultiplexer
+}
+
+// KeyLookupBatcherStats returns a snapshot of performance counters for the key
+// lookup batcher. Returns zero-value stats if the batcher is not initialized.
+func (b *Backend) KeyLookupBatcherStats() KeyLookupBatcherStats {
+	if b.keyLookupBatcher == nil {
+		return KeyLookupBatcherStats{}
+	}
+	return b.keyLookupBatcher.Stats()
 }
 
 // GetLatestEventDirect fetches the latest event for a key using a direct pool query.

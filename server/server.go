@@ -150,10 +150,10 @@ type Options struct {
 	RangeMuxInputBuffer int           // Input channel buffer size per worker (default 1000)
 
 	// Key lookup batcher tuning (C11)
-	KeyLookupWorkers     int           // Number of dedicated key lookup workers (default 4)
-	KeyLookupBatchSize   int           // Max keys per batch before flush (default 100)
-	KeyLookupBatchWait   time.Duration // Max time to wait before flush (default 1ms)
-	KeyLookupInputBuffer int           // Input channel buffer size per worker (default 5000)
+	KeyLookupWorkers     int           // Number of dedicated key lookup workers (default 8)
+	KeyLookupBatchSize   int           // Max keys per batch before flush (default 500)
+	KeyLookupBatchWait   time.Duration // Max time to wait before flush (default 2ms)
+	KeyLookupInputBuffer int           // Input channel buffer size per worker (default 10000)
 
 	// Sequencer tuning (C12)
 	SequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (default 1000)
@@ -161,6 +161,15 @@ type Options struct {
 	// Cache tuning (C13)
 	CacheMaxDiskUsage int64 // Maximum disk space for on-disk cache in bytes (default 10 GB)
 	CacheShardCount   int   // Number of shards in in-memory cache (default 128, must be power of 2)
+
+	// Pebble disk cache tuning (C18)
+	CacheDiskEnabled                     *bool // Enable Pebble disk cache layer (default true, nil = true)
+	CacheDiskMemTableSize                int   // Pebble memtable size in bytes (default 32 MB)
+	CacheDiskMemTableStopWritesThreshold int   // Memtables allowed before write stall (default 4)
+	CacheDiskMaxConcurrentCompactions    int   // Max concurrent Pebble compactions (default 2)
+	CacheDiskL0CompactionThreshold       int   // L0 files triggering compaction (default 8)
+	CacheDiskL0StopWritesThreshold       int   // L0 files triggering write stall (default 24, i.e. 8*3)
+	CacheDiskCacheSize                   int64 // Pebble block cache size in bytes (default 256 MB)
 
 	// Maintenance tuning (C14)
 	DbSizeQuota       int64 // Database size quota reported in Status RPC in bytes (default 8 GB)
@@ -257,6 +266,15 @@ func NewServer(opts *Options) (*Server, error) {
 		concreteStore.cacheShardCount = opts.CacheShardCount
 		concreteStore.sequencerBatchSize = opts.SequencerBatchSize
 		concreteStore.compactionBatchSize = opts.CompactionBatchSize
+
+		// Wire Pebble disk cache tuning parameters to the CacheManager
+		concreteStore.cacheManager.diskEnabled = opts.CacheDiskEnabled
+		concreteStore.cacheManager.diskMemTableSize = opts.CacheDiskMemTableSize
+		concreteStore.cacheManager.diskMemTableStopWritesThreshold = opts.CacheDiskMemTableStopWritesThreshold
+		concreteStore.cacheManager.diskMaxConcurrentCompactions = opts.CacheDiskMaxConcurrentCompactions
+		concreteStore.cacheManager.diskL0CompactionThreshold = opts.CacheDiskL0CompactionThreshold
+		concreteStore.cacheManager.diskL0StopWritesThreshold = opts.CacheDiskL0StopWritesThreshold
+		concreteStore.cacheManager.diskCacheSize = opts.CacheDiskCacheSize
 	}
 
 	// Generate instance ID for multi-instance lease expiration tracking

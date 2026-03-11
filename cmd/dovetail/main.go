@@ -160,6 +160,14 @@ var (
 	// Cache tuning (C13)
 	cacheMaxDiskUsage int64
 	cacheShardCount   int
+	// Pebble disk cache tuning (C18)
+	cacheDiskEnabled                     bool
+	cacheDiskMemTableSize                int
+	cacheDiskMemTableStopWritesThreshold int
+	cacheDiskMaxConcurrentCompactions    int
+	cacheDiskL0CompactionThreshold       int
+	cacheDiskL0StopWritesThreshold       int
+	cacheDiskCacheSize                   int64
 	// Maintenance tuning (C14)
 	dbSizeQuota       int64
 	snapshotChunkSize int
@@ -306,6 +314,15 @@ var envVarBindings = []envVarBinding{
 	// Cache tuning (C13)
 	{flag: "cache-max-disk-usage", envVar: "DOVETAIL_CACHE_MAX_DISK_USAGE"},
 	{flag: "cache-shard-count", envVar: "DOVETAIL_CACHE_SHARD_COUNT"},
+
+	// Pebble disk cache tuning (C18)
+	{flag: "cache-disk-enabled", envVar: "DOVETAIL_CACHE_DISK_ENABLED"},
+	{flag: "cache-disk-memtable-size", envVar: "DOVETAIL_CACHE_DISK_MEMTABLE_SIZE"},
+	{flag: "cache-disk-memtable-stop-writes-threshold", envVar: "DOVETAIL_CACHE_DISK_MEMTABLE_STOP_WRITES_THRESHOLD"},
+	{flag: "cache-disk-max-concurrent-compactions", envVar: "DOVETAIL_CACHE_DISK_MAX_CONCURRENT_COMPACTIONS"},
+	{flag: "cache-disk-l0-compaction-threshold", envVar: "DOVETAIL_CACHE_DISK_L0_COMPACTION_THRESHOLD"},
+	{flag: "cache-disk-l0-stop-writes-threshold", envVar: "DOVETAIL_CACHE_DISK_L0_STOP_WRITES_THRESHOLD"},
+	{flag: "cache-disk-cache-size", envVar: "DOVETAIL_CACHE_DISK_CACHE_SIZE"},
 
 	// Maintenance tuning (C14)
 	{flag: "db-size-quota", envVar: "DOVETAIL_DB_SIZE_QUOTA"},
@@ -581,10 +598,10 @@ func main() {
 	rootCmd.Flags().IntVar(&rangeMuxInputBuffer, "range-mux-input-buffer", 1000, "Input channel buffer size per range multiplexer worker (default: 1000)")
 
 	// Key lookup batcher tuning flags (C11)
-	rootCmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 4, "Number of dedicated key lookup workers (default: 4)")
-	rootCmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 100, "Max keys per key lookup batch before flush (default: 100)")
-	rootCmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "1ms", "Max time to wait before flushing key lookup batch (default: 1ms)")
-	rootCmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 5000, "Input channel buffer size per key lookup worker (default: 5000)")
+	rootCmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 8, "Number of dedicated key lookup workers (default: 8)")
+	rootCmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 500, "Max keys per key lookup batch before flush (default: 500)")
+	rootCmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "2ms", "Max time to wait before flushing key lookup batch (default: 2ms)")
+	rootCmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 10000, "Input channel buffer size per key lookup worker (default: 10000)")
 
 	// Sequencer tuning flags (C12)
 	rootCmd.Flags().Uint64Var(&sequencerBatchSize, "sequencer-batch-size", 1000, "Sequence IDs allocated per batch from PostgreSQL (default: 1000)")
@@ -592,6 +609,15 @@ func main() {
 	// Cache tuning flags (C13)
 	rootCmd.Flags().Int64Var(&cacheMaxDiskUsage, "cache-max-disk-usage", 10737418240, "Maximum disk space for on-disk cache in bytes (default: 10 GB)")
 	rootCmd.Flags().IntVar(&cacheShardCount, "cache-shard-count", 128, "Number of shards in in-memory cache (default: 128, must be power of 2)")
+
+	// Pebble disk cache tuning flags (C18)
+	rootCmd.Flags().BoolVar(&cacheDiskEnabled, "cache-disk-enabled", true, "Enable Pebble disk cache layer (default: true, false = memory-only)")
+	rootCmd.Flags().IntVar(&cacheDiskMemTableSize, "cache-disk-memtable-size", 0, "Pebble memtable size in bytes (default: 32 MB, 0 = use default)")
+	rootCmd.Flags().IntVar(&cacheDiskMemTableStopWritesThreshold, "cache-disk-memtable-stop-writes-threshold", 0, "Memtables allowed before Pebble stalls writes (default: 4, 0 = use default)")
+	rootCmd.Flags().IntVar(&cacheDiskMaxConcurrentCompactions, "cache-disk-max-concurrent-compactions", 0, "Max concurrent Pebble compactions (default: 2, 0 = use default)")
+	rootCmd.Flags().IntVar(&cacheDiskL0CompactionThreshold, "cache-disk-l0-compaction-threshold", 0, "L0 files that trigger Pebble compaction (default: 8, 0 = use default)")
+	rootCmd.Flags().IntVar(&cacheDiskL0StopWritesThreshold, "cache-disk-l0-stop-writes-threshold", 0, "L0 files that trigger Pebble write stall (default: 24, 0 = use default)")
+	rootCmd.Flags().Int64Var(&cacheDiskCacheSize, "cache-disk-cache-size", 0, "Pebble block cache size in bytes (default: 256 MB, 0 = use default)")
 
 	// Maintenance tuning flags (C14)
 	rootCmd.Flags().Int64Var(&dbSizeQuota, "db-size-quota", 8589934592, "Database size quota reported in Status RPC in bytes (default: 8 GB)")
@@ -927,6 +953,14 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// Cache tuning (C13)
 		CacheMaxDiskUsage: cacheMaxDiskUsage,
 		CacheShardCount:   cacheShardCount,
+		// Pebble disk cache tuning (C18)
+		CacheDiskEnabled:                     &cacheDiskEnabled,
+		CacheDiskMemTableSize:                cacheDiskMemTableSize,
+		CacheDiskMemTableStopWritesThreshold: cacheDiskMemTableStopWritesThreshold,
+		CacheDiskMaxConcurrentCompactions:    cacheDiskMaxConcurrentCompactions,
+		CacheDiskL0CompactionThreshold:       cacheDiskL0CompactionThreshold,
+		CacheDiskL0StopWritesThreshold:       cacheDiskL0StopWritesThreshold,
+		CacheDiskCacheSize:                   cacheDiskCacheSize,
 		// Maintenance tuning (C14)
 		DbSizeQuota:       dbSizeQuota,
 		SnapshotChunkSize: snapshotChunkSize,
