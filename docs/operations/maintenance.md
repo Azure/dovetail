@@ -185,24 +185,21 @@ REINDEX DATABASE dovetail;
 REINDEX TABLE CONCURRENTLY kv_events;
 ```
 
-### Partition Management
+### Compaction Management
 
-The `kv_events` table is partitioned. Dovetail creates partitions automatically, but you can monitor and manage them:
+The `kv_events` table is a regular (non-partitioned) table. Dovetail runs background row-level DELETE compaction in three phases: (1) delete tombstones from `kv_latest`, (2) delete old events from `kv_events` using a NOT EXISTS anti-join against `kv_latest`, and (3) delete old watch index entries. Rows are deleted in batches to limit lock contention and WAL pressure.
+
+Autovacuum is tuned aggressively on `kv_events`, `kv_latest`, and `kv_watch_index` to reclaim space promptly after compaction deletes. You can monitor compaction progress with:
 
 ```sql
--- List partitions
-SELECT relname, pg_size_pretty(pg_total_relation_size(oid))
-FROM pg_class
-WHERE relname LIKE 'kv_events_%' AND relkind = 'r'
-ORDER BY relname;
+-- Check current compaction point
+SELECT compacted_revision, compacted_event_id, updated_at
+FROM kv_compaction;
 
--- Check partition boundaries
-SELECT child.relname,
-       pg_get_expr(child.relpartbound, child.oid)
-FROM pg_inherits
-JOIN pg_class parent ON pg_inherits.inhparent = parent.oid
-JOIN pg_class child ON pg_inherits.inhrelid = child.oid
-WHERE parent.relname = 'kv_events';
+-- Check table sizes
+SELECT pg_size_pretty(pg_total_relation_size('kv_events')) AS kv_events_size,
+       pg_size_pretty(pg_total_relation_size('kv_latest')) AS kv_latest_size,
+       pg_size_pretty(pg_total_relation_size('kv_watch_index')) AS kv_watch_index_size;
 ```
 
 ## Log Management

@@ -5,7 +5,7 @@ sidebar_position: 8
 
 # PostgreSQL Data Model
 
-Dovetail translates etcd's key-value semantics into a small set of PostgreSQL tables. This page describes the storage model at a high level — how events are recorded, how the latest state is tracked, how partitioning enables fast compaction, and how performance optimizations reduce the cost of PostgreSQL operations.
+Dovetail translates etcd's key-value semantics into a small set of PostgreSQL tables. This page describes the storage model at a high level — how events are recorded, how the latest state is tracked, how background row-level compaction reclaims storage, and how performance optimizations reduce the cost of PostgreSQL operations.
 
 ## Event Log
 
@@ -29,13 +29,13 @@ This avoids transferring large values over the network from PostgreSQL on every 
 
 The cache has two tiers: an in-memory layer for hot data, backed by an on-disk layer for larger working sets. New events are written into the cache at commit time, so subsequent reads for recently written data are served locally without a database round-trip. The cache is keyed by event ID, which is safe because events are append-only — an event ID always maps to the same data.
 
-## Partitioning and Compaction
+## Compaction
 
-The `kv_events` table is partitioned by range on the event ID. Each partition holds 10 million events. Dovetail proactively creates new partitions ahead of the current write position so that writes never block on partition creation.
+The `kv_events` table is a regular (non-partitioned) table. Dovetail uses background row-level DELETE compaction to remove superseded events and reclaim storage.
 
-Partitioning is the key to fast compaction. When Dovetail compacts old revisions, it doesn't delete individual rows. Instead, it checks whether any key in `kv_latest` still references an event within a given partition. If no live key points into a partition, the entire partition is dropped — an O(1) metadata operation in PostgreSQL that instantly reclaims storage. This makes compaction dramatically faster than row-level deletion and avoids the table bloat and vacuum pressure that per-row deletes would cause.
+A background worker runs every few seconds to advance the compaction point and delete old rows in three phases: (1) delete tombstones from `kv_latest`, (2) delete old events from `kv_events` using a NOT EXISTS anti-join against `kv_latest`, and (3) delete old watch index entries. Rows are deleted in configurable batches to limit lock contention and WAL pressure.
 
-A background worker runs every few seconds to advance the compaction point and check for droppable partitions. A `kv_compaction` table (single row) tracks the current compaction watermark.
+Autovacuum is tuned aggressively on `kv_events`, `kv_latest`, and `kv_watch_index` to reclaim space promptly after compaction deletes. A `kv_compaction` table (single row) tracks the current compaction watermark.
 
 ## Leases
 
@@ -55,7 +55,7 @@ Watchers poll the watch index by their pattern, scanning forward from their last
 
 When multiple Dovetail instances serve the same namespace, watch patterns are shared across instances through a `kv_watch_registry` table. Each instance periodically heartbeats its active patterns and discovers patterns registered by other instances, ensuring that all instances write watch index entries for all active watchers regardless of which instance the watcher is connected to.
 
-The watch index is cleaned up during compaction — when old partitions of `kv_events` are dropped, the corresponding watch index entries for those revisions are also deleted.
+The watch index is cleaned up during compaction — when old events are deleted from `kv_events`, the corresponding watch index entries for those revisions are also deleted.
 
 ## Revision Allocation
 

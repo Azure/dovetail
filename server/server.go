@@ -166,9 +166,9 @@ type Options struct {
 	DbSizeQuota       int64 // Database size quota reported in Status RPC in bytes (default 8 GB)
 	SnapshotChunkSize int   // Size of each chunk when streaming snapshots in bytes (default 64 KB)
 
-	// Partition tuning (C15)
-	PartitionSize     int64 // Number of revisions per partition (default 1000000)
-	PartitionHeadroom int64 // Target buffer of revisions ahead of current position (default 10000000)
+	// Compaction tuning (C15)
+	RevisionBlockSize   int64 // Revisions allocated per sequence block (default 10000)
+	CompactionBatchSize int   // Rows deleted per batch during background compaction (default 1000)
 
 	// Leader election configuration (always-on)
 	LeaderElection *LeaderElectionConfig
@@ -256,6 +256,7 @@ func NewServer(opts *Options) (*Server, error) {
 		concreteStore.cacheMaxDiskUsage = opts.CacheMaxDiskUsage
 		concreteStore.cacheShardCount = opts.CacheShardCount
 		concreteStore.sequencerBatchSize = opts.SequencerBatchSize
+		concreteStore.compactionBatchSize = opts.CompactionBatchSize
 	}
 
 	// Generate instance ID for multi-instance lease expiration tracking

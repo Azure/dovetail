@@ -238,12 +238,12 @@ When running as a systemd service, all configuration is typically done through
 | `--db-size-quota` | `DOVETAIL_DB_SIZE_QUOTA` | `8589934592` | Database size quota reported in Status RPC in bytes (8 GB) |
 | `--snapshot-chunk-size` | `DOVETAIL_SNAPSHOT_CHUNK_SIZE` | `65536` | Size of each chunk when streaming snapshots in bytes (64 KB) |
 
-### Partition Tuning Flags
+### Compaction Tuning Flags
 
 | Flag | Environment Variable | Default | Description |
 |------|---------------------|---------|-------------|
-| `--partition-size` | `DOVETAIL_PARTITION_SIZE` | `1000000` | Number of revisions per partition (minimum: 100000) |
-| `--partition-headroom` | `DOVETAIL_PARTITION_HEADROOM` | `10000000` | Target buffer of revisions ahead of current position |
+| `--revision-block-size` | `DOVETAIL_REVISION_BLOCK_SIZE` | `10000` | Number of revisions per compaction block (minimum: 100) |
+| `--compaction-batch-size` | `DOVETAIL_COMPACTION_BATCH_SIZE` | `1000` | Maximum rows deleted per compaction batch (minimum: 100) |
 
 ## Configuration Validation
 
@@ -256,8 +256,8 @@ with clear error messages:
 |-----------|------|
 | Sequence bump | `--sequence-bump-threshold` must be less than `--sequence-bump-size` |
 | Watch registry | `--registry-ttl` must be greater than `--registry-heartbeat-interval` |
-| Partitions | `--partition-headroom` must be ≥ `--partition-size` |
-| Partition minimum | `--partition-size` must be ≥ 100,000 |
+| Revision block size | `--revision-block-size` must be ≥ 100 |
+| Compaction batch size | `--compaction-batch-size` must be ≥ 100 |
 | Cache shards | `--cache-shard-count` must be a power of 2 |
 | DSN exclusivity | `--postgres-dsn` and `--postgres-dsn-file` are mutually exclusive |
 

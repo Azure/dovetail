@@ -122,7 +122,7 @@ func runDBReset(flags dbFlags, confirmClusterID uint64) error {
 		}
 	}
 
-	// kv_events requires CASCADE due to partitions
+	// kv_events uses CASCADE for safety (e.g., dependent indexes)
 	_, err = tx.Exec(ctx, "TRUNCATE TABLE kv_events RESTART IDENTITY CASCADE")
 	if err != nil {
 		return fmt.Errorf("failed to truncate kv_events: %w", err)
@@ -174,14 +174,6 @@ func runDBReset(flags dbFlags, confirmClusterID uint64) error {
 		fmt.Printf("  Warning: failed to drop dovetail sequences: %v\n", err)
 	} else {
 		fmt.Printf("  Dropped dovetail sequences\n")
-	}
-
-	// Clear partition metadata (keep only initial partition)
-	_, err = tx.Exec(ctx, `DELETE FROM kv_partitions WHERE partition_name != 'kv_events_0001'`)
-	if err != nil {
-		fmt.Printf("  Warning: failed to clear partition metadata: %v\n", err)
-	} else {
-		fmt.Printf("  Cleared partition metadata\n")
 	}
 
 	// Commit transaction

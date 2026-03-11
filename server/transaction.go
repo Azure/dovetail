@@ -4,13 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Azure/dovetail/backend"
-	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
 	"github.com/Azure/dovetail/pkg/partmap"
 
@@ -344,11 +342,6 @@ func (t *Transaction) Commit(ctx context.Context) error {
 	// Execute the batch commit through the backend
 	result, err := t.backendTxn.CommitBatch(ctx, req)
 	if err != nil {
-		// Check for partition exhaustion error and attempt recovery
-		if backend.IsPartitionError(err) {
-			t.handlePartitionError(ctx, err, req)
-		}
-
 		t.releaseConnection(isPipelined, pipelinedTxn)
 		return err
 	}
@@ -457,161 +450,6 @@ func (t *Transaction) buildCommitRequest() (*backend.CommitBatchRequest, []*back
 func (t *Transaction) releaseConnection(isPipelined bool, pipelinedTxn backend.PipelinedTxn) {
 	if isPipelined {
 		pipelinedTxn.Release()
-	}
-}
-
-// handlePartitionError attempts to recover from partition exhaustion errors.
-// With revision-based partitioning, partitions are keyed by revision (not event_id).
-func (t *Transaction) handlePartitionError(ctx context.Context, err error, req *backend.CommitBatchRequest) {
-	pgBackend, ok := t.store.backend.(*postgres.Backend)
-	if !ok {
-		return
-	}
-
-	// Extract PostgreSQL error details for additional context
-	pgErrDetails := backend.ExtractPartitionErrorDetails(err)
-
-	// Parse the failing revision from pg_detail if available
-	// Format: "Partition key of the failing row contains (revision) = (12345)."
-	var failingRevision int64
-	var failingPartNum int
-	if pgErrDetails != nil && pgErrDetails.Detail != "" {
-		if _, scanErr := fmt.Sscanf(pgErrDetails.Detail,
-			"Partition key of the failing row contains (revision) = (%d)",
-			&failingRevision); scanErr == nil && failingRevision > 0 {
-			failingPartNum = int((failingRevision - 1) / pgBackend.PartitionSizeValue())
-		}
-	}
-
-	// Get current max revision from events table
-	maxRevision, maxRevErr := pgBackend.GetMaxRevision(ctx)
-
-	// Calculate revision range from the batch request
-	var batchMinRevision, batchMaxRevision int64
-	for _, ev := range req.Events {
-		if batchMinRevision == 0 || ev.Revision < batchMinRevision {
-			batchMinRevision = ev.Revision
-		}
-		if ev.Revision > batchMaxRevision {
-			batchMaxRevision = ev.Revision
-		}
-	}
-
-	// Which partitions does the batch span?
-	batchStartPart := int((batchMinRevision - 1) / pgBackend.PartitionSizeValue())
-	batchEndPart := int((batchMaxRevision - 1) / pgBackend.PartitionSizeValue())
-
-	// Get ALL actual partitions from PostgreSQL
-	partitions, partErr := pgBackend.GetActualPartitionBoundaries(ctx)
-
-	// Build partition set for quick lookup
-	partitionSet := make(map[int]bool)
-	var partitionList []string
-	var maxPartNum int
-	for _, p := range partitions {
-		partNum := int((p.MaxRevision - 1) / pgBackend.PartitionSizeValue())
-		partitionSet[partNum] = true
-		partitionList = append(partitionList,
-			fmt.Sprintf("%s[%d-%d]", p.Name, p.MinRevision, p.MaxRevision))
-		if partNum > maxPartNum {
-			maxPartNum = partNum
-		}
-	}
-
-	// Find missing partitions in batch range
-	var missingPartitions []int
-	for pn := batchStartPart; pn <= batchEndPart; pn++ {
-		if !partitionSet[pn] {
-			missingPartitions = append(missingPartitions, pn)
-		}
-	}
-
-	// Check partition status for the target partition (highest partition in batch range)
-	targetPartNum := batchEndPart
-	targetPartName := fmt.Sprintf("kv_events_r%04d", targetPartNum)
-	partExists, partAttached, statusErr := pgBackend.GetPartitionStatus(ctx, targetPartName)
-
-	// Build log fields - put the most important diagnostic info first
-	logFields := []any{
-		"original_error", err,
-		// THE KEY DIAGNOSTIC: failing revision from pg_detail
-		"failing_revision", failingRevision,
-		"failing_partition", failingPartNum,
-		"failing_partition_exists", partitionSet[failingPartNum],
-		// PostgreSQL error details
-		"pg_detail", "",
-		"pg_hint", "",
-		// Batch revision range
-		"batch_size", len(req.Events),
-		"batch_min_revision", batchMinRevision,
-		"batch_max_revision", batchMaxRevision,
-		"batch_partition_range", fmt.Sprintf("%d-%d", batchStartPart, batchEndPart),
-		"missing_in_batch_range", missingPartitions,
-		// Target partition status
-		"target_partition", targetPartName,
-		"target_exists", partExists,
-		"target_attached", partAttached,
-		"status_check_error", statusErr,
-		// Revision state
-		"max_revision", maxRevision,
-		"max_revision_error", maxRevErr,
-		// Partition state
-		"max_partition_num", maxPartNum,
-		"partition_count", len(partitions),
-		"partition_fetch_error", partErr,
-		"all_partitions", partitionList,
-	}
-
-	// Add pgErr details if available
-	if pgErrDetails != nil {
-		logFields[9] = pgErrDetails.Detail // pg_detail
-		logFields[11] = pgErrDetails.Hint  // pg_hint
-	}
-
-	// Log comprehensive diagnostics
-	logger.ErrorContext(ctx, "PARTITION EXHAUSTION DIAGNOSTICS", logFields...)
-
-	// Recovery: First, create partition for the ACTUAL failing revision (most critical)
-	if failingRevision > 0 && !partitionSet[failingPartNum] {
-		name := fmt.Sprintf("kv_events_r%04d", failingPartNum)
-		minNeeded := int64(failingPartNum)*pgBackend.PartitionSizeValue() + 1
-		maxNeeded := int64(failingPartNum+1) * pgBackend.PartitionSizeValue()
-		if createErr := pgBackend.CreatePartition(ctx, name, minNeeded, maxNeeded); createErr == nil {
-			logger.WarnContext(ctx, "Created partition for failing revision recovery",
-				"partition", name,
-				"failing_revision", failingRevision,
-				"min_revision", minNeeded,
-				"max_revision", maxNeeded)
-		} else {
-			logger.ErrorContext(ctx, "Failed to create partition for failing revision",
-				"partition", name,
-				"failing_revision", failingRevision,
-				"error", createErr)
-		}
-	}
-
-	// Recovery: Create missing partitions for the batch range
-	for _, partNum := range missingPartitions {
-		name := fmt.Sprintf("kv_events_r%04d", partNum)
-		minNeeded := int64(partNum)*pgBackend.PartitionSizeValue() + 1
-		maxNeeded := int64(partNum+1) * pgBackend.PartitionSizeValue()
-		if createErr := pgBackend.CreatePartition(ctx, name, minNeeded, maxNeeded); createErr == nil {
-			logger.WarnContext(ctx, "Created missing partition for batch recovery",
-				"partition", name,
-				"min_revision", minNeeded,
-				"max_revision", maxNeeded)
-		} else {
-			logger.ErrorContext(ctx, "Failed to create missing partition",
-				"partition", name,
-				"error", createErr)
-		}
-	}
-
-	// Also create headroom partitions based on batch max revision
-	targetRevision := batchMaxRevision + pgBackend.PartitionHeadroomValue()*2
-	if _, createErr := pgBackend.EnsurePartitionCoverage(ctx, targetRevision); createErr == nil {
-		logger.WarnContext(ctx, "Created partition headroom after exhaustion error",
-			"target_revision", targetRevision)
 	}
 }
 

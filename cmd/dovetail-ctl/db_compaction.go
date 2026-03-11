@@ -10,12 +10,10 @@ import (
 
 // CompactionStatus holds compaction state
 type CompactionStatus struct {
-	CompactedRevision      int64     `json:"compacted_revision"`
-	UpdatedAt              time.Time `json:"updated_at"`
-	UnreferencedCount      int       `json:"unreferenced_partition_count"`
-	UnreferencedPartitions []string  `json:"unreferenced_partitions,omitempty"`
-	MaxRevision            int64     `json:"max_revision"`
-	RevisionsToCompact     int64     `json:"revisions_to_compact"`
+	CompactedRevision  int64     `json:"compacted_revision"`
+	UpdatedAt          time.Time `json:"updated_at"`
+	MaxRevision        int64     `json:"max_revision"`
+	RevisionsToCompact int64     `json:"revisions_to_compact"`
 }
 
 // NewDBCompactionCommand creates the db compaction command
@@ -39,8 +37,7 @@ func NewDBCompactionStatusCommand() *cobra.Command {
 		Use:   "status",
 		Short: "Show compaction state",
 		Long: `Show current compaction state including:
-- Compacted revision and event ID
-- Unreferenced partitions (safe to drop)
+- Compacted revision
 - Events available for compaction
 
 Examples:
@@ -87,37 +84,13 @@ func runCompactionStatus(flags dbFlags) error {
 		status.RevisionsToCompact = status.MaxRevision - status.CompactedRevision
 	}
 
-	// Get unreferenced partitions
-	partitions, err := backend.GetActualPartitionBoundaries(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to get partitions: %w", err)
-	}
-
-	for _, p := range partitions {
-		unreferenced, err := backend.IsPartitionUnreferenced(ctx, p.MinRevision, p.MaxRevision)
-		if err != nil {
-			continue
-		}
-		if unreferenced {
-			status.UnreferencedCount++
-			status.UnreferencedPartitions = append(status.UnreferencedPartitions, p.Name)
-		}
-	}
-
 	outputResult(flags.jsonOut, status, func() {
 		fmt.Printf("Compaction Status\n")
 		fmt.Printf("=================\n")
-		fmt.Printf("Compacted revision:  %d\n", status.CompactedRevision)
-		fmt.Printf("Last updated:        %s\n", status.UpdatedAt.Format(time.RFC3339))
-		fmt.Printf("\nMax revision:        %d\n", status.MaxRevision)
+		fmt.Printf("Compacted revision:   %d\n", status.CompactedRevision)
+		fmt.Printf("Last updated:         %s\n", status.UpdatedAt.Format(time.RFC3339))
+		fmt.Printf("\nMax revision:         %d\n", status.MaxRevision)
 		fmt.Printf("Revisions to compact: %d\n", status.RevisionsToCompact)
-		fmt.Printf("\nUnreferenced partitions: %d\n", status.UnreferencedCount)
-		if len(status.UnreferencedPartitions) > 0 {
-			fmt.Printf("  Partitions safe to drop:\n")
-			for _, name := range status.UnreferencedPartitions {
-				fmt.Printf("    - %s\n", name)
-			}
-		}
 	})
 
 	return nil

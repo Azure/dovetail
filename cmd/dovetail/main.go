@@ -163,9 +163,9 @@ var (
 	// Maintenance tuning (C14)
 	dbSizeQuota       int64
 	snapshotChunkSize int
-	// Partition tuning (C15)
-	partitionSize     int64
-	partitionHeadroom int64
+	// Compaction tuning (C15)
+	revisionBlockSize   int64
+	compactionBatchSize int
 )
 
 // envVarBindings defines the mapping from CLI flag names to environment variables.
@@ -311,9 +311,9 @@ var envVarBindings = []envVarBinding{
 	{flag: "db-size-quota", envVar: "DOVETAIL_DB_SIZE_QUOTA"},
 	{flag: "snapshot-chunk-size", envVar: "DOVETAIL_SNAPSHOT_CHUNK_SIZE"},
 
-	// Partition tuning (C15)
-	{flag: "partition-size", envVar: "DOVETAIL_PARTITION_SIZE"},
-	{flag: "partition-headroom", envVar: "DOVETAIL_PARTITION_HEADROOM"},
+	// Compaction tuning (C15)
+	{flag: "revision-block-size", envVar: "DOVETAIL_REVISION_BLOCK_SIZE"},
+	{flag: "compaction-batch-size", envVar: "DOVETAIL_COMPACTION_BATCH_SIZE"},
 }
 
 // envVarBinding maps a cobra flag name to its corresponding environment variable.
@@ -597,9 +597,9 @@ func main() {
 	rootCmd.Flags().Int64Var(&dbSizeQuota, "db-size-quota", 8589934592, "Database size quota reported in Status RPC in bytes (default: 8 GB)")
 	rootCmd.Flags().IntVar(&snapshotChunkSize, "snapshot-chunk-size", 65536, "Size of each chunk when streaming snapshots in bytes (default: 64 KB)")
 
-	// Partition tuning flags (C15)
-	rootCmd.Flags().Int64Var(&partitionSize, "partition-size", 1000000, "Number of revisions per partition (default: 1000000)")
-	rootCmd.Flags().Int64Var(&partitionHeadroom, "partition-headroom", 10000000, "Target buffer of revisions ahead of current position (default: 10000000)")
+	// Compaction tuning flags (C15)
+	rootCmd.Flags().Int64Var(&revisionBlockSize, "revision-block-size", 10000, "Number of revisions allocated per sequence block (default: 10000, minimum: 100)")
+	rootCmd.Flags().IntVar(&compactionBatchSize, "compaction-batch-size", 1000, "Rows deleted per batch during background compaction (default: 1000, minimum: 100)")
 
 	if err := rootCmd.Execute(); err != nil {
 		logger.Error("command execution failed", "error", err)
@@ -769,11 +769,11 @@ func runServer(cmd *cobra.Command, args []string) error {
 	if regTTLDuration <= regHeartbeatDuration {
 		return fmt.Errorf("--registry-ttl (%s) must be greater than --registry-heartbeat-interval (%s)", regTTLDuration, regHeartbeatDuration)
 	}
-	if partitionHeadroom < partitionSize {
-		return fmt.Errorf("--partition-headroom (%d) must be greater than or equal to --partition-size (%d)", partitionHeadroom, partitionSize)
+	if revisionBlockSize < 100 {
+		return fmt.Errorf("--revision-block-size (%d) must be at least 100", revisionBlockSize)
 	}
-	if partitionSize < 100000 {
-		return fmt.Errorf("--partition-size (%d) must be at least 100000", partitionSize)
+	if compactionBatchSize < 100 {
+		return fmt.Errorf("--compaction-batch-size (%d) must be at least 100", compactionBatchSize)
 	}
 	if cacheShardCount > 0 && (cacheShardCount&(cacheShardCount-1)) != 0 {
 		return fmt.Errorf("--cache-shard-count (%d) must be a power of 2", cacheShardCount)
@@ -810,8 +810,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 			KeyLookupBatchWait:      keyLookupBatchWaitDuration,
 			KeyLookupInputBuffer:    keyLookupInputBuffer,
 			SequencerBatchSize:      sequencerBatchSize,
-			PartitionSize:           partitionSize,
-			PartitionHeadroom:       partitionHeadroom,
+			RevisionBlockSize:       revisionBlockSize,
 		}
 
 		pgBackend, err := postgresbackend.NewBackend(dsn, poolCfg)
@@ -931,9 +930,9 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// Maintenance tuning (C14)
 		DbSizeQuota:       dbSizeQuota,
 		SnapshotChunkSize: snapshotChunkSize,
-		// Partition tuning (C15)
-		PartitionSize:     partitionSize,
-		PartitionHeadroom: partitionHeadroom,
+		// Compaction tuning (C15)
+		RevisionBlockSize:   revisionBlockSize,
+		CompactionBatchSize: compactionBatchSize,
 	}
 
 	// Build leader election configuration from flags (always-on).

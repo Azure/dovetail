@@ -10,7 +10,7 @@ Dovetail uses several PostgreSQL tables to store key-value data, track revisions
 
 #### kv_events (Event Log)
 
-Stores all key-value events (puts and deletes) as an append-only log. This table is partitioned by revision range for efficient compaction and query performance.
+Stores all key-value events (puts and deletes) as an append-only log. This is a regular (non-partitioned) table with background row-level DELETE compaction.
 
 ```sql
 CREATE TABLE kv_events (
@@ -26,12 +26,10 @@ CREATE TABLE kv_events (
     prev_event_id BIGINT NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (event_id)
-) PARTITION BY RANGE (event_id);
+);
 
 -- Explicit sequence for event_id generation. Values are assigned via
--- nextval('kv_events_event_id_seq') in INSERT statements rather than using
--- GENERATED ALWAYS AS IDENTITY, which has partition routing issues under
--- PostgreSQL's extended query protocol.
+-- nextval('kv_events_event_id_seq') in INSERT statements.
 CREATE SEQUENCE IF NOT EXISTS kv_events_event_id_seq;
 ```
 
@@ -48,13 +46,7 @@ CREATE SEQUENCE IF NOT EXISTS kv_events_event_id_seq;
 | `version` | Number of modifications to this key (defaults to 1) |
 | `created_at` | Timestamp when the event was created |
 
-Partitions are created automatically as data grows, with each partition covering a range of event IDs:
-
-```sql
-CREATE TABLE kv_events_0001
-    PARTITION OF kv_events
-    FOR VALUES FROM (1) TO (10000001);
-```
+Compaction deletes old rows directly from this table in batches, with aggressive autovacuum settings to reclaim space promptly.
 
 #### kv_latest (Latest Key Index)
 
@@ -150,19 +142,6 @@ CREATE TABLE kv_compaction (
     compacted_revision BIGINT NOT NULL DEFAULT 0,
     compacted_event_id BIGINT NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-```
-
-#### kv_partitions (Partition Metadata)
-
-Tracks event log partitions for management and cleanup.
-
-```sql
-CREATE TABLE kv_partitions (
-    partition_name TEXT PRIMARY KEY,
-    min_event_id BIGINT NOT NULL,
-    max_event_id BIGINT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ```
 

@@ -308,14 +308,13 @@ Enable encryption at rest for sensitive data:
 | Reindex | Weekly | `REINDEX DATABASE dovetail;` |
 | Check bloat | Weekly | `pgstattuple` extension |
 
-### Partition Management
+### Compaction Management
 
-The `kv_events` table is partitioned. Dovetail manages partitions automatically, but you can monitor partition count:
+The `kv_events` table is a regular (non-partitioned) table. Dovetail runs background row-level DELETE compaction to remove superseded events in batches. Autovacuum is tuned aggressively on `kv_events`, `kv_latest`, and `kv_watch_index` to reclaim space after compaction. You can monitor the compaction point with:
 
 ```sql
-SELECT relname FROM pg_class
-WHERE relname LIKE 'kv_events_%' AND relkind = 'r'
-ORDER BY relname;
+SELECT compacted_revision, compacted_event_id, updated_at
+FROM kv_compaction;
 ```
 
 ## Troubleshooting

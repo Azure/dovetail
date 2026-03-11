@@ -197,7 +197,7 @@ Dovetail scales horizontally by adding more application instances:
 | **Write throughput** | Increase batch sizes, add PostgreSQL resources |
 | **Read throughput** | Add PostgreSQL read replicas |
 | **Watch connections** | Add more Dovetail instances |
-| **Storage** | PostgreSQL table partitioning (kv_events is partitioned by revision) |
+| **Storage** | Non-partitioned tables with background row-level compaction |
 
 ### Multi-Tenancy
 

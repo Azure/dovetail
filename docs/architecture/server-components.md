@@ -376,7 +376,7 @@ The PostgreSQL backend handles database connections and queries.
 - Manages connection pool (pgxpool)
 - Executes queries and transactions
 - Creates schema on startup
-- Handles partitioning for kv_events table
+- Manages background row-level compaction for kv_events table
 - Provides snapshot isolation
 
 ### Connection Pool
@@ -402,8 +402,7 @@ All transactions use `REPEATABLE READ` isolation level:
 On startup, the backend:
 
 1. Creates all required tables (if not exists)
-2. Creates initial kv_events partition
-3. Creates revision_seq sequence for block allocation
+2. Creates revision_seq sequence for block allocation
 4. Sets up indexes for efficient queries
 
 ## Component Interactions

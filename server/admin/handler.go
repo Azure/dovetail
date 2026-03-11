@@ -52,7 +52,6 @@ var categories = []string{
 	"cache",
 	"revision",
 	"keyspace",
-	"partition",
 }
 
 // handleMetrics returns the latest snapshot for all categories.

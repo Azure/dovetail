@@ -46,10 +46,6 @@ const (
 	// in a Transaction. Pre-allocated for a typical batch size.
 	queuedEntriesPreAllocCapacity = 64
 
-	// watchIndexCleanupTimeout is the context timeout for beginning a transaction
-	// to clean up old watch index entries during compaction.
-	watchIndexCleanupTimeout = 500 * time.Millisecond
-
 	// watchIndexBatchBufferCapacity is the initial capacity and flush threshold
 	// for the watch index background worker's write batch.
 	watchIndexBatchBufferCapacity = 1000
@@ -197,8 +193,13 @@ type Store struct {
 	pool *pgxpool.Pool
 
 	// Configurable compaction parameters (set from Server.opts before Open)
-	compactionInterval time.Duration // How often background compaction runs (0 = use package default)
-	compactionGap      int64         // Revisions behind current for auto-compaction (0 = use package default)
+	compactionInterval  time.Duration // How often background compaction runs (0 = use package default)
+	compactionGap       int64         // Revisions behind current for auto-compaction (0 = use package default)
+	compactionBatchSize int           // Rows deleted per batch during background compaction (0 = use package default)
+
+	// lastCleanedRevision tracks the highest compacted revision that has been
+	// fully cleaned up by compactEventRows. Memory-only; re-scans from zero on restart.
+	lastCleanedRevision int64
 
 	// Configurable revision sequencer parameters (set from Server.opts before Open)
 	sequenceBumpSize        int64         // Sequence bump increment (0 = use package default)
@@ -389,21 +390,6 @@ func (s *Store) Open(ctx context.Context) error {
 	// Uses in-memory block allocation and range tracking for high performance.
 	// Only allocates blocks from DB, all range state is tracked in memory.
 	if pgBackend, ok := s.backend.(*postgres.Backend); ok {
-		// Sync partition metadata with actual postgres partitions.
-		// This handles cases where kv_partitions metadata got out of sync with actual
-		// partitions (e.g., from partial failures in CreatePartition or DropPartition).
-		syncPartitionsStart := time.Now()
-		if err := pgBackend.SyncPartitionMetadata(ctx); err != nil {
-			return fmt.Errorf("failed to sync partition metadata: %w", err)
-		}
-		logger.InfoContext(ctx, "Store opened", "section", "sync_partition_metadata", "duration", time.Since(syncPartitionsStart))
-
-		// Ensure partitions exist BEFORE RevisionSequencer starts accepting writes.
-		// This prevents "no partition found" errors during startup races.
-		maintainPartitionsStart := time.Now()
-		s.maintainPartitions(ctx)
-		logger.InfoContext(ctx, "Store opened", "section", "maintain_partitions", "duration", time.Since(maintainPartitionsStart))
-
 		revisionSequencerStart := time.Now()
 		s.revisionSequencer = NewRevisionSequencer(pgBackend.GetPool(), s.instanceID)
 
@@ -727,27 +713,6 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 
 	// Broadcast compaction advance to other instances via pg_notify
 	s.broadcastCompaction(revision)
-
-	// Clean up old watch index entries using a separate write transaction.
-	// This is non-fatal - we log warnings but don't fail the compaction.
-	watchIndexCtx, watchIndexCancel := context.WithTimeout(ctx, watchIndexCleanupTimeout)
-	watchIndexTxn, err := s.backend.Begin(watchIndexCtx)
-	watchIndexCancel()
-	if err == nil {
-		_, err := watchIndexTxn.DeleteWatchIndexByRevision(ctx, revision)
-		if err != nil {
-			watchIndexTxn.Rollback()
-			logger.WarnContext(ctx, "Failed to cleanup watch index entries",
-				"compactRevision", revision,
-				"error", err)
-		} else {
-			if commitErr := watchIndexTxn.Commit(ctx); commitErr != nil {
-				logger.WarnContext(ctx, "Failed to commit watch index cleanup",
-					"compactRevision", revision,
-					"error", commitErr)
-			}
-		}
-	}
 
 	return nil
 }
