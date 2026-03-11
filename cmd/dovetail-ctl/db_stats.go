@@ -17,7 +17,6 @@ type DBStats struct {
 	MaxRevision       int64            `json:"max_revision"`
 	VisibleRevision   int64            `json:"visible_revision"`
 	CompactedRevision int64            `json:"compacted_revision"`
-	PartitionCount    int              `json:"partition_count"`
 	ActiveLeaseCount  int64            `json:"active_lease_count"`
 	TotalLeaseCount   int64            `json:"total_lease_count"`
 	TableSizes        map[string]int64 `json:"table_sizes"`
@@ -135,13 +134,6 @@ func runDBStats(flags dbFlags) error {
 		return fmt.Errorf("failed to get compaction state: %w", err)
 	}
 
-	// Get partition count
-	partitions, err := backend.GetPartitions(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to get partitions: %w", err)
-	}
-	stats.PartitionCount = len(partitions)
-
 	// Get lease counts
 	err = pool.QueryRow(ctx, `
 		SELECT
@@ -177,8 +169,6 @@ func runDBStats(flags dbFlags) error {
 		fmt.Printf("  Visible revision:  %d\n", stats.VisibleRevision)
 		fmt.Printf("\nCompaction:\n")
 		fmt.Printf("  Compacted rev:     %d\n", stats.CompactedRevision)
-		fmt.Printf("  Compacted:         %d\n", stats.CompactedRevision)
-		fmt.Printf("\nPartitions:          %d\n", stats.PartitionCount)
 		fmt.Printf("\nLeases:\n")
 		fmt.Printf("  Active:            %d\n", stats.ActiveLeaseCount)
 		fmt.Printf("  Total:             %d\n", stats.TotalLeaseCount)

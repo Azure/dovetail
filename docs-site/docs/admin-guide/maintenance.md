@@ -76,14 +76,12 @@ REINDEX DATABASE dovetail;
 
 On PostgreSQL 12 and newer, use `CONCURRENTLY` to avoid locking the table.
 
-### Partition Management
-The `kv_events` table is partitioned. Dovetail creates new partitions automatically as needed. You can monitor them with this query:
+### Compaction Management
+The `kv_events` table is a regular (non-partitioned) table. Dovetail runs background row-level DELETE compaction to remove superseded events in batches. Autovacuum is tuned aggressively on `kv_events`, `kv_latest`, and `kv_watch_index` to reclaim space after compaction. You can monitor compaction progress with:
 
 ```sql
-SELECT relname, pg_size_pretty(pg_total_relation_size(oid))
-FROM pg_class
-WHERE relname LIKE 'kv_events_%' AND relkind = 'r'
-ORDER BY relname;
+SELECT compacted_revision, compacted_event_id, updated_at
+FROM kv_compaction;
 ```
 
 ## Log Management

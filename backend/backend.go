@@ -429,7 +429,6 @@ type Txn interface {
 	// - Event inserts (puts and deletes)
 	// - Watch index inserts
 	// - Lease grants, keepalives, and deletes
-	// - Partition error recovery
 	CommitBatch(ctx context.Context, req *CommitBatchRequest) (*CommitBatchResult, error)
 }
 

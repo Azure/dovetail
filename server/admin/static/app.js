@@ -341,66 +341,6 @@
     renderKeySpaceChart(types);
   }
 
-  function updatePartitions(data) {
-    if (!data) return;
-    var badge = document.getElementById('partition-count');
-    var bar = document.getElementById('partition-bar');
-    var tbody = document.getElementById('partition-tbody');
-
-    var parts = data.partitions || [];
-    if (badge) badge.textContent = parts.length;
-
-    // Render partition bar visualization
-    if (bar) {
-      if (parts.length === 0) {
-        bar.innerHTML = '';
-      } else {
-        var html = '';
-        for (var i = 0; i < parts.length; i++) {
-          var p = parts[i];
-          var cls = i === parts.length - 1 ? 'partition-segment active' : 'partition-segment';
-          html += '<div class="' + cls + '" title="' + escapeHtml(p.name) +
-            ' (' + fmtNum(p.min_revision) + ' – ' + fmtNum(p.max_revision) + ')"></div>';
-        }
-        bar.innerHTML = html;
-      }
-    }
-
-    // Render partition table with row counts
-    if (tbody) {
-      if (parts.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" class="empty-state">No partition data</td></tr>';
-      } else {
-        var html = '';
-        for (var i = 0; i < parts.length; i++) {
-          var p = parts[i];
-          var size = p.max_revision - p.min_revision;
-          var isActive = i === parts.length - 1;
-          var rowCountText;
-          var rowCountClass = '';
-          if (p.row_count == null || p.row_count < 0) {
-            rowCountText = '—';
-            rowCountClass = ' class="text-muted"';
-          } else if (p.row_count === 0) {
-            rowCountText = '0';
-            rowCountClass = ' class="text-muted"';
-          } else {
-            rowCountText = '~' + fmtCompact(p.row_count);
-            rowCountClass = isActive ? ' class="text-active"' : '';
-          }
-          html += '<tr>' +
-            '<td>' + escapeHtml(p.name) + '</td>' +
-            '<td>' + fmtNum(p.min_revision) + '</td>' +
-            '<td>' + fmtNum(p.max_revision) + '</td>' +
-            '<td>' + fmtNum(size) + '</td>' +
-            '<td' + rowCountClass + '>' + rowCountText + '</td>' +
-            '</tr>';
-        }
-        tbody.innerHTML = html;
-      }
-    }
-  }
-
   // ---------------------------------------------------------------------------
   // ECharts rendering
   // ---------------------------------------------------------------------------

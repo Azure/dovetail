@@ -24,14 +24,13 @@ const (
 	keySpaceCollectInterval = 30 * time.Second
 
 	// Category names used as adminstore key prefixes.
-	categoryRPC       = "rpc"
-	categoryCommandQ  = "cmdq"
-	categoryPool      = "pool"
-	categoryWatch     = "watch"
-	categoryCache     = "cache"
-	categoryRevision  = "revision"
-	categoryKeySpace  = "keyspace"
-	categoryPartition = "partition"
+	categoryRPC      = "rpc"
+	categoryCommandQ = "cmdq"
+	categoryPool     = "pool"
+	categoryWatch    = "watch"
+	categoryCache    = "cache"
+	categoryRevision = "revision"
+	categoryKeySpace = "keyspace"
 )
 
 // AdminCollector runs a background goroutine that periodically gathers server
@@ -89,7 +88,6 @@ func (c *AdminCollector) collectLoop(ctx context.Context) {
 			c.collectMetrics(ctx)
 		case <-keySpaceTicker.C:
 			c.collectKeySpace(ctx)
-			c.collectPartitionStats(ctx)
 		}
 	}
 }
@@ -392,74 +390,6 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 
 	if err := c.store.WriteSnapshot(categoryRevision, data); err != nil {
 		logger.Debug("admin collector: failed to write revision stats", "error", err)
-	}
-}
-
-// ---------- Partition stats ----------
-
-// PartitionSnapshot is the JSON-serializable partition metrics.
-type PartitionSnapshot struct {
-	Timestamp  time.Time        `json:"ts"`
-	Partitions []PartitionEntry `json:"partitions"`
-}
-
-// PartitionEntry represents a single partition's boundaries and estimated row count.
-type PartitionEntry struct {
-	Name        string `json:"name"`
-	MinRevision int64  `json:"min_revision"`
-	MaxRevision int64  `json:"max_revision"`
-	RowCount    int64  `json:"row_count"`
-}
-
-func (c *AdminCollector) collectPartitionStats(ctx context.Context) {
-	store, ok := c.server.store.(*Store)
-	if !ok {
-		return
-	}
-
-	pgBackend, ok := store.backend.(*postgres.Backend)
-	if !ok {
-		return
-	}
-
-	boundaries, err := pgBackend.GetActualPartitionBoundaries(ctx)
-	if err != nil {
-		logger.Debug("admin collector: failed to get partition boundaries", "error", err)
-		return
-	}
-
-	pool := pgBackend.GetReadPool()
-
-	snap := PartitionSnapshot{
-		Timestamp:  time.Now(),
-		Partitions: make([]PartitionEntry, len(boundaries)),
-	}
-
-	for i, b := range boundaries {
-		snap.Partitions[i] = PartitionEntry{
-			Name:        b.Name,
-			MinRevision: b.MinRevision,
-			MaxRevision: b.MaxRevision,
-			RowCount:    -1, // default to -1 (unknown) on failure
-		}
-
-		// Estimated row count from PostgreSQL catalog statistics.
-		var reltuples int64
-		err := pool.QueryRow(ctx,
-			`SELECT reltuples::bigint FROM pg_class WHERE relname = $1`, b.Name,
-		).Scan(&reltuples)
-		if err == nil {
-			snap.Partitions[i].RowCount = reltuples
-		}
-	}
-
-	data, err := json.Marshal(snap)
-	if err != nil {
-		return
-	}
-
-	if err := c.store.WriteSnapshot(categoryPartition, data); err != nil {
-		logger.Debug("admin collector: failed to write partition stats", "error", err)
 	}
 }
 

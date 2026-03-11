@@ -139,9 +139,9 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&dbSizeQuota, "db-size-quota", 8589934592, "")
 	cmd.Flags().IntVar(&snapshotChunkSize, "snapshot-chunk-size", 65536, "")
 
-	// Partition tuning (C15)
-	cmd.Flags().Int64Var(&partitionSize, "partition-size", 1000000, "")
-	cmd.Flags().Int64Var(&partitionHeadroom, "partition-headroom", 10000000, "")
+	// Compaction tuning (C15)
+	cmd.Flags().Int64Var(&revisionBlockSize, "revision-block-size", 10000, "")
+	cmd.Flags().IntVar(&compactionBatchSize, "compaction-batch-size", 1000, "")
 
 	return cmd
 }
@@ -253,9 +253,9 @@ func resetFlags() {
 	// Maintenance tuning (C14)
 	dbSizeQuota = 0
 	snapshotChunkSize = 0
-	// Partition tuning (C15)
-	partitionSize = 0
-	partitionHeadroom = 0
+	// Compaction tuning (C15)
+	revisionBlockSize = 0
+	compactionBatchSize = 0
 }
 
 // Note: Tests that use t.Setenv cannot use t.Parallel() — this is a Go testing

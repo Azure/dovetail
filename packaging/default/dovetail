@@ -497,14 +497,13 @@
 #DOVETAIL_SNAPSHOT_CHUNK_SIZE=65536
 
 # =============================================================================
-# PARTITION TUNING
+# COMPACTION ROW-DELETION TUNING
 # =============================================================================
 
-# Number of revisions per partition (minimum: 100000).
-# CLI flag: --partition-size
-#DOVETAIL_PARTITION_SIZE=1000000
+# Number of revisions allocated per sequence block (minimum: 100).
+# CLI flag: --revision-block-size
+#DOVETAIL_REVISION_BLOCK_SIZE=10000
 
-# Target buffer of revisions ahead of current position.
-# Must be greater than or equal to --partition-size.
-# CLI flag: --partition-headroom
-#DOVETAIL_PARTITION_HEADROOM=10000000
+# Rows deleted per batch during background compaction (minimum: 100).
+# CLI flag: --compaction-batch-size
+#DOVETAIL_COMPACTION_BATCH_SIZE=1000

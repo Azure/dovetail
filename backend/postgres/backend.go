@@ -15,16 +15,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Partition configuration constants
+// Revision block allocation constants.
 const (
-	// PartitionSize is the number of revisions per partition (1M).
-	// With typical batch sizes of 50-100 events per revision, this
-	// provides capacity for ~50-100M events per partition.
-	PartitionSize = 1_000_000
-
-	// PartitionHeadroom is the target buffer of revisions to maintain ahead of current position.
-	// With 10 partitions of 1M revisions each, this provides 10M revisions of headroom.
-	PartitionHeadroom = 10_000_000
+	// DefaultRevisionBlockSize is the default number of revisions allocated per
+	// sequence block via nextval(). Decoupled from the old partition size.
+	DefaultRevisionBlockSize int64 = 10_000
 )
 
 // Connection pool and backend configuration constants.
@@ -132,9 +127,8 @@ type PoolConfig struct {
 	// Sequencer batch size (0 = use compiled default)
 	SequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (default: 1000)
 
-	// Partition configuration (0 = use compiled default)
-	PartitionSize     int64 // Number of revisions per partition (default: 1000000)
-	PartitionHeadroom int64 // Target buffer of revisions ahead of current position (default: 10000000)
+	// Revision block allocation (0 = use compiled default)
+	RevisionBlockSize int64 // Revisions allocated per sequence block (default: 10000)
 }
 
 // DefaultPoolConfig returns the default pool configuration
@@ -242,8 +236,7 @@ type Backend struct {
 	cleanupWg          sync.WaitGroup     // WaitGroup for graceful shutdown of cleanup workers
 	closed             atomic.Bool        // Flag to track if backend is closed
 	cleanupFallbacks   atomic.Int64       // Count of synchronous fallbacks when channel full
-	partitionSize      int64              // Configurable partition size (revisions per partition)
-	partitionHeadroom  int64              // Configurable partition headroom (target buffer ahead)
+	revisionBlockSize  int64              // Configurable revision block size for sequence allocation
 	sequencerBatchSize uint64             // Configurable sequencer batch size (0 = use default)
 }
 
@@ -404,18 +397,14 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		return nil, fmt.Errorf("failed to ping postgres (read pool): %w", err)
 	}
 
-	// Resolve partition configuration with zero-value fallback
-	resolvedPartitionSize := cfg.PartitionSize
-	if resolvedPartitionSize == 0 {
-		resolvedPartitionSize = PartitionSize
-	}
-	resolvedPartitionHeadroom := cfg.PartitionHeadroom
-	if resolvedPartitionHeadroom == 0 {
-		resolvedPartitionHeadroom = PartitionHeadroom
+	// Resolve revision block size with zero-value fallback
+	resolvedRevisionBlockSize := cfg.RevisionBlockSize
+	if resolvedRevisionBlockSize == 0 {
+		resolvedRevisionBlockSize = DefaultRevisionBlockSize
 	}
 
 	// Create schema using write pool
-	if err := createSchema(writePool, resolvedPartitionSize); err != nil {
+	if err := createSchema(writePool, resolvedRevisionBlockSize); err != nil {
 		writePool.Close()
 		readPool.Close()
 		cancel()
@@ -438,8 +427,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		ctx:                opCtx,
 		cancel:             cancel,
 		cleanupCh:          make(chan *cleanupItem, defaultCleanupChannelBufferSize), // Large buffer to prevent blocking on Rollback
-		partitionSize:      resolvedPartitionSize,
-		partitionHeadroom:  resolvedPartitionHeadroom,
+		revisionBlockSize:  resolvedRevisionBlockSize,
 		sequencerBatchSize: cfg.SequencerBatchSize,
 	}
 
@@ -780,78 +768,6 @@ func (b *Backend) GetEventByIDDirect(ctx context.Context, eventID int64) (*backe
 	return &event, nil
 }
 
-// SyncPartitionMetadata ensures kv_partitions metadata matches actual postgres partitions.
-// Should be called at startup to recover from any metadata desync caused by partial failures
-// in CreatePartition or DropPartition operations.
-func (b *Backend) SyncPartitionMetadata(ctx context.Context) error {
-	// Get actual partition boundaries from PostgreSQL system catalog
-	actualPartitions, err := b.GetActualPartitionBoundaries(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to get actual partition boundaries: %w", err)
-	}
-
-	// Build map of actual partitions by name
-	actualByName := make(map[string]PartitionBoundary)
-	for _, p := range actualPartitions {
-		actualByName[p.Name] = p
-	}
-
-	// Get metadata partitions
-	metadataPartitions, err := b.GetPartitions(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to get metadata partitions: %w", err)
-	}
-
-	// Check metadata against actual partitions
-	for _, mp := range metadataPartitions {
-		actual, exists := actualByName[mp.Name]
-		if !exists {
-			// Partition in metadata but not in PostgreSQL - remove stale metadata
-			logger.WarnContext(ctx, "Removing stale partition metadata",
-				"name", mp.Name)
-			_, err := b.pool.Exec(ctx, `DELETE FROM kv_partitions WHERE partition_name = $1`, mp.Name)
-			if err != nil {
-				logger.WarnContext(ctx, "Failed to remove stale partition metadata",
-					"name", mp.Name, "error", err)
-			}
-		} else if mp.MinRevision != actual.MinRevision || mp.MaxRevision != actual.MaxRevision {
-			// Metadata has wrong boundaries - update to match actual
-			logger.WarnContext(ctx, "Fixing partition metadata boundaries",
-				"name", mp.Name,
-				"old_min", mp.MinRevision, "old_max", mp.MaxRevision,
-				"new_min", actual.MinRevision, "new_max", actual.MaxRevision)
-			_, err := b.pool.Exec(ctx, `
-				UPDATE kv_partitions SET min_revision = $2, max_revision = $3 WHERE partition_name = $1
-			`, mp.Name, actual.MinRevision, actual.MaxRevision)
-			if err != nil {
-				logger.WarnContext(ctx, "Failed to fix partition metadata boundaries",
-					"name", mp.Name, "error", err)
-			}
-		}
-		delete(actualByName, mp.Name)
-	}
-
-	// Add missing metadata (in PostgreSQL but not in metadata)
-	for name, actual := range actualByName {
-		logger.WarnContext(ctx, "Adding missing partition metadata",
-			"name", name,
-			"min_revision", actual.MinRevision,
-			"max_revision", actual.MaxRevision)
-
-		_, err := b.pool.Exec(ctx, `
-			INSERT INTO kv_partitions (partition_name, min_revision, max_revision)
-			VALUES ($1, $2, $3)
-			ON CONFLICT (partition_name) DO NOTHING
-		`, name, actual.MinRevision, actual.MaxRevision)
-		if err != nil {
-			logger.WarnContext(ctx, "Failed to add missing partition metadata",
-				"name", name, "error", err)
-		}
-	}
-
-	return nil
-}
-
 // Close releases all resources
 func (b *Backend) Close() error {
 	b.cancel() // Cancel all pending operations, signals cleanup workers to drain
@@ -906,14 +822,9 @@ func (b *Backend) GetVersion(ctx context.Context) (uint64, error) {
 	return version, nil
 }
 
-// PartitionSizeValue returns the configured partition size (revisions per partition).
-func (b *Backend) PartitionSizeValue() int64 {
-	return b.partitionSize
-}
-
-// PartitionHeadroomValue returns the configured partition headroom.
-func (b *Backend) PartitionHeadroomValue() int64 {
-	return b.partitionHeadroom
+// RevisionBlockSizeValue returns the configured revision block size.
+func (b *Backend) RevisionBlockSizeValue() int64 {
+	return b.revisionBlockSize
 }
 
 // SequencerBatchSize returns the configured sequencer batch size (0 = use default).

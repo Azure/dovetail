@@ -44,7 +44,7 @@ ALTER ROLE dovetail_default SET search_path TO tenant_default;
 
 ### Schema Creation
 
-Dovetail manages its own tables. It will automatically create all necessary tables and partitions in the user's default schema on its first connection.
+Dovetail manages its own tables. It will automatically create all necessary tables in the user's default schema on its first connection.
 
 ## Recommended Settings
 
@@ -242,12 +242,11 @@ WHERE state != 'idle' AND query_start < now() - interval '1 minute';
 | Vacuum tables | As needed | `VACUUM;` |
 | Reindex database | Weekly | `REINDEX DATABASE dovetail;` |
 
-Dovetail uses partitions for the `kv_events` table and manages them automatically. You can monitor them with this query:
+Dovetail runs background row-level DELETE compaction on the `kv_events` table to remove superseded events. Autovacuum is tuned aggressively on `kv_events`, `kv_latest`, and `kv_watch_index` to reclaim space after compaction. You can monitor the compaction point with:
 
 ```sql
-SELECT relname FROM pg_class
-WHERE relname LIKE 'kv_events_%' AND relkind = 'r'
-ORDER BY relname;
+SELECT compacted_revision, compacted_event_id, updated_at
+FROM kv_compaction;
 ```
 
 ## Troubleshooting
