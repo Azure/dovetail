@@ -715,8 +715,6 @@ func (t *PipelinedTxn) ForEachDeleteCandidate(ctx context.Context, startKey, end
 
 // CommitBatch atomically commits a batch of events, watch indexes, and lease operations.
 // For PipelinedTxn, this includes BEGIN/COMMIT in the batch for single round-trip.
-// The partitionRecoveryFn is called if a partition error is detected, allowing the caller
-// to create missing partitions before retrying.
 func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatchRequest) (*backend.CommitBatchResult, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -820,7 +818,6 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 		rows, err := results.Query()
 		if err != nil {
 			results.Close()
-			// Return the error - caller can check backend.IsPartitionError and handle recovery
 			return nil, fmt.Errorf("failed to execute batched event: %w", err)
 		}
 		if rows.Next() {

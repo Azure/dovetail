@@ -316,10 +316,9 @@ func (s *Store) Open(ctx context.Context) error {
 		"revision", s.Revision(),
 		"compactedRevision", compactedRev)
 
-	// Close snapshot before partition maintenance to release ACCESS SHARE locks on kv_events.
-	// CREATE TABLE ... PARTITION OF requires ACCESS EXCLUSIVE lock, which would deadlock
-	// if the snapshot's REPEATABLE READ transaction still holds ACCESS SHARE locks.
-	// Close() is idempotent, so the deferred close is safe as a fallback.
+	// Close snapshot early to release its REPEATABLE READ transaction and
+	// the ACCESS SHARE locks it holds on kv_events. Close() is idempotent,
+	// so the deferred close above is safe as a fallback.
 	snapshot.Close()
 
 	ctx, cancelFn := context.WithCancel(ctx)

@@ -18,7 +18,7 @@ import (
 // Revision block allocation constants.
 const (
 	// DefaultRevisionBlockSize is the default number of revisions allocated per
-	// sequence block via nextval(). Decoupled from the old partition size.
+	// sequence block via nextval().
 	DefaultRevisionBlockSize int64 = 10_000
 )
 

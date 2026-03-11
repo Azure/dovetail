@@ -172,7 +172,7 @@ RETRY:
 
 	// Allocate a revision for the delete operations.
 	// This is needed because LeaseRevoke bypasses the command queue which normally
-	// allocates revisions. With revision-based partitioning, we need a valid revision.
+	// allocates revisions.
 	if store, ok := s.store.(*Store); ok {
 		if revClient := store.GetRevisionClient(); revClient != nil {
 			revision, _, err := revClient.AllocateRevisions(ctx, 1)
@@ -614,7 +614,7 @@ RETRY:
 
 	// Allocate a revision for the delete operations.
 	// This is needed because expireLeases bypasses the command queue which normally
-	// allocates revisions. With revision-based partitioning, we need a valid revision.
+	// allocates revisions.
 	if store, ok := s.store.(*Store); ok {
 		if revClient := store.GetRevisionClient(); revClient != nil {
 			revision, _, err := revClient.AllocateRevisions(ctx, 1)
