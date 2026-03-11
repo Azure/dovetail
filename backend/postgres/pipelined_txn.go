@@ -539,17 +539,6 @@ func (t *PipelinedTxn) CleanupStaleWatchPatterns(ctx context.Context, olderThan 
 	return result.RowsAffected(), nil
 }
 
-// DeleteWatchIndexByRevision deletes all watch index entries with revision < maxRevision.
-func (t *PipelinedTxn) DeleteWatchIndexByRevision(ctx context.Context, maxRevision int64) (int64, error) {
-	result, err := t.conn.Exec(ctx, `
-		DELETE FROM kv_watch_index WHERE revision < $1
-	`, maxRevision)
-	if err != nil {
-		return 0, fmt.Errorf("failed to delete watch index entries: %w", err)
-	}
-	return result.RowsAffected(), nil
-}
-
 // GetCompactedRevision retrieves the compacted revision from storage.
 func (t *PipelinedTxn) GetCompactedRevision(ctx context.Context) (int64, error) {
 	var revision int64
@@ -726,8 +715,6 @@ func (t *PipelinedTxn) ForEachDeleteCandidate(ctx context.Context, startKey, end
 
 // CommitBatch atomically commits a batch of events, watch indexes, and lease operations.
 // For PipelinedTxn, this includes BEGIN/COMMIT in the batch for single round-trip.
-// The partitionRecoveryFn is called if a partition error is detected, allowing the caller
-// to create missing partitions before retrying.
 func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatchRequest) (*backend.CommitBatchResult, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -831,7 +818,6 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 		rows, err := results.Query()
 		if err != nil {
 			results.Close()
-			// Return the error - caller can check backend.IsPartitionError and handle recovery
 			return nil, fmt.Errorf("failed to execute batched event: %w", err)
 		}
 		if rows.Next() {

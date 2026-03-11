@@ -919,7 +919,6 @@
         updatePool(data.pool);
         updateCache(data.cache);
         updateKeySpace(data.keyspace);
-        updatePartitions(data.partition);
       })
       .catch(function (err) {
         console.warn('Failed to fetch metrics:', err);

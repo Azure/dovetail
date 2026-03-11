@@ -41,7 +41,6 @@ func NewDBStatsCommand() *cobra.Command {
 - Key counts (live and tombstones)
 - Event count and revision range
 - Table sizes
-- Partition count
 - Active leases
 
 Examples:

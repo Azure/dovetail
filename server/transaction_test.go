@@ -1,8 +1,11 @@
 package server
 
 import (
+	"crypto/rand"
 	"testing"
+	"time"
 
+	"github.com/oklog/ulid/v2"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 )
 
@@ -93,4 +96,14 @@ func BenchmarkNewULID(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		newULID()
 	}
+}
+
+// newULID generates a new ULID. Only used by tests.
+func newULID() (string, error) {
+	entropy := ulid.Monotonic(rand.Reader, 0)
+	id, err := ulid.New(ulid.Timestamp(time.Now()), entropy)
+	if err != nil {
+		return "", err
+	}
+	return id.String(), nil
 }

@@ -28,22 +28,3 @@ func (b *Backend) GetMaxRevision(ctx context.Context) (int64, error) {
 	}
 	return maxRev, nil
 }
-
-// GetRevisionSequencePosition returns the current position of the revision_seq sequence.
-// This reflects the highest revision block that has been allocated (not committed).
-func (b *Backend) GetRevisionSequencePosition(ctx context.Context) (int64, error) {
-	var lastValue int64
-	var isCalled bool
-	err := b.pool.QueryRow(ctx, `
-		SELECT last_value, is_called FROM revision_seq
-	`).Scan(&lastValue, &isCalled)
-	if err != nil {
-		return 0, fmt.Errorf("failed to read revision_seq: %w", err)
-	}
-	// If is_called is true, the sequence has been used and last_value is the last returned value.
-	// If is_called is false, the sequence has not been used yet and last_value is the initial value.
-	if isCalled {
-		return lastValue, nil
-	}
-	return 0, nil
-}

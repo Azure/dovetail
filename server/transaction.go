@@ -2,17 +2,13 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
-	"github.com/Azure/dovetail/pkg/partmap"
 
-	"github.com/oklog/ulid/v2"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 )
 
@@ -35,25 +31,6 @@ var (
 		},
 	}
 )
-
-// KVTxn defines the subset of backend transaction methods used by Transaction.
-// Using an interface here allows tests to provide fake implementations.
-type KVTxn interface {
-	Set(key, value []byte) error
-	Get(ctx context.Context, key []byte) ([]byte, error)
-	Delete(key []byte) error
-	Commit(ctx context.Context) error
-	Rollback() error
-	Iter(start, end []byte) (backend.Iterator, error)
-}
-
-// IndexTxn defines the subset of index transaction methods used by Transaction.
-// This allows tests to provide fake index transactions.
-type IndexTxn interface {
-	Set(key []byte, revision, createRevision, modRevision, version, lease int64, eventKey []byte, eventType mvccpb.Event_EventType, value []byte)
-	Commit(ctx context.Context) error
-	Rollback(ctx context.Context) error
-}
 
 // queuedEntry represents an entry that will be converted to operations during commit
 type queuedEntry struct {
@@ -81,9 +58,6 @@ type Transaction struct {
 	// Revision is the revision number assigned to this transaction
 	revision int64
 
-	// Buffer of index entries for write coalescing
-	entries []RevisionEntry
-
 	// Queued entries to process at commit time (before generating operations)
 	queuedEntries []queuedEntry
 
@@ -106,8 +80,6 @@ type Transaction struct {
 
 	// Store reference for accessing cache
 	store *Store
-
-	txnCache *partmap.Map[[]byte]
 
 	// pendingLatest tracks the most recent pending write for each key within a batch.
 	// This allows same-key writes to see each other's updates for version/PrevKv calculation.
@@ -530,7 +502,6 @@ func (t *Transaction) Rollback(ctx context.Context) error {
 
 	// Clear queued entries
 	t.queuedEntries = nil
-	t.entries = nil
 
 	// Note: Revision abandonment is now handled by the caller (executeBatchGroup)
 	// which tracks allocated revisions and abandons them via defer on any failure.
@@ -640,18 +611,4 @@ func (t *Transaction) Revision() int64 {
 // to update the transaction's current revision before executing each command.
 func (t *Transaction) SetRevision(revision int64) {
 	t.revision = revision
-}
-
-// Generate a new ULID
-func newULID() (string, error) {
-	// Create a new entropy source
-	entropy := ulid.Monotonic(rand.Reader, 0)
-
-	// Generate a new ULID
-	id, err := ulid.New(ulid.Timestamp(time.Now()), entropy)
-	if err != nil {
-		return "", err
-	}
-
-	return id.String(), nil
 }
