@@ -177,3 +177,44 @@ func (p *BufferPool) Put(buf []byte) {
 	}
 	// Discard oversized buffers - they'll be GC'd
 }
+
+// noOpCache is a Cache implementation that stores nothing and always returns
+// ErrKeyNotFound. It is used as the backing store for MemCache when Pebble
+// disk persistence is disabled (--cache-disk-enabled=false).
+type noOpCache[V any] struct{}
+
+// NewNoOpCache creates a no-op cache that discards all writes and returns
+// ErrKeyNotFound for all reads. Useful as a MemCache backing store when
+// disk persistence is not desired.
+func NewNoOpCache[V any]() Cache[V] { return &noOpCache[V]{} }
+
+func (c *noOpCache[V]) Get(int64) (V, error) {
+	var zero V
+	return zero, ErrKeyNotFound
+}
+
+func (c *noOpCache[V]) GetInto(int64, *V) error { return ErrKeyNotFound }
+
+func (c *noOpCache[V]) Set(int64, V) error { return nil }
+
+func (c *noOpCache[V]) BatchSet([]struct {
+	Key   int64
+	Value V
+}) error {
+	return nil
+}
+
+func (c *noOpCache[V]) BatchGet(keys []int64) ([]V, []error) {
+	values := make([]V, len(keys))
+	errs := make([]error, len(keys))
+	for i := range keys {
+		errs[i] = ErrKeyNotFound
+	}
+	return values, errs
+}
+
+func (c *noOpCache[V]) Has(int64) bool { return false }
+
+func (c *noOpCache[V]) Stats() Stats { return Stats{} }
+
+func (c *noOpCache[V]) Close() error { return nil }

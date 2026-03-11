@@ -179,13 +179,17 @@ func (s *Server) putWithLock(ctx context.Context, txn *Transaction, request *etc
 		}
 	}
 
-	packedEntry := PackRevisionEntry(revEntry)
-	// Return revEntry to pool now that it's packed (PackRevisionEntry copies all data)
+	packedEntry, releasePackBuf := PackRevisionEntryPooled(revEntry)
+	// Return revEntry to pool now that it's packed (PackRevisionEntryPooled copies all data)
 	ReleaseRevisionEntry(revEntry)
 
 	if err := txn.SetEvent(request.Key, packedEntry, revision); err != nil {
+		releasePackBuf()
 		return nil, err
 	}
+	// SetEvent calls Unpack() which copies all data out of the packed buffer,
+	// so it's safe to release the pooled buffer now.
+	releasePackBuf()
 
 	// NOTE: Lease-key mapping is now written by Transaction.Commit() as part of the
 	// batch query execution when packedEntry.Lease is set. No separate call needed.
@@ -234,13 +238,17 @@ func (s *Server) deleteKey(ctx context.Context, prev mvccpb.KeyValue, prevEventI
 		revEntry.PrevKvVersion = 0
 		revEntry.PrevKvLease = 0
 
-		packed := PackRevisionEntry(revEntry)
-		// Return revEntry to pool now that it's packed (PackRevisionEntry copies all data)
+		packed, releasePackBuf := PackRevisionEntryPooled(revEntry)
+		// Return revEntry to pool now that it's packed (PackRevisionEntryPooled copies all data)
 		ReleaseRevisionEntry(revEntry)
 
 		if err := txn.SetEvent(prev.Key, packed, revision); err != nil {
+			releasePackBuf()
 			return nil, err
 		}
+		// SetEvent calls Unpack() which copies all data out of the packed buffer,
+		// so it's safe to release the pooled buffer now.
+		releasePackBuf()
 
 		return &prev, nil
 	}

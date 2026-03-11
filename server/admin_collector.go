@@ -24,13 +24,14 @@ const (
 	keySpaceCollectInterval = 30 * time.Second
 
 	// Category names used as adminstore key prefixes.
-	categoryRPC      = "rpc"
-	categoryCommandQ = "cmdq"
-	categoryPool     = "pool"
-	categoryWatch    = "watch"
-	categoryCache    = "cache"
-	categoryRevision = "revision"
-	categoryKeySpace = "keyspace"
+	categoryRPC       = "rpc"
+	categoryCommandQ  = "cmdq"
+	categoryPool      = "pool"
+	categoryWatch     = "watch"
+	categoryCache     = "cache"
+	categoryRevision  = "revision"
+	categoryKeySpace  = "keyspace"
+	categoryKeyLookup = "keylookup"
 )
 
 // AdminCollector runs a background goroutine that periodically gathers server
@@ -100,6 +101,7 @@ func (c *AdminCollector) collectMetrics(ctx context.Context) {
 	c.collectWatchStats()
 	c.collectCacheStats()
 	c.collectRevisionStats(ctx)
+	c.collectKeyLookupBatcherStats()
 }
 
 // ---------- RPC metrics ----------
@@ -362,6 +364,55 @@ func (c *AdminCollector) collectCacheStats() {
 
 	if err := c.store.WriteSnapshot(categoryCache, data); err != nil {
 		logger.Debug("admin collector: failed to write cache stats", "error", err)
+	}
+}
+
+// ---------- Key lookup batcher stats ----------
+
+// KeyLookupBatcherSnapshot is the JSON-serializable key lookup batcher metrics.
+type KeyLookupBatcherSnapshot struct {
+	Timestamp       time.Time `json:"ts"`
+	BatchesExecuted int64     `json:"batches_executed"`
+	KeysProcessed   int64     `json:"keys_processed"`
+	RequestsCulled  int64     `json:"requests_culled"`
+	Errors          int64     `json:"errors"`
+	DrainFlushes    int64     `json:"drain_flushes"`
+	TimerFlushes    int64     `json:"timer_flushes"`
+	SizeFlushes     int64     `json:"size_flushes"`
+	TotalQueryNs    int64     `json:"total_query_ns"`
+}
+
+func (c *AdminCollector) collectKeyLookupBatcherStats() {
+	store, ok := c.server.store.(*Store)
+	if !ok {
+		return
+	}
+
+	pgBackend, ok := store.backend.(*postgres.Backend)
+	if !ok {
+		return
+	}
+
+	stats := pgBackend.KeyLookupBatcherStats()
+	snap := KeyLookupBatcherSnapshot{
+		Timestamp:       time.Now(),
+		BatchesExecuted: stats.BatchesExecuted,
+		KeysProcessed:   stats.KeysProcessed,
+		RequestsCulled:  stats.RequestsCulled,
+		Errors:          stats.Errors,
+		DrainFlushes:    stats.DrainFlushes,
+		TimerFlushes:    stats.TimerFlushes,
+		SizeFlushes:     stats.SizeFlushes,
+		TotalQueryNs:    stats.TotalQueryNs,
+	}
+
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return
+	}
+
+	if err := c.store.WriteSnapshot(categoryKeyLookup, data); err != nil {
+		logger.Debug("admin collector: failed to write key lookup batcher stats", "error", err)
 	}
 }
 

@@ -213,10 +213,10 @@ When running as a systemd service, all configuration is typically done through
 
 | Flag | Environment Variable | Default | Description |
 |------|---------------------|---------|-------------|
-| `--key-lookup-workers` | `DOVETAIL_KEY_LOOKUP_WORKERS` | `4` | Number of dedicated key lookup workers |
-| `--key-lookup-batch-size` | `DOVETAIL_KEY_LOOKUP_BATCH_SIZE` | `100` | Max keys per key lookup batch before flush |
-| `--key-lookup-batch-wait` | `DOVETAIL_KEY_LOOKUP_BATCH_WAIT` | `1ms` | Max time to wait before flushing key lookup batch |
-| `--key-lookup-input-buffer` | `DOVETAIL_KEY_LOOKUP_INPUT_BUFFER` | `5000` | Input channel buffer size per key lookup worker |
+| `--key-lookup-workers` | `DOVETAIL_KEY_LOOKUP_WORKERS` | `8` | Number of dedicated key lookup workers |
+| `--key-lookup-batch-size` | `DOVETAIL_KEY_LOOKUP_BATCH_SIZE` | `500` | Max keys per key lookup batch before flush |
+| `--key-lookup-batch-wait` | `DOVETAIL_KEY_LOOKUP_BATCH_WAIT` | `2ms` | Max time to wait before flushing key lookup batch |
+| `--key-lookup-input-buffer` | `DOVETAIL_KEY_LOOKUP_INPUT_BUFFER` | `10000` | Input channel buffer size per key lookup worker |
 
 ### Sequencer Tuning Flags
 
@@ -230,6 +230,18 @@ When running as a systemd service, all configuration is typically done through
 |------|---------------------|---------|-------------|
 | `--cache-max-disk-usage` | `DOVETAIL_CACHE_MAX_DISK_USAGE` | `10737418240` | Maximum disk space for on-disk cache in bytes (10 GB) |
 | `--cache-shard-count` | `DOVETAIL_CACHE_SHARD_COUNT` | `128` | Number of shards in in-memory cache (must be power of 2) |
+
+### Pebble Disk Cache Tuning Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--cache-disk-enabled` | `DOVETAIL_CACHE_DISK_ENABLED` | `true` | Enable Pebble disk cache layer. Set to `false` for memory-only caching. |
+| `--cache-disk-memtable-size` | `DOVETAIL_CACHE_DISK_MEMTABLE_SIZE` | `33554432` | Pebble memtable size in bytes (32 MB) |
+| `--cache-disk-memtable-stop-writes-threshold` | `DOVETAIL_CACHE_DISK_MEMTABLE_STOP_WRITES_THRESHOLD` | `4` | Number of memtables before Pebble stalls writes (must be ≥ 2) |
+| `--cache-disk-max-concurrent-compactions` | `DOVETAIL_CACHE_DISK_MAX_CONCURRENT_COMPACTIONS` | `2` | Maximum concurrent Pebble compaction operations |
+| `--cache-disk-l0-compaction-threshold` | `DOVETAIL_CACHE_DISK_L0_COMPACTION_THRESHOLD` | `8` | L0 file count that triggers Pebble compaction |
+| `--cache-disk-l0-stop-writes-threshold` | `DOVETAIL_CACHE_DISK_L0_STOP_WRITES_THRESHOLD` | `0` | L0 file count that triggers write stall (0 = auto: L0CompactionThreshold × 3) |
+| `--cache-disk-cache-size` | `DOVETAIL_CACHE_DISK_CACHE_SIZE` | `268435456` | Pebble block cache size in bytes (256 MB) |
 
 ### Maintenance Tuning Flags
 
@@ -366,17 +378,14 @@ etcdctl \
 
 ### Cache Directory
 
-The cache directory stores the disk-backed L2 cache. Each namespace gets a subdirectory:
+The cache directory stores the Pebble-backed disk cache. Each namespace gets a subdirectory:
 
 ```
 /var/lib/dovetail/cache/
 ├── namespace1/
-│   ├── segment_0001.dat
-│   ├── segment_0002.dat
-│   └── ...
+│   └── (Pebble LSM data files)
 └── namespace2/
-    ├── segment_0001.dat
-    └── ...
+    └── (Pebble LSM data files)
 ```
 
 ### Cache Sizing
