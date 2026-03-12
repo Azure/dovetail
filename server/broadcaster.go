@@ -1358,7 +1358,7 @@ func (b *DefaultBroadcaster) eventMatchesWatcher(evt *mvccpb.Event, watcher *Wat
 // every 5 seconds (configurable via DOVETAIL_PROGRESS_INTERVAL env var) to
 // watchers that:
 //  1. Have progressNotify enabled
-//  2. Are caught up (lastDeliveredRev >= currentRevision)
+//  2. Are not replaying historical events
 //
 // Progress notifications are sent as events with Type=PUT and Kv=nil.
 // This matches etcd's progress notification format.
@@ -1398,6 +1398,15 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 		for watchID, watcherInfo := range watchersCopy {
 			// Only notify watchers that have progressNotify enabled
 			if !watcherInfo.ProgressNotify() {
+				continue
+			}
+
+			// Skip watchers that are replaying historical events.
+			// During replay, the replay goroutine is the sole producer
+			// writing to w.ch. Sending progress notifications into the
+			// same channel wastes buffer space and can cause the replay
+			// delivery to time out under backpressure.
+			if watcherInfo.isReplaying() {
 				continue
 			}
 

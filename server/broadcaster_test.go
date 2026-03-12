@@ -2984,6 +2984,63 @@ func TestSendPeriodicProgress_ChannelFull(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 }
 
+func TestSendPeriodicProgress_SkipsReplayingWatcher(t *testing.T) {
+	t.Parallel()
+
+	store := &mockBroadcasterStorer{
+		revisionFn:     func() int64 { return 100 },
+		safeRevisionFn: func() int64 { return 100 },
+		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
+			return NewSnapshot("", &mockBackendSnapshot{}, nil), nil
+		},
+	}
+
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.progressInterval = 25 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	err := b.Open(ctx)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer b.Close()
+
+	// Register watcher with progressNotify enabled
+	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, true, nil)
+	w := b.Get(watchID)
+
+	// Mark watcher as replaying — progress notifications should be skipped
+	w.setReplaying(true)
+
+	// Wait long enough for multiple progress ticks to fire
+	time.Sleep(150 * time.Millisecond)
+
+	// Channel should be empty — no progress notifications sent during replay
+	select {
+	case evt := <-w.EventCh():
+		t.Errorf("expected no progress notification while replaying, got event type=%v kv=%v", evt.Type, evt.Kv)
+	default:
+		// Good — no events in channel
+	}
+
+	// Now clear replaying and verify progress notifications resume
+	w.setReplaying(false)
+
+	select {
+	case evt := <-w.EventCh():
+		if evt.Type != mvccpb.PUT {
+			t.Errorf("progress event type = %v, want PUT", evt.Type)
+		}
+		if evt.Kv != nil {
+			t.Error("progress notification should have nil Kv")
+		}
+	case <-time.After(1 * time.Second):
+		t.Error("expected progress notification after replay finished, but none received")
+	}
+}
+
 func TestPollAllEvents_WatcherContextCancelled(t *testing.T) {
 	t.Parallel()
 
