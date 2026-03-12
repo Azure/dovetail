@@ -103,10 +103,11 @@ type Options struct {
 	CacheChannelBufferSize  int           // Capacity of the async cache write channel (default 10000)
 
 	// Watch system tuning (C3)
-	WatcherEventBufferSize   int           // Capacity of each watcher's event channel (default 10240)
-	WatcherPollInterval      time.Duration // How often a watcher polls for new events (default 100ms)
-	WatcherHistoricalTimeout time.Duration // Timeout for historical event snapshot acquisition (default 5s)
-	WatchFlushInterval       time.Duration // How often watch responses flush accumulated events (default 250ms)
+	WatcherEventBufferSize       int           // Capacity of each watcher's event channel (default 10240)
+	WatcherPollInterval          time.Duration // How often a watcher polls for new events (default 100ms)
+	WatcherHistoricalTimeout     time.Duration // Timeout for historical event snapshot acquisition (default 5s)
+	WatchFlushInterval           time.Duration // How often watch responses flush accumulated events (default 250ms)
+	WatcherReplayDeliveryTimeout time.Duration // Per-event delivery timeout during historical replay (default 30s)
 
 	// Watch registry tuning (C4)
 	RegistryHeartbeatInterval time.Duration // How often each instance heartbeats watch patterns (default 10s)
@@ -495,6 +496,9 @@ func (s *Server) Open(ctx context.Context) error {
 		}
 		if s.opts.WatcherHistoricalTimeout > 0 {
 			db.historicalEventsTimeoutDuration = s.opts.WatcherHistoricalTimeout
+		}
+		if s.opts.WatcherReplayDeliveryTimeout > 0 {
+			db.replayDeliveryTimeoutDuration = s.opts.WatcherReplayDeliveryTimeout
 		}
 	}
 	s.broadcaster = broadcaster

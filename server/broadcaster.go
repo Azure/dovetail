@@ -37,6 +37,15 @@ const (
 	// watermark never advances (e.g., leader failure).
 	historicalEventsWatermarkTimeout = 30 * time.Second
 
+	// replayDeliveryTimeout is the maximum time to wait for a single event
+	// to be delivered to a watcher's channel during historical replay.
+	// If the consumer (gRPC stream) cannot drain the channel within this
+	// duration, the watcher is unregistered as a safety measure.
+	// During replay the replay goroutine is the sole producer, so blocking
+	// is safe and preferred over the non-blocking send used by the live
+	// broadcaster loop.
+	replayDeliveryTimeout = 30 * time.Second
+
 	// pollEventsSnapshotTimeout is the context timeout when acquiring a snapshot
 	// during the broadcaster's periodic poll for new events.
 	pollEventsSnapshotTimeout = 1 * time.Second
@@ -442,6 +451,11 @@ type DefaultBroadcaster struct {
 	// Defaults to historicalEventsTimeout (5s).
 	historicalEventsTimeoutDuration time.Duration
 
+	// replayDeliveryTimeoutDuration is the maximum time to wait for a single event
+	// to be accepted by a watcher's channel during historical replay.
+	// Defaults to replayDeliveryTimeout (30s).
+	replayDeliveryTimeoutDuration time.Duration
+
 	// ctx is the broadcaster's main context
 	ctx context.Context
 
@@ -468,6 +482,7 @@ func NewBroadcaster(store Storer) Broadcaster {
 		watcherEventBufSize:             watcherEventChannelBufferSize,
 		watcherPollDuration:             watcherPollInterval,
 		historicalEventsTimeoutDuration: historicalEventsTimeout,
+		replayDeliveryTimeoutDuration:   replayDeliveryTimeout,
 	}
 	return b
 }
@@ -1067,22 +1082,40 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 			return passEvents[i].eventID < passEvents[j].eventID
 		})
 
-		// Deliver events to the watcher
+		// Deliver events to the watcher.
+		// Use a blocking send with a per-event delivery timeout. During replay
+		// the replay goroutine is the sole producer writing to w.ch, so blocking
+		// is safe and avoids killing watchers whose gRPC streams are temporarily
+		// slow (e.g., HTTP/2 flow control backpressure at scale).
+		deliveryTimer := time.NewTimer(b.replayDeliveryTimeoutDuration)
 		for _, info := range passEvents {
+			if !deliveryTimer.Stop() {
+				select {
+				case <-deliveryTimer.C:
+				default:
+				}
+			}
+			deliveryTimer.Reset(b.replayDeliveryTimeoutDuration)
+
 			select {
 			case <-ctx.Done():
+				deliveryTimer.Stop()
 				return ctx.Err()
 			case <-w.ctx.Done():
+				deliveryTimer.Stop()
 				return w.ctx.Err()
 			case w.ch <- info.event:
 				w.SetLastDeliveredRevision(info.revision)
-			default:
-				logger.Warn("Watcher channel full during historical replay, unregistering",
-					"watchID", w.WatchID())
+			case <-deliveryTimer.C:
+				logger.Warn("Watcher replay delivery timeout, unregistering",
+					"watchID", w.WatchID(),
+					"timeout", b.replayDeliveryTimeoutDuration,
+					"revision", info.revision)
 				b.Unregister(w.WatchID())
 				return nil
 			}
 		}
+		deliveryTimer.Stop()
 
 		// Advance scanFrom past what we just scanned
 		scanFrom = safeRev + 1

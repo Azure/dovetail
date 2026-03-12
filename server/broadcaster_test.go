@@ -1423,10 +1423,12 @@ func TestSendHistoricalEvents_NoEvents(t *testing.T) {
 func TestSendHistoricalEvents_ChannelFull(t *testing.T) {
 	t.Parallel()
 
+	// Test that sendHistoricalEvents blocks (instead of dropping the watcher)
+	// when the channel is temporarily full, and succeeds once the consumer drains it.
+	eventCount := 20
 	mockBackend := &mockBackendSnapshot{
 		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
-			// Generate many events to fill the channel
-			for i := 1; i <= 20000; i++ {
+			for i := 1; i <= eventCount; i++ {
 				e := &backend.Event{
 					EventID:        int64(i),
 					Revision:       int64(i),
@@ -1446,14 +1448,17 @@ func TestSendHistoricalEvents_ChannelFull(t *testing.T) {
 	}
 
 	store := &mockBroadcasterStorer{
-		revisionFn:     func() int64 { return 100000 },
-		safeRevisionFn: func() int64 { return 100000 },
+		revisionFn:     func() int64 { return 100 },
+		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
 			return NewSnapshot("", mockBackend, nil), nil
 		},
 	}
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	// Small buffer so events exceed capacity, forcing the blocking send path.
+	b.watcherEventBufSize = 4
+	b.replayDeliveryTimeoutDuration = 5 * time.Second
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1464,14 +1469,31 @@ func TestSendHistoricalEvents_ChannelFull(t *testing.T) {
 	}
 	defer b.Close()
 
-	// Register watcher normally (so it's in the watchers map)
-	_ = b.RegisterWithFilter(1, nil, nil, false, false, nil)
+	watcher := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+	watcher.ch = make(chan mvccpb.Event, 4)
 
-	// Give the watcher loop time to start
-	time.Sleep(50 * time.Millisecond)
+	// Start a consumer goroutine that slowly drains the channel.
+	var received int64
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range watcher.EventCh() {
+			atomic.AddInt64(&received, 1)
+		}
+	}()
 
-	// Watcher may have been unregistered due to full channel
-	// This is expected behavior
+	err = b.sendHistoricalEvents(ctx, watcher)
+	if err != nil {
+		t.Fatalf("sendHistoricalEvents() error = %v", err)
+	}
+
+	close(watcher.ch)
+	wg.Wait()
+
+	if got := atomic.LoadInt64(&received); got != int64(eventCount) {
+		t.Errorf("received %d events, want %d", got, eventCount)
+	}
 }
 
 func TestSendHistoricalEvents_ContextCancelled(t *testing.T) {
@@ -3518,5 +3540,171 @@ func TestSendHistoricalEvents_FutureStartRevision(t *testing.T) {
 	// The fast-path should return nearly instantly, not block for 30s.
 	if elapsed > time.Second {
 		t.Errorf("sendHistoricalEvents() took %v, expected < 1s", elapsed)
+	}
+}
+
+func TestSendHistoricalEvents_ReplayDeliveryTimeout(t *testing.T) {
+	t.Parallel()
+
+	// Verify that a watcher whose consumer is completely stalled is
+	// eventually unregistered after the replay delivery timeout expires.
+	mockBackend := &mockBackendSnapshot{
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+			// Return enough events to overflow a tiny buffer.
+			for i := 1; i <= 10; i++ {
+				e := &backend.Event{
+					EventID:        int64(i),
+					Revision:       int64(i),
+					Key:            []byte("key"),
+					Value:          []byte("val"),
+					EventType:      backend.EventTypePut,
+					CreateRevision: int64(i),
+					ModRevision:    int64(i),
+					Version:        1,
+				}
+				if !fn(e) {
+					break
+				}
+			}
+			return nil
+		},
+	}
+
+	store := &mockBroadcasterStorer{
+		revisionFn:     func() int64 { return 100 },
+		safeRevisionFn: func() int64 { return 100 },
+		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
+			return NewSnapshot("", mockBackend, nil), nil
+		},
+	}
+
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	// Tiny buffer (2) + very short timeout so the test completes quickly.
+	b.watcherEventBufSize = 2
+	b.replayDeliveryTimeoutDuration = 100 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	err := b.Open(ctx)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer b.Close()
+
+	watchID := b.RegisterWithFilter(1, []byte("key"), nil, false, false, nil)
+	watcher := b.Get(watchID)
+	if watcher == nil {
+		t.Fatal("watcher not found after registration")
+	}
+
+	// Fill the channel completely — no consumer is draining it.
+	for i := 0; i < cap(watcher.EventCh()); i++ {
+		watcher.EventCh() <- mvccpb.Event{}
+	}
+
+	start := time.Now()
+	err = b.sendHistoricalEvents(ctx, watcher)
+	elapsed := time.Since(start)
+
+	// Should return nil (timeout triggers Unregister, not an error return).
+	if err != nil {
+		t.Fatalf("sendHistoricalEvents() error = %v, want nil", err)
+	}
+
+	// Should have taken at least the timeout duration.
+	if elapsed < 80*time.Millisecond {
+		t.Errorf("sendHistoricalEvents() returned in %v, expected >= 80ms (timeout path)", elapsed)
+	}
+
+	// Give time for async Unregister to complete.
+	time.Sleep(50 * time.Millisecond)
+
+	// Watcher should have been unregistered.
+	if w := b.Get(watchID); w != nil {
+		t.Error("watcher should have been unregistered after replay delivery timeout")
+	}
+}
+
+func TestSendHistoricalEvents_BlockingDeliverySucceeds(t *testing.T) {
+	t.Parallel()
+
+	// Verify that replay blocks (rather than dropping) when the channel is
+	// temporarily full and eventually succeeds once the consumer catches up.
+	const totalEvents = 50
+	mockBackend := &mockBackendSnapshot{
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+			for i := 1; i <= totalEvents; i++ {
+				e := &backend.Event{
+					EventID:        int64(i),
+					Revision:       int64(i),
+					Key:            []byte("key"),
+					Value:          []byte("val"),
+					EventType:      backend.EventTypePut,
+					CreateRevision: int64(i),
+					ModRevision:    int64(i),
+					Version:        1,
+				}
+				if !fn(e) {
+					break
+				}
+			}
+			return nil
+		},
+	}
+
+	store := &mockBroadcasterStorer{
+		revisionFn:     func() int64 { return 100 },
+		safeRevisionFn: func() int64 { return 100 },
+		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
+			return NewSnapshot("", mockBackend, nil), nil
+		},
+	}
+
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	// Buffer of 4 means 50 events will require many blocking waits.
+	b.watcherEventBufSize = 4
+	b.replayDeliveryTimeoutDuration = 5 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	err := b.Open(ctx)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer b.Close()
+
+	watcher := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+	watcher.ch = make(chan mvccpb.Event, 4)
+
+	// Slow consumer: drain one event every 1ms.
+	var received int64
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range watcher.EventCh() {
+			atomic.AddInt64(&received, 1)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	err = b.sendHistoricalEvents(ctx, watcher)
+	if err != nil {
+		t.Fatalf("sendHistoricalEvents() error = %v", err)
+	}
+
+	// Verify last delivered revision was updated correctly.
+	// sendHistoricalEvents advances to safeRevision (100) at the end of replay.
+	if watcher.LastDeliveredRevision() != 100 {
+		t.Errorf("LastDeliveredRevision() = %d, want 100", watcher.LastDeliveredRevision())
+	}
+
+	close(watcher.ch)
+	wg.Wait()
+
+	if got := atomic.LoadInt64(&received); got != totalEvents {
+		t.Errorf("received %d events, want %d", got, totalEvents)
 	}
 }
