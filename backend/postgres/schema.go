@@ -46,8 +46,6 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	_, _ = pool.Exec(dropCtx, `DROP TABLE IF EXISTS revision_counter`)
 	_, _ = pool.Exec(dropCtx, `DROP TABLE IF EXISTS revision_ranges`)
 
-	// kv_partitions is no longer used. Row-level compaction replaces partition-based cleanup.
-	_, _ = pool.Exec(dropCtx, `DROP TABLE IF EXISTS kv_partitions`)
 	logger.Debug("Schema: dropped legacy tables", "duration", time.Since(start))
 
 	// ============================================================
@@ -56,27 +54,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// Non-partitioned table for append-only event history.
 	// Events are never updated, only appended. Old rows are deleted by background compaction.
 
-	// Check if kv_events exists and is partitioned (migration from old schema)
-	var isPartitioned bool
-	err := pool.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM pg_partitioned_table pt
-			JOIN pg_class c ON pt.partrelid = c.oid
-			WHERE c.relname = 'kv_events'
-		)
-	`).Scan(&isPartitioned)
-	if err != nil {
-		// Table might not exist, which is fine
-		isPartitioned = false
-	}
-
-	// If table exists and IS partitioned, drop it and recreate as non-partitioned.
-	// This is a one-time migration from partition-based to row-level compaction.
-	if isPartitioned {
-		_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS kv_events CASCADE`)
-	}
-
-	_, err = pool.Exec(ctx, `
+	_, err := pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS kv_events (
 			event_id BIGINT GENERATED ALWAYS AS IDENTITY,
 			revision BIGINT NOT NULL,
