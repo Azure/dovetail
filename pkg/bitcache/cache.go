@@ -102,7 +102,13 @@ func (ByteSliceMarshaler) Marshal(value []byte, dst []byte) ([]byte, error) {
 }
 
 func (ByteSliceMarshaler) Unmarshal(data []byte, target *[]byte) error {
-	*target = data // Just point to existing data (caller should copy if needed)
+	// Copy data to avoid aliasing Pebble iterator/closer buffers.
+	// Pebble's iter.Value() returns memory that is invalidated on the next
+	// positioning call (SeekGE, Next, etc.), and db.Get() returns memory
+	// that is invalidated when closer.Close() runs. Without this copy,
+	// DiskCache.BatchGet corrupts all but the last entry (iterator reuse)
+	// and DiskCache.Get returns use-after-free data (defer closer.Close).
+	*target = append([]byte(nil), data...)
 	return nil
 }
 
