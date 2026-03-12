@@ -511,11 +511,6 @@ func TestDefaultBroadcaster_Open(t *testing.T) {
 		t.Fatalf("Open() error = %v", err)
 	}
 
-	// Verify lastRev was set from store.Revision()
-	if b.lastRev != 100 {
-		t.Errorf("lastRev = %d, want 100", b.lastRev)
-	}
-
 	// Clean up
 	b.Close()
 }
@@ -845,22 +840,25 @@ func TestDefaultBroadcaster_Notify(t *testing.T) {
 	}
 	defer b.Close()
 
-	// Drain the broadcaster's notifyCh (RegisterWithFilter pokes it)
-	b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
+	// Register watcher — spawns a watcherLoop goroutine.
+	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
+	w := b.Get(watchID)
+
+	// Drain any initial notification placed on w.notifyCh when the loop starts.
 	select {
-	case <-b.notifyCh:
+	case <-w.notifyCh:
 	default:
 	}
 
-	// Notify should send a signal to the broadcaster's notifyCh
+	// Notify should send a signal to each watcher's per-watcher notifyCh.
 	b.Notify()
 
-	// Give time for notification
+	// Give time for the signal to propagate.
 	select {
-	case <-b.notifyCh:
-		// Expected — broadcaster loop would pick this up
+	case <-w.notifyCh:
+		// Expected — per-watcher loop will pick this up
 	case <-time.After(100 * time.Millisecond):
-		t.Error("broadcaster notifyCh did not receive notification")
+		t.Error("watcher notifyCh did not receive notification")
 	}
 }
 
@@ -889,7 +887,7 @@ func TestDefaultBroadcaster_Notify_FullChannel(t *testing.T) {
 	// Register watcher
 	b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
 
-	// Multiple notifications should not block (notifyCh has buffer of 1)
+	// Multiple notifications should not block (per-watcher notifyCh has buffer of 1)
 	for i := 0; i < 10; i++ {
 		b.Notify()
 	}
@@ -1558,7 +1556,7 @@ func TestSendHistoricalEvents_ContextCancelled(t *testing.T) {
 // Poll Events Tests
 // ============================================================
 
-func TestPollAllEvents_NoNewEvents(t *testing.T) {
+func TestPollEvents_NoNewEvents(t *testing.T) {
 	t.Parallel()
 
 	store := &mockBroadcasterStorer{
@@ -1585,9 +1583,9 @@ func TestPollAllEvents_NoNewEvents(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(100)
 
-	err = b.pollAllEvents(ctx)
+	err = b.pollEvents(ctx, w)
 	if err != nil {
-		t.Fatalf("pollAllEvents() error = %v", err)
+		t.Fatalf("pollEvents() error = %v", err)
 	}
 
 	// No events should be delivered
@@ -1599,7 +1597,7 @@ func TestPollAllEvents_NoNewEvents(t *testing.T) {
 	}
 }
 
-func TestPollAllEvents_SnapshotError(t *testing.T) {
+func TestPollEvents_SnapshotError(t *testing.T) {
 	t.Parallel()
 
 	store := &mockBroadcasterStorer{
@@ -1621,22 +1619,22 @@ func TestPollAllEvents_SnapshotError(t *testing.T) {
 	}
 	defer b.Close()
 
-	// Register watcher with lastDelivered < safeRev so pollAllEvents attempts a snapshot
+	// Register watcher with lastDelivered < safeRev so pollEvents attempts a snapshot
 	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	err = b.pollAllEvents(ctx)
+	err = b.pollEvents(ctx, w)
 	if err == nil {
-		t.Error("pollAllEvents() expected error, got nil")
+		t.Error("pollEvents() expected error, got nil")
 	}
 }
 
-func TestPollAllEvents_IteratorError(t *testing.T) {
+func TestPollEvents_IteratorError(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexAllFn: func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
 			iter := &mockWatchIndexIterator{
 				nextErr: errors.New("iterator error"),
 			}
@@ -1668,14 +1666,14 @@ func TestPollAllEvents_IteratorError(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	err = b.pollAllEvents(ctx)
+	err = b.pollEvents(ctx, w)
 	if err == nil {
-		t.Error("pollAllEvents() expected error, got nil")
+		t.Error("pollEvents() expected error, got nil")
 	}
 	_ = w
 }
 
-func TestPollAllEvents(t *testing.T) {
+func TestPollEvents(t *testing.T) {
 	t.Parallel()
 
 	entries := []backend.WatchIndexEntry{
@@ -1693,7 +1691,7 @@ func TestPollAllEvents(t *testing.T) {
 	}
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexAllFn: func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
 			return newMockWatchIndexIterator(entries), nil
 		},
 	}
@@ -1722,9 +1720,9 @@ func TestPollAllEvents(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	err = b.pollAllEvents(ctx)
+	err = b.pollEvents(ctx, w)
 	if err != nil {
-		t.Fatalf("pollAllEvents() error = %v", err)
+		t.Fatalf("pollEvents() error = %v", err)
 	}
 
 	// Check event was sent
@@ -2162,9 +2160,8 @@ func TestSetLastDeliveredRevision_HighContention(t *testing.T) {
 func TestDefaultBroadcaster_Open_LoadError(t *testing.T) {
 	t.Parallel()
 
-	// This test verifies behavior when load() returns an error
-	// Currently load() just reads revision from store which doesn't error,
-	// but we test the path for completeness
+	// This test verifies that Open() succeeds even when the store has minimal
+	// data — the broadcaster no longer calls a separate load() function.
 	store := &mockBroadcasterStorer{
 		revisionFn: func() int64 { return 100 },
 	}
@@ -2181,11 +2178,11 @@ func TestDefaultBroadcaster_Open_LoadError(t *testing.T) {
 	b.Close()
 }
 
-func TestPollAllEvents_EmptyEntries(t *testing.T) {
+func TestPollEvents_EmptyEntries(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexAllFn: func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
 			// Return empty iterator
 			return newMockWatchIndexIterator(nil), nil
 		},
@@ -2215,9 +2212,9 @@ func TestPollAllEvents_EmptyEntries(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	err = b.pollAllEvents(ctx)
+	err = b.pollEvents(ctx, w)
 	if err != nil {
-		t.Fatalf("pollAllEvents() error = %v", err)
+		t.Fatalf("pollEvents() error = %v", err)
 	}
 
 	// No events delivered
@@ -2228,7 +2225,7 @@ func TestPollAllEvents_EmptyEntries(t *testing.T) {
 		// Expected
 	}
 
-	// LastDeliveredRevision should advance to safeRev via advanceCaughtUpWatchers
+	// LastDeliveredRevision should advance to safeRev when no events found
 	if w.LastDeliveredRevision() != 100 {
 		t.Errorf("LastDeliveredRevision() = %d, want 100", w.LastDeliveredRevision())
 	}
@@ -2386,9 +2383,12 @@ func TestSendHistoricalEvents_PrevKvDisabled(t *testing.T) {
 // Additional Coverage Tests
 // ============================================================
 
-func TestPollAllEvents_AlreadyDelivered(t *testing.T) {
+func TestPollEvents_AlreadyDelivered(t *testing.T) {
 	t.Parallel()
 
+	// The entry at ModRevision=50 is already past lastDeliveredRevision=60.
+	// A real DB would not return it in the query range [lastRev+1=61, safeRev=100].
+	// The mock respects this by returning an empty iterator when minRev > entry.ModRevision.
 	entries := []backend.WatchIndexEntry{
 		{
 			PatternType:    backend.WatchPatternExact,
@@ -2404,8 +2404,15 @@ func TestPollAllEvents_AlreadyDelivered(t *testing.T) {
 	}
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexAllFn: func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
-			return newMockWatchIndexIterator(entries), nil
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+			// Filter entries to match what a real DB would return for the given range.
+			var filtered []backend.WatchIndexEntry
+			for _, e := range entries {
+				if e.ModRevision >= minRev && e.ModRevision <= maxRev {
+					filtered = append(filtered, e)
+				}
+			}
+			return newMockWatchIndexIterator(filtered), nil
 		},
 	}
 
@@ -2428,17 +2435,17 @@ func TestPollAllEvents_AlreadyDelivered(t *testing.T) {
 	}
 	defer b.Close()
 
-	// Register watcher with lastDelivered higher than event revision
+	// Register watcher with lastDelivered higher than entry's ModRevision
 	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
 	w := b.Get(watchID)
-	w.SetLastDeliveredRevision(60) // Higher than event's ModRevision of 50
+	w.SetLastDeliveredRevision(60) // Higher than entry's ModRevision of 50
 
-	err = b.pollAllEvents(ctx)
+	err = b.pollEvents(ctx, w)
 	if err != nil {
-		t.Fatalf("pollAllEvents() error = %v", err)
+		t.Fatalf("pollEvents() error = %v", err)
 	}
 
-	// Should not be delivered since already past this revision
+	// Should not be delivered since the entry is outside the scan range [61, 100]
 	select {
 	case <-w.EventCh():
 		t.Error("should not receive already-delivered event")
@@ -2447,7 +2454,7 @@ func TestPollAllEvents_AlreadyDelivered(t *testing.T) {
 	}
 }
 
-func TestPollAllEvents_FilteredOut(t *testing.T) {
+func TestPollEvents_FilteredOut(t *testing.T) {
 	t.Parallel()
 
 	entries := []backend.WatchIndexEntry{
@@ -2465,7 +2472,7 @@ func TestPollAllEvents_FilteredOut(t *testing.T) {
 	}
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexAllFn: func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
 			return newMockWatchIndexIterator(entries), nil
 		},
 	}
@@ -2494,9 +2501,9 @@ func TestPollAllEvents_FilteredOut(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	err = b.pollAllEvents(ctx)
+	err = b.pollEvents(ctx, w)
 	if err != nil {
-		t.Fatalf("pollAllEvents() error = %v", err)
+		t.Fatalf("pollEvents() error = %v", err)
 	}
 
 	// Event should be filtered out (DELETE vs PUT filter)
@@ -2508,7 +2515,7 @@ func TestPollAllEvents_FilteredOut(t *testing.T) {
 	}
 }
 
-func TestPollAllEvents_WithPrevKv(t *testing.T) {
+func TestPollEvents_WithPrevKv(t *testing.T) {
 	t.Parallel()
 
 	entries := []backend.WatchIndexEntry{
@@ -2527,7 +2534,7 @@ func TestPollAllEvents_WithPrevKv(t *testing.T) {
 	}
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexAllFn: func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
 			return newMockWatchIndexIterator(entries), nil
 		},
 		getEventByIDFn: func(ctx context.Context, eventID int64) (*backend.Event, error) {
@@ -2569,9 +2576,9 @@ func TestPollAllEvents_WithPrevKv(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	err = b.pollAllEvents(ctx)
+	err = b.pollEvents(ctx, w)
 	if err != nil {
-		t.Fatalf("pollAllEvents() error = %v", err)
+		t.Fatalf("pollEvents() error = %v", err)
 	}
 
 	// Check event has PrevKv
@@ -2587,9 +2594,11 @@ func TestPollAllEvents_WithPrevKv(t *testing.T) {
 	}
 }
 
-func TestPollAllEvents_ChannelFull(t *testing.T) {
+func TestPollEvents_BlockingDelivery(t *testing.T) {
 	t.Parallel()
 
+	// Verify that pollEvents blocks on a full channel until it drains,
+	// rather than dropping events or killing the watcher.
 	entries := []backend.WatchIndexEntry{
 		{
 			PatternType:    backend.WatchPatternExact,
@@ -2605,7 +2614,7 @@ func TestPollAllEvents_ChannelFull(t *testing.T) {
 	}
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexAllFn: func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
 			return newMockWatchIndexIterator(entries), nil
 		},
 	}
@@ -2619,9 +2628,8 @@ func TestPollAllEvents_ChannelFull(t *testing.T) {
 	}
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
-	// Use a small channel buffer so we can fill it quickly without racing
-	// with the broadcaster loop.
-	b.watcherEventBufSize = 4
+	// Use a small channel buffer (1) so we can fill it quickly.
+	b.watcherEventBufSize = 1
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -2636,31 +2644,51 @@ func TestPollAllEvents_ChannelFull(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	// Fill the channel (small buffer = 4)
-	for i := 0; i < cap(w.EventCh()); i++ {
-		w.EventCh() <- mvccpb.Event{}
+	// Pre-fill the channel so it's full — pollEvents must block.
+	w.EventCh() <- mvccpb.Event{}
+
+	// Start pollEvents in a goroutine — it should block because the channel is full.
+	pollDone := make(chan error, 1)
+	go func() {
+		pollDone <- b.pollEvents(ctx, w)
+	}()
+
+	// Verify it has not returned after 100ms (it's blocking).
+	select {
+	case err := <-pollDone:
+		t.Errorf("pollEvents() returned early with err=%v; expected it to block", err)
+	case <-time.After(100 * time.Millisecond):
+		// Good — it is blocked as expected.
 	}
 
-	// Poll should attempt to unregister due to full channel
-	err = b.pollAllEvents(ctx)
-	if err != nil {
-		t.Logf("pollAllEvents() error = %v (may be expected)", err)
+	// Drain the channel — pollEvents should now unblock and deliver the event.
+	<-w.EventCh()
+
+	select {
+	case err := <-pollDone:
+		if err != nil {
+			t.Errorf("pollEvents() error = %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Error("pollEvents() did not unblock after channel was drained")
 	}
 
-	// Give time for unregister
-	time.Sleep(50 * time.Millisecond)
-
-	// Watcher should be unregistered
-	if w := b.Get(watchID); w != nil {
-		t.Error("watcher should have been unregistered due to full channel")
+	// Verify the event was delivered (the one we unblocked for).
+	select {
+	case evt := <-w.EventCh():
+		if string(evt.Kv.Key) != "key" {
+			t.Errorf("event key = %s, want key", evt.Kv.Key)
+		}
+	default:
+		t.Error("expected the queued event to be delivered after drain")
 	}
 }
 
-func TestPollAllEvents_ContextCancelled(t *testing.T) {
+func TestPollEvents_ContextCancelled(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexAllFn: func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
 			return newMockWatchIndexIterator(nil), nil
 		},
 	}
@@ -2690,7 +2718,7 @@ func TestPollAllEvents_ContextCancelled(t *testing.T) {
 	cancel()
 
 	// Poll should return context error or handle gracefully
-	_ = b.pollAllEvents(ctx)
+	_ = b.pollEvents(ctx, w)
 	// Error is expected due to cancelled context
 	b.Close()
 }
@@ -2875,18 +2903,19 @@ func TestWatcherLoop_NotifyChannel(t *testing.T) {
 	}
 	defer b.Close()
 
-	// Register watcher
-	b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
+	// Register watcher — spawns a watcherLoop goroutine.
+	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
+	w := b.Get(watchID)
 
-	// Send multiple notifications to test draining on the broadcaster's notifyCh
+	// Send multiple notifications to test draining on the per-watcher notifyCh.
 	for i := 0; i < 5; i++ {
 		select {
-		case b.notifyCh <- struct{}{}:
+		case w.notifyCh <- struct{}{}:
 		default:
 		}
 	}
 
-	// Give broadcaster loop time to drain
+	// Give watcher loop time to drain notifications and call pollEvents.
 	time.Sleep(50 * time.Millisecond)
 }
 
@@ -3044,7 +3073,7 @@ func TestSendPeriodicProgress_SkipsReplayingWatcher(t *testing.T) {
 	}
 }
 
-func TestPollAllEvents_WatcherContextCancelled(t *testing.T) {
+func TestPollEvents_WatcherContextCancelled(t *testing.T) {
 	t.Parallel()
 
 	entries := []backend.WatchIndexEntry{
@@ -3062,7 +3091,7 @@ func TestPollAllEvents_WatcherContextCancelled(t *testing.T) {
 	}
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexAllFn: func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
 			return newMockWatchIndexIterator(entries), nil
 		},
 	}
@@ -3093,8 +3122,8 @@ func TestPollAllEvents_WatcherContextCancelled(t *testing.T) {
 	// Cancel the watcher's context
 	w.Cancel()
 
-	// Poll should skip cancelled watcher gracefully
-	_ = b.pollAllEvents(ctx)
+	// pollEvents should return watcher's context error gracefully
+	_ = b.pollEvents(ctx, w)
 	// Watcher context is cancelled, events should not be delivered
 }
 
@@ -3137,7 +3166,7 @@ func TestWatcherLoop_PollEventsError(t *testing.T) {
 		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
 			return nil
 		},
-		scanWatchIndexAllFn: func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
 			n := atomic.AddInt32(&callCount, 1)
 			if n > 2 {
 				return nil, errors.New("poll error")
@@ -3240,7 +3269,7 @@ func TestWatcherLoop_TickerFallback(t *testing.T) {
 
 	pollCount := int32(0)
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexAllFn: func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
 			atomic.AddInt32(&pollCount, 1)
 			return newMockWatchIndexIterator(nil), nil
 		},
@@ -3265,13 +3294,13 @@ func TestWatcherLoop_TickerFallback(t *testing.T) {
 	}
 	defer b.Close()
 
-	// Register watcher and set lastDeliveredRevision so pollAllEvents
-	// actually calls ScanWatchIndexAll (minRev > 0 avoids early return)
+	// Register watcher and set lastDeliveredRevision so pollEvents
+	// actually calls ScanWatchIndex (minRev > 0 avoids early return)
 	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	// Wait for ticker to fire at least once (broadcaster loop uses 100ms ticker)
+	// Wait for ticker to fire at least once (per-watcher loop uses 100ms ticker)
 	time.Sleep(250 * time.Millisecond)
 
 	if atomic.LoadInt32(&pollCount) == 0 {
@@ -3284,7 +3313,7 @@ func TestWatcherLoop_DrainNotifications(t *testing.T) {
 
 	pollCount := int32(0)
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexAllFn: func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
 			atomic.AddInt32(&pollCount, 1)
 			return newMockWatchIndexIterator(nil), nil
 		},
@@ -3313,19 +3342,19 @@ func TestWatcherLoop_DrainNotifications(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	// Wait for broadcaster loop to start and drain initial notification
+	// Wait for watcher loop to start and drain any initial notification
 	time.Sleep(50 * time.Millisecond)
 
-	// Fill the broadcaster's notify channel and send multiple notifications
-	// The draining loop in broadcasterLoop should handle this
+	// Fill the per-watcher notify channel and send multiple notifications.
+	// The draining loop in watcherLoop should consolidate these into one poll.
 	for i := 0; i < 10; i++ {
 		select {
-		case b.notifyCh <- struct{}{}:
+		case w.notifyCh <- struct{}{}:
 		default:
 		}
 	}
 
-	// Send another notification to wake up the loop
+	// Send another notification to wake up the loop via Notify()
 	b.Notify()
 
 	// Wait for poll
@@ -3367,7 +3396,7 @@ func TestSendPeriodicProgress_ContextCancelledInLoop(t *testing.T) {
 	b.Close()
 }
 
-func TestPollAllEvents_NoPrevKvStrip(t *testing.T) {
+func TestPollEvents_NoPrevKvStrip(t *testing.T) {
 	t.Parallel()
 
 	entries := []backend.WatchIndexEntry{
@@ -3386,7 +3415,7 @@ func TestPollAllEvents_NoPrevKvStrip(t *testing.T) {
 	}
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexAllFn: func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
 			return newMockWatchIndexIterator(entries), nil
 		},
 		getEventByIDFn: func(ctx context.Context, eventID int64) (*backend.Event, error) {
@@ -3428,9 +3457,9 @@ func TestPollAllEvents_NoPrevKvStrip(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	err = b.pollAllEvents(ctx)
+	err = b.pollEvents(ctx, w)
 	if err != nil {
-		t.Fatalf("pollAllEvents() error = %v", err)
+		t.Fatalf("pollEvents() error = %v", err)
 	}
 
 	// Check event does NOT have PrevKv since watcher.prevKv = false
@@ -3519,11 +3548,11 @@ loop:
 	}
 }
 
-func TestPollAllEvents_ScanWatchIndexError(t *testing.T) {
+func TestPollEvents_ScanWatchIndexError(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexAllFn: func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
 			return nil, errors.New("scan error")
 		},
 	}
@@ -3551,9 +3580,9 @@ func TestPollAllEvents_ScanWatchIndexError(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	err = b.pollAllEvents(ctx)
+	err = b.pollEvents(ctx, w)
 	if err == nil {
-		t.Error("pollAllEvents() expected error, got nil")
+		t.Error("pollEvents() expected error, got nil")
 	}
 }
 
