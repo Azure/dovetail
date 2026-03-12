@@ -23,18 +23,117 @@ const (
 	// Set to 70% to leave room for HOT (Heap Only Tuple) updates, since
 	// kv_latest rows are frequently updated in place.
 	defaultFillFactor = 70
+
+	// ddlTimeout is the maximum time allowed for DDL statements during schema
+	// migration. Only applies when a migration is actually needed (schemaIsComplete
+	// returned false). Prevents hanging indefinitely on lock contention.
+	ddlTimeout = 2 * time.Minute
+
+	// expectedTableCount is the number of tables createSchema creates.
+	// Update this whenever a new CREATE TABLE is added to createSchema.
+	expectedTableCount = 11
+
+	// expectedIndexCount is the number of indexes createSchema creates.
+	// Update this whenever a new CREATE INDEX is added to createSchema.
+	expectedIndexCount = 12
+
+	// expectedSequenceCount is the number of sequences createSchema creates.
+	// Update this whenever a new CREATE SEQUENCE is added to createSchema.
+	expectedSequenceCount = 1
+
+	// expectedMigrationColumnCount is the number of ADD COLUMN IF NOT EXISTS
+	// migration columns createSchema adds. Update this whenever a new migration
+	// column is added to createSchema.
+	expectedMigrationColumnCount = 9
 )
+
+// schemaIsComplete queries PostgreSQL system catalogs to determine whether all
+// schema objects created by createSchema already exist. Returns (true, nil) when
+// the schema is fully current so createSchema can skip all DDL.
+//
+// Catalog queries only acquire ACCESS SHARE on pg_catalog tables — they never
+// touch user tables and therefore cannot block on or be blocked by concurrent
+// DML against kv_events, kv_latest, etc.
+//
+// IMPORTANT: This function must be updated whenever createSchema gains new
+// tables, indexes, sequences, or migration columns. The expected counts are
+// defined as constants above.
+func schemaIsComplete(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
+	row := pool.QueryRow(ctx, `
+		SELECT
+			(SELECT COUNT(*)::int FROM pg_tables
+			 WHERE schemaname = 'public'
+			   AND tablename IN (
+			     'kv_events','kv_latest','kv_leases','kv_key_leases',
+			     'kv_watch_registry','kv_watch_index','kv_watch_sequences',
+			     'cluster_metadata','kv_compaction','revision_watermark','cluster_leader'
+			   )
+			) AS tables,
+			(SELECT COUNT(*)::int FROM pg_indexes
+			 WHERE schemaname = 'public'
+			   AND indexname IN (
+			     'kv_events_revision_idx','kv_events_key_idx','kv_events_event_id_idx',
+			     'kv_latest_event_id_idx','kv_latest_create_revision_idx',
+			     'kv_latest_mod_revision_idx','kv_latest_version_idx',
+			     'kv_leases_expires_at_idx','kv_key_leases_key_idx',
+			     'kv_watch_registry_heartbeat_idx',
+			     'kv_watch_index_scan_idx','kv_watch_index_revision_idx'
+			   )
+			) AS indexes,
+			(SELECT COUNT(*)::int FROM pg_sequences
+			 WHERE schemaname = 'public'
+			   AND sequencename = 'revision_seq'
+			) AS sequences,
+			(SELECT COUNT(*)::int
+			 FROM pg_attribute a
+			 JOIN pg_class c ON a.attrelid = c.oid
+			 WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'public')
+			   AND c.relname IN ('kv_events','kv_latest','kv_leases')
+			   AND a.attname IN (
+			     'prev_event_id',
+			     'mod_revision','create_revision','lease_id','version','event_type',
+			     'expired','expired_by','expired_at'
+			   )
+			   AND a.attnum > 0
+			   AND NOT a.attisdropped
+			) AS columns
+	`)
+
+	var tables, indexes, sequences, columns int
+	if err := row.Scan(&tables, &indexes, &sequences, &columns); err != nil {
+		return false, fmt.Errorf("failed to query schema completeness: %w", err)
+	}
+
+	return tables == expectedTableCount &&
+		indexes == expectedIndexCount &&
+		sequences == expectedSequenceCount &&
+		columns >= expectedMigrationColumnCount, nil
+}
 
 func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	start := time.Now()
 	ctx := context.Background()
+
+	// Fast path: if all schema objects already exist, skip DDL entirely.
+	// Catalog queries only touch pg_catalog — no locks on user tables.
+	// This prevents indefinite blocking on CREATE INDEX / ALTER TABLE lock
+	// acquisition when restarting against an established database.
+	if complete, err := schemaIsComplete(ctx, pool); err == nil && complete {
+		logger.Info("Schema already current, skipping DDL", "duration", time.Since(start))
+		return nil
+	}
+
+	// Slow path: schema is incomplete (fresh database or pending migration).
+	// Use a bounded context so DDL never hangs indefinitely on lock contention.
+	ddlCtx, ddlCancel := context.WithTimeout(ctx, ddlTimeout)
+	defer ddlCancel()
 
 	// ============================================================
 	// Drop legacy tables
 	// ============================================================
 	// Use a short timeout for DROP statements to avoid blocking startup if
 	// another connection holds a lock on these tables.
-	dropCtx, dropCancel := context.WithTimeout(ctx, dropTimeout)
+	dropCtx, dropCancel := context.WithTimeout(ddlCtx, dropTimeout)
 	defer dropCancel()
 
 	// The kv table is no longer used. All data is now stored in the dedicated
@@ -54,7 +153,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// Non-partitioned table for append-only event history.
 	// Events are never updated, only appended. Old rows are deleted by background compaction.
 
-	_, err := pool.Exec(ctx, `
+	_, err := pool.Exec(ddlCtx, `
 		CREATE TABLE IF NOT EXISTS kv_events (
 			event_id BIGINT GENERATED ALWAYS AS IDENTITY,
 			revision BIGINT NOT NULL,
@@ -75,7 +174,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Create revision index for watchers/replay
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE INDEX IF NOT EXISTS kv_events_revision_idx ON kv_events (revision)
 	`)
 	if err != nil {
@@ -83,7 +182,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Create key index for efficient key lookups
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE INDEX IF NOT EXISTS kv_events_key_idx ON kv_events (key)
 	`)
 	if err != nil {
@@ -94,7 +193,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// Required because PRIMARY KEY is (revision, event_id), so event_id-only lookups
 	// need a separate index. Without this, joins like "ON l.event_id = e.event_id"
 	// require sequential scans.
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE INDEX IF NOT EXISTS kv_events_event_id_idx ON kv_events (event_id)
 	`)
 	if err != nil {
@@ -102,18 +201,18 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Migration: Add prev_event_id column if it doesn't exist (for existing databases)
-	_, _ = pool.Exec(ctx, `
+	_, _ = pool.Exec(ddlCtx, `
 		ALTER TABLE kv_events ADD COLUMN IF NOT EXISTS prev_event_id BIGINT NOT NULL DEFAULT 0
 	`)
 
 	// Migration: Drop unused indexes on kv_events. These indexes were only used for
 	// range query sorting, which now uses denormalized columns in kv_latest.
-	_, _ = pool.Exec(ctx, `DROP INDEX IF EXISTS kv_events_create_revision_idx`)
-	_, _ = pool.Exec(ctx, `DROP INDEX IF EXISTS kv_events_mod_revision_idx`)
-	_, _ = pool.Exec(ctx, `DROP INDEX IF EXISTS kv_events_version_idx`)
+	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_events_create_revision_idx`)
+	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_events_mod_revision_idx`)
+	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_events_version_idx`)
 
 	// Tune autovacuum for kv_events: highest churn from bulk DELETEs during compaction
-	_, _ = pool.Exec(ctx, `
+	_, _ = pool.Exec(ddlCtx, `
 		ALTER TABLE kv_events SET (
 			autovacuum_vacuum_scale_factor = 0.01,
 			autovacuum_analyze_scale_factor = 0.01
@@ -126,7 +225,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// ============================================================
 	// One row per key, pointing to the latest event.
 	// Configured with fillfactor for updates. Has event_id index for compaction anti-join queries.
-	_, err = pool.Exec(ctx, fmt.Sprintf(`
+	_, err = pool.Exec(ddlCtx, fmt.Sprintf(`
 		CREATE TABLE IF NOT EXISTS kv_latest (
 			key BYTEA PRIMARY KEY,
 			event_id BIGINT NOT NULL,
@@ -139,15 +238,15 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 
 	// Migration: Add denormalized columns to kv_latest for range query optimization.
 	// These columns eliminate the need to JOIN kv_events for filtering and sorting.
-	_, _ = pool.Exec(ctx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS mod_revision BIGINT`)
-	_, _ = pool.Exec(ctx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS create_revision BIGINT`)
-	_, _ = pool.Exec(ctx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS lease_id BIGINT DEFAULT 0`)
-	_, _ = pool.Exec(ctx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS version BIGINT`)
-	_, _ = pool.Exec(ctx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS event_type SMALLINT DEFAULT 0`)
+	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS mod_revision BIGINT`)
+	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS create_revision BIGINT`)
+	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS lease_id BIGINT DEFAULT 0`)
+	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS version BIGINT`)
+	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS event_type SMALLINT DEFAULT 0`)
 
 	// Backfill migration: populate new columns from kv_events for existing data.
 	// Only updates rows where mod_revision IS NULL (not yet backfilled).
-	_, _ = pool.Exec(ctx, `
+	_, _ = pool.Exec(ddlCtx, `
 		UPDATE kv_latest l
 		SET mod_revision = e.mod_revision,
 		    create_revision = e.create_revision,
@@ -163,7 +262,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// Create event_id index for efficient compaction NOT EXISTS anti-join queries.
 	// During compaction, we delete kv_events rows where NOT EXISTS a matching kv_latest row.
 	start = time.Now()
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE INDEX IF NOT EXISTS kv_latest_event_id_idx ON kv_latest (event_id)
 	`)
 	if err != nil {
@@ -171,21 +270,21 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Create indexes on denormalized columns for range query sorting/filtering.
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE INDEX IF NOT EXISTS kv_latest_create_revision_idx ON kv_latest (create_revision)
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to create kv_latest_create_revision_idx: %w", err)
 	}
 
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE INDEX IF NOT EXISTS kv_latest_mod_revision_idx ON kv_latest (mod_revision)
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to create kv_latest_mod_revision_idx: %w", err)
 	}
 
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE INDEX IF NOT EXISTS kv_latest_version_idx ON kv_latest (version)
 	`)
 	if err != nil {
@@ -193,7 +292,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Tune autovacuum for kv_latest: constant UPSERTs + tombstone DELETEs during compaction
-	_, _ = pool.Exec(ctx, `
+	_, _ = pool.Exec(ddlCtx, `
 		ALTER TABLE kv_latest SET (
 			autovacuum_vacuum_scale_factor = 0.01,
 			autovacuum_analyze_scale_factor = 0.005
@@ -204,7 +303,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// ============================================================
 	// Phase 1.3: Create kv_leases table (lease tracking)
 	// ============================================================
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE TABLE IF NOT EXISTS kv_leases (
 			lease_id BIGINT PRIMARY KEY,
 			ttl_seconds INTEGER NOT NULL,
@@ -220,12 +319,12 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Add columns for multi-instance lease expiration tracking (for existing tables)
-	_, _ = pool.Exec(ctx, `ALTER TABLE kv_leases ADD COLUMN IF NOT EXISTS expired BOOLEAN NOT NULL DEFAULT false`)
-	_, _ = pool.Exec(ctx, `ALTER TABLE kv_leases ADD COLUMN IF NOT EXISTS expired_by TEXT`)
-	_, _ = pool.Exec(ctx, `ALTER TABLE kv_leases ADD COLUMN IF NOT EXISTS expired_at TIMESTAMPTZ`)
+	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_leases ADD COLUMN IF NOT EXISTS expired BOOLEAN NOT NULL DEFAULT false`)
+	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_leases ADD COLUMN IF NOT EXISTS expired_by TEXT`)
+	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_leases ADD COLUMN IF NOT EXISTS expired_at TIMESTAMPTZ`)
 
 	// Create expiration index for efficient cleanup (only non-expired leases)
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE INDEX IF NOT EXISTS kv_leases_expires_at_idx ON kv_leases (expires_at) WHERE NOT expired
 	`)
 	if err != nil {
@@ -233,7 +332,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Tune autovacuum for high update frequency
-	_, _ = pool.Exec(ctx, `
+	_, _ = pool.Exec(ddlCtx, `
 		ALTER TABLE kv_leases SET (
 			autovacuum_vacuum_scale_factor = 0.01,
 			autovacuum_analyze_scale_factor = 0.01
@@ -243,7 +342,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// ============================================================
 	// Phase 1.4: Create kv_key_leases table (key-lease mapping)
 	// ============================================================
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE TABLE IF NOT EXISTS kv_key_leases (
 			lease_id BIGINT NOT NULL,
 			key BYTEA NOT NULL,
@@ -255,7 +354,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Create key lookup index for efficient key-to-lease lookups
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE INDEX IF NOT EXISTS kv_key_leases_key_idx ON kv_key_leases (key)
 	`)
 	if err != nil {
@@ -264,7 +363,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	logger.Debug("Schema: created lease tables", "duration", time.Since(start))
 
 	// Create kv_watch_registry table for cluster-wide watch pattern tracking
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE TABLE IF NOT EXISTS kv_watch_registry (
 			pattern_type SMALLINT NOT NULL,
 			pattern_key BYTEA NOT NULL,
@@ -278,7 +377,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Create heartbeat index for efficient stale pattern cleanup
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE INDEX IF NOT EXISTS kv_watch_registry_heartbeat_idx
 			ON kv_watch_registry (heartbeat_at)
 	`)
@@ -292,7 +391,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// ============================================================
 	// kv_watch_index stores denormalized event data for efficient watch delivery.
 	// Events are indexed by pattern (type + key) and ordered by revision + sequence.
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE TABLE IF NOT EXISTS kv_watch_index (
 			id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 			pattern_type SMALLINT NOT NULL,
@@ -315,7 +414,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Primary scan index: pattern + revision + sequence ordering
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE INDEX IF NOT EXISTS kv_watch_index_scan_idx
 			ON kv_watch_index (pattern_type, pattern_key, revision, sequence)
 	`)
@@ -324,7 +423,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Compaction index: efficient cleanup by revision
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE INDEX IF NOT EXISTS kv_watch_index_revision_idx
 			ON kv_watch_index (revision)
 	`)
@@ -333,7 +432,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Tune autovacuum for kv_watch_index: bulk DELETEs during compaction
-	_, _ = pool.Exec(ctx, `
+	_, _ = pool.Exec(ddlCtx, `
 		ALTER TABLE kv_watch_index SET (
 			autovacuum_vacuum_scale_factor = 0.02,
 			autovacuum_analyze_scale_factor = 0.02
@@ -342,7 +441,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 
 	// kv_watch_sequences tracks the next sequence number per pattern.
 	// Sequence numbers ensure strict ordering within each pattern.
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE TABLE IF NOT EXISTS kv_watch_sequences (
 			pattern_type SMALLINT NOT NULL,
 			pattern_key BYTEA NOT NULL,
@@ -359,7 +458,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// Phase 1.5: Create metadata tables
 	// ============================================================
 	// Create the cluster_metadata table
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE TABLE IF NOT EXISTS cluster_metadata (
 			id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
 			cluster_id BIGINT NOT NULL
@@ -370,7 +469,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Create compaction metadata table
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE TABLE IF NOT EXISTS kv_compaction (
 			id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
 			compacted_revision BIGINT NOT NULL DEFAULT 0,
@@ -382,7 +481,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Insert default compaction row if not exists
-	_, _ = pool.Exec(ctx, `
+	_, _ = pool.Exec(ddlCtx, `
 		INSERT INTO kv_compaction (id, compacted_revision)
 		VALUES (1, 0)
 		ON CONFLICT (id) DO NOTHING
@@ -397,7 +496,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 
 	// Single-row watermark for visibility gating.
 	// Events with revision <= visible_revision are safe to deliver.
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE TABLE IF NOT EXISTS revision_watermark (
 			id BOOLEAN PRIMARY KEY DEFAULT true CHECK (id = true),
 			visible_revision BIGINT NOT NULL DEFAULT 0,
@@ -409,7 +508,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 
 	// Insert default watermark row if not exists
-	_, _ = pool.Exec(ctx, `
+	_, _ = pool.Exec(ddlCtx, `
 		INSERT INTO revision_watermark (id, visible_revision)
 		VALUES (true, 0)
 		ON CONFLICT (id) DO NOTHING
@@ -418,7 +517,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// Create revision sequence for block allocation.
 	// Uses INCREMENT BY revisionBlockSize for efficient block allocation via nextval().
 	// Sequences provide better performance than single-row table patterns for this use case.
-	_, err = pool.Exec(ctx, fmt.Sprintf(`
+	_, err = pool.Exec(ddlCtx, fmt.Sprintf(`
 		CREATE SEQUENCE IF NOT EXISTS revision_seq
 			INCREMENT BY %d
 			START WITH 0
@@ -431,7 +530,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 
 	// Migration: ensure existing sequences use the configured block size.
 	// CREATE SEQUENCE IF NOT EXISTS does not alter an existing sequence's INCREMENT.
-	_, _ = pool.Exec(ctx, fmt.Sprintf(`
+	_, _ = pool.Exec(ddlCtx, fmt.Sprintf(`
 		ALTER SEQUENCE revision_seq INCREMENT BY %d
 	`, revisionBlockSize))
 
@@ -440,7 +539,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// ============================================================
 	// Single-row table for leader election. Only one instance can be leader at a time.
 	// Leader maintains leadership by heartbeating; if heartbeat lapses, another can claim.
-	_, err = pool.Exec(ctx, `
+	_, err = pool.Exec(ddlCtx, `
 		CREATE TABLE IF NOT EXISTS cluster_leader (
 			id BOOLEAN PRIMARY KEY DEFAULT true CHECK (id = true),
 			instance_id TEXT NOT NULL,
