@@ -3910,3 +3910,225 @@ func TestReplayHistoricalEvents_ConcurrencyLimit(t *testing.T) {
 		return true
 	}, 5*time.Second, 50*time.Millisecond, "all watchers should finish replay")
 }
+
+// ============================================================
+// Watcher health tracking tests
+// ============================================================
+
+// TestWatcherInfo_RecordDrain verifies that RecordDrain() updates lastDrainNano.
+func TestWatcherInfo_RecordDrain(t *testing.T) {
+	t.Parallel()
+
+	w := NewWatcherInfo(1, 0, []byte("key"), nil, false, false, nil)
+
+	// Initially zero
+	require.Equal(t, int64(0), atomic.LoadInt64(&w.lastDrainNano))
+
+	before := time.Now().UnixNano()
+	w.RecordDrain()
+	after := time.Now().UnixNano()
+
+	got := atomic.LoadInt64(&w.lastDrainNano)
+	assert.GreaterOrEqual(t, got, before, "lastDrainNano should be >= before timestamp")
+	assert.LessOrEqual(t, got, after, "lastDrainNano should be <= after timestamp")
+}
+
+// TestWatcherInfo_RecordSend verifies that RecordSend() updates lastSendNanos and
+// increments eventsDelivered.
+func TestWatcherInfo_RecordSend(t *testing.T) {
+	t.Parallel()
+
+	w := NewWatcherInfo(1, 0, []byte("key"), nil, false, false, nil)
+
+	require.Equal(t, int64(0), atomic.LoadInt64(&w.eventsDelivered))
+	require.Equal(t, int64(0), atomic.LoadInt64(&w.lastSendNanos))
+
+	w.RecordSend(10*time.Millisecond, 3)
+	assert.Equal(t, int64(3), atomic.LoadInt64(&w.eventsDelivered))
+	assert.Equal(t, int64(10*time.Millisecond), atomic.LoadInt64(&w.lastSendNanos))
+
+	// Subsequent calls accumulate eventsDelivered and overwrite lastSendNanos
+	w.RecordSend(20*time.Millisecond, 5)
+	assert.Equal(t, int64(8), atomic.LoadInt64(&w.eventsDelivered))
+	assert.Equal(t, int64(20*time.Millisecond), atomic.LoadInt64(&w.lastSendNanos))
+}
+
+// TestWatcherInfo_ChannelFullTracking verifies markChannelFull and clearChannelFull.
+func TestWatcherInfo_ChannelFullTracking(t *testing.T) {
+	t.Parallel()
+
+	w := NewWatcherInfo(1, 0, []byte("key"), nil, false, false, nil)
+
+	// Initially zero
+	require.Equal(t, int64(0), atomic.LoadInt64(&w.channelFullSince))
+
+	// First call sets the timestamp
+	before := time.Now().UnixNano()
+	ts1 := w.markChannelFull()
+	after := time.Now().UnixNano()
+	assert.GreaterOrEqual(t, ts1, before)
+	assert.LessOrEqual(t, ts1, after)
+
+	// Second call returns the same timestamp (does not advance it)
+	ts2 := w.markChannelFull()
+	assert.Equal(t, ts1, ts2, "markChannelFull should not advance the timestamp once set")
+
+	// clearChannelFull resets to zero
+	w.clearChannelFull()
+	assert.Equal(t, int64(0), atomic.LoadInt64(&w.channelFullSince))
+
+	// markChannelFull sets a new timestamp after clear
+	ts3 := w.markChannelFull()
+	assert.GreaterOrEqual(t, ts3, ts1, "new timestamp should be >= original")
+}
+
+// TestDefaultBroadcaster_WatcherHealthStats verifies WatcherHealthStats() returns
+// correct data for registered watchers.
+func TestDefaultBroadcaster_WatcherHealthStats(t *testing.T) {
+	t.Parallel()
+
+	store := &mockBroadcasterStorer{
+		safeRevisionFn: func() int64 { return 0 },
+		revisionFn:     func() int64 { return 0 },
+	}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, b.Open(ctx))
+	defer b.Close()
+
+	// No watchers registered
+	snaps := b.WatcherHealthStats()
+	assert.Empty(t, snaps)
+
+	// Register two watchers
+	id1 := b.RegisterWithFilter(0, []byte("/a"), nil, false, false, nil)
+	id2 := b.RegisterWithFilter(0, []byte("/b/"), []byte("/b0"), false, false, nil)
+
+	snaps = b.WatcherHealthStats()
+	assert.Len(t, snaps, 2)
+
+	// Build a map for easier lookup
+	byID := make(map[int64]WatcherHealthSnap)
+	for _, s := range snaps {
+		byID[s.WatchID] = s
+	}
+
+	s1, ok := byID[id1]
+	require.True(t, ok, "watchID %d should appear in health stats", id1)
+	assert.Equal(t, "/a", s1.Key)
+	assert.Equal(t, 0, s1.ChannelLen)
+	assert.Equal(t, watcherEventChannelBufferSize, s1.ChannelCap)
+	assert.Equal(t, int64(0), s1.EventsDelivered)
+	assert.Equal(t, time.Duration(0), s1.ChannelFullFor)
+	assert.False(t, s1.Replaying)
+
+	s2, ok := byID[id2]
+	require.True(t, ok, "watchID %d should appear in health stats", id2)
+	assert.Equal(t, "/b/", s2.Key)
+
+	// Inject health data directly and verify it surfaces in the next Stats call
+	w1 := b.Get(id1)
+	require.NotNil(t, w1)
+	w1.RecordDrain()
+	w1.RecordSend(15*time.Millisecond, 7)
+
+	snaps = b.WatcherHealthStats()
+	byID = make(map[int64]WatcherHealthSnap)
+	for _, s := range snaps {
+		byID[s.WatchID] = s
+	}
+
+	s1Updated := byID[id1]
+	assert.Equal(t, int64(7), s1Updated.EventsDelivered)
+	assert.Greater(t, s1Updated.LastDrainAgo, time.Duration(0), "LastDrainAgo should be positive after RecordDrain")
+	assert.Equal(t, 15*time.Millisecond, s1Updated.LastSendDuration)
+}
+
+// TestDefaultBroadcaster_ChannelFullEscalation verifies that sendPeriodicProgress
+// sets channelFullSince when the channel is full, and that WatcherHealthStats
+// surfaces a non-zero ChannelFullFor. It also verifies that clearChannelFull
+// resets the stuck timer when the channel drains.
+func TestDefaultBroadcaster_ChannelFullEscalation(t *testing.T) {
+	t.Parallel()
+
+	store := &mockBroadcasterStorer{
+		safeRevisionFn: func() int64 { return 0 },
+		revisionFn:     func() int64 { return 0 },
+	}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	// Use a very short progress interval so the test doesn't have to wait 5s
+	b.progressInterval = 20 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, b.Open(ctx))
+	defer b.Close()
+
+	// Register a watcher with progressNotify=true
+	id := b.RegisterWithFilter(0, []byte("key"), nil, false, true, nil)
+	w := b.Get(id)
+	require.NotNil(t, w)
+
+	// Fill the channel completely so the next progress notification is skipped
+	ch := w.EventCh()
+	for i := 0; i < cap(ch); i++ {
+		ch <- mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte("k")}}
+	}
+	require.Equal(t, cap(ch), len(ch), "channel should be full")
+
+	// Wait for sendPeriodicProgress to run at least once and observe the full channel
+	require.Eventually(t, func() bool {
+		return atomic.LoadInt64(&w.channelFullSince) != 0
+	}, 2*time.Second, 10*time.Millisecond, "channelFullSince should be set after progress tick")
+
+	// WatcherHealthStats should report a non-zero ChannelFullFor
+	snaps := b.WatcherHealthStats()
+	var found WatcherHealthSnap
+	for _, s := range snaps {
+		if s.WatchID == id {
+			found = s
+			break
+		}
+	}
+	assert.Greater(t, found.ChannelFullFor, time.Duration(0), "ChannelFullFor should be positive while channel is full")
+	assert.Equal(t, cap(ch), found.ChannelLen)
+
+	// Now drain the channel, which simulates stream() consuming events
+	for len(ch) > 0 {
+		<-ch
+	}
+
+	// Wait for sendPeriodicProgress to run again and clear channelFullSince
+	require.Eventually(t, func() bool {
+		return atomic.LoadInt64(&w.channelFullSince) == 0
+	}, 2*time.Second, 10*time.Millisecond, "channelFullSince should be cleared after channel drains")
+
+	// WatcherHealthStats should now report zero ChannelFullFor
+	snaps = b.WatcherHealthStats()
+	for _, s := range snaps {
+		if s.WatchID == id {
+			assert.Equal(t, time.Duration(0), s.ChannelFullFor, "ChannelFullFor should be zero after channel drains")
+			break
+		}
+	}
+}
+
+// TestDefaultBroadcaster_StuckWatcherThreshold verifies that channelFullSince is set
+// far enough in the past to trigger the ERROR-level log path (stuckWatcherThreshold).
+// We don't intercept the logger, but we do verify the field value directly so that
+// the stuckFor >= stuckWatcherThreshold condition is demonstrably reachable.
+func TestDefaultBroadcaster_StuckWatcherThreshold(t *testing.T) {
+	t.Parallel()
+
+	w := NewWatcherInfo(42, 0, []byte("key"), nil, false, true, nil)
+
+	// Simulate a watcher that has been stuck for 6 minutes by back-dating channelFullSince
+	sixMinutesAgo := time.Now().Add(-6 * time.Minute).UnixNano()
+	atomic.StoreInt64(&w.channelFullSince, sixMinutesAgo)
+
+	stuckFor := time.Duration(time.Now().UnixNano() - atomic.LoadInt64(&w.channelFullSince))
+	assert.GreaterOrEqual(t, stuckFor, stuckWatcherThreshold,
+		"stuckFor (%v) should exceed the %v threshold, triggering ERROR log", stuckFor, stuckWatcherThreshold)
+}

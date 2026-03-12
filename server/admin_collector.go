@@ -242,6 +242,10 @@ type WatchSnapshot struct {
 	RangeWatches  int                `json:"range_watches"`
 	TotalWatches  int                `json:"total_watches"`
 	Patterns      []WatchPatternSnap `json:"patterns,omitempty"`
+	// WatcherHealth contains per-watcher health snapshots for watchers with
+	// non-zero channel utilisation or a non-zero stuck duration. On a healthy
+	// cluster with idle watchers this field is omitted from the JSON payload.
+	WatcherHealth []WatcherHealthSnap `json:"watcher_health,omitempty"`
 }
 
 // WatchPatternSnap is a single watch pattern for the admin API.
@@ -274,6 +278,16 @@ func (c *AdminCollector) collectWatchStats() {
 				Count:        p.Count,
 				ResourceType: extractResourceType(p.Key),
 			}
+		}
+	}
+
+	// Collect per-watcher health, keeping only watchers with non-zero channel
+	// utilisation or a non-zero stuck duration to minimise payload size on
+	// healthy clusters.
+	all := c.server.broadcaster.WatcherHealthStats()
+	for _, h := range all {
+		if h.ChannelLen > 0 || h.ChannelFullFor > 0 {
+			snap.WatcherHealth = append(snap.WatcherHealth, h)
 		}
 	}
 
