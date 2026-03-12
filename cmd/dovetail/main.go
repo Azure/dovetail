@@ -112,11 +112,12 @@ var (
 	writeBatchTimeout       string
 	cacheChannelBufferSize  int
 	// Watch system tuning (C3)
-	watcherEventBufferSize   int
-	watcherPollInterval      string
-	watcherHistoricalTimeout string
-	watchFlushInterval       string
-	maxWatchBatchSize        int
+	watcherEventBufferSize       int
+	watcherPollInterval          string
+	watcherHistoricalTimeout     string
+	watcherReplayDeliveryTimeout string
+	watchFlushInterval           string
+	maxWatchBatchSize            int
 	// Watch registry tuning (C4)
 	registryHeartbeatInterval string
 	registryCleanupInterval   string
@@ -258,6 +259,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "watcher-event-buffer-size", envVar: "DOVETAIL_WATCHER_EVENT_BUFFER_SIZE"},
 	{flag: "watcher-poll-interval", envVar: "DOVETAIL_WATCHER_POLL_INTERVAL"},
 	{flag: "watcher-historical-timeout", envVar: "DOVETAIL_WATCHER_HISTORICAL_TIMEOUT"},
+	{flag: "watcher-replay-delivery-timeout", envVar: "DOVETAIL_WATCHER_REPLAY_DELIVERY_TIMEOUT"},
 	{flag: "watch-flush-interval", envVar: "DOVETAIL_WATCH_FLUSH_INTERVAL"},
 	{flag: "max-watch-batch-size", envVar: "DOVETAIL_MAX_WATCH_BATCH_SIZE"},
 
@@ -553,6 +555,7 @@ func main() {
 	rootCmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", 10*1024, "Capacity of each watcher's event channel (default: 10240)")
 	rootCmd.Flags().StringVar(&watcherPollInterval, "watcher-poll-interval", "100ms", "How often a watcher polls for new events (default: 100ms)")
 	rootCmd.Flags().StringVar(&watcherHistoricalTimeout, "watcher-historical-timeout", "5s", "Timeout for historical event snapshot acquisition (default: 5s)")
+	rootCmd.Flags().StringVar(&watcherReplayDeliveryTimeout, "watcher-replay-delivery-timeout", "30s", "Per-event delivery timeout during historical replay (default: 30s)")
 	rootCmd.Flags().StringVar(&watchFlushInterval, "watch-flush-interval", "250ms", "How often watch responses flush accumulated events (default: 250ms)")
 	rootCmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "Maximum events per watch response message (default: 1000)")
 
@@ -724,6 +727,10 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	watcherHistTimeoutDuration, err := parseDuration("watcher-historical-timeout", watcherHistoricalTimeout)
+	if err != nil {
+		return err
+	}
+	replayDeliveryTimeoutDuration, err := parseDuration("watcher-replay-delivery-timeout", watcherReplayDeliveryTimeout)
 	if err != nil {
 		return err
 	}
@@ -906,10 +913,11 @@ func runServer(cmd *cobra.Command, args []string) error {
 		WriteBatchTimeout:       writeBatchTimeoutDuration,
 		CacheChannelBufferSize:  cacheChannelBufferSize,
 		// Watch system tuning (C3)
-		WatcherEventBufferSize:   watcherEventBufferSize,
-		WatcherPollInterval:      watcherPollDuration,
-		WatcherHistoricalTimeout: watcherHistTimeoutDuration,
-		WatchFlushInterval:       watchFlushDuration,
+		WatcherEventBufferSize:       watcherEventBufferSize,
+		WatcherPollInterval:          watcherPollDuration,
+		WatcherHistoricalTimeout:     watcherHistTimeoutDuration,
+		WatcherReplayDeliveryTimeout: replayDeliveryTimeoutDuration,
+		WatchFlushInterval:           watchFlushDuration,
 		// Watch registry tuning (C4)
 		RegistryHeartbeatInterval: regHeartbeatDuration,
 		RegistryCleanupInterval:   regCleanupDuration,

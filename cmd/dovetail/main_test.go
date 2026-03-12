@@ -78,6 +78,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", 10*1024, "")
 	cmd.Flags().StringVar(&watcherPollInterval, "watcher-poll-interval", "100ms", "")
 	cmd.Flags().StringVar(&watcherHistoricalTimeout, "watcher-historical-timeout", "5s", "")
+	cmd.Flags().StringVar(&watcherReplayDeliveryTimeout, "watcher-replay-delivery-timeout", "30s", "")
 	cmd.Flags().StringVar(&watchFlushInterval, "watch-flush-interval", "250ms", "")
 	cmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "")
 
@@ -214,6 +215,7 @@ func resetFlags() {
 	watcherEventBufferSize = 0
 	watcherPollInterval = ""
 	watcherHistoricalTimeout = ""
+	watcherReplayDeliveryTimeout = ""
 	watchFlushInterval = ""
 	maxWatchBatchSize = 0
 	// Watch registry tuning (C4)
