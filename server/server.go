@@ -108,6 +108,7 @@ type Options struct {
 	WatcherHistoricalTimeout     time.Duration // Timeout for historical event snapshot acquisition (default 5s)
 	WatchFlushInterval           time.Duration // How often watch responses flush accumulated events (default 250ms)
 	WatcherReplayDeliveryTimeout time.Duration // Per-event delivery timeout during historical replay (default 30s)
+	MaxReplayConcurrency         int           // Max concurrent replay goroutines holding read-pool connections (default 10)
 
 	// Watch registry tuning (C4)
 	RegistryHeartbeatInterval time.Duration // How often each instance heartbeats watch patterns (default 10s)
@@ -499,6 +500,9 @@ func (s *Server) Open(ctx context.Context) error {
 		}
 		if s.opts.WatcherReplayDeliveryTimeout > 0 {
 			db.replayDeliveryTimeoutDuration = s.opts.WatcherReplayDeliveryTimeout
+		}
+		if s.opts.MaxReplayConcurrency > 0 {
+			db.replaySem = make(chan struct{}, s.opts.MaxReplayConcurrency)
 		}
 	}
 	s.broadcaster = broadcaster

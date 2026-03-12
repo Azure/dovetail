@@ -46,6 +46,13 @@ const (
 	// broadcaster loop.
 	replayDeliveryTimeout = 30 * time.Second
 
+	// defaultMaxReplayConcurrency limits how many replay goroutines may
+	// concurrently hold a read-pool connection for historical event scanning.
+	// During a reconnection storm, hundreds of watchers may request replay
+	// simultaneously; without a bound they saturate the read pool (default 50
+	// connections) and starve the live broadcaster loop and API reads.
+	defaultMaxReplayConcurrency = 10
+
 	// pollEventsSnapshotTimeout is the context timeout when acquiring a snapshot
 	// during the broadcaster's periodic poll for new events.
 	pollEventsSnapshotTimeout = 1 * time.Second
@@ -456,6 +463,12 @@ type DefaultBroadcaster struct {
 	// Defaults to replayDeliveryTimeout (30s).
 	replayDeliveryTimeoutDuration time.Duration
 
+	// replaySem limits the number of concurrent replay goroutines that may
+	// hold a read-pool connection for historical event scanning. This prevents
+	// reconnection storms from saturating the read pool.
+	// Capacity defaults to defaultMaxReplayConcurrency (10).
+	replaySem chan struct{}
+
 	// ctx is the broadcaster's main context
 	ctx context.Context
 
@@ -483,6 +496,7 @@ func NewBroadcaster(store Storer) Broadcaster {
 		watcherPollDuration:             watcherPollInterval,
 		historicalEventsTimeoutDuration: historicalEventsTimeout,
 		replayDeliveryTimeoutDuration:   replayDeliveryTimeout,
+		replaySem:                       make(chan struct{}, defaultMaxReplayConcurrency),
 	}
 	return b
 }
@@ -912,6 +926,19 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 		default:
 		}
 	}()
+
+	// Acquire replay semaphore to limit concurrent read-pool usage.
+	// During a reconnection storm, hundreds of watchers may request replay
+	// simultaneously; without a bound they saturate the read pool and starve
+	// the live broadcaster loop and API reads.
+	select {
+	case b.replaySem <- struct{}{}:
+		defer func() { <-b.replaySem }()
+	case <-ctx.Done():
+		return
+	case <-w.ctx.Done():
+		return
+	}
 
 	if err := b.sendHistoricalEvents(ctx, w); err != nil {
 		if ctx.Err() != nil || w.ctx.Err() != nil {

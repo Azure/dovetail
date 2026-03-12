@@ -118,6 +118,7 @@ var (
 	watcherReplayDeliveryTimeout string
 	watchFlushInterval           string
 	maxWatchBatchSize            int
+	maxReplayConcurrency         int
 	// Watch registry tuning (C4)
 	registryHeartbeatInterval string
 	registryCleanupInterval   string
@@ -262,6 +263,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "watcher-replay-delivery-timeout", envVar: "DOVETAIL_WATCHER_REPLAY_DELIVERY_TIMEOUT"},
 	{flag: "watch-flush-interval", envVar: "DOVETAIL_WATCH_FLUSH_INTERVAL"},
 	{flag: "max-watch-batch-size", envVar: "DOVETAIL_MAX_WATCH_BATCH_SIZE"},
+	{flag: "max-replay-concurrency", envVar: "DOVETAIL_MAX_REPLAY_CONCURRENCY"},
 
 	// Watch registry tuning (C4)
 	{flag: "registry-heartbeat-interval", envVar: "DOVETAIL_REGISTRY_HEARTBEAT_INTERVAL"},
@@ -558,6 +560,7 @@ func main() {
 	rootCmd.Flags().StringVar(&watcherReplayDeliveryTimeout, "watcher-replay-delivery-timeout", "30s", "Per-event delivery timeout during historical replay (default: 30s)")
 	rootCmd.Flags().StringVar(&watchFlushInterval, "watch-flush-interval", "250ms", "How often watch responses flush accumulated events (default: 250ms)")
 	rootCmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "Maximum events per watch response message (default: 1000)")
+	rootCmd.Flags().IntVar(&maxReplayConcurrency, "max-replay-concurrency", 10, "Max concurrent replay goroutines holding read-pool connections (default: 10)")
 
 	// Watch registry tuning flags (C4)
 	rootCmd.Flags().StringVar(&registryHeartbeatInterval, "registry-heartbeat-interval", "10s", "How often each instance heartbeats watch patterns (default: 10s)")
@@ -917,6 +920,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		WatcherPollInterval:          watcherPollDuration,
 		WatcherHistoricalTimeout:     watcherHistTimeoutDuration,
 		WatcherReplayDeliveryTimeout: replayDeliveryTimeoutDuration,
+		MaxReplayConcurrency:         maxReplayConcurrency,
 		WatchFlushInterval:           watchFlushDuration,
 		// Watch registry tuning (C4)
 		RegistryHeartbeatInterval: regHeartbeatDuration,

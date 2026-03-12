@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/Azure/dovetail/backend"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -3764,4 +3767,117 @@ func TestSendHistoricalEvents_BlockingDeliverySucceeds(t *testing.T) {
 	if got := atomic.LoadInt64(&received); got != totalEvents {
 		t.Errorf("received %d events, want %d", got, totalEvents)
 	}
+}
+
+func TestReplayHistoricalEvents_ConcurrencyLimit(t *testing.T) {
+	t.Parallel()
+
+	// Verify that at most N replay goroutines proceed concurrently.
+	// We set maxReplayConcurrency=2 and launch 5 replays; the mock
+	// snapshot blocks until explicitly released so we can observe
+	// the semaphore limiting concurrency.
+
+	const maxConcurrent = 2
+	const totalWatchers = 5
+
+	var (
+		active   int64
+		peakSeen int64
+		mu       sync.Mutex
+	)
+
+	// released is closed to unblock all snapshot scans simultaneously.
+	released := make(chan struct{})
+
+	mockBackend := &mockBackendSnapshot{
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+			cur := atomic.AddInt64(&active, 1)
+			// Track peak concurrency
+			mu.Lock()
+			if cur > peakSeen {
+				peakSeen = cur
+			}
+			mu.Unlock()
+
+			defer atomic.AddInt64(&active, -1)
+
+			// Block until released or context cancelled
+			select {
+			case <-released:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+
+			e := &backend.Event{
+				EventID:        1,
+				Revision:       5,
+				Key:            []byte("key"),
+				Value:          []byte("val"),
+				EventType:      backend.EventTypePut,
+				CreateRevision: 5,
+				ModRevision:    5,
+				Version:        1,
+			}
+			fn(e)
+			return nil
+		},
+	}
+
+	store := &mockBroadcasterStorer{
+		revisionFn:     func() int64 { return 100 },
+		safeRevisionFn: func() int64 { return 100 },
+		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
+			return NewSnapshot("", mockBackend, nil), nil
+		},
+	}
+
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.replaySem = make(chan struct{}, maxConcurrent)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	err := b.Open(ctx)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer b.Close()
+
+	// Register multiple watchers with startRev > 0 to trigger replay goroutines
+	for i := 0; i < totalWatchers; i++ {
+		watchID := b.RegisterWithFilter(1, []byte("key"), nil, false, false, nil)
+		w := b.Get(watchID)
+		require.NotNil(t, w, "watcher %d should exist", watchID)
+	}
+
+	// Give replay goroutines time to acquire semaphore and enter the scan
+	time.Sleep(200 * time.Millisecond)
+
+	// At most maxConcurrent should be active
+	currentActive := atomic.LoadInt64(&active)
+	assert.LessOrEqual(t, currentActive, int64(maxConcurrent),
+		"active replay goroutines (%d) should not exceed semaphore limit (%d)", currentActive, maxConcurrent)
+	assert.Greater(t, currentActive, int64(0),
+		"at least one replay goroutine should be active")
+
+	mu.Lock()
+	peak := peakSeen
+	mu.Unlock()
+	assert.LessOrEqual(t, peak, int64(maxConcurrent),
+		"peak concurrent replays (%d) should not exceed semaphore limit (%d)", peak, maxConcurrent)
+
+	// Release all scans so they complete
+	close(released)
+
+	// Wait for all watchers to finish replay and transition to live polling
+	require.Eventually(t, func() bool {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		for _, w := range b.watchers {
+			if w.isReplaying() {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 50*time.Millisecond, "all watchers should finish replay")
 }
