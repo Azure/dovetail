@@ -65,6 +65,12 @@ const (
 	// notification heartbeats sent to watchers with progressNotify enabled.
 	// Overridable via --progress-interval flag / DOVETAIL_PROGRESS_INTERVAL env var.
 	progressNotificationInterval = 5 * time.Second
+
+	// stuckWatcherThreshold is the continuous channel-full duration after which
+	// the progress-notification log escalates from WARN to ERROR. A watcher whose
+	// channel has been full for longer than this is almost certainly blocked on a
+	// slow or unresponsive gRPC client rather than merely experiencing a burst.
+	stuckWatcherThreshold = 5 * time.Minute
 )
 
 func init() {
@@ -177,6 +183,56 @@ type Broadcaster interface {
 	// Returns the WatcherInfo if the watcher exists, or nil if it doesn't exist
 	// or has been unregistered.
 	Get(watchID int64) *WatcherInfo
+
+	// WatcherHealthStats returns a point-in-time snapshot of health metrics for
+	// every currently registered watcher. Callers may use this to distinguish
+	// slow-but-progressing watchers (eventsDelivered advancing, lastSendDuration
+	// large) from truly stuck ones (channelFullFor growing, eventsDelivered static).
+	//
+	// The slice is freshly allocated on each call and is safe to retain.
+	// Implementors must be thread-safe.
+	WatcherHealthStats() []WatcherHealthSnap
+}
+
+// WatcherHealthSnap is a point-in-time health snapshot for a single watcher.
+// All durations are computed relative to the time WatcherHealthStats() was called.
+type WatcherHealthSnap struct {
+	// WatchID is the unique identifier for this watcher.
+	WatchID int64 `json:"watch_id"`
+
+	// Key is the key or key-prefix being watched, formatted as a string.
+	Key string `json:"key"`
+
+	// ChannelLen is the number of events currently buffered in the watcher's channel.
+	ChannelLen int `json:"channel_len"`
+
+	// ChannelCap is the total capacity of the watcher's event channel.
+	ChannelCap int `json:"channel_cap"`
+
+	// EventsDelivered is the total number of events sent to the gRPC client
+	// since the watcher was registered.
+	EventsDelivered int64 `json:"events_delivered"`
+
+	// LastDrainAgo is how long ago the stream() goroutine last read an event
+	// from the watcher's channel. Zero if no event has been drained yet.
+	LastDrainAgo time.Duration `json:"last_drain_ago"`
+
+	// LastSendDuration is the wall-clock time taken by the most recent w.Send()
+	// call. A persistently large value indicates HTTP/2 flow-control backpressure
+	// from a slow gRPC client.
+	LastSendDuration time.Duration `json:"last_send_duration"`
+
+	// LastDeliveredRevision is the highest event revision the watcher has
+	// successfully queued for delivery.
+	LastDeliveredRevision int64 `json:"last_delivered_revision"`
+
+	// Replaying is true while the watcher is receiving historical events.
+	Replaying bool `json:"replaying"`
+
+	// ChannelFullFor is how long the watcher's channel has been continuously
+	// full as observed by sendPeriodicProgress(). Zero means the channel is not
+	// currently stuck.
+	ChannelFullFor time.Duration `json:"channel_full_for"`
 }
 
 // WatcherInfo contains the state and configuration of an active watcher.
@@ -240,6 +296,27 @@ type WatcherInfo struct {
 	// Watchers in replay are excluded from the live broadcaster poll loop.
 	// Must be accessed atomically.
 	replaying int32
+
+	// Health tracking fields — all accessed atomically by stream() and sendPeriodicProgress().
+
+	// lastDrainNano is the UnixNano timestamp of the most recent successful read
+	// from ch by the stream() goroutine. Zero until the first event is drained.
+	lastDrainNano int64
+
+	// eventsDelivered is the running count of events successfully sent via
+	// gRPC Send() by the stream() goroutine. Monotonically increasing.
+	eventsDelivered int64
+
+	// lastSendNanos is the wall-clock duration (nanoseconds) of the most recent
+	// w.Send() call in stream(). A large value indicates HTTP/2 flow-control
+	// backpressure from a slow client.
+	lastSendNanos int64
+
+	// channelFullSince is the UnixNano timestamp when the watcher's event
+	// channel was first observed full by sendPeriodicProgress(). Reset to 0
+	// whenever a progress notification is successfully sent (channel has room).
+	// Zero means the channel is not currently stuck.
+	channelFullSince int64
 }
 
 // NewWatcherInfo creates a new watcher with the specified configuration.
@@ -377,6 +454,35 @@ func (w *WatcherInfo) setReplaying(replaying bool) {
 	} else {
 		atomic.StoreInt32(&w.replaying, 0)
 	}
+}
+
+// RecordDrain marks that the stream() goroutine just read an event from ch.
+// Called on every successful receive from the watcher's event channel.
+// Thread-safe; may be called from any goroutine.
+func (w *WatcherInfo) RecordDrain() {
+	atomic.StoreInt64(&w.lastDrainNano, time.Now().UnixNano())
+}
+
+// RecordSend records the wall-clock duration of a single w.Send() call and
+// increments the delivered-events counter by n.
+// Thread-safe; may be called from any goroutine.
+func (w *WatcherInfo) RecordSend(d time.Duration, n int64) {
+	atomic.StoreInt64(&w.lastSendNanos, int64(d))
+	atomic.AddInt64(&w.eventsDelivered, n)
+}
+
+// markChannelFull sets channelFullSince to now (via CAS) if not already set.
+// Returns the current value of channelFullSince (nanoseconds).
+func (w *WatcherInfo) markChannelFull() int64 {
+	now := time.Now().UnixNano()
+	// Only set if currently zero; if already set, keep the original timestamp.
+	atomic.CompareAndSwapInt64(&w.channelFullSince, 0, now)
+	return atomic.LoadInt64(&w.channelFullSince)
+}
+
+// clearChannelFull resets channelFullSince to 0, indicating the channel drained.
+func (w *WatcherInfo) clearChannelFull() {
+	atomic.StoreInt64(&w.channelFullSince, 0)
 }
 
 // DefaultBroadcaster is the default implementation of the Broadcaster interface.
@@ -537,6 +643,45 @@ func (b *DefaultBroadcaster) Get(watchID int64) *WatcherInfo {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.watchers[watchID]
+}
+
+// WatcherHealthStats returns a point-in-time health snapshot for all registered watchers.
+// Reads only atomic fields and len(ch) — no locks beyond the existing RLock for map iteration.
+func (b *DefaultBroadcaster) WatcherHealthStats() []WatcherHealthSnap {
+	now := time.Now()
+	nowNano := now.UnixNano()
+
+	b.mu.RLock()
+	snaps := make([]WatcherHealthSnap, 0, len(b.watchers))
+	for _, w := range b.watchers {
+		lastDrain := atomic.LoadInt64(&w.lastDrainNano)
+		var lastDrainAgo time.Duration
+		if lastDrain > 0 {
+			lastDrainAgo = time.Duration(nowNano - lastDrain)
+		}
+
+		channelFullSince := atomic.LoadInt64(&w.channelFullSince)
+		var channelFullFor time.Duration
+		if channelFullSince > 0 {
+			channelFullFor = time.Duration(nowNano - channelFullSince)
+		}
+
+		snaps = append(snaps, WatcherHealthSnap{
+			WatchID:               w.watchID,
+			Key:                   string(w.key),
+			ChannelLen:            len(w.ch),
+			ChannelCap:            cap(w.ch),
+			EventsDelivered:       atomic.LoadInt64(&w.eventsDelivered),
+			LastDrainAgo:          lastDrainAgo,
+			LastSendDuration:      time.Duration(atomic.LoadInt64(&w.lastSendNanos)),
+			LastDeliveredRevision: w.LastDeliveredRevision(),
+			Replaying:             w.isReplaying(),
+			ChannelFullFor:        channelFullFor,
+		})
+	}
+	b.mu.RUnlock()
+
+	return snaps
 }
 
 // Cancel sends cancellation errors to all watchers with start revision <= rev.
@@ -1316,15 +1461,53 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 				Type: mvccpb.PUT, // Use PUT type but with nil Kv to indicate progress
 				Kv:   nil,        // Nil Kv indicates this is a progress notification
 			}:
+				// Channel accepted the notification — clear the stuck timer.
+				watcherInfo.clearChannelFull()
 				if logger.IsDebug() {
 					logger.DebugContext(ctx, "Sent progress notification",
 						"watchID", watchID,
 						"currentRevision", currentRevision)
 				}
 			default:
-				// Channel is full, skip this notification
-				logger.WarnContext(ctx, "Watcher channel full, skipping progress notification",
-					"watchID", watchID)
+				// Channel is full — record how long it has been stuck and log
+				// diagnostics so operators can distinguish slow-but-progressing
+				// watchers from truly stuck ones.
+				channelFullSince := watcherInfo.markChannelFull()
+				stuckFor := time.Duration(time.Now().UnixNano() - channelFullSince)
+
+				lastDrainNano := atomic.LoadInt64(&watcherInfo.lastDrainNano)
+				var lastDrainAgo time.Duration
+				if lastDrainNano > 0 {
+					lastDrainAgo = time.Since(time.Unix(0, lastDrainNano))
+				}
+				delivered := atomic.LoadInt64(&watcherInfo.eventsDelivered)
+				lastSend := time.Duration(atomic.LoadInt64(&watcherInfo.lastSendNanos))
+				chLen := len(watcherInfo.EventCh())
+
+				if stuckFor >= stuckWatcherThreshold {
+					// Channel has been continuously full for an extended period.
+					// The stream() goroutine is likely blocked on w.Send() due to
+					// HTTP/2 flow-control backpressure from a slow or unresponsive
+					// gRPC client. This warrants operator attention.
+					logger.ErrorContext(ctx, "Watcher channel full, possibly stuck",
+						"watchID", watchID,
+						"channelLen", chLen,
+						"channelCap", cap(watcherInfo.EventCh()),
+						"stuckFor", stuckFor,
+						"lastDrainAgo", lastDrainAgo,
+						"eventsDelivered", delivered,
+						"lastSendDuration", lastSend,
+						"lastDeliveredRevision", watcherInfo.LastDeliveredRevision())
+				} else {
+					logger.WarnContext(ctx, "Watcher channel full, skipping progress notification",
+						"watchID", watchID,
+						"channelLen", chLen,
+						"channelCap", cap(watcherInfo.EventCh()),
+						"stuckFor", stuckFor,
+						"lastDrainAgo", lastDrainAgo,
+						"eventsDelivered", delivered,
+						"lastSendDuration", lastSend)
+				}
 			}
 		}
 	}

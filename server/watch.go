@@ -304,10 +304,12 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 					Events:  batch[:s.opts.MaxWatchBatchSize],
 				}
 				s.setCommonHeaders(response.Header)
+				sendStart := time.Now()
 				if err := w.Send(&response); err != nil {
 					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
 					return
 				}
+				watcherInfo.RecordSend(time.Since(sendStart), int64(s.opts.MaxWatchBatchSize))
 				batch = batch[s.opts.MaxWatchBatchSize:]
 			}
 
@@ -323,14 +325,19 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 				Events:  batch,
 			}
 			s.setCommonHeaders(response.Header)
+			sendStart := time.Now()
 			if err := w.Send(response); err != nil {
 				logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
 				return
 			}
+			watcherInfo.RecordSend(time.Since(sendStart), int64(len(batch)))
 
 			batch = batch[:0]
 
 		case msg := <-watcherInfo.ch:
+			// Record that the stream goroutine successfully drained an event.
+			watcherInfo.RecordDrain()
+
 			// Handle progress notification events (marked by nil Kv)
 			if msg.Kv == nil {
 				// Send progress notification immediately without batching
@@ -341,10 +348,12 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 					WatchId: watchID,
 				}
 				s.setCommonHeaders(response.Header)
+				sendStart := time.Now()
 				if err := w.Send(response); err != nil && !clientv3.IsConnCanceled(err) {
 					logger.ErrorContext(ctx, "Failed watch progress notify", "watchID", watchID, "error", err)
 					return
 				}
+				watcherInfo.RecordSend(time.Since(sendStart), 0)
 				continue
 			}
 
@@ -417,10 +426,12 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 					Events:  batch,
 				}
 				s.setCommonHeaders(response.Header)
+				sendStart := time.Now()
 				if err := w.Send(response); err != nil {
 					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
 					return
 				}
+				watcherInfo.RecordSend(time.Since(sendStart), int64(len(batch)))
 				batch = batch[:0]
 				continue
 			}
@@ -442,10 +453,12 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 					Events:  batch[:s.opts.MaxWatchBatchSize],
 				}
 				s.setCommonHeaders(response.Header)
+				sendStart := time.Now()
 				if err := w.Send(&response); err != nil {
 					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
 					return
 				}
+				watcherInfo.RecordSend(time.Since(sendStart), int64(s.opts.MaxWatchBatchSize))
 				batch = batch[s.opts.MaxWatchBatchSize:]
 			}
 
