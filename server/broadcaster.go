@@ -67,10 +67,11 @@ const (
 	progressNotificationInterval = 5 * time.Second
 
 	// stuckWatcherThreshold is the continuous channel-full duration after which
-	// the progress-notification log escalates from WARN to ERROR. A watcher whose
-	// channel has been full for longer than this is almost certainly blocked on a
-	// slow or unresponsive gRPC client rather than merely experiencing a burst.
-	stuckWatcherThreshold = 5 * time.Minute
+	// the progress-notification log escalates from WARN to ERROR and the watcher
+	// is forcibly unregistered. A watcher whose channel has been full and unread
+	// for longer than this is almost certainly blocked on a slow or unresponsive
+	// gRPC client rather than merely experiencing a burst.
+	stuckWatcherThreshold = 1 * time.Minute
 )
 
 func init() {
@@ -1498,6 +1499,25 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 						"eventsDelivered", delivered,
 						"lastSendDuration", lastSend,
 						"lastDeliveredRevision", watcherInfo.LastDeliveredRevision())
+
+					// If the channel has not been drained for at least the full
+					// threshold duration, the stream() goroutine has either exited
+					// silently or is permanently blocked on w.Send() due to HTTP/2
+					// flow-control backpressure. Force-unregister so that:
+					//   1. The watcher is removed from b.watchers immediately.
+					//   2. watcherInfo.ctx is cancelled, causing watcherLoop to exit
+					//      and stop queuing new events to the full channel.
+					//   3. pollEvents() goroutine unblocks (its blocking ch send
+					//      will never succeed once watcherLoop stops draining).
+					// stream() may remain blocked on w.Send() until the gRPC
+					// keepalive timeout fires, but it is now bounded and harmless.
+					if lastDrainAgo >= stuckWatcherThreshold {
+						logger.ErrorContext(ctx, "Terminating stuck watcher",
+							"watchID", watchID,
+							"stuckFor", stuckFor,
+							"lastDrainAgo", lastDrainAgo)
+						b.Unregister(watchID)
+					}
 				} else {
 					logger.WarnContext(ctx, "Watcher channel full, skipping progress notification",
 						"watchID", watchID,

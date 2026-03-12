@@ -4132,3 +4132,54 @@ func TestDefaultBroadcaster_StuckWatcherThreshold(t *testing.T) {
 	assert.GreaterOrEqual(t, stuckFor, stuckWatcherThreshold,
 		"stuckFor (%v) should exceed the %v threshold, triggering ERROR log", stuckFor, stuckWatcherThreshold)
 }
+
+// TestSendPeriodicProgress_KillsStuckWatcher verifies that sendPeriodicProgress calls
+// b.Unregister() when both stuckFor and lastDrainAgo exceed stuckWatcherThreshold,
+// removing the watcher from the broadcaster and cancelling its context.
+func TestSendPeriodicProgress_KillsStuckWatcher(t *testing.T) {
+	t.Parallel()
+
+	store := &mockBroadcasterStorer{
+		safeRevisionFn: func() int64 { return 0 },
+		revisionFn:     func() int64 { return 0 },
+	}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	// Very short tick so the test completes quickly.
+	b.progressInterval = 20 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, b.Open(ctx))
+	defer b.Close()
+
+	// Register a watcher with progressNotify=true so sendPeriodicProgress targets it.
+	id := b.RegisterWithFilter(0, []byte("key"), nil, false, true, nil)
+	w := b.Get(id)
+	require.NotNil(t, w)
+
+	// Fill the channel so the progress notification path takes the "default" branch.
+	ch := w.EventCh()
+	for i := 0; i < cap(ch); i++ {
+		ch <- mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte("k")}}
+	}
+	require.Equal(t, cap(ch), len(ch), "channel should be full")
+
+	// Back-date both channelFullSince and lastDrainNano to exceed stuckWatcherThreshold.
+	twoMinutesAgo := time.Now().Add(-2 * time.Minute).UnixNano()
+	atomic.StoreInt64(&w.channelFullSince, twoMinutesAgo)
+	atomic.StoreInt64(&w.lastDrainNano, twoMinutesAgo)
+
+	// sendPeriodicProgress should fire within a few ticks and call b.Unregister(),
+	// which removes the watcher from b.watchers and cancels its context.
+	require.Eventually(t, func() bool {
+		return b.Get(id) == nil
+	}, 2*time.Second, 10*time.Millisecond, "stuck watcher should be unregistered by sendPeriodicProgress")
+
+	// The watcher's context should also be cancelled as a result of Unregister().
+	select {
+	case <-w.ctx.Done():
+		// expected
+	default:
+		t.Fatal("watcher context should be cancelled after Unregister()")
+	}
+}
