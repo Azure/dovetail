@@ -17,6 +17,10 @@ import (
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 )
 
+// defaultMaxLivePollConcurrency limits how many per-watcher poll goroutines may
+// concurrently hold a read-pool connection for live event scanning.
+const defaultMaxLivePollConcurrency = 10
+
 const (
 	// watcherEventChannelBufferSize is the capacity of each watcher's event channel.
 	// 10 KiB entries allows absorbing bursts without blocking the broadcaster loop.
@@ -375,44 +379,30 @@ func (w *WatcherInfo) setReplaying(replaying bool) {
 	}
 }
 
-// patternKey is a map key for grouping watchers by their watch pattern.
-type patternKey struct {
-	patternType backend.WatchPatternType
-	patternKey  string // string(patternKeyBytes) for map key usage
-}
-
-// patternGroup groups watchers that share the same (patternType, patternKey).
-// This enables efficient fan-out during both live polling and historical replay.
-type patternGroup struct {
-	patternType backend.WatchPatternType
-	patternKey  []byte
-	watchers    map[int64]*WatcherInfo // watchID -> watcher
-}
-
 // DefaultBroadcaster is the default implementation of the Broadcaster interface.
 //
 // It monitors a Storer for new events and distributes them to registered watchers.
-// A single broadcaster goroutine polls kv_watch_index using ScanWatchIndexAll,
-// acquiring ONE snapshot per poll cycle and fanning results out to all matching
-// watchers. This keeps DB connection usage at O(1) regardless of watcher count.
+// Each watcher gets its own watcherLoop goroutine that polls kv_watch_index
+// independently via ScanWatchIndex. This ensures a slow watcher cannot block
+// or affect other watchers.
 //
 // Event Ordering: Events are delivered in deterministic order - first by revision,
 // then by sequence within each revision. This matches etcd's ordering guarantees.
 //
 // Historical Events: When a watcher registers with a startRev > 0, a dedicated
-// replay goroutine scans kv_events for historical events. Watchers being replayed
-// are excluded from the live poll loop until replay completes.
+// replay goroutine scans kv_events for historical events. After replay completes,
+// a watcherLoop goroutine is spawned for live event polling.
 //
-// Slow Watchers: Watchers with full event channels are automatically unregistered
-// to prevent blocking other watchers.
+// Slow Watchers: Live event delivery blocks indefinitely until the watcher's
+// channel drains. Only context cancellation (broadcaster or watcher) exits the send.
 //
 // Progress Notifications: Watchers can opt-in to receive periodic progress
 // notifications when caught up and no new events are available.
 //
 // Thread Safety: All public methods are thread-safe. Internal state is protected
-// by mu. Event delivery uses the single broadcaster goroutine.
+// by mu.
 type DefaultBroadcaster struct {
-	// mu protects watchers, watchID, and patternGroups.
+	// mu protects watchers and watchID.
 	mu sync.RWMutex
 
 	// watchID is the counter for generating unique watch IDs.
@@ -423,24 +413,17 @@ type DefaultBroadcaster struct {
 	// Protected by mu.
 	watchers map[int64]*WatcherInfo
 
-	// patternGroups groups watchers by (patternType, patternKey) for efficient fan-out.
-	// Protected by mu.
-	patternGroups map[patternKey]*patternGroup
-
 	// store is the underlying storage backend being monitored for events.
 	store Storer
 
-	// lastRev tracks the last revision processed by the watch loop.
-	// Used to resume from the correct position after each poll.
-	lastRev int64
-
-	// wg tracks background goroutines (broadcaster loop, progress sender, replay goroutines).
+	// wg tracks background goroutines (watcher loops, progress sender, replay goroutines).
 	// Used during shutdown to wait for clean exit.
 	wg sync.WaitGroup
 
-	// notifyCh is used to signal the single broadcaster loop when the watermark advances.
-	// Buffered channel of size 1 for non-blocking sends.
-	notifyCh chan struct{}
+	// livePollSem limits the number of per-watcher poll goroutines that may
+	// concurrently hold a read-pool connection for live event scanning.
+	// Capacity defaults to defaultMaxLivePollConcurrency (10).
+	livePollSem chan struct{}
 
 	// progressInterval is the interval between periodic progress notifications.
 	// Defaults to progressNotificationInterval (5s).
@@ -450,7 +433,7 @@ type DefaultBroadcaster struct {
 	// Defaults to watcherEventChannelBufferSize (10240).
 	watcherEventBufSize int
 
-	// watcherPollDuration is how often the broadcaster loop checks for new events.
+	// watcherPollDuration is how often each watcher's poll loop checks for new events.
 	// Defaults to watcherPollInterval (100ms).
 	watcherPollDuration time.Duration
 
@@ -489,8 +472,7 @@ func NewBroadcaster(store Storer) Broadcaster {
 	b := &DefaultBroadcaster{
 		store:                           store,
 		watchers:                        make(map[int64]*WatcherInfo),
-		patternGroups:                   make(map[patternKey]*patternGroup),
-		notifyCh:                        make(chan struct{}, 1),
+		livePollSem:                     make(chan struct{}, defaultMaxLivePollConcurrency),
 		progressInterval:                progressNotificationInterval,
 		watcherEventBufSize:             watcherEventChannelBufferSize,
 		watcherPollDuration:             watcherPollInterval,
@@ -504,22 +486,15 @@ func NewBroadcaster(store Storer) Broadcaster {
 func (b *DefaultBroadcaster) Open(ctx context.Context) error {
 	ctx, b.cancelFn = context.WithCancel(ctx)
 	b.ctx = ctx
-	if err := b.load(); err != nil {
-		return err
-	}
 
 	// Start watermark subscriber using the WatermarkSubscriber interface.
-	// This goroutine receives watermark updates and pokes the broadcaster loop.
+	// This goroutine receives watermark updates and notifies per-watcher loops.
 	if ws, ok := b.store.(WatermarkSubscriber); ok {
 		if ch := ws.SubscribeWatermark(); ch != nil {
 			b.wg.Add(1)
 			go b.watermarkSubscriber(ctx, ws, ch)
 		}
 	}
-
-	// Start the single broadcaster poll loop
-	b.wg.Add(1)
-	go b.broadcasterLoop(ctx)
 
 	// Start periodic progress notification sender
 	b.wg.Add(1)
@@ -542,36 +517,17 @@ func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rang
 
 	b.watchers[b.watchID] = watcherInfo
 
-	// Add watcher to its pattern group
-	backendPatternType, patternKeyBytes := b.getWatchPatternInfo(watcherInfo)
-	pk := patternKey{
-		patternType: backendPatternType,
-		patternKey:  string(patternKeyBytes),
-	}
-	pg, exists := b.patternGroups[pk]
-	if !exists {
-		pg = &patternGroup{
-			patternType: backendPatternType,
-			patternKey:  patternKeyBytes,
-			watchers:    make(map[int64]*WatcherInfo),
-		}
-		b.patternGroups[pk] = pg
-	}
-	pg.watchers[b.watchID] = watcherInfo
-
 	// If startRev > 0, start a replay goroutine for historical events.
-	// The watcher is marked as replaying and excluded from the live poll loop
-	// until replay completes.
+	// The watcher is marked as replaying; after replay completes the defer in
+	// replayHistoricalEvents spawns a watcherLoop for live polling.
 	if startRev > 0 {
 		watcherInfo.setReplaying(true)
 		b.wg.Add(1)
 		go b.replayHistoricalEvents(b.ctx, watcherInfo)
-	}
-
-	// Poke the broadcaster loop to pick up the new watcher immediately
-	select {
-	case b.notifyCh <- struct{}{}:
-	default:
+	} else {
+		// No historical replay needed — start live polling immediately.
+		b.wg.Add(1)
+		go b.watcherLoop(b.ctx, watcherInfo)
 	}
 
 	return b.watchID
@@ -625,19 +581,6 @@ func (b *DefaultBroadcaster) Unregister(id int64) {
 		wi, ok = b.watchers[id]
 		if ok {
 			delete(b.watchers, id)
-
-			// Remove from pattern group
-			backendPatternType, patternKeyBytes := b.getWatchPatternInfo(wi)
-			pk := patternKey{
-				patternType: backendPatternType,
-				patternKey:  string(patternKeyBytes),
-			}
-			if pg, exists := b.patternGroups[pk]; exists {
-				delete(pg.watchers, id)
-				if len(pg.watchers) == 0 {
-					delete(b.patternGroups, pk)
-				}
-			}
 		}
 	}()
 
@@ -646,10 +589,15 @@ func (b *DefaultBroadcaster) Unregister(id int64) {
 	}
 }
 
-// broadcasterLoop is the single poll loop that reads events from kv_watch_index
-// using a single ScanWatchIndexAll query per cycle and fans results out to all
-// matching watchers. This replaces per-watcher watcherLoop goroutines.
-func (b *DefaultBroadcaster) broadcasterLoop(ctx context.Context) {
+// watcherLoop is the per-watcher live polling loop. It runs as an independent
+// goroutine for each registered watcher and polls kv_watch_index for new events
+// via ScanWatchIndex. A slow watcher blocks only its own goroutine, leaving all
+// other watchers unaffected.
+//
+// Shutdown paths:
+//   - ctx.Done(): broadcaster is shutting down
+//   - w.ctx.Done(): watcher was unregistered
+func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 	defer b.wg.Done()
 
 	ticker := time.NewTicker(b.watcherPollDuration)
@@ -659,79 +607,91 @@ func (b *DefaultBroadcaster) broadcasterLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-b.notifyCh:
-			// Drain any additional notifications to avoid unnecessary polls
+		case <-w.ctx.Done():
+			return
+		case <-w.notifyCh:
+			// Drain any additional notifications to avoid unnecessary polls.
 			draining := true
 			for draining {
 				select {
-				case <-b.notifyCh:
+				case <-w.notifyCh:
 				default:
 					draining = false
 				}
 			}
 		case <-ticker.C:
-			// Fallback poll to ensure eventual delivery
+			// Fallback poll to ensure eventual delivery.
 		}
 
-		// Poll for new events across all patterns
-		if err := b.pollAllEvents(ctx); err != nil {
-			if ctx.Err() != nil {
+		if err := b.pollEvents(ctx, w); err != nil {
+			if ctx.Err() != nil || w.ctx.Err() != nil {
 				return
 			}
-			logger.Warn("Broadcaster poll error", "error", err)
+			logger.Warn("Watcher poll error",
+				"watchID", w.WatchID(),
+				"error", err)
 		}
 	}
 }
 
-// pollAllEvents polls kv_watch_index for new events across ALL patterns
-// using a single ScanWatchIndexAll query and fans results out to matching watchers.
-func (b *DefaultBroadcaster) pollAllEvents(ctx context.Context) error {
+// pollEvents polls kv_watch_index for new events for a single watcher and
+// delivers them to the watcher's channel. The livePollSem semaphore limits the
+// number of goroutines that concurrently hold a read-pool connection.
+//
+// Delivery blocks indefinitely until the watcher's channel drains or a context
+// is cancelled — it never kills the watcher for being slow.
+func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) error {
 	safeRev := b.store.SafeRevision()
+	lastRev := w.LastDeliveredRevision()
 
-	// Compute global min revision across all live (non-replaying) watchers
-	minRev := b.computeGlobalMinRevision()
-	if minRev == 0 || safeRev < minRev {
-		// No live watchers or nothing new — advance all caught-up watchers
-		b.advanceCaughtUpWatchers(safeRev)
-		return nil
+	if safeRev <= lastRev {
+		return nil // nothing new
 	}
 
-	// Get a snapshot with timeout to avoid blocking
+	// Acquire live poll semaphore to limit concurrent read-pool usage.
+	select {
+	case b.livePollSem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-w.ctx.Done():
+		return w.ctx.Err()
+	}
+
+	// Get a snapshot with timeout to avoid blocking indefinitely.
 	snapCtx, cancel := context.WithTimeout(ctx, pollEventsSnapshotTimeout)
 	snap, err := b.store.Snapshot(snapCtx)
 	cancel()
 	if err != nil {
+		<-b.livePollSem
 		return err
 	}
-	defer snap.Close()
 
-	// Query watch index for ALL events in [minRev, safeRev]
-	iter, err := snap.snapshot.ScanWatchIndexAll(ctx, minRev, safeRev)
+	// Determine pattern type and key for the watch index query.
+	backendPatternType, patternKeyBytes := b.getWatchPatternInfo(w)
+
+	// Query watch index for events in [lastRev+1, safeRev].
+	iter, err := snap.snapshot.ScanWatchIndex(ctx, backendPatternType, patternKeyBytes, lastRev+1, safeRev)
 	if err != nil {
-		return fmt.Errorf("failed to scan watch index all: %w", err)
+		snap.Close()
+		<-b.livePollSem
+		return fmt.Errorf("failed to scan watch index: %w", err)
 	}
 
-	// Collect all entries grouped by (patternType, patternKey)
-	type entryGroup struct {
-		patternType backend.WatchPatternType
-		patternKey  string // use string for map key
-		entries     []*backend.WatchIndexEntry
-	}
-	groups := make(map[patternKey]*entryGroup)
-
+	// Collect and deep-copy entries so we can close the iterator and release
+	// the semaphore before delivering events to the watcher channel.
+	var entries []*backend.WatchIndexEntry
 	for {
 		if err := iter.Next(); err != nil {
 			iter.Close()
+			snap.Close()
+			<-b.livePollSem
 			return fmt.Errorf("failed to iterate watch index: %w", err)
 		}
 		if !iter.Valid() {
 			break
 		}
-
 		entry := iter.Entry()
-
-		// Copy the entry since iterator data may be reused
-		entryCopy := &backend.WatchIndexEntry{
+		entries = append(entries, &backend.WatchIndexEntry{
 			PatternType:    entry.PatternType,
 			PatternKey:     append([]byte{}, entry.PatternKey...),
 			Revision:       entry.Revision,
@@ -745,134 +705,53 @@ func (b *DefaultBroadcaster) pollAllEvents(ctx context.Context) error {
 			LeaseID:        entry.LeaseID,
 			EventID:        entry.EventID,
 			PrevEventID:    entry.PrevEventID,
-		}
-
-		pk := patternKey{
-			patternType: entryCopy.PatternType,
-			patternKey:  string(entryCopy.PatternKey),
-		}
-		eg, exists := groups[pk]
-		if !exists {
-			eg = &entryGroup{
-				patternType: entryCopy.PatternType,
-				patternKey:  string(entryCopy.PatternKey),
-			}
-			groups[pk] = eg
-		}
-		eg.entries = append(eg.entries, entryCopy)
+		})
 	}
 	iter.Close()
 
-	// Fan out entries to watchers in each pattern group
-	b.mu.RLock()
-	// Collect slow watchers to unregister after releasing the lock
-	var slowWatchers []int64
-
-	for pk, eg := range groups {
-		pg, exists := b.patternGroups[pk]
-		if !exists {
+	// Build all events while we still hold the snapshot (needed for GetEventByID).
+	var events []mvccpb.Event
+	for _, entry := range entries {
+		event := b.buildEventFromWatchIndexEntry(ctx, snap, entry)
+		if event == nil {
 			continue
 		}
+		if !b.eventMatchesWatcher(event, w) {
+			continue
+		}
+		eventToSend := *event
+		if !w.prevKv {
+			eventToSend.PrevKv = nil
+		}
+		events = append(events, eventToSend)
+	}
 
-		for _, w := range pg.watchers {
-			// Skip watchers that are still replaying historical events
-			if w.isReplaying() {
-				continue
-			}
+	// Release snapshot and semaphore BEFORE blocking on channel delivery so a
+	// slow watcher does not hold a read-pool connection.
+	snap.Close()
+	<-b.livePollSem
 
-			// Skip if watcher context is done
-			if w.ctx.Err() != nil {
-				continue
-			}
+	if len(events) == 0 {
+		// No matching events — advance lastDeliveredRevision to safeRev so we
+		// don't re-scan the same empty range on the next poll.
+		w.SetLastDeliveredRevision(safeRev)
+		return nil
+	}
 
-			lastRev := w.LastDeliveredRevision()
-			for _, entry := range eg.entries {
-				// Skip entries already delivered to this watcher
-				if entry.Revision <= lastRev {
-					continue
-				}
-
-				// Build event from watch index entry
-				event := b.buildEventFromWatchIndexEntry(ctx, snap, entry)
-				if event == nil {
-					continue
-				}
-
-				// Check if event matches watcher's filters
-				if !b.eventMatchesWatcher(event, w) {
-					continue
-				}
-
-				// Prepare event for delivery
-				eventToSend := *event
-				if !w.prevKv {
-					eventToSend.PrevKv = nil
-				}
-
-				// Deliver with non-blocking send to handle slow watchers
-				select {
-				case w.ch <- eventToSend:
-					w.SetLastDeliveredRevision(eventToSend.Kv.ModRevision)
-				default:
-					// Channel full - collect for unregistration
-					logger.Warn("Watcher channel full, unregistering",
-						"watchID", w.WatchID())
-					slowWatchers = append(slowWatchers, w.WatchID())
-					goto nextWatcher
-				}
-			}
-		nextWatcher:
+	// Deliver events to the watcher. Block indefinitely until the channel
+	// drains; only context cancellation exits this loop.
+	for i := range events {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-w.ctx.Done():
+			return w.ctx.Err()
+		case w.ch <- events[i]:
+			w.SetLastDeliveredRevision(events[i].Kv.ModRevision)
 		}
 	}
-	b.mu.RUnlock()
-
-	// Unregister slow watchers outside the read lock
-	for _, id := range slowWatchers {
-		b.Unregister(id)
-	}
-
-	// Advance lastDeliveredRevision for watchers that had no matching entries
-	// but are within the scanned range, so they don't re-scan the same empty range
-	b.advanceCaughtUpWatchers(safeRev)
 
 	return nil
-}
-
-// computeGlobalMinRevision returns the minimum (lastDeliveredRevision + 1) across
-// all live (non-replaying) watchers. This determines the lower bound for the
-// bulk ScanWatchIndexAll query. Returns 0 if there are no live watchers.
-func (b *DefaultBroadcaster) computeGlobalMinRevision() int64 {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-
-	var minRev int64
-	for _, w := range b.watchers {
-		if w.isReplaying() || w.ctx.Err() != nil {
-			continue
-		}
-		wRev := w.LastDeliveredRevision() + 1
-		if minRev == 0 || wRev < minRev {
-			minRev = wRev
-		}
-	}
-	return minRev
-}
-
-// advanceCaughtUpWatchers advances lastDeliveredRevision for live watchers
-// whose lastDeliveredRevision < safeRev, even if no entries matched.
-// This prevents re-scanning empty revision ranges.
-func (b *DefaultBroadcaster) advanceCaughtUpWatchers(safeRev int64) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-
-	for _, w := range b.watchers {
-		if w.isReplaying() || w.ctx.Err() != nil {
-			continue
-		}
-		if w.LastDeliveredRevision() < safeRev {
-			w.SetLastDeliveredRevision(safeRev)
-		}
-	}
 }
 
 // waitForSafeRevision blocks until SafeRevision() >= targetRev or a timeout/cancellation occurs.
@@ -920,10 +799,11 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 	defer b.wg.Done()
 	defer func() {
 		w.setReplaying(false)
-		// Poke broadcaster loop so it picks up this watcher for live polling
-		select {
-		case b.notifyCh <- struct{}{}:
-		default:
+		// Spawn a live watcherLoop for this watcher now that replay is complete,
+		// but only if neither the broadcaster nor the watcher has been cancelled.
+		if w.ctx.Err() == nil && ctx.Err() == nil {
+			b.wg.Add(1)
+			go b.watcherLoop(b.ctx, w)
 		}
 	}()
 
@@ -1270,16 +1150,6 @@ func (b *DefaultBroadcaster) buildEventFromWatchIndexEntry(ctx context.Context, 
 	return event
 }
 
-// load initializes the broadcaster's state from the store.
-//
-// Sets lastRev to the current applied revision so the watch loop knows where
-// to start polling for new events. Individual watchers handle their own
-// historical replay based on their startRev.
-func (b *DefaultBroadcaster) load() error {
-	b.lastRev = b.store.Revision()
-	return nil
-}
-
 func (b *DefaultBroadcaster) Close() {
 	// Send watch cancellation to all watchers
 	b.Cancel(math.MaxInt64)
@@ -1287,9 +1157,6 @@ func (b *DefaultBroadcaster) Close() {
 	b.mu.Lock()
 	for k := range b.watchers {
 		delete(b.watchers, k)
-	}
-	for k := range b.patternGroups {
-		delete(b.patternGroups, k)
 	}
 	b.mu.Unlock()
 
@@ -1317,14 +1184,18 @@ func (b *DefaultBroadcaster) watermarkSubscriber(ctx context.Context, ws Waterma
 	}
 }
 
-// Notify triggers the broadcaster loop to immediately check for new events.
-// This is called after the watermark advances to ensure changes are
-// visible promptly.
+// Notify fans out a notification to all registered watchers' per-watcher
+// notifyCh channels. Each watcherLoop drains its own notifyCh and polls
+// immediately without waiting for the next ticker tick.
 func (b *DefaultBroadcaster) Notify() {
-	select {
-	case b.notifyCh <- struct{}{}:
-	default:
-		// Already has a pending notification
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, w := range b.watchers {
+		select {
+		case w.notifyCh <- struct{}{}:
+		default:
+			// Already has a pending notification; non-blocking is intentional.
+		}
 	}
 }
 
