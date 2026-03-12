@@ -170,6 +170,8 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 			s.setCommonHeaders(response.Header)
 			if err := w.Send(response); err != nil {
 				logger.ErrorContext(w.Context(), "Failed watch setup", "watchID", watchID, "error", err)
+				s.broadcaster.Unregister(watchID)
+				s.unregisterWatchPattern(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
 				return
 			}
 
@@ -189,21 +191,7 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 
 					// Clean up the watch registration since we're not starting stream()
 					s.broadcaster.Unregister(watchID)
-
-					// Clean up the store watch pattern registration
-					if len(t.CreateRequest.RangeEnd) == 0 {
-						s.store.UnregisterExactWatch(t.CreateRequest.Key)
-					} else {
-						isPrefix := len(t.CreateRequest.Key) > 0 &&
-							len(t.CreateRequest.RangeEnd) == len(t.CreateRequest.Key) &&
-							bytes.Equal(t.CreateRequest.RangeEnd[:len(t.CreateRequest.RangeEnd)-1], t.CreateRequest.Key[:len(t.CreateRequest.Key)-1]) &&
-							t.CreateRequest.RangeEnd[len(t.CreateRequest.RangeEnd)-1] == t.CreateRequest.Key[len(t.CreateRequest.Key)-1]+1
-						if isPrefix {
-							s.store.UnregisterPrefixWatch(t.CreateRequest.Key)
-						} else {
-							s.store.UnregisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
-						}
-					}
+					s.unregisterWatchPattern(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
 					return
 				}
 
@@ -264,24 +252,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 	}()
 
 	// Unregister watch pattern from registry when done
-	defer func() {
-		if len(t.CreateRequest.RangeEnd) == 0 {
-			// Single key watch (exact match)
-			s.store.UnregisterExactWatch(t.CreateRequest.Key)
-		} else {
-			// Check if this is a prefix watch
-			isPrefix := len(t.CreateRequest.Key) > 0 &&
-				len(t.CreateRequest.RangeEnd) == len(t.CreateRequest.Key) &&
-				bytes.Equal(t.CreateRequest.RangeEnd[:len(t.CreateRequest.RangeEnd)-1], t.CreateRequest.Key[:len(t.CreateRequest.Key)-1]) &&
-				t.CreateRequest.RangeEnd[len(t.CreateRequest.RangeEnd)-1] == t.CreateRequest.Key[len(t.CreateRequest.Key)-1]+1
-
-			if isPrefix {
-				s.store.UnregisterPrefixWatch(t.CreateRequest.Key)
-			} else {
-				s.store.UnregisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
-			}
-		}
-	}()
+	defer s.unregisterWatchPattern(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
 
 	var (
 		batch  []*mvccpb.Event
@@ -539,6 +510,24 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 			}
 
 			return
+		}
+	}
+}
+
+// unregisterWatchPattern removes the watch pattern registration from the store.
+// This must be called when a watcher is torn down to avoid leaking pattern entries.
+func (s *Server) unregisterWatchPattern(key, rangeEnd []byte) {
+	if len(rangeEnd) == 0 {
+		s.store.UnregisterExactWatch(key)
+	} else {
+		isPrefix := len(key) > 0 &&
+			len(rangeEnd) == len(key) &&
+			bytes.Equal(rangeEnd[:len(rangeEnd)-1], key[:len(key)-1]) &&
+			rangeEnd[len(rangeEnd)-1] == key[len(key)-1]+1
+		if isPrefix {
+			s.store.UnregisterPrefixWatch(key)
+		} else {
+			s.store.UnregisterRangeWatch(key, rangeEnd)
 		}
 	}
 }

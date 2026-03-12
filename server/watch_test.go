@@ -2,10 +2,139 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"testing"
+
+	"github.com/Azure/dovetail/backend"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
 )
+
+// mockWatchStorer extends mockStorer with tracking for unregister calls.
+type mockWatchStorer struct {
+	exactUnregistered  []string
+	prefixUnregistered []string
+	rangeUnregistered  [][2]string
+}
+
+func (m *mockWatchStorer) Open(_ context.Context) error                  { return nil }
+func (m *mockWatchStorer) Close() error                                  { return nil }
+func (m *mockWatchStorer) Revision() int64                               { return 0 }
+func (m *mockWatchStorer) CompactedRevision() int64                      { return 0 }
+func (m *mockWatchStorer) MaxCommittedRevision() int64                   { return 0 }
+func (m *mockWatchStorer) SafeRevision() int64                           { return 0 }
+func (m *mockWatchStorer) Begin(_ context.Context) (*Transaction, error) { return nil, nil }
+func (m *mockWatchStorer) Snapshot(_ context.Context) (*Snapshot, error) { return nil, nil }
+func (m *mockWatchStorer) GetBackendSnapshot(_ context.Context) (backend.Snapshot, error) {
+	return nil, nil
+}
+func (m *mockWatchStorer) CompactEvents(_ context.Context, _ int64) error { return nil }
+func (m *mockWatchStorer) RegisterExactWatch(_ []byte)                    {}
+func (m *mockWatchStorer) RegisterPrefixWatch(_ []byte)                   {}
+func (m *mockWatchStorer) RegisterRangeWatch(_, _ []byte)                 {}
+func (m *mockWatchStorer) UnregisterExactWatch(key []byte) {
+	m.exactUnregistered = append(m.exactUnregistered, string(key))
+}
+func (m *mockWatchStorer) UnregisterPrefixWatch(prefix []byte) {
+	m.prefixUnregistered = append(m.prefixUnregistered, string(prefix))
+}
+func (m *mockWatchStorer) UnregisterRangeWatch(start, end []byte) {
+	m.rangeUnregistered = append(m.rangeUnregistered, [2]string{string(start), string(end)})
+}
+func (m *mockWatchStorer) WatchRegistryStats() WatchStats                { return WatchStats{} }
+func (m *mockWatchStorer) WatchRegistryPatternStats() []WatchPatternInfo { return nil }
+func (m *mockWatchStorer) DatabaseSize(_ context.Context) (int64, error) { return 0, nil }
+
+func TestUnregisterWatchPattern(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		key        []byte
+		rangeEnd   []byte
+		wantExact  []string
+		wantPrefix []string
+		wantRange  [][2]string
+	}{
+		{
+			name:      "exact key watch",
+			key:       []byte("/registry/pods/default/nginx"),
+			rangeEnd:  nil,
+			wantExact: []string{"/registry/pods/default/nginx"},
+		},
+		{
+			name:       "prefix watch",
+			key:        []byte("/registry/pods/"),
+			rangeEnd:   []byte("/registry/pods0"),
+			wantPrefix: []string{"/registry/pods/"},
+		},
+		{
+			name:      "range watch",
+			key:       []byte("/registry/a"),
+			rangeEnd:  []byte("/registry/z"),
+			wantRange: [][2]string{{"/registry/a", "/registry/z"}},
+		},
+		{
+			name:      "empty rangeEnd treated as exact",
+			key:       []byte("key"),
+			rangeEnd:  []byte{},
+			wantExact: []string{"key"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			mock := &mockWatchStorer{}
+			s := &Server{store: mock}
+
+			s.unregisterWatchPattern(tt.key, tt.rangeEnd)
+
+			if len(tt.wantExact) > 0 {
+				if len(mock.exactUnregistered) != len(tt.wantExact) {
+					t.Errorf("exactUnregistered = %v, want %v", mock.exactUnregistered, tt.wantExact)
+				}
+				for i, want := range tt.wantExact {
+					if i < len(mock.exactUnregistered) && mock.exactUnregistered[i] != want {
+						t.Errorf("exactUnregistered[%d] = %q, want %q", i, mock.exactUnregistered[i], want)
+					}
+				}
+			}
+			if len(tt.wantPrefix) > 0 {
+				if len(mock.prefixUnregistered) != len(tt.wantPrefix) {
+					t.Errorf("prefixUnregistered = %v, want %v", mock.prefixUnregistered, tt.wantPrefix)
+				}
+				for i, want := range tt.wantPrefix {
+					if i < len(mock.prefixUnregistered) && mock.prefixUnregistered[i] != want {
+						t.Errorf("prefixUnregistered[%d] = %q, want %q", i, mock.prefixUnregistered[i], want)
+					}
+				}
+			}
+			if len(tt.wantRange) > 0 {
+				if len(mock.rangeUnregistered) != len(tt.wantRange) {
+					t.Errorf("rangeUnregistered = %v, want %v", mock.rangeUnregistered, tt.wantRange)
+				}
+				for i, want := range tt.wantRange {
+					if i < len(mock.rangeUnregistered) && mock.rangeUnregistered[i] != want {
+						t.Errorf("rangeUnregistered[%d] = %v, want %v", i, mock.rangeUnregistered[i], want)
+					}
+				}
+			}
+
+			// Verify no unexpected calls
+			if len(tt.wantExact) == 0 && len(mock.exactUnregistered) > 0 {
+				t.Errorf("unexpected exact unregister calls: %v", mock.exactUnregistered)
+			}
+			if len(tt.wantPrefix) == 0 && len(mock.prefixUnregistered) > 0 {
+				t.Errorf("unexpected prefix unregister calls: %v", mock.prefixUnregistered)
+			}
+			if len(tt.wantRange) == 0 && len(mock.rangeUnregistered) > 0 {
+				t.Errorf("unexpected range unregister calls: %v", mock.rangeUnregistered)
+			}
+		})
+	}
+}
 
 func TestEventMatchesWatcher_RevisionFilter(t *testing.T) {
 	t.Parallel()
