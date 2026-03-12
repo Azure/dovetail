@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -217,10 +218,9 @@ func NewDiskCacheWithConfig[V any](dir string, config DiskCacheConfig, marshaler
 		enforceLimitsDone: make(chan struct{}),
 	}
 
-	// Skip counting keys at startup - it's expensive and not critical for a cache.
-	// Key count is approximate and only used for stats reporting.
-
-	// Start background disk limit enforcement
+	// Start background disk limit enforcement. The goroutine runs one immediate
+	// check before the first ticker fires to handle pre-existing data from a
+	// previous run (e.g. a 30 GB cache directory after restart with a 10 GB limit).
 	cache.enforceLimitsWg.Add(1)
 	go cache.enforceDiskLimitsLoop()
 
@@ -602,9 +602,15 @@ func (c *DiskCache[V]) Close() error {
 	return nil
 }
 
-// enforceDiskLimitsLoop periodically checks disk usage and enforces limits
+// enforceDiskLimitsLoop periodically checks disk usage and enforces limits.
+// It also runs one immediate check before the first ticker fires to reclaim
+// space from pre-existing data after a process restart.
 func (c *DiskCache[V]) enforceDiskLimitsLoop() {
 	defer c.enforceLimitsWg.Done()
+
+	// Run once immediately so that a cache directory that already exceeds the
+	// limit (e.g. after a restart) is trimmed before the first tick.
+	c.enforceDiskLimits()
 
 	ticker := time.NewTicker(c.diskCheckInterval)
 	defer ticker.Stop()
@@ -619,8 +625,14 @@ func (c *DiskCache[V]) enforceDiskLimitsLoop() {
 	}
 }
 
-// enforceDiskLimits removes oldest keys when total disk usage exceeds maxDiskUsage.
-// Uses key count estimation to avoid loading values into Pebble's block cache.
+// enforceDiskLimits removes the oldest keys when total disk usage exceeds
+// maxDiskUsage. It uses Pebble's EstimatedDiskUsage to binary-search for the
+// smallest cutoff key that would free enough space, then calls DeleteRange to
+// write a range tombstone followed by a forced Pebble compaction to reclaim
+// physical disk space immediately.
+//
+// This approach is correct across restarts because it never relies on the
+// in-memory keyCount counter; it works directly from Pebble's SSTable metadata.
 func (c *DiskCache[V]) enforceDiskLimits() {
 	if c.maxDiskUsage <= 0 {
 		return
@@ -633,7 +645,7 @@ func (c *DiskCache[V]) enforceDiskLimits() {
 		return // Under limit
 	}
 
-	// Target 80% of max to avoid frequent compactions
+	// Target 80% of max to leave headroom and avoid thrashing.
 	targetUsage := int64(float64(c.maxDiskUsage) * diskUsageTargetRatio)
 	bytesToFree := usage - targetUsage
 
@@ -641,34 +653,142 @@ func (c *DiskCache[V]) enforceDiskLimits() {
 		return
 	}
 
-	// Calculate fraction of data to delete based on bytes
-	fractionToDelete := float64(bytesToFree) / float64(usage)
+	slog.Info("disk cache over limit, enforcing",
+		"usage_bytes", usage,
+		"limit_bytes", c.maxDiskUsage,
+		"bytes_to_free", bytesToFree,
+		"dir", c.dir,
+	)
 
-	// Get min key (first key only - no value loading)
+	// Locate the minimum and maximum live keys.
 	iter, err := c.db.NewIter(nil)
 	if err != nil {
+		slog.Warn("disk cache enforcement: failed to create iterator", "error", err, "dir", c.dir)
 		return
 	}
 	if !iter.First() {
 		iter.Close()
-		return
+		return // Empty database
 	}
 	minKey := decodeKey(iter.Key())
-	iter.Close()
-
-	// Estimate cutoff based on key count and fraction to delete.
-	// Keys are sequential event IDs, so linear estimation is reasonable.
-	keyCount := c.keyCount.Load()
-	if keyCount <= 0 {
+	if !iter.Last() {
+		iter.Close()
 		return
 	}
-	keysToDelete := int64(float64(keyCount) * fractionToDelete)
-	if keysToDelete <= 0 {
-		keysToDelete = 1 // Delete at least one key's worth
-	}
-	cutoffKey := minKey + keysToDelete
+	maxKey := decodeKey(iter.Key())
+	iter.Close()
 
-	if cutoffKey > minKey {
-		c.Compact(cutoffKey)
+	if minKey >= maxKey {
+		return // Nothing meaningful to evict
 	}
+
+	// Binary-search for the smallest cutoff key where the estimated disk
+	// usage of [0, cutoffKey) is at least bytesToFree. EstimatedDiskUsage
+	// operates on SSTable block metadata and is O(files) — much cheaper than
+	// iterating individual records.
+	startEncoded := encodeKey(0)
+	cutoffKey, found := c.findEvictionCutoff(startEncoded, minKey, maxKey, bytesToFree)
+	if !found {
+		// Could not find a point that frees enough space; compact everything
+		// up to (but not including) maxKey to avoid deleting all live data.
+		cutoffKey = maxKey
+	}
+
+	if cutoffKey <= minKey {
+		return
+	}
+
+	if err := c.compactAndReclaim(cutoffKey); err != nil {
+		slog.Warn("disk cache enforcement: compaction failed", "error", err, "dir", c.dir)
+		return
+	}
+
+	// Re-measure and log the result.
+	newUsage := int64(c.db.Metrics().DiskSpaceUsage())
+	freed := usage - newUsage
+	slog.Info("disk cache enforcement complete",
+		"usage_before_bytes", usage,
+		"usage_after_bytes", newUsage,
+		"freed_bytes", freed,
+		"cutoff_key", cutoffKey,
+		"dir", c.dir,
+	)
+
+	if newUsage > c.maxDiskUsage {
+		slog.Warn("disk cache still over limit after enforcement",
+			"usage_bytes", newUsage,
+			"limit_bytes", c.maxDiskUsage,
+			"dir", c.dir,
+		)
+	}
+}
+
+// findEvictionCutoff binary-searches the key range [minKey, maxKey] for the
+// smallest key K such that EstimatedDiskUsage([0, K)) >= bytesToFree.
+// Returns (K, true) on success or (0, false) if no such K is found within the
+// range (meaning we should compact everything up to maxKey).
+func (c *DiskCache[V]) findEvictionCutoff(startEncoded []byte, minKey, maxKey, bytesToFree int64) (int64, bool) {
+	lo, hi := minKey, maxKey
+	result := int64(0)
+	found := false
+
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+
+		endEncoded := encodeKey(mid)
+		estimated, err := c.db.EstimateDiskUsage(startEncoded, endEncoded)
+		if err != nil {
+			// If estimation fails, skip this midpoint and search lower half.
+			hi = mid - 1
+			continue
+		}
+
+		if int64(estimated) >= bytesToFree {
+			// This cutoff frees enough space; try to find a smaller one.
+			result = mid
+			found = true
+			hi = mid - 1
+		} else {
+			// Not enough; need a larger cutoff.
+			lo = mid + 1
+		}
+	}
+
+	return result, found
+}
+
+// compactAndReclaim writes a range tombstone for [0, revision) and then forces
+// a Pebble compaction over the same range to immediately reclaim disk space.
+// Unlike Compact() (which only writes the tombstone and relies on Pebble's
+// automatic background compaction), this method blocks until physical space
+// is actually freed.
+func (c *DiskCache[V]) compactAndReclaim(revision int64) error {
+	if c.closed.Load() {
+		return ErrCacheClosed
+	}
+
+	if revision <= 0 {
+		return nil
+	}
+
+	startKey := encodeKey(0)
+	endKey := encodeKey(revision)
+
+	// Write the range tombstone (O(1)).
+	if err := c.db.DeleteRange(startKey, endKey, pebble.NoSync); err != nil {
+		return fmt.Errorf("delete range: %w", err)
+	}
+
+	c.deletes.Add(1)
+
+	// Force Pebble to compact the deleted range so that the tombstone is
+	// processed and the underlying SSTable blocks are physically removed.
+	// parallelize=true lets Pebble use multiple compaction workers.
+	if err := c.db.Compact(startKey, endKey, true); err != nil {
+		// Non-fatal: the tombstone was written; space will be reclaimed
+		// eventually by Pebble's background compaction.
+		return fmt.Errorf("forced compaction: %w", err)
+	}
+
+	return nil
 }
