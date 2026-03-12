@@ -9,6 +9,8 @@ set -euo pipefail
 LOCATION="westus3"
 VM_SIZE="Standard_D2s_v5"
 POSTGRES_SKU="Standard_D2ds_v4"
+POSTGRES_TIER=""
+POSTGRES_STORAGE=128
 SSH_KEY_PATH=""
 SSH_KEY_PATH_USER_PROVIDED=false
 NAMESPACE=""
@@ -74,6 +76,8 @@ Optional:
   --location         Azure region (default: westus3)
   --vm-size          VM size (default: Standard_D2s_v3)
   --postgres-sku     PostgreSQL SKU (default: Standard_D2ds_v4)
+  --postgres-tier    PostgreSQL performance tier (e.g. P40, P50)
+  --postgres-storage PostgreSQL storage size in GiB (default: 128)
   --ssh-key-path     Path to SSH public key (auto-detected from ~/.ssh/)
   --namespace        Dovetail namespace (default: same as cluster-name)
   --yes, -y          Skip confirmation prompt
@@ -110,6 +114,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --postgres-sku)
             POSTGRES_SKU="$2"
+            shift 2
+            ;;
+        --postgres-tier)
+            POSTGRES_TIER="$2"
+            shift 2
+            ;;
+        --postgres-storage)
+            POSTGRES_STORAGE="$2"
             shift 2
             ;;
         --ssh-key-path)
@@ -470,7 +482,8 @@ else
         --admin-password "$PG_PASSWORD" \
         --sku-name "$POSTGRES_SKU" \
         --tier "GeneralPurpose" \
-        --storage-size 128 \
+        --storage-size "$POSTGRES_STORAGE" \
+        ${POSTGRES_TIER:+--performance-tier "$POSTGRES_TIER"} \
         --version "16" \
         --vnet "$VNET_NAME" \
         --subnet "$PG_SUBNET" \
@@ -648,6 +661,8 @@ scp -o StrictHostKeyChecking=no "$DOVETAIL_BINARY" "azureuser@${VM_PUBLIC_IP}:/t
 
 log "Installing dovetail binary and starting service..."
 ssh -o StrictHostKeyChecking=no "azureuser@${VM_PUBLIC_IP}" "
+    sudo mkdir -p /var/lib/dovetail/cache &&
+    sudo chown -R dovetail:dovetail /var/lib/dovetail &&
     sudo mv /tmp/dovetail /usr/local/bin/dovetail &&
     sudo chmod +x /usr/local/bin/dovetail &&
     sudo systemctl daemon-reload &&
