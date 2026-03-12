@@ -70,6 +70,45 @@ func TestByteSliceMarshaler_Unmarshal(t *testing.T) {
 	}
 }
 
+// TestByteSliceMarshaler_UnmarshalCopiesData verifies that Unmarshal returns
+// an independent copy of the input data, not an alias. This is critical because
+// Pebble's iter.Value() and db.Get() return buffers that are invalidated on the
+// next positioning call or when closer.Close() runs. Without a copy,
+// DiskCache.BatchGet corrupts all but the last entry (iterator buffer reuse)
+// and DiskCache.Get returns use-after-free data (defer closer.Close).
+func TestByteSliceMarshaler_UnmarshalCopiesData(t *testing.T) {
+	t.Parallel()
+
+	m := ByteSliceMarshaler{}
+
+	// Simulate Pebble iterator buffer: a shared backing array that gets
+	// overwritten on each positioning call.
+	buf := []byte("event-data-for-key-A")
+	var target1 []byte
+	if err := m.Unmarshal(buf, &target1); err != nil {
+		t.Fatalf("Unmarshal() error = %v", err)
+	}
+
+	// Verify target1 has the right content
+	if string(target1) != "event-data-for-key-A" {
+		t.Fatalf("target1 = %q, want %q", target1, "event-data-for-key-A")
+	}
+
+	// Simulate iterator advancing: overwrite the buffer (as Pebble does)
+	copy(buf, []byte("event-data-for-key-B"))
+
+	// target1 must still hold the original data (independent copy)
+	if string(target1) != "event-data-for-key-A" {
+		t.Errorf("target1 corrupted after buffer overwrite: got %q, want %q",
+			target1, "event-data-for-key-A")
+	}
+
+	// Verify they don't share underlying memory
+	if &target1[0] == &buf[0] {
+		t.Error("Unmarshal returned an alias of the input buffer, not a copy")
+	}
+}
+
 func TestByteSliceMarshaler_MarshalSize(t *testing.T) {
 	t.Parallel()
 

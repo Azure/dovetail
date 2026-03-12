@@ -501,6 +501,153 @@ func TestDiskCache_GetInto(t *testing.T) {
 	}
 }
 
+// TestDiskCache_BatchGet_NoIteratorAliasing verifies that values returned by
+// BatchGet are independent copies, not aliases of Pebble's internal iterator
+// buffer. Before the ByteSliceMarshaler copy fix, iter.Value() was aliased
+// directly, so each SeekGE call overwrote all previously returned values,
+// causing all entries except the last to contain the last entry's data.
+func TestDiskCache_BatchGet_NoIteratorAliasing(t *testing.T) {
+	t.Parallel()
+
+	tmpDir, err := os.MkdirTemp("", "pebble_batchget_aliasing_test")
+	if err != nil {
+		t.Fatalf("Failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	cache, err := NewDiskCache(tmpDir, ByteSliceMarshaler{})
+	if err != nil {
+		t.Fatalf("Failed to create cache: %v", err)
+	}
+	defer cache.Close()
+
+	// Write distinct values for each key, mimicking different event payloads
+	// (e.g., /registry/roles/... vs /registry/leases/...)
+	keys := []int64{100, 200, 300, 400, 500}
+	expected := map[int64]string{
+		100: "event-100-registry-roles-reader",
+		200: "event-200-registry-configmaps-kube-root-ca",
+		300: "event-300-registry-secrets-default-token",
+		400: "event-400-registry-serviceaccounts-default",
+		500: "event-500-registry-leases-kube-scheduler",
+	}
+
+	for _, k := range keys {
+		err := cache.Set(k, []byte(expected[k]))
+		if err != nil {
+			t.Fatalf("Failed to set key %d: %v", k, err)
+		}
+	}
+
+	// BatchGet all keys — the iterator visits them in sorted order
+	values, errs := cache.BatchGet(keys)
+
+	// Every value must match its own key's data, not the last key's data
+	for i, k := range keys {
+		if errs[i] != nil {
+			t.Fatalf("BatchGet key %d: unexpected error: %v", k, errs[i])
+		}
+		if string(values[i]) != expected[k] {
+			t.Errorf("BatchGet key %d: got %q, want %q (possible iterator aliasing)",
+				k, values[i], expected[k])
+		}
+	}
+
+	// Verify values are independent: mutating one must not affect others
+	for i := range values {
+		// Overwrite the returned slice contents
+		for j := range values[i] {
+			values[i][j] = 'X'
+		}
+	}
+	// Re-read and verify originals are intact
+	values2, errs2 := cache.BatchGet(keys)
+	for i, k := range keys {
+		if errs2[i] != nil {
+			t.Fatalf("Second BatchGet key %d: unexpected error: %v", k, errs2[i])
+		}
+		if string(values2[i]) != expected[k] {
+			t.Errorf("Second BatchGet key %d: got %q, want %q", k, values2[i], expected[k])
+		}
+	}
+}
+
+// TestDiskCache_Get_ValueIndependentOfCloser verifies that the value returned
+// by Get survives after the function returns (i.e., it is not aliased to Pebble's
+// internal block cache memory that gets invalidated by closer.Close()). Before
+// the ByteSliceMarshaler copy fix, the returned []byte pointed into Pebble's
+// block cache and was a use-after-free once the closer ran.
+func TestDiskCache_Get_ValueIndependentOfCloser(t *testing.T) {
+	t.Parallel()
+
+	tmpDir, err := os.MkdirTemp("", "pebble_get_closer_test")
+	if err != nil {
+		t.Fatalf("Failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	cache, err := NewDiskCache(tmpDir, ByteSliceMarshaler{})
+	if err != nil {
+		t.Fatalf("Failed to create cache: %v", err)
+	}
+	defer cache.Close()
+
+	key := int64(42)
+	original := []byte("important-event-data-that-must-survive-closer")
+
+	err = cache.Set(key, original)
+	if err != nil {
+		t.Fatalf("Failed to set key: %v", err)
+	}
+
+	// Get returns a value; internally, closer.Close() runs via defer.
+	// With the copy fix, the returned value must be independent.
+	value, err := cache.Get(key)
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+
+	if !bytes.Equal(value, original) {
+		t.Fatalf("Get returned wrong value: got %q, want %q", value, original)
+	}
+
+	// Force heavy Pebble activity to increase the chance that block cache
+	// memory is reused (writes + reads of other keys).
+	for i := int64(1000); i < 1100; i++ {
+		cache.Set(i, []byte(fmt.Sprintf("churn-value-%d-padding-to-fill-blocks", i)))
+	}
+	for i := int64(1000); i < 1100; i++ {
+		cache.Get(i)
+	}
+
+	// The original value must still be intact
+	if !bytes.Equal(value, original) {
+		t.Errorf("Value corrupted after Pebble churn: got %q, want %q", value, original)
+	}
+
+	// Also verify via GetInto
+	var target []byte
+	err = cache.GetInto(key, &target)
+	if err != nil {
+		t.Fatalf("GetInto failed: %v", err)
+	}
+	if !bytes.Equal(target, original) {
+		t.Fatalf("GetInto returned wrong value: got %q, want %q", target, original)
+	}
+
+	// Mutate target — must not affect a fresh read
+	for i := range target {
+		target[i] = 'Z'
+	}
+	value2, err := cache.Get(key)
+	if err != nil {
+		t.Fatalf("Second Get failed: %v", err)
+	}
+	if !bytes.Equal(value2, original) {
+		t.Errorf("Second Get corrupted after target mutation: got %q, want %q", value2, original)
+	}
+}
+
 func TestDiskCache_ConcurrentBatchSet(t *testing.T) {
 	tmpDir, err := os.MkdirTemp("", "pebble_concurrent_batch_test")
 	if err != nil {
