@@ -622,6 +622,11 @@
     setText('proc-gc-pause',   fmtNs(data.gc_pause_ns));
     setText('proc-gc-cpu-frac', fmtPct(data.gc_cpu_frac * 100));
 
+    // Go Heap stats
+    setText('proc-heap-alloc', fmtBytes(data.heap_alloc_bytes));
+    setText('proc-heap-inuse', fmtBytes(data.heap_in_use_bytes));
+    setText('proc-heap-sys',   fmtBytes(data.heap_sys_bytes));
+
     var goroutinesBadge = document.getElementById('process-goroutines-badge');
     if (goroutinesBadge) goroutinesBadge.textContent = fmtNum(data.goroutines) + ' goroutines';
 
@@ -643,8 +648,10 @@
 
     processHistory.push({
       time: new Date(),
-      cpuPercent:   data.cpu_percent,
-      rssBytes:     data.rss_bytes,
+      cpuPercent:    data.cpu_percent,
+      rssBytes:      data.rss_bytes,
+      heapAllocBytes: data.heap_alloc_bytes,
+      heapInUseBytes: data.heap_in_use_bytes,
       diskReadSec:  diskReadSec,
       diskWriteSec: diskWriteSec,
       netRecvSec:   netRecvSec,
@@ -1101,7 +1108,8 @@
     });
   }
 
-  // renderProcessMemChart renders RSS memory as a single-series time-series chart.
+  // renderProcessMemChart renders memory as a 3-series time-series chart:
+  // RSS (OS), Heap Alloc (live objects), Heap In Use (mapped pages).
   function renderProcessMemChart() {
     if (processHistory.length < 2) return;
     if (!processMemChart) {
@@ -1109,10 +1117,12 @@
       if (!processMemChart) return;
     }
 
-    var times = [], rss = [];
+    var times = [], rss = [], heapAlloc = [], heapInUse = [];
     for (var i = 0; i < processHistory.length; i++) {
       times.push(fmtTime(processHistory[i].time));
       rss.push(processHistory[i].rssBytes);
+      heapAlloc.push(processHistory[i].heapAllocBytes);
+      heapInUse.push(processHistory[i].heapInUseBytes);
     }
 
     processMemChart.setOption({
@@ -1125,8 +1135,11 @@
         borderColor: COLORS.border,
         textStyle: { color: COLORS.text, fontSize: 12 },
         formatter: function (params) {
-          return '<b>' + params[0].axisValue + '</b><br/>' +
-            params[0].marker + ' RSS: ' + fmtBytes(params[0].value);
+          var html = '<b>' + params[0].axisValue + '</b>';
+          for (var i = 0; i < params.length; i++) {
+            html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value);
+          }
+          return html;
         },
       },
       legend: {
@@ -1141,7 +1154,7 @@
         axisTick: { show: false },
       },
       yAxis: {
-        type: 'value', name: 'RSS',
+        type: 'value', name: 'bytes',
         nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
         splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
         axisLabel: {
@@ -1155,6 +1168,17 @@
           lineStyle: { color: COLORS.primary, width: 2 },
           itemStyle: { color: COLORS.primary }, symbol: 'none',
           areaStyle: { color: COLORS.primary, opacity: 0.08 },
+        },
+        {
+          name: 'Heap Alloc', type: 'line', data: heapAlloc,
+          lineStyle: { color: COLORS.success, width: 2 },
+          itemStyle: { color: COLORS.success }, symbol: 'none',
+          areaStyle: { color: COLORS.success, opacity: 0.06 },
+        },
+        {
+          name: 'Heap In Use', type: 'line', data: heapInUse,
+          lineStyle: { color: COLORS.warning, width: 1, type: 'dashed' },
+          itemStyle: { color: COLORS.warning }, symbol: 'none',
         },
       ],
     });
@@ -1323,7 +1347,7 @@
   function renderRPCCharts(entries) {
     // entries: [{ts, data: {ts, methods: [...], histogram_buckets: [...]}}]
     // Build per-method time series from history entries
-    var methodData = {}; // method -> { times: [], p50: [], p95: [], p99: [], histograms: [] }
+    var methodData = {}; // method -> { times: [], p50: [], p95: [], p99: [], histograms: [], counts: [], errorCounts: [] }
     var latestCounts = {}; // method -> latest count (for sorting)
 
     for (var i = 0; i < entries.length; i++) {
@@ -1338,7 +1362,7 @@
         var name = m.method;
 
         if (!methodData[name]) {
-          methodData[name] = { times: [], p50: [], p95: [], p99: [], histograms: [] };
+          methodData[name] = { times: [], p50: [], p95: [], p99: [], histograms: [], counts: [], errorCounts: [] };
         }
 
         var md = methodData[name];
@@ -1347,6 +1371,8 @@
         md.p95.push(m.p95_ms);
         md.p99.push(m.p99_ms);
         md.histograms.push(m.histogram || []);
+        md.counts.push(m.count || 0);
+        md.errorCounts.push(m.errors || 0);
         latestCounts[name] = m.count || 0;
       }
     }
@@ -1370,6 +1396,7 @@
     for (var k = 0; k < methodNames.length; k++) {
       var method = methodNames[k];
       var md = methodData[method];
+      renderMethodThroughputChart(method, md);
       renderMethodLineChart(method, md);
       renderMethodHeatChart(method, md);
     }
@@ -1410,6 +1437,11 @@
         var pair = document.createElement('div');
         pair.className = 'rpc-chart-pair';
 
+        var throughputDiv = document.createElement('div');
+        throughputDiv.className = 'rpc-throughput-chart';
+        throughputDiv.id = 'rpc-throughput-' + id;
+        pair.appendChild(throughputDiv);
+
         var lineDiv = document.createElement('div');
         lineDiv.className = 'rpc-line-chart';
         lineDiv.id = 'rpc-line-' + id;
@@ -1433,6 +1465,7 @@
 
   function disposeMethodCharts(id) {
     if (rpcCharts[id]) {
+      if (rpcCharts[id].throughput) rpcCharts[id].throughput.dispose();
       if (rpcCharts[id].line) rpcCharts[id].line.dispose();
       if (rpcCharts[id].heat) rpcCharts[id].heat.dispose();
       delete rpcCharts[id];
@@ -1444,12 +1477,107 @@
     if (!rpcCharts[id]) rpcCharts[id] = {};
 
     if (!rpcCharts[id][type]) {
-      var elId = type === 'line' ? 'rpc-line-' + id : 'rpc-heat-' + id;
+      var elId;
+      if (type === 'throughput') {
+        elId = 'rpc-throughput-' + id;
+      } else if (type === 'line') {
+        elId = 'rpc-line-' + id;
+      } else {
+        elId = 'rpc-heat-' + id;
+      }
       var el = document.getElementById(elId);
       if (!el) return null;
       rpcCharts[id][type] = echarts.init(el, null, { renderer: 'canvas' });
     }
     return rpcCharts[id][type];
+  }
+
+  function renderMethodThroughputChart(method, md) {
+    var chart = getOrCreateRPCChart(method, 'throughput');
+    if (!chart) return;
+
+    var times = [];
+    for (var i = 0; i < md.times.length; i++) {
+      times.push(fmtTime(md.times[i]));
+    }
+
+    // Compute per-second rates from cumulative counters (delta between consecutive samples).
+    // dt is fixed at the poll interval in seconds.
+    var dt = 5; // POLL_INTERVAL / 1000
+    var reqSec = [], errSec = [];
+    for (var i = 0; i < md.counts.length; i++) {
+      if (i === 0) {
+        reqSec.push(null);
+        errSec.push(null);
+      } else {
+        reqSec.push(Math.max(0, md.counts[i] - md.counts[i - 1]) / dt);
+        errSec.push(Math.max(0, md.errorCounts[i] - md.errorCounts[i - 1]) / dt);
+      }
+    }
+
+    chart.setOption({
+      backgroundColor: CHART_DEFAULTS.backgroundColor,
+      textStyle: CHART_DEFAULTS.textStyle,
+      grid: { top: 30, right: 8, bottom: 24, left: 8, containLabel: true },
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: COLORS.surface,
+        borderColor: COLORS.border,
+        textStyle: { color: COLORS.text, fontSize: 12 },
+        formatter: function (params) {
+          var html = '<b>' + params[0].axisValue + '</b>';
+          for (var i = 0; i < params.length; i++) {
+            var v = params[i].value == null ? '—' : params[i].value.toFixed(1) + '/s';
+            html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + v;
+          }
+          return html;
+        },
+      },
+      legend: {
+        show: true,
+        top: 0,
+        right: 8,
+        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
+        itemWidth: 12,
+        itemHeight: 8,
+      },
+      xAxis: {
+        type: 'category',
+        data: times,
+        boundaryGap: false,
+        axisLine: { lineStyle: { color: COLORS.border } },
+        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
+        axisTick: { show: false },
+      },
+      yAxis: {
+        type: 'value',
+        name: 'req/s',
+        min: 0,
+        nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
+        splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
+        axisLabel: { color: COLORS.textMuted, fontSize: 10 },
+      },
+      series: [
+        {
+          name: 'Req/s',
+          type: 'line',
+          data: reqSec,
+          lineStyle: { color: COLORS.primary, width: 1.5 },
+          itemStyle: { color: COLORS.primary },
+          symbol: 'none',
+          connectNulls: false,
+        },
+        {
+          name: 'Errors/s',
+          type: 'line',
+          data: errSec,
+          lineStyle: { color: COLORS.error, width: 1.5, type: 'dashed' },
+          itemStyle: { color: COLORS.error },
+          symbol: 'none',
+          connectNulls: false,
+        },
+      ],
+    });
   }
 
   function renderMethodLineChart(method, md) {
@@ -1680,6 +1808,7 @@
     var ids = Object.keys(rpcCharts);
     for (var i = 0; i < ids.length; i++) {
       var pair = rpcCharts[ids[i]];
+      if (pair.throughput) pair.throughput.resize();
       if (pair.line) pair.line.resize();
       if (pair.heat) pair.heat.resize();
     }
