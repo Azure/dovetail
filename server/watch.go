@@ -113,24 +113,8 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 				}
 			}
 
-			// Convert etcd filters to mvccpb filters
-			var filters []mvccpb.Event_EventType
-			for _, f := range t.CreateRequest.Filters {
-				switch f {
-				case etcdserverpb.WatchCreateRequest_NOPUT:
-					// Filter out PUT events by not adding them
-				case etcdserverpb.WatchCreateRequest_NODELETE:
-					// Filter out DELETE events by not adding them
-				default:
-					// Add both PUT and DELETE for default behavior
-					filters = append(filters, mvccpb.PUT, mvccpb.DELETE)
-				}
-			}
-
-			// If no filters specified, allow all event types
-			if len(t.CreateRequest.Filters) == 0 {
-				filters = []mvccpb.Event_EventType{mvccpb.PUT, mvccpb.DELETE}
-			}
+			// Convert etcd filters to mvccpb filters.
+			filters := parseWatchFilters(t.CreateRequest.Filters)
 
 			startRev := t.CreateRequest.StartRevision
 			if startRev == 0 {
@@ -255,8 +239,9 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 	defer s.unregisterWatchPattern(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
 
 	var (
-		batch  []*mvccpb.Event
-		maxRev int64
+		batch      []*mvccpb.Event
+		maxRev     int64
+		keyLastRev = make(map[string]int64) // per-key highest modRevision delivered to this watcher
 	)
 	flushInterval := watchFlushTickerInterval
 	if s.opts.WatchFlushInterval > 0 {
@@ -367,12 +352,42 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 				continue
 			}
 
-			// Update tracking variables
+			// Detect global out-of-order delivery across all keys.
+			if maxRev > 0 && msg.Kv.ModRevision < maxRev {
+				logger.WarnContext(ctx, "watch stream: out-of-order event detected",
+					"watchID", watchID,
+					"key", string(msg.Kv.Key),
+					"modRev", msg.Kv.ModRevision,
+					"maxDeliveredRev", maxRev,
+					"startRev", watcherInfo.StartRevision(),
+					"lastDeliveredRev", watcherInfo.LastDeliveredRevision(),
+					"eventType", msg.Type,
+					"createRev", msg.Kv.CreateRevision,
+				)
+			}
+
+			// Detect per-key duplicate or stale delivery.
+			keyStr := string(msg.Kv.Key)
+			if prev, seen := keyLastRev[keyStr]; seen && msg.Kv.ModRevision <= prev {
+				logger.WarnContext(ctx, "watch stream: per-key revision regression detected",
+					"watchID", watchID,
+					"key", keyStr,
+					"modRev", msg.Kv.ModRevision,
+					"prevModRevForKey", prev,
+					"maxDeliveredRev", maxRev,
+					"startRev", watcherInfo.StartRevision(),
+					"lastDeliveredRev", watcherInfo.LastDeliveredRevision(),
+					"eventType", msg.Type,
+				)
+			}
+
+			// Update tracking variables.
 			// With sequence-based ordering, events are already deduplicated
-			// by the broadcaster pattern worker, so we don't need revision-based filtering
+			// by the broadcaster pattern worker, so we don't need revision-based filtering.
 			if msg.Kv.ModRevision > maxRev {
 				maxRev = msg.Kv.ModRevision
 			}
+			keyLastRev[keyStr] = msg.Kv.ModRevision // always advance, even on regression
 
 			if logger.IsDebug() {
 				logger.DebugContext(ctx, "Received event", "watchID", watchID, "key", string(msg.Kv.Key), "modRev", msg.Kv.ModRevision, "type", msg.Type, "maxRev", maxRev)
@@ -590,4 +605,31 @@ func (s *Server) eventMatchesWatcher(evt *mvccpb.Event, watcher *WatcherInfo) bo
 	}
 
 	return true
+}
+
+// parseWatchFilters converts etcd WatchCreateRequest filter types to the
+// mvccpb event type allow-list used by eventMatchesWatcher.
+//
+//   - No filters specified → allow PUT and DELETE (all events)
+//   - NOPUT → allow DELETE only
+//   - NODELETE → allow PUT only
+//   - Both NOPUT and NODELETE → allow nothing (empty slice)
+func parseWatchFilters(fs []etcdserverpb.WatchCreateRequest_FilterType) []mvccpb.Event_EventType {
+	putWanted, deleteWanted := true, true
+	for _, f := range fs {
+		switch f {
+		case etcdserverpb.WatchCreateRequest_NOPUT:
+			putWanted = false
+		case etcdserverpb.WatchCreateRequest_NODELETE:
+			deleteWanted = false
+		}
+	}
+	var filters []mvccpb.Event_EventType
+	if putWanted {
+		filters = append(filters, mvccpb.PUT)
+	}
+	if deleteWanted {
+		filters = append(filters, mvccpb.DELETE)
+	}
+	return filters
 }

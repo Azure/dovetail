@@ -3620,15 +3620,61 @@ func TestSendHistoricalEvents_FutureStartRevision(t *testing.T) {
 		t.Fatalf("sendHistoricalEvents() error = %v", err)
 	}
 
-	// The fast-path should set lastDeliveredRevision to SafeRevision (5),
-	// not startRev-1 (99), so the watcher can receive live events immediately.
-	if watcher.LastDeliveredRevision() != 5 {
-		t.Errorf("LastDeliveredRevision() = %d, want 5", watcher.LastDeliveredRevision())
+	// The fast-path clamps lastDeliveredRevision to max(SafeRevision, startRev-1).
+	// SafeRevision=5 < startRev-1=99, so the result is 99 (startRev-1), not 5.
+	// Setting to SafeRevision(5) would allow pollEvents to scan kv_watch_index
+	// from revision 6 — below startRev=100 — and re-deliver stale entries from
+	// prior watches on the same pattern, causing "Cache consistency check failed".
+	if watcher.LastDeliveredRevision() != 99 {
+		t.Errorf("LastDeliveredRevision() = %d, want 99", watcher.LastDeliveredRevision())
 	}
 
 	// The fast-path should return nearly instantly, not block for 30s.
 	if elapsed > time.Second {
 		t.Errorf("sendHistoricalEvents() took %v, expected < 1s", elapsed)
+	}
+}
+
+// TestSendHistoricalEvents_FastPathClampsToStartRevMinus1 verifies that when
+// SafeRevision lags below startRev-1, the fast-path clamps lastDeliveredRevision
+// to startRev-1 rather than the lower SafeRevision. This prevents pollEvents from
+// scanning kv_watch_index below startRev and re-delivering stale events from prior
+// watches on the same pattern.
+func TestSendHistoricalEvents_FastPathClampsToStartRevMinus1(t *testing.T) {
+	t.Parallel()
+
+	// SafeRevision=3 lags behind startRev-1=9. This is the dangerous case that
+	// caused kube-apiserver "Cache consistency check failed": without the clamp,
+	// lastDeliveredRevision would be set to 3, causing pollEvents to scan
+	// kv_watch_index from revision 4 — below startRev=10 — and pick up stale
+	// entries from a prior watch registration on the same pattern.
+	store := &mockBroadcasterStorer{
+		revisionFn:     func() int64 { return 3 },
+		safeRevisionFn: func() int64 { return 3 },
+	}
+
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	err := b.Open(ctx)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer b.Close()
+
+	// startRev=10; startRev-1=9 > SafeRevision=3.
+	watcher := NewWatcherInfo(1, 10, []byte("key"), nil, false, false, nil)
+
+	err = b.sendHistoricalEvents(ctx, watcher)
+	if err != nil {
+		t.Fatalf("sendHistoricalEvents() error = %v", err)
+	}
+
+	// Must be clamped to startRev-1=9, not SafeRevision=3.
+	if watcher.LastDeliveredRevision() != 9 {
+		t.Errorf("LastDeliveredRevision() = %d, want 9 (startRev-1)", watcher.LastDeliveredRevision())
 	}
 }
 
