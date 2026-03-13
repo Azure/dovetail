@@ -7,6 +7,7 @@ import (
 
 	"github.com/Azure/dovetail/backend"
 
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 )
 
@@ -676,5 +677,56 @@ func BenchmarkEventMatchesWatcher_Range(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		s.eventMatchesWatcher(evt, watcher)
+	}
+}
+
+// TestParseWatchFilters verifies that parseWatchFilters correctly converts etcd
+// WatchCreateRequest filter types to the mvccpb event type allow-list.
+func TestParseWatchFilters(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		filters []etcdserverpb.WatchCreateRequest_FilterType
+		want    []mvccpb.Event_EventType
+	}{
+		{
+			name:    "no filters allows PUT and DELETE",
+			filters: nil,
+			want:    []mvccpb.Event_EventType{mvccpb.PUT, mvccpb.DELETE},
+		},
+		{
+			name:    "NOPUT allows DELETE only",
+			filters: []etcdserverpb.WatchCreateRequest_FilterType{etcdserverpb.WatchCreateRequest_NOPUT},
+			want:    []mvccpb.Event_EventType{mvccpb.DELETE},
+		},
+		{
+			name:    "NODELETE allows PUT only",
+			filters: []etcdserverpb.WatchCreateRequest_FilterType{etcdserverpb.WatchCreateRequest_NODELETE},
+			want:    []mvccpb.Event_EventType{mvccpb.PUT},
+		},
+		{
+			name: "NOPUT and NODELETE allows nothing",
+			filters: []etcdserverpb.WatchCreateRequest_FilterType{
+				etcdserverpb.WatchCreateRequest_NOPUT,
+				etcdserverpb.WatchCreateRequest_NODELETE,
+			},
+			want: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := parseWatchFilters(tt.filters)
+			if len(got) != len(tt.want) {
+				t.Fatalf("parseWatchFilters() = %v, want %v", got, tt.want)
+			}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Errorf("parseWatchFilters()[%d] = %v, want %v", i, got[i], tt.want[i])
+				}
+			}
+		})
 	}
 }

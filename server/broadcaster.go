@@ -889,6 +889,12 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) err
 	safeRev := b.store.SafeRevision()
 	lastRev := w.LastDeliveredRevision()
 
+	// Defense-in-depth: never scan kv_watch_index below startRev. This guards
+	// against any future code path corrupting lastDeliveredRevision below startRev-1.
+	if lastRev < w.startRev-1 {
+		lastRev = w.startRev - 1
+	}
+
 	if safeRev <= lastRev {
 		return nil // nothing new
 	}
@@ -1090,11 +1096,17 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 	// leaving the watcher with lastDeliveredRevision = startRev-1 which makes it
 	// deaf to all live events until the database revision catches up.
 	if w.startRev > b.store.Revision() {
-		// Use atomic store directly instead of SetLastDeliveredRevision because
-		// the CAS-based setter only advances and never goes backwards. Here we
-		// need to reset from startRev-1 (the initial value) down to SafeRevision
-		// so the live polling loop starts from the right position.
-		atomic.StoreInt64(&w.lastDeliveredRevision, b.store.SafeRevision())
+		// Clamp to max(SafeRevision, startRev-1). SafeRevision may transiently
+		// lag startRev-1; without this clamp, pollEvents would scan kv_watch_index
+		// below startRev and re-deliver stale entries from prior watches on the
+		// same pattern, causing kube-apiserver "Cache consistency check failed".
+		// SetLastDeliveredRevision is CAS-only-advance, so if lastDeliveredRevision
+		// is already at startRev-1, this is a safe no-op.
+		target := b.store.SafeRevision()
+		if target < w.startRev-1 {
+			target = w.startRev - 1
+		}
+		w.SetLastDeliveredRevision(target)
 		return nil
 	}
 

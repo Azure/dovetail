@@ -1066,11 +1066,17 @@ func (s *Snapshot) countAtRevisionWithOptions(ctx context.Context, revision int6
 }
 
 // buildAtRevisionWithOptionsQuery builds the SQL query for historical range queries.
-// Uses DISTINCT ON to get the latest event per key at or before the revision.
-// For non-KEY sorting, wraps in a subquery to apply the outer ORDER BY.
+// Uses DISTINCT ON to get the latest event per key at or before the revision, then
+// filters to PUT-only events in the outer query so that deleted keys are correctly excluded.
+//
+// The event_type = 0 (PUT) filter MUST be in the outer WHERE, not the inner WHERE.
+// If it were in the inner WHERE, DISTINCT ON would skip any DELETE event and fall back to
+// a prior PUT — making a deleted key appear to still exist at that revision.
 func (s *Snapshot) buildAtRevisionWithOptionsQuery(revision int64, opts *backend.RangeQueryOptions) (string, []interface{}) {
-	// Build WHERE clause for inner DISTINCT ON query
-	innerWhere := "e.key >= $1 AND e.revision <= $2 AND e.event_type = 0"
+	// Build WHERE clause for the inner DISTINCT ON query.
+	// event_type is intentionally NOT filtered here; we need to see DELETEs so that
+	// DISTINCT ON picks the true latest event per key.
+	innerWhere := "e.key >= $1 AND e.revision <= $2"
 	args := []interface{}{opts.StartKey, revision}
 	argNum := 3
 
@@ -1080,7 +1086,7 @@ func (s *Snapshot) buildAtRevisionWithOptionsQuery(revision int64, opts *backend
 		argNum++
 	}
 
-	// Lease expiration filter
+	// Lease expiration filter stays in the inner WHERE for efficiency.
 	innerWhere += " AND (e.lease_id = 0 OR le.expires_at > NOW())"
 
 	// Revision filters
@@ -1115,16 +1121,18 @@ func (s *Snapshot) buildAtRevisionWithOptionsQuery(revision int64, opts *backend
 		args = append(args, opts.Limit+1)
 	}
 
-	// For historical queries, we need DISTINCT ON to get the latest event per key
-	// Then wrap in a subquery to apply the desired sort order
+	// Inner query: DISTINCT ON picks the latest event (any type) per key at or before revision.
+	// Outer query: WHERE event_type = 0 keeps only keys whose latest event is a PUT (i.e. the key exists).
+	// Keys whose latest event is a DELETE are correctly excluded.
 	query := fmt.Sprintf(`
 		SELECT key, event_id FROM (
-			SELECT DISTINCT ON (e.key) e.key, e.event_id, e.create_revision, e.mod_revision, e.version, e.value
+			SELECT DISTINCT ON (e.key) e.key, e.event_id, e.event_type, e.create_revision, e.mod_revision, e.version, e.value
 			FROM kv_events e
 			LEFT JOIN kv_leases le ON e.lease_id = le.lease_id AND e.lease_id != 0
 			WHERE %s
 			ORDER BY e.key, e.revision DESC, e.event_id DESC
 		) subq
+		WHERE event_type = 0
 		ORDER BY %s%s
 	`, innerWhere, outerOrderBy, limitClause)
 
@@ -1132,8 +1140,13 @@ func (s *Snapshot) buildAtRevisionWithOptionsQuery(revision int64, opts *backend
 }
 
 // buildAtRevisionCountQuery builds the count query for historical queries.
+// Like buildAtRevisionWithOptionsQuery, the event_type = 0 (PUT) filter MUST be in the
+// outer WHERE, not the inner WHERE. Placing it inside would cause DISTINCT ON to skip
+// DELETE events and fall back to a prior stale PUT, overcounting keys that have been deleted.
 func (s *Snapshot) buildAtRevisionCountQuery(revision int64, opts *backend.RangeQueryOptions) (string, []interface{}) {
-	innerWhere := "e.key >= $1 AND e.revision <= $2 AND e.event_type = 0"
+	// event_type is intentionally NOT filtered here; we need to see DELETEs so that
+	// DISTINCT ON picks the true latest event per key.
+	innerWhere := "e.key >= $1 AND e.revision <= $2"
 	args := []interface{}{opts.StartKey, revision}
 	argNum := 3
 
@@ -1143,7 +1156,7 @@ func (s *Snapshot) buildAtRevisionCountQuery(revision int64, opts *backend.Range
 		argNum++
 	}
 
-	// Lease expiration filter
+	// Lease expiration filter stays in the inner WHERE for efficiency.
 	innerWhere += " AND (e.lease_id = 0 OR le.expires_at > NOW())"
 
 	// Revision filters
@@ -1167,14 +1180,18 @@ func (s *Snapshot) buildAtRevisionCountQuery(revision int64, opts *backend.Range
 		args = append(args, opts.MaxCreateRevision)
 	}
 
+	// Inner query: DISTINCT ON picks the latest event (any type) per key at or before revision.
+	// Outer query: WHERE event_type = 0 counts only keys whose latest event is a PUT (i.e. the key exists).
+	// Keys whose latest event is a DELETE are correctly excluded from the count.
 	query := fmt.Sprintf(`
 		SELECT COUNT(*) FROM (
-			SELECT DISTINCT ON (e.key) e.key
+			SELECT DISTINCT ON (e.key) e.key, e.event_type
 			FROM kv_events e
 			LEFT JOIN kv_leases le ON e.lease_id = le.lease_id AND e.lease_id != 0
 			WHERE %s
 			ORDER BY e.key, e.revision DESC, e.event_id DESC
 		) subq
+		WHERE event_type = 0
 	`, innerWhere)
 
 	return query, args
