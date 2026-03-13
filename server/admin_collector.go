@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shirou/gopsutil/v4/process"
 
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/adminstore"
@@ -43,6 +44,9 @@ type AdminCollector struct {
 	server   *Server
 	recorder *MetricsRecorder
 
+	// proc is a gopsutil handle for RSS/CPU/disk stats; nil = graceful no-op.
+	proc *process.Process
+
 	wg   sync.WaitGroup
 	done chan struct{}
 }
@@ -53,6 +57,7 @@ func NewAdminCollector(store *adminstore.Store, server *Server, recorder *Metric
 		store:    store,
 		server:   server,
 		recorder: recorder,
+		proc:     initProcHandle(),
 		done:     make(chan struct{}),
 	}
 }
@@ -102,6 +107,7 @@ func (c *AdminCollector) collectMetrics(ctx context.Context) {
 	c.collectCacheStats()
 	c.collectRevisionStats(ctx)
 	c.collectKeyLookupBatcherStats()
+	c.collectProcessStats()
 }
 
 // ---------- RPC metrics ----------

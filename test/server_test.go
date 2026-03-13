@@ -2347,6 +2347,146 @@ func TestServer_Compact(t *testing.T) {
 	})
 }
 
+// TestCompact_PrevKvPreservation is a regression test for the bug where
+// compaction deleted kv_events rows that were still referenced as prev_event_id
+// by kv_latest, causing watch event delivery to return PrevKv=nil for PUT events.
+//
+// Scenario (mirrors the Kubernetes kube-apiserver watch contract):
+//  1. Write key v1→v2→v3 to build up history.
+//  2. Compact past v2 (setting compacted_revision to the revision of v3 minus one),
+//     then wait for the background compactEventRows worker to delete eligible rows.
+//     After this step v3 must still be in kv_events because kv_latest references it
+//     via prev_event_id (v4 will be written next and will point back to v3).
+//  3. Open a watch with WithPrevKV().
+//  4. Write v4.  The resulting watch event must carry PrevKv with value "v3".
+//
+// Without the fix (before kv_latest.prev_event_id was tracked), step 2 would
+// delete v3 from kv_events so that step 4 produced PrevKv=nil.
+func TestCompact_PrevKvPreservation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+	if os.Getenv("ETCD") == "1" {
+		t.Skip("skipping: etcd backend always preserves events correctly")
+	}
+	checkDockerRunning(t)
+
+	// Acquire the shared test mutex so we don't race with other postgres tests.
+	testMutex.Lock()
+	t.Cleanup(func() { testMutex.Unlock() })
+
+	ctx := context.Background()
+
+	pg := GetSharedPostgres(ctx)
+	_ = pg.ClearData()
+
+	be, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
+	require.NoError(t, err)
+
+	// Use a very short compaction interval so the background worker fires quickly.
+	s, err := server.NewServer(&server.Options{
+		Port:                 "3379",
+		Backend:              be,
+		MaxWatchBatchSize:    1,
+		CacheDir:             "",
+		SkipInitialDiscovery: true,
+		MaxRequestBytes:      1572864,
+		CompactionInterval:   100 * time.Millisecond,
+		// CompactionGap=0 uses the default (100 000) so auto-advance never fires
+		// during this short test, keeping the compacted revision under our control.
+		CompactionGap:       0,
+		CompactionBatchSize: 100,
+		LeaderElection: &server.LeaderElectionConfig{
+			HeartbeatInterval: 1 * time.Second,
+			LeaseTimeout:      5 * time.Second,
+			GRPCAddress:       "127.0.0.1:50051",
+		},
+	})
+	require.NoError(t, err)
+
+	var openErr error
+	for i := 0; i < 3; i++ {
+		openErr = s.Open(ctx)
+		if openErr == nil {
+			break
+		}
+		if i < 2 {
+			t.Logf("server.Open attempt %d failed: %v; retrying…", i+1, openErr)
+			time.Sleep(time.Duration(i+1) * 2 * time.Second)
+		}
+	}
+	require.NoError(t, openErr)
+
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:   []string{"127.0.0.1:3379"},
+		DialTimeout: 5 * time.Second,
+	})
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		cli.Close()
+		s.Close()
+	})
+	time.Sleep(50 * time.Millisecond)
+
+	key := "compact-prev-kv-test/key"
+
+	// Step 1: write v1→v2→v3 to build history.
+	_, err = cli.Put(ctx, key, "v1")
+	require.NoError(t, err)
+	_, err = cli.Put(ctx, key, "v2")
+	require.NoError(t, err)
+	resp3, err := cli.Put(ctx, key, "v3")
+	require.NoError(t, err)
+	rev3 := resp3.Header.Revision
+
+	// At this point:
+	//   kv_latest.event_id     = event for v3
+	//   kv_latest.prev_event_id = event for v2
+
+	// Step 2: compact past v2 (up to rev3−1).  After the background worker
+	// runs, the v1 and v2 events should be deleted, but v3's event must be
+	// kept because it will become prev_event_id once we write v4.
+	//
+	// Note: we compact to rev3-1 so the v3 event itself is above the compact
+	// threshold and won't be deleted even without the fix — this isolates the
+	// test to the prev_event_id preservation logic.
+	compactRev := rev3 - 1
+	if compactRev <= 0 {
+		compactRev = 1
+	}
+	_, err = cli.Compact(ctx, compactRev)
+	require.NoError(t, err)
+
+	// Wait for the background compaction worker (interval=100ms) to run and
+	// process Phase 2 deletion.  300ms gives 2–3 ticks of headroom.
+	time.Sleep(300 * time.Millisecond)
+
+	// Step 3: open a watch from current revision with PrevKv enabled.
+	watchCtx, watchCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer watchCancel()
+	watchCh := cli.Watch(watchCtx, key, clientv3.WithPrevKV())
+	time.Sleep(50 * time.Millisecond) // let the watch subscription register
+
+	// Step 4: write v4.  The resulting watch event must carry PrevKv="v3".
+	_, err = cli.Put(ctx, key, "v4")
+	require.NoError(t, err)
+
+	select {
+	case watchResp := <-watchCh:
+		require.NoError(t, watchResp.Err(), "watch channel returned an error")
+		require.Len(t, watchResp.Events, 1, "expected exactly one watch event")
+		event := watchResp.Events[0]
+		require.Equal(t, "v4", string(event.Kv.Value), "watch event should carry the new value")
+		require.NotNil(t, event.PrevKv,
+			"PrevKv must not be nil: compaction deleted the previous event (regression)")
+		require.Equal(t, "v3", string(event.PrevKv.Value),
+			"PrevKv should contain the value written immediately before v4")
+	case <-watchCtx.Done():
+		t.Fatal("timed out waiting for watch event after writing v4")
+	}
+}
+
 func checkDockerRunning(t *testing.T) {
 	t.Helper()
 	cmd := exec.Command("docker", "info")

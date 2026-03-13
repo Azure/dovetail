@@ -244,6 +244,11 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS version BIGINT`)
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS event_type SMALLINT DEFAULT 0`)
 
+	// Migration: Add prev_event_id to kv_latest so the compaction query can avoid
+	// deleting kv_events rows still referenced as the previous version of a live key.
+	// DEFAULT 0 means "no predecessor" — the same sentinel used in kv_events.
+	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS prev_event_id BIGINT DEFAULT 0`)
+
 	// Backfill migration: populate new columns from kv_events for existing data.
 	// Only updates rows where mod_revision IS NULL (not yet backfilled).
 	_, _ = pool.Exec(ddlCtx, `
@@ -256,6 +261,19 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 		FROM kv_events e
 		WHERE l.event_id = e.event_id
 		  AND l.mod_revision IS NULL
+	`)
+
+	// Backfill migration: populate prev_event_id from kv_events for existing rows.
+	// Only updates rows where kv_events has a non-zero prev_event_id (i.e. the key
+	// had a predecessor at the time of the last write). First-version keys have
+	// prev_event_id = 0 in kv_events, so the condition avoids unnecessary writes.
+	_, _ = pool.Exec(ddlCtx, `
+		UPDATE kv_latest l
+		SET prev_event_id = e.prev_event_id
+		FROM kv_events e
+		WHERE l.event_id = e.event_id
+		  AND l.prev_event_id = 0
+		  AND e.prev_event_id > 0
 	`)
 	logger.Debug("Schema: created kv_latest", "duration", time.Since(start))
 
@@ -289,6 +307,16 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to create kv_latest_version_idx: %w", err)
+	}
+
+	// Partial index for the compaction anti-join: find keys whose predecessor event
+	// must be preserved. The WHERE clause excludes first-version keys (prev_event_id=0)
+	// keeping the index small — only keys that have been updated at least once are indexed.
+	_, err = pool.Exec(ddlCtx, `
+		CREATE INDEX IF NOT EXISTS kv_latest_prev_event_id_idx ON kv_latest (prev_event_id) WHERE prev_event_id > 0
+	`)
+	if err != nil {
+		return fmt.Errorf("failed to create kv_latest_prev_event_id_idx: %w", err)
 	}
 
 	// Tune autovacuum for kv_latest: constant UPSERTs + tombstone DELETEs during compaction
