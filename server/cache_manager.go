@@ -193,6 +193,20 @@ func (cm *CacheManager) Stats() bitcache.Stats {
 	return cm.cache.Stats()
 }
 
+// MemStats returns in-memory layer statistics (hits, misses, evictions, flush
+// counters, etc.). Returns zero-value stats if the cache is not open or the
+// underlying layer is not a MemCache.
+func (cm *CacheManager) MemStats() bitcache.MemStats {
+	if cm.cache == nil {
+		return bitcache.MemStats{}
+	}
+	mc, ok := cm.cache.(*bitcache.MemCache[[]byte])
+	if !ok {
+		return bitcache.MemStats{}
+	}
+	return mc.MemStats()
+}
+
 // BatchSet stores multiple values in the cache in a single batch operation.
 func (cm *CacheManager) BatchSet(entries []struct {
 	Key   int64

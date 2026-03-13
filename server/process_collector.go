@@ -24,6 +24,7 @@ type ProcessSnapshot struct {
 	// Memory
 	RSSB       uint64 `json:"rss_bytes"`
 	HeapAllocB uint64 `json:"heap_alloc_bytes"`
+	HeapInUseB uint64 `json:"heap_in_use_bytes"`
 	HeapSysB   uint64 `json:"heap_sys_bytes"`
 
 	// Goroutines
@@ -52,6 +53,7 @@ func (c *AdminCollector) collectProcessStats() {
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	snap.HeapAllocB = mem.HeapAlloc
+	snap.HeapInUseB = mem.HeapInuse
 	snap.HeapSysB = mem.HeapSys
 	snap.Goroutines = runtime.NumGoroutine()
 	snap.NumGC = mem.NumGC

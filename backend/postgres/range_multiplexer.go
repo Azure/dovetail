@@ -56,6 +56,15 @@ type RangeResponse struct {
 	Error   error
 }
 
+// RangeMultiplexerStats holds performance counters for the RangeQueryMultiplexer.
+type RangeMultiplexerStats struct {
+	BatchesExecuted  int64 // Total batches executed across all workers
+	QueriesProcessed int64 // Total range queries processed
+	TotalQueryNs     int64 // Cumulative query execution time in nanoseconds
+	Errors           int64 // Query execution errors
+	Reconnects       int64 // Worker reconnections after connection loss
+}
+
 // RangeQueryMultiplexer multiplexes multiple range queries over a small number of
 // dedicated long-lived connections, reducing connection acquisition overhead and
 // improving statement cache hit rates.
@@ -70,6 +79,13 @@ type RangeQueryMultiplexer struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+
+	// Stats counters — accessed atomically
+	batchesExecuted  atomic.Int64
+	queriesProcessed atomic.Int64
+	totalQueryNs     atomic.Int64
+	errors           atomic.Int64
+	reconnects       atomic.Int64
 }
 
 // rangeWorker is a single worker that owns a dedicated connection and processes
@@ -174,6 +190,17 @@ func (m *RangeQueryMultiplexer) Close() {
 	m.wg.Wait()
 }
 
+// Stats returns a snapshot of performance counters for the RangeQueryMultiplexer.
+func (m *RangeQueryMultiplexer) Stats() RangeMultiplexerStats {
+	return RangeMultiplexerStats{
+		BatchesExecuted:  m.batchesExecuted.Load(),
+		QueriesProcessed: m.queriesProcessed.Load(),
+		TotalQueryNs:     m.totalQueryNs.Load(),
+		Errors:           m.errors.Load(),
+		Reconnects:       m.reconnects.Load(),
+	}
+}
+
 // run is the main loop for a rangeWorker.
 func (w *rangeWorker) run() {
 	defer w.multiplexer.wg.Done()
@@ -271,6 +298,11 @@ func (w *rangeWorker) executeBatch() {
 		return
 	}
 
+	m := w.multiplexer
+	m.batchesExecuted.Add(1)
+	m.queriesProcessed.Add(int64(len(activeRequests)))
+	start := time.Now()
+
 	// Build pgx.Batch with dynamic SQL for each request
 	batch := &pgx.Batch{}
 	for _, req := range activeRequests {
@@ -313,6 +345,7 @@ func (w *rangeWorker) executeBatch() {
 				if isConnectionError(err) {
 					needsReconnect = true
 				}
+				m.errors.Add(1)
 				req.ResultCh <- RangeResponse{Error: err}
 				continue
 			}
@@ -324,6 +357,7 @@ func (w *rangeWorker) executeBatch() {
 					if isConnectionError(err) {
 						needsReconnect = true
 					}
+					m.errors.Add(1)
 					req.ResultCh <- RangeResponse{Error: err}
 					continue
 				}
@@ -338,6 +372,7 @@ func (w *rangeWorker) executeBatch() {
 				if isConnectionError(err) {
 					needsReconnect = true
 				}
+				m.errors.Add(1)
 				req.ResultCh <- RangeResponse{Error: err}
 				continue
 			}
@@ -347,6 +382,9 @@ func (w *rangeWorker) executeBatch() {
 
 			if err != nil && isConnectionError(err) {
 				needsReconnect = true
+			}
+			if err != nil {
+				m.errors.Add(1)
 			}
 
 			// Determine hasMore and trim results
@@ -371,6 +409,8 @@ func (w *rangeWorker) executeBatch() {
 			needsReconnect = true
 		}
 	}
+
+	m.totalQueryNs.Add(time.Since(start).Nanoseconds())
 
 	// Reconnect if we detected connection errors, so next batch can succeed
 	if needsReconnect {
@@ -563,5 +603,6 @@ func (w *rangeWorker) reconnect() bool {
 		return false
 	}
 	w.conn = conn
+	w.multiplexer.reconnects.Add(1)
 	return true
 }

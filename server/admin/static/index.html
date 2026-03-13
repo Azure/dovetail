@@ -48,6 +48,12 @@
           <div class="stat"><div class="stat-value warning" id="proc-gc-pause">—</div><div class="stat-label">Last Pause</div></div>
           <div class="stat"><div class="stat-value" id="proc-gc-cpu-frac">—</div><div class="stat-label">GC CPU %</div></div>
         </div>
+        <div class="stat-group-label">Go Heap</div>
+        <div class="stat-grid">
+          <div class="stat"><div class="stat-value" id="proc-heap-alloc">—</div><div class="stat-label">Allocated</div></div>
+          <div class="stat"><div class="stat-value" id="proc-heap-inuse">—</div><div class="stat-label">In Use</div></div>
+          <div class="stat"><div class="stat-value" id="proc-heap-sys">—</div><div class="stat-label">Sys</div></div>
+        </div>
       </div>
 
       <!-- Revision card -->
@@ -169,9 +175,9 @@
       <!-- RPC Per-Method Charts card -->
       <div class="card" id="rpc-charts-card">
         <div class="card-header">
-          <span class="card-title">RPC Latency Charts</span>
+          <span class="card-title">RPC Performance Charts</span>
         </div>
-        <div class="card-subtitle">Per-method latency time series (p50/p95/p99) and latency distribution heatmaps.</div>
+        <div class="card-subtitle">Per-method throughput (req/s, errors/s), latency time series (p50/p95/p99), and latency distribution heatmap.</div>
         <div id="rpc-charts"></div>
       </div>
 
@@ -182,22 +188,96 @@
   <section class="section tab-panel hidden" id="tab-infrastructure">
     <div class="section-grid section-grid-1">
 
-      <!-- Write Pipeline card -->
-      <div class="card" id="throughput-card">
-        <div class="card-header">
-          <span class="card-title">Write Pipeline</span>
-        </div>
-        <div class="card-subtitle">Write throughput and batching efficiency. High contention indicates hot-key pressure.</div>
-        <div class="stat-grid" id="cmdq-stats">
-          <div class="stat"><div class="stat-value primary" id="cmdq-writes-sec">—</div><div class="stat-label">Writes/sec</div></div>
-          <div class="stat"><div class="stat-value" id="cmdq-avg-batch">—</div><div class="stat-label">Avg Batch</div></div>
-          <div class="stat"><div class="stat-value" id="cmdq-avg-latency">—</div><div class="stat-label">Avg Latency</div></div>
-          <div class="stat"><div class="stat-value warning" id="cmdq-contention">—</div><div class="stat-label">Contention</div></div>
-        </div>
-        <div class="chart-container" id="cmdq-chart"></div>
-      </div>
+      <!-- Write + Read Pipeline side-by-side -->
+      <div class="section-grid section-grid-2">
 
-      <!-- Connection pool card -->
+        <!-- Write Pipeline card -->
+        <div class="card" id="throughput-card">
+          <div class="card-header">
+            <span class="card-title">Write Pipeline</span>
+          </div>
+          <div class="card-subtitle">Write throughput and batching efficiency. High contention indicates hot-key pressure.</div>
+          <div class="stat-grid" id="cmdq-stats">
+            <div class="stat"><div class="stat-value primary" id="cmdq-writes-sec">—</div><div class="stat-label">Writes/sec</div></div>
+            <div class="stat"><div class="stat-value" id="cmdq-avg-batch">—</div><div class="stat-label">Avg Batch</div></div>
+            <div class="stat"><div class="stat-value" id="cmdq-avg-latency">—</div><div class="stat-label">Avg Latency</div></div>
+            <div class="stat"><div class="stat-value warning" id="cmdq-contention">—</div><div class="stat-label">Contention</div></div>
+          </div>
+          <div class="chart-container" id="cmdq-chart"></div>
+        </div>
+
+        <!-- Read Pipeline card -->
+        <div class="card" id="readpipeline-card">
+          <div class="card-header">
+            <span class="card-title">Read Pipeline</span>
+          </div>
+          <div class="card-subtitle">Batching efficiency across key lookups, range reads, and the range query multiplexer. Low avg-batch or high errors indicate read pressure.</div>
+          <div class="chart-container" id="readpipeline-chart"></div>
+          <table class="rev-table">
+            <thead>
+              <tr><th class="rev-section" colspan="6">Key Lookups</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="rev-label">Batches/sec</td>
+                <td class="rev-value primary" id="rp-klb-batches-sec">—</td>
+                <td class="rev-label">Avg Batch</td>
+                <td class="rev-value" id="rp-klb-avg-batch">—</td>
+                <td class="rev-label">Avg Latency</td>
+                <td class="rev-value" id="rp-klb-avg-latency">—</td>
+              </tr>
+              <tr>
+                <td class="rev-label">Errors</td>
+                <td class="rev-value error" id="rp-klb-errors">—</td>
+                <td class="rev-label"></td><td class="rev-value"></td>
+                <td class="rev-label"></td><td class="rev-value"></td>
+              </tr>
+            </tbody>
+            <thead>
+              <tr><th class="rev-section" colspan="6">Range Reads</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="rev-label">Batches/sec</td>
+                <td class="rev-value primary" id="rp-rb-batches-sec">—</td>
+                <td class="rev-label">Avg Batch</td>
+                <td class="rev-value" id="rp-rb-avg-batch">—</td>
+                <td class="rev-label">Avg Latency</td>
+                <td class="rev-value" id="rp-rb-avg-latency">—</td>
+              </tr>
+              <tr>
+                <td class="rev-label">Errors</td>
+                <td class="rev-value error" id="rp-rb-errors">—</td>
+                <td class="rev-label"></td><td class="rev-value"></td>
+                <td class="rev-label"></td><td class="rev-value"></td>
+              </tr>
+            </tbody>
+            <thead>
+              <tr><th class="rev-section" colspan="6">Multiplexer</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="rev-label">Batches/sec</td>
+                <td class="rev-value primary" id="rp-rm-batches-sec">—</td>
+                <td class="rev-label">Avg Batch</td>
+                <td class="rev-value" id="rp-rm-avg-batch">—</td>
+                <td class="rev-label">Avg Latency</td>
+                <td class="rev-value" id="rp-rm-avg-latency">—</td>
+              </tr>
+              <tr>
+                <td class="rev-label">Errors</td>
+                <td class="rev-value error" id="rp-rm-errors">—</td>
+                <td class="rev-label">Reconnects</td>
+                <td class="rev-value warning" id="rp-rm-reconnects">—</td>
+                <td class="rev-label"></td><td class="rev-value"></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+      </div><!-- end pipeline row -->
+
+      <!-- Connection Pools card (full-width) -->
       <div class="card" id="pool-card">
         <div class="card-header">
           <span class="card-title">Connection Pools</span>
@@ -210,75 +290,6 @@
           <div class="stat"><div class="stat-value warning" id="pool-read-acquired">—</div><div class="stat-label">Read Busy</div></div>
         </div>
         <div class="chart-container" id="pool-chart"></div>
-      </div>
-
-      <!-- Read Pipeline card -->
-      <div class="card" id="readpipeline-card">
-        <div class="card-header">
-          <span class="card-title">Read Pipeline</span>
-        </div>
-        <div class="card-subtitle">Batching efficiency across key lookups, range reads, and the range query multiplexer. Low avg-batch or high errors indicate read pressure.</div>
-        <table class="rev-table">
-          <thead>
-            <tr><th class="rev-section" colspan="6">Key Lookups</th></tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td class="rev-label">Batches/sec</td>
-              <td class="rev-value primary" id="rp-klb-batches-sec">—</td>
-              <td class="rev-label">Avg Batch</td>
-              <td class="rev-value" id="rp-klb-avg-batch">—</td>
-              <td class="rev-label">Avg Latency</td>
-              <td class="rev-value" id="rp-klb-avg-latency">—</td>
-            </tr>
-            <tr>
-              <td class="rev-label">Errors</td>
-              <td class="rev-value error" id="rp-klb-errors">—</td>
-              <td class="rev-label"></td><td class="rev-value"></td>
-              <td class="rev-label"></td><td class="rev-value"></td>
-            </tr>
-          </tbody>
-          <thead>
-            <tr><th class="rev-section" colspan="6">Range Reads</th></tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td class="rev-label">Batches/sec</td>
-              <td class="rev-value primary" id="rp-rb-batches-sec">—</td>
-              <td class="rev-label">Avg Batch</td>
-              <td class="rev-value" id="rp-rb-avg-batch">—</td>
-              <td class="rev-label">Avg Latency</td>
-              <td class="rev-value" id="rp-rb-avg-latency">—</td>
-            </tr>
-            <tr>
-              <td class="rev-label">Errors</td>
-              <td class="rev-value error" id="rp-rb-errors">—</td>
-              <td class="rev-label"></td><td class="rev-value"></td>
-              <td class="rev-label"></td><td class="rev-value"></td>
-            </tr>
-          </tbody>
-          <thead>
-            <tr><th class="rev-section" colspan="6">Multiplexer</th></tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td class="rev-label">Batches/sec</td>
-              <td class="rev-value primary" id="rp-rm-batches-sec">—</td>
-              <td class="rev-label">Avg Batch</td>
-              <td class="rev-value" id="rp-rm-avg-batch">—</td>
-              <td class="rev-label">Avg Latency</td>
-              <td class="rev-value" id="rp-rm-avg-latency">—</td>
-            </tr>
-            <tr>
-              <td class="rev-label">Errors</td>
-              <td class="rev-value error" id="rp-rm-errors">—</td>
-              <td class="rev-label">Reconnects</td>
-              <td class="rev-value warning" id="rp-rm-reconnects">—</td>
-              <td class="rev-label"></td><td class="rev-value"></td>
-            </tr>
-          </tbody>
-        </table>
-        <div class="chart-container" id="readpipeline-chart"></div>
       </div>
 
     </div>

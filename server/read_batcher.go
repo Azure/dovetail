@@ -66,6 +66,14 @@ type QueuedRangeQuery struct {
 	ResultCh chan RangeResult
 }
 
+// ReadBatcherStats holds performance counters for the ReadBatcher.
+type ReadBatcherStats struct {
+	BatchesExecuted  int64 // Total batches executed across all workers
+	QueriesProcessed int64 // Total range queries submitted to batch execution
+	TotalQueryNs     int64 // Cumulative query execution time in nanoseconds
+	Errors           int64 // Batch execution errors
+}
+
 // ReadBatcher batches multiple Range queries together for efficient execution.
 // It follows the same pattern as CommandQueue for write batching.
 type ReadBatcher struct {
@@ -80,6 +88,12 @@ type ReadBatcher struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+
+	// Stats counters — accessed atomically
+	batchesExecuted  atomic.Int64
+	queriesProcessed atomic.Int64
+	totalQueryNs     atomic.Int64
+	errors           atomic.Int64
 }
 
 // ReadBatchWorker represents one independent worker with its own batch
@@ -158,6 +172,16 @@ func (rb *ReadBatcher) Close() {
 // instead of acquiring connections from the pool for each batch.
 func (rb *ReadBatcher) SetMultiplexer(m *postgres.RangeQueryMultiplexer) {
 	rb.multiplexer = m
+}
+
+// Stats returns a snapshot of performance counters for the ReadBatcher.
+func (rb *ReadBatcher) Stats() ReadBatcherStats {
+	return ReadBatcherStats{
+		BatchesExecuted:  rb.batchesExecuted.Load(),
+		QueriesProcessed: rb.queriesProcessed.Load(),
+		TotalQueryNs:     rb.totalQueryNs.Load(),
+		Errors:           rb.errors.Load(),
+	}
 }
 
 // Submit queues a Range query for batched execution and waits for the result.
@@ -273,15 +297,21 @@ func (w *ReadBatchWorker) executeBatch() {
 		return
 	}
 
+	start := time.Now()
+	w.batcher.batchesExecuted.Add(1)
+	w.batcher.queriesProcessed.Add(int64(len(batchToExecute)))
+
 	// Use multiplexer if available - routes queries through dedicated connections
 	// with better connection pooling and statement cache hit rates
 	if w.batcher.multiplexer != nil {
 		w.executeBatchViaMultiplexer(batchToExecute)
+		w.batcher.totalQueryNs.Add(time.Since(start).Nanoseconds())
 		return
 	}
 
 	// Fallback: acquire connection from pool for this batch
 	w.executeBatchDirect(batchToExecute)
+	w.batcher.totalQueryNs.Add(time.Since(start).Nanoseconds())
 }
 
 // executeBatchViaMultiplexer routes queries through the multiplexer's dedicated connections.
@@ -352,6 +382,7 @@ func (w *ReadBatchWorker) executeBatchDirect(batchToExecute []*QueuedRangeQuery)
 	// Get ONE connection for the entire batch
 	conn, err := w.batcher.readPool.Acquire(w.ctx)
 	if err != nil {
+		w.batcher.errors.Add(1)
 		// Send error to all callers
 		for _, q := range batchToExecute {
 			q.ResultCh <- RangeResult{Error: err}
@@ -407,6 +438,7 @@ func (w *ReadBatchWorker) executeBatchDirect(batchToExecute []*QueuedRangeQuery)
 	for _, q := range batchToExecute {
 		rows, err := results.Query()
 		if err != nil {
+			w.batcher.errors.Add(1)
 			q.ResultCh <- RangeResult{Error: err}
 			continue
 		}

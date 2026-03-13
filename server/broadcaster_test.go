@@ -4090,6 +4090,17 @@ func TestDefaultBroadcaster_WatcherHealthStats(t *testing.T) {
 	assert.Equal(t, int64(7), s1Updated.EventsDelivered)
 	assert.Greater(t, s1Updated.LastDrainAgo, time.Duration(0), "LastDrainAgo should be positive after RecordDrain")
 	assert.Equal(t, 15*time.Millisecond, s1Updated.LastSendDuration)
+
+	// Verify SetClientAddr is reflected in subsequent health stats.
+	w1.SetClientAddr("192.0.2.42:55001")
+	snaps = b.WatcherHealthStats()
+	for _, s := range snaps {
+		if s.WatchID == id1 {
+			assert.Equal(t, "192.0.2.42:55001", s.ClientAddr)
+		} else {
+			assert.Empty(t, s.ClientAddr, "ClientAddr should be empty for watchers that never had it set")
+		}
+	}
 }
 
 // TestDefaultBroadcaster_ChannelFullEscalation verifies that sendPeriodicProgress

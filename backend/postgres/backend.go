@@ -711,6 +711,15 @@ func (b *Backend) GetRangeMultiplexer() *RangeQueryMultiplexer {
 	return b.rangeMultiplexer
 }
 
+// RangeMultiplexerStats returns a snapshot of performance counters for the range
+// query multiplexer. Returns zero-value stats if the multiplexer is not initialized.
+func (b *Backend) RangeMultiplexerStats() RangeMultiplexerStats {
+	if b.rangeMultiplexer == nil {
+		return RangeMultiplexerStats{}
+	}
+	return b.rangeMultiplexer.Stats()
+}
+
 // KeyLookupBatcherStats returns a snapshot of performance counters for the key
 // lookup batcher. Returns zero-value stats if the batcher is not initialized.
 func (b *Backend) KeyLookupBatcherStats() KeyLookupBatcherStats {

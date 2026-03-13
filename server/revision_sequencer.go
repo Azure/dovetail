@@ -425,6 +425,46 @@ func (s *RevisionSequencer) SafeRevision() int64 {
 	return s.GetVisibleRevision()
 }
 
+// SequencerSnapshot holds a point-in-time view of the sequencer's key counters.
+type SequencerSnapshot struct {
+	VisibleRevision    int64 // Watermark: all revisions at or below this are committed
+	NextRevision       int64 // Next revision that will be allocated
+	UpperBound         int64 // Current PostgreSQL sequence upper bound
+	AllocationHeadroom int64 // upperBound - nextRevision (available before next bump)
+	InFlightEstimate   int64 // Number of allocated-but-not-yet-committed revisions (len of pending heap)
+	WatermarkGap       int64 // nextRevision - visibleRevision (total outstanding gap)
+}
+
+// Snapshot returns a consistent point-in-time view of the sequencer state.
+// All fields are read atomically; the pendingHeap size is read under the heap lock.
+func (s *RevisionSequencer) Snapshot() SequencerSnapshot {
+	next := s.nextRevision.Load()
+	upper := s.upperBound.Load()
+	visible := s.visibleRevision.Load()
+
+	s.mu.Lock()
+	inFlight := int64(len(s.pendingHeap))
+	s.mu.Unlock()
+
+	headroom := upper - next
+	if headroom < 0 {
+		headroom = 0
+	}
+	gap := next - visible
+	if gap < 0 {
+		gap = 0
+	}
+
+	return SequencerSnapshot{
+		VisibleRevision:    visible,
+		NextRevision:       next,
+		UpperBound:         upper,
+		AllocationHeadroom: headroom,
+		InFlightEstimate:   inFlight,
+		WatermarkGap:       gap,
+	}
+}
+
 // Subscribe creates a new channel that receives watermark updates.
 // The returned channel is buffered (size 1) for non-blocking sends.
 // Callers must call Unsubscribe when done to prevent leaks.
