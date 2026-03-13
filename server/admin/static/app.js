@@ -46,6 +46,12 @@
   var cmdqChart = null;
   var poolChart = null;
   var keyspaceChart = null;
+  var watchDeliveryChart = null;
+  var readPipelineChart = null;
+  var processCpuChart  = null;
+  var processMemChart  = null;
+  var processNetChart  = null;
+  var processDiskChart = null;
 
   // RPC per-method charts: Map<method, { line: ECharts, heat: ECharts }>
   var rpcCharts = {};
@@ -53,9 +59,15 @@
   // History arrays for time-series charts
   var cmdqHistory = [];
   var poolHistory = [];
+  var watchDeliveryHistory = [];
+  var readPipelineHistory = [];
+  var processHistory = [];
 
-  // Previous snapshot for delta calculations
+  // Previous snapshots for delta calculations (cumulative counters)
   var prevCmdq = null;
+  var prevWatch = null;
+  var prevReadPipeline = null;
+  var prevProcess = null;
 
   // ---------------------------------------------------------------------------
   // Formatting helpers
@@ -90,6 +102,19 @@
     return (ms / 1000).toFixed(2) + 's';
   }
 
+  function fmtNs(ns) {
+    if (ns == null || isNaN(ns) || ns === 0) return '—';
+    if (ns < 1000) return ns.toFixed(0) + 'ns';
+    if (ns < 1e6) return (ns / 1000).toFixed(1) + 'µs';
+    if (ns < 1e9) return (ns / 1e6).toFixed(1) + 'ms';
+    return (ns / 1e9).toFixed(2) + 's';
+  }
+
+  function fmtPct(f) {
+    if (f == null || isNaN(f)) return '—';
+    return f.toFixed(1) + '%';
+  }
+
   function fmtTime(ts) {
     var d = new Date(ts);
     return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -115,79 +140,210 @@
     setText('rev-current', fmtNum(data.revision));
     setText('rev-compacted', fmtNum(data.compacted_revision));
     setText('rev-committed', fmtNum(data.max_committed_revision));
+
+    // Sequencer fields
+    setText('rev-visible', fmtNum(data.visible_revision));
+    setText('rev-next', fmtNum(data.next_revision));
+    setText('rev-headroom', fmtNum(data.allocation_headroom));
+    setText('rev-inflight', fmtNum(data.in_flight_estimate));
+    setText('rev-pending-heap', fmtNum(data.pending_heap_size));
+    setText('rev-gap', fmtNum(data.watermark_gap));
+
+    // Storage
+    setText('rev-active-keys', fmtCompact(data.active_keys));
+    setText('rev-db-size', fmtBytes(data.data_size));
+
+    // Leader badge
+    var badge = document.getElementById('rev-leader-badge');
+    if (badge) {
+      if (data.is_leader) {
+        badge.style.display = '';
+        badge.textContent = data.instance_id ? 'Leader · ' + data.instance_id : 'Leader';
+      } else {
+        badge.style.display = 'none';
+      }
+    }
   }
 
   function updateWatch(data) {
     if (!data) return;
-    setText('watch-total', fmtNum(data.total_watches));
-    setText('watch-exact', fmtNum(data.exact_watches));
-    setText('watch-prefix', fmtNum(data.prefix_watches));
-    setText('watch-range', fmtNum(data.range_watches));
 
-    // Render per-pattern breakdown
-    var container = document.getElementById('watch-patterns');
+    // Delivery metrics
+    setText('watch-active-streams', fmtNum(data.active_streams));
+    setText('watch-active-watchers', fmtNum(data.active_watchers));
+
+    // Streams badge
+    var streamBadge = document.getElementById('watch-streams-badge');
+    if (streamBadge) streamBadge.textContent = fmtNum(data.active_streams) + ' streams';
+
+    // Cumulative counters — show totals (not deltas) for delivery
+    setText('watch-events-delivered', fmtCompact(data.events_delivered));
+    setText('watch-delivery-errors', fmtCompact(data.delivery_errors));
+    setText('watch-replay-errors', fmtCompact(data.replay_errors));
+    setText('watch-events-dropped', fmtCompact(data.events_dropped));
+
+    // Compute events/sec delta for the chart
+    var now = new Date();
+    var intervalSec = POLL_INTERVAL / 1000;
+    var eventsSec = 0;
+    if (prevWatch && data.events_delivered >= prevWatch.events_delivered) {
+      eventsSec = (data.events_delivered - prevWatch.events_delivered) / intervalSec;
+    }
+    prevWatch = { events_delivered: data.events_delivered };
+
+    watchDeliveryHistory.push({
+      time: now,
+      eventsSec: eventsSec,
+      activeWatchers: data.active_watchers || 0,
+    });
+    if (watchDeliveryHistory.length > 60) watchDeliveryHistory.shift();
+
+    renderWatchDeliveryChart();
+
+    // Per-watcher detail table
+    if (data.watchers) {
+      updateWatcherDetail(data.watchers);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Per-watcher detail table — always-visible, sortable
+  // ---------------------------------------------------------------------------
+
+  // Column definitions for the watcher detail table.
+  // Each entry: { label, comparator(a, b) -> number }
+  // comparator always sorts ascending; sortDir flips it for descending.
+  var WATCHER_COLS = [
+    { label: 'Watch ID',  cmp: function (a, b) { return a.watch_id - b.watch_id; } },
+    { label: 'Client IP', cmp: function (a, b) { return (a.client_addr || '').localeCompare(b.client_addr || ''); } },
+    { label: 'Key',       cmp: function (a, b) { return (a.key || '').localeCompare(b.key || ''); } },
+    { label: 'Range End', cmp: function (a, b) { return (a.range_end || '').localeCompare(b.range_end || ''); } },
+    { label: 'Start Rev', cmp: function (a, b) { return (a.start_revision || 0) - (b.start_revision || 0); } },
+    { label: 'Last Rev',  cmp: function (a, b) { return (a.last_delivered_revision || 0) - (b.last_delivered_revision || 0); } },
+    { label: 'Lag',       cmp: function (a, b) { return a.lag - b.lag; } },
+    { label: 'Ch%',       cmp: function (a, b) { return (a.channel_utilization || 0) - (b.channel_utilization || 0); } },
+    { label: 'Events',    cmp: function (a, b) { return (a.events_delivered || 0) - (b.events_delivered || 0); } },
+    { label: 'Errors',    cmp: function (a, b) { return (a.delivery_errors || 0) - (b.delivery_errors || 0); } },
+    { label: 'Dropped',   cmp: function (a, b) { return (a.events_dropped || 0) - (b.events_dropped || 0); } },
+    { label: 'Batches',   cmp: function (a, b) { return (a.batches_sent || 0) - (b.batches_sent || 0); } },
+    { label: 'Avg Batch', cmp: function (a, b) { return (a.avg_batch_size || 0) - (b.avg_batch_size || 0); } },
+    { label: 'Status',    cmp: function (a, b) { return (a.replaying ? 1 : 0) - (b.replaying ? 1 : 0); } },
+    { label: 'Age',       cmp: function (a, b) { return (a.created_at || '').localeCompare(b.created_at || ''); } },
+  ];
+
+  // Sort state: default lag descending (col 6, dir -1)
+  var watcherSortCol = 6;
+  var watcherSortDir = -1; // -1 = descending, 1 = ascending
+
+  // Last received watchers array — retained so header clicks can re-sort without a new fetch.
+  var lastWatchers = null;
+
+  // renderWatcherTable builds and injects the table HTML from the current sort state.
+  function renderWatcherTable() {
+    var container = document.getElementById('watcher-detail');
     if (!container) return;
 
-    var patterns = data.patterns;
-    if (!patterns || patterns.length === 0) {
+    var watchers = lastWatchers;
+    if (!watchers || watchers.length === 0) {
       container.innerHTML = '';
       return;
     }
 
-    // Group by resource type: { type -> { count, patterns: [] } }
-    var groups = {};
-    for (var i = 0; i < patterns.length; i++) {
-      var p = patterns[i];
-      var rt = p.resource_type || '(other)';
-      if (!groups[rt]) groups[rt] = { count: 0, patterns: [] };
-      groups[rt].count += p.count;
-      groups[rt].patterns.push(p);
+    var col = watcherSortCol;
+    var dir = watcherSortDir;
+    var sorted = watchers.slice().sort(function (a, b) {
+      return dir * WATCHER_COLS[col].cmp(a, b);
+    });
+
+    var total = sorted.length;
+    var shown = sorted.slice(0, 50);
+    var countNote = total > 50 ? 'top 50 of ' + total : total + ' watcher' + (total === 1 ? '' : 's');
+
+    // Build header with sort indicators
+    var headerHtml = '';
+    for (var i = 0; i < WATCHER_COLS.length; i++) {
+      var arrow = '';
+      if (i === col) arrow = dir === 1 ? ' ▲' : ' ▼';
+      headerHtml += '<th class="sortable-th" data-col="' + i + '">' +
+        WATCHER_COLS[i].label + '<span class="sort-arrow">' + arrow + '</span></th>';
     }
 
-    // Sort groups by total watcher count descending
-    var groupNames = Object.keys(groups);
-    groupNames.sort(function (a, b) { return groups[b].count - groups[a].count; });
+    var now = Date.now();
+    var rowsHtml = '';
+    for (var i = 0; i < shown.length; i++) {
+      var w = shown[i];
 
-    // Build grouped summary table
-    var html = '<div class="watch-pattern-summary">';
-    html += '<table class="data-table"><thead><tr>' +
-      '<th>Resource</th><th>Watchers</th><th>Patterns</th>' +
-      '</tr></thead><tbody>';
+      // Lag colouring
+      var lagClass = w.lag < 100 ? 'lag-ok' : (w.lag < 1000 ? 'lag-warn' : 'lag-critical');
+      // Channel utilisation colouring
+      var chPct = w.channel_utilization != null ? w.channel_utilization.toFixed(1) : '0.0';
+      var chClass = (w.channel_utilization || 0) < 50 ? 'channel-ok' : ((w.channel_utilization || 0) < 80 ? 'channel-warn' : 'channel-critical');
+      // Status badge
+      var statusHtml = w.replaying
+        ? '<span class="watcher-status watcher-status-replaying">Replaying</span>'
+        : '<span class="watcher-status watcher-status-live">Live</span>';
+      // Age
+      var ageStr = '—';
+      if (w.created_at) {
+        var created = new Date(w.created_at);
+        var ageSec = Math.floor((now - created.getTime()) / 1000);
+        if (ageSec < 60) ageStr = ageSec + 's';
+        else if (ageSec < 3600) ageStr = Math.floor(ageSec / 60) + 'm';
+        else ageStr = Math.floor(ageSec / 3600) + 'h';
+      }
+      var keyDisplay = w.key || '';
+      var keyTitle = w.range_end ? w.key + ' → ' + w.range_end : w.key;
+      var rangeEndDisplay = w.range_end || '—';
+      var avgBatch = w.avg_batch_size != null ? w.avg_batch_size.toFixed(1) : '—';
 
-    for (var i = 0; i < groupNames.length; i++) {
-      var g = groups[groupNames[i]];
-      html += '<tr>' +
-        '<td class="method-name">' + escapeHtml(groupNames[i]) + '</td>' +
-        '<td>' + fmtNum(g.count) + '</td>' +
-        '<td>' + fmtNum(g.patterns.length) + '</td>' +
+      rowsHtml += '<tr>' +
+        '<td>' + w.watch_id + '</td>' +
+        '<td>' + escapeHtml(w.client_addr || '—') + '</td>' +
+        '<td class="watcher-key" title="' + escapeHtml(keyTitle) + '">' + escapeHtml(keyDisplay) + '</td>' +
+        '<td class="watcher-key">' + escapeHtml(rangeEndDisplay) + '</td>' +
+        '<td>' + fmtNum(w.start_revision) + '</td>' +
+        '<td>' + fmtNum(w.last_delivered_revision) + '</td>' +
+        '<td class="' + lagClass + '">' + fmtNum(w.lag) + '</td>' +
+        '<td class="' + chClass + '">' + chPct + '%</td>' +
+        '<td>' + fmtCompact(w.events_delivered) + '</td>' +
+        '<td>' + fmtCompact(w.delivery_errors) + '</td>' +
+        '<td>' + fmtCompact(w.events_dropped) + '</td>' +
+        '<td>' + fmtCompact(w.batches_sent) + '</td>' +
+        '<td>' + avgBatch + '</td>' +
+        '<td>' + statusHtml + '</td>' +
+        '<td>' + ageStr + '</td>' +
         '</tr>';
     }
-    html += '</tbody></table></div>';
 
-    // Preserve open/closed state of the detail section across refreshes
-    var detailEl = container.querySelector('.watch-pattern-detail');
-    var wasOpen = detailEl ? detailEl.open : false;
+    container.innerHTML =
+      '<div class="watcher-detail-header">Per-watcher details <span class="watcher-count-note">(' + countNote + ')</span></div>' +
+      '<div class="table-scroll watcher-table-scroll"><table class="data-table" id="watcher-table">' +
+      '<thead><tr>' + headerHtml + '</tr></thead>' +
+      '<tbody>' + rowsHtml + '</tbody>' +
+      '</table></div>';
 
-    // Expandable detail section
-    html += '<details class="watch-pattern-detail"' + (wasOpen ? ' open' : '') +
-      '><summary>Show individual patterns (' + patterns.length + ')</summary>';
-    html += '<div class="table-scroll"><table class="data-table"><thead><tr>' +
-      '<th>Type</th><th>Key</th><th>Watchers</th>' +
-      '</tr></thead><tbody>';
-
-    // Sort patterns by count descending
-    var sorted = patterns.slice().sort(function (a, b) { return b.count - a.count; });
-    for (var i = 0; i < sorted.length; i++) {
-      var p = sorted[i];
-      html += '<tr>' +
-        '<td>' + escapeHtml(p.type) + '</td>' +
-        '<td class="watch-key">' + escapeHtml(p.key) + '</td>' +
-        '<td>' + fmtNum(p.count) + '</td>' +
-        '</tr>';
+    // Wire sort click handlers onto the freshly rendered headers
+    var ths = container.querySelectorAll('.sortable-th');
+    for (var i = 0; i < ths.length; i++) {
+      (function (th) {
+        th.addEventListener('click', function () {
+          var c = parseInt(th.getAttribute('data-col'), 10);
+          if (watcherSortCol === c) {
+            watcherSortDir = -watcherSortDir;
+          } else {
+            watcherSortCol = c;
+            watcherSortDir = -1; // new column always starts descending
+          }
+          renderWatcherTable();
+        });
+      })(ths[i]);
     }
-    html += '</tbody></table></div></details>';
+  }
 
-    container.innerHTML = html;
+  // updateWatcherDetail stores the latest watcher data and re-renders the table.
+  function updateWatcherDetail(watchers) {
+    lastWatchers = watchers && watchers.length > 0 ? watchers : null;
+    renderWatcherTable();
   }
 
   function updateRPC(data) {
@@ -300,10 +456,43 @@
       badge.textContent = data.enabled ? 'Enabled' : 'Disabled';
       badge.style.color = data.enabled ? COLORS.success : COLORS.textMuted;
     }
+
+    // Performance
+    setText('cache-hits', fmtCompact(data.hits));
+    setText('cache-misses', fmtCompact(data.misses));
+    var hitRateEl = document.getElementById('cache-hit-rate');
+    if (hitRateEl) {
+      var hr = data.hit_rate != null ? (data.hit_rate * 100).toFixed(1) + '%' : '—';
+      hitRateEl.textContent = hr;
+    }
+
+    // Memory
+    setText('cache-entries', fmtCompact(data.entries));
+    setText('cache-memory-used', fmtBytes(data.memory_used));
+    setText('cache-memory-limit', fmtBytes(data.memory_limit));
+    var utilEl = document.getElementById('cache-utilization');
+    if (utilEl) {
+      var util = data.utilization != null ? (data.utilization * 100).toFixed(1) + '%' : '—';
+      utilEl.textContent = util;
+    }
+
+    // Disk
     setText('cache-keys', fmtNum(data.keys));
     setText('cache-data-size', fmtBytes(data.data_size));
     setText('cache-reads', fmtNum(data.reads));
     setText('cache-writes', fmtNum(data.writes));
+
+    // Write-Behind
+    setText('cache-evictions', fmtCompact(data.forced_evictions));
+    setText('cache-skipped-writes', fmtCompact(data.skipped_writes));
+    setText('cache-flushed', fmtCompact(data.flushed_entries));
+    var flushErrEl = document.getElementById('cache-flush-errors');
+    if (flushErrEl) {
+      flushErrEl.textContent = fmtCompact(data.flush_errors);
+      // Highlight in red if there are any flush errors
+      flushErrEl.className = 'rev-value' + (data.flush_errors > 0 ? ' error' : '');
+    }
+    setText('cache-pending-flushes', fmtCompact(data.pending_flushes));
   }
 
   function updateKeySpace(data) {
@@ -322,23 +511,151 @@
 
     // Render horizontal bar chart for top resource types
     var maxCount = types[0].count;
-    var html = '';
+    var html = '<table class="resource-bar-table">';
     var limit = Math.min(types.length, 12);
     for (var i = 0; i < limit; i++) {
       var t = types[i];
       var pct = maxCount > 0 ? (t.count / maxCount * 100) : 0;
-      html += '<div class="resource-bar">' +
-        '<span class="resource-bar-label">' + escapeHtml(t.resource_type) + '</span>' +
-        '<div style="flex:1;background:' + COLORS.border + ';border-radius:3px;height:6px">' +
-        '<div class="resource-bar-fill" style="width:' + pct.toFixed(1) + '%"></div>' +
-        '</div>' +
-        '<span class="resource-bar-count">' + fmtNum(t.count) + '</span>' +
-        '</div>';
+      html += '<tr>' +
+        '<td class="rbt-label">' + escapeHtml(t.resource_type) + '</td>' +
+        '<td class="rbt-track">' +
+          '<div style="background:' + COLORS.border + ';border-radius:3px;height:6px">' +
+            '<div class="resource-bar-fill" style="width:' + pct.toFixed(1) + '%"></div>' +
+          '</div>' +
+        '</td>' +
+        '<td class="rbt-count">' + fmtNum(t.count) + '</td>' +
+        '</tr>';
     }
+    html += '</table>';
     barsContainer.innerHTML = html;
 
     // Render treemap chart
     renderKeySpaceChart(types);
+  }
+
+  // updateReadPipeline computes per-interval derived metrics and updates the
+  // Read Pipeline card stats and chart.
+  function updateReadPipeline(data) {
+    if (!data) return;
+
+    var intervalSec = POLL_INTERVAL / 1000;
+    var now = new Date();
+
+    // Derived metrics displayed in the stats grid
+    var klbBatchesSec = 0, klbAvgBatch = 0, klbAvgLatencyMs = 0;
+    var rbBatchesSec = 0, rbAvgBatch = 0, rbAvgLatencyMs = 0;
+    var rmBatchesSec = 0, rmAvgBatch = 0, rmAvgLatencyMs = 0;
+
+    if (prevReadPipeline) {
+      var p = prevReadPipeline;
+
+      // Key Lookup Batcher deltas
+      var dKlbBatches = Math.max(0, data.klb_batches_executed - p.klb_batches_executed);
+      var dKlbKeys    = Math.max(0, data.klb_keys_processed - p.klb_keys_processed);
+      var dKlbNs      = Math.max(0, data.klb_total_query_ns - p.klb_total_query_ns);
+      klbBatchesSec   = dKlbBatches / intervalSec;
+      klbAvgBatch     = dKlbBatches > 0 ? dKlbKeys / dKlbBatches : 0;
+      klbAvgLatencyMs = dKlbBatches > 0 ? (dKlbNs / dKlbBatches / 1e6) : 0;
+
+      // Read Batcher deltas
+      var dRbBatches = Math.max(0, data.rb_batches_executed - p.rb_batches_executed);
+      var dRbQueries = Math.max(0, data.rb_queries_processed - p.rb_queries_processed);
+      var dRbNs      = Math.max(0, data.rb_total_query_ns - p.rb_total_query_ns);
+      rbBatchesSec   = dRbBatches / intervalSec;
+      rbAvgBatch     = dRbBatches > 0 ? dRbQueries / dRbBatches : 0;
+      rbAvgLatencyMs = dRbBatches > 0 ? (dRbNs / dRbBatches / 1e6) : 0;
+
+      // Range Multiplexer deltas
+      var dRmBatches  = Math.max(0, data.rm_batches_executed - p.rm_batches_executed);
+      var dRmQueries  = Math.max(0, data.rm_queries_processed - p.rm_queries_processed);
+      var dRmNs       = Math.max(0, data.rm_total_query_ns - p.rm_total_query_ns);
+      rmBatchesSec    = dRmBatches / intervalSec;
+      rmAvgBatch      = dRmBatches > 0 ? dRmQueries / dRmBatches : 0;
+      rmAvgLatencyMs  = dRmBatches > 0 ? (dRmNs / dRmBatches / 1e6) : 0;
+    }
+
+    prevReadPipeline = {
+      klb_batches_executed: data.klb_batches_executed,
+      klb_keys_processed:   data.klb_keys_processed,
+      klb_total_query_ns:   data.klb_total_query_ns,
+      rb_batches_executed:  data.rb_batches_executed,
+      rb_queries_processed: data.rb_queries_processed,
+      rb_total_query_ns:    data.rb_total_query_ns,
+      rm_batches_executed:  data.rm_batches_executed,
+      rm_queries_processed: data.rm_queries_processed,
+      rm_total_query_ns:    data.rm_total_query_ns,
+    };
+
+    // Update stat cells
+    setText('rp-klb-batches-sec', prevReadPipeline && klbBatchesSec > 0 ? klbBatchesSec.toFixed(1) : '0');
+    setText('rp-klb-avg-batch',   klbAvgBatch > 0 ? klbAvgBatch.toFixed(1) : '—');
+    setText('rp-klb-avg-latency', klbAvgLatencyMs > 0 ? fmtMs(klbAvgLatencyMs) : '—');
+    setText('rp-klb-errors',      fmtCompact(data.klb_errors));
+
+    setText('rp-rb-batches-sec',  rbBatchesSec > 0 ? rbBatchesSec.toFixed(1) : '0');
+    setText('rp-rb-avg-batch',    rbAvgBatch > 0 ? rbAvgBatch.toFixed(1) : '—');
+    setText('rp-rb-avg-latency',  rbAvgLatencyMs > 0 ? fmtMs(rbAvgLatencyMs) : '—');
+    setText('rp-rb-errors',       fmtCompact(data.rb_errors));
+
+    setText('rp-rm-batches-sec',  rmBatchesSec > 0 ? rmBatchesSec.toFixed(1) : '0');
+    setText('rp-rm-avg-batch',    rmAvgBatch > 0 ? rmAvgBatch.toFixed(1) : '—');
+    setText('rp-rm-avg-latency',  rmAvgLatencyMs > 0 ? fmtMs(rmAvgLatencyMs) : '—');
+    setText('rp-rm-errors',       fmtCompact(data.rm_errors));
+    setText('rp-rm-reconnects',   fmtCompact(data.rm_reconnects));
+
+    readPipelineHistory.push({
+      time: now,
+      klbBatchesSec: klbBatchesSec,
+      rbBatchesSec:  rbBatchesSec,
+      rmBatchesSec:  rmBatchesSec,
+    });
+    if (readPipelineHistory.length > 60) readPipelineHistory.shift();
+
+    renderReadPipelineChart();
+  }
+
+  // updateProcess updates the Process card stats and inline charts.
+  function updateProcess(data) {
+    if (!data) return;
+
+    setText('proc-num-gc',     fmtNum(data.num_gc));
+    setText('proc-gc-pause',   fmtNs(data.gc_pause_ns));
+    setText('proc-gc-cpu-frac', fmtPct(data.gc_cpu_frac * 100));
+
+    var goroutinesBadge = document.getElementById('process-goroutines-badge');
+    if (goroutinesBadge) goroutinesBadge.textContent = fmtNum(data.goroutines) + ' goroutines';
+
+    // Compute I/O deltas (cumulative counters)
+    var intervalSec = POLL_INTERVAL / 1000;
+    var diskReadSec = 0, diskWriteSec = 0, netRecvSec = 0, netSentSec = 0;
+    if (prevProcess) {
+      diskReadSec  = Math.max(0, data.disk_read_bytes  - prevProcess.disk_read_bytes)  / intervalSec;
+      diskWriteSec = Math.max(0, data.disk_write_bytes - prevProcess.disk_write_bytes) / intervalSec;
+      netRecvSec   = Math.max(0, data.net_recv_bytes   - prevProcess.net_recv_bytes)   / intervalSec;
+      netSentSec   = Math.max(0, data.net_sent_bytes   - prevProcess.net_sent_bytes)   / intervalSec;
+    }
+    prevProcess = {
+      disk_read_bytes:  data.disk_read_bytes,
+      disk_write_bytes: data.disk_write_bytes,
+      net_recv_bytes:   data.net_recv_bytes,
+      net_sent_bytes:   data.net_sent_bytes,
+    };
+
+    processHistory.push({
+      time: new Date(),
+      cpuPercent:   data.cpu_percent,
+      rssBytes:     data.rss_bytes,
+      diskReadSec:  diskReadSec,
+      diskWriteSec: diskWriteSec,
+      netRecvSec:   netRecvSec,
+      netSentSec:   netSentSec,
+    });
+    if (processHistory.length > 60) processHistory.shift();
+
+    renderProcessCpuChart();
+    renderProcessMemChart();
+    renderProcessNetChart();
+    renderProcessDiskChart();
   }
 
   // ---------------------------------------------------------------------------
@@ -579,6 +896,406 @@
     });
   }
 
+  // renderWatchDeliveryChart renders a dual-axis chart: events/sec (left) + active watchers (right).
+  function renderWatchDeliveryChart() {
+    if (watchDeliveryHistory.length < 2) return;
+    if (!watchDeliveryChart) {
+      watchDeliveryChart = initChart('watch-delivery-chart');
+      if (!watchDeliveryChart) return;
+    }
+
+    var times = [], eventsSec = [], activeWatchers = [];
+    for (var i = 0; i < watchDeliveryHistory.length; i++) {
+      times.push(fmtTime(watchDeliveryHistory[i].time));
+      eventsSec.push(watchDeliveryHistory[i].eventsSec);
+      activeWatchers.push(watchDeliveryHistory[i].activeWatchers);
+    }
+
+    watchDeliveryChart.setOption({
+      backgroundColor: CHART_DEFAULTS.backgroundColor,
+      textStyle: CHART_DEFAULTS.textStyle,
+      grid: CHART_DEFAULTS.grid,
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: COLORS.surface,
+        borderColor: COLORS.border,
+        textStyle: { color: COLORS.text, fontSize: 12 },
+        formatter: function (params) {
+          var html = '<b>' + params[0].axisValue + '</b>';
+          for (var i = 0; i < params.length; i++) {
+            var v = params[i].seriesName === 'Active Watchers'
+              ? fmtNum(params[i].value)
+              : params[i].value.toFixed(1) + '/s';
+            html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + v;
+          }
+          return html;
+        },
+      },
+      legend: {
+        show: true, top: 0, right: 0,
+        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
+        itemWidth: 12, itemHeight: 8,
+      },
+      xAxis: {
+        type: 'category', data: times, boundaryGap: false,
+        axisLine: { lineStyle: { color: COLORS.border } },
+        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
+        axisTick: { show: false },
+      },
+      yAxis: [
+        {
+          type: 'value', name: 'events/s',
+          nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
+          splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
+          axisLabel: { color: COLORS.textMuted, fontSize: 10 },
+        },
+        {
+          type: 'value', name: 'watchers',
+          nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
+          splitLine: { show: false },
+          axisLabel: { color: COLORS.textMuted, fontSize: 10 },
+        },
+      ],
+      series: [
+        {
+          name: 'Events/sec', type: 'line', yAxisIndex: 0, data: eventsSec,
+          lineStyle: { color: COLORS.success, width: 2 },
+          itemStyle: { color: COLORS.success }, symbol: 'none',
+          areaStyle: { color: COLORS.success, opacity: 0.08 },
+        },
+        {
+          name: 'Active Watchers', type: 'line', yAxisIndex: 1, data: activeWatchers,
+          lineStyle: { color: COLORS.primary, width: 2, type: 'dashed' },
+          itemStyle: { color: COLORS.primary }, symbol: 'none',
+        },
+      ],
+    });
+  }
+
+  // renderReadPipelineChart renders batches/sec for all three pipeline stages.
+  function renderReadPipelineChart() {
+    if (readPipelineHistory.length < 2) return;
+    if (!readPipelineChart) {
+      readPipelineChart = initChart('readpipeline-chart');
+      if (!readPipelineChart) return;
+    }
+
+    var times = [], klb = [], rb = [], rm = [];
+    for (var i = 0; i < readPipelineHistory.length; i++) {
+      times.push(fmtTime(readPipelineHistory[i].time));
+      klb.push(readPipelineHistory[i].klbBatchesSec);
+      rb.push(readPipelineHistory[i].rbBatchesSec);
+      rm.push(readPipelineHistory[i].rmBatchesSec);
+    }
+
+    readPipelineChart.setOption({
+      backgroundColor: CHART_DEFAULTS.backgroundColor,
+      textStyle: CHART_DEFAULTS.textStyle,
+      grid: CHART_DEFAULTS.grid,
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: COLORS.surface,
+        borderColor: COLORS.border,
+        textStyle: { color: COLORS.text, fontSize: 12 },
+        formatter: function (params) {
+          var html = '<b>' + params[0].axisValue + '</b>';
+          for (var i = 0; i < params.length; i++) {
+            html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + params[i].value.toFixed(1) + '/s';
+          }
+          return html;
+        },
+      },
+      legend: {
+        show: true, top: 0, right: 0,
+        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
+        itemWidth: 12, itemHeight: 8,
+      },
+      xAxis: {
+        type: 'category', data: times, boundaryGap: false,
+        axisLine: { lineStyle: { color: COLORS.border } },
+        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
+        axisTick: { show: false },
+      },
+      yAxis: {
+        type: 'value', name: 'batches/s',
+        nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
+        splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
+        axisLabel: { color: COLORS.textMuted, fontSize: 10 },
+      },
+      series: [
+        {
+          name: 'Key Lookups', type: 'line', data: klb,
+          lineStyle: { color: COLORS.primary, width: 2 },
+          itemStyle: { color: COLORS.primary }, symbol: 'none',
+          areaStyle: { color: COLORS.primary, opacity: 0.06 },
+        },
+        {
+          name: 'Range Reads', type: 'line', data: rb,
+          lineStyle: { color: COLORS.success, width: 2 },
+          itemStyle: { color: COLORS.success }, symbol: 'none',
+          areaStyle: { color: COLORS.success, opacity: 0.06 },
+        },
+        {
+          name: 'Multiplexer', type: 'line', data: rm,
+          lineStyle: { color: COLORS.warning, width: 2 },
+          itemStyle: { color: COLORS.warning }, symbol: 'none',
+          areaStyle: { color: COLORS.warning, opacity: 0.06 },
+        },
+      ],
+    });
+  }
+
+  // renderProcessCpuChart renders CPU% as a single-series time-series chart.
+  function renderProcessCpuChart() {
+    if (processHistory.length < 2) return;
+    if (!processCpuChart) {
+      processCpuChart = initChart('process-cpu-chart');
+      if (!processCpuChart) return;
+    }
+
+    var times = [], cpu = [];
+    for (var i = 0; i < processHistory.length; i++) {
+      times.push(fmtTime(processHistory[i].time));
+      cpu.push(processHistory[i].cpuPercent);
+    }
+
+    processCpuChart.setOption({
+      backgroundColor: CHART_DEFAULTS.backgroundColor,
+      textStyle: CHART_DEFAULTS.textStyle,
+      grid: { top: 28, right: 12, bottom: 24, left: 8, containLabel: true },
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: COLORS.surface,
+        borderColor: COLORS.border,
+        textStyle: { color: COLORS.text, fontSize: 12 },
+        formatter: function (params) {
+          return '<b>' + params[0].axisValue + '</b><br/>' +
+            params[0].marker + ' CPU: ' + fmtPct(params[0].value);
+        },
+      },
+      legend: {
+        show: true, top: 0, right: 0,
+        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
+        itemWidth: 12, itemHeight: 8,
+      },
+      xAxis: {
+        type: 'category', data: times, boundaryGap: false,
+        axisLine: { lineStyle: { color: COLORS.border } },
+        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
+        axisTick: { show: false },
+      },
+      yAxis: {
+        type: 'value', name: 'CPU %',
+        nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
+        splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
+        axisLabel: { color: COLORS.textMuted, fontSize: 10 },
+      },
+      series: [
+        {
+          name: 'CPU %', type: 'line', data: cpu,
+          lineStyle: { color: COLORS.warning, width: 2 },
+          itemStyle: { color: COLORS.warning }, symbol: 'none',
+          areaStyle: { color: COLORS.warning, opacity: 0.08 },
+        },
+      ],
+    });
+  }
+
+  // renderProcessMemChart renders RSS memory as a single-series time-series chart.
+  function renderProcessMemChart() {
+    if (processHistory.length < 2) return;
+    if (!processMemChart) {
+      processMemChart = initChart('process-mem-chart');
+      if (!processMemChart) return;
+    }
+
+    var times = [], rss = [];
+    for (var i = 0; i < processHistory.length; i++) {
+      times.push(fmtTime(processHistory[i].time));
+      rss.push(processHistory[i].rssBytes);
+    }
+
+    processMemChart.setOption({
+      backgroundColor: CHART_DEFAULTS.backgroundColor,
+      textStyle: CHART_DEFAULTS.textStyle,
+      grid: { top: 28, right: 12, bottom: 24, left: 8, containLabel: true },
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: COLORS.surface,
+        borderColor: COLORS.border,
+        textStyle: { color: COLORS.text, fontSize: 12 },
+        formatter: function (params) {
+          return '<b>' + params[0].axisValue + '</b><br/>' +
+            params[0].marker + ' RSS: ' + fmtBytes(params[0].value);
+        },
+      },
+      legend: {
+        show: true, top: 0, right: 0,
+        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
+        itemWidth: 12, itemHeight: 8,
+      },
+      xAxis: {
+        type: 'category', data: times, boundaryGap: false,
+        axisLine: { lineStyle: { color: COLORS.border } },
+        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
+        axisTick: { show: false },
+      },
+      yAxis: {
+        type: 'value', name: 'RSS',
+        nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
+        splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
+        axisLabel: {
+          color: COLORS.textMuted, fontSize: 10,
+          formatter: function (v) { return fmtBytes(v); },
+        },
+      },
+      series: [
+        {
+          name: 'RSS', type: 'line', data: rss,
+          lineStyle: { color: COLORS.primary, width: 2 },
+          itemStyle: { color: COLORS.primary }, symbol: 'none',
+          areaStyle: { color: COLORS.primary, opacity: 0.08 },
+        },
+      ],
+    });
+  }
+
+  // renderProcessNetChart renders network I/O rates (recv + sent).
+  function renderProcessNetChart() {
+    if (processHistory.length < 2) return;
+    if (!processNetChart) {
+      processNetChart = initChart('process-net-chart');
+      if (!processNetChart) return;
+    }
+
+    var times = [], netRecv = [], netSent = [];
+    for (var i = 0; i < processHistory.length; i++) {
+      times.push(fmtTime(processHistory[i].time));
+      netRecv.push(processHistory[i].netRecvSec);
+      netSent.push(processHistory[i].netSentSec);
+    }
+
+    processNetChart.setOption({
+      backgroundColor: CHART_DEFAULTS.backgroundColor,
+      textStyle: CHART_DEFAULTS.textStyle,
+      grid: { top: 28, right: 12, bottom: 24, left: 8, containLabel: true },
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: COLORS.surface,
+        borderColor: COLORS.border,
+        textStyle: { color: COLORS.text, fontSize: 12 },
+        formatter: function (params) {
+          var html = '<b>' + params[0].axisValue + '</b>';
+          for (var i = 0; i < params.length; i++) {
+            html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value) + '/s';
+          }
+          return html;
+        },
+      },
+      legend: {
+        show: true, top: 0, right: 0,
+        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
+        itemWidth: 12, itemHeight: 8,
+      },
+      xAxis: {
+        type: 'category', data: times, boundaryGap: false,
+        axisLine: { lineStyle: { color: COLORS.border } },
+        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
+        axisTick: { show: false },
+      },
+      yAxis: {
+        type: 'value', name: 'bytes/s',
+        nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
+        splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
+        axisLabel: {
+          color: COLORS.textMuted, fontSize: 10,
+          formatter: function (v) { return fmtBytes(v); },
+        },
+      },
+      series: [
+        {
+          name: 'Net Recv', type: 'line', data: netRecv,
+          lineStyle: { color: COLORS.primary, width: 2 },
+          itemStyle: { color: COLORS.primary }, symbol: 'none',
+          areaStyle: { color: COLORS.primary, opacity: 0.06 },
+        },
+        {
+          name: 'Net Sent', type: 'line', data: netSent,
+          lineStyle: { color: COLORS.error, width: 2 },
+          itemStyle: { color: COLORS.error }, symbol: 'none',
+        },
+      ],
+    });
+  }
+
+  // renderProcessDiskChart renders disk I/O rates (read + write).
+  function renderProcessDiskChart() {
+    if (processHistory.length < 2) return;
+    if (!processDiskChart) {
+      processDiskChart = initChart('process-disk-chart');
+      if (!processDiskChart) return;
+    }
+
+    var times = [], diskRead = [], diskWrite = [];
+    for (var i = 0; i < processHistory.length; i++) {
+      times.push(fmtTime(processHistory[i].time));
+      diskRead.push(processHistory[i].diskReadSec);
+      diskWrite.push(processHistory[i].diskWriteSec);
+    }
+
+    processDiskChart.setOption({
+      backgroundColor: CHART_DEFAULTS.backgroundColor,
+      textStyle: CHART_DEFAULTS.textStyle,
+      grid: { top: 28, right: 12, bottom: 24, left: 8, containLabel: true },
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: COLORS.surface,
+        borderColor: COLORS.border,
+        textStyle: { color: COLORS.text, fontSize: 12 },
+        formatter: function (params) {
+          var html = '<b>' + params[0].axisValue + '</b>';
+          for (var i = 0; i < params.length; i++) {
+            html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value) + '/s';
+          }
+          return html;
+        },
+      },
+      legend: {
+        show: true, top: 0, right: 0,
+        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
+        itemWidth: 12, itemHeight: 8,
+      },
+      xAxis: {
+        type: 'category', data: times, boundaryGap: false,
+        axisLine: { lineStyle: { color: COLORS.border } },
+        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
+        axisTick: { show: false },
+      },
+      yAxis: {
+        type: 'value', name: 'bytes/s',
+        nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
+        splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
+        axisLabel: {
+          color: COLORS.textMuted, fontSize: 10,
+          formatter: function (v) { return fmtBytes(v); },
+        },
+      },
+      series: [
+        {
+          name: 'Disk Read', type: 'line', data: diskRead,
+          lineStyle: { color: COLORS.success, width: 2 },
+          itemStyle: { color: COLORS.success }, symbol: 'none',
+          areaStyle: { color: COLORS.success, opacity: 0.06 },
+        },
+        {
+          name: 'Disk Write', type: 'line', data: diskWrite,
+          lineStyle: { color: COLORS.warning, width: 2 },
+          itemStyle: { color: COLORS.warning }, symbol: 'none',
+        },
+      ],
+    });
+  }
+
   // ---------------------------------------------------------------------------
   // RPC per-method latency charts + heatmaps
   // ---------------------------------------------------------------------------
@@ -780,6 +1497,8 @@
       yAxis: {
         type: 'value',
         name: 'ms',
+        min: 0,
+        max: 1000,
         nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
         splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
         axisLabel: { color: COLORS.textMuted, fontSize: 10 },
@@ -919,6 +1638,8 @@
         updatePool(data.pool);
         updateCache(data.cache);
         updateKeySpace(data.keyspace);
+        updateReadPipeline(data.readpipeline);
+        updateProcess(data.process);
       })
       .catch(function (err) {
         console.warn('Failed to fetch metrics:', err);
@@ -932,25 +1653,113 @@
   var resizeTimer = null;
   window.addEventListener('resize', function () {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(function () {
-      if (cmdqChart) cmdqChart.resize();
-      if (poolChart) poolChart.resize();
-      if (keyspaceChart) keyspaceChart.resize();
-      // Resize all RPC per-method charts
-      var ids = Object.keys(rpcCharts);
-      for (var i = 0; i < ids.length; i++) {
-        var pair = rpcCharts[ids[i]];
-        if (pair.line) pair.line.resize();
-        if (pair.heat) pair.heat.resize();
-      }
-    }, 150);
+    resizeTimer = setTimeout(resizeAllCharts, 150);
   });
+
+  // ---------------------------------------------------------------------------
+  // Tab navigation
+  // ---------------------------------------------------------------------------
+
+  // Map from tab id to the chart instances that need a resize when shown.
+  // Populated lazily on first switch so chart instances are already created.
+  var TAB_IDS = ['overview', 'watch', 'rpc', 'infrastructure', 'storage'];
+
+  // resizeAllCharts calls resize() on every known ECharts instance.
+  // Called after the target tab panel becomes visible so charts render
+  // at the correct size (they may have received data while display:none).
+  function resizeAllCharts() {
+    if (cmdqChart) cmdqChart.resize();
+    if (poolChart) poolChart.resize();
+    if (keyspaceChart) keyspaceChart.resize();
+    if (watchDeliveryChart) watchDeliveryChart.resize();
+    if (readPipelineChart) readPipelineChart.resize();
+    if (processCpuChart)  processCpuChart.resize();
+    if (processMemChart)  processMemChart.resize();
+    if (processNetChart)  processNetChart.resize();
+    if (processDiskChart) processDiskChart.resize();
+    var ids = Object.keys(rpcCharts);
+    for (var i = 0; i < ids.length; i++) {
+      var pair = rpcCharts[ids[i]];
+      if (pair.line) pair.line.resize();
+      if (pair.heat) pair.heat.resize();
+    }
+  }
+
+  // switchTab shows the panel matching tabId and hides all others.
+  // Updates the active class on the nav links and resizes charts.
+  function switchTab(tabId) {
+    // Validate — fall back to 'overview' for unknown ids
+    var valid = false;
+    for (var i = 0; i < TAB_IDS.length; i++) {
+      if (TAB_IDS[i] === tabId) { valid = true; break; }
+    }
+    if (!valid) tabId = 'overview';
+
+    // Show/hide panels
+    for (var i = 0; i < TAB_IDS.length; i++) {
+      var panel = document.getElementById('tab-' + TAB_IDS[i]);
+      if (panel) {
+        if (TAB_IDS[i] === tabId) {
+          panel.classList.remove('hidden');
+        } else {
+          panel.classList.add('hidden');
+        }
+      }
+    }
+
+    // Update active link
+    var links = document.querySelectorAll('.tab-bar a');
+    for (var i = 0; i < links.length; i++) {
+      var link = links[i];
+      if (link.getAttribute('data-tab') === tabId) {
+        link.classList.add('active');
+      } else {
+        link.classList.remove('active');
+      }
+    }
+
+    // Resize charts after the panel is visible
+    setTimeout(resizeAllCharts, 0);
+  }
+
+  // tabIdFromHash extracts the tab id from location.hash (e.g. "#watch" -> "watch").
+  function tabIdFromHash() {
+    var hash = window.location.hash;
+    if (hash && hash.charAt(0) === '#') {
+      return hash.slice(1);
+    }
+    return 'overview';
+  }
+
+  // initTabs wires up click handlers and activates the initial tab from the hash.
+  function initTabs() {
+    var links = document.querySelectorAll('.tab-bar a');
+    for (var i = 0; i < links.length; i++) {
+      (function (link) {
+        link.addEventListener('click', function (e) {
+          // Let the browser update location.hash naturally (href="#xxx"),
+          // then react to the hashchange event. But also call switchTab
+          // immediately so the transition is instant.
+          switchTab(link.getAttribute('data-tab'));
+        });
+      })(links[i]);
+    }
+
+    // Handle browser back/forward navigation
+    window.addEventListener('hashchange', function () {
+      switchTab(tabIdFromHash());
+    });
+
+    // Activate initial tab
+    switchTab(tabIdFromHash());
+  }
 
   // ---------------------------------------------------------------------------
   // Bootstrap
   // ---------------------------------------------------------------------------
 
-  // Initial fetch
+  // Initialise tabs before first fetch so the correct panel is visible
+  initTabs();
   fetchMetrics();
   fetchRPCHistory();
 
