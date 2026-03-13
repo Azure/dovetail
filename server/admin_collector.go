@@ -242,16 +242,27 @@ func (c *AdminCollector) collectPoolStats() {
 
 // WatchSnapshot is the JSON-serializable watch registry metrics.
 type WatchSnapshot struct {
-	Timestamp     time.Time          `json:"ts"`
-	ExactWatches  int                `json:"exact_watches"`
-	PrefixWatches int                `json:"prefix_watches"`
-	RangeWatches  int                `json:"range_watches"`
-	TotalWatches  int                `json:"total_watches"`
+	Timestamp     time.Time `json:"ts"`
+	ExactWatches  int       `json:"exact_watches"`
+	PrefixWatches int       `json:"prefix_watches"`
+	RangeWatches  int       `json:"range_watches"`
+	TotalWatches  int       `json:"total_watches"`
+	// ActiveStreams is the count of active gRPC Watch streams.
+	ActiveStreams int `json:"active_streams"`
+	// ActiveWatchers is the total count of registered watchers across all streams.
+	ActiveWatchers int `json:"active_watchers"`
+	// EventsDelivered is the cumulative count of events sent to gRPC clients.
+	EventsDelivered int64 `json:"events_delivered"`
+	// DeliveryErrors is the cumulative count of w.Send() failures.
+	DeliveryErrors int64 `json:"delivery_errors"`
+	// ReplayErrors is reserved for future use; always 0 in this version.
+	ReplayErrors int64 `json:"replay_errors"`
+	// EventsDropped is the cumulative count of events filtered by stream().
+	EventsDropped int64              `json:"events_dropped"`
 	Patterns      []WatchPatternSnap `json:"patterns,omitempty"`
-	// WatcherHealth contains per-watcher health snapshots for watchers with
-	// non-zero channel utilisation or a non-zero stuck duration. On a healthy
-	// cluster with idle watchers this field is omitted from the JSON payload.
-	WatcherHealth []WatcherHealthSnap `json:"watcher_health,omitempty"`
+	// Watchers contains per-watcher health snapshots for all registered watchers.
+	// Empty on a cluster with no active watchers.
+	Watchers []WatcherHealthSnap `json:"watchers,omitempty"`
 }
 
 // WatchPatternSnap is a single watch pattern for the admin API.
@@ -287,13 +298,18 @@ func (c *AdminCollector) collectWatchStats() {
 		}
 	}
 
-	// Collect per-watcher health, keeping only watchers with non-zero channel
-	// utilisation or a non-zero stuck duration to minimise payload size on
-	// healthy clusters.
-	all := c.server.broadcaster.WatcherHealthStats()
-	for _, h := range all {
-		if h.ChannelLen > 0 || h.ChannelFullFor > 0 {
-			snap.WatcherHealth = append(snap.WatcherHealth, h)
+	// Collect per-watcher health and compute aggregate counters.
+	// Guard against broadcaster not yet initialised (possible during slow startup).
+	if c.server.broadcaster != nil {
+		all := c.server.broadcaster.WatcherHealthStats()
+		snap.ActiveWatchers = len(all)
+		for _, h := range all {
+			snap.EventsDelivered += h.EventsDelivered
+			snap.DeliveryErrors += h.DeliveryErrors
+			snap.EventsDropped += h.EventsDropped
+		}
+		if len(all) > 0 {
+			snap.Watchers = all
 		}
 	}
 

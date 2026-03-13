@@ -307,6 +307,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 				sendStart := time.Now()
 				if err := w.Send(&response); err != nil {
 					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
+					watcherInfo.IncrDeliveryErrors()
 					return
 				}
 				watcherInfo.RecordSend(time.Since(sendStart), int64(s.opts.MaxWatchBatchSize))
@@ -328,6 +329,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 			sendStart := time.Now()
 			if err := w.Send(response); err != nil {
 				logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
+				watcherInfo.IncrDeliveryErrors()
 				return
 			}
 			watcherInfo.RecordSend(time.Since(sendStart), int64(len(batch)))
@@ -358,6 +360,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 			}
 
 			if !s.eventMatchesWatcher(&msg, watcherInfo) {
+				watcherInfo.IncrEventsDropped()
 				if msg.Kv.ModRevision > maxRev {
 					maxRev = msg.Kv.ModRevision
 				}
@@ -429,6 +432,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 				sendStart := time.Now()
 				if err := w.Send(response); err != nil {
 					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
+					watcherInfo.IncrDeliveryErrors()
 					return
 				}
 				watcherInfo.RecordSend(time.Since(sendStart), int64(len(batch)))
@@ -456,6 +460,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 				sendStart := time.Now()
 				if err := w.Send(&response); err != nil {
 					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
+					watcherInfo.IncrDeliveryErrors()
 					return
 				}
 				watcherInfo.RecordSend(time.Since(sendStart), int64(s.opts.MaxWatchBatchSize))
