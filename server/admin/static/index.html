@@ -15,62 +15,130 @@
   <span class="subtitle"><span class="status-dot"></span>Auto-refresh 5s</span>
 </div>
 
+<nav class="tab-bar">
+  <a href="#overview"        data-tab="overview"        class="active">Overview</a>
+  <a href="#watch"           data-tab="watch"                         >Watch</a>
+  <a href="#rpc"             data-tab="rpc"                           >RPC Performance</a>
+  <a href="#infrastructure"  data-tab="infrastructure"               >Infrastructure</a>
+  <a href="#storage"         data-tab="storage"                       >Storage</a>
+</nav>
+
 <div class="dashboard" id="dashboard">
 
-  <!-- Overview -->
-  <section class="section">
-    <h2 class="section-title">Overview</h2>
-    <div class="section-grid section-grid-3">
+   <!-- Overview -->
+  <section class="section tab-panel" id="tab-overview">
+    <div class="section-grid section-grid-1">
+
+      <!-- Process card -->
+      <div class="card" id="process-card">
+        <div class="card-header">
+          <span class="card-title">Process</span>
+          <span class="card-badge" id="process-goroutines-badge">— goroutines</span>
+        </div>
+        <div class="card-subtitle">CPU, memory, and I/O for the dovetail process. GC and goroutine counts reflect Go runtime health.</div>
+        <div class="process-charts-grid">
+          <div class="chart-container-small" id="process-cpu-chart"></div>
+          <div class="chart-container-small" id="process-mem-chart"></div>
+          <div class="chart-container-small" id="process-net-chart"></div>
+          <div class="chart-container-small" id="process-disk-chart"></div>
+        </div>
+        <div class="stat-group-label">GC</div>
+        <div class="stat-grid">
+          <div class="stat"><div class="stat-value" id="proc-num-gc">—</div><div class="stat-label">GC Runs</div></div>
+          <div class="stat"><div class="stat-value warning" id="proc-gc-pause">—</div><div class="stat-label">Last Pause</div></div>
+          <div class="stat"><div class="stat-value" id="proc-gc-cpu-frac">—</div><div class="stat-label">GC CPU %</div></div>
+        </div>
+      </div>
 
       <!-- Revision card -->
       <div class="card" id="revision-card">
         <div class="card-header">
           <span class="card-title">Revision</span>
+          <span class="card-badge leader-badge" id="rev-leader-badge" style="display:none">Leader</span>
         </div>
-        <div class="card-subtitle">Current write position in the event log. Compacted = oldest retained.</div>
-        <div class="stat-grid" id="revision-stats">
-          <div class="stat"><div class="stat-value primary" id="rev-current">—</div><div class="stat-label">Current</div></div>
-          <div class="stat"><div class="stat-value" id="rev-compacted">—</div><div class="stat-label">Compacted</div></div>
-          <div class="stat"><div class="stat-value" id="rev-committed">—</div><div class="stat-label">Committed</div></div>
-        </div>
+        <div class="card-subtitle">Current write position in the event log. Sequencer watermark, allocation headroom, and storage summary.</div>
+        <table class="rev-table">
+          <thead>
+            <tr><th class="rev-section" colspan="6">Position</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="rev-label">Current</td>
+              <td class="rev-value primary" id="rev-current">—</td>
+              <td class="rev-label">Compacted</td>
+              <td class="rev-value" id="rev-compacted">—</td>
+              <td class="rev-label">Committed</td>
+              <td class="rev-value" id="rev-committed">—</td>
+            </tr>
+          </tbody>
+          <thead>
+            <tr><th class="rev-section" colspan="6">Sequencer</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="rev-label">Visible</td>
+              <td class="rev-value" id="rev-visible">—</td>
+              <td class="rev-label">Next</td>
+              <td class="rev-value" id="rev-next">—</td>
+              <td class="rev-label">Headroom</td>
+              <td class="rev-value success" id="rev-headroom">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">In-Flight</td>
+              <td class="rev-value warning" id="rev-inflight">—</td>
+              <td class="rev-label">Pending Heap</td>
+              <td class="rev-value" id="rev-pending-heap">—</td>
+              <td class="rev-label">Gap</td>
+              <td class="rev-value" id="rev-gap">—</td>
+            </tr>
+          </tbody>
+          <thead>
+            <tr><th class="rev-section" colspan="6">Storage</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="rev-label">Active Keys</td>
+              <td class="rev-value primary" id="rev-active-keys">—</td>
+              <td class="rev-label">DB Size</td>
+              <td class="rev-value" id="rev-db-size">—</td>
+              <td class="rev-label"></td>
+              <td class="rev-value"></td>
+            </tr>
+          </tbody>
+        </table>
       </div>
 
-      <!-- Watch registry card -->
-      <div class="card" id="watch-card">
-        <div class="card-header">
-          <span class="card-title">Watch Registry</span>
-        </div>
-        <div class="card-subtitle">Active watch subscriptions from Kubernetes controllers. Higher = more active controllers.</div>
-        <div class="stat-grid" id="watch-stats">
-          <div class="stat"><div class="stat-value primary" id="watch-total">—</div><div class="stat-label">Total</div></div>
-          <div class="stat"><div class="stat-value" id="watch-exact">—</div><div class="stat-label">Exact</div></div>
-          <div class="stat"><div class="stat-value" id="watch-prefix">—</div><div class="stat-label">Prefix</div></div>
-          <div class="stat"><div class="stat-value" id="watch-range">—</div><div class="stat-label">Range</div></div>
-        </div>
-        <div id="watch-patterns"></div>
-      </div>
+    </div>
+  </section>
 
-      <!-- Cache card -->
-      <div class="card" id="cache-card">
+  <!-- Watch -->
+  <section class="section tab-panel hidden" id="tab-watch">
+    <div class="section-grid section-grid-1">
+
+      <!-- Watch Delivery card -->
+      <div class="card" id="watch-delivery-card">
         <div class="card-header">
-          <span class="card-title">Cache</span>
-          <span class="card-badge" id="cache-status">—</span>
+          <span class="card-title">Watch Delivery</span>
+          <span class="card-badge" id="watch-streams-badge">— streams</span>
         </div>
-        <div class="card-subtitle">In-memory key cache. Higher reads vs writes = effective caching.</div>
-        <div class="stat-grid" id="cache-stats">
-          <div class="stat"><div class="stat-value primary" id="cache-keys">—</div><div class="stat-label">Keys</div></div>
-          <div class="stat"><div class="stat-value" id="cache-data-size">—</div><div class="stat-label">Data Size</div></div>
-          <div class="stat"><div class="stat-value success" id="cache-reads">—</div><div class="stat-label">Reads</div></div>
-          <div class="stat"><div class="stat-value" id="cache-writes">—</div><div class="stat-label">Writes</div></div>
+        <div class="card-subtitle">Active watch streams and event delivery metrics. Errors or drops indicate backpressure or slow consumers.</div>
+        <div class="stat-grid">
+          <div class="stat"><div class="stat-value primary" id="watch-active-streams">—</div><div class="stat-label">Streams</div></div>
+          <div class="stat"><div class="stat-value primary" id="watch-active-watchers">—</div><div class="stat-label">Watchers</div></div>
+          <div class="stat"><div class="stat-value success" id="watch-events-delivered">—</div><div class="stat-label">Delivered</div></div>
+          <div class="stat"><div class="stat-value error" id="watch-delivery-errors">—</div><div class="stat-label">Errors</div></div>
+          <div class="stat"><div class="stat-value warning" id="watch-replay-errors">—</div><div class="stat-label">Replay Errs</div></div>
+          <div class="stat"><div class="stat-value warning" id="watch-events-dropped">—</div><div class="stat-label">Dropped</div></div>
         </div>
+        <div class="chart-container" id="watch-delivery-chart"></div>
+        <div id="watcher-detail"></div>
       </div>
 
     </div>
   </section>
 
   <!-- RPC Performance -->
-  <section class="section">
-    <h2 class="section-title">RPC Performance</h2>
+  <section class="section tab-panel hidden" id="tab-rpc">
     <div class="section-grid section-grid-1">
 
       <!-- RPC Latencies card -->
@@ -111,9 +179,8 @@
   </section>
 
   <!-- Infrastructure -->
-  <section class="section">
-    <h2 class="section-title">Infrastructure</h2>
-    <div class="section-grid section-grid-2">
+  <section class="section tab-panel hidden" id="tab-infrastructure">
+    <div class="section-grid section-grid-1">
 
       <!-- Write Pipeline card -->
       <div class="card" id="throughput-card">
@@ -145,13 +212,81 @@
         <div class="chart-container" id="pool-chart"></div>
       </div>
 
+      <!-- Read Pipeline card -->
+      <div class="card" id="readpipeline-card">
+        <div class="card-header">
+          <span class="card-title">Read Pipeline</span>
+        </div>
+        <div class="card-subtitle">Batching efficiency across key lookups, range reads, and the range query multiplexer. Low avg-batch or high errors indicate read pressure.</div>
+        <table class="rev-table">
+          <thead>
+            <tr><th class="rev-section" colspan="6">Key Lookups</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="rev-label">Batches/sec</td>
+              <td class="rev-value primary" id="rp-klb-batches-sec">—</td>
+              <td class="rev-label">Avg Batch</td>
+              <td class="rev-value" id="rp-klb-avg-batch">—</td>
+              <td class="rev-label">Avg Latency</td>
+              <td class="rev-value" id="rp-klb-avg-latency">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">Errors</td>
+              <td class="rev-value error" id="rp-klb-errors">—</td>
+              <td class="rev-label"></td><td class="rev-value"></td>
+              <td class="rev-label"></td><td class="rev-value"></td>
+            </tr>
+          </tbody>
+          <thead>
+            <tr><th class="rev-section" colspan="6">Range Reads</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="rev-label">Batches/sec</td>
+              <td class="rev-value primary" id="rp-rb-batches-sec">—</td>
+              <td class="rev-label">Avg Batch</td>
+              <td class="rev-value" id="rp-rb-avg-batch">—</td>
+              <td class="rev-label">Avg Latency</td>
+              <td class="rev-value" id="rp-rb-avg-latency">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">Errors</td>
+              <td class="rev-value error" id="rp-rb-errors">—</td>
+              <td class="rev-label"></td><td class="rev-value"></td>
+              <td class="rev-label"></td><td class="rev-value"></td>
+            </tr>
+          </tbody>
+          <thead>
+            <tr><th class="rev-section" colspan="6">Multiplexer</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="rev-label">Batches/sec</td>
+              <td class="rev-value primary" id="rp-rm-batches-sec">—</td>
+              <td class="rev-label">Avg Batch</td>
+              <td class="rev-value" id="rp-rm-avg-batch">—</td>
+              <td class="rev-label">Avg Latency</td>
+              <td class="rev-value" id="rp-rm-avg-latency">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">Errors</td>
+              <td class="rev-value error" id="rp-rm-errors">—</td>
+              <td class="rev-label">Reconnects</td>
+              <td class="rev-value warning" id="rp-rm-reconnects">—</td>
+              <td class="rev-label"></td><td class="rev-value"></td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="chart-container" id="readpipeline-chart"></div>
+      </div>
+
     </div>
   </section>
 
   <!-- Storage -->
-  <section class="section">
-    <h2 class="section-title">Storage</h2>
-    <div class="section-grid section-grid-2">
+  <section class="section tab-panel hidden" id="tab-storage">
+    <div class="section-grid section-grid-1">
 
       <!-- Key space card -->
       <div class="card" id="keyspace-card">
@@ -162,6 +297,88 @@
         <div class="card-subtitle">Distribution of Kubernetes resources stored in the database.</div>
         <div id="keyspace-bars"></div>
         <div class="chart-container-tall" id="keyspace-chart"></div>
+      </div>
+
+      <!-- Cache card -->
+      <div class="card" id="cache-card">
+        <div class="card-header">
+          <span class="card-title">Cache</span>
+          <span class="card-badge" id="cache-status">—</span>
+        </div>
+        <div class="card-subtitle">Two-tier event cache (memory → disk). Note: single-key lookups bypass the cache; hit rate reflects range and snapshot reads only.</div>
+        <table class="rev-table">
+          <thead>
+            <tr><th class="rev-section" colspan="6">Performance</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="rev-label">Hits</td>
+              <td class="rev-value success" id="cache-hits">—</td>
+              <td class="rev-label">Misses</td>
+              <td class="rev-value warning" id="cache-misses">—</td>
+              <td class="rev-label">Hit Rate</td>
+              <td class="rev-value primary" id="cache-hit-rate">—</td>
+            </tr>
+          </tbody>
+          <thead>
+            <tr><th class="rev-section" colspan="6">Memory</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="rev-label">Entries</td>
+              <td class="rev-value" id="cache-entries">—</td>
+              <td class="rev-label">Used</td>
+              <td class="rev-value" id="cache-memory-used">—</td>
+              <td class="rev-label">Limit</td>
+              <td class="rev-value" id="cache-memory-limit">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">Utilization</td>
+              <td class="rev-value" id="cache-utilization">—</td>
+              <td class="rev-label"></td><td class="rev-value"></td>
+              <td class="rev-label"></td><td class="rev-value"></td>
+            </tr>
+          </tbody>
+          <thead>
+            <tr><th class="rev-section" colspan="6">Disk</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="rev-label">Keys</td>
+              <td class="rev-value primary" id="cache-keys">—</td>
+              <td class="rev-label">Data Size</td>
+              <td class="rev-value" id="cache-data-size">—</td>
+              <td class="rev-label">Reads</td>
+              <td class="rev-value success" id="cache-reads">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">Writes</td>
+              <td class="rev-value" id="cache-writes">—</td>
+              <td class="rev-label"></td><td class="rev-value"></td>
+              <td class="rev-label"></td><td class="rev-value"></td>
+            </tr>
+          </tbody>
+          <thead>
+            <tr><th class="rev-section" colspan="6">Write-Behind</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="rev-label">Evictions</td>
+              <td class="rev-value" id="cache-evictions">—</td>
+              <td class="rev-label">Skipped</td>
+              <td class="rev-value" id="cache-skipped-writes">—</td>
+              <td class="rev-label">Flushed</td>
+              <td class="rev-value" id="cache-flushed">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">Flush Errors</td>
+              <td class="rev-value" id="cache-flush-errors">—</td>
+              <td class="rev-label">Pending</td>
+              <td class="rev-value" id="cache-pending-flushes">—</td>
+              <td class="rev-label"></td><td class="rev-value"></td>
+            </tr>
+          </tbody>
+        </table>
       </div>
 
     </div>
