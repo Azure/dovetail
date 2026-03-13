@@ -204,15 +204,48 @@ type WatcherHealthSnap struct {
 	// Key is the key or key-prefix being watched, formatted as a string.
 	Key string `json:"key"`
 
+	// RangeEnd is the exclusive end of the key range for range watches.
+	// Empty for single-key or prefix watches.
+	RangeEnd string `json:"range_end,omitempty"`
+
+	// StartRevision is the revision where this watcher began.
+	StartRevision int64 `json:"start_revision"`
+
 	// ChannelLen is the number of events currently buffered in the watcher's channel.
 	ChannelLen int `json:"channel_len"`
 
 	// ChannelCap is the total capacity of the watcher's event channel.
 	ChannelCap int `json:"channel_cap"`
 
+	// ChannelUtilization is the channel fill percentage (0–100).
+	ChannelUtilization float64 `json:"channel_utilization"`
+
 	// EventsDelivered is the total number of events sent to the gRPC client
 	// since the watcher was registered.
 	EventsDelivered int64 `json:"events_delivered"`
+
+	// DeliveryErrors is the count of w.Send() failures since the watcher was registered.
+	DeliveryErrors int64 `json:"delivery_errors"`
+
+	// EventsDropped is the count of events filtered by eventMatchesWatcher in stream().
+	EventsDropped int64 `json:"events_dropped"`
+
+	// BatchesSent is the number of WatchResponse batches sent to the gRPC client.
+	BatchesSent int64 `json:"batches_sent"`
+
+	// AvgBatchSize is the average number of events per sent batch.
+	// Zero if no batches have been sent yet.
+	AvgBatchSize float64 `json:"avg_batch_size"`
+
+	// ClientAddr is the remote address of the gRPC client.
+	// Currently always empty; reserved for future use.
+	ClientAddr string `json:"client_addr,omitempty"`
+
+	// CreatedAt is the RFC3339 timestamp when this watcher was registered.
+	CreatedAt string `json:"created_at,omitempty"`
+
+	// Lag is the number of revisions this watcher is behind the current safe revision.
+	Lag int64 `json:"lag"`
 
 	// LastDrainAgo is how long ago the stream() goroutine last read an event
 	// from the watcher's channel. Zero if no event has been drained yet.
@@ -318,6 +351,23 @@ type WatcherInfo struct {
 	// whenever a progress notification is successfully sent (channel has room).
 	// Zero means the channel is not currently stuck.
 	channelFullSince int64
+
+	// deliveryErrors is the count of w.Send() failures observed by stream().
+	// Incremented atomically when gRPC Send returns a non-nil error.
+	deliveryErrors int64
+
+	// eventsDropped is the count of events filtered out by eventMatchesWatcher
+	// inside stream() before they reached the gRPC client.
+	// Incremented atomically.
+	eventsDropped int64
+
+	// batchesSent is the count of WatchResponse batches sent via w.Send().
+	// Incremented atomically by RecordSend.
+	batchesSent int64
+
+	// createdAtNano is the UnixNano timestamp when this WatcherInfo was created.
+	// Set once in NewWatcherInfo; immutable after that.
+	createdAtNano int64
 }
 
 // NewWatcherInfo creates a new watcher with the specified configuration.
@@ -354,6 +404,7 @@ func NewWatcherInfo(watchID, startRev int64, key []byte, rangeEnd []byte, prevKv
 		filters:               filters,
 		lastDeliveredRevision: startRev - 1, // Initialize to startRev-1 so events at startRev are delivered
 		notifyCh:              make(chan struct{}, 1),
+		createdAtNano:         time.Now().UnixNano(),
 	}
 }
 
@@ -465,11 +516,24 @@ func (w *WatcherInfo) RecordDrain() {
 }
 
 // RecordSend records the wall-clock duration of a single w.Send() call and
-// increments the delivered-events counter by n.
+// increments the delivered-events counter by n and the batches-sent counter by 1.
 // Thread-safe; may be called from any goroutine.
 func (w *WatcherInfo) RecordSend(d time.Duration, n int64) {
 	atomic.StoreInt64(&w.lastSendNanos, int64(d))
 	atomic.AddInt64(&w.eventsDelivered, n)
+	atomic.AddInt64(&w.batchesSent, 1)
+}
+
+// IncrDeliveryErrors increments the delivery error counter by 1.
+// Thread-safe; called by stream() when w.Send() returns a non-nil error.
+func (w *WatcherInfo) IncrDeliveryErrors() {
+	atomic.AddInt64(&w.deliveryErrors, 1)
+}
+
+// IncrEventsDropped increments the dropped-events counter by 1.
+// Thread-safe; called by stream() when eventMatchesWatcher returns false.
+func (w *WatcherInfo) IncrEventsDropped() {
+	atomic.AddInt64(&w.eventsDropped, 1)
 }
 
 // markChannelFull sets channelFullSince to now (via CAS) if not already set.
@@ -651,6 +715,7 @@ func (b *DefaultBroadcaster) Get(watchID int64) *WatcherInfo {
 func (b *DefaultBroadcaster) WatcherHealthStats() []WatcherHealthSnap {
 	now := time.Now()
 	nowNano := now.UnixNano()
+	safeRev := b.store.SafeRevision()
 
 	b.mu.RLock()
 	snaps := make([]WatcherHealthSnap, 0, len(b.watchers))
@@ -667,15 +732,49 @@ func (b *DefaultBroadcaster) WatcherHealthStats() []WatcherHealthSnap {
 			channelFullFor = time.Duration(nowNano - channelFullSince)
 		}
 
+		chLen := len(w.ch)
+		chCap := cap(w.ch)
+		var chUtil float64
+		if chCap > 0 {
+			chUtil = float64(chLen) / float64(chCap) * 100
+		}
+
+		lastDelivered := w.LastDeliveredRevision()
+		lag := safeRev - lastDelivered
+		if lag < 0 {
+			lag = 0
+		}
+
+		batchesSent := atomic.LoadInt64(&w.batchesSent)
+		eventsDelivered := atomic.LoadInt64(&w.eventsDelivered)
+		var avgBatchSize float64
+		if batchesSent > 0 {
+			avgBatchSize = float64(eventsDelivered) / float64(batchesSent)
+		}
+
+		var createdAt string
+		if w.createdAtNano > 0 {
+			createdAt = time.Unix(0, w.createdAtNano).UTC().Format(time.RFC3339)
+		}
+
 		snaps = append(snaps, WatcherHealthSnap{
 			WatchID:               w.watchID,
 			Key:                   string(w.key),
-			ChannelLen:            len(w.ch),
-			ChannelCap:            cap(w.ch),
-			EventsDelivered:       atomic.LoadInt64(&w.eventsDelivered),
+			RangeEnd:              string(w.rangeEnd),
+			StartRevision:         w.startRev,
+			ChannelLen:            chLen,
+			ChannelCap:            chCap,
+			ChannelUtilization:    chUtil,
+			EventsDelivered:       eventsDelivered,
+			DeliveryErrors:        atomic.LoadInt64(&w.deliveryErrors),
+			EventsDropped:         atomic.LoadInt64(&w.eventsDropped),
+			BatchesSent:           batchesSent,
+			AvgBatchSize:          avgBatchSize,
+			CreatedAt:             createdAt,
+			Lag:                   lag,
 			LastDrainAgo:          lastDrainAgo,
 			LastSendDuration:      time.Duration(atomic.LoadInt64(&w.lastSendNanos)),
-			LastDeliveredRevision: w.LastDeliveredRevision(),
+			LastDeliveredRevision: lastDelivered,
 			Replaying:             w.isReplaying(),
 			ChannelFullFor:        channelFullFor,
 		})

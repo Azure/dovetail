@@ -35,7 +35,7 @@ const (
 
 	// expectedIndexCount is the number of indexes createSchema creates.
 	// Update this whenever a new CREATE INDEX is added to createSchema.
-	expectedIndexCount = 12
+	expectedIndexCount = 13
 
 	// expectedSequenceCount is the number of sequences createSchema creates.
 	// Update this whenever a new CREATE SEQUENCE is added to createSchema.
@@ -44,7 +44,13 @@ const (
 	// expectedMigrationColumnCount is the number of ADD COLUMN IF NOT EXISTS
 	// migration columns createSchema adds. Update this whenever a new migration
 	// column is added to createSchema.
-	expectedMigrationColumnCount = 9
+	//
+	// Breakdown (counted as occurrences across kv_events, kv_latest, kv_leases):
+	//   kv_events:  prev_event_id, mod_revision, create_revision, lease_id, version, event_type = 6
+	//   kv_latest:  prev_event_id, mod_revision, create_revision, lease_id, version, event_type = 6
+	//   kv_leases:  expired, expired_by, expired_at                                             = 3
+	//   Total = 15
+	expectedMigrationColumnCount = 15
 )
 
 // schemaIsComplete queries PostgreSQL system catalogs to determine whether all
@@ -75,6 +81,7 @@ func schemaIsComplete(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 			     'kv_events_revision_idx','kv_events_key_idx','kv_events_event_id_idx',
 			     'kv_latest_event_id_idx','kv_latest_create_revision_idx',
 			     'kv_latest_mod_revision_idx','kv_latest_version_idx',
+			     'kv_latest_prev_event_id_idx',
 			     'kv_leases_expires_at_idx','kv_key_leases_key_idx',
 			     'kv_watch_registry_heartbeat_idx',
 			     'kv_watch_index_scan_idx','kv_watch_index_revision_idx'
