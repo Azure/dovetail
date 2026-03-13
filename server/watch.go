@@ -13,6 +13,7 @@ import (
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -132,6 +133,13 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 				t.CreateRequest.ProgressNotify,
 				filters,
 			)
+
+			// Attach the gRPC client address to the watcher for health stats.
+			if p, ok := peer.FromContext(w.Context()); ok {
+				if wi := s.broadcaster.Get(watchID); wi != nil {
+					wi.SetClientAddr(p.Addr.String())
+				}
+			}
 
 			logger.InfoContext(w.Context(), "New watch created",
 				"watchID", watchID,

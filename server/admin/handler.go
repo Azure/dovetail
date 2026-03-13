@@ -53,6 +53,7 @@ var categories = []string{
 	"revision",
 	"keyspace",
 	"process",
+	"readpipeline",
 }
 
 // handleMetrics returns the latest snapshot for all categories.

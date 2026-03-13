@@ -238,7 +238,7 @@ type WatcherHealthSnap struct {
 	AvgBatchSize float64 `json:"avg_batch_size"`
 
 	// ClientAddr is the remote address of the gRPC client.
-	// Currently always empty; reserved for future use.
+	// Populated from the gRPC peer info when the watcher is registered.
 	ClientAddr string `json:"client_addr,omitempty"`
 
 	// CreatedAt is the RFC3339 timestamp when this watcher was registered.
@@ -368,6 +368,11 @@ type WatcherInfo struct {
 	// createdAtNano is the UnixNano timestamp when this WatcherInfo was created.
 	// Set once in NewWatcherInfo; immutable after that.
 	createdAtNano int64
+
+	// clientAddr is the remote address of the gRPC client that registered this
+	// watcher (e.g. "192.0.2.1:54321"). Set once by the gRPC layer immediately
+	// after RegisterWithFilter returns; immutable after that.
+	clientAddr string
 }
 
 // NewWatcherInfo creates a new watcher with the specified configuration.
@@ -435,6 +440,14 @@ func (w *WatcherInfo) SetLastDeliveredRevision(rev int64) {
 	// Log warning but don't fail - the value will be set eventually by another goroutine
 	logger.Warn("SetLastDeliveredRevision: CAS loop exceeded max retries",
 		"watchID", w.watchID, "targetRev", rev, "currentRev", atomic.LoadInt64(&w.lastDeliveredRevision))
+}
+
+// SetClientAddr records the remote address of the gRPC client that owns this
+// watcher. It is called once by the gRPC layer immediately after
+// RegisterWithFilter returns, before any concurrent reader can observe the
+// watcher, so no synchronisation is required.
+func (w *WatcherInfo) SetClientAddr(addr string) {
+	w.clientAddr = addr
 }
 
 // StartRevision returns the revision where this watcher began.
@@ -770,6 +783,7 @@ func (b *DefaultBroadcaster) WatcherHealthStats() []WatcherHealthSnap {
 			EventsDropped:         atomic.LoadInt64(&w.eventsDropped),
 			BatchesSent:           batchesSent,
 			AvgBatchSize:          avgBatchSize,
+			ClientAddr:            w.clientAddr,
 			CreatedAt:             createdAt,
 			Lag:                   lag,
 			LastDrainAgo:          lastDrainAgo,

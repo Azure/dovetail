@@ -25,14 +25,14 @@ const (
 	keySpaceCollectInterval = 30 * time.Second
 
 	// Category names used as adminstore key prefixes.
-	categoryRPC       = "rpc"
-	categoryCommandQ  = "cmdq"
-	categoryPool      = "pool"
-	categoryWatch     = "watch"
-	categoryCache     = "cache"
-	categoryRevision  = "revision"
-	categoryKeySpace  = "keyspace"
-	categoryKeyLookup = "keylookup"
+	categoryRPC          = "rpc"
+	categoryCommandQ     = "cmdq"
+	categoryPool         = "pool"
+	categoryWatch        = "watch"
+	categoryCache        = "cache"
+	categoryRevision     = "revision"
+	categoryKeySpace     = "keyspace"
+	categoryReadPipeline = "readpipeline"
 )
 
 // AdminCollector runs a background goroutine that periodically gathers server
@@ -46,6 +46,12 @@ type AdminCollector struct {
 
 	// proc is a gopsutil handle for RSS/CPU/disk stats; nil = graceful no-op.
 	proc *process.Process
+
+	// storageMu guards the storage fields below, which are written by
+	// collectKeySpace (30s ticker) and read by collectRevisionStats (5s ticker).
+	storageMu         sync.RWMutex
+	storageActiveKeys int64
+	storageDataSize   int64
 
 	wg   sync.WaitGroup
 	done chan struct{}
@@ -106,7 +112,7 @@ func (c *AdminCollector) collectMetrics(ctx context.Context) {
 	c.collectWatchStats()
 	c.collectCacheStats()
 	c.collectRevisionStats(ctx)
-	c.collectKeyLookupBatcherStats()
+	c.collectReadPipelineStats()
 	c.collectProcessStats()
 }
 
@@ -362,13 +368,27 @@ func extractResourceType(key string) string {
 type CacheSnapshot struct {
 	Timestamp time.Time `json:"ts"`
 	Enabled   bool      `json:"enabled"`
-	Keys      int64     `json:"keys"`
-	DataSize  int64     `json:"data_size"`
-	IndexSize int64     `json:"index_size"`
-	Reads     int64     `json:"reads"`
-	Writes    int64     `json:"writes"`
-	Deletes   int64     `json:"deletes"`
-	Segments  int64     `json:"segments"`
+	// Disk layer stats (from bitcache.Stats)
+	Keys      int64 `json:"keys"`
+	DataSize  int64 `json:"data_size"`
+	IndexSize int64 `json:"index_size"`
+	Reads     int64 `json:"reads"`
+	Writes    int64 `json:"writes"`
+	Deletes   int64 `json:"deletes"`
+	Segments  int64 `json:"segments"`
+	// Memory layer stats (from bitcache.MemStats)
+	Entries         int64   `json:"entries"`
+	MemoryUsed      int64   `json:"memory_used"`
+	MemoryLimit     int64   `json:"memory_limit"`
+	Hits            int64   `json:"hits"`
+	Misses          int64   `json:"misses"`
+	HitRate         float64 `json:"hit_rate"`
+	Utilization     float64 `json:"utilization"`
+	ForcedEvictions int64   `json:"forced_evictions"`
+	SkippedWrites   int64   `json:"skipped_writes"`
+	FlushedEntries  int64   `json:"flushed_entries"`
+	FlushErrors     int64   `json:"flush_errors"`
+	PendingFlushes  int64   `json:"pending_flushes"`
 }
 
 func (c *AdminCollector) collectCacheStats() {
@@ -383,14 +403,28 @@ func (c *AdminCollector) collectCacheStats() {
 	}
 
 	if store.cacheManager.IsOpen() {
-		stats := store.cacheManager.Stats()
-		snap.Keys = stats.Keys
-		snap.DataSize = stats.DataSize
-		snap.IndexSize = stats.IndexSize
-		snap.Reads = stats.Reads
-		snap.Writes = stats.Writes
-		snap.Deletes = stats.Deletes
-		snap.Segments = stats.Segments
+		ds := store.cacheManager.Stats()
+		snap.Keys = ds.Keys
+		snap.DataSize = ds.DataSize
+		snap.IndexSize = ds.IndexSize
+		snap.Reads = ds.Reads
+		snap.Writes = ds.Writes
+		snap.Deletes = ds.Deletes
+		snap.Segments = ds.Segments
+
+		ms := store.cacheManager.MemStats()
+		snap.Entries = ms.Entries
+		snap.MemoryUsed = ms.MemoryUsed
+		snap.MemoryLimit = ms.MemoryLimit
+		snap.Hits = ms.Hits
+		snap.Misses = ms.Misses
+		snap.HitRate = ms.HitRate
+		snap.Utilization = ms.Utilization
+		snap.ForcedEvictions = ms.ForcedEvictions
+		snap.SkippedWrites = ms.SkippedWrites
+		snap.FlushedEntries = ms.FlushedEntries
+		snap.FlushErrors = ms.FlushErrors
+		snap.PendingFlushes = ms.PendingFlushes
 	}
 
 	data, err := json.Marshal(snap)
@@ -403,22 +437,31 @@ func (c *AdminCollector) collectCacheStats() {
 	}
 }
 
-// ---------- Key lookup batcher stats ----------
+// ---------- Read pipeline stats ----------
 
-// KeyLookupBatcherSnapshot is the JSON-serializable key lookup batcher metrics.
-type KeyLookupBatcherSnapshot struct {
-	Timestamp       time.Time `json:"ts"`
-	BatchesExecuted int64     `json:"batches_executed"`
-	KeysProcessed   int64     `json:"keys_processed"`
-	RequestsCulled  int64     `json:"requests_culled"`
-	Errors          int64     `json:"errors"`
-	DrainFlushes    int64     `json:"drain_flushes"`
-	TimerFlushes    int64     `json:"timer_flushes"`
-	SizeFlushes     int64     `json:"size_flushes"`
-	TotalQueryNs    int64     `json:"total_query_ns"`
+// ReadPipelineSnapshot is the combined JSON-serializable snapshot for the full
+// read pipeline: KeyLookupBatcher (klb), ReadBatcher (rb), and RangeQueryMultiplexer (rm).
+type ReadPipelineSnapshot struct {
+	Timestamp time.Time `json:"ts"`
+	// KeyLookupBatcher counters
+	KlbBatchesExecuted int64 `json:"klb_batches_executed"`
+	KlbKeysProcessed   int64 `json:"klb_keys_processed"`
+	KlbTotalQueryNs    int64 `json:"klb_total_query_ns"`
+	KlbErrors          int64 `json:"klb_errors"`
+	// ReadBatcher counters
+	RbBatchesExecuted  int64 `json:"rb_batches_executed"`
+	RbQueriesProcessed int64 `json:"rb_queries_processed"`
+	RbTotalQueryNs     int64 `json:"rb_total_query_ns"`
+	RbErrors           int64 `json:"rb_errors"`
+	// RangeQueryMultiplexer counters
+	RmBatchesExecuted  int64 `json:"rm_batches_executed"`
+	RmQueriesProcessed int64 `json:"rm_queries_processed"`
+	RmTotalQueryNs     int64 `json:"rm_total_query_ns"`
+	RmErrors           int64 `json:"rm_errors"`
+	RmReconnects       int64 `json:"rm_reconnects"`
 }
 
-func (c *AdminCollector) collectKeyLookupBatcherStats() {
+func (c *AdminCollector) collectReadPipelineStats() {
 	store, ok := c.server.store.(*Store)
 	if !ok {
 		return
@@ -429,17 +472,28 @@ func (c *AdminCollector) collectKeyLookupBatcherStats() {
 		return
 	}
 
-	stats := pgBackend.KeyLookupBatcherStats()
-	snap := KeyLookupBatcherSnapshot{
-		Timestamp:       time.Now(),
-		BatchesExecuted: stats.BatchesExecuted,
-		KeysProcessed:   stats.KeysProcessed,
-		RequestsCulled:  stats.RequestsCulled,
-		Errors:          stats.Errors,
-		DrainFlushes:    stats.DrainFlushes,
-		TimerFlushes:    stats.TimerFlushes,
-		SizeFlushes:     stats.SizeFlushes,
-		TotalQueryNs:    stats.TotalQueryNs,
+	klb := pgBackend.KeyLookupBatcherStats()
+	var rb ReadBatcherStats
+	if store.readBatcher != nil {
+		rb = store.readBatcher.Stats()
+	}
+	rm := pgBackend.RangeMultiplexerStats()
+
+	snap := ReadPipelineSnapshot{
+		Timestamp:          time.Now(),
+		KlbBatchesExecuted: klb.BatchesExecuted,
+		KlbKeysProcessed:   klb.KeysProcessed,
+		KlbTotalQueryNs:    klb.TotalQueryNs,
+		KlbErrors:          klb.Errors,
+		RbBatchesExecuted:  rb.BatchesExecuted,
+		RbQueriesProcessed: rb.QueriesProcessed,
+		RbTotalQueryNs:     rb.TotalQueryNs,
+		RbErrors:           rb.Errors,
+		RmBatchesExecuted:  rm.BatchesExecuted,
+		RmQueriesProcessed: rm.QueriesProcessed,
+		RmTotalQueryNs:     rm.TotalQueryNs,
+		RmErrors:           rm.Errors,
+		RmReconnects:       rm.Reconnects,
 	}
 
 	data, err := json.Marshal(snap)
@@ -447,8 +501,8 @@ func (c *AdminCollector) collectKeyLookupBatcherStats() {
 		return
 	}
 
-	if err := c.store.WriteSnapshot(categoryKeyLookup, data); err != nil {
-		logger.Debug("admin collector: failed to write key lookup batcher stats", "error", err)
+	if err := c.store.WriteSnapshot(categoryReadPipeline, data); err != nil {
+		logger.Debug("admin collector: failed to write read pipeline stats", "error", err)
 	}
 }
 
@@ -460,6 +514,15 @@ type RevisionSnapshot struct {
 	Revision             int64     `json:"revision"`
 	CompactedRevision    int64     `json:"compacted_revision"`
 	MaxCommittedRevision int64     `json:"max_committed_revision"`
+	// Sequencer fields (populated when revisionSequencer is available)
+	VisibleRevision    int64 `json:"visible_revision"`
+	NextRevision       int64 `json:"next_revision"`
+	AllocationHeadroom int64 `json:"allocation_headroom"`
+	InFlightEstimate   int64 `json:"in_flight_estimate"`
+	WatermarkGap       int64 `json:"watermark_gap"`
+	// Storage fields (populated by collectKeySpace on 30s ticker)
+	ActiveKeys int64 `json:"active_keys"`
+	DataSize   int64 `json:"data_size"`
 }
 
 func (c *AdminCollector) collectRevisionStats(_ context.Context) {
@@ -469,6 +532,22 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 		CompactedRevision:    c.server.store.CompactedRevision(),
 		MaxCommittedRevision: c.server.store.MaxCommittedRevision(),
 	}
+
+	// Populate sequencer fields when available (Store type with revisionSequencer).
+	if concreteStore, ok := c.server.store.(*Store); ok && concreteStore.revisionSequencer != nil {
+		seq := concreteStore.revisionSequencer.Snapshot()
+		snap.VisibleRevision = seq.VisibleRevision
+		snap.NextRevision = seq.NextRevision
+		snap.AllocationHeadroom = seq.AllocationHeadroom
+		snap.InFlightEstimate = seq.InFlightEstimate
+		snap.WatermarkGap = seq.WatermarkGap
+	}
+
+	// Carry forward storage fields written by collectKeySpace (30s ticker).
+	c.storageMu.RLock()
+	snap.ActiveKeys = c.storageActiveKeys
+	snap.DataSize = c.storageDataSize
+	c.storageMu.RUnlock()
 
 	data, err := json.Marshal(snap)
 	if err != nil {
@@ -555,6 +634,25 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 		logger.Debug("admin collector: error iterating key space rows", "error", err)
 		return
 	}
+
+	// Query active key count (event_type=0 means live/put, not deleted).
+	// kv_latest already filters to the latest event per key, so this is a cheap count.
+	var activeKeys int64
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM kv_latest WHERE event_type = 0`).Scan(&activeKeys); err != nil {
+		logger.Debug("admin collector: failed to query active keys", "error", err)
+	}
+
+	// Query database size — used in the Revision card Storage section.
+	dataSize, err := pgBackend.DatabaseSize(ctx)
+	if err != nil {
+		logger.Debug("admin collector: failed to query database size", "error", err)
+	}
+
+	// Persist storage fields so collectRevisionStats can embed them.
+	c.storageMu.Lock()
+	c.storageActiveKeys = activeKeys
+	c.storageDataSize = dataSize
+	c.storageMu.Unlock()
 
 	snap := KeySpaceSnapshot{
 		Timestamp:     time.Now(),
