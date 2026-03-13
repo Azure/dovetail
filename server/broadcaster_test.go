@@ -89,11 +89,12 @@ func (m *mockBroadcasterStorer) UnsubscribeWatermark(ch chan int64) {}
 
 // mockBackendSnapshot implements backend.Snapshot for testing
 type mockBackendSnapshot struct {
-	scanWatchIndexFn    func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error)
-	scanWatchIndexAllFn func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error)
-	getEventByIDFn      func(ctx context.Context, eventID int64) (*backend.Event, error)
-	forEachEventFn      func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error
-	closeFn             func() error
+	scanWatchIndexFn      func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error)
+	scanWatchIndexAllFn   func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error)
+	getEventByIDFn        func(ctx context.Context, eventID int64) (*backend.Event, error)
+	batchGetEventsByIDsFn func(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error)
+	forEachEventFn        func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error
+	closeFn               func() error
 }
 
 func (m *mockBackendSnapshot) GetLatestEvent(ctx context.Context, key []byte) (*backend.Event, error) {
@@ -136,6 +137,23 @@ func (m *mockBackendSnapshot) BatchGetLatestEventIDs(ctx context.Context, keys [
 }
 
 func (m *mockBackendSnapshot) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error) {
+	if m.batchGetEventsByIDsFn != nil {
+		return m.batchGetEventsByIDsFn(ctx, eventIDs)
+	}
+	// Fall back to individual GetEventByID calls if available
+	if m.getEventByIDFn != nil {
+		result := make(map[int64]*backend.Event, len(eventIDs))
+		for _, id := range eventIDs {
+			event, err := m.getEventByIDFn(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if event != nil {
+				result[id] = event
+			}
+		}
+		return result, nil
+	}
 	return nil, nil
 }
 
@@ -166,9 +184,9 @@ func (m *mockBackendSnapshot) GetKeysForLease(ctx context.Context, leaseID int64
 	return nil, nil
 }
 
-func (m *mockBackendSnapshot) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision int64) (backend.WatchIndexIterator, error) {
+func (m *mockBackendSnapshot) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (backend.WatchIndexIterator, error) {
 	if m.scanWatchIndexFn != nil {
-		return m.scanWatchIndexFn(ctx, patternType, patternKey, minRevision, maxRevision)
+		return m.scanWatchIndexFn(ctx, patternType, patternKey, minRevision, maxRevision, minSequence, limit)
 	}
 	// Return empty iterator by default to avoid nil pointer dereference
 	return newMockWatchIndexIterator(nil), nil
@@ -1634,7 +1652,7 @@ func TestPollEvents_IteratorError(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
 			iter := &mockWatchIndexIterator{
 				nextErr: errors.New("iterator error"),
 			}
@@ -1691,7 +1709,7 @@ func TestPollEvents(t *testing.T) {
 	}
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
 			return newMockWatchIndexIterator(entries), nil
 		},
 	}
@@ -2182,7 +2200,7 @@ func TestPollEvents_EmptyEntries(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
 			// Return empty iterator
 			return newMockWatchIndexIterator(nil), nil
 		},
@@ -2404,7 +2422,7 @@ func TestPollEvents_AlreadyDelivered(t *testing.T) {
 	}
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
 			// Filter entries to match what a real DB would return for the given range.
 			var filtered []backend.WatchIndexEntry
 			for _, e := range entries {
@@ -2472,7 +2490,7 @@ func TestPollEvents_FilteredOut(t *testing.T) {
 	}
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
 			return newMockWatchIndexIterator(entries), nil
 		},
 	}
@@ -2534,7 +2552,7 @@ func TestPollEvents_WithPrevKv(t *testing.T) {
 	}
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
 			return newMockWatchIndexIterator(entries), nil
 		},
 		getEventByIDFn: func(ctx context.Context, eventID int64) (*backend.Event, error) {
@@ -2614,7 +2632,7 @@ func TestPollEvents_BlockingDelivery(t *testing.T) {
 	}
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
 			return newMockWatchIndexIterator(entries), nil
 		},
 	}
@@ -2688,7 +2706,7 @@ func TestPollEvents_ContextCancelled(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
 			return newMockWatchIndexIterator(nil), nil
 		},
 	}
@@ -3091,7 +3109,7 @@ func TestPollEvents_WatcherContextCancelled(t *testing.T) {
 	}
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
 			return newMockWatchIndexIterator(entries), nil
 		},
 	}
@@ -3166,7 +3184,7 @@ func TestWatcherLoop_PollEventsError(t *testing.T) {
 		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
 			return nil
 		},
-		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
 			n := atomic.AddInt32(&callCount, 1)
 			if n > 2 {
 				return nil, errors.New("poll error")
@@ -3269,7 +3287,7 @@ func TestWatcherLoop_TickerFallback(t *testing.T) {
 
 	pollCount := int32(0)
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
 			atomic.AddInt32(&pollCount, 1)
 			return newMockWatchIndexIterator(nil), nil
 		},
@@ -3313,7 +3331,7 @@ func TestWatcherLoop_DrainNotifications(t *testing.T) {
 
 	pollCount := int32(0)
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
 			atomic.AddInt32(&pollCount, 1)
 			return newMockWatchIndexIterator(nil), nil
 		},
@@ -3415,7 +3433,7 @@ func TestPollEvents_NoPrevKvStrip(t *testing.T) {
 	}
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
 			return newMockWatchIndexIterator(entries), nil
 		},
 		getEventByIDFn: func(ctx context.Context, eventID int64) (*backend.Event, error) {
@@ -3552,7 +3570,7 @@ func TestPollEvents_ScanWatchIndexError(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev int64) (backend.WatchIndexIterator, error) {
+		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
 			return nil, errors.New("scan error")
 		},
 	}

@@ -125,7 +125,7 @@ func (a *TxnSnapshotAdapter) GetKeysForLease(ctx context.Context, leaseID int64)
 
 // ScanWatchIndex is not supported for transaction-based snapshots.
 // Watch index scanning requires snapshot-level access.
-func (a *TxnSnapshotAdapter) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision int64) (backend.WatchIndexIterator, error) {
+func (a *TxnSnapshotAdapter) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (backend.WatchIndexIterator, error) {
 	return nil, errors.New("ScanWatchIndex not supported on TxnSnapshotAdapter")
 }
 

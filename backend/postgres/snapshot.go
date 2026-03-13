@@ -675,12 +675,33 @@ func (s *Snapshot) GetEventByID(ctx context.Context, eventID int64) (*Event, err
 
 // ScanWatchIndex returns an iterator over watch index entries for a pattern.
 // Entries are ordered by (revision, sequence) and filtered to the given revision range.
-func (s *Snapshot) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision int64) (backend.WatchIndexIterator, error) {
+// The compound cursor (minRevision, minSequence) skips entries at or before that point.
+// If limit > 0, at most limit entries are returned. Pass 0 for unlimited.
+func (s *Snapshot) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (backend.WatchIndexIterator, error) {
 	if s.closed {
 		return nil, fmt.Errorf("snapshot is closed")
 	}
 
-	rows, err := s.tx.Query(ctx, `
+	var query string
+	var args []interface{}
+
+	if minSequence > 0 {
+		// Compound cursor: skip entries at or before (minRevision, minSequence).
+		// This handles the case where a previous poll delivered some but not all
+		// events at minRevision.
+		query = `
+		SELECT pattern_type, pattern_key, revision, sequence, event_key, event_type,
+		       event_value, create_revision, mod_revision, version, COALESCE(lease_id, 0), event_id, COALESCE(prev_event_id, 0)
+		FROM kv_watch_index
+		WHERE pattern_type = $1
+		  AND pattern_key = $2
+		  AND ((revision = $3 AND sequence > $4) OR revision > $3)
+		  AND revision <= $5
+		ORDER BY revision, sequence`
+		args = []interface{}{patternType, patternKey, minRevision, minSequence, maxRevision}
+	} else {
+		// Simple revision range (no sequence cursor).
+		query = `
 		SELECT pattern_type, pattern_key, revision, sequence, event_key, event_type,
 		       event_value, create_revision, mod_revision, version, COALESCE(lease_id, 0), event_id, COALESCE(prev_event_id, 0)
 		FROM kv_watch_index
@@ -688,8 +709,15 @@ func (s *Snapshot) ScanWatchIndex(ctx context.Context, patternType backend.Watch
 		  AND pattern_key = $2
 		  AND revision >= $3
 		  AND revision <= $4
-		ORDER BY revision, sequence
-	`, patternType, patternKey, minRevision, maxRevision)
+		ORDER BY revision, sequence`
+		args = []interface{}{patternType, patternKey, minRevision, maxRevision}
+	}
+
+	if limit > 0 {
+		query += fmt.Sprintf(" LIMIT %d", limit)
+	}
+
+	rows, err := s.tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to scan watch index: %w", err)
 	}

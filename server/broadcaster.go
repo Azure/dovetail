@@ -23,8 +23,9 @@ const defaultMaxLivePollConcurrency = 10
 
 const (
 	// watcherEventChannelBufferSize is the capacity of each watcher's event channel.
-	// 10 KiB entries allows absorbing bursts without blocking the broadcaster loop.
-	watcherEventChannelBufferSize = 10 * 1024
+	// With LIMIT-based pagination (default 500 entries per poll), a smaller buffer
+	// suffices while still absorbing bursts without blocking the broadcaster loop.
+	watcherEventChannelBufferSize = 512
 
 	// watcherPollInterval is how often the broadcaster's poll loop checks for new events
 	// when no notification has been received.
@@ -316,6 +317,18 @@ type WatcherInfo struct {
 	// Must be accessed atomically using atomic.LoadInt64/StoreInt64.
 	lastDeliveredRevision int64
 
+	// lastDeliveredSequence tracks the highest sequence delivered to this watcher
+	// within the lastDeliveredRevision. This is needed because multiple events
+	// can share the same revision (e.g., a Txn modifying 5 keys), so tracking
+	// only revision would skip undelivered events at a split revision boundary.
+	// Protected by seqMu since both revision and sequence must be updated atomically.
+	lastDeliveredSequence int64
+
+	// seqMu protects coordinated updates to lastDeliveredRevision and
+	// lastDeliveredSequence. Only the poll goroutine for a given watcher writes
+	// these fields, but seqMu ensures the pair is updated atomically.
+	seqMu sync.Mutex
+
 	// cancelFn is called to cancel this watcher's context.
 	cancelFn context.CancelFunc
 
@@ -408,6 +421,7 @@ func NewWatcherInfo(watchID, startRev int64, key []byte, rangeEnd []byte, prevKv
 		progressNotify:        progressNotify,
 		filters:               filters,
 		lastDeliveredRevision: startRev - 1, // Initialize to startRev-1 so events at startRev are delivered
+		lastDeliveredSequence: 0,            // Zero means "start of revision", sequence is Snowflake ID
 		notifyCh:              make(chan struct{}, 1),
 		createdAtNano:         time.Now().UnixNano(),
 	}
@@ -417,6 +431,16 @@ func NewWatcherInfo(watchID, startRev int64, key []byte, rangeEnd []byte, prevKv
 // Thread-safe using atomic operations.
 func (w *WatcherInfo) LastDeliveredRevision() int64 {
 	return atomic.LoadInt64(&w.lastDeliveredRevision)
+}
+
+// LastDeliveredCursor returns the highest (revision, sequence) pair delivered to
+// this watcher. Both values are returned under the same lock to ensure consistency.
+func (w *WatcherInfo) LastDeliveredCursor() (int64, int64) {
+	w.seqMu.Lock()
+	rev := w.lastDeliveredRevision
+	seq := w.lastDeliveredSequence
+	w.seqMu.Unlock()
+	return rev, seq
 }
 
 // SetLastDeliveredRevision updates the highest revision delivered to this watcher.
@@ -448,6 +472,18 @@ func (w *WatcherInfo) SetLastDeliveredRevision(rev int64) {
 // watcher, so no synchronisation is required.
 func (w *WatcherInfo) SetClientAddr(addr string) {
 	w.clientAddr = addr
+}
+
+// SetLastDeliveredCursor updates both the revision and sequence cursor.
+// The cursor only advances: if the new (rev, seq) pair is not strictly greater
+// than the current pair, the call is a no-op.
+func (w *WatcherInfo) SetLastDeliveredCursor(rev, seq int64) {
+	w.seqMu.Lock()
+	defer w.seqMu.Unlock()
+	if rev > w.lastDeliveredRevision || (rev == w.lastDeliveredRevision && seq > w.lastDeliveredSequence) {
+		w.lastDeliveredRevision = rev
+		w.lastDeliveredSequence = seq
+	}
 }
 
 // StartRevision returns the revision where this watcher began.
@@ -897,16 +933,31 @@ func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 // delivers them to the watcher's channel. The livePollSem semaphore limits the
 // number of goroutines that concurrently hold a read-pool connection.
 //
+// Events are fetched in pages of defaultWatchIndexScanLimit entries using a
+// compound (revision, sequence) cursor so that a single poll cycle never loads
+// more than limit entries into memory. If fewer than limit entries match, the
+// entire available range has been consumed. Otherwise the next poll cycle
+// resumes from the cursor left by SetLastDeliveredCursor.
+//
+// The function uses a two-phase approach: first it collects entry pointers from
+// the iterator (no deep copies — the iterator allocates fresh entries per call),
+// then closes the iterator to release the pgx rows cursor. Only after the
+// cursor is released does it build events with PrevKv lookups, which may issue
+// additional SQL queries on the same snapshot transaction. pgx does not support
+// concurrent queries on the same connection, so the iterator must be closed
+// before any PrevKv lookups.
+//
 // Delivery blocks indefinitely until the watcher's channel drains or a context
 // is cancelled — it never kills the watcher for being slow.
 func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) error {
 	safeRev := b.store.SafeRevision()
-	lastRev := w.LastDeliveredRevision()
+	lastRev, lastSeq := w.LastDeliveredCursor()
 
 	// Defense-in-depth: never scan kv_watch_index below startRev. This guards
 	// against any future code path corrupting lastDeliveredRevision below startRev-1.
 	if lastRev < w.startRev-1 {
 		lastRev = w.startRev - 1
+		lastSeq = 0
 	}
 
 	if safeRev <= lastRev {
@@ -934,17 +985,36 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) err
 	// Determine pattern type and key for the watch index query.
 	backendPatternType, patternKeyBytes := b.getWatchPatternInfo(w)
 
-	// Query watch index for events in [lastRev+1, safeRev].
-	iter, err := snap.snapshot.ScanWatchIndex(ctx, backendPatternType, patternKeyBytes, lastRev+1, safeRev)
+	// Compute the cursor for ScanWatchIndex.
+	// When lastSeq > 0 we are resuming mid-revision, so minRevision stays at
+	// lastRev and minSequence is lastSeq (the query uses sequence > minSequence).
+	// When lastSeq == 0 we start from lastRev+1 with no sequence filter.
+	var minRevision, minSequence int64
+	if lastSeq > 0 {
+		minRevision = lastRev
+		minSequence = lastSeq
+	} else {
+		minRevision = lastRev + 1
+		minSequence = 0
+	}
+
+	// Query watch index with LIMIT to bound memory usage.
+	iter, err := snap.snapshot.ScanWatchIndex(ctx, backendPatternType, patternKeyBytes,
+		minRevision, safeRev, minSequence, backend.DefaultWatchIndexScanLimit)
 	if err != nil {
 		snap.Close()
 		<-b.livePollSem
 		return fmt.Errorf("failed to scan watch index: %w", err)
 	}
 
-	// Collect and deep-copy entries so we can close the iterator and release
-	// the semaphore before delivering events to the watcher channel.
+	// Phase 1: Collect entry pointers from the iterator.
+	// The iterator allocates a new *WatchIndexEntry per Next() call, so
+	// deep copies are unnecessary. We must close the iterator BEFORE doing
+	// any PrevKv lookups because pgx does not support concurrent queries on
+	// the same connection/transaction — the rows cursor must be released first.
 	var entries []*backend.WatchIndexEntry
+	var lastEntryRev, lastEntrySeq int64
+	entriesScanned := 0
 	for {
 		if err := iter.Next(); err != nil {
 			iter.Close()
@@ -956,25 +1026,16 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) err
 			break
 		}
 		entry := iter.Entry()
-		entries = append(entries, &backend.WatchIndexEntry{
-			PatternType:    entry.PatternType,
-			PatternKey:     append([]byte{}, entry.PatternKey...),
-			Revision:       entry.Revision,
-			Sequence:       entry.Sequence,
-			EventKey:       append([]byte{}, entry.EventKey...),
-			EventType:      entry.EventType,
-			EventValue:     append([]byte{}, entry.EventValue...),
-			CreateRevision: entry.CreateRevision,
-			ModRevision:    entry.ModRevision,
-			Version:        entry.Version,
-			LeaseID:        entry.LeaseID,
-			EventID:        entry.EventID,
-			PrevEventID:    entry.PrevEventID,
-		})
+		entriesScanned++
+		lastEntryRev = entry.Revision
+		lastEntrySeq = entry.Sequence
+		entries = append(entries, entry)
 	}
 	iter.Close()
 
-	// Build all events while we still hold the snapshot (needed for GetEventByID).
+	// Phase 2: Build events from collected entries. The iterator is now closed
+	// so PrevKv lookups (which run SQL queries on the same snapshot transaction)
+	// are safe.
 	var events []mvccpb.Event
 	for _, entry := range entries {
 		event := b.buildEventFromWatchIndexEntry(ctx, snap, entry)
@@ -997,9 +1058,15 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) err
 	<-b.livePollSem
 
 	if len(events) == 0 {
-		// No matching events — advance lastDeliveredRevision to safeRev so we
-		// don't re-scan the same empty range on the next poll.
-		w.SetLastDeliveredRevision(safeRev)
+		if entriesScanned == 0 {
+			// No entries at all — advance to safeRev so we don't re-scan
+			// the same empty range on the next poll.
+			w.SetLastDeliveredCursor(safeRev, 0)
+		} else {
+			// Entries were scanned but none matched filters — advance the
+			// cursor past the last scanned entry.
+			w.SetLastDeliveredCursor(lastEntryRev, lastEntrySeq)
+		}
 		return nil
 	}
 
@@ -1012,7 +1079,7 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) err
 		case <-w.ctx.Done():
 			return w.ctx.Err()
 		case w.ch <- events[i]:
-			w.SetLastDeliveredRevision(events[i].Kv.ModRevision)
+			w.SetLastDeliveredCursor(events[i].Kv.ModRevision, lastEntrySeq)
 		}
 	}
 
@@ -1390,10 +1457,17 @@ func (b *DefaultBroadcaster) buildEventFromWatchIndexEntry(ctx context.Context, 
 		},
 	}
 
-	// Try to populate PrevKv if PrevEventID is available
+	// Try to populate PrevKv if PrevEventID is available.
+	// Route through the EventCache to avoid direct DB queries for every PrevKv
+	// lookup. The cache is populated by Range queries and previous lookups.
 	if entry.PrevEventID > 0 {
-		// Lookup previous event by event_id
-		prevEvent, err := snap.GetEventByID(ctx, entry.PrevEventID)
+		var prevEvent *backend.Event
+		var err error
+		if snap.eventCache != nil {
+			prevEvent, err = snap.eventCache.GetEventByID(ctx, snap.snapshot, entry.PrevEventID)
+		} else {
+			prevEvent, err = snap.GetEventByID(ctx, entry.PrevEventID)
+		}
 		if err == nil && prevEvent != nil {
 			event.PrevKv = &mvccpb.KeyValue{
 				Key:            prevEvent.Key,
