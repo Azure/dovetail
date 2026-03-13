@@ -141,6 +141,11 @@ const (
 	WatchPatternRange  WatchPatternType = 2
 )
 
+// DefaultWatchIndexScanLimit is the default maximum number of entries returned
+// per ScanWatchIndex call. This limits memory usage by paginating large result
+// sets across multiple poll cycles. Pass 0 to ScanWatchIndex for unlimited.
+const DefaultWatchIndexScanLimit = 500
+
 // WatchIndexEntry represents a single entry in the watch index table.
 // It contains denormalized event data for efficient watch delivery without joins.
 type WatchIndexEntry struct {
@@ -542,8 +547,12 @@ type Snapshot interface {
 
 	// ScanWatchIndex returns an iterator over watch index entries for a pattern.
 	// Entries are ordered by (revision, sequence) and filtered to the given revision range.
+	// The compound cursor (minRevision, minSequence) skips entries at or before that point:
+	//   - entries with revision < minRevision are excluded
+	//   - entries with revision == minRevision AND sequence <= minSequence are excluded
+	// If limit > 0, at most limit entries are returned. Pass 0 for unlimited.
 	// Caller must call Close() on the iterator when done.
-	ScanWatchIndex(ctx context.Context, patternType WatchPatternType, patternKey []byte, minRevision, maxRevision int64) (WatchIndexIterator, error)
+	ScanWatchIndex(ctx context.Context, patternType WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (WatchIndexIterator, error)
 
 	// ScanWatchIndexAll returns an iterator over watch index entries across ALL patterns
 	// within the given revision range. Entries are ordered by (pattern_type, pattern_key,

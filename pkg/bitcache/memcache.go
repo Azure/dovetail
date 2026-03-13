@@ -256,6 +256,12 @@ const (
 	// allocated per flush worker (128 KB). The buffer grows as needed and
 	// is reused across batches to avoid repeated allocations.
 	workerBufferInitialCapacity = 128 * 1024
+
+	// workerBufferMaxCapacity is the upper bound for per-worker byte buffers.
+	// If a buffer grows beyond this after a flush, it is replaced with a fresh
+	// buffer of workerBufferInitialCapacity to prevent long-lived oversized
+	// allocations from holding heap memory indefinitely.
+	workerBufferMaxCapacity = 4 * 1024 * 1024 // 4 MB
 )
 
 // flushJob represents entries that need to be flushed to disk
@@ -522,6 +528,11 @@ func (p *flushWorkerPool[V]) worker() {
 		// Flush accumulated batch
 		buf = p.flushAccumulated(accumulated, buf)
 		accumulated = accumulated[:0] // Reset, keep capacity
+
+		// Cap buffer growth to prevent long-lived oversized allocations.
+		if cap(buf) > workerBufferMaxCapacity {
+			buf = make([]byte, 0, workerBufferInitialCapacity)
+		}
 	}
 }
 

@@ -168,7 +168,7 @@ func (m *mockSnapshotExporter) GetKeysForLease(ctx context.Context, leaseID int6
 	return nil, nil
 }
 
-func (m *mockSnapshotExporter) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision int64) (backend.WatchIndexIterator, error) {
+func (m *mockSnapshotExporter) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (backend.WatchIndexIterator, error) {
 	return nil, nil
 }
 
