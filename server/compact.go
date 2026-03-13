@@ -99,10 +99,12 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 // It deletes rows in three phases, each in small batches to avoid blocking:
 //
 //  1. Delete tombstones from kv_latest (event_type=1 below compacted revision)
-//  2. Delete old events from kv_events that are NOT referenced by kv_latest
+//  2. Delete old events from kv_events that are NOT referenced by kv_latest as
+//     either the current event (event_id) or the previous event (prev_event_id).
+//     Preserving the previous event ensures watch delivery can populate PrevKv.
 //  3. Delete old watch index entries below compacted revision
 //
-// Uses NOT EXISTS anti-join with batched LIMIT for kv_events deletion.
+// Uses NOT EXISTS anti-joins with batched LIMIT for kv_events deletion.
 // The lastCleanedRevision is memory-only; on restart it re-scans from zero (safe but slow once).
 func (s *Store) compactEventRows(ctx context.Context) {
 	// Only postgres backend supports row-level compaction
@@ -156,7 +158,10 @@ func (s *Store) compactEventRows(ctx context.Context) {
 	}
 
 	// Phase 2: Delete old events from kv_events not referenced by kv_latest
-	// Uses NOT EXISTS anti-join to keep the latest event for every key.
+	// Uses two NOT EXISTS anti-joins:
+	//   1. Preserve the current event for every live key (l.event_id = e.event_id)
+	//   2. Preserve the previous event for every live key (l2.prev_event_id = e.event_id)
+	//      so that watch event delivery can populate PrevKv via GetEventByID.
 	for {
 		select {
 		case <-ctx.Done():
@@ -169,6 +174,7 @@ func (s *Store) compactEventRows(ctx context.Context) {
 				SELECT e.ctid FROM kv_events e
 				WHERE e.revision < $1
 				  AND NOT EXISTS (SELECT 1 FROM kv_latest l WHERE l.event_id = e.event_id)
+				  AND NOT EXISTS (SELECT 1 FROM kv_latest l2 WHERE l2.prev_event_id = e.event_id)
 				ORDER BY e.revision LIMIT $2
 			)
 		`, compactedRev, batchSize)
