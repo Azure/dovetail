@@ -558,7 +558,6 @@ func (s *Snapshot) GetExpiredLeases(ctx context.Context, limit int) ([]*LeaseEnt
 		SELECT lease_id, ttl_seconds, expires_at
 		FROM kv_leases
 		WHERE expires_at <= now()
-		ORDER BY lease_id
 	`
 	var args []any
 	if limit > 0 {
@@ -614,6 +613,40 @@ func (s *Snapshot) GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte
 	}
 
 	return keys, nil
+}
+
+// GetKeysForLeases returns all keys attached to multiple leases in a single query.
+// Returns a map of lease_id to the list of keys attached to that lease.
+func (s *Snapshot) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[int64][][]byte, error) {
+	if s.closed {
+		return nil, fmt.Errorf("snapshot is closed")
+	}
+
+	if len(leaseIDs) == 0 {
+		return make(map[int64][][]byte), nil
+	}
+
+	rows, err := s.tx.Query(ctx, `SELECT lease_id, key FROM kv_key_leases WHERE lease_id = ANY($1::bigint[])`, leaseIDs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query keys for leases: %w", err)
+	}
+	defer rows.Close()
+
+	result := make(map[int64][][]byte, len(leaseIDs))
+	for rows.Next() {
+		var leaseID int64
+		var key []byte
+		if err := rows.Scan(&leaseID, &key); err != nil {
+			return nil, fmt.Errorf("failed to scan key for lease: %w", err)
+		}
+		result[leaseID] = append(result[leaseID], key)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("keys for leases iteration error: %w", err)
+	}
+
+	return result, nil
 }
 
 // ListAllLeases returns all active leases.

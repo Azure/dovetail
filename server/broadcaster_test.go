@@ -184,6 +184,10 @@ func (m *mockBackendSnapshot) GetKeysForLease(ctx context.Context, leaseID int64
 	return nil, nil
 }
 
+func (m *mockBackendSnapshot) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[int64][][]byte, error) {
+	return nil, nil
+}
+
 func (m *mockBackendSnapshot) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (backend.WatchIndexIterator, error) {
 	if m.scanWatchIndexFn != nil {
 		return m.scanWatchIndexFn(ctx, patternType, patternKey, minRevision, maxRevision, minSequence, limit)

@@ -416,6 +416,10 @@ type Txn interface {
 	// GetKeysForLease returns all keys attached to a lease.
 	GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte, error)
 
+	// GetKeysForLeases returns all keys attached to multiple leases in a single query.
+	// Returns a map of lease_id to the list of keys attached to that lease.
+	GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[int64][][]byte, error)
+
 	// ============================================================
 	// Batch Commit Operations
 	// ============================================================
@@ -540,6 +544,10 @@ type Snapshot interface {
 
 	// GetKeysForLease returns all keys attached to a lease.
 	GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte, error)
+
+	// GetKeysForLeases returns all keys attached to multiple leases in a single query.
+	// Returns a map of lease_id to the list of keys attached to that lease.
+	GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[int64][][]byte, error)
 
 	// ============================================================
 	// Watch Index Operations

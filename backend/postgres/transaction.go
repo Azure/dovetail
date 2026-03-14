@@ -759,6 +759,14 @@ func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchR
 		batch.Queue(`DELETE FROM kv_leases WHERE lease_id = $1`, leaseID)
 	}
 
+	// Bulk cleanup kv_key_leases for deleted leases.
+	// When a lease is deleted, its key-lease mappings in kv_key_leases become orphaned.
+	// Clean them up in a single bulk DELETE instead of per-key cleanup.
+	hasLeaseKeyCleanup := len(req.LeaseDeletes) > 0
+	if hasLeaseKeyCleanup {
+		batch.Queue(`DELETE FROM kv_key_leases WHERE lease_id = ANY($1::bigint[])`, req.LeaseDeletes)
+	}
+
 	// Send the batch
 	results := t.tx.SendBatch(ctx, batch)
 
@@ -818,6 +826,12 @@ func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchR
 			return nil, fmt.Errorf("lease delete failed: %w", err)
 		}
 	}
+	if hasLeaseKeyCleanup {
+		if _, err := results.Exec(); err != nil {
+			results.Close()
+			return nil, fmt.Errorf("lease key cleanup failed: %w", err)
+		}
+	}
 
 	results.Close()
 
@@ -871,6 +885,36 @@ func (t *Transaction) GetKeysForLease(ctx context.Context, leaseID int64) ([][]b
 	}
 
 	return keys, nil
+}
+
+// GetKeysForLeases returns all keys attached to multiple leases in a single query.
+// Returns a map of lease_id to the list of keys attached to that lease.
+func (t *Transaction) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[int64][][]byte, error) {
+	if len(leaseIDs) == 0 {
+		return make(map[int64][][]byte), nil
+	}
+
+	rows, err := t.tx.Query(ctx, `SELECT lease_id, key FROM kv_key_leases WHERE lease_id = ANY($1::bigint[])`, leaseIDs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query keys for leases: %w", err)
+	}
+	defer rows.Close()
+
+	result := make(map[int64][][]byte, len(leaseIDs))
+	for rows.Next() {
+		var leaseID int64
+		var key []byte
+		if err := rows.Scan(&leaseID, &key); err != nil {
+			return nil, fmt.Errorf("failed to scan key for lease: %w", err)
+		}
+		result[leaseID] = append(result[leaseID], key)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("keys for leases iteration error: %w", err)
+	}
+
+	return result, nil
 }
 
 // GetLeaseNew retrieves lease information from kv_leases table.
