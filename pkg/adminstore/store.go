@@ -51,8 +51,10 @@ const (
 	targetFileSize = 4 << 20
 
 	// timeBucketSeconds is the width of each time bucket in seconds.
-	// Metrics are bucketed into 10-second intervals.
-	timeBucketSeconds = 10
+	// Must match metricsCollectInterval (5s) so each collector write
+	// produces a unique key; a wider bucket silently overwrites earlier
+	// snapshots within the same window.
+	timeBucketSeconds = 5
 )
 
 // Entry represents a single metrics entry read from the store.

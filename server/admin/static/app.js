@@ -1502,14 +1502,16 @@
     }
 
     // Compute per-second rates from cumulative counters (delta between consecutive samples).
-    // dt is fixed at the poll interval in seconds.
-    var dt = 5; // POLL_INTERVAL / 1000
+    // dt is derived from actual entry timestamps to handle variable spacing
+    // (e.g. time-bucket granularity differs from poll interval, or gaps after restart).
     var reqSec = [], errSec = [];
     for (var i = 0; i < md.counts.length; i++) {
       if (i === 0) {
         reqSec.push(null);
         errSec.push(null);
       } else {
+        var dt = (new Date(md.times[i]) - new Date(md.times[i - 1])) / 1000;
+        if (dt <= 0 || isNaN(dt)) dt = POLL_INTERVAL / 1000;
         reqSec.push(Math.max(0, md.counts[i] - md.counts[i - 1]) / dt);
         errSec.push(Math.max(0, md.errorCounts[i] - md.errorCounts[i - 1]) / dt);
       }
