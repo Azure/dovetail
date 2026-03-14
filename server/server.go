@@ -136,8 +136,7 @@ type Options struct {
 	PutTimeout time.Duration // Context timeout for Put RPC (default 10s)
 	TxnTimeout time.Duration // Context timeout for Txn RPC (default 10s)
 
-	// Profiling and logging (C16/C17)
-	ProfileRate        int // Sampling rate for block/mutex/CPU profiling (default 100)
+	// Logging (C17)
 	SlowRequestLogRate int // Log every Nth slow request to reduce log volume (default 100)
 
 	// Connection pool tuning (C9)
