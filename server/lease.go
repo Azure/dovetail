@@ -58,13 +58,14 @@ const (
 	// This bounds per-transaction hold time during burst expiry (e.g., 5000
 	// leases with short TTLs expiring simultaneously), leaving write-pool
 	// capacity for incoming RPCs (LeaseGrant, Put, Txn).
-	leaseExpirySubBatchSize = 50
+	// At ~3 keys/lease, 20 leases = ~60 delete events + 20 lease deletes per txn.
+	leaseExpirySubBatchSize = 20
 
 	// leaseExpirySubBatchYield is the pause between sub-batch commits within
 	// a single expiry cycle. After committing a sub-batch and releasing the
 	// write-pool connection, we yield briefly so queued RPCs can acquire
 	// connections before the next sub-batch begins.
-	leaseExpirySubBatchYield = 10 * time.Millisecond
+	leaseExpirySubBatchYield = 25 * time.Millisecond
 )
 
 // Note: loadLeases() removed for multi-instance support.
