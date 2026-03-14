@@ -762,6 +762,24 @@ func (f *StatelessEventFetcher) Close() error {
 	return f.snap.Close()
 }
 
+// BatcherEventFetcher wraps a backend.EventBatchBackend to implement EventFetcher.
+// Unlike StatelessEventFetcher, this does NOT hold a dedicated connection —
+// it submits requests to the EventFetchBatcher which batches them across
+// dedicated worker connections.
+type BatcherEventFetcher struct {
+	batchBackend backend.EventBatchBackend
+}
+
+// BatchGetEventsByIDs implements EventFetcher via the batched path.
+func (f *BatcherEventFetcher) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error) {
+	return f.batchBackend.BatchGetEventsByIDsDirect(ctx, eventIDs)
+}
+
+// Close is a no-op — the BatcherEventFetcher holds no connection.
+func (f *BatcherEventFetcher) Close() error {
+	return nil
+}
+
 // GetStatelessEventFetcher returns a stateless event fetcher for non-transactional reads.
 // Returns nil if the backend doesn't support stateless snapshots. The caller MUST call Close() when done.
 func (s *Store) GetStatelessEventFetcher(ctx context.Context) (*StatelessEventFetcher, error) {
@@ -1173,10 +1191,19 @@ func (s *Store) rangeLatestViaSnapshot(ctx context.Context, opts *backend.RangeQ
 	return snapshot.RangeLatestWithOptions(ctx, opts)
 }
 
-// GetEventsOrderedStateless fetches events by their IDs using a stateless snapshot and the event cache.
+// GetEventsOrderedStateless fetches events by their IDs using the event fetch batcher or
+// a stateless snapshot, with the event cache layer.
 // This is used for the multiplexed range query path where we don't have a transaction snapshot.
 // Returns events in the same order as the input entries (filtered for tombstones).
 func (s *Store) GetEventsOrderedStateless(ctx context.Context, entries []backend.LatestEntry) ([]*backend.Event, error) {
+	// Prefer the batched path — submits to EventFetchBatcher, no connection acquired per call.
+	if batchBackend, ok := s.backend.(backend.EventBatchBackend); ok {
+		fetcher := &BatcherEventFetcher{batchBackend: batchBackend}
+		cache := NewEventCache(s)
+		return cache.GetEventsOrdered(ctx, fetcher, entries)
+	}
+
+	// Fallback to stateless snapshot path (acquires a connection per call).
 	fetcher, err := s.GetStatelessEventFetcher(ctx)
 	if err != nil {
 		return nil, err

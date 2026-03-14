@@ -89,6 +89,7 @@ type Options struct {
 	GRPCInitialWindowSize           int32         // Per-stream flow control window size (default 64 KiB)
 	GRPCInitialConnWindowSize       int32         // Per-connection flow control window size (default 512 KiB)
 	GRPCStreamWorkers               uint32        // Number of goroutines for processing gRPC streams (default 64)
+	GRPCMaxConcurrentStreams        uint32        // Max concurrent streams per gRPC connection (default 256, 0 = unlimited)
 	GRPCKeepaliveMaxIdle            time.Duration // Max idle time before GoAway (default 15m)
 	GRPCKeepaliveMaxAge             time.Duration // Max connection age before forced close (default 30m)
 	GRPCKeepaliveMaxAgeGrace        time.Duration // Grace period for in-flight RPCs after max age (default 5m)
@@ -157,6 +158,15 @@ type Options struct {
 	KeyLookupBatchSize   int           // Max keys per batch before flush (default 500)
 	KeyLookupBatchWait   time.Duration // Max time to wait before flush (default 2ms)
 	KeyLookupInputBuffer int           // Input channel buffer size per worker (default 10000)
+
+	// Event fetch batcher tuning (C14)
+	EventFetchWorkers     int           // Number of dedicated event fetch workers (default 8)
+	EventFetchBatchSize   int           // Max event IDs per batch before flush (default 2000)
+	EventFetchBatchWait   time.Duration // Max time to wait before flush (default 2ms)
+	EventFetchInputBuffer int           // Input channel buffer size per worker (default 10000)
+
+	// Pool acquire timeout (defense-in-depth)
+	PoolAcquireTimeout time.Duration // Max time to wait for a pool connection when caller has no deadline (default 30s)
 
 	// Sequencer tuning (C12)
 	SequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (default 1000)
@@ -409,7 +419,7 @@ func (s *Server) Open(ctx context.Context) error {
 	grpcStart := time.Now()
 	grpc.EnableTracing = false
 	// Create gRPC server with error logging interceptors and keepalive options
-	grpcServer := grpc.NewServer(
+	grpcOpts := []grpc.ServerOption{
 		grpc.UnaryInterceptor(s.errorLoggingUnaryInterceptor),
 		grpc.StreamInterceptor(s.errorLoggingStreamInterceptor),
 		grpc.InitialWindowSize(s.opts.GRPCInitialWindowSize),
@@ -426,7 +436,11 @@ func (s *Server) Open(ctx context.Context) error {
 			MinTime:             s.opts.GRPCKeepaliveEnforcementMinTime,
 			PermitWithoutStream: true, // Allow pings even when no active streams
 		}),
-	)
+	}
+	if s.opts.GRPCMaxConcurrentStreams > 0 {
+		grpcOpts = append(grpcOpts, grpc.MaxConcurrentStreams(s.opts.GRPCMaxConcurrentStreams))
+	}
+	grpcServer := grpc.NewServer(grpcOpts...)
 	etcdserverpb.RegisterKVServer(grpcServer, s)
 	etcdserverpb.RegisterLeaseServer(grpcServer, s)
 	etcdserverpb.RegisterWatchServer(grpcServer, s)

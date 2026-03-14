@@ -747,6 +747,17 @@ type DirectQueryBackend interface {
 	GetLatestEventDirect(ctx context.Context, key []byte) (*Event, bool, error)
 }
 
+// EventBatchBackend is implemented by backends that support batched event-by-ID lookups.
+// This avoids acquiring a dedicated connection per Range RPC by batching event ID lookups
+// across concurrent callers into bulk queries on dedicated worker connections.
+type EventBatchBackend interface {
+	Backend
+
+	// BatchGetEventsByIDsDirect fetches events by their IDs using batched queries.
+	// This avoids acquiring a dedicated connection per caller, reducing pool contention.
+	BatchGetEventsByIDsDirect(ctx context.Context, eventIDs []int64) (map[int64]*Event, error)
+}
+
 // EventFetcher is implemented by types that can fetch events by ID.
 // This is used by the event cache to load events from the database.
 type EventFetcher interface {

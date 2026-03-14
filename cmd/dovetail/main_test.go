@@ -61,6 +61,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().Int32Var(&grpcInitialWindowSize, "grpc-initial-window-size", 64*1024, "")
 	cmd.Flags().Int32Var(&grpcInitialConnWindowSize, "grpc-initial-conn-window-size", 512*1024, "")
 	cmd.Flags().Uint32Var(&grpcStreamWorkers, "grpc-stream-workers", 64, "")
+	cmd.Flags().Uint32Var(&grpcMaxConcurrentStreams, "grpc-max-concurrent-streams", 256, "")
 	cmd.Flags().StringVar(&grpcKeepaliveMaxIdle, "grpc-keepalive-max-idle", "15m", "")
 	cmd.Flags().StringVar(&grpcKeepaliveMaxAge, "grpc-keepalive-max-age", "30m", "")
 	cmd.Flags().StringVar(&grpcKeepaliveMaxAgeGrace, "grpc-keepalive-max-age-grace", "5m", "")
@@ -130,6 +131,15 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 500, "")
 	cmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "2ms", "")
 	cmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 10000, "")
+
+	// Event fetch batcher tuning (C14)
+	cmd.Flags().IntVar(&eventFetchWorkers, "event-fetch-workers", 8, "")
+	cmd.Flags().IntVar(&eventFetchBatchSize, "event-fetch-batch-size", 2000, "")
+	cmd.Flags().StringVar(&eventFetchBatchWait, "event-fetch-batch-wait", "2ms", "")
+	cmd.Flags().IntVar(&eventFetchInputBuffer, "event-fetch-input-buffer", 10000, "")
+
+	// Pool acquire timeout (defense-in-depth)
+	cmd.Flags().StringVar(&poolAcquireTimeout, "pool-acquire-timeout", "30s", "")
 
 	// Sequencer tuning (C12)
 	cmd.Flags().Uint64Var(&sequencerBatchSize, "sequencer-batch-size", 1000, "")
@@ -202,6 +212,7 @@ func resetFlags() {
 	grpcInitialWindowSize = 0
 	grpcInitialConnWindowSize = 0
 	grpcStreamWorkers = 0
+	grpcMaxConcurrentStreams = 0
 	grpcKeepaliveMaxIdle = ""
 	grpcKeepaliveMaxAge = ""
 	grpcKeepaliveMaxAgeGrace = ""
@@ -260,6 +271,13 @@ func resetFlags() {
 	keyLookupBatchSize = 0
 	keyLookupBatchWait = ""
 	keyLookupInputBuffer = 0
+	// Event fetch batcher tuning (C14)
+	eventFetchWorkers = 0
+	eventFetchBatchSize = 0
+	eventFetchBatchWait = ""
+	eventFetchInputBuffer = 0
+	// Pool acquire timeout (defense-in-depth)
+	poolAcquireTimeout = ""
 	// Sequencer tuning (C12)
 	sequencerBatchSize = 0
 	// Cache tuning (C13)
