@@ -35,10 +35,18 @@ const (
 	// into a single WatchResponse message.
 	defaultMaxWatchBatchSize = 1000
 
-	// defaultProfileRate is the sampling rate for block, mutex, and CPU
-	// profiling exposed via pprof. Higher values give finer detail at the
-	// cost of more overhead.
-	defaultProfileRate = 100
+	// defaultBlockProfileRate is the nanosecond threshold for block profiling.
+	// Events shorter than this are not recorded. 1ms keeps profiling useful
+	// while avoiding the massive overhead of sub-microsecond recording.
+	defaultBlockProfileRate = 1_000_000 // 1ms
+
+	// defaultMutexProfileFraction is the 1-in-N sampling rate for mutex
+	// contention profiling. 100 means ~1% of contention events are recorded.
+	defaultMutexProfileFraction = 100
+
+	// defaultCPUProfileRate is the Hz rate for CPU profiling (samples/sec).
+	// 100 Hz is Go's default.
+	defaultCPUProfileRate = 100
 )
 
 // Version information set by goreleaser ldflags
@@ -141,8 +149,10 @@ var (
 	putTimeout string
 	txnTimeout string
 	// Profiling and logging (C16/C17)
-	profileRate        int
-	slowRequestLogRate int
+	blockProfileRate     int
+	mutexProfileFraction int
+	cpuProfileRate       int
+	slowRequestLogRate   int
 	// Connection pool lifetime/health (C9)
 	poolMaxConnLifetime       string
 	poolMaxConnLifetimeJitter string
@@ -301,7 +311,9 @@ var envVarBindings = []envVarBinding{
 	{flag: "txn-timeout", envVar: "DOVETAIL_TXN_TIMEOUT"},
 
 	// Profiling and logging (C16/C17)
-	{flag: "profile-rate", envVar: "DOVETAIL_PROFILE_RATE"},
+	{flag: "block-profile-rate", envVar: "DOVETAIL_BLOCK_PROFILE_RATE"},
+	{flag: "mutex-profile-fraction", envVar: "DOVETAIL_MUTEX_PROFILE_FRACTION"},
+	{flag: "cpu-profile-rate", envVar: "DOVETAIL_CPU_PROFILE_RATE"},
 	{flag: "slow-request-log-rate", envVar: "DOVETAIL_SLOW_REQUEST_LOG_RATE"},
 
 	// Connection pool lifetime/health (C9)
@@ -609,7 +621,9 @@ func main() {
 	rootCmd.Flags().StringVar(&txnTimeout, "txn-timeout", "10s", "Context timeout for Txn RPC (default: 10s)")
 
 	// Profiling and logging flags (C16/C17)
-	rootCmd.Flags().IntVar(&profileRate, "profile-rate", defaultProfileRate, "Sampling rate for block/mutex/CPU profiling (default: 100)")
+	rootCmd.Flags().IntVar(&blockProfileRate, "block-profile-rate", defaultBlockProfileRate, "Nanosecond threshold for block profiling; events shorter than this are not recorded (default: 1000000)")
+	rootCmd.Flags().IntVar(&mutexProfileFraction, "mutex-profile-fraction", defaultMutexProfileFraction, "1-in-N sampling rate for mutex contention profiling (default: 100)")
+	rootCmd.Flags().IntVar(&cpuProfileRate, "cpu-profile-rate", defaultCPUProfileRate, "CPU profiling sample rate in Hz (default: 100)")
 	rootCmd.Flags().IntVar(&slowRequestLogRate, "slow-request-log-rate", 100, "Log every Nth slow request to reduce log volume (default: 100)")
 
 	// Connection pool lifetime/health flags (C9)
@@ -698,12 +712,14 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("invalid namespace '%s': namespace must contain only letters, numbers, and hyphens", namespace)
 	}
 
-	// Configure runtime for better pprof data collection
-	// Enable block profiling to see goroutines blocked on synchronization primitives
-	runtime.SetBlockProfileRate(profileRate)
+	// Configure runtime profiling for pprof data collection.
+	// Block profiling: records goroutines blocked on synchronization primitives.
+	// The rate is a nanosecond threshold — only events >= this duration are recorded.
+	runtime.SetBlockProfileRate(blockProfileRate)
 
-	// Enable mutex profiling to see contention on mutexes
-	runtime.SetMutexProfileFraction(profileRate)
+	// Mutex profiling: records mutex contention.
+	// The fraction is 1-in-N sampling — e.g. 100 means ~1% of events are recorded.
+	runtime.SetMutexProfileFraction(mutexProfileFraction)
 
 	// Force garbage collection to ensure all goroutines are properly tracked
 	runtime.GC()
@@ -712,8 +728,9 @@ func runServer(cmd *cobra.Command, args []string) error {
 	// This helps ensure goroutines are properly tracked
 	runtime.GOMAXPROCS(runtime.NumCPU())
 
-	// Set the CPU profiling rate for better sampling
-	runtime.SetCPUProfileRate(profileRate)
+	// CPU profiling: sets the sampling rate in Hz (samples per second).
+	// 100 Hz is Go's default.
+	runtime.SetCPUProfileRate(cpuProfileRate)
 
 	var backendImpl backend.Backend
 
@@ -988,7 +1005,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 		PutTimeout: putTimeoutDuration,
 		TxnTimeout: txnTimeoutDuration,
 		// Profiling and logging (C16/C17)
-		ProfileRate:        profileRate,
 		SlowRequestLogRate: slowRequestLogRate,
 		// Connection pool lifetime/health (C9)
 		PoolMaxConnLifetime:       poolMaxConnLifetimeDuration,

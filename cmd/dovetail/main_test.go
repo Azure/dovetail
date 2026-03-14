@@ -110,7 +110,9 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&txnTimeout, "txn-timeout", "10s", "")
 
 	// Profiling and logging (C16/C17)
-	cmd.Flags().IntVar(&profileRate, "profile-rate", defaultProfileRate, "")
+	cmd.Flags().IntVar(&blockProfileRate, "block-profile-rate", defaultBlockProfileRate, "")
+	cmd.Flags().IntVar(&mutexProfileFraction, "mutex-profile-fraction", defaultMutexProfileFraction, "")
+	cmd.Flags().IntVar(&cpuProfileRate, "cpu-profile-rate", defaultCPUProfileRate, "")
 	cmd.Flags().IntVar(&slowRequestLogRate, "slow-request-log-rate", 100, "")
 
 	// Connection pool lifetime/health (C9)
@@ -253,7 +255,9 @@ func resetFlags() {
 	putTimeout = ""
 	txnTimeout = ""
 	// Profiling and logging (C16/C17)
-	profileRate = 0
+	blockProfileRate = 0
+	mutexProfileFraction = 0
+	cpuProfileRate = 0
 	slowRequestLogRate = 0
 	// Connection pool lifetime/health (C9)
 	poolMaxConnLifetime = ""
