@@ -65,8 +65,8 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&grpcKeepaliveMaxIdle, "grpc-keepalive-max-idle", "15m", "")
 	cmd.Flags().StringVar(&grpcKeepaliveMaxAge, "grpc-keepalive-max-age", "30m", "")
 	cmd.Flags().StringVar(&grpcKeepaliveMaxAgeGrace, "grpc-keepalive-max-age-grace", "5m", "")
-	cmd.Flags().StringVar(&grpcKeepaliveTime, "grpc-keepalive-time", "5s", "")
-	cmd.Flags().StringVar(&grpcKeepaliveTimeout, "grpc-keepalive-timeout", "1s", "")
+	cmd.Flags().StringVar(&grpcKeepaliveTime, "grpc-keepalive-time", "30s", "")
+	cmd.Flags().StringVar(&grpcKeepaliveTimeout, "grpc-keepalive-timeout", "5s", "")
 	cmd.Flags().StringVar(&grpcKeepaliveEnforcementMinTime, "grpc-keepalive-enforcement-min-time", "5s", "")
 
 	// Command queue tuning (C2)

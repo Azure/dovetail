@@ -564,8 +564,8 @@ func main() {
 	rootCmd.Flags().StringVar(&grpcKeepaliveMaxIdle, "grpc-keepalive-max-idle", "15m", "Max idle time before gRPC server sends GoAway (default: 15m)")
 	rootCmd.Flags().StringVar(&grpcKeepaliveMaxAge, "grpc-keepalive-max-age", "30m", "Max connection age before forced close (default: 30m)")
 	rootCmd.Flags().StringVar(&grpcKeepaliveMaxAgeGrace, "grpc-keepalive-max-age-grace", "5m", "Grace period for in-flight RPCs after max age (default: 5m)")
-	rootCmd.Flags().StringVar(&grpcKeepaliveTime, "grpc-keepalive-time", "5s", "Interval between server keepalive pings (default: 5s)")
-	rootCmd.Flags().StringVar(&grpcKeepaliveTimeout, "grpc-keepalive-timeout", "1s", "Timeout waiting for keepalive ping ack (default: 1s)")
+	rootCmd.Flags().StringVar(&grpcKeepaliveTime, "grpc-keepalive-time", "30s", "Interval between server keepalive pings (default: 30s)")
+	rootCmd.Flags().StringVar(&grpcKeepaliveTimeout, "grpc-keepalive-timeout", "5s", "Timeout waiting for keepalive ping ack (default: 5s)")
 	rootCmd.Flags().StringVar(&grpcKeepaliveEnforcementMinTime, "grpc-keepalive-enforcement-min-time", "5s", "Min interval between client pings (default: 5s)")
 
 	// Command queue tuning flags (C2)
