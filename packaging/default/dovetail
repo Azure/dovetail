@@ -153,7 +153,7 @@
 
 # Read pool — used for range queries and read operations.
 # CLI flag: --read-pool-max-conns
-#DOVETAIL_READ_POOL_MAX_CONNS=50
+#DOVETAIL_READ_POOL_MAX_CONNS=64
 # CLI flag: --read-pool-min-conns
 #DOVETAIL_READ_POOL_MIN_CONNS=10
 
@@ -389,10 +389,20 @@
 # PROFILING & LOGGING
 # =============================================================================
 
-# Sampling rate for block/mutex/CPU profiling via pprof.
-# Higher values give finer detail at the cost of more overhead.
-# CLI flag: --profile-rate
-#DOVETAIL_PROFILE_RATE=100
+# Nanosecond threshold for block profiling; events shorter than this are not
+# recorded. Lower values capture more events at higher overhead (default: 1ms).
+# CLI flag: --block-profile-rate
+#DOVETAIL_BLOCK_PROFILE_RATE=1000000
+
+# 1-in-N sampling rate for mutex contention profiling. Higher values reduce
+# overhead but capture fewer events (default: 100).
+# CLI flag: --mutex-profile-fraction
+#DOVETAIL_MUTEX_PROFILE_FRACTION=100
+
+# CPU profiling sample rate in Hz (samples/sec). Higher values give finer
+# detail at the cost of more overhead (default: 100).
+# CLI flag: --cpu-profile-rate
+#DOVETAIL_CPU_PROFILE_RATE=100
 
 # Log every Nth slow request to reduce log volume.
 # CLI flag: --slow-request-log-rate
@@ -468,7 +478,7 @@
 
 # Number of dedicated key lookup workers.
 # CLI flag: --key-lookup-workers
-#DOVETAIL_KEY_LOOKUP_WORKERS=8
+#DOVETAIL_KEY_LOOKUP_WORKERS=32
 
 # Max keys per key lookup batch before flush.
 # CLI flag: --key-lookup-batch-size
