@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -47,6 +48,12 @@ const (
 	// defaultCPUProfileRate is the Hz rate for CPU profiling (samples/sec).
 	// 100 Hz is Go's default.
 	defaultCPUProfileRate = 100
+
+	// defaultGCPercent is the target GC percentage (GOGC). 100 is Go's
+	// default: the GC triggers when newly allocated memory equals the
+	// amount of live heap after the previous collection. Higher values
+	// reduce GC frequency at the cost of increased peak memory.
+	defaultGCPercent = 100
 )
 
 // Version information set by goreleaser ldflags
@@ -153,6 +160,9 @@ var (
 	mutexProfileFraction int
 	cpuProfileRate       int
 	slowRequestLogRate   int
+	// GC tuning (C19)
+	gcPercent int
+	memLimit  int64
 	// Connection pool lifetime/health (C9)
 	poolMaxConnLifetime       string
 	poolMaxConnLifetimeJitter string
@@ -315,6 +325,10 @@ var envVarBindings = []envVarBinding{
 	{flag: "mutex-profile-fraction", envVar: "DOVETAIL_MUTEX_PROFILE_FRACTION"},
 	{flag: "cpu-profile-rate", envVar: "DOVETAIL_CPU_PROFILE_RATE"},
 	{flag: "slow-request-log-rate", envVar: "DOVETAIL_SLOW_REQUEST_LOG_RATE"},
+
+	// GC tuning (C19)
+	{flag: "gc-percent", envVar: "DOVETAIL_GC_PERCENT"},
+	{flag: "mem-limit", envVar: "DOVETAIL_MEM_LIMIT"},
 
 	// Connection pool lifetime/health (C9)
 	{flag: "pool-max-conn-lifetime", envVar: "DOVETAIL_POOL_MAX_CONN_LIFETIME"},
@@ -626,6 +640,10 @@ func main() {
 	rootCmd.Flags().IntVar(&cpuProfileRate, "cpu-profile-rate", defaultCPUProfileRate, "CPU profiling sample rate in Hz (default: 100)")
 	rootCmd.Flags().IntVar(&slowRequestLogRate, "slow-request-log-rate", 100, "Log every Nth slow request to reduce log volume (default: 100)")
 
+	// GC tuning flags (C19)
+	rootCmd.Flags().IntVar(&gcPercent, "gc-percent", defaultGCPercent, "Target GC percentage (GOGC). Higher values reduce GC frequency at the cost of more memory. 100 is Go's default. (default: 100)")
+	rootCmd.Flags().Int64Var(&memLimit, "mem-limit", 0, "Soft memory limit in bytes (GOMEMLIMIT). 0 = disabled. Set to ~80-90% of container memory limit for best GC performance. (default: 0)")
+
 	// Connection pool lifetime/health flags (C9)
 	rootCmd.Flags().StringVar(&poolMaxConnLifetime, "pool-max-conn-lifetime", "30m", "Max lifetime of a connection before replacement (default: 30m)")
 	rootCmd.Flags().StringVar(&poolMaxConnLifetimeJitter, "pool-max-conn-lifetime-jitter", "5m", "Randomness added to conn lifetimes to prevent thundering herd (default: 5m)")
@@ -731,6 +749,14 @@ func runServer(cmd *cobra.Command, args []string) error {
 	// CPU profiling: sets the sampling rate in Hz (samples per second).
 	// 100 Hz is Go's default.
 	runtime.SetCPUProfileRate(cpuProfileRate)
+
+	// GC tuning: adjust garbage collection aggressiveness and memory limit.
+	prevGC := debug.SetGCPercent(gcPercent)
+	logger.Info("GC tuning configured", "gc-percent", gcPercent, "previous", prevGC)
+	if memLimit > 0 {
+		prevLimit := debug.SetMemoryLimit(memLimit)
+		logger.Info("GC memory limit configured", "mem-limit", memLimit, "previous", prevLimit)
+	}
 
 	var backendImpl backend.Backend
 
