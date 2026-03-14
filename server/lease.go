@@ -26,9 +26,6 @@ const (
 	// (grant, revoke, keepalive, expiry) when encountering write conflicts.
 	maxLeaseRetries = 10
 
-	// leaseGrantTimeout is the context timeout for the LeaseGrant RPC.
-	leaseGrantTimeout = 5 * time.Second
-
 	// leaseSnapshotTimeout is the context timeout for acquiring a snapshot
 	// during lease key expiry and lease expiration checks.
 	leaseSnapshotTimeout = 500 * time.Millisecond
@@ -72,10 +69,14 @@ const (
 // Leases are now queried directly from PostgreSQL, allowing all instances
 // to see the same lease state without in-memory synchronization.
 
+// LeaseGrant creates a new lease.
+//
+// Timeout design: no server-side timeout is applied. For this unary RPC, the
+// client's deadline is automatically propagated via the gRPC "grpc-timeout"
+// HTTP/2 header, so ctx already carries the client's deadline (e.g.,
+// etcdctl --command-timeout=25s). The acquireCtx() safety net in the backend
+// provides a 30s fallback if no client deadline exists.
 func (s *Server) LeaseGrant(ctx context.Context, request *etcdserverpb.LeaseGrantRequest) (resp *etcdserverpb.LeaseGrantResponse, err error) {
-	ctx, cancelFn := context.WithTimeout(ctx, leaseGrantTimeout)
-	defer cancelFn()
-
 	defer s.logRPC(ctx, "LeaseGrant", "leaseID", request.ID, "ttl", request.TTL)(err)
 
 	// Retry loop to handle write conflicts
