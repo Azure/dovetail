@@ -3,10 +3,42 @@ package server
 import (
 	"bytes"
 	"context"
+	"sync"
 
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
 )
+
+// int64SlicePool pools []int64 slices used as scratch space in EventCache
+// methods. These slices hold event IDs for batch lookups and are discarded
+// after each call; pooling avoids per-request heap allocations on the hot path.
+//
+// The pool stores *[]int64 (pointer to slice header) so that callers can
+// append freely and return the potentially-grown slice back to the pool.
+var int64SlicePool = sync.Pool{
+	New: func() interface{} {
+		s := make([]int64, 0, 64)
+		return &s
+	},
+}
+
+func acquireInt64Slice(capacity int) *[]int64 {
+	sp := int64SlicePool.Get().(*[]int64)
+	if cap(*sp) < capacity {
+		*sp = make([]int64, 0, capacity)
+	} else {
+		*sp = (*sp)[:0]
+	}
+	return sp
+}
+
+func releaseInt64Slice(sp *[]int64) {
+	if sp == nil {
+		return
+	}
+	*sp = (*sp)[:0]
+	int64SlicePool.Put(sp)
+}
 
 // EventFetcher is a minimal interface for fetching events by ID.
 // Any backend snapshot that supports events implements this.
@@ -73,7 +105,8 @@ func (c *EventCache) GetEventsByIDs(ctx context.Context, fetcher EventFetcher, e
 	}
 
 	result := make(map[int64]*backend.Event, len(eventIDs))
-	missingIDs := make([]int64, 0, len(eventIDs))
+	missingIDsPtr := acquireInt64Slice(len(eventIDs))
+	defer releaseInt64Slice(missingIDsPtr)
 
 	// Step 1: Check cache for each event_id using int64 key directly
 	for _, eventID := range eventIDs {
@@ -92,12 +125,12 @@ func (c *EventCache) GetEventsByIDs(ctx context.Context, fetcher EventFetcher, e
 			}
 		}
 		// Cache miss
-		missingIDs = append(missingIDs, eventID)
+		*missingIDsPtr = append(*missingIDsPtr, eventID)
 	}
 
 	// Step 2: Batch fetch missing from kv_events
-	if len(missingIDs) > 0 {
-		fetchedEvents, err := fetcher.BatchGetEventsByIDs(ctx, missingIDs)
+	if len(*missingIDsPtr) > 0 {
+		fetchedEvents, err := fetcher.BatchGetEventsByIDs(ctx, *missingIDsPtr)
 		if err != nil {
 			return nil, err
 		}
@@ -137,13 +170,15 @@ func (c *EventCache) GetEventsOrdered(ctx context.Context, fetcher EventFetcher,
 	}
 
 	// Collect unique event IDs
-	eventIDs := make([]int64, len(entries))
+	eventIDsPtr := acquireInt64Slice(len(entries))
+	defer releaseInt64Slice(eventIDsPtr)
+	*eventIDsPtr = (*eventIDsPtr)[:len(entries)]
 	for i, entry := range entries {
-		eventIDs[i] = entry.EventID
+		(*eventIDsPtr)[i] = entry.EventID
 	}
 
 	// Fetch all events (using cache)
-	eventsMap, err := c.GetEventsByIDs(ctx, fetcher, eventIDs)
+	eventsMap, err := c.GetEventsByIDs(ctx, fetcher, *eventIDsPtr)
 	if err != nil {
 		return nil, err
 	}
