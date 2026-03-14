@@ -86,8 +86,10 @@ const (
 	// read pool. The read pool must accommodate dedicated connections held by
 	// infrastructure workers (RangeQueryMultiplexer, KeyLookupBatcher) plus
 	// dynamic connections for user requests and background tasks.
+	// Budget: 4 range-mux + 32 KLB + 28 dynamic = 64 read.
+	// Total: 64 read + 30 write = 94, fits PostgreSQL default max_connections=100.
 	// Production deployments should tune PostgreSQL max_connections accordingly.
-	DefaultReadMaxConns int32 = 50
+	DefaultReadMaxConns int32 = 64
 
 	// DefaultReadMinConns is the default minimum number of connections kept
 	// warm in the read pool.
@@ -371,7 +373,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	// Dedicated pool for read operations: snapshots, Range queries.
 	// Higher connection count for parallel read concurrency.
 	// Separating reads from writes eliminates connection contention.
-	// Total (write + read) should stay under PostgreSQL max_connections.
+	// Total (write + read) should stay under PostgreSQL max_connections (default 100).
 	readConfig, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		writePool.Close()

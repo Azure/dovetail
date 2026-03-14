@@ -133,7 +133,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&rangeMuxInputBuffer, "range-mux-input-buffer", 1000, "")
 
 	// Key lookup batcher tuning (C11)
-	cmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 8, "")
+	cmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 32, "")
 	cmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 500, "")
 	cmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "2ms", "")
 	cmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 10000, "")

@@ -15,7 +15,7 @@ func TestKeyLookupBatcherConfig_Defaults(t *testing.T) {
 
 	config := DefaultKeyLookupBatcherConfig()
 
-	assert.Equal(t, 8, config.NumWorkers)
+	assert.Equal(t, 32, config.NumWorkers)
 	assert.Equal(t, 500, config.MaxBatchSize)
 	assert.Equal(t, 2*time.Millisecond, config.MaxBatchWait)
 	assert.Equal(t, 10000, config.InputBufferSize)
@@ -42,7 +42,7 @@ func TestKeyLookupBatcherConfig_ZeroValues(t *testing.T) {
 		config.InputBufferSize = defaults.InputBufferSize
 	}
 
-	assert.Equal(t, 8, config.NumWorkers)
+	assert.Equal(t, 32, config.NumWorkers)
 	assert.Equal(t, 500, config.MaxBatchSize)
 	assert.Equal(t, 2*time.Millisecond, config.MaxBatchWait)
 	assert.Equal(t, 10000, config.InputBufferSize)
