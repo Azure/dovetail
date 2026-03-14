@@ -6,7 +6,6 @@ import (
 
 	"github.com/Azure/dovetail/pkg/logger"
 
-	"github.com/oklog/ulid/v2"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
@@ -20,8 +19,10 @@ const (
 )
 
 func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) (resp *etcdserverpb.RangeResponse, err error) {
-	ctx = logger.WithRequestID(ctx, ulid.Make().String())
-	defer s.logRPC(ctx, "Range", "key", string(request.Key), "end", string(request.RangeEnd), "limit", request.Limit, "revision", request.Revision)(err)
+	if logger.IsDebug() {
+		ctx = logger.WithRequestID(ctx, nextRequestID())
+		defer s.logRPC(ctx, "Range", "key", string(request.Key), "end", string(request.RangeEnd), "limit", request.Limit, "revision", request.Revision)(err)
+	}
 
 	// Check if the requested revision has been compacted
 	if request.Revision != 0 && request.Revision < s.store.CompactedRevision() {

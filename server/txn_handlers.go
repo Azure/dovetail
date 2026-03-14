@@ -10,7 +10,6 @@ import (
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
 
-	"github.com/oklog/ulid/v2"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
@@ -48,7 +47,7 @@ func (s *Server) Txn(ctx context.Context, request *etcdserverpb.TxnRequest) (res
 	defer cancel()
 
 	if logger.IsDebug() {
-		ctx = logger.WithRequestID(ctx, ulid.Make().String())
+		ctx = logger.WithRequestID(ctx, nextRequestID())
 
 		// Format transaction details for logging
 		comparesStr := s.formatCompares(request.Compare)
