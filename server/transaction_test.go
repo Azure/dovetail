@@ -1,41 +1,10 @@
 package server
 
 import (
-	"crypto/rand"
 	"testing"
-	"time"
 
-	"github.com/oklog/ulid/v2"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 )
-
-func TestNewULID(t *testing.T) {
-	t.Parallel()
-
-	id1, err := newULID()
-	if err != nil {
-		t.Fatalf("newULID() error = %v", err)
-	}
-
-	if id1 == "" {
-		t.Error("newULID() returned empty string")
-	}
-
-	// ULID should be 26 characters
-	if len(id1) != 26 {
-		t.Errorf("ULID length = %d, want 26", len(id1))
-	}
-
-	// Generate another ULID and verify uniqueness
-	id2, err := newULID()
-	if err != nil {
-		t.Fatalf("newULID() error = %v", err)
-	}
-
-	if id1 == id2 {
-		t.Error("ULIDs should be unique")
-	}
-}
 
 func TestEventToPackedEntry(t *testing.T) {
 	t.Parallel()
@@ -90,20 +59,4 @@ func TestEventToPackedEntry(t *testing.T) {
 			_ = event
 		})
 	}
-}
-
-func BenchmarkNewULID(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		newULID()
-	}
-}
-
-// newULID generates a new ULID. Only used by tests.
-func newULID() (string, error) {
-	entropy := ulid.Monotonic(rand.Reader, 0)
-	id, err := ulid.New(ulid.Timestamp(time.Now()), entropy)
-	if err != nil {
-		return "", err
-	}
-	return id.String(), nil
 }
