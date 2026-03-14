@@ -658,7 +658,7 @@ func main() {
 	rootCmd.Flags().IntVar(&rangeMuxInputBuffer, "range-mux-input-buffer", 1000, "Input channel buffer size per range multiplexer worker (default: 1000)")
 
 	// Key lookup batcher tuning flags (C11)
-	rootCmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 8, "Number of dedicated key lookup workers (default: 8)")
+	rootCmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 32, "Number of dedicated key lookup workers (default: 32)")
 	rootCmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 500, "Max keys per key lookup batch before flush (default: 500)")
 	rootCmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "2ms", "Max time to wait before flushing key lookup batch (default: 2ms)")
 	rootCmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 10000, "Input channel buffer size per key lookup worker (default: 10000)")

@@ -14,7 +14,7 @@ import (
 
 // KeyLookupBatcherConfig configures the KeyLookupBatcher.
 type KeyLookupBatcherConfig struct {
-	NumWorkers      int           // Number of dedicated connection workers (default: 8)
+	NumWorkers      int           // Number of dedicated connection workers (default: 32)
 	MaxBatchSize    int           // Max keys per batch before flush (default: 500)
 	MaxBatchWait    time.Duration // Max time to wait before flush (default: 2ms)
 	InputBufferSize int           // Input channel buffer size per worker (default: 10000)
@@ -23,7 +23,7 @@ type KeyLookupBatcherConfig struct {
 // DefaultKeyLookupBatcherConfig returns sensible defaults.
 func DefaultKeyLookupBatcherConfig() KeyLookupBatcherConfig {
 	return KeyLookupBatcherConfig{
-		NumWorkers:      8,
+		NumWorkers:      32,
 		MaxBatchSize:    500,
 		MaxBatchWait:    2 * time.Millisecond,
 		InputBufferSize: 10000,
