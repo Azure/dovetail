@@ -352,142 +352,105 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 				continue
 			}
 
-			if !s.eventMatchesWatcher(&msg, watcherInfo) {
-				watcherInfo.IncrEventsDropped()
-				if msg.Kv.ModRevision > maxRev {
-					maxRev = msg.Kv.ModRevision
-				}
-				continue
+			// Process the first event
+			if evt := s.processWatchEvent(ctx, &msg, watchID, watcherInfo, t.CreateRequest.PrevKv, keyLastRev, &maxRev); evt != nil {
+				batch = append(batch, evt)
 			}
 
-			// Detect global out-of-order delivery across all keys.
-			if maxRev > 0 && msg.Kv.ModRevision < maxRev {
-				logger.WarnContext(ctx, "watch stream: out-of-order event detected",
-					"watchID", watchID,
-					"key", string(msg.Kv.Key),
-					"modRev", msg.Kv.ModRevision,
-					"maxDeliveredRev", maxRev,
-					"startRev", watcherInfo.StartRevision(),
-					"lastDeliveredRev", watcherInfo.LastDeliveredRevision(),
-					"eventType", msg.Type,
-					"createRev", msg.Kv.CreateRevision,
-				)
-			}
-
-			// Detect per-key duplicate or stale delivery.
-			keyStr := string(msg.Kv.Key)
-			if prev, seen := keyLastRev[keyStr]; seen && msg.Kv.ModRevision <= prev {
-				logger.WarnContext(ctx, "watch stream: per-key revision regression detected",
-					"watchID", watchID,
-					"key", keyStr,
-					"modRev", msg.Kv.ModRevision,
-					"prevModRevForKey", prev,
-					"maxDeliveredRev", maxRev,
-					"startRev", watcherInfo.StartRevision(),
-					"lastDeliveredRev", watcherInfo.LastDeliveredRevision(),
-					"eventType", msg.Type,
-				)
-			}
-
-			// Update tracking variables.
-			// With sequence-based ordering, events are already deduplicated
-			// by the broadcaster pattern worker, so we don't need revision-based filtering.
-			if msg.Kv.ModRevision > maxRev {
-				maxRev = msg.Kv.ModRevision
-			}
-			keyLastRev[keyStr] = msg.Kv.ModRevision // always advance, even on regression
-
-			if logger.IsDebug() {
-				logger.DebugContext(ctx, "Received event", "watchID", watchID, "key", string(msg.Kv.Key), "modRev", msg.Kv.ModRevision, "type", msg.Type, "maxRev", maxRev)
-			}
-
-			// Create a proper deep copy of the event to avoid modifying the original.
-			// Combine Key and Value into a single allocation to reduce GC pressure
-			// (reduces 2 slice allocations to 1 per event).
-			keyLen := len(msg.Kv.Key)
-			valueLen := len(msg.Kv.Value)
-			combined := make([]byte, keyLen+valueLen)
-			copy(combined[:keyLen], msg.Kv.Key)
-			copy(combined[keyLen:], msg.Kv.Value)
-
-			eventCopy := mvccpb.Event{
-				Type: msg.Type,
-				Kv: &mvccpb.KeyValue{
-					Key:            combined[:keyLen],
-					CreateRevision: msg.Kv.CreateRevision,
-					ModRevision:    msg.Kv.ModRevision,
-					Version:        msg.Kv.Version,
-					Value:          combined[keyLen:],
-					Lease:          msg.Kv.Lease,
-				},
-			}
-
-			// Handle PrevKv properly - only include if requested and present
-			if t.CreateRequest.PrevKv && msg.PrevKv != nil {
-				eventCopy.PrevKv = msg.PrevKv
-			}
-
-			// For delete events, ensure the value is nil but preserve the key and metadata
-			if eventCopy.Type == mvccpb.DELETE {
-				eventCopy.Kv.Value = nil
-				eventCopy.Kv.CreateRevision = 0
-				eventCopy.Kv.Version = 0
-			}
-
-			batch = append(batch, &eventCopy)
-
-			// Immediately flush single events for low-latency delivery
-			// This ensures watch events are delivered promptly rather than waiting
-			// for the 250ms flush ticker. The ticker remains as a fallback for
-			// high-throughput scenarios where events arrive faster than we can send.
-			if len(batch) > 0 {
-				if logger.IsDebug() {
-					logger.DebugContext(ctx, "Sending event immediately", "watchID", watchID, "key", string(batch[0].Kv.Key), "modRev", batch[0].Kv.ModRevision, "type", batch[0].Type)
-				}
-				response := &etcdserverpb.WatchResponse{
-					Header: &etcdserverpb.ResponseHeader{
-						Revision: watchHeaderRevision(s.store.Revision(), batch),
-					},
-					WatchId: watchID,
-					Events:  batch,
-				}
-				s.setCommonHeaders(response.Header)
-				sendStart := time.Now()
-				if err := w.Send(response); err != nil {
-					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
-					watcherInfo.IncrDeliveryErrors()
-					return
-				}
-				watcherInfo.RecordSend(time.Since(sendStart), int64(len(batch)))
-				batch = batch[:0]
-				continue
-			}
-
-			// Send batches if we exceed MaxWatchBatchSize to prevent memory buildup
-			// Loop to send all accumulated batches, not just one
-			for len(batch) > s.opts.MaxWatchBatchSize && s.opts.MaxWatchBatchSize > 0 {
-				if logger.IsDebug() {
-					for _, event := range batch[:s.opts.MaxWatchBatchSize] {
-						logger.DebugContext(ctx, "Sending event", "watchID", watchID, "key", string(event.Kv.Key), "modRev", event.Kv.ModRevision, "type", event.Type, "maxRev", maxRev)
+			// Non-blocking drain: collect all additionally-ready events from the
+			// channel up to MaxWatchBatchSize. This enables natural batching under
+			// load while preserving low-latency single-event delivery when events
+			// arrive slowly (the drain loop exits immediately via default when
+			// the channel is empty).
+		drainLoop:
+			for len(batch) < s.opts.MaxWatchBatchSize {
+				select {
+				case nextMsg, ok := <-watcherInfo.ch:
+					if !ok {
+						break drainLoop
 					}
-				}
+					watcherInfo.RecordDrain()
 
-				response := etcdserverpb.WatchResponse{
-					Header: &etcdserverpb.ResponseHeader{
-						Revision: watchHeaderRevision(s.store.Revision(), batch[:s.opts.MaxWatchBatchSize]),
-					},
-					WatchId: watchID,
-					Events:  batch[:s.opts.MaxWatchBatchSize],
+					// Progress notification in drain: flush current batch first,
+					// then send the progress notification.
+					if nextMsg.Kv == nil {
+						// Send accumulated real events first
+						if len(batch) > 0 {
+							response := &etcdserverpb.WatchResponse{
+								Header: &etcdserverpb.ResponseHeader{
+									Revision: watchHeaderRevision(s.store.Revision(), batch),
+								},
+								WatchId: watchID,
+								Events:  batch,
+							}
+							s.setCommonHeaders(response.Header)
+							sendStart := time.Now()
+							if err := w.Send(response); err != nil {
+								logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
+								watcherInfo.IncrDeliveryErrors()
+								return
+							}
+							watcherInfo.RecordSend(time.Since(sendStart), int64(len(batch)))
+							batch = batch[:0]
+						}
+
+						// Send progress notification
+						response := &etcdserverpb.WatchResponse{
+							Header: &etcdserverpb.ResponseHeader{
+								Revision: s.store.Revision(),
+							},
+							WatchId: watchID,
+						}
+						s.setCommonHeaders(response.Header)
+						sendStart := time.Now()
+						if err := w.Send(response); err != nil && !clientv3.IsConnCanceled(err) {
+							logger.ErrorContext(ctx, "Failed watch progress notify", "watchID", watchID, "error", err)
+							return
+						}
+						watcherInfo.RecordSend(time.Since(sendStart), 0)
+						break drainLoop
+					}
+
+					if evt := s.processWatchEvent(ctx, &nextMsg, watchID, watcherInfo, t.CreateRequest.PrevKv, keyLastRev, &maxRev); evt != nil {
+						batch = append(batch, evt)
+					}
+				default:
+					// No more events ready — stop draining
+					break drainLoop
 				}
-				s.setCommonHeaders(response.Header)
-				sendStart := time.Now()
-				if err := w.Send(&response); err != nil {
-					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
-					watcherInfo.IncrDeliveryErrors()
-					return
+			}
+
+			// Flush the accumulated batch
+			if len(batch) > 0 {
+				// Respect MaxWatchBatchSize: split into multiple sends if needed
+				for len(batch) > 0 {
+					end := len(batch)
+					if s.opts.MaxWatchBatchSize > 0 && end > s.opts.MaxWatchBatchSize {
+						end = s.opts.MaxWatchBatchSize
+					}
+
+					if logger.IsDebug() {
+						logger.DebugContext(ctx, "Sending batch", "watchID", watchID, "batchSize", end, "firstKey", string(batch[0].Kv.Key))
+					}
+
+					response := &etcdserverpb.WatchResponse{
+						Header: &etcdserverpb.ResponseHeader{
+							Revision: watchHeaderRevision(s.store.Revision(), batch[:end]),
+						},
+						WatchId: watchID,
+						Events:  batch[:end],
+					}
+					s.setCommonHeaders(response.Header)
+					sendStart := time.Now()
+					if err := w.Send(response); err != nil {
+						logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
+						watcherInfo.IncrDeliveryErrors()
+						return
+					}
+					watcherInfo.RecordSend(time.Since(sendStart), int64(end))
+					batch = batch[end:]
 				}
-				watcherInfo.RecordSend(time.Since(sendStart), int64(s.opts.MaxWatchBatchSize))
-				batch = batch[s.opts.MaxWatchBatchSize:]
+				batch = batch[:0]
 			}
 
 		case reason := <-watcherInfo.cancelCh:
@@ -553,6 +516,105 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 			return
 		}
 	}
+}
+
+// processWatchEvent validates, deduplicates, and deep-copies a raw event from
+// the watcher channel. It returns the processed event copy ready for batching,
+// or nil if the event should be skipped (filtered, progress notification, etc.).
+//
+// Side effects:
+//   - Calls watcherInfo.IncrEventsDropped() for filtered events
+//   - Updates maxRev and keyLastRev tracking state
+//   - Logs warnings for out-of-order or per-key regression events
+func (s *Server) processWatchEvent(
+	ctx context.Context,
+	msg *mvccpb.Event,
+	watchID int64,
+	watcherInfo *WatcherInfo,
+	prevKv bool,
+	keyLastRev map[string]int64,
+	maxRev *int64,
+) *mvccpb.Event {
+	if !s.eventMatchesWatcher(msg, watcherInfo) {
+		watcherInfo.IncrEventsDropped()
+		if msg.Kv.ModRevision > *maxRev {
+			*maxRev = msg.Kv.ModRevision
+		}
+		return nil
+	}
+
+	// Detect global out-of-order delivery across all keys.
+	if *maxRev > 0 && msg.Kv.ModRevision < *maxRev {
+		logger.WarnContext(ctx, "watch stream: out-of-order event detected",
+			"watchID", watchID,
+			"key", string(msg.Kv.Key),
+			"modRev", msg.Kv.ModRevision,
+			"maxDeliveredRev", *maxRev,
+			"startRev", watcherInfo.StartRevision(),
+			"lastDeliveredRev", watcherInfo.LastDeliveredRevision(),
+			"eventType", msg.Type,
+			"createRev", msg.Kv.CreateRevision,
+		)
+	}
+
+	// Detect per-key duplicate or stale delivery.
+	keyStr := string(msg.Kv.Key)
+	if prev, seen := keyLastRev[keyStr]; seen && msg.Kv.ModRevision <= prev {
+		logger.WarnContext(ctx, "watch stream: per-key revision regression detected",
+			"watchID", watchID,
+			"key", keyStr,
+			"modRev", msg.Kv.ModRevision,
+			"prevModRevForKey", prev,
+			"maxDeliveredRev", *maxRev,
+			"startRev", watcherInfo.StartRevision(),
+			"lastDeliveredRev", watcherInfo.LastDeliveredRevision(),
+			"eventType", msg.Type,
+		)
+	}
+
+	// Update tracking variables.
+	if msg.Kv.ModRevision > *maxRev {
+		*maxRev = msg.Kv.ModRevision
+	}
+	keyLastRev[keyStr] = msg.Kv.ModRevision
+
+	if logger.IsDebug() {
+		logger.DebugContext(ctx, "Received event", "watchID", watchID, "key", string(msg.Kv.Key), "modRev", msg.Kv.ModRevision, "type", msg.Type, "maxRev", *maxRev)
+	}
+
+	// Create a proper deep copy of the event to avoid modifying the original.
+	// Combine Key and Value into a single allocation to reduce GC pressure.
+	keyLen := len(msg.Kv.Key)
+	valueLen := len(msg.Kv.Value)
+	combined := make([]byte, keyLen+valueLen)
+	copy(combined[:keyLen], msg.Kv.Key)
+	copy(combined[keyLen:], msg.Kv.Value)
+
+	eventCopy := mvccpb.Event{
+		Type: msg.Type,
+		Kv: &mvccpb.KeyValue{
+			Key:            combined[:keyLen],
+			CreateRevision: msg.Kv.CreateRevision,
+			ModRevision:    msg.Kv.ModRevision,
+			Version:        msg.Kv.Version,
+			Value:          combined[keyLen:],
+			Lease:          msg.Kv.Lease,
+		},
+	}
+
+	// Handle PrevKv properly - only include if requested and present
+	if prevKv && msg.PrevKv != nil {
+		eventCopy.PrevKv = msg.PrevKv
+	}
+
+	// For delete events, ensure the value is nil but preserve the key and metadata
+	if eventCopy.Type == mvccpb.DELETE {
+		eventCopy.Kv.Value = nil
+		eventCopy.Kv.CreateRevision = 0
+		eventCopy.Kv.Version = 0
+	}
+
+	return &eventCopy
 }
 
 // unregisterWatchPattern removes the watch pattern registration from the store.
