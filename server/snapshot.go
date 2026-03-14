@@ -317,15 +317,16 @@ func (s *Snapshot) processEntriesBatchWithContinue(ctx context.Context, entries 
 
 	// Process events and return them to pool when done
 	for _, event := range events {
-		// Convert backend.Event to PackedRevisionEntry
-		packed := snapshotEventToPackedEntry(event)
+		// Convert backend.Event to PackedRevisionEntry using pooled buffer
+		packed, releasePacked := snapshotEventToPackedEntryPooled(event)
 
 		// Use event.Key directly - it's already safe:
 		// - Streaming path copies keys in processEntriesStreaming (line 235)
 		// - Non-streaming path gets keys from backend which are safe to use
 		cont, err := fn(event.Key, packed)
 
-		// Return event to pool now that we're done with it
+		// Release pooled buffer and return event to pool now that we're done
+		releasePacked()
 		returnBackendEvent(event)
 
 		if err != nil {
@@ -427,6 +428,7 @@ func (s *Snapshot) BatchGetLatest(ctx context.Context, keys [][]byte) (map[strin
 // snapshotEventToPackedEntry converts a backend.Event to a PackedRevisionEntry.
 // This is used when reading from event-based tables (kv_events/kv_latest).
 // Uses sync.Pool for the temporary RevisionEntry to reduce GC pressure.
+// The returned PackedRevisionEntry owns its backing buffer and is valid indefinitely.
 func snapshotEventToPackedEntry(event *backend.Event) PackedRevisionEntry {
 	re := revisionEntryPool.Get().(*RevisionEntry)
 
@@ -462,6 +464,52 @@ func snapshotEventToPackedEntry(event *backend.Event) PackedRevisionEntry {
 	revisionEntryPool.Put(re)
 
 	return packed
+}
+
+// snapshotEventToPackedEntryPooled converts a backend.Event to a PackedRevisionEntry
+// using a pooled buffer. Returns the packed entry and a release function that MUST
+// be called when the packed entry is no longer needed. The packed entry (and any
+// sub-slices returned by its accessors) is only valid until release() is called.
+//
+// Use this variant in callback-scoped hot paths where the packed entry is consumed
+// within a tight scope (e.g., processEntriesBatchWithContinue, Revisions).
+// For callers that need the packed entry to outlive the call (e.g., GetLatest),
+// use the non-pooled snapshotEventToPackedEntry instead.
+func snapshotEventToPackedEntryPooled(event *backend.Event) (PackedRevisionEntry, func()) {
+	re := revisionEntryPool.Get().(*RevisionEntry)
+
+	re.Revision = event.Revision
+	re.CreateRevision = event.CreateRevision
+	re.ModRevision = event.ModRevision
+	re.Version = event.Version
+	re.Lease = event.LeaseID
+	re.Value = event.Value
+	re.Key = event.Key
+	re.EventID = event.EventID         // Set from event
+	re.PrevEventID = event.PrevEventID // Set from event
+
+	// Include PrevKv data from streaming query (populated via LEFT JOIN)
+	re.PrevKvValue = event.PrevKvValue
+	re.PrevKvCreateRevision = event.PrevKvCreateRevision
+	re.PrevKvModRevision = event.PrevKvModRevision
+	re.PrevKvVersion = event.PrevKvVersion
+	re.PrevKvLease = event.PrevKvLease
+
+	if event.EventType == backend.EventTypeDelete {
+		re.Type = mvccpb.DELETE
+	} else {
+		re.Type = mvccpb.PUT
+	}
+
+	packed, releaseBuf := PackRevisionEntryPooled(re)
+
+	// Clear references and return RevisionEntry to pool
+	re.Value = nil
+	re.Key = nil
+	re.PrevKvValue = nil
+	revisionEntryPool.Put(re)
+
+	return packed, releaseBuf
 }
 
 func (s *Snapshot) GetAtRevision(ctx context.Context, key []byte, revision int64) (*mvccpb.Event, error) {
@@ -572,8 +620,9 @@ func (s *Snapshot) Revisions(ctx context.Context, minRevision, maxRevision int64
 	// This is critical for large revision ranges (e.g., compaction).
 	var iterErr error
 	err := s.snapshot.ForEachEventInRevisionRange(ctx, minRevision, maxRevision, func(event *backend.Event) bool {
-		packed := snapshotEventToPackedEntry(event)
+		packed, releasePacked := snapshotEventToPackedEntryPooled(event)
 		cont, err := fn(event.Key, packed)
+		releasePacked()
 		if err != nil {
 			iterErr = err
 			return false
