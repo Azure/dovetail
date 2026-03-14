@@ -100,6 +100,7 @@ var (
 	grpcInitialWindowSize           int32
 	grpcInitialConnWindowSize       int32
 	grpcStreamWorkers               uint32
+	grpcMaxConcurrentStreams        uint32
 	grpcKeepaliveMaxIdle            string
 	grpcKeepaliveMaxAge             string
 	grpcKeepaliveMaxAgeGrace        string
@@ -158,6 +159,13 @@ var (
 	keyLookupBatchSize   int
 	keyLookupBatchWait   string
 	keyLookupInputBuffer int
+	// Event fetch batcher tuning (C14)
+	eventFetchWorkers     int
+	eventFetchBatchSize   int
+	eventFetchBatchWait   string
+	eventFetchInputBuffer int
+	// Pool acquire timeout (defense-in-depth)
+	poolAcquireTimeout string
 	// Sequencer tuning (C12)
 	sequencerBatchSize uint64
 	// Cache tuning (C13)
@@ -244,6 +252,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "grpc-initial-window-size", envVar: "DOVETAIL_GRPC_INITIAL_WINDOW_SIZE"},
 	{flag: "grpc-initial-conn-window-size", envVar: "DOVETAIL_GRPC_INITIAL_CONN_WINDOW_SIZE"},
 	{flag: "grpc-stream-workers", envVar: "DOVETAIL_GRPC_STREAM_WORKERS"},
+	{flag: "grpc-max-concurrent-streams", envVar: "DOVETAIL_GRPC_MAX_CONCURRENT_STREAMS"},
 	{flag: "grpc-keepalive-max-idle", envVar: "DOVETAIL_GRPC_KEEPALIVE_MAX_IDLE"},
 	{flag: "grpc-keepalive-max-age", envVar: "DOVETAIL_GRPC_KEEPALIVE_MAX_AGE"},
 	{flag: "grpc-keepalive-max-age-grace", envVar: "DOVETAIL_GRPC_KEEPALIVE_MAX_AGE_GRACE"},
@@ -313,6 +322,15 @@ var envVarBindings = []envVarBinding{
 	{flag: "key-lookup-batch-size", envVar: "DOVETAIL_KEY_LOOKUP_BATCH_SIZE"},
 	{flag: "key-lookup-batch-wait", envVar: "DOVETAIL_KEY_LOOKUP_BATCH_WAIT"},
 	{flag: "key-lookup-input-buffer", envVar: "DOVETAIL_KEY_LOOKUP_INPUT_BUFFER"},
+
+	// Event fetch batcher tuning (C14)
+	{flag: "event-fetch-workers", envVar: "DOVETAIL_EVENT_FETCH_WORKERS"},
+	{flag: "event-fetch-batch-size", envVar: "DOVETAIL_EVENT_FETCH_BATCH_SIZE"},
+	{flag: "event-fetch-batch-wait", envVar: "DOVETAIL_EVENT_FETCH_BATCH_WAIT"},
+	{flag: "event-fetch-input-buffer", envVar: "DOVETAIL_EVENT_FETCH_INPUT_BUFFER"},
+
+	// Pool acquire timeout (defense-in-depth)
+	{flag: "pool-acquire-timeout", envVar: "DOVETAIL_POOL_ACQUIRE_TIMEOUT"},
 
 	// Sequencer tuning (C12)
 	{flag: "sequencer-batch-size", envVar: "DOVETAIL_SEQUENCER_BATCH_SIZE"},
@@ -542,6 +560,7 @@ func main() {
 	rootCmd.Flags().Int32Var(&grpcInitialWindowSize, "grpc-initial-window-size", 64*1024, "Per-stream gRPC flow control window size in bytes (default: 65536)")
 	rootCmd.Flags().Int32Var(&grpcInitialConnWindowSize, "grpc-initial-conn-window-size", 512*1024, "Per-connection gRPC flow control window size in bytes (default: 524288)")
 	rootCmd.Flags().Uint32Var(&grpcStreamWorkers, "grpc-stream-workers", 64, "Number of goroutines for processing gRPC streams (default: 64)")
+	rootCmd.Flags().Uint32Var(&grpcMaxConcurrentStreams, "grpc-max-concurrent-streams", 256, "Max concurrent gRPC streams per connection (default: 256, 0 = unlimited)")
 	rootCmd.Flags().StringVar(&grpcKeepaliveMaxIdle, "grpc-keepalive-max-idle", "15m", "Max idle time before gRPC server sends GoAway (default: 15m)")
 	rootCmd.Flags().StringVar(&grpcKeepaliveMaxAge, "grpc-keepalive-max-age", "30m", "Max connection age before forced close (default: 30m)")
 	rootCmd.Flags().StringVar(&grpcKeepaliveMaxAgeGrace, "grpc-keepalive-max-age-grace", "5m", "Grace period for in-flight RPCs after max age (default: 5m)")
@@ -611,6 +630,15 @@ func main() {
 	rootCmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 500, "Max keys per key lookup batch before flush (default: 500)")
 	rootCmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "2ms", "Max time to wait before flushing key lookup batch (default: 2ms)")
 	rootCmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 10000, "Input channel buffer size per key lookup worker (default: 10000)")
+
+	// Event fetch batcher tuning flags (C14)
+	rootCmd.Flags().IntVar(&eventFetchWorkers, "event-fetch-workers", 8, "Number of dedicated event fetch workers (default: 8)")
+	rootCmd.Flags().IntVar(&eventFetchBatchSize, "event-fetch-batch-size", 2000, "Max event IDs per event fetch batch before flush (default: 2000)")
+	rootCmd.Flags().StringVar(&eventFetchBatchWait, "event-fetch-batch-wait", "2ms", "Max time to wait before flushing event fetch batch (default: 2ms)")
+	rootCmd.Flags().IntVar(&eventFetchInputBuffer, "event-fetch-input-buffer", 10000, "Input channel buffer size per event fetch worker (default: 10000)")
+
+	// Pool acquire timeout flag (defense-in-depth)
+	rootCmd.Flags().StringVar(&poolAcquireTimeout, "pool-acquire-timeout", "30s", "Max time to wait for a pool connection when caller has no deadline (default: 30s)")
 
 	// Sequencer tuning flags (C12)
 	rootCmd.Flags().Uint64Var(&sequencerBatchSize, "sequencer-batch-size", 1000, "Sequence IDs allocated per batch from PostgreSQL (default: 1000)")
@@ -800,6 +828,14 @@ func runServer(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	eventFetchBatchWaitDuration, err := parseDuration("event-fetch-batch-wait", eventFetchBatchWait)
+	if err != nil {
+		return err
+	}
+	poolAcquireTimeoutDuration, err := parseDuration("pool-acquire-timeout", poolAcquireTimeout)
+	if err != nil {
+		return err
+	}
 
 	// Cross-field validations
 	if sequenceBumpThreshold >= sequenceBumpSize {
@@ -848,6 +884,11 @@ func runServer(cmd *cobra.Command, args []string) error {
 			KeyLookupBatchSize:      keyLookupBatchSize,
 			KeyLookupBatchWait:      keyLookupBatchWaitDuration,
 			KeyLookupInputBuffer:    keyLookupInputBuffer,
+			EventFetchWorkers:       eventFetchWorkers,
+			EventFetchBatchSize:     eventFetchBatchSize,
+			EventFetchBatchWait:     eventFetchBatchWaitDuration,
+			EventFetchInputBuffer:   eventFetchInputBuffer,
+			AcquireTimeout:          poolAcquireTimeoutDuration,
 			SequencerBatchSize:      sequencerBatchSize,
 			RevisionBlockSize:       revisionBlockSize,
 		}
@@ -907,6 +948,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		GRPCInitialWindowSize:           grpcInitialWindowSize,
 		GRPCInitialConnWindowSize:       grpcInitialConnWindowSize,
 		GRPCStreamWorkers:               grpcStreamWorkers,
+		GRPCMaxConcurrentStreams:        grpcMaxConcurrentStreams,
 		GRPCKeepaliveMaxIdle:            grpcKAMaxIdle,
 		GRPCKeepaliveMaxAge:             grpcKAMaxAge,
 		GRPCKeepaliveMaxAgeGrace:        grpcKAMaxAgeGrace,
@@ -964,6 +1006,13 @@ func runServer(cmd *cobra.Command, args []string) error {
 		KeyLookupBatchSize:   keyLookupBatchSize,
 		KeyLookupBatchWait:   keyLookupBatchWaitDuration,
 		KeyLookupInputBuffer: keyLookupInputBuffer,
+		// Event fetch batcher tuning (C14)
+		EventFetchWorkers:     eventFetchWorkers,
+		EventFetchBatchSize:   eventFetchBatchSize,
+		EventFetchBatchWait:   eventFetchBatchWaitDuration,
+		EventFetchInputBuffer: eventFetchInputBuffer,
+		// Pool acquire timeout (defense-in-depth)
+		PoolAcquireTimeout: poolAcquireTimeoutDuration,
 		// Sequencer tuning (C12)
 		SequencerBatchSize: sequencerBatchSize,
 		// Cache tuning (C13)

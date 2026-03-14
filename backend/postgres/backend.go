@@ -58,6 +58,12 @@ const (
 	// connections in the pool.
 	defaultHealthCheckPeriod = 30 * time.Second
 
+	// defaultAcquireTimeout is the maximum time to wait for a connection from
+	// the pool before returning an error. Acts as a safety net when callers
+	// don't set a context deadline — prevents indefinite blocking when all
+	// connections are in use.
+	defaultAcquireTimeout = 30 * time.Second
+
 	// writePoolStatementCacheSize is the number of prepared statements cached
 	// per write pool connection. Sized for the write workload's statement diversity.
 	writePoolStatementCacheSize = 256
@@ -123,6 +129,15 @@ type PoolConfig struct {
 	KeyLookupBatchSize   int           // Max keys per batch before flush (default: 500)
 	KeyLookupBatchWait   time.Duration // Max time to wait before flush (default: 2ms)
 	KeyLookupInputBuffer int           // Input channel buffer size per worker (default: 10000)
+
+	// Event fetch batcher config (0 = use compiled default)
+	EventFetchWorkers     int           // Number of dedicated event fetch workers (default: 8)
+	EventFetchBatchSize   int           // Max event IDs per batch before flush (default: 2000)
+	EventFetchBatchWait   time.Duration // Max time to wait before flush (default: 2ms)
+	EventFetchInputBuffer int           // Input channel buffer size per worker (default: 10000)
+
+	// Pool acquire timeout (0 = use context timeout only, no pool-level deadline)
+	AcquireTimeout time.Duration // Max time to wait for a connection from the pool (default: 30s)
 
 	// Sequencer batch size (0 = use compiled default)
 	SequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (default: 1000)
@@ -229,6 +244,7 @@ type Backend struct {
 	readPool           *pgxpool.Pool          // Read pool - dedicated for snapshots/reads (higher concurrency)
 	rangeMultiplexer   *RangeQueryMultiplexer // Multiplexer for range queries (reduces connection overhead)
 	keyLookupBatcher   *KeyLookupBatcher      // Batcher for single-key lookups (reduces connection overhead)
+	eventFetchBatcher  *EventFetchBatcher     // Batcher for event-by-ID lookups (reduces connection overhead)
 	clusterID          uint64
 	ctx                context.Context    // Backend-level context for cancellation
 	cancel             context.CancelFunc // Cancel function to stop pending operations
@@ -238,6 +254,7 @@ type Backend struct {
 	cleanupFallbacks   atomic.Int64       // Count of synchronous fallbacks when channel full
 	revisionBlockSize  int64              // Configurable revision block size for sequence allocation
 	sequencerBatchSize uint64             // Configurable sequencer batch size (0 = use default)
+	acquireTimeout     time.Duration      // Safety net timeout for pool.Acquire when caller lacks deadline
 }
 
 // cleanupItem holds the resources to be cleaned up asynchronously
@@ -249,6 +266,19 @@ type cleanupItem struct {
 // Ensure Backend implements backend.PipelinedBackend and backend.StatelessSnapshotBackend
 var _ backend.PipelinedBackend = (*Backend)(nil)
 var _ backend.StatelessSnapshotBackend = (*Backend)(nil)
+var _ backend.EventBatchBackend = (*Backend)(nil)
+
+// acquireCtx returns ctx with a deadline if it doesn't already have one.
+// This is a defense-in-depth safety net: if the caller's context has no
+// deadline, pool.Acquire() could block indefinitely when all connections
+// are in use. The timeout is a fallback — callers should still use proper
+// context deadlines.
+func (b *Backend) acquireCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {} // caller already has a deadline
+	}
+	return context.WithTimeout(ctx, b.acquireTimeout)
+}
 
 // NewBackend creates a new PostgreSQL backend
 func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
@@ -293,6 +323,10 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	if readStmtCacheSize == 0 {
 		readStmtCacheSize = readPoolStatementCacheSize
 	}
+	acquireTimeout := cfg.AcquireTimeout
+	if acquireTimeout == 0 {
+		acquireTimeout = defaultAcquireTimeout
+	}
 
 	writeConfig.MaxConns = cfg.WriteMaxConns
 	writeConfig.MinConns = cfg.WriteMinConns
@@ -300,12 +334,6 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	writeConfig.MaxConnLifetimeJitter = maxConnLifetimeJitter // Prevent thundering herd on connection expiration
 	writeConfig.MaxConnIdleTime = maxConnIdleTime
 	writeConfig.HealthCheckPeriod = healthCheckPeriod // Detect dead connections after postgres restart
-
-	// Safety net: if caller doesn't provide context timeout, connection acquisition
-	// won't block indefinitely. This prevents deadlocks when all connections are in use.
-	// Note: Callers should still use proper context timeouts; this is a fallback.
-	// Disabled by default (0 means use context timeout only) since callers now pass ctx.
-	// writeConfig.AcquireTimeout = 30 * time.Second
 
 	// Enable statement caching for reduced query parsing overhead
 	writeConfig.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
@@ -429,6 +457,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		cleanupCh:          make(chan *cleanupItem, defaultCleanupChannelBufferSize), // Large buffer to prevent blocking on Rollback
 		revisionBlockSize:  resolvedRevisionBlockSize,
 		sequencerBatchSize: cfg.SequencerBatchSize,
+		acquireTimeout:     acquireTimeout,
 	}
 
 	// Initialize the range query multiplexer with dedicated connections.
@@ -476,6 +505,28 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		"workers", klbConfig.NumWorkers,
 		"maxBatchSize", klbConfig.MaxBatchSize,
 		"maxBatchWaitMs", klbConfig.MaxBatchWait.Milliseconds())
+
+	// Initialize the event fetch batcher for Range RPC event-by-ID lookups.
+	// Batches multiple event fetch requests into single WHERE event_id = ANY($1) queries.
+	efbConfig := DefaultEventFetchBatcherConfig()
+	if cfg.EventFetchWorkers > 0 {
+		efbConfig.NumWorkers = cfg.EventFetchWorkers
+	}
+	if cfg.EventFetchBatchSize > 0 {
+		efbConfig.MaxBatchSize = cfg.EventFetchBatchSize
+	}
+	if cfg.EventFetchBatchWait > 0 {
+		efbConfig.MaxBatchWait = cfg.EventFetchBatchWait
+	}
+	if cfg.EventFetchInputBuffer > 0 {
+		efbConfig.InputBufferSize = cfg.EventFetchInputBuffer
+	}
+	b.eventFetchBatcher = NewEventFetchBatcher(readPool, efbConfig)
+
+	logger.Info("EventFetchBatcher initialized",
+		"workers", efbConfig.NumWorkers,
+		"maxBatchSize", efbConfig.MaxBatchSize,
+		"maxBatchWaitMs", efbConfig.MaxBatchWait.Milliseconds())
 
 	// Start cleanup workers to handle async snapshot cleanup.
 	for i := 0; i < defaultCleanupWorkers; i++ {
@@ -606,10 +657,12 @@ func (b *Backend) GetSnapshot(ctx context.Context) (backend.Snapshot, error) {
 	default:
 	}
 
-	// Acquire a dedicated connection from the READ pool using the caller's context
-	// This separates read traffic from write traffic for better concurrency.
-	// The read pool has higher max connections specifically for parallel Range queries.
-	conn, err := b.readPool.Acquire(ctx)
+	// Acquire a dedicated connection from the READ pool using the caller's context.
+	// acquireCtx adds a safety-net deadline if the caller's context has none,
+	// preventing indefinite blocking when the pool is exhausted.
+	acquireCtx, acquireCancel := b.acquireCtx(ctx)
+	defer acquireCancel()
+	conn, err := b.readPool.Acquire(acquireCtx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire connection for snapshot: %w", err)
 	}
@@ -662,8 +715,11 @@ func (b *Backend) GetStatelessSnapshot(ctx context.Context) (backend.StatelessSn
 	default:
 	}
 
-	// Acquire a dedicated connection from the READ pool
-	conn, err := b.readPool.Acquire(ctx)
+	// Acquire a dedicated connection from the READ pool.
+	// acquireCtx adds a safety-net deadline if the caller's context has none.
+	acquireCtx, acquireCancel := b.acquireCtx(ctx)
+	defer acquireCancel()
+	conn, err := b.readPool.Acquire(acquireCtx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire connection for stateless snapshot: %w", err)
 	}
@@ -729,6 +785,31 @@ func (b *Backend) KeyLookupBatcherStats() KeyLookupBatcherStats {
 	return b.keyLookupBatcher.Stats()
 }
 
+// EventFetchBatcherStats returns a snapshot of performance counters for the event
+// fetch batcher. Returns zero-value stats if the batcher is not initialized.
+func (b *Backend) EventFetchBatcherStats() EventFetchBatcherStats {
+	if b.eventFetchBatcher == nil {
+		return EventFetchBatcherStats{}
+	}
+	return b.eventFetchBatcher.Stats()
+}
+
+// BatchGetEventsByIDsDirect fetches events by their IDs using the event fetch batcher.
+// This avoids acquiring a dedicated connection per Range RPC, reducing pool contention.
+func (b *Backend) BatchGetEventsByIDsDirect(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error) {
+	if b.eventFetchBatcher != nil {
+		return b.eventFetchBatcher.Lookup(ctx, eventIDs)
+	}
+
+	// Fallback to direct query if batcher not available
+	snap, err := b.GetStatelessSnapshot(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get stateless snapshot for event fetch: %w", err)
+	}
+	defer snap.Close()
+	return snap.BatchGetEventsByIDs(ctx, eventIDs)
+}
+
 // GetLatestEventDirect fetches the latest event for a key using a direct pool query.
 // This avoids acquiring a dedicated connection, reducing pool contention under high load.
 // The pool internally manages connection checkout/return for the single query.
@@ -780,6 +861,11 @@ func (b *Backend) Close() error {
 	// Close the key lookup batcher
 	if b.keyLookupBatcher != nil {
 		b.keyLookupBatcher.Close()
+	}
+
+	// Close the event fetch batcher
+	if b.eventFetchBatcher != nil {
+		b.eventFetchBatcher.Close()
 	}
 
 	// Close cleanup channel and wait for workers to finish draining.
