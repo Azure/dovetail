@@ -56,7 +56,19 @@ const (
 	// During a reconnection storm, hundreds of watchers may request replay
 	// simultaneously; without a bound they saturate the read pool (default 50
 	// connections) and starve the live broadcaster loop and API reads.
-	defaultMaxReplayConcurrency = 10
+	// Kept low (4) to reduce CPU contention with the write path — each replay
+	// goroutine does heavy I/O (full kv_events scan with LEFT JOIN) and
+	// allocation-intensive deserialization that competes with CommandQueue
+	// executors for CPU time.
+	defaultMaxReplayConcurrency = 4
+
+	// historicalEventsScanLimit is the maximum number of events scanned per page
+	// during historical replay. After scanning this many events, the snapshot is
+	// closed (releasing the read-pool connection) and matching events are delivered
+	// before the next page is fetched. This bounds per-connection hold time and
+	// peak memory, and allows other read-pool consumers to interleave.
+	// Matches DefaultWatchIndexScanLimit used by the live pollEvents path.
+	historicalEventsScanLimit = 500
 
 	// pollEventsSnapshotTimeout is the context timeout when acquiring a snapshot
 	// during the broadcaster's periodic poll for new events.
@@ -1231,6 +1243,10 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 	scanFrom := w.startRev
 	const settleWait = 200 * time.Millisecond
 
+	// Reusable delivery timer — allocated once, reset per event.
+	deliveryTimer := time.NewTimer(b.replayDeliveryTimeoutDuration)
+	deliveryTimer.Stop()
+
 	for {
 		// Re-read SafeRevision to pick up any advances since the last check.
 		if latest := b.store.SafeRevision(); latest > safeRev {
@@ -1241,128 +1257,177 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 			break // nothing new to scan
 		}
 
-		// Get a snapshot with timeout
-		snapCtx, cancel := context.WithTimeout(ctx, b.historicalEventsTimeoutDuration)
-		snap, err := b.store.Snapshot(snapCtx)
-		cancel()
-		if err != nil {
-			return err
-		}
+		// Paginated scan: fetch up to historicalEventsScanLimit events per page,
+		// closing the snapshot (and releasing the read-pool connection) between
+		// pages. This bounds per-connection hold time and peak memory, and lets
+		// other read-pool consumers (range queries, live polls) interleave.
+		//
+		// cursorEventID tracks the last event_id we scanned within a revision
+		// so we can resume mid-revision without duplicating events.
+		pageFrom := scanFrom
+		var cursorEventID int64
 
-		// Collect events from the revision range
-		type eventInfo struct {
-			revision int64
-			eventID  int64
-			event    mvccpb.Event
-		}
-		var passEvents []eventInfo
-
-		snap.Revisions(ctx, scanFrom, safeRev, func(key []byte, entry PackedRevisionEntry) (bool, error) {
-			var currentValue []byte
-			if entry.EventType() == mvccpb.DELETE {
-				currentValue = nil
-			} else {
-				currentValue = entry.Value()
+		for {
+			// Check contexts before each page.
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if w.ctx.Err() != nil {
+				return w.ctx.Err()
 			}
 
-			event := &mvccpb.Event{
-				Type: entry.EventType(),
-				Kv: &mvccpb.KeyValue{
-					Key:            append([]byte(nil), entry.Key()...),
-					Value:          append([]byte(nil), currentValue...),
-					CreateRevision: entry.CreateRevision(),
-					ModRevision:    entry.ModRevision(),
-					Version:        entry.Version(),
-					Lease:          entry.Lease(),
-				},
+			// Acquire snapshot for this page.
+			snapCtx, cancel := context.WithTimeout(ctx, b.historicalEventsTimeoutDuration)
+			snap, err := b.store.Snapshot(snapCtx)
+			cancel()
+			if err != nil {
+				return err
 			}
 
-			if w.PrevKv() {
-				if entry.HasPrevKv() {
-					event.PrevKv = &mvccpb.KeyValue{
-						Key:            append([]byte(nil), entry.Key()...),
-						Value:          append([]byte(nil), entry.PrevKvValue()...),
-						CreateRevision: entry.PrevKvCreateRevision(),
-						ModRevision:    entry.PrevKvModRevision(),
-						Version:        entry.PrevKvVersion(),
-						Lease:          entry.PrevKvLease(),
-					}
+			// Scan one page of events.
+			// Arena pools byte copies for this page, reducing per-event heap
+			// allocations to a handful of 64 KiB blocks. The arena becomes
+			// unreachable (and GC-eligible) when pageEvents is delivered.
+			arena := newByteArena(65536) // 64 KiB
+			type eventInfo struct {
+				revision int64
+				eventID  int64
+				event    mvccpb.Event
+			}
+			var pageEvents []eventInfo
+			var scannedCount int
+			var lastScannedRev, lastScannedEID int64
+
+			snap.Revisions(ctx, pageFrom, safeRev, func(key []byte, entry PackedRevisionEntry) (bool, error) {
+				// Skip events at the cursor revision that we already scanned
+				// in the previous page (resume mid-revision).
+				if cursorEventID > 0 && entry.ModRevision() == pageFrom && entry.EventID() <= cursorEventID {
+					return true, nil
 				}
 
-				if entry.EventType() == mvccpb.DELETE && event.PrevKv == nil && len(entry.Value()) > 0 {
-					event.PrevKv = &mvccpb.KeyValue{
-						Key:            append([]byte(nil), entry.Key()...),
-						Value:          append([]byte(nil), entry.Value()...),
+				scannedCount++
+				lastScannedRev = entry.ModRevision()
+				lastScannedEID = entry.EventID()
+
+				var currentValue []byte
+				if entry.EventType() == mvccpb.DELETE {
+					currentValue = nil
+				} else {
+					currentValue = entry.Value()
+				}
+
+				event := &mvccpb.Event{
+					Type: entry.EventType(),
+					Kv: &mvccpb.KeyValue{
+						Key:            arena.Copy(entry.Key()),
+						Value:          arena.Copy(currentValue),
 						CreateRevision: entry.CreateRevision(),
-						ModRevision:    entry.CreateRevision(),
+						ModRevision:    entry.ModRevision(),
 						Version:        entry.Version(),
 						Lease:          entry.Lease(),
+					},
+				}
+
+				if w.PrevKv() {
+					if entry.HasPrevKv() {
+						event.PrevKv = &mvccpb.KeyValue{
+							Key:            arena.Copy(entry.Key()),
+							Value:          arena.Copy(entry.PrevKvValue()),
+							CreateRevision: entry.PrevKvCreateRevision(),
+							ModRevision:    entry.PrevKvModRevision(),
+							Version:        entry.PrevKvVersion(),
+							Lease:          entry.PrevKvLease(),
+						}
+					}
+
+					if entry.EventType() == mvccpb.DELETE && event.PrevKv == nil && len(entry.Value()) > 0 {
+						event.PrevKv = &mvccpb.KeyValue{
+							Key:            arena.Copy(entry.Key()),
+							Value:          arena.Copy(entry.Value()),
+							CreateRevision: entry.CreateRevision(),
+							ModRevision:    entry.CreateRevision(),
+							Version:        entry.Version(),
+							Lease:          entry.Lease(),
+						}
 					}
 				}
-			}
 
-			if event.Kv == nil {
+				if event.Kv == nil {
+					return true, nil
+				}
+
+				if b.eventMatchesWatcher(event, w) {
+					if !w.PrevKv() {
+						event.PrevKv = nil
+					}
+					pageEvents = append(pageEvents, eventInfo{
+						revision: event.Kv.ModRevision,
+						eventID:  entry.EventID(),
+						event:    *event,
+					})
+				}
+
+				// Stop after scanning the page limit.
+				if scannedCount >= historicalEventsScanLimit {
+					return false, nil
+				}
 				return true, nil
-			}
+			})
+			snap.Close()
 
-			if b.eventMatchesWatcher(event, w) {
-				if !w.PrevKv() {
-					event.PrevKv = nil
+			// Sort page events by revision, then by eventID for deterministic ordering.
+			sort.Slice(pageEvents, func(i, j int) bool {
+				if pageEvents[i].revision != pageEvents[j].revision {
+					return pageEvents[i].revision < pageEvents[j].revision
 				}
-				passEvents = append(passEvents, eventInfo{
-					revision: event.Kv.ModRevision,
-					eventID:  entry.EventID(),
-					event:    *event,
-				})
-			}
-			return true, nil
-		})
-		snap.Close()
+				return pageEvents[i].eventID < pageEvents[j].eventID
+			})
 
-		// Sort events by revision, then by eventID for deterministic ordering
-		sort.Slice(passEvents, func(i, j int) bool {
-			if passEvents[i].revision != passEvents[j].revision {
-				return passEvents[i].revision < passEvents[j].revision
-			}
-			return passEvents[i].eventID < passEvents[j].eventID
-		})
+			// Deliver page events to the watcher.
+			// Use a blocking send with a per-event delivery timeout. During replay
+			// the replay goroutine is the sole producer writing to w.ch, so blocking
+			// is safe and avoids killing watchers whose gRPC streams are temporarily
+			// slow (e.g., HTTP/2 flow control backpressure at scale).
+			for _, info := range pageEvents {
+				if !deliveryTimer.Stop() {
+					select {
+					case <-deliveryTimer.C:
+					default:
+					}
+				}
+				deliveryTimer.Reset(b.replayDeliveryTimeoutDuration)
 
-		// Deliver events to the watcher.
-		// Use a blocking send with a per-event delivery timeout. During replay
-		// the replay goroutine is the sole producer writing to w.ch, so blocking
-		// is safe and avoids killing watchers whose gRPC streams are temporarily
-		// slow (e.g., HTTP/2 flow control backpressure at scale).
-		deliveryTimer := time.NewTimer(b.replayDeliveryTimeoutDuration)
-		for _, info := range passEvents {
-			if !deliveryTimer.Stop() {
 				select {
+				case <-ctx.Done():
+					deliveryTimer.Stop()
+					return ctx.Err()
+				case <-w.ctx.Done():
+					deliveryTimer.Stop()
+					return w.ctx.Err()
+				case w.ch <- info.event:
+					w.SetLastDeliveredRevision(info.revision)
 				case <-deliveryTimer.C:
-				default:
+					logger.Warn("Watcher replay delivery timeout, unregistering",
+						"watchID", w.WatchID(),
+						"timeout", b.replayDeliveryTimeoutDuration,
+						"revision", info.revision)
+					b.Unregister(w.WatchID())
+					deliveryTimer.Stop()
+					return nil
 				}
 			}
-			deliveryTimer.Reset(b.replayDeliveryTimeoutDuration)
 
-			select {
-			case <-ctx.Done():
-				deliveryTimer.Stop()
-				return ctx.Err()
-			case <-w.ctx.Done():
-				deliveryTimer.Stop()
-				return w.ctx.Err()
-			case w.ch <- info.event:
-				w.SetLastDeliveredRevision(info.revision)
-			case <-deliveryTimer.C:
-				logger.Warn("Watcher replay delivery timeout, unregistering",
-					"watchID", w.WatchID(),
-					"timeout", b.replayDeliveryTimeoutDuration,
-					"revision", info.revision)
-				b.Unregister(w.WatchID())
-				return nil
+			// If we scanned fewer events than the limit, this pass is complete.
+			if scannedCount < historicalEventsScanLimit {
+				break
 			}
-		}
-		deliveryTimer.Stop()
 
-		// Advance scanFrom past what we just scanned
+			// More events may exist — advance cursor to resume from where we left off.
+			pageFrom = lastScannedRev
+			cursorEventID = lastScannedEID
+		}
+
+		// Advance scanFrom past what we just scanned.
 		scanFrom = safeRev + 1
 
 		// Wait briefly for the watermark to advance further before deciding
@@ -1371,8 +1436,10 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 		advanced := false
 		select {
 		case <-ctx.Done():
+			deliveryTimer.Stop()
 			return ctx.Err()
 		case <-w.ctx.Done():
+			deliveryTimer.Stop()
 			return w.ctx.Err()
 		case <-subCh:
 			// Drain additional notifications.
@@ -1396,6 +1463,8 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 			break
 		}
 	}
+
+	deliveryTimer.Stop()
 
 	// Update lastDeliveredRevision to safeRev so we transition smoothly to watch index.
 	// Only do this if no events were delivered (otherwise it was already set per-event).
