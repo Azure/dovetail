@@ -602,7 +602,7 @@ func main() {
 
 	// Lease management flags (C7)
 	rootCmd.Flags().Int64Var(&maxLeaseTTL, "max-lease-ttl", 9000000000, "Maximum lease TTL in seconds (default: 9000000000)")
-	rootCmd.Flags().IntVar(&maxExpiredLeasesPerCycle, "max-expired-leases-per-cycle", 1000, "Max expired leases processed per expiry cycle (default: 1000)")
+	rootCmd.Flags().IntVar(&maxExpiredLeasesPerCycle, "max-expired-leases-per-cycle", 200, "Max expired leases processed per expiry cycle (default: 200)")
 
 	// RPC timeout flags (C8)
 	rootCmd.Flags().StringVar(&putTimeout, "put-timeout", "10s", "Context timeout for Put RPC (default: 10s)")

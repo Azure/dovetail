@@ -971,6 +971,14 @@ func (s *Server) leaseExpirationWorker(ctx context.Context) {
 				if !more {
 					break
 				}
+				// Yield between back-to-back cycles so queued RPCs
+				// (LeaseGrant, LeaseKeepAlive, etc.) can acquire
+				// write-pool connections during burst lease expiry.
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(leaseExpiryCycleDelay):
+				}
 			}
 		}
 	}

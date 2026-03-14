@@ -35,7 +35,22 @@ const (
 
 	// maxExpiredLeasesPerCycle is the maximum number of expired leases processed
 	// in a single expiry cycle, preventing long-running transactions.
-	maxExpiredLeasesPerCycle = 1000
+	// Kept small (200) so each transaction holds the write-pool connection
+	// briefly, leaving capacity for incoming RPCs during burst expiry.
+	maxExpiredLeasesPerCycle = 200
+
+	// leaseExpiryCycleTimeout is the maximum duration for a single expireLeases
+	// cycle (snapshot + transaction + all key deletions). This bounds the cycle
+	// because expireLeases runs from a background worker whose context has only
+	// cancellation and no deadline. Without this, a stuck transaction could hold
+	// a write-pool connection indefinitely. Matches batchExecutionTimeout.
+	leaseExpiryCycleTimeout = 30 * time.Second
+
+	// leaseExpiryCycleDelay is the pause between back-to-back expiry cycles
+	// when there are more expired leases to process. This yields the write-pool
+	// connection so queued RPCs (LeaseGrant, LeaseKeepAlive, etc.) can acquire
+	// connections between cycles, preventing starvation during burst expiry.
+	leaseExpiryCycleDelay = 100 * time.Millisecond
 )
 
 // Note: loadLeases() removed for multi-instance support.
@@ -109,6 +124,13 @@ RETRY:
 	}, nil
 }
 
+// LeaseRevoke revokes a lease, deleting all keys attached to it.
+//
+// Timeout design: no server-side timeout is applied. For this unary RPC, the
+// client's deadline is automatically propagated via the gRPC "grpc-timeout"
+// HTTP/2 header, so ctx already carries the client's deadline (e.g.,
+// etcdctl --command-timeout=25s). The acquireCtx() safety net in the backend
+// provides a 30s fallback if no client deadline exists.
 func (s *Server) LeaseRevoke(ctx context.Context, request *etcdserverpb.LeaseRevokeRequest) (resp *etcdserverpb.LeaseRevokeResponse, err error) {
 	defer s.logRPC(ctx, "LeaseRevoke", "leaseID", request.ID)(err)
 
@@ -194,6 +216,9 @@ RETRY:
 		}
 		return nil, status.Errorf(codes.Internal, "failed to get snapshot for lease revoke: %v", snapErr)
 	}
+	// Safety net: Close() is idempotent (checked via s.closed flag), so the
+	// explicit Close() after ExpireLeaseKeys and this defer can both fire safely.
+	// This prevents a read-pool connection leak if an unexpected panic occurs.
 	defer revokeSnapshot.Close()
 
 	if err := s.ExpireLeaseKeys(ctx, txn, revokeSnapshot, request.ID); err != nil {
@@ -202,6 +227,12 @@ RETRY:
 		}
 		return nil, status.Errorf(codes.Internal, "failed to revoke lease: %v", err)
 	}
+
+	// Release the read-pool connection as early as possible. The snapshot is only
+	// needed for ExpireLeaseKeys; holding it through Commit and potential retries
+	// would leak one read-pool connection per retry (defer accumulates across
+	// goto RETRY iterations).
+	revokeSnapshot.Close()
 
 	// Commit the transaction
 	if err := txn.Commit(ctx); err != nil {
@@ -219,6 +250,14 @@ RETRY:
 	}, nil
 }
 
+// LeaseKeepAlive is a streaming RPC that renews leases.
+//
+// Timeout design: no per-request server-side timeout is applied. This is a
+// long-lived bidirectional stream — the client uses an open-ended context
+// (derived from context.Background()), so server.Context() carries no deadline.
+// Each keepalive iteration is bounded by the acquireCtx() safety net on
+// write-pool acquisition (30s default). When the client disconnects, gRPC
+// automatically cancels server.Context().
 func (s *Server) LeaseKeepAlive(server etcdserverpb.Lease_LeaseKeepAliveServer) error {
 	for {
 		select {
@@ -537,9 +576,15 @@ func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, snapshot
 // A single snapshot is shared across the entire cycle to avoid acquiring
 // N read-pool connections (one per ExpireLeaseKeys call).
 func (s *Server) expireLeases(ctx context.Context) (bool, error) {
-	snapCtx, cancel := context.WithTimeout(ctx, leaseSnapshotTimeout)
+	// Bound the entire cycle so a stuck transaction cannot hold a write-pool
+	// connection indefinitely. The worker context has only cancellation (no
+	// deadline), so this is the only deadline that applies.
+	ctx, cycleCancel := context.WithTimeout(ctx, leaseExpiryCycleTimeout)
+	defer cycleCancel()
+
+	snapCtx, snapCancel := context.WithTimeout(ctx, leaseSnapshotTimeout)
 	snapshot, err := s.store.Snapshot(snapCtx)
-	cancel()
+	snapCancel()
 	if err != nil {
 		// Skip this cycle, will retry in 1 second
 		return false, nil
@@ -644,5 +689,8 @@ RETRY:
 	// Note: In-memory lease tracking removed for multi-instance support.
 	// All instances query PostgreSQL directly for lease state.
 
-	return len(expiredLeases) > 0, nil
+	// Signal "more to process" only when we fetched a full batch,
+	// avoiding an unnecessary extra cycle that acquires a write-pool
+	// connection only to find zero expired leases.
+	return len(expiredLeases) >= maxPerCycle, nil
 }

@@ -591,7 +591,17 @@ func (b *Backend) Begin(ctx context.Context) (backend.Txn, error) {
 	default:
 	}
 
-	tx, err := b.pool.BeginTx(ctx, pgx.TxOptions{
+	// acquireCtx adds a safety-net deadline if the caller's context has none,
+	// preventing indefinite blocking when the write pool is exhausted.
+	// pgxpool.BeginTx internally calls Acquire(ctx) then conn.BeginTx(ctx).
+	// Per pgx docs, the context "only affects the begin command" — there is no
+	// auto-rollback on context cancellation, so cancelling acquireCtx after
+	// BeginTx returns has no effect on the returned transaction.
+	// The original ctx is stored in Transaction for ongoing operations.
+	acquireCtx, acquireCancel := b.acquireCtx(ctx)
+	defer acquireCancel()
+
+	tx, err := b.pool.BeginTx(acquireCtx, pgx.TxOptions{
 		IsoLevel: pgx.ReadCommitted,
 	})
 	if err != nil {
@@ -623,7 +633,13 @@ func (b *Backend) BeginPipelined(ctx context.Context) (backend.PipelinedTxn, err
 	default:
 	}
 
-	conn, err := b.pool.Acquire(ctx)
+	// acquireCtx adds a safety-net deadline if the caller's context has none,
+	// preventing indefinite blocking when the write pool is exhausted.
+	// The original ctx is stored in PipelinedTxn for ongoing operations.
+	acquireCtx, acquireCancel := b.acquireCtx(ctx)
+	defer acquireCancel()
+
+	conn, err := b.pool.Acquire(acquireCtx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire connection: %w", err)
 	}
