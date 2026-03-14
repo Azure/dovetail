@@ -115,6 +115,10 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&cpuProfileRate, "cpu-profile-rate", defaultCPUProfileRate, "")
 	cmd.Flags().IntVar(&slowRequestLogRate, "slow-request-log-rate", 100, "")
 
+	// GC tuning (C19)
+	cmd.Flags().IntVar(&gcPercent, "gc-percent", defaultGCPercent, "")
+	cmd.Flags().Int64Var(&memLimit, "mem-limit", 0, "")
+
 	// Connection pool lifetime/health (C9)
 	cmd.Flags().StringVar(&poolMaxConnLifetime, "pool-max-conn-lifetime", "30m", "")
 	cmd.Flags().StringVar(&poolMaxConnLifetimeJitter, "pool-max-conn-lifetime-jitter", "5m", "")
@@ -259,6 +263,9 @@ func resetFlags() {
 	mutexProfileFraction = 0
 	cpuProfileRate = 0
 	slowRequestLogRate = 0
+	// GC tuning (C19)
+	gcPercent = 0
+	memLimit = 0
 	// Connection pool lifetime/health (C9)
 	poolMaxConnLifetime = ""
 	poolMaxConnLifetimeJitter = ""
