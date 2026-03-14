@@ -3,12 +3,19 @@ package server
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Azure/dovetail/backend"
 
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"google.golang.org/grpc/metadata"
 )
 
 // mockWatchStorer extends mockStorer with tracking for unregister calls.
@@ -656,6 +663,249 @@ func BenchmarkEventMatchesWatcher_SingleKey(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		s.eventMatchesWatcher(evt, watcher)
 	}
+}
+
+// mockWatchStream implements etcdserverpb.Watch_WatchServer for unit testing stream().
+// It records all Send() calls and their event counts for batch-size assertions.
+type mockWatchStream struct {
+	mu        sync.Mutex
+	responses []*etcdserverpb.WatchResponse
+	ctx       context.Context
+}
+
+func (m *mockWatchStream) Send(resp *etcdserverpb.WatchResponse) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Deep copy events to prevent aliasing with batch slice reuse
+	copied := &etcdserverpb.WatchResponse{
+		Header:  resp.Header,
+		WatchId: resp.WatchId,
+		Events:  make([]*mvccpb.Event, len(resp.Events)),
+	}
+	copy(copied.Events, resp.Events)
+	m.responses = append(m.responses, copied)
+	return nil
+}
+
+func (m *mockWatchStream) Recv() (*etcdserverpb.WatchRequest, error) { return nil, nil }
+func (m *mockWatchStream) SetHeader(metadata.MD) error               { return nil }
+func (m *mockWatchStream) SendHeader(metadata.MD) error              { return nil }
+func (m *mockWatchStream) SetTrailer(metadata.MD)                    {}
+func (m *mockWatchStream) Context() context.Context                  { return m.ctx }
+func (m *mockWatchStream) SendMsg(interface{}) error                 { return nil }
+func (m *mockWatchStream) RecvMsg(interface{}) error                 { return nil }
+
+// mockStreamBroadcaster implements Broadcaster for stream() unit tests.
+// It provides a simple Get/Unregister with pre-created WatcherInfo instances.
+type mockStreamBroadcaster struct {
+	mu       sync.RWMutex
+	watchers map[int64]*WatcherInfo
+}
+
+func (b *mockStreamBroadcaster) Open(_ context.Context) error { return nil }
+func (b *mockStreamBroadcaster) Close()                       {}
+func (b *mockStreamBroadcaster) RegisterWithFilter(_ int64, _, _ []byte, _ bool, _ bool, _ []mvccpb.Event_EventType) int64 {
+	return 0
+}
+func (b *mockStreamBroadcaster) Unregister(_ int64) {}
+func (b *mockStreamBroadcaster) Get(watchID int64) *WatcherInfo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.watchers[watchID]
+}
+func (b *mockStreamBroadcaster) WatcherHealthStats() []WatcherHealthSnap { return nil }
+
+// TestStreamBatchesPendingEvents verifies that stream() batches multiple ready
+// events into a single Send() call instead of sending each event individually.
+// This test validates the core batching fix: when events are already buffered
+// in the watcher channel, stream() should drain them all (up to MaxWatchBatchSize)
+// and send them in one WatchResponse.
+func TestStreamBatchesPendingEvents(t *testing.T) {
+	t.Parallel()
+
+	const (
+		numEvents         = 50
+		maxWatchBatchSize = 100
+		watchID           = int64(1)
+	)
+
+	// Create a watcher with a pre-filled channel
+	watcherInfo := NewWatcherInfo(watchID, 1, []byte("/test/"), []byte("/test0"), false, false, nil)
+
+	// Fill channel with events before stream() starts — simulating burst load
+	for i := 0; i < numEvents; i++ {
+		key := fmt.Sprintf("/test/key-%03d", i)
+		watcherInfo.ch <- mvccpb.Event{
+			Type: mvccpb.PUT,
+			Kv: &mvccpb.KeyValue{
+				Key:            []byte(key),
+				Value:          []byte("value"),
+				ModRevision:    int64(i + 1),
+				CreateRevision: int64(i + 1),
+				Version:        1,
+			},
+		}
+	}
+
+	// Set up mock broadcaster
+	broadcaster := &mockStreamBroadcaster{
+		watchers: map[int64]*WatcherInfo{watchID: watcherInfo},
+	}
+
+	// Set up mock store
+	store := &mockWatchStorer{}
+
+	// Set up server
+	srv := &Server{
+		store:       store,
+		broadcaster: broadcaster,
+		opts: &Options{
+			MaxWatchBatchSize: maxWatchBatchSize,
+		},
+	}
+
+	// Set up mock stream with a cancellable context
+	ctx, cancel := context.WithCancel(context.Background())
+	stream := &mockWatchStream{ctx: ctx}
+
+	// Create the watch request
+	req := &etcdserverpb.WatchRequest_CreateRequest{
+		CreateRequest: &etcdserverpb.WatchCreateRequest{
+			Key:      []byte("/test/"),
+			RangeEnd: []byte("/test0"),
+		},
+	}
+
+	// Run stream() in a goroutine — it will process all buffered events then block
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.stream(ctx, watchID, stream, req, nil, nil)
+	}()
+
+	// Give stream() time to process all buffered events.
+	// After draining the channel it will block on the next select iteration.
+	time.Sleep(200 * time.Millisecond)
+	cancel() // signal stream() to exit
+	<-done   // wait for stream() to finish
+
+	// Verify results
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+
+	totalEvents := 0
+	for _, resp := range stream.responses {
+		totalEvents += len(resp.Events)
+	}
+
+	require.Equal(t, numEvents, totalEvents, "all events must be delivered")
+
+	// Count only responses that carry events (exclude empty cancel/flush responses)
+	eventSends := 0
+	for _, resp := range stream.responses {
+		if len(resp.Events) > 0 {
+			eventSends++
+		}
+	}
+
+	// The key assertion: with batching, the number of Send() calls carrying events
+	// should be significantly less than the number of events. Without batching
+	// (the bug), each event gets its own Send() call, so eventSends == numEvents.
+	assert.Less(t, eventSends, numEvents,
+		"batching should reduce Send() calls: got %d sends for %d events (avg batch size: %.1f)",
+		eventSends, numEvents, float64(numEvents)/float64(eventSends))
+
+	t.Logf("Batching result: %d events delivered in %d Send() calls (avg batch size: %.1f)",
+		totalEvents, eventSends, float64(totalEvents)/float64(eventSends))
+}
+
+// TestStreamSendsImmediatelyWhenNoPending verifies that stream() does not
+// introduce artificial latency when events arrive one at a time. Each event
+// should be sent immediately without waiting for more events to batch.
+func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
+	t.Parallel()
+
+	const (
+		numEvents         = 5
+		maxWatchBatchSize = 100
+		watchID           = int64(2)
+	)
+
+	watcherInfo := NewWatcherInfo(watchID, 1, []byte("/test/"), []byte("/test0"), false, false, nil)
+
+	broadcaster := &mockStreamBroadcaster{
+		watchers: map[int64]*WatcherInfo{watchID: watcherInfo},
+	}
+	store := &mockWatchStorer{}
+	srv := &Server{
+		store:       store,
+		broadcaster: broadcaster,
+		opts: &Options{
+			MaxWatchBatchSize: maxWatchBatchSize,
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stream := &mockWatchStream{ctx: ctx}
+
+	req := &etcdserverpb.WatchRequest_CreateRequest{
+		CreateRequest: &etcdserverpb.WatchCreateRequest{
+			Key:      []byte("/test/"),
+			RangeEnd: []byte("/test0"),
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.stream(ctx, watchID, stream, req, nil, nil)
+	}()
+
+	// Send events one at a time with delays to ensure no batching opportunity
+	for i := 0; i < numEvents; i++ {
+		key := fmt.Sprintf("/test/key-%03d", i)
+		watcherInfo.ch <- mvccpb.Event{
+			Type: mvccpb.PUT,
+			Kv: &mvccpb.KeyValue{
+				Key:            []byte(key),
+				Value:          []byte("value"),
+				ModRevision:    int64(i + 1),
+				CreateRevision: int64(i + 1),
+				Version:        1,
+			},
+		}
+		// Wait long enough for stream() to process and send the event
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	cancel()
+	<-done
+
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+
+	totalEvents := 0
+	for _, resp := range stream.responses {
+		totalEvents += len(resp.Events)
+	}
+
+	require.Equal(t, numEvents, totalEvents, "all events must be delivered")
+
+	// Count only responses that carry events
+	eventSends := 0
+	for _, resp := range stream.responses {
+		if len(resp.Events) > 0 {
+			eventSends++
+		}
+	}
+
+	// Each event should be sent individually since there's no backlog
+	assert.Equal(t, numEvents, eventSends,
+		"with no pending events, each event should be sent individually: got %d sends for %d events",
+		eventSends, numEvents)
+
+	t.Logf("No-batching result: %d events delivered in %d Send() calls",
+		totalEvents, eventSends)
 }
 
 func BenchmarkEventMatchesWatcher_Range(b *testing.B) {
