@@ -513,6 +513,9 @@ func (s *Server) getKeysForLease(ctx context.Context, snapshot *Snapshot, leaseI
 // ExpireLeaseKeys finds and deletes all keys associated with an expired lease.
 // The caller must provide a snapshot for key lookups; this avoids acquiring a
 // separate read-pool connection per lease during bulk expiration.
+//
+// Deprecated: Use expireLeaseKeysBatch for sub-batch processing which uses bulk
+// SQL queries instead of per-lease round-trips.
 func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, snapshot *Snapshot, leaseID int64) error {
 	// Get all keys attached to this lease from kv_key_leases
 	keys, err := txn.GetKeysForLease(ctx, leaseID)
@@ -578,9 +581,103 @@ func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, snapshot
 		}
 	}
 
-	// Delete the lease itself (this will also clean up kv_key_leases via DeleteLease)
+	// Delete the lease itself
 	if err := txn.DeleteLease(leaseID); err != nil {
 		return err
+	}
+
+	return nil
+}
+
+// expireLeaseKeysBatch processes all leases in a sub-batch using bulk SQL queries.
+// Instead of N × GetKeysForLease + N × GetLatest (O(N*K) round-trips), this uses:
+//   - 1 query: GetKeysForLeases (all lease IDs at once)
+//   - 1-2 queries: BatchGetLatest (all keys at once, with event cache)
+//   - In-memory: filter keys, build DELETE events, queue lease deletes
+//
+// This reduces ~350-550 SQL round-trips per sub-batch of 50 leases to ~4-6.
+func (s *Server) expireLeaseKeysBatch(ctx context.Context, txn *Transaction, snapshot *Snapshot, leaseIDs []int64) error {
+	// Step 1: Batch fetch all keys for all leases (1 query)
+	keysPerLease, err := snapshot.GetKeysForLeases(ctx, leaseIDs)
+	if err != nil {
+		return fmt.Errorf("failed to batch get keys for leases: %w", err)
+	}
+
+	// Flatten all unique keys across all leases for batch lookup
+	var allKeys [][]byte
+	seen := make(map[string]struct{})
+	for _, keys := range keysPerLease {
+		for _, key := range keys {
+			keyStr := string(key)
+			if _, ok := seen[keyStr]; !ok {
+				seen[keyStr] = struct{}{}
+				allKeys = append(allKeys, key)
+			}
+		}
+	}
+
+	// Step 2: Batch fetch latest entries for all keys (1-2 queries)
+	var latestMap map[string]PackedRevisionEntry
+	if len(allKeys) > 0 {
+		latestMap, err = snapshot.BatchGetLatest(ctx, allKeys)
+		if err != nil {
+			return fmt.Errorf("failed to batch get latest entries: %w", err)
+		}
+	}
+
+	// Step 3: For each lease, filter keys and build delete events (in-memory)
+	hasDeletes := false
+	for _, leaseID := range leaseIDs {
+		keys := keysPerLease[leaseID]
+
+		for _, key := range keys {
+			// Check for context cancellation
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
+
+			packed, ok := latestMap[string(key)]
+			if !ok || packed == nil {
+				continue
+			}
+
+			// Check if it's a DELETE event
+			if packed.EventType() == mvccpb.DELETE {
+				continue
+			}
+
+			// If the latest value has a different lease ID, that means it was updated
+			// and we shouldn't delete it
+			if packed.Lease() != leaseID {
+				continue
+			}
+
+			if !hasDeletes {
+				hasDeletes = true
+			}
+
+			// Build KeyValue from packed entry and create DELETE event
+			kv := mvccpb.KeyValue{
+				Key:            packed.Key(),
+				Value:          packed.Value(),
+				CreateRevision: packed.CreateRevision(),
+				ModRevision:    packed.ModRevision(),
+				Version:        packed.Version(),
+				Lease:          packed.Lease(),
+			}
+
+			revision := txn.Revision()
+			if _, err := s.deleteKey(ctx, kv, packed.EventID(), revision, txn); err != nil {
+				return fmt.Errorf("failed to delete key for lease %d: %w", leaseID, err)
+			}
+		}
+
+		// Delete the lease itself
+		if err := txn.DeleteLease(leaseID); err != nil {
+			return fmt.Errorf("failed to queue lease delete for %d: %w", leaseID, err)
+		}
 	}
 
 	return nil
@@ -733,11 +830,14 @@ RETRY:
 		}
 	}
 
-	// Expire each lease in the sub-batch, reusing the shared snapshot
-	for _, leaseID := range leaseIDs {
-		if err := s.ExpireLeaseKeys(ctx, txn, snapshot, leaseID); err != nil {
-			logger.ErrorContext(ctx, "ExpireLeaseKeys", "error", err, "leaseID", leaseID)
-		}
+	// Expire all leases in the sub-batch using bulk SQL queries.
+	// This replaces the per-lease ExpireLeaseKeys loop with a batch approach
+	// that uses ~4-6 SQL round-trips instead of ~350-550.
+	if err := s.expireLeaseKeysBatch(ctx, txn, snapshot, leaseIDs); err != nil {
+		logger.ErrorContext(ctx, "expireLeaseKeysBatch", "error", err, "leaseCount", len(leaseIDs))
+		// Even on error, attempt to commit whatever was queued — partial progress
+		// is better than losing all work, and remaining leases will be picked up
+		// in the next cycle.
 	}
 
 	if err := txn.Commit(ctx); err != nil {

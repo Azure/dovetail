@@ -123,6 +123,11 @@ func (a *TxnSnapshotAdapter) GetKeysForLease(ctx context.Context, leaseID int64)
 	return a.txn.GetKeysForLease(ctx, leaseID)
 }
 
+// GetKeysForLeases delegates to the underlying transaction.
+func (a *TxnSnapshotAdapter) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[int64][][]byte, error) {
+	return a.txn.GetKeysForLeases(ctx, leaseIDs)
+}
+
 // ScanWatchIndex is not supported for transaction-based snapshots.
 // Watch index scanning requires snapshot-level access.
 func (a *TxnSnapshotAdapter) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (backend.WatchIndexIterator, error) {
@@ -376,6 +381,49 @@ func (s *Snapshot) GetLatest(ctx context.Context, key []byte) (PackedRevisionEnt
 	return snapshotEventToPackedEntry(event), nil
 }
 
+// BatchGetLatest fetches the latest PackedRevisionEntry for multiple keys in bulk.
+// This uses BatchGetLatestEventIDs (1 query) + EventCache.GetEventsByIDs (cache + 1 query
+// for misses) instead of N individual GetLatest calls, reducing SQL round-trips from 2N to 1-2.
+func (s *Snapshot) BatchGetLatest(ctx context.Context, keys [][]byte) (map[string]PackedRevisionEntry, error) {
+	if len(keys) == 0 {
+		return make(map[string]PackedRevisionEntry), nil
+	}
+
+	// Step 1: Batch fetch event IDs from kv_latest (1 query)
+	eventIDMap, err := s.snapshot.BatchGetLatestEventIDs(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(eventIDMap) == 0 {
+		return make(map[string]PackedRevisionEntry), nil
+	}
+
+	// Step 2: Collect unique event IDs
+	eventIDs := make([]int64, 0, len(eventIDMap))
+	for _, eventID := range eventIDMap {
+		eventIDs = append(eventIDs, eventID)
+	}
+
+	// Step 3: Batch fetch events from cache + database (cache check + 1 query for misses)
+	events, err := s.eventCache.GetEventsByIDs(ctx, s.snapshot, eventIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	// Step 4: Build result map keyed by key string
+	result := make(map[string]PackedRevisionEntry, len(eventIDMap))
+	for keyStr, eventID := range eventIDMap {
+		event, ok := events[eventID]
+		if !ok || event == nil {
+			continue
+		}
+		result[keyStr] = snapshotEventToPackedEntry(event)
+	}
+
+	return result, nil
+}
+
 // snapshotEventToPackedEntry converts a backend.Event to a PackedRevisionEntry.
 // This is used when reading from event-based tables (kv_events/kv_latest).
 // Uses sync.Pool for the temporary RevisionEntry to reduce GC pressure.
@@ -474,6 +522,12 @@ func (s *Snapshot) GetExpiredLeases(ctx context.Context, limit int) ([]*backend.
 // GetKeysForLease returns all keys attached to a lease from kv_key_leases.
 func (s *Snapshot) GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte, error) {
 	return s.snapshot.GetKeysForLease(ctx, leaseID)
+}
+
+// GetKeysForLeases returns all keys attached to multiple leases in a single query.
+// Returns a map of lease_id to the list of keys attached to that lease.
+func (s *Snapshot) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[int64][][]byte, error) {
+	return s.snapshot.GetKeysForLeases(ctx, leaseIDs)
 }
 
 // RangeLatestWithOptions performs a range query with SQL-pushed filtering, sorting, and limiting.

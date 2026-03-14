@@ -553,6 +553,12 @@ func (t *Transaction) GetKeysForLease(ctx context.Context, leaseID int64) ([][]b
 	return t.backendTxn.GetKeysForLease(ctx, leaseID)
 }
 
+// GetKeysForLeases returns all keys attached to multiple leases in a single query.
+// Returns a map of lease_id to the list of keys attached to that lease.
+func (t *Transaction) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[int64][][]byte, error) {
+	return t.backendTxn.GetKeysForLeases(ctx, leaseIDs)
+}
+
 // NOTE: SetLeaseKeyMapping, DeleteLeaseKeyMapping, and LeaseKeyMappingIterator
 // have been removed. Lease-key mappings are now stored directly in the
 // kv_key_leases table during Transaction.Commit() batch execution.

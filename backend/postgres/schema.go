@@ -358,9 +358,12 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_leases ADD COLUMN IF NOT EXISTS expired_by TEXT`)
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_leases ADD COLUMN IF NOT EXISTS expired_at TIMESTAMPTZ`)
 
-	// Create expiration index for efficient cleanup (only non-expired leases)
+	// Create expiration index for efficient cleanup.
+	// Drop the old partial index (WHERE NOT expired) that doesn't match the query predicate.
+	// The 'expired' column is unused — leases are deleted when expired, not marked expired=true.
+	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_leases_expires_at_idx`)
 	_, err = pool.Exec(ddlCtx, `
-		CREATE INDEX IF NOT EXISTS kv_leases_expires_at_idx ON kv_leases (expires_at) WHERE NOT expired
+		CREATE INDEX IF NOT EXISTS kv_leases_expires_at_idx ON kv_leases (expires_at)
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to create kv_leases_expires_at_idx: %w", err)
