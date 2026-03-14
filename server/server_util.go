@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"runtime"
+	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/Azure/dovetail/pkg/logger"
@@ -15,6 +18,20 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 )
+
+// instancePrefix is a random string generated once at process start,
+// ensuring request IDs are unique across Dovetail instances and restarts.
+var instancePrefix = strconv.FormatUint(rand.Uint64()>>32, 36)
+
+var requestCounter atomic.Uint64
+
+// nextRequestID returns a lock-free, unique correlation ID for structured
+// logging. The instance prefix (computed once from a random value) makes IDs
+// unique across Dovetail instances; the atomic counter makes them unique
+// within a single process. Format: "<instance>-<counter>" (e.g., "1k8f3q-1").
+func nextRequestID() string {
+	return instancePrefix + "-" + strconv.FormatUint(requestCounter.Add(1), 36)
+}
 
 const (
 	// slowRequestLogSamplingRate controls how frequently slow request warnings

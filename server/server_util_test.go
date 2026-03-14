@@ -1,6 +1,7 @@
 package server
 
 import (
+	"strings"
 	"testing"
 
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -404,4 +405,58 @@ func TestComparisonResultOperator(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNextRequestID(t *testing.T) {
+	t.Parallel()
+
+	t.Run("uniqueness", func(t *testing.T) {
+		t.Parallel()
+		seen := make(map[string]struct{}, 10000)
+		for i := 0; i < 10000; i++ {
+			id := nextRequestID()
+			if _, exists := seen[id]; exists {
+				t.Fatalf("duplicate request ID after %d calls: %s", i, id)
+			}
+			seen[id] = struct{}{}
+		}
+	})
+
+	t.Run("format", func(t *testing.T) {
+		t.Parallel()
+		id := nextRequestID()
+		parts := strings.SplitN(id, "-", 2)
+		if len(parts) != 2 {
+			t.Fatalf("expected format <prefix>-<counter>, got %q", id)
+		}
+		if parts[0] == "" {
+			t.Fatal("instance prefix is empty")
+		}
+		if parts[1] == "" {
+			t.Fatal("counter part is empty")
+		}
+	})
+
+	t.Run("stable prefix", func(t *testing.T) {
+		t.Parallel()
+		id1 := nextRequestID()
+		id2 := nextRequestID()
+		prefix1 := strings.SplitN(id1, "-", 2)[0]
+		prefix2 := strings.SplitN(id2, "-", 2)[0]
+		if prefix1 != prefix2 {
+			t.Errorf("instance prefix changed between calls: %q vs %q", prefix1, prefix2)
+		}
+	})
+
+	t.Run("monotonic counter", func(t *testing.T) {
+		t.Parallel()
+		id1 := nextRequestID()
+		id2 := nextRequestID()
+		// Counter portion should differ (monotonically increasing)
+		counter1 := strings.SplitN(id1, "-", 2)[1]
+		counter2 := strings.SplitN(id2, "-", 2)[1]
+		if counter1 == counter2 {
+			t.Errorf("counter did not increment: both %q", counter1)
+		}
+	})
 }
