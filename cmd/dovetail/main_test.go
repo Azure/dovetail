@@ -103,7 +103,7 @@ func newTestCmd() *cobra.Command {
 
 	// Lease management (C7)
 	cmd.Flags().Int64Var(&maxLeaseTTL, "max-lease-ttl", 9000000000, "")
-	cmd.Flags().IntVar(&maxExpiredLeasesPerCycle, "max-expired-leases-per-cycle", 1000, "")
+	cmd.Flags().IntVar(&maxExpiredLeasesPerCycle, "max-expired-leases-per-cycle", 200, "")
 
 	// RPC timeouts (C8)
 	cmd.Flags().StringVar(&putTimeout, "put-timeout", "10s", "")
