@@ -33,10 +33,9 @@ const (
 	// during lease key expiry and lease expiration checks.
 	leaseSnapshotTimeout = 500 * time.Millisecond
 
-	// maxExpiredLeasesPerCycle is the maximum number of expired leases processed
-	// in a single expiry cycle, preventing long-running transactions.
-	// Kept small (200) so each transaction holds the write-pool connection
-	// briefly, leaving capacity for incoming RPCs during burst expiry.
+	// maxExpiredLeasesPerCycle is the maximum number of expired leases fetched
+	// in a single expiry cycle. These are then processed in sub-batches of
+	// leaseExpirySubBatchSize, each in its own transaction.
 	maxExpiredLeasesPerCycle = 200
 
 	// leaseExpiryCycleTimeout is the maximum duration for a single expireLeases
@@ -51,6 +50,21 @@ const (
 	// connection so queued RPCs (LeaseGrant, LeaseKeepAlive, etc.) can acquire
 	// connections between cycles, preventing starvation during burst expiry.
 	leaseExpiryCycleDelay = 100 * time.Millisecond
+
+	// leaseExpirySubBatchSize is the number of expired leases processed per
+	// write-pool transaction within a single expiry cycle. When a cycle fetches
+	// up to maxExpiredLeasesPerCycle leases, it commits them in sub-batches of
+	// this size, releasing the write-pool connection between sub-batches.
+	// This bounds per-transaction hold time during burst expiry (e.g., 5000
+	// leases with short TTLs expiring simultaneously), leaving write-pool
+	// capacity for incoming RPCs (LeaseGrant, Put, Txn).
+	leaseExpirySubBatchSize = 50
+
+	// leaseExpirySubBatchYield is the pause between sub-batch commits within
+	// a single expiry cycle. After committing a sub-batch and releasing the
+	// write-pool connection, we yield briefly so queued RPCs can acquire
+	// connections before the next sub-batch begins.
+	leaseExpirySubBatchYield = 10 * time.Millisecond
 )
 
 // Note: loadLeases() removed for multi-instance support.
@@ -575,6 +589,11 @@ func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, snapshot
 // expireLeases checks and expires leases that have expired.
 // A single snapshot is shared across the entire cycle to avoid acquiring
 // N read-pool connections (one per ExpireLeaseKeys call).
+//
+// Fetched leases are committed in sub-batches of leaseExpirySubBatchSize,
+// each in its own transaction. This bounds per-transaction write-pool hold
+// time during burst expiry (e.g., 5000 short-TTL leases expiring at once),
+// leaving capacity for incoming RPCs between sub-batches.
 func (s *Server) expireLeases(ctx context.Context) (bool, error) {
 	// Bound the entire cycle so a stuck transaction cannot hold a write-pool
 	// connection indefinitely. The worker context has only cancellation (no
@@ -612,9 +631,49 @@ func (s *Server) expireLeases(ctx context.Context) (bool, error) {
 		expiredLeases[i] = entry.LeaseID
 	}
 
-	// Retry loop to handle write conflicts when expiring leases
-	retryCount := 0
+	// Process expired leases in sub-batches, each with its own transaction.
+	// This releases the write-pool connection between sub-batches so queued
+	// RPCs (LeaseGrant, Put, Txn) can interleave during burst expiry.
+	for i := 0; i < len(expiredLeases); i += leaseExpirySubBatchSize {
+		end := i + leaseExpirySubBatchSize
+		if end > len(expiredLeases) {
+			end = len(expiredLeases)
+		}
+		subBatch := expiredLeases[i:end]
 
+		if err := s.expireLeaseSubBatch(ctx, snapshot, subBatch); err != nil {
+			// Log and continue — already-committed sub-batches are durable,
+			// and remaining leases will be picked up in the next cycle.
+			logger.WarnContext(ctx, "expireLeases: sub-batch failed",
+				"error", err,
+				"subBatchStart", i,
+				"subBatchSize", len(subBatch),
+				"totalExpired", len(expiredLeases))
+			return false, err
+		}
+
+		// Yield between sub-batches so queued RPCs can acquire write-pool
+		// connections. Skip the yield after the last sub-batch.
+		if end < len(expiredLeases) {
+			select {
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-time.After(leaseExpirySubBatchYield):
+			}
+		}
+	}
+
+	// Signal "more to process" only when we fetched a full batch,
+	// avoiding an unnecessary extra cycle that acquires a write-pool
+	// connection only to find zero expired leases.
+	return len(expiredLeases) >= maxPerCycle, nil
+}
+
+// expireLeaseSubBatch commits a sub-batch of expired leases in a single
+// transaction. Each sub-batch allocates its own revision, processes the
+// leases, and commits — bounding write-pool hold time to ~subBatchSize
+// lease deletions instead of the full cycle's worth.
+func (s *Server) expireLeaseSubBatch(ctx context.Context, snapshot *Snapshot, leaseIDs []int64) error {
 	// Track allocated revision so we can mark it complete on all exit paths.
 	// Lease expiry bypasses the CommandQueue which normally handles this.
 	// Without MarkComplete, the watermark gets permanently stuck.
@@ -629,6 +688,9 @@ func (s *Server) expireLeases(ctx context.Context) (bool, error) {
 		}
 	}()
 
+	// Retry loop to handle write conflicts
+	retryCount := 0
+
 RETRY:
 	// Mark previous retry's revision complete before allocating a new one
 	if leaseRevision > 0 {
@@ -641,15 +703,15 @@ RETRY:
 	}
 	retryCount++
 	if retryCount > maxLeaseRetries {
-		logger.WarnContext(ctx, "expireLeases: exceeded max retries due to write conflicts",
-			"expiredCount", len(expiredLeases),
+		logger.WarnContext(ctx, "expireLeaseSubBatch: exceeded max retries due to write conflicts",
+			"leaseCount", len(leaseIDs),
 			"retries", retryCount-1)
-		return false, fmt.Errorf("too many retries due to write conflicts")
+		return fmt.Errorf("too many retries due to write conflicts")
 	}
 
 	txn, err := s.store.Begin(ctx)
 	if err != nil {
-		return false, err
+		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer func(txn *Transaction) {
 		if err := txn.Rollback(ctx); err != nil {
@@ -664,15 +726,15 @@ RETRY:
 		if revClient := store.GetRevisionClient(); revClient != nil {
 			revision, _, err := revClient.AllocateRevisions(ctx, 1)
 			if err != nil {
-				return false, fmt.Errorf("failed to allocate revision: %w", err)
+				return fmt.Errorf("failed to allocate revision: %w", err)
 			}
 			leaseRevision = revision
 			txn.SetRevision(revision)
 		}
 	}
 
-	// Expire each expired lease in the transaction, reusing the same snapshot
-	for _, leaseID := range expiredLeases {
+	// Expire each lease in the sub-batch, reusing the shared snapshot
+	for _, leaseID := range leaseIDs {
 		if err := s.ExpireLeaseKeys(ctx, txn, snapshot, leaseID); err != nil {
 			logger.ErrorContext(ctx, "ExpireLeaseKeys", "error", err, "leaseID", leaseID)
 		}
@@ -683,14 +745,8 @@ RETRY:
 		if backend.IsRetriableError(err) {
 			goto RETRY
 		}
-		return false, err
+		return fmt.Errorf("failed to commit sub-batch: %w", err)
 	}
 
-	// Note: In-memory lease tracking removed for multi-instance support.
-	// All instances query PostgreSQL directly for lease state.
-
-	// Signal "more to process" only when we fetched a full batch,
-	// avoiding an unnecessary extra cycle that acquires a write-pool
-	// connection only to find zero expired leases.
-	return len(expiredLeases) >= maxPerCycle, nil
+	return nil
 }
