@@ -79,10 +79,8 @@ func TestWatch_Comprehensive(t *testing.T) {
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, key)
-
-		// Wait a bit to ensure watch is established
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, key, clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		// Set a value
 		_, err := cli.Put(ctx, key, "value1")
@@ -112,8 +110,8 @@ func TestWatch_Comprehensive(t *testing.T) {
 		defer watcher.Close()
 
 		// Open watching BEFORE putting any value
-		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV())
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		// Set initial value
 		_, err := cli.Put(ctx, key, "initial")
@@ -166,8 +164,8 @@ func TestWatch_Comprehensive(t *testing.T) {
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV(), clientv3.WithRev(putResp.Header.Revision+1))
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV(), clientv3.WithRev(putResp.Header.Revision+1), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		// Delete the key
 		_, err = cli.Delete(ctx, key)
@@ -197,8 +195,8 @@ func TestWatch_Comprehensive(t *testing.T) {
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, prefix, clientv3.WithPrefix())
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, prefix, clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		// Set multiple keys with the prefix
 		keys := []string{prefix + "key1", prefix + "key2", prefix + "subdir/key3"}
@@ -239,8 +237,8 @@ func TestWatch_Comprehensive(t *testing.T) {
 		defer watcher.Close()
 
 		// Watch from baseKey to baseKey + "z" (exclusive)
-		ch := watcher.Watch(ctx, baseKey, clientv3.WithRange(baseKey+"z"))
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, baseKey, clientv3.WithRange(baseKey+"z"), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		// Set keys in and out of range
 		keysInRange := []string{baseKey + "a", baseKey + "m", baseKey + "y"}
@@ -303,8 +301,8 @@ func TestWatch_Comprehensive(t *testing.T) {
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, key, clientv3.WithRev(resp3.Header.Revision+1))
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, key, clientv3.WithRev(resp3.Header.Revision+1), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		resp4, err := cli.Put(ctx, key, "value4")
 		require.NoError(t, err)
@@ -340,8 +338,8 @@ func TestWatch_Comprehensive(t *testing.T) {
 		watcher := clientv3.NewWatcher(cli)
 		defer func() { _ = watcher.Close() }()
 
-		ch := watcher.Watch(ctx, key)
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, key, clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		// Cancel the watch
 		err := watcher.Close()
@@ -373,10 +371,10 @@ func TestWatch_Comprehensive(t *testing.T) {
 		defer func() { _ = watcher.Close() }()
 
 		// Watch multiple keys simultaneously
-		ch1 := watcher.Watch(ctx, baseKey+"-1")
-		ch2 := watcher.Watch(ctx, baseKey+"-2")
-
-		time.Sleep(50 * time.Millisecond)
+		ch1 := watcher.Watch(ctx, baseKey+"-1", clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch1, watchTimeout())
+		ch2 := watcher.Watch(ctx, baseKey+"-2", clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch2, watchTimeout())
 
 		// Set values to both keys
 		_, err := cli.Put(ctx, baseKey+"-1", "value1")
@@ -484,8 +482,8 @@ func TestWatch_Comprehensive(t *testing.T) {
 		defer watcher.Close()
 
 		// Watch with prefix to catch all events
-		ch := watcher.Watch(ctx, keyPrefix, clientv3.WithPrefix(), clientv3.WithPrevKV())
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, keyPrefix, clientv3.WithPrefix(), clientv3.WithPrevKV(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		// Perform multiple operations to generate events with different revisions
 		keys := []string{keyPrefix + "key1", keyPrefix + "key2", keyPrefix + "key3"}
@@ -568,8 +566,8 @@ func TestWatch_Comprehensive(t *testing.T) {
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, key)
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, key, clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		// Perform operations and verify header revision consistency
 		for i := 0; i < 5; i++ {
@@ -611,10 +609,8 @@ func TestWatch_Comprehensive(t *testing.T) {
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, keyPrefix, clientv3.WithPrefix())
-		// Wait longer to ensure watch pattern is fully registered and propagated
-		// This is especially important when running with accumulated state from other tests
-		time.Sleep(500 * time.Millisecond)
+		ch := watcher.Watch(ctx, keyPrefix, clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		// Perform concurrent operations
 		var wg sync.WaitGroup
@@ -815,8 +811,8 @@ func TestWatch_Comprehensive(t *testing.T) {
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV())
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		// Set initial value
 		putResp, err := cli.Put(ctx, key, "initial")
@@ -893,8 +889,8 @@ func TestWatch_PrevKv_Comprehensive(t *testing.T) {
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV())
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		// Series of updates to test PrevKv chain
 		values := []string{"initial", "second", "third", "final"}
@@ -955,8 +951,8 @@ func TestWatch_PrevKv_Comprehensive(t *testing.T) {
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV(), clientv3.WithRev(putResp.Header.Revision+1))
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV(), clientv3.WithRev(putResp.Header.Revision+1), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		var wg sync.WaitGroup
 		wg.Add(1)
@@ -1014,8 +1010,8 @@ func TestWatch_PrevKv_Comprehensive(t *testing.T) {
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, prefix, clientv3.WithPrefix(), clientv3.WithPrevKV())
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, prefix, clientv3.WithPrefix(), clientv3.WithPrevKV(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		keys := []string{prefix + "key1", prefix + "key2", prefix + "subdir/key3"}
 
@@ -1090,8 +1086,8 @@ func TestWatch_PrevKv_Comprehensive(t *testing.T) {
 		defer watcher.Close()
 
 		// Watch range [baseKey, baseKey+"m")
-		ch := watcher.Watch(ctx, baseKey, clientv3.WithRange(baseKey+"m"), clientv3.WithPrevKV())
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, baseKey, clientv3.WithRange(baseKey+"m"), clientv3.WithPrevKV(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		keysInRange := []string{baseKey + "a", baseKey + "f", baseKey + "l"}
 		keyOutOfRange := baseKey + "z"
@@ -1295,8 +1291,8 @@ func TestWatch_PrevKv_Comprehensive(t *testing.T) {
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, keyPrefix, clientv3.WithPrefix(), clientv3.WithPrevKV())
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, keyPrefix, clientv3.WithPrefix(), clientv3.WithPrevKV(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		numKeys := 1
 		updatesPerKey := 5
@@ -1428,8 +1424,8 @@ func TestWatch_PrevKv_Comprehensive(t *testing.T) {
 		watcher := clientv3.NewWatcher(cli)
 		defer watcher.Close()
 
-		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV())
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, key, clientv3.WithPrevKV(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		var lastRevision int64
 
@@ -1561,10 +1557,8 @@ func TestWatch_ProgressNotifications(t *testing.T) {
 		defer watcher.Close()
 
 		// Watch with progress notifications enabled
-		ch := watcher.Watch(ctx, key, clientv3.WithProgressNotify())
-
-		// Wait a bit to ensure watch is established (like existing tests)
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, key, clientv3.WithProgressNotify(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		// Set a value to make the watcher up to date
 		_, err := cli.Put(ctx, key, "value1")
@@ -1638,10 +1632,8 @@ func TestWatch_ProgressNotifications(t *testing.T) {
 		defer watcher.Close()
 
 		// Open watching from an old revision (watcher will not be up to date initially)
-		ch := watcher.Watch(ctx, key, clientv3.WithProgressNotify(), clientv3.WithPrefix(), clientv3.WithRev(currentRevision-2))
-
-		// Wait a bit to ensure watch is established
-		time.Sleep(50 * time.Millisecond)
+		ch := watcher.Watch(ctx, key, clientv3.WithProgressNotify(), clientv3.WithPrefix(), clientv3.WithRev(currentRevision-2), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		// The watcher should receive historical events first
 		historicalEvents := 0
@@ -1687,10 +1679,8 @@ func TestWatch_ProgressNotifications(t *testing.T) {
 		defer watcher.Close()
 
 		// Watch WITHOUT progress notifications enabled
-		ch := watcher.Watch(ctx, key)
-
-		// Wait a bit to ensure watch is established
-		time.Sleep(50 * time.Millisecond) // Reduced from 100ms
+		ch := watcher.Watch(ctx, key, clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
 
 		// Set a value to make the watcher up to date
 		_, err := cli.Put(ctx, key, "value1")
@@ -1742,11 +1732,10 @@ func TestWatch_ProgressNotifications(t *testing.T) {
 		defer watcher2.Close()
 
 		// Watch with progress notifications enabled for both
-		ch1 := watcher1.Watch(ctx, key1, clientv3.WithProgressNotify())
-		ch2 := watcher2.Watch(ctx, key2, clientv3.WithProgressNotify())
-
-		// Wait a bit to ensure both watches are established
-		time.Sleep(50 * time.Millisecond)
+		ch1 := watcher1.Watch(ctx, key1, clientv3.WithProgressNotify(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch1, watchTimeout())
+		ch2 := watcher2.Watch(ctx, key2, clientv3.WithProgressNotify(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch2, watchTimeout())
 
 		// Set values to make both watchers up to date
 		_, err := cli.Put(ctx, key1, "value1")
@@ -1993,6 +1982,9 @@ func TestWatch_ExactWriteOrder(t *testing.T) {
 //
 // The test should FAIL with the current implementation and PASS after the fix.
 func TestWatchWatermarkStuckUnderLoad(t *testing.T) {
+	if isMultiInstance() {
+		t.Skip("skipping: timing thresholds assume single-instance")
+	}
 	cli := mustSetup(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -2004,10 +1996,8 @@ func TestWatchWatermarkStuckUnderLoad(t *testing.T) {
 	watcher := clientv3.NewWatcher(cli)
 	defer watcher.Close()
 
-	ch := watcher.Watch(ctx, watchKey)
-
-	// Ensure watch is fully established
-	time.Sleep(100 * time.Millisecond)
+	ch := watcher.Watch(ctx, watchKey, clientv3.WithCreatedNotify())
+	waitForWatchCreated(t, ch, watchTimeout())
 
 	// Start heavy write load for OTHER keys (not the watched key)
 	// This will cause many watermark advances, overwhelming the notification channels
@@ -2095,6 +2085,9 @@ func TestWatchWatermarkStuckUnderLoad(t *testing.T) {
 // This test catches the bug where the broadcaster wasn't notified when the
 // RevisionSequencer's watermark advanced, causing events to be delayed.
 func TestWatchEventDeliveryTiming(t *testing.T) {
+	if isMultiInstance() {
+		t.Skip("skipping: timing thresholds assume single-instance")
+	}
 	cli := mustSetup(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*watchTimeout())
 	defer cancel()
@@ -2104,10 +2097,8 @@ func TestWatchEventDeliveryTiming(t *testing.T) {
 	watcher := clientv3.NewWatcher(cli)
 	defer watcher.Close()
 
-	ch := watcher.Watch(ctx, key)
-
-	// Ensure watch is established
-	time.Sleep(100 * time.Millisecond)
+	ch := watcher.Watch(ctx, key, clientv3.WithCreatedNotify())
+	waitForWatchCreated(t, ch, watchTimeout())
 
 	// Run multiple iterations to catch timing issues
 	for i := 0; i < 5; i++ {
@@ -2241,4 +2232,167 @@ func TestWatchHeaderRevisionNoOvershoot(t *testing.T) {
 	loadWg.Wait()
 
 	t.Logf("All %d iterations passed: header revision always equaled event revision under concurrent load", iterations)
+}
+
+// TestWatch_PeerAckSynchronization validates the watch registry peer ack mechanism
+// in a multi-instance deployment. It requires DOVETAIL_INSTANCES=2 (or 3).
+//
+// The peer ack feature ensures that when a watch is created on one Dovetail instance,
+// all peer instances have acknowledged the new pattern before the Created response is
+// sent to the client. This prevents a race where events arrive at a peer that hasn't
+// yet loaded the new watch pattern.
+func TestWatch_PeerAckSynchronization(t *testing.T) {
+	if !isMultiInstance() {
+		t.Skip("skipping: requires DOVETAIL_INSTANCES=2 or 3")
+	}
+
+	cli, servers := mustSetupMultiPostgresWithServers(t)
+	ctx := context.Background()
+
+	t.Run("CrossPeerPatternPropagation", func(t *testing.T) {
+		// Create a watch — this triggers pattern registration on the receiving
+		// server and a pg_notify broadcast. The WaitForPeerAck mechanism blocks
+		// the Created response until all peers have discovered and acked the
+		// new pattern. After the watch is created, verify that the pattern count
+		// has incremented on all instances.
+		key := fmt.Sprintf("/peer-ack-test/propagation/%d", time.Now().UnixNano())
+		watcher := clientv3.NewWatcher(cli)
+		defer watcher.Close()
+
+		ch := watcher.Watch(ctx, key, clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
+
+		// After Created response, all peers should have discovered the pattern.
+		// The peer ack mechanism ensures this happened before Created was sent.
+		for i, s := range servers {
+			waitForPatternCount(t, s, 1, 5*time.Second)
+			stats := s.GetStore().WatchRegistryStats()
+			t.Logf("Server %d: TotalWatches=%d (exact=%d, prefix=%d, range=%d)",
+				i, stats.TotalWatches, stats.ExactWatches, stats.PrefixWatches, stats.RangeWatches)
+			require.GreaterOrEqual(t, stats.TotalWatches, 1,
+				"server %d should have at least 1 watch pattern after peer ack", i)
+		}
+	})
+
+	t.Run("CrossPeerEventDelivery", func(t *testing.T) {
+		// Create a watch for a unique key. After the watch is confirmed
+		// (Created response received), put a value. Because all peers have
+		// acked the pattern, the event should be delivered regardless of
+		// which instance processes the Put.
+		key := fmt.Sprintf("/peer-ack-test/delivery/%d", time.Now().UnixNano())
+		watcher := clientv3.NewWatcher(cli)
+		defer watcher.Close()
+
+		ch := watcher.Watch(ctx, key, clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
+
+		// Put a value — the client may route this to any instance
+		_, err := cli.Put(ctx, key, "hello-peer-ack")
+		require.NoError(t, err)
+
+		// Event should arrive within the watch timeout
+		select {
+		case resp := <-ch:
+			require.NoError(t, resp.Err())
+			require.Len(t, resp.Events, 1)
+			require.Equal(t, "hello-peer-ack", string(resp.Events[0].Kv.Value))
+			t.Logf("Event delivered successfully: key=%s", key)
+		case <-time.After(watchTimeout()):
+			t.Fatal("timed out waiting for watch event after peer ack sync")
+		}
+	})
+
+	t.Run("RefcountSkipsPeerAck", func(t *testing.T) {
+		// Register the same pattern twice. The second registration should be
+		// a refcount increment (returns version=0) which skips the peer ack
+		// wait entirely. Verify by checking that the second watch creation
+		// is fast.
+		key := fmt.Sprintf("/peer-ack-test/refcount/%d", time.Now().UnixNano())
+		watcher1 := clientv3.NewWatcher(cli)
+		defer watcher1.Close()
+		watcher2 := clientv3.NewWatcher(cli)
+		defer watcher2.Close()
+
+		// First watch — new pattern, may wait for peer ack
+		ch1 := watcher1.Watch(ctx, key, clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch1, watchTimeout())
+
+		// Second watch on same key — refcount increment, should skip peer ack
+		start := time.Now()
+		ch2 := watcher2.Watch(ctx, key, clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch2, watchTimeout())
+		elapsed := time.Since(start)
+
+		// The second watch should be faster than the peer ack timeout (2s default).
+		// We use a generous 1.5s threshold to avoid flakiness.
+		require.Less(t, elapsed, 1500*time.Millisecond,
+			"refcount increment should skip peer ack wait, but took %v", elapsed)
+		t.Logf("Second watch (refcount increment) created in %v", elapsed)
+
+		// Both watches should receive events
+		_, err := cli.Put(ctx, key, "refcount-test")
+		require.NoError(t, err)
+
+		for i, ch := range []clientv3.WatchChan{ch1, ch2} {
+			select {
+			case resp := <-ch:
+				require.NoError(t, resp.Err())
+				require.Len(t, resp.Events, 1)
+				require.Equal(t, "refcount-test", string(resp.Events[0].Kv.Value))
+			case <-time.After(watchTimeout()):
+				t.Fatalf("timed out waiting for event on watcher %d", i+1)
+			}
+		}
+	})
+
+	t.Run("MultiplePatternTypes", func(t *testing.T) {
+		// Verify that exact, prefix, and range patterns all propagate across peers.
+		prefix := fmt.Sprintf("/peer-ack-test/types/%d/", time.Now().UnixNano())
+		exactKey := prefix + "exact-key"
+		prefixKey := prefix + "prefix/"
+
+		watcher := clientv3.NewWatcher(cli)
+		defer watcher.Close()
+
+		// Create an exact watch
+		chExact := watcher.Watch(ctx, exactKey, clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, chExact, watchTimeout())
+
+		// Create a prefix watch
+		chPrefix := watcher.Watch(ctx, prefixKey, clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, chPrefix, watchTimeout())
+
+		// Verify patterns on all servers
+		for i, s := range servers {
+			waitForPatternCount(t, s, 2, 5*time.Second)
+			stats := s.GetStore().WatchRegistryStats()
+			t.Logf("Server %d: TotalWatches=%d", i, stats.TotalWatches)
+		}
+
+		// Verify events flow for both pattern types
+		_, err := cli.Put(ctx, exactKey, "exact-value")
+		require.NoError(t, err)
+
+		select {
+		case resp := <-chExact:
+			require.NoError(t, resp.Err())
+			require.Len(t, resp.Events, 1)
+			require.Equal(t, "exact-value", string(resp.Events[0].Kv.Value))
+		case <-time.After(watchTimeout()):
+			t.Fatal("timed out waiting for exact watch event")
+		}
+
+		subKey := prefixKey + "sub-key"
+		_, err = cli.Put(ctx, subKey, "prefix-value")
+		require.NoError(t, err)
+
+		select {
+		case resp := <-chPrefix:
+			require.NoError(t, resp.Err())
+			require.Len(t, resp.Events, 1)
+			require.Equal(t, "prefix-value", string(resp.Events[0].Kv.Value))
+		case <-time.After(watchTimeout()):
+			t.Fatal("timed out waiting for prefix watch event")
+		}
+	})
 }

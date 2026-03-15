@@ -156,6 +156,16 @@ func (a *TxnSnapshotAdapter) CleanupStaleWatchPatterns(ctx context.Context, olde
 	return 0, errors.New("CleanupStaleWatchPatterns not supported on TxnSnapshotAdapter")
 }
 
+// GetWatchRegistryVersion is not supported for transaction-based snapshots.
+func (a *TxnSnapshotAdapter) GetWatchRegistryVersion(ctx context.Context) (int64, error) {
+	return 0, errors.New("GetWatchRegistryVersion not supported on TxnSnapshotAdapter")
+}
+
+// ListWatchRegistryAcks is not supported for transaction-based snapshots.
+func (a *TxnSnapshotAdapter) ListWatchRegistryAcks(ctx context.Context) ([]backend.WatchRegistryAck, error) {
+	return nil, errors.New("ListWatchRegistryAcks not supported on TxnSnapshotAdapter")
+}
+
 // GetCompactedRevision delegates to the underlying transaction.
 func (a *TxnSnapshotAdapter) GetCompactedRevision(ctx context.Context) (int64, error) {
 	return a.txn.GetCompactedRevision(ctx)

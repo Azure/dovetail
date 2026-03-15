@@ -117,6 +117,7 @@ type Options struct {
 	RegistryHeartbeatInterval time.Duration // How often each instance heartbeats watch patterns (default 10s)
 	RegistryCleanupInterval   time.Duration // How often the registry scans for stale patterns (default 30s)
 	RegistryTTL               time.Duration // How long a pattern registration remains valid (default 1h)
+	WatchSyncTimeout          time.Duration // Max time to wait for peers to ack a new watch pattern (default 2s)
 
 	// Revision sequencer tuning (C5)
 	SequenceBumpSize        int64         // How much to increment the sequence when bumping (default 100000)
@@ -767,6 +768,12 @@ func (s *Server) Close() error {
 // Used by the admin HTTP handler to serve dashboard API endpoints.
 func (s *Server) GetAdminStore() *adminstore.Store {
 	return s.adminStore
+}
+
+// GetStore returns the server's Storer instance.
+// Used by integration tests to inspect watch registry state on specific server instances.
+func (s *Server) GetStore() Storer {
+	return s.store
 }
 
 // gRPC interceptors for error logging

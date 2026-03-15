@@ -21,6 +21,11 @@ const (
 	// watchFlushTickerInterval is how often the watch response loop flushes
 	// accumulated events to the client, even if the batch is not full.
 	watchFlushTickerInterval = 250 * time.Millisecond
+
+	// defaultWatchSyncTimeout is the default maximum time to wait for peer instances
+	// to acknowledge a new watch pattern before sending the Created response.
+	// Fail-open: if peers don't ack in time, the watch proceeds with a warning.
+	defaultWatchSyncTimeout = 2 * time.Second
 )
 
 // watchHeaderRevision computes the correct Header.Revision for a watch response
@@ -174,11 +179,13 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 				return
 			}
 
-			// Register the watch pattern in the registry for write-time indexing
-			// This enables efficient watch scanning by writing matching events to dedicated indexes
+			// Register the watch pattern in the registry for write-time indexing.
+			// This enables efficient watch scanning by writing matching events to dedicated indexes.
+			// version > 0 means a new pattern was created; version == 0 means refcount increment.
+			var patternVersion int64
 			if len(t.CreateRequest.RangeEnd) == 0 {
 				// Single key watch (exact match)
-				s.store.RegisterExactWatch(t.CreateRequest.Key)
+				patternVersion = s.store.RegisterExactWatch(t.CreateRequest.Key)
 			} else {
 				// Check if this is a prefix watch (rangeEnd = key + 1 in last byte)
 				isPrefix := len(t.CreateRequest.Key) > 0 &&
@@ -188,11 +195,24 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 
 				if isPrefix {
 					// This is a prefix watch
-					s.store.RegisterPrefixWatch(t.CreateRequest.Key)
+					patternVersion = s.store.RegisterPrefixWatch(t.CreateRequest.Key)
 				} else {
 					// This is a range watch [start, end)
-					s.store.RegisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
+					patternVersion = s.store.RegisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
 				}
+			}
+
+			// Wait for peer instances to acknowledge the new pattern before
+			// sending the Created response. This prevents a race where an event
+			// arrives at a peer that hasn't yet loaded the new watch pattern.
+			// Skipped when patternVersion == 0 (refcount increment — peers already know).
+			if patternVersion > 0 {
+				syncTimeout := s.opts.WatchSyncTimeout
+				if syncTimeout <= 0 {
+					syncTimeout = defaultWatchSyncTimeout
+				}
+				wr := s.store.(*Store).watchRegistry
+				wr.WaitForPeerAck(w.Context(), patternVersion, syncTimeout)
 			}
 
 			// Convert etcd filters to mvccpb filters.

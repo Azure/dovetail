@@ -141,6 +141,7 @@ var (
 	registryHeartbeatInterval string
 	registryCleanupInterval   string
 	registryTTL               string
+	watchSyncTimeout          string
 	// Revision sequencer tuning (C5)
 	sequenceBumpSize        int64
 	sequenceBumpThreshold   int64
@@ -302,6 +303,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "registry-heartbeat-interval", envVar: "DOVETAIL_REGISTRY_HEARTBEAT_INTERVAL"},
 	{flag: "registry-cleanup-interval", envVar: "DOVETAIL_REGISTRY_CLEANUP_INTERVAL"},
 	{flag: "registry-ttl", envVar: "DOVETAIL_REGISTRY_TTL"},
+	{flag: "watch-sync-timeout", envVar: "DOVETAIL_WATCH_SYNC_TIMEOUT"},
 
 	// Revision sequencer tuning (C5)
 	{flag: "sequence-bump-size", envVar: "DOVETAIL_SEQUENCE_BUMP_SIZE"},
@@ -617,6 +619,7 @@ func main() {
 	rootCmd.Flags().StringVar(&registryHeartbeatInterval, "registry-heartbeat-interval", "10s", "How often each instance heartbeats watch patterns (default: 10s)")
 	rootCmd.Flags().StringVar(&registryCleanupInterval, "registry-cleanup-interval", "30s", "How often the registry scans for stale patterns (default: 30s)")
 	rootCmd.Flags().StringVar(&registryTTL, "registry-ttl", "1h", "How long a pattern registration remains valid (default: 1h)")
+	rootCmd.Flags().StringVar(&watchSyncTimeout, "watch-sync-timeout", "2s", "Max time to wait for peers to ack a new watch pattern (default: 2s)")
 
 	// Revision sequencer tuning flags (C5)
 	rootCmd.Flags().Int64Var(&sequenceBumpSize, "sequence-bump-size", 100000, "How much to increment the sequence when bumping (default: 100000)")
@@ -827,6 +830,10 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	regTTLDuration, err := parseDuration("registry-ttl", registryTTL)
+	if err != nil {
+		return err
+	}
+	watchSyncTimeoutDuration, err := parseDuration("watch-sync-timeout", watchSyncTimeout)
 	if err != nil {
 		return err
 	}
@@ -1059,6 +1066,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		RegistryHeartbeatInterval: regHeartbeatDuration,
 		RegistryCleanupInterval:   regCleanupDuration,
 		RegistryTTL:               regTTLDuration,
+		WatchSyncTimeout:          watchSyncTimeoutDuration,
 		// Revision sequencer tuning (C5)
 		SequenceBumpSize:        sequenceBumpSize,
 		SequenceBumpThreshold:   sequenceBumpThreshold,

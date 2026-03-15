@@ -44,13 +44,13 @@ func (m *mockBroadcasterStorer) GetBackendSnapshot(ctx context.Context) (backend
 func (m *mockBroadcasterStorer) CompactEvents(ctx context.Context, rev int64) error {
 	panic("not implemented")
 }
-func (m *mockBroadcasterStorer) RegisterExactWatch(key []byte)          {}
-func (m *mockBroadcasterStorer) RegisterPrefixWatch(prefix []byte)      {}
-func (m *mockBroadcasterStorer) RegisterRangeWatch(start, end []byte)   {}
-func (m *mockBroadcasterStorer) UnregisterExactWatch(key []byte)        {}
-func (m *mockBroadcasterStorer) UnregisterPrefixWatch(prefix []byte)    {}
-func (m *mockBroadcasterStorer) UnregisterRangeWatch(start, end []byte) {}
-func (m *mockBroadcasterStorer) WatchRegistryStats() WatchStats         { return WatchStats{} }
+func (m *mockBroadcasterStorer) RegisterExactWatch(key []byte) int64        { return 0 }
+func (m *mockBroadcasterStorer) RegisterPrefixWatch(prefix []byte) int64    { return 0 }
+func (m *mockBroadcasterStorer) RegisterRangeWatch(start, end []byte) int64 { return 0 }
+func (m *mockBroadcasterStorer) UnregisterExactWatch(key []byte)            {}
+func (m *mockBroadcasterStorer) UnregisterPrefixWatch(prefix []byte)        {}
+func (m *mockBroadcasterStorer) UnregisterRangeWatch(start, end []byte)     {}
+func (m *mockBroadcasterStorer) WatchRegistryStats() WatchStats             { return WatchStats{} }
 func (m *mockBroadcasterStorer) WatchRegistryPatternStats() []WatchPatternInfo {
 	return nil
 }
@@ -241,6 +241,14 @@ func (m *mockBackendSnapshot) ListWatchPatterns(ctx context.Context) ([]*backend
 
 func (m *mockBackendSnapshot) CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error) {
 	return 0, nil
+}
+
+func (m *mockBackendSnapshot) GetWatchRegistryVersion(ctx context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (m *mockBackendSnapshot) ListWatchRegistryAcks(ctx context.Context) ([]backend.WatchRegistryAck, error) {
+	return nil, nil
 }
 
 func (m *mockBackendSnapshot) GetCompactedRevision(ctx context.Context) (int64, error) {

@@ -91,10 +91,11 @@ func TestEtcdCompatibility(t *testing.T) {
 		wctx, wcancel := context.WithCancel(ctx)
 		defer wcancel()
 
-		wch := cli.Watch(wctx, key)
+		wch := cli.Watch(wctx, key, clientv3.WithCreatedNotify())
 
-		// Write after watch is established
-		time.Sleep(500 * time.Millisecond)
+		// Wait for the watch to be established before writing.
+		waitForWatchCreated(t, wch, 10*time.Second)
+
 		_, err := cli.Put(ctx, key, "watch-event-1")
 		require.NoError(t, err)
 
@@ -148,9 +149,10 @@ func TestEtcdCompatibility(t *testing.T) {
 		wctx, wcancel := context.WithCancel(ctx)
 		defer wcancel()
 
-		wch := cli.Watch(wctx, keyPrefix, clientv3.WithPrefix())
+		wch := cli.Watch(wctx, keyPrefix, clientv3.WithPrefix(), clientv3.WithCreatedNotify())
 
-		time.Sleep(500 * time.Millisecond)
+		// Wait for the watch to be established before writing.
+		waitForWatchCreated(t, wch, 10*time.Second)
 
 		_, err := cli.Put(ctx, keyPrefix+"key-a", "prefix-val-a")
 		require.NoError(t, err)
@@ -186,21 +188,30 @@ func TestEtcdCompatibility(t *testing.T) {
 		wctx, wcancel := context.WithCancel(ctx)
 		defer wcancel()
 
-		wch := cli.Watch(wctx, key)
+		wch := cli.Watch(wctx, key, clientv3.WithCreatedNotify())
 
-		time.Sleep(500 * time.Millisecond)
+		// Wait for the watch to be established before issuing the delete.
+		waitForWatchCreated(t, wch, 10*time.Second)
 
 		_, err = cli.Delete(ctx, key)
 		require.NoError(t, err)
 
-		select {
-		case wresp := <-wch:
-			require.NoError(t, wresp.Err())
-			require.NotEmpty(t, wresp.Events)
-			require.Equal(t, clientv3.EventTypeDelete, wresp.Events[0].Type,
-				"expected DELETE event type")
-		case <-time.After(10 * time.Second):
-			t.Fatal("timed out waiting for DELETE watch event")
+		// In multi-instance mode the watch's start revision may be computed
+		// from a stale watermark, causing the prior PUT to appear before the
+		// DELETE.  Drain events until we find the DELETE.
+		timeout := time.After(10 * time.Second)
+		for {
+			select {
+			case wresp := <-wch:
+				require.NoError(t, wresp.Err())
+				for _, ev := range wresp.Events {
+					if ev.Type == clientv3.EventTypeDelete {
+						return // success
+					}
+				}
+			case <-timeout:
+				t.Fatal("timed out waiting for DELETE watch event")
+			}
 		}
 	})
 

@@ -81,9 +81,9 @@ type Storer interface {
 	DatabaseSize(ctx context.Context) (int64, error)
 
 	// Watch registry methods
-	RegisterExactWatch(key []byte)
-	RegisterPrefixWatch(prefix []byte)
-	RegisterRangeWatch(start, end []byte)
+	RegisterExactWatch(key []byte) int64
+	RegisterPrefixWatch(prefix []byte) int64
+	RegisterRangeWatch(start, end []byte) int64
 	UnregisterExactWatch(key []byte)
 	UnregisterPrefixWatch(prefix []byte)
 	UnregisterRangeWatch(start, end []byte)
@@ -686,19 +686,22 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 // Watch Registry Methods
 // These methods expose the watch registry for managing watch patterns
 
-// RegisterExactWatch registers an exact key watch pattern
-func (s *Store) RegisterExactWatch(key []byte) {
-	s.watchRegistry.RegisterExact(key)
+// RegisterExactWatch registers an exact key watch pattern.
+// Returns the new watch registry version (> 0) for new patterns, 0 for refcount increments.
+func (s *Store) RegisterExactWatch(key []byte) int64 {
+	return s.watchRegistry.RegisterExact(key)
 }
 
-// RegisterPrefixWatch registers a prefix watch pattern
-func (s *Store) RegisterPrefixWatch(prefix []byte) {
-	s.watchRegistry.RegisterPrefix(prefix)
+// RegisterPrefixWatch registers a prefix watch pattern.
+// Returns the new watch registry version (> 0) for new patterns, 0 for refcount increments.
+func (s *Store) RegisterPrefixWatch(prefix []byte) int64 {
+	return s.watchRegistry.RegisterPrefix(prefix)
 }
 
-// RegisterRangeWatch registers a range watch pattern
-func (s *Store) RegisterRangeWatch(start, end []byte) {
-	s.watchRegistry.RegisterRange(start, end)
+// RegisterRangeWatch registers a range watch pattern.
+// Returns the new watch registry version (> 0) for new patterns, 0 for refcount increments.
+func (s *Store) RegisterRangeWatch(start, end []byte) int64 {
+	return s.watchRegistry.RegisterRange(start, end)
 }
 
 // UnregisterExactWatch removes an exact key watch pattern
