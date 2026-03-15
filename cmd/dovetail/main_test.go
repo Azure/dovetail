@@ -90,6 +90,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&registryHeartbeatInterval, "registry-heartbeat-interval", "10s", "")
 	cmd.Flags().StringVar(&registryCleanupInterval, "registry-cleanup-interval", "30s", "")
 	cmd.Flags().StringVar(&registryTTL, "registry-ttl", "1h", "")
+	cmd.Flags().StringVar(&watchSyncTimeout, "watch-sync-timeout", "2s", "")
 
 	// Revision sequencer tuning (C5)
 	cmd.Flags().Int64Var(&sequenceBumpSize, "sequence-bump-size", 100000, "")

@@ -886,7 +886,9 @@ func TestServer_Watch(t *testing.T) {
 		w := clientv3.NewWatcher(cli)
 		defer w.Close()
 
-		ch := w.Watch(ctx, t.Name())
+		ch := w.Watch(ctx, t.Name(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, 10*time.Second)
+
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
@@ -920,8 +922,8 @@ func TestServer_Watch(t *testing.T) {
 		w := clientv3.NewWatcher(cli)
 		defer w.Close()
 
-		ch := w.Watch(ctx, t.Name(), clientv3.WithRev(pr.Header.Revision+1))
-		time.Sleep(50 * time.Millisecond)
+		ch := w.Watch(ctx, t.Name(), clientv3.WithRev(pr.Header.Revision+1), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, 10*time.Second)
 
 		_, err = cli.Put(ctx, t.Name(), "baz")
 		require.NoError(t, err)
@@ -941,7 +943,9 @@ func TestServer_Watch(t *testing.T) {
 		w := clientv3.NewWatcher(cli)
 		defer w.Close()
 
-		ch := w.Watch(ctx, t.Name(), clientv3.WithPrefix())
+		ch := w.Watch(ctx, t.Name(), clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, 10*time.Second)
+
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
@@ -973,7 +977,9 @@ func TestServer_Watch(t *testing.T) {
 		ch := w.Watch(ctx,
 			t.Name(),
 			clientv3.WithRange(t.Name()+"2"),
-			clientv3.WithPrevKV())
+			clientv3.WithPrevKV(),
+			clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, 10*time.Second)
 
 		var wg sync.WaitGroup
 		wg.Add(1)
@@ -2029,10 +2035,10 @@ func TestServer_Compact(t *testing.T) {
 		currentRevision := resp3.Header.Revision
 
 		// Open a watch from a revision that will be compacted
-		watchChan := cli.Watch(ctx, keyPrefix+"key", clientv3.WithRev(resp1.Header.Revision))
+		watchChan := cli.Watch(ctx, keyPrefix+"key", clientv3.WithRev(resp1.Header.Revision), clientv3.WithCreatedNotify())
 
-		// Let the watch get established
-		time.Sleep(100 * time.Millisecond)
+		// Wait for the watch to be established before compacting
+		waitForWatchCreated(t, watchChan, 10*time.Second)
 
 		// Compact past the watch start revision
 		_, err = cli.Compact(ctx, resp2.Header.Revision)
@@ -2051,7 +2057,10 @@ func TestServer_Compact(t *testing.T) {
 		}
 
 		// Create a new watch from current revision - should work
-		newWatchChan := cli.Watch(ctx, keyPrefix+"key", clientv3.WithRev(currentRevision+1))
+		newWatchChan := cli.Watch(ctx, keyPrefix+"key", clientv3.WithRev(currentRevision+1), clientv3.WithCreatedNotify())
+
+		// Wait for the watch to be established before writing
+		waitForWatchCreated(t, newWatchChan, 10*time.Second)
 
 		// Set a new value
 		_, err = cli.Put(ctx, keyPrefix+"key", "after-compact")
@@ -2465,8 +2474,8 @@ func TestCompact_PrevKvPreservation(t *testing.T) {
 	// Step 3: open a watch from current revision with PrevKv enabled.
 	watchCtx, watchCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer watchCancel()
-	watchCh := cli.Watch(watchCtx, key, clientv3.WithPrevKV())
-	time.Sleep(50 * time.Millisecond) // let the watch subscription register
+	watchCh := cli.Watch(watchCtx, key, clientv3.WithPrevKV(), clientv3.WithCreatedNotify())
+	waitForWatchCreated(t, watchCh, 5*time.Second)
 
 	// Step 4: write v4.  The resulting watch event must carry PrevKv="v3".
 	_, err = cli.Put(ctx, key, "v4")
@@ -2686,6 +2695,15 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 //	Instance 3: etcd=3381, gRPC=50053
 func mustSetupMultiPostgres(t *testing.T) *clientv3.Client {
 	t.Helper()
+	cli, _ := mustSetupMultiPostgresWithServers(t)
+	return cli
+}
+
+// mustSetupMultiPostgresWithServers is like mustSetupMultiPostgres but also
+// returns the individual server instances. This allows integration tests to
+// inspect per-server state such as WatchRegistryStats().
+func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*server.Server) {
+	t.Helper()
 
 	// Acquire the test lock to prevent parallel execution
 	testMutex.Lock()
@@ -2780,7 +2798,40 @@ func mustSetupMultiPostgres(t *testing.T) *clientv3.Client {
 	require.NoError(t, err, "Multi-instance cluster is not responsive")
 
 	t.Logf("Multi-instance setup complete: %d instances, endpoints=%v", n, endpoints)
-	return cli
+	return cli, servers
+}
+
+// waitForWatchCreated reads from a watch channel and asserts that the first
+// response is a Created response. This replaces time.Sleep(50ms) patterns
+// that were used to wait for watch establishment.
+func waitForWatchCreated(t *testing.T, ch clientv3.WatchChan, timeout time.Duration) clientv3.WatchResponse {
+	t.Helper()
+	select {
+	case resp := <-ch:
+		t.Log("Watch created response received")
+		require.True(t, resp.Created, "expected Created watch response, got events=%d err=%v", len(resp.Events), resp.Err())
+		return resp
+	case <-time.After(timeout):
+		t.Fatal("timed out waiting for watch Created response")
+		return clientv3.WatchResponse{} // unreachable
+	}
+}
+
+// waitForPatternCount polls the WatchRegistryStats on a server until the
+// TotalWatches count reaches the expected value or the timeout expires.
+func waitForPatternCount(t *testing.T, s *server.Server, count int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		stats := s.GetStore().WatchRegistryStats()
+		if stats.TotalWatches >= count {
+			t.Logf("Pattern count reached %d (target %d)", stats.TotalWatches, count)
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	stats := s.GetStore().WatchRegistryStats()
+	t.Fatalf("timed out waiting for pattern count %d, got %d", count, stats.TotalWatches)
 }
 
 // KV operation types for porcupine linearizability testing

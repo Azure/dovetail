@@ -181,6 +181,14 @@ type WatchIndexEntry struct {
 	PrevEventID    int64
 }
 
+// WatchRegistryAck represents a peer instance's acknowledgment of the watch registry version.
+type WatchRegistryAck struct {
+	InstanceID   string // Unique identifier for the instance
+	AckedVersion int64  // The watch registry version this instance has acknowledged
+	StartupEpoch int64  // Nanosecond timestamp from instance startup, forces re-ack on restart
+	HeartbeatAt  int64  // Unix nano timestamp of last heartbeat
+}
+
 // WatchPatternRegistration represents a watch pattern registered in the cluster.
 type WatchPatternRegistration struct {
 	PatternType WatchPatternType
@@ -405,6 +413,22 @@ type Txn interface {
 	CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error)
 
 	// ============================================================
+	// Watch Registry Version Operations
+	// ============================================================
+
+	// IncrementWatchRegistryVersion atomically increments the watch registry version
+	// and returns the new version. Called within the same transaction as pattern registration.
+	IncrementWatchRegistryVersion(ctx context.Context) (int64, error)
+
+	// UpdateWatchRegistryAck records that this instance has acknowledged a watch registry version.
+	// Uses upsert semantics (INSERT ... ON CONFLICT DO UPDATE).
+	UpdateWatchRegistryAck(ctx context.Context, instanceID string, version int64, startupEpoch int64) error
+
+	// CleanupStaleWatchRegistryAcks removes ack entries with heartbeat older than the given time.
+	// Returns the number of entries removed.
+	CleanupStaleWatchRegistryAcks(ctx context.Context, olderThan time.Time) (int64, error)
+
+	// ============================================================
 	// Compacted Revision Operations
 	// ============================================================
 
@@ -610,6 +634,16 @@ type Snapshot interface {
 	// CleanupStaleWatchPatterns removes patterns with heartbeat older than the given time.
 	// Returns the number of patterns removed.
 	CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error)
+
+	// ============================================================
+	// Watch Registry Version Operations
+	// ============================================================
+
+	// GetWatchRegistryVersion returns the current watch registry version.
+	GetWatchRegistryVersion(ctx context.Context) (int64, error)
+
+	// ListWatchRegistryAcks returns all watch registry acknowledgments.
+	ListWatchRegistryAcks(ctx context.Context) ([]WatchRegistryAck, error)
 
 	// ============================================================
 	// Compacted Revision Operations

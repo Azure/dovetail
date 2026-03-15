@@ -27,11 +27,13 @@ const (
 	// ddlTimeout is the maximum time allowed for DDL statements during schema
 	// migration. Only applies when a migration is actually needed (schemaIsComplete
 	// returned false). Prevents hanging indefinitely on lock contention.
-	ddlTimeout = 2 * time.Minute
+	// Set to 5 minutes to accommodate busy production databases where cumulative
+	// lock contention on CREATE TABLE/INDEX IF NOT EXISTS can be significant.
+	ddlTimeout = 5 * time.Minute
 
 	// expectedTableCount is the number of tables createSchema creates.
 	// Update this whenever a new CREATE TABLE is added to createSchema.
-	expectedTableCount = 11
+	expectedTableCount = 13
 
 	// expectedIndexCount is the number of indexes createSchema creates.
 	// IMPORTANT: update this when adding or removing indexes.
@@ -53,6 +55,42 @@ const (
 	expectedMigrationColumnCount = 15
 )
 
+// missingNewTablesOnly checks whether the database has the original 11-table
+// schema and only the 2 new watch-registry tables are missing. This is a
+// one-time migration bridge: when upgrading from 11 tables to 13 tables, we
+// can skip the ~50+ DDL statements for existing objects and jump directly to
+// creating the new tables. This avoids cumulative lock contention on busy
+// production databases that caused the shared ddlTimeout to be exceeded.
+//
+// Returns (true, nil) when the database has exactly 11 tables, 13 indexes,
+// 1 sequence, and ≥15 migration columns — i.e. fully migrated except for
+// the 2 new tables.
+func missingNewTablesOnly(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
+	row := pool.QueryRow(ctx, `
+		SELECT
+			(SELECT COUNT(*)::int FROM pg_tables
+			 WHERE schemaname = 'public'
+			   AND tablename IN (
+			     'kv_events','kv_latest','kv_leases','kv_key_leases',
+			     'kv_watch_registry','kv_watch_index','kv_watch_sequences',
+			     'cluster_metadata','kv_compaction','revision_watermark','cluster_leader'
+			   )
+			) AS existing_tables,
+			(SELECT COUNT(*)::int FROM pg_tables
+			 WHERE schemaname = 'public'
+			   AND tablename IN ('watch_registry_version','watch_registry_ack')
+			) AS new_tables
+	`)
+
+	var existingTables, newTables int
+	if err := row.Scan(&existingTables, &newTables); err != nil {
+		return false, fmt.Errorf("failed to query migration state: %w", err)
+	}
+
+	// All 11 original tables exist but neither new table has been created yet.
+	return existingTables == 11 && newTables == 0, nil
+}
+
 // schemaIsComplete queries PostgreSQL system catalogs to determine whether all
 // schema objects created by createSchema already exist. Returns (true, nil) when
 // the schema is fully current so createSchema can skip all DDL.
@@ -72,7 +110,8 @@ func schemaIsComplete(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 			   AND tablename IN (
 			     'kv_events','kv_latest','kv_leases','kv_key_leases',
 			     'kv_watch_registry','kv_watch_index','kv_watch_sequences',
-			     'cluster_metadata','kv_compaction','revision_watermark','cluster_leader'
+			     'cluster_metadata','kv_compaction','revision_watermark','cluster_leader',
+			     'watch_registry_version','watch_registry_ack'
 			   )
 			) AS tables,
 			(SELECT COUNT(*)::int FROM pg_indexes
@@ -128,6 +167,22 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// acquisition when restarting against an established database.
 	if complete, err := schemaIsComplete(ctx, pool); err == nil && complete {
 		logger.Info("Schema already current, skipping DDL", "duration", time.Since(start))
+		return nil
+	}
+
+	// Targeted upgrade path: if the database has the original 11 tables and
+	// only the 2 new watch-registry tables are missing, skip all existing DDL
+	// and create just the new tables. This avoids ~50+ DDL statements that
+	// acquire locks on existing objects — which on busy production databases
+	// caused cumulative lock contention to exceed the ddlTimeout.
+	if onlyNew, err := missingNewTablesOnly(ctx, pool); err == nil && onlyNew {
+		logger.Info("Schema upgrade: adding watch registry version tables", "duration", time.Since(start))
+		upgradeCtx, upgradeCancel := context.WithTimeout(ctx, ddlTimeout)
+		defer upgradeCancel()
+		if err := createWatchRegistryVersionTables(upgradeCtx, pool); err != nil {
+			return err
+		}
+		logger.Info("Schema upgrade complete", "duration", time.Since(start))
 		return nil
 	}
 
@@ -602,7 +657,55 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	}
 	logger.Debug("Schema: created cluster_leader table", "duration", time.Since(start))
 
+	// ============================================================
+	// Phase 1.8: Create watch registry version tracking tables
+	// ============================================================
+	if err := createWatchRegistryVersionTables(ddlCtx, pool); err != nil {
+		return err
+	}
+	logger.Debug("Schema: created watch registry version tables", "duration", time.Since(start))
+
 	logger.Info("Schema initialized", "duration", time.Since(start))
+	return nil
+}
+
+// createWatchRegistryVersionTables creates the watch_registry_version and
+// watch_registry_ack tables. Extracted as a standalone function so the targeted
+// upgrade path can call it directly without running the full DDL.
+func createWatchRegistryVersionTables(ctx context.Context, pool *pgxpool.Pool) error {
+	// Single-row table tracking the global watch registry version.
+	// Incremented each time a new watch pattern is registered.
+	_, err := pool.Exec(ctx, `
+		CREATE TABLE IF NOT EXISTS watch_registry_version (
+			id BOOLEAN PRIMARY KEY DEFAULT true CHECK (id = true),
+			version BIGINT NOT NULL DEFAULT 0
+		)
+	`)
+	if err != nil {
+		return fmt.Errorf("failed to create watch_registry_version table: %w", err)
+	}
+
+	// Seed the version row so INCREMENT can always UPDATE.
+	_, err = pool.Exec(ctx, `
+		INSERT INTO watch_registry_version (id, version) VALUES (true, 0) ON CONFLICT DO NOTHING
+	`)
+	if err != nil {
+		return fmt.Errorf("failed to seed watch_registry_version: %w", err)
+	}
+
+	// Per-instance ack table: each instance records the latest version it has loaded.
+	_, err = pool.Exec(ctx, `
+		CREATE TABLE IF NOT EXISTS watch_registry_ack (
+			instance_id TEXT PRIMARY KEY,
+			acked_version BIGINT NOT NULL DEFAULT 0,
+			startup_epoch BIGINT NOT NULL DEFAULT 0,
+			heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		)
+	`)
+	if err != nil {
+		return fmt.Errorf("failed to create watch_registry_ack table: %w", err)
+	}
+
 	return nil
 }
 

@@ -453,6 +453,45 @@ func (t *PipelinedTxn) DeleteLease(ctx context.Context, leaseID int64) error {
 	return nil
 }
 
+// IncrementWatchRegistryVersion atomically increments the watch registry version
+// and returns the new version.
+func (t *PipelinedTxn) IncrementWatchRegistryVersion(ctx context.Context) (int64, error) {
+	var version int64
+	err := t.conn.QueryRow(ctx, `
+		UPDATE watch_registry_version SET version = version + 1 WHERE id = true RETURNING version
+	`).Scan(&version)
+	if err != nil {
+		return 0, fmt.Errorf("failed to increment watch registry version: %w", err)
+	}
+	return version, nil
+}
+
+// UpdateWatchRegistryAck records that an instance has acknowledged a watch registry version.
+func (t *PipelinedTxn) UpdateWatchRegistryAck(ctx context.Context, instanceID string, version int64, startupEpoch int64) error {
+	_, err := t.conn.Exec(ctx, `
+		INSERT INTO watch_registry_ack (instance_id, acked_version, startup_epoch, heartbeat_at)
+		VALUES ($1, $2, $3, now())
+		ON CONFLICT (instance_id)
+		DO UPDATE SET acked_version = $2, startup_epoch = $3, heartbeat_at = now()
+	`, instanceID, version, startupEpoch)
+	if err != nil {
+		return fmt.Errorf("failed to update watch registry ack: %w", err)
+	}
+	return nil
+}
+
+// CleanupStaleWatchRegistryAcks removes ack entries with heartbeat older than the given time.
+// Returns the number of entries removed.
+func (t *PipelinedTxn) CleanupStaleWatchRegistryAcks(ctx context.Context, olderThan time.Time) (int64, error) {
+	result, err := t.conn.Exec(ctx, `
+		DELETE FROM watch_registry_ack WHERE heartbeat_at < $1
+	`, olderThan)
+	if err != nil {
+		return 0, fmt.Errorf("failed to cleanup stale watch registry acks: %w", err)
+	}
+	return result.RowsAffected(), nil
+}
+
 // GetKeysForLease returns all keys attached to a lease.
 func (t *PipelinedTxn) GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte, error) {
 	rows, err := t.conn.Query(ctx, `SELECT key FROM kv_key_leases WHERE lease_id = $1`, leaseID)

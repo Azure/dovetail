@@ -1,7 +1,12 @@
 package server
 
 import (
+	"context"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestWatchRegistryExact(t *testing.T) {
@@ -267,4 +272,171 @@ func TestWatchRegistryConcurrency(t *testing.T) {
 	// Wait for both to complete
 	<-done
 	<-done
+}
+
+// TestWatchRegistryVersionIncrement verifies that RegisterExact/Prefix/Range
+// return 0 for refcount increments (same pattern registered again) and that
+// the in-memory pattern count remains 1 for duplicate registrations.
+// With store=nil (unit test mode), new-pattern registrations also return 0
+// because registerPatternInBackend is a no-op — the version increment is
+// verified in integration tests (Step 14).
+func TestWatchRegistryVersionIncrement(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		register func(wr *WatchRegistry) int64
+		reRegFn  func(wr *WatchRegistry) int64
+	}{
+		{
+			name: "exact watch refcount increment returns 0",
+			register: func(wr *WatchRegistry) int64 {
+				return wr.RegisterExact([]byte("/foo"))
+			},
+			reRegFn: func(wr *WatchRegistry) int64 {
+				return wr.RegisterExact([]byte("/foo"))
+			},
+		},
+		{
+			name: "prefix watch refcount increment returns 0",
+			register: func(wr *WatchRegistry) int64 {
+				return wr.RegisterPrefix([]byte("/foo/"))
+			},
+			reRegFn: func(wr *WatchRegistry) int64 {
+				return wr.RegisterPrefix([]byte("/foo/"))
+			},
+		},
+		{
+			name: "range watch refcount increment returns 0",
+			register: func(wr *WatchRegistry) int64 {
+				return wr.RegisterRange([]byte("/a"), []byte("/b"))
+			},
+			reRegFn: func(wr *WatchRegistry) int64 {
+				return wr.RegisterRange([]byte("/a"), []byte("/b"))
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wr := NewWatchRegistry(nil, nil, "test-instance", "default")
+
+			// First registration (new pattern) — returns 0 with nil store
+			v1 := tc.register(wr)
+			assert.Equal(t, int64(0), v1, "new pattern with nil store should return 0")
+
+			// Second registration (refcount increment) — must return 0
+			v2 := tc.reRegFn(wr)
+			assert.Equal(t, int64(0), v2, "refcount increment should return 0")
+
+			// Verify only one pattern exists
+			stats := wr.Stats()
+			assert.Equal(t, 1, stats.TotalWatches, "should have exactly 1 watch pattern")
+		})
+	}
+}
+
+// TestWaitForPeerAck_NoVersion verifies that WaitForPeerAck returns immediately
+// when version is 0 (refcount increment — peers already know the pattern).
+func TestWaitForPeerAck_NoVersion(t *testing.T) {
+	t.Parallel()
+
+	wr := NewWatchRegistry(nil, nil, "test-instance", "default")
+	ctx := context.Background()
+
+	start := time.Now()
+	err := wr.WaitForPeerAck(ctx, 0, 5*time.Second)
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	assert.Less(t, elapsed, 100*time.Millisecond,
+		"version=0 should return immediately without waiting")
+}
+
+// TestWaitForPeerAck_NilStore verifies that WaitForPeerAck returns immediately
+// when the registry has no store (test/standalone mode).
+func TestWaitForPeerAck_NilStore(t *testing.T) {
+	t.Parallel()
+
+	wr := NewWatchRegistry(nil, nil, "test-instance", "default")
+	ctx := context.Background()
+
+	start := time.Now()
+	err := wr.WaitForPeerAck(ctx, 42, 5*time.Second)
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	assert.Less(t, elapsed, 100*time.Millisecond,
+		"store=nil should return immediately without waiting")
+}
+
+// TestWaitForPeerAck_CancelledContext verifies that WaitForPeerAck returns
+// without error when the parent context is already cancelled.
+func TestWaitForPeerAck_CancelledContext(t *testing.T) {
+	t.Parallel()
+
+	wr := NewWatchRegistry(nil, nil, "test-instance", "default")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // Cancel immediately
+
+	// With nil store, it should return immediately regardless of context.
+	err := wr.WaitForPeerAck(ctx, 42, 5*time.Second)
+	require.NoError(t, err)
+}
+
+// TestWatchRegistryStartupEpoch verifies that NewWatchRegistry generates a
+// unique startup epoch (non-zero) and that separate instances get different epochs.
+func TestWatchRegistryStartupEpoch(t *testing.T) {
+	t.Parallel()
+
+	wr1 := NewWatchRegistry(nil, nil, "instance-1", "default")
+	assert.Greater(t, wr1.startupEpoch, int64(0),
+		"startup epoch should be positive (UnixNano)")
+
+	// Small sleep to ensure a different timestamp
+	time.Sleep(time.Millisecond)
+
+	wr2 := NewWatchRegistry(nil, nil, "instance-2", "default")
+	assert.Greater(t, wr2.startupEpoch, int64(0))
+	assert.NotEqual(t, wr1.startupEpoch, wr2.startupEpoch,
+		"different registries should have different startup epochs")
+}
+
+// TestWatchRegistryAckNotifyChannel verifies the ackNotifyCh is created as
+// a buffered channel (size 1) and that non-blocking sends work correctly.
+func TestWatchRegistryAckNotifyChannel(t *testing.T) {
+	t.Parallel()
+
+	wr := NewWatchRegistry(nil, nil, "test-instance", "default")
+
+	// Channel should be non-nil and buffered with capacity 1
+	require.NotNil(t, wr.ackNotifyCh)
+	assert.Equal(t, 1, cap(wr.ackNotifyCh))
+
+	// Non-blocking send should succeed (buffer empty)
+	select {
+	case wr.ackNotifyCh <- struct{}{}:
+		// ok
+	default:
+		t.Fatal("should be able to send to empty buffered channel")
+	}
+
+	// Second non-blocking send should NOT block (buffer full, signal dropped)
+	select {
+	case wr.ackNotifyCh <- struct{}{}:
+		// This means the buffer was consumed — shouldn't happen since nobody read
+		t.Fatal("expected channel buffer to be full")
+	default:
+		// ok — channel is full, non-blocking send correctly skipped
+	}
+
+	// Drain and verify we can read one signal
+	select {
+	case <-wr.ackNotifyCh:
+		// ok
+	default:
+		t.Fatal("should be able to read from buffered channel with one signal")
+	}
 }

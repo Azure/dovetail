@@ -921,6 +921,56 @@ func (s *Snapshot) CleanupStaleWatchPatterns(ctx context.Context, olderThan time
 	return result.RowsAffected(), nil
 }
 
+// GetWatchRegistryVersion returns the current watch registry version.
+func (s *Snapshot) GetWatchRegistryVersion(ctx context.Context) (int64, error) {
+	if s.closed {
+		return 0, fmt.Errorf("snapshot is closed")
+	}
+
+	var version int64
+	err := s.tx.QueryRow(ctx, `
+		SELECT version FROM watch_registry_version WHERE id = true
+	`).Scan(&version)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get watch registry version: %w", err)
+	}
+	return version, nil
+}
+
+// ListWatchRegistryAcks returns all watch registry acknowledgments.
+func (s *Snapshot) ListWatchRegistryAcks(ctx context.Context) ([]backend.WatchRegistryAck, error) {
+	if s.closed {
+		return nil, fmt.Errorf("snapshot is closed")
+	}
+
+	rows, err := s.tx.Query(ctx, `
+		SELECT instance_id, acked_version, startup_epoch,
+		       EXTRACT(EPOCH FROM heartbeat_at) * 1000000000
+		FROM watch_registry_ack
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list watch registry acks: %w", err)
+	}
+	defer rows.Close()
+
+	var acks []backend.WatchRegistryAck
+	for rows.Next() {
+		var ack backend.WatchRegistryAck
+		var heartbeatNanos float64
+		if err := rows.Scan(&ack.InstanceID, &ack.AckedVersion, &ack.StartupEpoch, &heartbeatNanos); err != nil {
+			return nil, fmt.Errorf("failed to scan watch registry ack: %w", err)
+		}
+		ack.HeartbeatAt = int64(heartbeatNanos)
+		acks = append(acks, ack)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("watch registry acks iteration error: %w", err)
+	}
+
+	return acks, nil
+}
+
 // GetCompactedRevision retrieves the compacted revision from storage.
 func (s *Snapshot) GetCompactedRevision(ctx context.Context) (int64, error) {
 	if s.closed {

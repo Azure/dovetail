@@ -64,13 +64,13 @@ func (m *mockMaintenanceStorer) LivePollSnapshot(ctx context.Context) (*Snapshot
 func (m *mockMaintenanceStorer) CompactEvents(ctx context.Context, rev int64) error {
 	panic("not implemented")
 }
-func (m *mockMaintenanceStorer) RegisterExactWatch(key []byte)          {}
-func (m *mockMaintenanceStorer) RegisterPrefixWatch(prefix []byte)      {}
-func (m *mockMaintenanceStorer) RegisterRangeWatch(start, end []byte)   {}
-func (m *mockMaintenanceStorer) UnregisterExactWatch(key []byte)        {}
-func (m *mockMaintenanceStorer) UnregisterPrefixWatch(prefix []byte)    {}
-func (m *mockMaintenanceStorer) UnregisterRangeWatch(start, end []byte) {}
-func (m *mockMaintenanceStorer) WatchRegistryStats() WatchStats         { return WatchStats{} }
+func (m *mockMaintenanceStorer) RegisterExactWatch(key []byte) int64        { return 0 }
+func (m *mockMaintenanceStorer) RegisterPrefixWatch(prefix []byte) int64    { return 0 }
+func (m *mockMaintenanceStorer) RegisterRangeWatch(start, end []byte) int64 { return 0 }
+func (m *mockMaintenanceStorer) UnregisterExactWatch(key []byte)            {}
+func (m *mockMaintenanceStorer) UnregisterPrefixWatch(prefix []byte)        {}
+func (m *mockMaintenanceStorer) UnregisterRangeWatch(start, end []byte)     {}
+func (m *mockMaintenanceStorer) WatchRegistryStats() WatchStats             { return WatchStats{} }
 func (m *mockMaintenanceStorer) WatchRegistryPatternStats() []WatchPatternInfo {
 	return nil
 }
@@ -197,6 +197,14 @@ func (m *mockSnapshotExporter) ListWatchPatterns(ctx context.Context) ([]*backen
 
 func (m *mockSnapshotExporter) CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error) {
 	return 0, nil
+}
+
+func (m *mockSnapshotExporter) GetWatchRegistryVersion(ctx context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (m *mockSnapshotExporter) ListWatchRegistryAcks(ctx context.Context) ([]backend.WatchRegistryAck, error) {
+	return nil, nil
 }
 
 func (m *mockSnapshotExporter) RangeLatestWithOptions(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
