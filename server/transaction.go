@@ -143,8 +143,8 @@ func (t *Transaction) QueryDeleteCandidates(ctx context.Context, startKey, endKe
 }
 
 // ForEachDeleteCandidate streams delete candidates via callback to avoid loading all into memory.
-func (t *Transaction) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
-	return t.backendTxn.ForEachDeleteCandidate(ctx, startKey, endKey, needPrevKv, fn)
+func (t *Transaction) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
+	return t.backendTxn.ForEachDeleteCandidate(ctx, startKey, endKey, needPrevKv, limit, fn)
 }
 
 func (t *Transaction) SetEvent(key []byte, packed PackedRevisionEntry, revision int64) error {

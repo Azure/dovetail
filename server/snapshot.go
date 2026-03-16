@@ -54,7 +54,7 @@ func (a *TxnSnapshotAdapter) GetEventsByRevisionRange(ctx context.Context, minRe
 
 // ForEachEventInRevisionRange is not supported for transaction-based snapshots.
 // This method requires snapshot-level access and is not available through transactions.
-func (a *TxnSnapshotAdapter) ForEachEventInRevisionRange(ctx context.Context, minRevision, maxRevision int64, fn func(*backend.Event) bool) error {
+func (a *TxnSnapshotAdapter) ForEachEventInRevisionRange(ctx context.Context, minRevision, maxRevision int64, limit int, fn func(*backend.Event) bool) error {
 	return nil
 }
 
@@ -172,8 +172,8 @@ func (a *TxnSnapshotAdapter) QueryDeleteCandidates(ctx context.Context, startKey
 }
 
 // ForEachDeleteCandidate delegates to the underlying transaction.
-func (a *TxnSnapshotAdapter) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
-	return a.txn.ForEachDeleteCandidate(ctx, startKey, endKey, needPrevKv, fn)
+func (a *TxnSnapshotAdapter) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
+	return a.txn.ForEachDeleteCandidate(ctx, startKey, endKey, needPrevKv, limit, fn)
 }
 
 // eventPool is a pool of mvccpb.Event objects to reduce allocations
@@ -615,11 +615,11 @@ func (s *Snapshot) GetEventByID(ctx context.Context, eventID int64) (*backend.Ev
 // Stage 1: Iterator reads event keys and batches them
 // Stage 2: Parallel fetchers check cache and BatchGet from backend
 // Stage 3: Processor reorders results and invokes callback
-func (s *Snapshot) Revisions(ctx context.Context, minRevision, maxRevision int64, fn func(key []byte, entry PackedRevisionEntry) (bool, error)) error {
+func (s *Snapshot) Revisions(ctx context.Context, minRevision, maxRevision int64, limit int, fn func(key []byte, entry PackedRevisionEntry) (bool, error)) error {
 	// Use streaming to avoid loading all events into memory at once.
 	// This is critical for large revision ranges (e.g., compaction).
 	var iterErr error
-	err := s.snapshot.ForEachEventInRevisionRange(ctx, minRevision, maxRevision, func(event *backend.Event) bool {
+	err := s.snapshot.ForEachEventInRevisionRange(ctx, minRevision, maxRevision, limit, func(event *backend.Event) bool {
 		packed, releasePacked := snapshotEventToPackedEntryPooled(event)
 		cont, err := fn(event.Key, packed)
 		releasePacked()

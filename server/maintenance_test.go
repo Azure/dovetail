@@ -94,7 +94,7 @@ func (m *mockSnapshotExporter) GetCompactedRevision(ctx context.Context) (int64,
 	return m.compactedRev, nil
 }
 
-func (m *mockSnapshotExporter) ForEachEventInRevisionRange(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+func (m *mockSnapshotExporter) ForEachEventInRevisionRange(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 	for _, evt := range m.events {
 		if evt.Revision >= minRev && evt.Revision <= maxRev {
 			if !fn(evt) {
@@ -200,7 +200,7 @@ func (m *mockSnapshotExporter) QueryDeleteCandidates(ctx context.Context, startK
 	return nil, false, nil
 }
 
-func (m *mockSnapshotExporter) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
+func (m *mockSnapshotExporter) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
 	return 0, nil
 }
 

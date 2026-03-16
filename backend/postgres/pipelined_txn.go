@@ -688,8 +688,9 @@ func (t *PipelinedTxn) QueryDeleteCandidates(ctx context.Context, startKey, endK
 // ForEachDeleteCandidate streams delete candidates via callback to avoid loading all into memory.
 // This is more memory-efficient than QueryDeleteCandidates for large result sets.
 // The callback returns false to stop iteration early.
+// If limit > 0, the SQL query includes a LIMIT clause to bound the result set.
 // Returns count of candidates processed.
-func (t *PipelinedTxn) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
+func (t *PipelinedTxn) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
 	var query string
 	var args []interface{}
 
@@ -718,6 +719,10 @@ func (t *PipelinedTxn) ForEachDeleteCandidate(ctx context.Context, startKey, end
 			ORDER BY l.key
 		`
 		args = []interface{}{startKey, endKey}
+	}
+
+	if limit > 0 {
+		query += fmt.Sprintf(" LIMIT %d", limit)
 	}
 
 	rows, err := t.conn.Query(ctx, query, args...)

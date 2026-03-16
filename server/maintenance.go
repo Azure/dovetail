@@ -144,7 +144,7 @@ func (s *maintenanceHandler) Snapshot(req *etcdserverpb.SnapshotRequest, stream 
 	var eventCount int64
 	var writeErr error
 
-	err = snap.ForEachEventInRevisionRange(ctx, minRev, maxRev, func(event *backend.Event) bool {
+	err = snap.ForEachEventInRevisionRange(ctx, minRev, maxRev, 0, func(event *backend.Event) bool { // 0 = unlimited; export streams the full revision range
 		// Convert backend.Event to mvccpb.KeyValue
 		kv := eventToKeyValue(event)
 		isTombstone := event.EventType == backend.EventTypeDelete
