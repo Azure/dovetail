@@ -146,6 +146,13 @@ const (
 // sets across multiple poll cycles. Pass 0 to ScanWatchIndex for unlimited.
 const DefaultWatchIndexScanLimit = 500
 
+// DefaultEventScanLimit is the default maximum number of events returned per
+// ForEachEventInRevisionRange call. This bounds the SQL result set so that
+// pgx does not have to drain unconsumed rows on early exit — the primary fix
+// for goroutines getting stuck in rows.Close() during historical replay.
+// Pass 0 for unlimited.
+const DefaultEventScanLimit = 500
+
 // WatchIndexEntry represents a single entry in the watch index table.
 // It contains denormalized event data for efficient watch delivery without joins.
 type WatchIndexEntry struct {
@@ -356,8 +363,9 @@ type Txn interface {
 
 	// ForEachDeleteCandidate streams delete candidates via callback to avoid loading all into memory.
 	// The callback returns false to stop iteration early.
+	// If limit > 0, at most limit candidates are returned from the database. Pass 0 for unlimited.
 	// Returns count of candidates processed.
-	ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, fn func(c *DeleteCandidate) bool) (int64, error)
+	ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *DeleteCandidate) bool) (int64, error)
 
 	// ============================================================
 	// Watch Index Operations
@@ -484,8 +492,9 @@ type Snapshot interface {
 	// ForEachEventInRevisionRange iterates over events in a revision range without buffering in memory.
 	// The callback receives each event one at a time. Return false from the callback to stop iteration.
 	// This is more memory-efficient than GetEventsByRevisionRange for large ranges.
+	// If limit > 0, at most limit events are returned from the database. Pass 0 for unlimited.
 	// Returns nil if events aren't supported.
-	ForEachEventInRevisionRange(ctx context.Context, minRevision, maxRevision int64, fn func(*Event) bool) error
+	ForEachEventInRevisionRange(ctx context.Context, minRevision, maxRevision int64, limit int, fn func(*Event) bool) error
 
 	// GetLatestEventID returns the event_id for a key from the latest table.
 	// Returns (event_id, found, error). Returns (0, false, nil) if events aren't supported.
@@ -600,8 +609,9 @@ type Snapshot interface {
 
 	// ForEachDeleteCandidate streams delete candidates via callback to avoid loading all into memory.
 	// The callback returns false to stop iteration early.
+	// If limit > 0, at most limit candidates are returned from the database. Pass 0 for unlimited.
 	// Returns count of candidates processed.
-	ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, fn func(c *DeleteCandidate) bool) (int64, error)
+	ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *DeleteCandidate) bool) (int64, error)
 
 	// Close releases resources associated with the snapshot.
 	//

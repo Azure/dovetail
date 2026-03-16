@@ -70,6 +70,13 @@ const (
 	// Matches DefaultWatchIndexScanLimit used by the live pollEvents path.
 	historicalEventsScanLimit = 500
 
+	// historicalEventsPageTimeout is the per-page context timeout for the SQL query
+	// during historical event replay. This is a defense-in-depth safety net: if
+	// the database is slow (lock contention, network partition), the goroutine
+	// will unblock within this duration rather than waiting indefinitely. If
+	// triggered, pgx will destroy the connection (acceptable for an exceptional path).
+	historicalEventsPageTimeout = 30 * time.Second
+
 	// pollEventsSnapshotTimeout is the context timeout when acquiring a snapshot
 	// during the broadcaster's periodic poll for new events.
 	pollEventsSnapshotTimeout = 1 * time.Second
@@ -1298,7 +1305,18 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 			var scannedCount int
 			var lastScannedRev, lastScannedEID int64
 
-			snap.Revisions(ctx, pageFrom, safeRev, func(key []byte, entry PackedRevisionEntry) (bool, error) {
+			// Use a generous SQL LIMIT (2× the scan budget) to prevent pgx from
+			// having to drain a potentially huge unconsumed result set on early
+			// exit. The 2× factor accounts for cursor dedup skipping rows at
+			// page boundaries without incrementing scannedCount.
+			pageLimit := historicalEventsScanLimit * 2
+
+			// Per-page context timeout as defense-in-depth: ensures the goroutine
+			// unblocks even under pathological database conditions (lock contention,
+			// network partition). If triggered, pgx will destroy the connection
+			// (acceptable — this is an exceptional path).
+			pageCtx, pageCancel := context.WithTimeout(ctx, historicalEventsPageTimeout)
+			snap.Revisions(pageCtx, pageFrom, safeRev, pageLimit, func(key []byte, entry PackedRevisionEntry) (bool, error) {
 				// Skip events at the cursor revision that we already scanned
 				// in the previous page (resume mid-revision).
 				if cursorEventID > 0 && entry.ModRevision() == pageFrom && entry.EventID() <= cursorEventID {
@@ -1373,6 +1391,7 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 				}
 				return true, nil
 			})
+			pageCancel()
 			snap.Close()
 
 			// Sort page events by revision, then by eventID for deterministic ordering.

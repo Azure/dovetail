@@ -93,7 +93,7 @@ type mockBackendSnapshot struct {
 	scanWatchIndexAllFn   func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error)
 	getEventByIDFn        func(ctx context.Context, eventID int64) (*backend.Event, error)
 	batchGetEventsByIDsFn func(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error)
-	forEachEventFn        func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error
+	forEachEventFn        func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error
 	closeFn               func() error
 }
 
@@ -113,9 +113,9 @@ func (m *mockBackendSnapshot) GetEventsByRevisionRange(ctx context.Context, minR
 	return nil, nil
 }
 
-func (m *mockBackendSnapshot) ForEachEventInRevisionRange(ctx context.Context, minRevision, maxRevision int64, fn func(*backend.Event) bool) error {
+func (m *mockBackendSnapshot) ForEachEventInRevisionRange(ctx context.Context, minRevision, maxRevision int64, limit int, fn func(*backend.Event) bool) error {
 	if m.forEachEventFn != nil {
-		return m.forEachEventFn(ctx, minRevision, maxRevision, fn)
+		return m.forEachEventFn(ctx, minRevision, maxRevision, limit, fn)
 	}
 	return nil
 }
@@ -228,7 +228,7 @@ func (m *mockBackendSnapshot) QueryDeleteCandidates(ctx context.Context, startKe
 	return nil, false, nil
 }
 
-func (m *mockBackendSnapshot) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
+func (m *mockBackendSnapshot) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
 	return 0, nil
 }
 
@@ -1339,7 +1339,7 @@ func TestSendHistoricalEvents(t *testing.T) {
 	var eventCount int
 
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			// Return some test events
 			events := []*backend.Event{
 				{EventID: 1, Revision: 10, Key: []byte("key1"), Value: []byte("val1"), EventType: backend.EventTypePut, CreateRevision: 10, ModRevision: 10, Version: 1},
@@ -1406,7 +1406,7 @@ func TestSendHistoricalEvents_NoEvents(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			return nil // No events
 		},
 	}
@@ -1450,7 +1450,7 @@ func TestSendHistoricalEvents_ChannelFull(t *testing.T) {
 	// when the channel is temporarily full, and succeeds once the consumer drains it.
 	eventCount := 20
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			for i := 1; i <= eventCount; i++ {
 				e := &backend.Event{
 					EventID:        int64(i),
@@ -1523,7 +1523,7 @@ func TestSendHistoricalEvents_ContextCancelled(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			// Return many events, but context will be cancelled
 			for i := 1; i <= 100; i++ {
 				e := &backend.Event{
@@ -2278,7 +2278,7 @@ func TestSendHistoricalEvents_WithPrevKv(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			// Return event with PrevKv fields populated
 			e := &backend.Event{
 				EventID:              1,
@@ -2343,7 +2343,7 @@ func TestSendHistoricalEvents_PrevKvDisabled(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			e := &backend.Event{
 				EventID:              1,
 				Revision:             10,
@@ -2779,7 +2779,7 @@ func TestSendHistoricalEvents_DeleteEventPrevKv(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			// Return DELETE event with value (for PrevKv fallback)
 			e := &backend.Event{
 				EventID:        1,
@@ -2843,7 +2843,7 @@ func TestSendHistoricalEvents_FilteredEvents(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			events := []*backend.Event{
 				{EventID: 1, Revision: 10, Key: []byte("key1"), Value: []byte("val1"), EventType: backend.EventTypePut, CreateRevision: 10, ModRevision: 10, Version: 1},
 				{EventID: 2, Revision: 15, Key: []byte("other"), Value: []byte("val2"), EventType: backend.EventTypePut, CreateRevision: 15, ModRevision: 15, Version: 1}, // Different key
@@ -2946,7 +2946,7 @@ func TestWatcherLoop_HistoricalThenLive(t *testing.T) {
 
 	eventsSent := 0
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			e := &backend.Event{
 				EventID:        1,
 				Revision:       5,
@@ -3185,7 +3185,7 @@ func TestWatcherLoop_PollEventsError(t *testing.T) {
 
 	callCount := int32(0)
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			return nil
 		},
 		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
@@ -3235,7 +3235,7 @@ func TestSendHistoricalEvents_WatcherContextCancelled(t *testing.T) {
 	t.Parallel()
 
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			// Return many events to give time for context check
 			for i := 1; i <= 100; i++ {
 				e := &backend.Event{
@@ -3500,7 +3500,7 @@ func TestSendHistoricalEvents_EventsSort(t *testing.T) {
 
 	// Test that events are sorted by revision then by eventID
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			// Return events out of order
 			events := []*backend.Event{
 				{EventID: 3, Revision: 20, Key: []byte("key3"), Value: []byte("v3"), EventType: backend.EventTypePut, CreateRevision: 20, ModRevision: 20, Version: 1},
@@ -3706,7 +3706,7 @@ func TestSendHistoricalEvents_ReplayDeliveryTimeout(t *testing.T) {
 	// Verify that a watcher whose consumer is completely stalled is
 	// eventually unregistered after the replay delivery timeout expires.
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			// Return enough events to overflow a tiny buffer.
 			for i := 1; i <= 10; i++ {
 				e := &backend.Event{
@@ -3790,7 +3790,7 @@ func TestSendHistoricalEvents_BlockingDeliverySucceeds(t *testing.T) {
 	// temporarily full and eventually succeeds once the consumer catches up.
 	const totalEvents = 50
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			for i := 1; i <= totalEvents; i++ {
 				e := &backend.Event{
 					EventID:        int64(i),
@@ -3887,7 +3887,7 @@ func TestReplayHistoricalEvents_ConcurrencyLimit(t *testing.T) {
 	released := make(chan struct{})
 
 	mockBackend := &mockBackendSnapshot{
-		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, fn func(*backend.Event) bool) error {
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			cur := atomic.AddInt64(&active, 1)
 			// Track peak concurrency
 			mu.Lock()

@@ -485,14 +485,16 @@ func (s *Snapshot) GetEventsByRevisionRange(ctx context.Context, startRevision, 
 // The callback receives each event one at a time. Return false from the callback to stop iteration.
 // This is more memory-efficient than GetEventsByRevisionRange for large ranges.
 // The query includes a LEFT JOIN to include previous event data for PrevKv support.
-func (s *Snapshot) ForEachEventInRevisionRange(ctx context.Context, minRevision, maxRevision int64, fn func(*Event) bool) error {
+// If limit > 0, the SQL query includes a LIMIT clause to bound the result set,
+// preventing pgx from having to drain unconsumed rows on early exit.
+func (s *Snapshot) ForEachEventInRevisionRange(ctx context.Context, minRevision, maxRevision int64, limit int, fn func(*Event) bool) error {
 	if s.closed {
 		return fmt.Errorf("snapshot is closed")
 	}
 
 	// Use a LEFT JOIN to include previous event data, avoiding the need for
 	// separate GetEventByID calls which would fail with "conn busy" during streaming.
-	rows, err := s.tx.Query(ctx, `
+	query := `
 		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
 		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0),
 		       p.value, COALESCE(p.create_revision, 0), COALESCE(p.mod_revision, 0), COALESCE(p.version, 0), COALESCE(p.lease_id, 0)
@@ -500,7 +502,12 @@ func (s *Snapshot) ForEachEventInRevisionRange(ctx context.Context, minRevision,
 		LEFT JOIN kv_events p ON e.prev_event_id = p.event_id
 		WHERE e.revision >= $1 AND e.revision <= $2
 		ORDER BY e.revision, e.event_id
-	`, minRevision, maxRevision)
+	`
+	if limit > 0 {
+		query += fmt.Sprintf(" LIMIT %d", limit)
+	}
+
+	rows, err := s.tx.Query(ctx, query, minRevision, maxRevision)
 	if err != nil {
 		return fmt.Errorf("failed to query events: %w", err)
 	}
@@ -516,7 +523,7 @@ func (s *Snapshot) ForEachEventInRevisionRange(ctx context.Context, minRevision,
 		}
 		if !fn(event) {
 			returnPooledEvent(event)
-			return nil // Stop iteration
+			break // Stop iteration — fall through to rows.Err() check
 		}
 		returnPooledEvent(event)
 	}
@@ -1376,8 +1383,9 @@ func (s *Snapshot) QueryDeleteCandidates(ctx context.Context, startKey, endKey [
 // ForEachDeleteCandidate streams delete candidates via callback to avoid loading all into memory.
 // This is more memory-efficient than QueryDeleteCandidates for large result sets.
 // The callback returns false to stop iteration early.
+// If limit > 0, the SQL query includes a LIMIT clause to bound the result set.
 // Returns count of candidates processed.
-func (s *Snapshot) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
+func (s *Snapshot) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
 	if s.closed {
 		return 0, fmt.Errorf("snapshot is closed")
 	}
@@ -1410,6 +1418,10 @@ func (s *Snapshot) ForEachDeleteCandidate(ctx context.Context, startKey, endKey 
 			ORDER BY l.key
 		`
 		args = []interface{}{startKey, endKey}
+	}
+
+	if limit > 0 {
+		query += fmt.Sprintf(" LIMIT %d", limit)
 	}
 
 	rows, err := s.tx.Query(ctx, query, args...)

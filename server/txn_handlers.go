@@ -507,7 +507,7 @@ func (s *Server) executeDeleteRangeInTxn(ctx context.Context, txn *Transaction, 
 	var setEventErr error // Capture errors from callback
 	var deleted int64     // Track number of deletions for limit enforcement
 
-	count, err := txn.ForEachDeleteCandidate(ctx, request.Key, request.RangeEnd, request.PrevKv,
+	count, err := txn.ForEachDeleteCandidate(ctx, request.Key, request.RangeEnd, request.PrevKv, s.opts.MaxDeleteRange,
 		func(c *backend.DeleteCandidate) bool {
 			// Enforce max delete range limit
 			if s.opts.MaxDeleteRange > 0 && deleted >= s.opts.MaxDeleteRange {
