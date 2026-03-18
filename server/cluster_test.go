@@ -27,6 +27,9 @@ func (m *mockStorer) MaxCommittedRevision() int64                   { return m.m
 func (m *mockStorer) SafeRevision() int64                           { return m.safeRevision }
 func (m *mockStorer) Begin(_ context.Context) (*Transaction, error) { return nil, nil }
 func (m *mockStorer) Snapshot(_ context.Context) (*Snapshot, error) { return nil, nil }
+func (m *mockStorer) LivePollSnapshot(_ context.Context) (*Snapshot, error) {
+	return nil, nil
+}
 func (m *mockStorer) GetBackendSnapshot(_ context.Context) (backend.Snapshot, error) {
 	return nil, nil
 }
@@ -40,6 +43,9 @@ func (m *mockStorer) UnregisterRangeWatch(_, _ []byte)               {}
 func (m *mockStorer) WatchRegistryStats() WatchStats                 { return WatchStats{} }
 func (m *mockStorer) WatchRegistryPatternStats() []WatchPatternInfo  { return nil }
 func (m *mockStorer) DatabaseSize(_ context.Context) (int64, error)  { return 0, nil }
+func (m *mockStorer) MatchWatchPatternKeys(_ []string) map[string]struct{} {
+	return nil
+}
 
 func TestClusterHandler_MemberList(t *testing.T) {
 	t.Parallel()

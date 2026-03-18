@@ -191,9 +191,10 @@ func (c *AdminCollector) collectCommandQueueMetrics() {
 
 // PoolSnapshot is the JSON-serializable connection pool metrics.
 type PoolSnapshot struct {
-	Timestamp time.Time     `json:"ts"`
-	Write     PoolStatEntry `json:"write"`
-	Read      PoolStatEntry `json:"read"`
+	Timestamp time.Time      `json:"ts"`
+	Write     PoolStatEntry  `json:"write"`
+	Read      PoolStatEntry  `json:"read"`
+	LivePoll  *PoolStatEntry `json:"live_poll,omitempty"`
 }
 
 // PoolStatEntry represents a single connection pool's statistics.
@@ -232,6 +233,11 @@ func (c *AdminCollector) collectPoolStats() {
 		Timestamp: time.Now(),
 		Write:     poolStatToEntry(writeStats),
 		Read:      poolStatToEntry(readStats),
+	}
+
+	if lpStats := pgBackend.LivePollPoolStats(); lpStats != nil {
+		entry := poolStatToEntry(lpStats)
+		snap.LivePoll = &entry
 	}
 
 	data, err := json.Marshal(snap)

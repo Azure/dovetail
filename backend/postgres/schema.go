@@ -34,8 +34,8 @@ const (
 	expectedTableCount = 11
 
 	// expectedIndexCount is the number of indexes createSchema creates.
-	// Update this whenever a new CREATE INDEX is added to createSchema.
-	expectedIndexCount = 13
+	// IMPORTANT: update this when adding or removing indexes.
+	expectedIndexCount = 14
 
 	// expectedSequenceCount is the number of sequences createSchema creates.
 	// Update this whenever a new CREATE SEQUENCE is added to createSchema.
@@ -79,6 +79,7 @@ func schemaIsComplete(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 			 WHERE schemaname = 'public'
 			   AND indexname IN (
 			     'kv_events_revision_idx','kv_events_key_idx','kv_events_event_id_idx',
+			     'kv_events_key_revision_idx',
 			     'kv_latest_event_id_idx','kv_latest_create_revision_idx',
 			     'kv_latest_mod_revision_idx','kv_latest_version_idx',
 			     'kv_latest_prev_event_id_idx',
@@ -194,6 +195,16 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to create kv_events_key_idx: %w", err)
+	}
+
+	// Create composite key+revision index for efficient key-filtered revision range scans.
+	// Used by ForEachEventInRevisionRangeFiltered during historical replay to avoid scanning
+	// all events in a revision range when only events for a specific key/prefix are needed.
+	_, err = pool.Exec(ddlCtx, `
+		CREATE INDEX IF NOT EXISTS kv_events_key_revision_idx ON kv_events (key, revision)
+	`)
+	if err != nil {
+		return fmt.Errorf("failed to create kv_events_key_revision_idx: %w", err)
 	}
 
 	// Create event_id index for efficient joins from kv_latest.

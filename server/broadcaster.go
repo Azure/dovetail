@@ -17,10 +17,6 @@ import (
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 )
 
-// defaultMaxLivePollConcurrency limits how many per-watcher poll goroutines may
-// concurrently hold a read-pool connection for live event scanning.
-const defaultMaxLivePollConcurrency = 10
-
 const (
 	// watcherEventChannelBufferSize is the capacity of each watcher's event channel.
 	// With LIMIT-based pagination (default 500 entries per poll), a smaller buffer
@@ -62,13 +58,12 @@ const (
 	// executors for CPU time.
 	defaultMaxReplayConcurrency = 4
 
-	// historicalEventsScanLimit is the maximum number of events scanned per page
-	// during historical replay. After scanning this many events, the snapshot is
-	// closed (releasing the read-pool connection) and matching events are delivered
-	// before the next page is fetched. This bounds per-connection hold time and
-	// peak memory, and allows other read-pool consumers to interleave.
-	// Matches DefaultWatchIndexScanLimit used by the live pollEvents path.
-	historicalEventsScanLimit = 500
+	// defaultMaxPollConcurrency limits how many live-poll goroutines may
+	// concurrently run pollEvents. Even with targeted notifications, a burst
+	// of writes to a heavily-watched prefix (e.g., /registry/pods/) can wake
+	// many watchers simultaneously. This semaphore prevents them from
+	// stampeding the live-poll connection pool.
+	defaultMaxPollConcurrency = 16
 
 	// historicalEventsPageTimeout is the per-page context timeout for the SQL query
 	// during historical event replay. This is a defense-in-depth safety net: if
@@ -213,6 +208,18 @@ type Broadcaster interface {
 	// The slice is freshly allocated on each call and is safe to retain.
 	// Implementors must be thread-safe.
 	WatcherHealthStats() []WatcherHealthSnap
+
+	// NotifyKeys wakes only the watchers whose key patterns match at least one
+	// of the given pattern keys. matchedPatternKeys uses the same format as
+	// WatchRegistry.Match() PatternKey values (exact key string,
+	// "prefix:<prefix>", or "range:<encoded>"). If matchedPatternKeys is nil
+	// or empty, no watchers are woken.
+	//
+	// This is the targeted counterpart to Notify(), which wakes all watchers
+	// unconditionally. Use NotifyKeys on the local write path where the
+	// written keys are known; use Notify() for remote watermark advances
+	// where key information is unavailable.
+	NotifyKeys(matchedPatternKeys map[string]struct{})
 }
 
 // WatcherHealthSnap is a point-in-time health snapshot for a single watcher.
@@ -405,6 +412,12 @@ type WatcherInfo struct {
 	// watcher (e.g. "192.0.2.1:54321"). Set once by the gRPC layer immediately
 	// after RegisterWithFilter returns; immutable after that.
 	clientAddr string
+
+	// patternKey is the WatchRegistry-compatible pattern key string for this watcher.
+	// Used by NotifyKeys to match against patterns returned by WatchRegistry.Match().
+	// Computed once at creation from key/rangeEnd; immutable after that.
+	// Format: exact key string, "prefix:<prefix>", or "range:<encoded>".
+	patternKey string
 }
 
 // NewWatcherInfo creates a new watcher with the specified configuration.
@@ -443,7 +456,36 @@ func NewWatcherInfo(watchID, startRev int64, key []byte, rangeEnd []byte, prevKv
 		lastDeliveredSequence: 0,            // Zero means "start of revision", sequence is Snowflake ID
 		notifyCh:              make(chan struct{}, 1),
 		createdAtNano:         time.Now().UnixNano(),
+		patternKey:            computePatternKey(key, rangeEnd),
 	}
+}
+
+// computePatternKey produces the WatchRegistry-compatible pattern key string
+// for a given watcher key/rangeEnd pair. The returned string matches the
+// PatternKey values returned by WatchRegistry.Match(), enabling O(1) set
+// membership checks in NotifyKeys.
+//
+// Format:
+//   - Exact watch (rangeEnd empty): string(key)
+//   - Prefix watch (rangeEnd = key with last byte + 1): "prefix:" + string(key)
+//   - Range watch (all other rangeEnd values): "range:" + string(encodeRangePattern(key, rangeEnd))
+func computePatternKey(key, rangeEnd []byte) string {
+	if len(rangeEnd) == 0 {
+		return string(key)
+	}
+
+	// Check if this is a prefix watch (rangeEnd = key + 1 in last byte)
+	isPrefix := len(key) > 0 &&
+		len(rangeEnd) == len(key) &&
+		bytes.Equal(rangeEnd[:len(rangeEnd)-1], key[:len(key)-1]) &&
+		rangeEnd[len(rangeEnd)-1] == key[len(key)-1]+1
+
+	if isPrefix {
+		return "prefix:" + string(key)
+	}
+
+	// Range watch
+	return "range:" + string(encodeRangePattern(key, rangeEnd))
 }
 
 // LastDeliveredRevision returns the highest revision delivered to this watcher.
@@ -456,7 +498,7 @@ func (w *WatcherInfo) LastDeliveredRevision() int64 {
 // this watcher. Both values are returned under the same lock to ensure consistency.
 func (w *WatcherInfo) LastDeliveredCursor() (int64, int64) {
 	w.seqMu.Lock()
-	rev := w.lastDeliveredRevision
+	rev := atomic.LoadInt64(&w.lastDeliveredRevision)
 	seq := w.lastDeliveredSequence
 	w.seqMu.Unlock()
 	return rev, seq
@@ -496,11 +538,16 @@ func (w *WatcherInfo) SetClientAddr(addr string) {
 // SetLastDeliveredCursor updates both the revision and sequence cursor.
 // The cursor only advances: if the new (rev, seq) pair is not strictly greater
 // than the current pair, the call is a no-op.
+//
+// Uses atomic.StoreInt64 for lastDeliveredRevision to ensure happens-before
+// with lock-free readers via LastDeliveredRevision() which uses atomic.LoadInt64.
+// The seqMu protects the (revision, sequence) pair for LastDeliveredCursor().
 func (w *WatcherInfo) SetLastDeliveredCursor(rev, seq int64) {
 	w.seqMu.Lock()
 	defer w.seqMu.Unlock()
-	if rev > w.lastDeliveredRevision || (rev == w.lastDeliveredRevision && seq > w.lastDeliveredSequence) {
-		w.lastDeliveredRevision = rev
+	curRev := atomic.LoadInt64(&w.lastDeliveredRevision)
+	if rev > curRev || (rev == curRev && seq > w.lastDeliveredSequence) {
+		atomic.StoreInt64(&w.lastDeliveredRevision, rev)
 		w.lastDeliveredSequence = seq
 	}
 }
@@ -659,11 +706,6 @@ type DefaultBroadcaster struct {
 	// Used during shutdown to wait for clean exit.
 	wg sync.WaitGroup
 
-	// livePollSem limits the number of per-watcher poll goroutines that may
-	// concurrently hold a read-pool connection for live event scanning.
-	// Capacity defaults to defaultMaxLivePollConcurrency (10).
-	livePollSem chan struct{}
-
 	// progressInterval is the interval between periodic progress notifications.
 	// Defaults to progressNotificationInterval (5s).
 	progressInterval time.Duration
@@ -691,6 +733,26 @@ type DefaultBroadcaster struct {
 	// Capacity defaults to defaultMaxReplayConcurrency (10).
 	replaySem chan struct{}
 
+	// pollSem limits the number of concurrent pollEvents goroutines that may
+	// acquire a live-poll connection. This is a belt-and-suspenders measure:
+	// targeted NotifyKeys reduces the number of woken watchers, and pollSem
+	// caps the concurrency of those that do wake up.
+	// Capacity defaults to defaultMaxPollConcurrency (16).
+	pollSem chan struct{}
+
+	// lastNotifiedRev is the SafeRevision at the time of the most recent
+	// NotifyKeys call. watermarkSubscriber checks this to skip redundant
+	// broadcast Notify() calls for local writes that were already handled
+	// by targeted notification. Accessed atomically.
+	lastNotifiedRev atomic.Int64
+
+	// watchIndexScanLimit is the maximum number of entries returned per
+	// ScanWatchIndex call during live polling, and the maximum number of
+	// events scanned per page during historical replay. This limits memory
+	// usage by paginating large result sets across multiple poll/replay cycles.
+	// Defaults to backend.DefaultWatchIndexScanLimit (5000).
+	watchIndexScanLimit int
+
 	// ctx is the broadcaster's main context
 	ctx context.Context
 
@@ -711,13 +773,14 @@ func NewBroadcaster(store Storer) Broadcaster {
 	b := &DefaultBroadcaster{
 		store:                           store,
 		watchers:                        make(map[int64]*WatcherInfo),
-		livePollSem:                     make(chan struct{}, defaultMaxLivePollConcurrency),
 		progressInterval:                progressNotificationInterval,
 		watcherEventBufSize:             watcherEventChannelBufferSize,
 		watcherPollDuration:             watcherPollInterval,
 		historicalEventsTimeoutDuration: historicalEventsTimeout,
 		replayDeliveryTimeoutDuration:   replayDeliveryTimeout,
 		replaySem:                       make(chan struct{}, defaultMaxReplayConcurrency),
+		pollSem:                         make(chan struct{}, defaultMaxPollConcurrency),
+		watchIndexScanLimit:             backend.DefaultWatchIndexScanLimit,
 	}
 	return b
 }
@@ -756,6 +819,8 @@ func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rang
 
 	b.watchers[b.watchID] = watcherInfo
 
+	safeRev := b.store.SafeRevision()
+
 	// If startRev > 0, start a replay goroutine for historical events.
 	// The watcher is marked as replaying; after replay completes the defer in
 	// replayHistoricalEvents spawns a watcherLoop for live polling.
@@ -767,6 +832,29 @@ func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rang
 		// No historical replay needed — start live polling immediately.
 		b.wg.Add(1)
 		go b.watcherLoop(b.ctx, watcherInfo)
+	}
+
+	logger.Info("Watcher registered",
+		"watchID", b.watchID,
+		"startRev", startRev,
+		"key", string(key),
+		"rangeEnd", string(rangeEnd),
+		"prevKv", prevKv,
+		"progressNotify", progressNotify,
+		"filters", len(filters),
+		"safeRevision", safeRev,
+		"maxCommittedRevision", b.store.Revision(),
+		"needsReplay", startRev > 0,
+	)
+
+	if startRev > 0 && startRev < safeRev {
+		logger.Warn("Watcher registered with startRev behind safeRevision",
+			"watchID", b.watchID,
+			"startRev", startRev,
+			"safeRevision", safeRev,
+			"revisionGap", safeRev-startRev,
+			"key", string(key),
+		)
 	}
 
 	return b.watchID
@@ -908,6 +996,12 @@ func (b *DefaultBroadcaster) Unregister(id int64) {
 // via ScanWatchIndex. A slow watcher blocks only its own goroutine, leaving all
 // other watchers unaffected.
 //
+// Before calling pollEvents, the loop acquires the pollSem semaphore to cap the
+// number of concurrent polls across all watchers. This is a belt-and-suspenders
+// measure on top of targeted NotifyKeys: even if many watchers are woken for a
+// heavily-watched prefix, only defaultMaxPollConcurrency of them hit the
+// live-poll connection pool simultaneously.
+//
 // Shutdown paths:
 //   - ctx.Done(): broadcaster is shutting down
 //   - w.ctx.Done(): watcher was unregistered
@@ -937,26 +1031,56 @@ func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 			// Fallback poll to ensure eventual delivery.
 		}
 
-		if err := b.pollEvents(ctx, w); err != nil {
-			if ctx.Err() != nil || w.ctx.Err() != nil {
+		// Poll in a tight loop while there are more entries to fetch.
+		// This avoids the 100ms ticker delay between batches when the
+		// watcher is catching up through a large backlog.
+		for {
+			// Acquire poll semaphore to limit concurrent DB access.
+			select {
+			case b.pollSem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			case <-w.ctx.Done():
 				return
 			}
-			logger.Warn("Watcher poll error",
-				"watchID", w.WatchID(),
-				"error", err)
+
+			hasMore, err := b.pollEvents(ctx, w)
+			<-b.pollSem // Release semaphore after poll completes.
+
+			if err != nil {
+				if ctx.Err() != nil || w.ctx.Err() != nil {
+					return
+				}
+				logger.Warn("Watcher poll error",
+					"watchID", w.WatchID(),
+					"error", err)
+				break
+			}
+			if !hasMore {
+				break
+			}
+			// Check for cancellation between re-polls.
+			select {
+			case <-ctx.Done():
+				return
+			case <-w.ctx.Done():
+				return
+			default:
+			}
 		}
 	}
 }
 
 // pollEvents polls kv_watch_index for new events for a single watcher and
-// delivers them to the watcher's channel. The livePollSem semaphore limits the
-// number of goroutines that concurrently hold a read-pool connection.
+// delivers them to the watcher's channel. Concurrency is bounded by the
+// dedicated live-poll connection pool's MaxConns.
 //
 // Events are fetched in pages of defaultWatchIndexScanLimit entries using a
 // compound (revision, sequence) cursor so that a single poll cycle never loads
 // more than limit entries into memory. If fewer than limit entries match, the
-// entire available range has been consumed. Otherwise the next poll cycle
-// resumes from the cursor left by SetLastDeliveredCursor.
+// entire available range has been consumed and hasMore is false. If the scan
+// limit was reached, hasMore is true so the caller can immediately re-poll
+// without waiting for the next ticker/notification.
 //
 // The function uses a two-phase approach: first it collects entry pointers from
 // the iterator (no deep copies — the iterator allocates fresh entries per call),
@@ -968,7 +1092,7 @@ func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 //
 // Delivery blocks indefinitely until the watcher's channel drains or a context
 // is cancelled — it never kills the watcher for being slow.
-func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) error {
+func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) (hasMore bool, err error) {
 	safeRev := b.store.SafeRevision()
 	lastRev, lastSeq := w.LastDeliveredCursor()
 
@@ -980,25 +1104,17 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) err
 	}
 
 	if safeRev <= lastRev {
-		return nil // nothing new
+		return false, nil // nothing new
 	}
 
-	// Acquire live poll semaphore to limit concurrent read-pool usage.
-	select {
-	case b.livePollSem <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-w.ctx.Done():
-		return w.ctx.Err()
-	}
-
-	// Get a snapshot with timeout to avoid blocking indefinitely.
+	// Get a snapshot from the dedicated live-poll pool (falls back to the
+	// shared read pool when no dedicated pool is configured). The pool's
+	// MaxConns acts as the concurrency limiter, replacing the old semaphore.
 	snapCtx, cancel := context.WithTimeout(ctx, pollEventsSnapshotTimeout)
-	snap, err := b.store.Snapshot(snapCtx)
+	snap, err := b.store.LivePollSnapshot(snapCtx)
 	cancel()
 	if err != nil {
-		<-b.livePollSem
-		return err
+		return false, err
 	}
 
 	// Determine pattern type and key for the watch index query.
@@ -1019,11 +1135,10 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) err
 
 	// Query watch index with LIMIT to bound memory usage.
 	iter, err := snap.snapshot.ScanWatchIndex(ctx, backendPatternType, patternKeyBytes,
-		minRevision, safeRev, minSequence, backend.DefaultWatchIndexScanLimit)
+		minRevision, safeRev, minSequence, b.watchIndexScanLimit)
 	if err != nil {
 		snap.Close()
-		<-b.livePollSem
-		return fmt.Errorf("failed to scan watch index: %w", err)
+		return false, fmt.Errorf("failed to scan watch index: %w", err)
 	}
 
 	// Phase 1: Collect entry pointers from the iterator.
@@ -1038,8 +1153,7 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) err
 		if err := iter.Next(); err != nil {
 			iter.Close()
 			snap.Close()
-			<-b.livePollSem
-			return fmt.Errorf("failed to iterate watch index: %w", err)
+			return false, fmt.Errorf("failed to iterate watch index: %w", err)
 		}
 		if !iter.Valid() {
 			break
@@ -1052,12 +1166,17 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) err
 	}
 	iter.Close()
 
-	// Phase 2: Build events from collected entries. The iterator is now closed
-	// so PrevKv lookups (which run SQL queries on the same snapshot transaction)
-	// are safe.
+	// Phase 2: Batch-fetch all PrevKv events in a single query, then build
+	// events from collected entries. This converts O(N) individual DB
+	// round-trips into 1-2 queries (cache check + single batch fetch for misses).
+	var prevKvMap map[int64]*backend.Event
+	if w.prevKv && len(entries) > 0 {
+		prevKvMap = b.batchFetchPrevKvEvents(ctx, snap, entries)
+	}
+
 	var events []mvccpb.Event
 	for _, entry := range entries {
-		event := b.buildEventFromWatchIndexEntry(ctx, snap, entry)
+		event := b.buildEventFromWatchIndexEntry(ctx, snap, entry, prevKvMap)
 		if event == nil {
 			continue
 		}
@@ -1071,10 +1190,30 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) err
 		events = append(events, eventToSend)
 	}
 
-	// Release snapshot and semaphore BEFORE blocking on channel delivery so a
+	// Release snapshot BEFORE blocking on channel delivery so a
 	// slow watcher does not hold a read-pool connection.
 	snap.Close()
-	<-b.livePollSem
+
+	if logger.IsDebug() {
+		logger.DebugContext(ctx, "pollEvents scan complete",
+			"watchID", w.WatchID(),
+			"safeRev", safeRev,
+			"lastRev", lastRev,
+			"lastSeq", lastSeq,
+			"minRevision", minRevision,
+			"minSequence", minSequence,
+			"entriesScanned", entriesScanned,
+			"eventsMatched", len(events),
+			"lastEntryRev", lastEntryRev,
+			"lastEntrySeq", lastEntrySeq,
+			"key", string(w.key),
+		)
+	}
+
+	// hasMore is true when we hit the scan limit, indicating more entries may
+	// be available. The caller should re-poll immediately instead of waiting
+	// for the next ticker/notification.
+	hitLimit := entriesScanned >= b.watchIndexScanLimit
 
 	if len(events) == 0 {
 		if entriesScanned == 0 {
@@ -1086,7 +1225,7 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) err
 			// cursor past the last scanned entry.
 			w.SetLastDeliveredCursor(lastEntryRev, lastEntrySeq)
 		}
-		return nil
+		return hitLimit, nil
 	}
 
 	// Deliver events to the watcher. Block indefinitely until the channel
@@ -1094,15 +1233,25 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) err
 	for i := range events {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		case <-w.ctx.Done():
-			return w.ctx.Err()
+			return false, w.ctx.Err()
 		case w.ch <- events[i]:
 			w.SetLastDeliveredCursor(events[i].Kv.ModRevision, lastEntrySeq)
 		}
 	}
 
-	return nil
+	// When !hitLimit, all entries in [lastRev+1, safeRev] were scanned.
+	// Advance the cursor to safeRev so progress notifications reflect the
+	// true verified position. Without this, high-throughput watchers (e.g.
+	// /registry/leases/ on large clusters) that always find entries per poll
+	// would have lastDeliveredRevision stuck at the last event's ModRevision,
+	// causing stale progress notifications and kube-apiserver bookmark expiry.
+	if !hitLimit {
+		w.SetLastDeliveredCursor(safeRev, 0)
+	}
+
+	return hitLimit, nil
 }
 
 // waitForSafeRevision blocks until SafeRevision() >= targetRev or a timeout/cancellation occurs.
@@ -1153,6 +1302,34 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 		// Spawn a live watcherLoop for this watcher now that replay is complete,
 		// but only if neither the broadcaster nor the watcher has been cancelled.
 		if w.ctx.Err() == nil && ctx.Err() == nil {
+			lastDelRev, lastDelSeq := w.LastDeliveredCursor()
+			logger.Info("Replay-to-live transition",
+				"watchID", w.WatchID(),
+				"lastDeliveredRev", lastDelRev,
+				"lastDeliveredSeq", lastDelSeq,
+				"safeRevision", b.store.SafeRevision(),
+				"maxCommittedRevision", b.store.Revision(),
+				"key", string(w.key),
+			)
+
+			// Inject a progress notification immediately after replay completes.
+			// kube-apiserver (v1.33+) requires a bookmark event to mark the end
+			// of the initial events stream. Without this, the cacher logs
+			// "event bookmark expired" errors on high-churn prefixes like /leases.
+			// The event is queued behind any buffered replay events, ensuring
+			// in-order delivery when stream() drains the channel.
+			if w.ProgressNotify() {
+				select {
+				case w.ch <- mvccpb.Event{Type: mvccpb.PUT, Kv: nil}:
+					logger.Info("Sent post-replay progress notification",
+						"watchID", w.WatchID(),
+						"lastDeliveredRev", lastDelRev,
+					)
+				case <-w.ctx.Done():
+				case <-ctx.Done():
+				}
+			}
+
 			b.wg.Add(1)
 			go b.watcherLoop(b.ctx, w)
 		}
@@ -1189,6 +1366,9 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 // and may lag behind the actual committed revisions. This method waits for the watermark to
 // reach startRev before scanning, so that the full historical range is available.
 func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *WatcherInfo) error {
+	replayStart := time.Now()
+	var replayEventsDelivered int64
+
 	// Fast path: if startRev is beyond the highest committed revision, there are
 	// no historical events to deliver. This handles clients reconnecting with
 	// stale cached revisions after a database reset (e.g., docker-compose down -v).
@@ -1309,14 +1489,14 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 			// having to drain a potentially huge unconsumed result set on early
 			// exit. The 2× factor accounts for cursor dedup skipping rows at
 			// page boundaries without incrementing scannedCount.
-			pageLimit := historicalEventsScanLimit * 2
+			pageLimit := b.watchIndexScanLimit * 2
 
 			// Per-page context timeout as defense-in-depth: ensures the goroutine
 			// unblocks even under pathological database conditions (lock contention,
 			// network partition). If triggered, pgx will destroy the connection
 			// (acceptable — this is an exceptional path).
 			pageCtx, pageCancel := context.WithTimeout(ctx, historicalEventsPageTimeout)
-			snap.Revisions(pageCtx, pageFrom, safeRev, pageLimit, func(key []byte, entry PackedRevisionEntry) (bool, error) {
+			snap.RevisionsFiltered(pageCtx, pageFrom, safeRev, pageLimit, w.Key(), w.RangeEnd(), func(key []byte, entry PackedRevisionEntry) (bool, error) {
 				// Skip events at the cursor revision that we already scanned
 				// in the previous page (resume mid-revision).
 				if cursorEventID > 0 && entry.ModRevision() == pageFrom && entry.EventID() <= cursorEventID {
@@ -1386,7 +1566,7 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 				}
 
 				// Stop after scanning the page limit.
-				if scannedCount >= historicalEventsScanLimit {
+				if scannedCount >= b.watchIndexScanLimit {
 					return false, nil
 				}
 				return true, nil
@@ -1425,6 +1605,7 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 					return w.ctx.Err()
 				case w.ch <- info.event:
 					w.SetLastDeliveredRevision(info.revision)
+					replayEventsDelivered++
 				case <-deliveryTimer.C:
 					logger.Warn("Watcher replay delivery timeout, unregistering",
 						"watchID", w.WatchID(),
@@ -1437,7 +1618,7 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 			}
 
 			// If we scanned fewer events than the limit, this pass is complete.
-			if scannedCount < historicalEventsScanLimit {
+			if scannedCount < b.watchIndexScanLimit {
 				break
 			}
 
@@ -1491,6 +1672,19 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 		w.SetLastDeliveredRevision(safeRev)
 	}
 
+	lastDelRev, lastDelSeq := w.LastDeliveredCursor()
+	logger.Info("Replay complete",
+		"watchID", w.WatchID(),
+		"startRev", w.startRev,
+		"safeRevision", safeRev,
+		"maxCommittedRevision", b.store.Revision(),
+		"eventsDelivered", replayEventsDelivered,
+		"duration", time.Since(replayStart),
+		"lastDeliveredRev", lastDelRev,
+		"lastDeliveredSeq", lastDelSeq,
+		"key", string(w.key),
+	)
+
 	return nil
 }
 
@@ -1515,8 +1709,10 @@ func (b *DefaultBroadcaster) getWatchPatternInfo(w *WatcherInfo) (backend.WatchP
 	return backend.WatchPatternRange, encodeRangePattern(w.key, w.rangeEnd)
 }
 
-// buildEventFromWatchIndexEntry builds an event from a WatchIndexEntry
-func (b *DefaultBroadcaster) buildEventFromWatchIndexEntry(ctx context.Context, snap *Snapshot, entry *backend.WatchIndexEntry) *mvccpb.Event {
+// buildEventFromWatchIndexEntry builds an event from a WatchIndexEntry.
+// prevKvMap is an optional pre-fetched map of event_id -> *backend.Event for PrevKv lookups.
+// When prevKvMap is nil, PrevKv is looked up individually (legacy path).
+func (b *DefaultBroadcaster) buildEventFromWatchIndexEntry(ctx context.Context, snap *Snapshot, entry *backend.WatchIndexEntry, prevKvMap map[int64]*backend.Event) *mvccpb.Event {
 	// Determine event type
 	var eventType mvccpb.Event_EventType
 	if entry.EventType == backend.EventTypeDelete {
@@ -1546,17 +1742,24 @@ func (b *DefaultBroadcaster) buildEventFromWatchIndexEntry(ctx context.Context, 
 	}
 
 	// Try to populate PrevKv if PrevEventID is available.
-	// Route through the EventCache to avoid direct DB queries for every PrevKv
-	// lookup. The cache is populated by Range queries and previous lookups.
+	// When prevKvMap is provided, use the pre-fetched batch result (avoids N+1 queries).
+	// Otherwise fall back to individual lookup via EventCache.
 	if entry.PrevEventID > 0 {
 		var prevEvent *backend.Event
-		var err error
-		if snap.eventCache != nil {
-			prevEvent, err = snap.eventCache.GetEventByID(ctx, snap.snapshot, entry.PrevEventID)
+		if prevKvMap != nil {
+			prevEvent = prevKvMap[entry.PrevEventID]
 		} else {
-			prevEvent, err = snap.GetEventByID(ctx, entry.PrevEventID)
+			var err error
+			if snap.eventCache != nil {
+				prevEvent, err = snap.eventCache.GetEventByID(ctx, snap.snapshot, entry.PrevEventID)
+			} else {
+				prevEvent, err = snap.GetEventByID(ctx, entry.PrevEventID)
+			}
+			if err != nil {
+				prevEvent = nil
+			}
 		}
-		if err == nil && prevEvent != nil {
+		if prevEvent != nil {
 			event.PrevKv = &mvccpb.KeyValue{
 				Key:            prevEvent.Key,
 				Value:          prevEvent.Value,
@@ -1583,6 +1786,46 @@ func (b *DefaultBroadcaster) buildEventFromWatchIndexEntry(ctx context.Context, 
 	return event
 }
 
+// batchFetchPrevKvEvents collects all PrevEventIDs from the given entries and
+// fetches them in a single batch query via the EventCache. Returns a map of
+// event_id -> *backend.Event. This converts O(N) individual DB round-trips
+// into a single batch query, eliminating the N+1 problem for PrevKv lookups.
+func (b *DefaultBroadcaster) batchFetchPrevKvEvents(ctx context.Context, snap *Snapshot, entries []*backend.WatchIndexEntry) map[int64]*backend.Event {
+	// Collect unique PrevEventIDs that need fetching.
+	seen := make(map[int64]struct{}, len(entries))
+	prevIDs := make([]int64, 0, len(entries))
+	for _, entry := range entries {
+		if entry.PrevEventID > 0 {
+			if _, ok := seen[entry.PrevEventID]; !ok {
+				seen[entry.PrevEventID] = struct{}{}
+				prevIDs = append(prevIDs, entry.PrevEventID)
+			}
+		}
+	}
+
+	if len(prevIDs) == 0 {
+		return nil
+	}
+
+	// Batch fetch via EventCache (checks cache first, fetches misses in one query).
+	var prevKvMap map[int64]*backend.Event
+	var err error
+	if snap.eventCache != nil {
+		prevKvMap, err = snap.eventCache.GetEventsByIDs(ctx, snap.snapshot, prevIDs)
+	} else {
+		prevKvMap, err = snap.snapshot.BatchGetEventsByIDs(ctx, prevIDs)
+	}
+	if err != nil {
+		logger.WarnContext(ctx, "batch PrevKv fetch failed, events will have nil PrevKv",
+			"error", err,
+			"prevIDCount", len(prevIDs),
+		)
+		return nil
+	}
+
+	return prevKvMap
+}
+
 func (b *DefaultBroadcaster) Close() {
 	// Send watch cancellation to all watchers
 	b.Cancel(math.MaxInt64)
@@ -1603,6 +1846,12 @@ func (b *DefaultBroadcaster) Close() {
 // watermarkSubscriber subscribes to watermark updates and pokes the broadcaster loop.
 // This ensures watch events are delivered promptly when the watermark advances,
 // rather than waiting for the 100ms broadcaster ticker.
+//
+// For local writes, executeBatchGroup calls NotifyKeys (targeted notification)
+// and stores the safe revision in lastNotifiedRev. When the watermark subscriber
+// receives the same revision, it skips the broadcast Notify() to avoid redundant
+// wake-ups. Remote watermark advances (from pg_notify) will have a higher
+// revision than lastNotifiedRev, so they still trigger a broadcast Notify().
 func (b *DefaultBroadcaster) watermarkSubscriber(ctx context.Context, ws WatermarkSubscriber, ch chan int64) {
 	defer b.wg.Done()
 	defer ws.UnsubscribeWatermark(ch)
@@ -1611,7 +1860,13 @@ func (b *DefaultBroadcaster) watermarkSubscriber(ctx context.Context, ws Waterma
 		select {
 		case <-ctx.Done():
 			return
-		case <-ch:
+		case rev := <-ch:
+			// Skip broadcast if targeted NotifyKeys already handled this
+			// watermark advance. This prevents the thundering herd for
+			// local writes while preserving broadcast for remote advances.
+			if rev <= b.lastNotifiedRev.Load() {
+				continue
+			}
 			b.Notify()
 		}
 	}
@@ -1628,6 +1883,35 @@ func (b *DefaultBroadcaster) Notify() {
 		case w.notifyCh <- struct{}{}:
 		default:
 			// Already has a pending notification; non-blocking is intentional.
+		}
+	}
+}
+
+// NotifyKeys wakes only the watchers whose patternKey is present in the
+// matchedPatternKeys set. This avoids the thundering-herd problem where
+// every write wakes every watcher: only watchers interested in the written
+// keys are poked, dramatically reducing wasted pollEvents calls.
+//
+// After notifying, it stores the current SafeRevision in lastNotifiedRev
+// so that the watermarkSubscriber can skip the redundant broadcast Notify()
+// for the same watermark advance.
+func (b *DefaultBroadcaster) NotifyKeys(matchedPatternKeys map[string]struct{}) {
+	if len(matchedPatternKeys) == 0 {
+		return
+	}
+
+	// Record the safe revision before notifying so watermarkSubscriber
+	// can detect that this advance was already handled by targeted notification.
+	b.lastNotifiedRev.Store(b.store.SafeRevision())
+
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, w := range b.watchers {
+		if _, matches := matchedPatternKeys[w.patternKey]; matches {
+			select {
+			case w.notifyCh <- struct{}{}:
+			default:
+			}
 		}
 	}
 }
@@ -1752,9 +2036,16 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 				// Channel accepted the notification — clear the stuck timer.
 				watcherInfo.clearChannelFull()
 				if logger.IsDebug() {
+					lastDelRev, lastDelSeq := watcherInfo.LastDeliveredCursor()
+					safeRev := b.store.SafeRevision()
 					logger.DebugContext(ctx, "Sent progress notification",
 						"watchID", watchID,
-						"currentRevision", currentRevision)
+						"currentRevision", currentRevision,
+						"safeRevision", safeRev,
+						"lastDeliveredRev", lastDelRev,
+						"lastDeliveredSeq", lastDelSeq,
+						"revisionGap", safeRev-lastDelRev,
+					)
 				}
 			default:
 				// Channel is full — record how long it has been stuck and log
@@ -1785,7 +2076,9 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 						"lastDrainAgo", lastDrainAgo,
 						"eventsDelivered", delivered,
 						"lastSendDuration", lastSend,
-						"lastDeliveredRevision", watcherInfo.LastDeliveredRevision())
+						"lastDeliveredRevision", watcherInfo.LastDeliveredRevision(),
+						"safeRevision", b.store.SafeRevision(),
+						"maxCommittedRevision", currentRevision)
 
 					// If the channel has not been drained for at least the full
 					// threshold duration, the stream() goroutine has either exited
@@ -1802,18 +2095,22 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 						logger.ErrorContext(ctx, "Terminating stuck watcher",
 							"watchID", watchID,
 							"stuckFor", stuckFor,
-							"lastDrainAgo", lastDrainAgo)
+							"lastDrainAgo", lastDrainAgo,
+							"safeRevision", b.store.SafeRevision(),
+							"maxCommittedRevision", currentRevision)
 						b.Unregister(watchID)
 					}
-				} else {
-					logger.WarnContext(ctx, "Watcher channel full, skipping progress notification",
+				} else if logger.IsDebug() {
+					logger.DebugContext(ctx, "Watcher channel full, skipping progress notification",
 						"watchID", watchID,
 						"channelLen", chLen,
 						"channelCap", cap(watcherInfo.EventCh()),
 						"stuckFor", stuckFor,
 						"lastDrainAgo", lastDrainAgo,
 						"eventsDelivered", delivered,
-						"lastSendDuration", lastSend)
+						"lastSendDuration", lastSend,
+						"safeRevision", b.store.SafeRevision(),
+						"maxCommittedRevision", currentRevision)
 				}
 			}
 		}

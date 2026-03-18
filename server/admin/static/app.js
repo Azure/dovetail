@@ -435,6 +435,10 @@
     setText('pool-write-acquired', fmtNum(data.write.acquired_conns));
     setText('pool-read-total', fmtNum(data.read.total_conns));
     setText('pool-read-acquired', fmtNum(data.read.acquired_conns));
+    if (data.live_poll) {
+      setText('pool-livepoll-total', fmtNum(data.live_poll.total_conns));
+      setText('pool-livepoll-acquired', fmtNum(data.live_poll.acquired_conns));
+    }
 
     // Track pool history
     poolHistory.push({
@@ -443,6 +447,8 @@
       writeBusy: data.write.acquired_conns,
       readTotal: data.read.total_conns,
       readBusy: data.read.acquired_conns,
+      livePollTotal: data.live_poll ? data.live_poll.total_conns : 0,
+      livePollBusy: data.live_poll ? data.live_poll.acquired_conns : 0,
     });
     if (poolHistory.length > 60) poolHistory.shift();
 
@@ -779,6 +785,8 @@
     var readBusy = [];
     var writeTotal = [];
     var readTotal = [];
+    var livePollBusy = [];
+    var livePollTotal = [];
 
     for (var i = 0; i < poolHistory.length; i++) {
       times.push(fmtTime(poolHistory[i].time));
@@ -786,6 +794,8 @@
       readBusy.push(poolHistory[i].readBusy);
       writeTotal.push(poolHistory[i].writeTotal);
       readTotal.push(poolHistory[i].readTotal);
+      livePollBusy.push(poolHistory[i].livePollBusy);
+      livePollTotal.push(poolHistory[i].livePollTotal);
     }
 
     poolChart.setOption({
@@ -846,6 +856,23 @@
           data: readTotal,
           lineStyle: { color: COLORS.primary, width: 1, type: 'dashed' },
           itemStyle: { color: COLORS.primary },
+          symbol: 'none',
+        },
+        {
+          name: 'LivePoll Busy',
+          type: 'line',
+          data: livePollBusy,
+          lineStyle: { color: COLORS.success, width: 2 },
+          itemStyle: { color: COLORS.success },
+          symbol: 'none',
+          areaStyle: { color: COLORS.success, opacity: 0.08 },
+        },
+        {
+          name: 'LivePoll Total',
+          type: 'line',
+          data: livePollTotal,
+          lineStyle: { color: COLORS.success, width: 1, type: 'dashed' },
+          itemStyle: { color: COLORS.success },
           symbol: 'none',
         },
       ],

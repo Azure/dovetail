@@ -144,7 +144,7 @@ const (
 // DefaultWatchIndexScanLimit is the default maximum number of entries returned
 // per ScanWatchIndex call. This limits memory usage by paginating large result
 // sets across multiple poll cycles. Pass 0 to ScanWatchIndex for unlimited.
-const DefaultWatchIndexScanLimit = 500
+const DefaultWatchIndexScanLimit = 5000
 
 // DefaultEventScanLimit is the default maximum number of events returned per
 // ForEachEventInRevisionRange call. This bounds the SQL result set so that
@@ -496,6 +496,17 @@ type Snapshot interface {
 	// Returns nil if events aren't supported.
 	ForEachEventInRevisionRange(ctx context.Context, minRevision, maxRevision int64, limit int, fn func(*Event) bool) error
 
+	// ForEachEventInRevisionRangeFiltered is like ForEachEventInRevisionRange but applies a key filter
+	// at the SQL level for dramatically faster replay scans. Instead of fetching all events in a
+	// revision range and filtering in Go, only events matching the key predicate are returned from
+	// the database.
+	//
+	// Key filtering semantics:
+	//   - key == nil: no key filter applied (same as ForEachEventInRevisionRange)
+	//   - key != nil && rangeEnd == nil: exact key match (WHERE e.key = key)
+	//   - key != nil && rangeEnd != nil: range match (WHERE e.key >= key AND e.key < rangeEnd)
+	ForEachEventInRevisionRangeFiltered(ctx context.Context, minRevision, maxRevision int64, limit int, key, rangeEnd []byte, fn func(*Event) bool) error
+
 	// GetLatestEventID returns the event_id for a key from the latest table.
 	// Returns (event_id, found, error). Returns (0, false, nil) if events aren't supported.
 	GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error)
@@ -774,6 +785,19 @@ type EventBatchBackend interface {
 	// BatchGetEventsByIDsDirect fetches events by their IDs using batched queries.
 	// This avoids acquiring a dedicated connection per caller, reducing pool contention.
 	BatchGetEventsByIDsDirect(ctx context.Context, eventIDs []int64) (map[int64]*Event, error)
+}
+
+// LivePollSnapshotBackend is implemented by backends that provide a dedicated
+// connection pool for live-poll snapshot queries. This eliminates contention
+// between live-poll consumers and other read operations (replay, range, KLB).
+// The pool's MaxConns acts as a natural concurrency limiter, replacing
+// semaphore-based approaches.
+type LivePollSnapshotBackend interface {
+	Backend
+
+	// GetLivePollSnapshot creates a read-only snapshot from the dedicated live-poll pool.
+	// Falls back to GetSnapshot if no live-poll pool is configured.
+	GetLivePollSnapshot(ctx context.Context) (Snapshot, error)
 }
 
 // EventFetcher is implemented by types that can fetch events by ID.

@@ -58,6 +58,12 @@ func (a *TxnSnapshotAdapter) ForEachEventInRevisionRange(ctx context.Context, mi
 	return nil
 }
 
+// ForEachEventInRevisionRangeFiltered is not supported for transaction-based snapshots.
+// This method requires snapshot-level access and is not available through transactions.
+func (a *TxnSnapshotAdapter) ForEachEventInRevisionRangeFiltered(ctx context.Context, minRevision, maxRevision int64, limit int, key, rangeEnd []byte, fn func(*backend.Event) bool) error {
+	return nil
+}
+
 // GetLatestEventID delegates to the underlying transaction.
 func (a *TxnSnapshotAdapter) GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error) {
 	return a.txn.GetLatestEventID(ctx, key)
@@ -620,6 +626,32 @@ func (s *Snapshot) Revisions(ctx context.Context, minRevision, maxRevision int64
 	// This is critical for large revision ranges (e.g., compaction).
 	var iterErr error
 	err := s.snapshot.ForEachEventInRevisionRange(ctx, minRevision, maxRevision, limit, func(event *backend.Event) bool {
+		packed, releasePacked := snapshotEventToPackedEntryPooled(event)
+		cont, err := fn(event.Key, packed)
+		releasePacked()
+		if err != nil {
+			iterErr = err
+			return false
+		}
+		return cont
+	})
+	if err != nil {
+		return err
+	}
+	return iterErr
+}
+
+// RevisionsFiltered is like Revisions but applies a key filter at the SQL level for dramatically
+// faster historical replay. Instead of fetching all events in a revision range and filtering in
+// Go, only events matching the key predicate are returned from the database.
+//
+// Key filtering semantics:
+//   - key == nil: no key filter applied (same as Revisions)
+//   - key != nil && rangeEnd == nil: exact key match
+//   - key != nil && rangeEnd != nil: range match [key, rangeEnd)
+func (s *Snapshot) RevisionsFiltered(ctx context.Context, minRevision, maxRevision int64, limit int, key, rangeEnd []byte, fn func(k []byte, entry PackedRevisionEntry) (bool, error)) error {
+	var iterErr error
+	err := s.snapshot.ForEachEventInRevisionRangeFiltered(ctx, minRevision, maxRevision, limit, key, rangeEnd, func(event *backend.Event) bool {
 		packed, releasePacked := snapshotEventToPackedEntryPooled(event)
 		cont, err := fn(event.Key, packed)
 		releasePacked()

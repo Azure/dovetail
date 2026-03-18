@@ -58,6 +58,9 @@ func (m *mockMaintenanceStorer) Begin(ctx context.Context) (*Transaction, error)
 func (m *mockMaintenanceStorer) Snapshot(ctx context.Context) (*Snapshot, error) {
 	panic("not implemented")
 }
+func (m *mockMaintenanceStorer) LivePollSnapshot(ctx context.Context) (*Snapshot, error) {
+	panic("not implemented")
+}
 func (m *mockMaintenanceStorer) CompactEvents(ctx context.Context, rev int64) error {
 	panic("not implemented")
 }
@@ -72,6 +75,9 @@ func (m *mockMaintenanceStorer) WatchRegistryPatternStats() []WatchPatternInfo {
 	return nil
 }
 func (m *mockMaintenanceStorer) DatabaseSize(_ context.Context) (int64, error) { return 0, nil }
+func (m *mockMaintenanceStorer) MatchWatchPatternKeys(_ []string) map[string]struct{} {
+	return nil
+}
 
 // mockSnapshotExporter implements snapshotExporter for testing.
 type mockSnapshotExporter struct {
@@ -103,6 +109,11 @@ func (m *mockSnapshotExporter) ForEachEventInRevisionRange(ctx context.Context, 
 		}
 	}
 	return nil
+}
+
+func (m *mockSnapshotExporter) ForEachEventInRevisionRangeFiltered(ctx context.Context, minRev, maxRev int64, limit int, key, rangeEnd []byte, fn func(*backend.Event) bool) error {
+	// Delegate to the unfiltered mock — maintenance export never uses key filters.
+	return m.ForEachEventInRevisionRange(ctx, minRev, maxRev, limit, fn)
 }
 
 func (m *mockSnapshotExporter) ListAllLeases(ctx context.Context) ([]*backend.LeaseEntry, error) {

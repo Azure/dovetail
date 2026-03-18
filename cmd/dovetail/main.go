@@ -136,6 +136,7 @@ var (
 	maxWatchBatchSize            int
 	maxReplayConcurrency         int
 	maxLivePollConcurrency       int
+	watchIndexScanLimit          int
 	// Watch registry tuning (C4)
 	registryHeartbeatInterval string
 	registryCleanupInterval   string
@@ -295,6 +296,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "max-watch-batch-size", envVar: "DOVETAIL_MAX_WATCH_BATCH_SIZE"},
 	{flag: "max-replay-concurrency", envVar: "DOVETAIL_MAX_REPLAY_CONCURRENCY"},
 	{flag: "max-live-poll-concurrency", envVar: "DOVETAIL_MAX_LIVE_POLL_CONCURRENCY"},
+	{flag: "watch-index-scan-limit", envVar: "DOVETAIL_WATCH_INDEX_SCAN_LIMIT"},
 
 	// Watch registry tuning (C4)
 	{flag: "registry-heartbeat-interval", envVar: "DOVETAIL_REGISTRY_HEARTBEAT_INTERVAL"},
@@ -576,7 +578,7 @@ func main() {
 	// Worker tuning flags (promoted from env-only variables)
 	rootCmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "Number of parallel write executors (default: 4)")
 	rootCmd.Flags().IntVar(&readWorkers, "read-workers", 4, "Number of read batcher worker goroutines (default: 4)")
-	rootCmd.Flags().IntVar(&rangeMuxWorkers, "range-mux-workers", 4, "Number of range query multiplexer workers (default: 4)")
+	rootCmd.Flags().IntVar(&rangeMuxWorkers, "range-mux-workers", 0, "Number of range query multiplexer workers (0 = auto-size from read pool)")
 	rootCmd.Flags().StringVar(&progressInterval, "progress-interval", "5s", "Interval for sending watch progress notifications (default: 5s)")
 	rootCmd.Flags().StringVar(&syncCommit, "sync-commit", "", "PostgreSQL synchronous_commit setting for writes (on/off/local)")
 	rootCmd.PersistentFlags().StringVar(&logLevel, "log-level", "INFO", "Log level: DEBUG, INFO, WARN, ERROR (default: INFO)")
@@ -607,8 +609,9 @@ func main() {
 	rootCmd.Flags().StringVar(&watcherReplayDeliveryTimeout, "watcher-replay-delivery-timeout", "30s", "Per-event delivery timeout during historical replay (default: 30s)")
 	rootCmd.Flags().StringVar(&watchFlushInterval, "watch-flush-interval", "250ms", "How often watch responses flush accumulated events (default: 250ms)")
 	rootCmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "Maximum events per watch response message (default: 1000)")
-	rootCmd.Flags().IntVar(&maxReplayConcurrency, "max-replay-concurrency", 10, "Max concurrent replay goroutines holding read-pool connections (default: 10)")
-	rootCmd.Flags().IntVar(&maxLivePollConcurrency, "max-live-poll-concurrency", 10, "Max concurrent live-poll goroutines holding read-pool connections (default: 10)")
+	rootCmd.Flags().IntVar(&maxReplayConcurrency, "max-replay-concurrency", 0, "Max concurrent replay goroutines holding read-pool connections (0 = auto-size from read pool)")
+	rootCmd.Flags().IntVar(&maxLivePollConcurrency, "max-live-poll-concurrency", 0, "Max concurrent live-poll connections in dedicated pool (0 = auto-size from read pool)")
+	rootCmd.Flags().IntVar(&watchIndexScanLimit, "watch-index-scan-limit", 0, "Max entries per watch index scan and historical replay page (0 = default 5000)")
 
 	// Watch registry tuning flags (C4)
 	rootCmd.Flags().StringVar(&registryHeartbeatInterval, "registry-heartbeat-interval", "10s", "How often each instance heartbeats watch patterns (default: 10s)")
@@ -658,13 +661,13 @@ func main() {
 	rootCmd.Flags().IntVar(&rangeMuxInputBuffer, "range-mux-input-buffer", 1000, "Input channel buffer size per range multiplexer worker (default: 1000)")
 
 	// Key lookup batcher tuning flags (C11)
-	rootCmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 32, "Number of dedicated key lookup workers (default: 32)")
+	rootCmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 0, "Number of dedicated key lookup workers (0 = auto-size from read pool)")
 	rootCmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 500, "Max keys per key lookup batch before flush (default: 500)")
 	rootCmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "2ms", "Max time to wait before flushing key lookup batch (default: 2ms)")
 	rootCmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 10000, "Input channel buffer size per key lookup worker (default: 10000)")
 
 	// Event fetch batcher tuning flags (C14)
-	rootCmd.Flags().IntVar(&eventFetchWorkers, "event-fetch-workers", 8, "Number of dedicated event fetch workers (default: 8)")
+	rootCmd.Flags().IntVar(&eventFetchWorkers, "event-fetch-workers", 0, "Number of dedicated event fetch workers (0 = auto-size from read pool)")
 	rootCmd.Flags().IntVar(&eventFetchBatchSize, "event-fetch-batch-size", 2000, "Max event IDs per event fetch batch before flush (default: 2000)")
 	rootCmd.Flags().StringVar(&eventFetchBatchWait, "event-fetch-batch-wait", "2ms", "Max time to wait before flushing event fetch batch (default: 2ms)")
 	rootCmd.Flags().IntVar(&eventFetchInputBuffer, "event-fetch-input-buffer", 10000, "Input channel buffer size per event fetch worker (default: 10000)")
@@ -907,11 +910,49 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 		// Build pool configuration from resolved flag values.
 		// The PreRunE hook has already applied env var overrides to the flags.
+		//
+		// Compute the read pool connection budget. CLI values of 0 mean
+		// "auto-size from the read pool". ComputePoolBudget derives worker
+		// counts and semaphore limits from readPoolMaxConns, then validates
+		// that sufficient headroom remains for dynamic consumers.
+		poolBudget, budgetErr := postgresbackend.ComputePoolBudget(int(readPoolMaxConns), postgresbackend.PoolBudgetOverrides{
+			RangeMuxWorkers:     rangeMuxWorkers,
+			KeyLookupWorkers:    keyLookupWorkers,
+			EventFetchWorkers:   eventFetchWorkers,
+			LivePollConcurrency: maxLivePollConcurrency,
+			ReplayConcurrency:   maxReplayConcurrency,
+		})
+		if budgetErr != nil {
+			return fmt.Errorf("read pool budget validation failed: %w", budgetErr)
+		}
+
+		// Apply computed budget to worker counts and concurrency limits.
+		// These override the CLI zero-defaults with auto-sized values.
+		rangeMuxWorkers = poolBudget.RangeMuxWorkers
+		keyLookupWorkers = poolBudget.KeyLookupWorkers
+		eventFetchWorkers = poolBudget.EventFetchWorkers
+		maxLivePollConcurrency = poolBudget.LivePollConcurrency
+		maxReplayConcurrency = poolBudget.ReplayConcurrency
+
+		logger.Info("read pool budget",
+			"pool_size", poolBudget.PoolSize,
+			"read_pool_effective", poolBudget.ReadPoolEffectiveSize(),
+			"live_poll_pool", poolBudget.LivePollPoolSize,
+			"range_mux", poolBudget.RangeMuxWorkers,
+			"klb", poolBudget.KeyLookupWorkers,
+			"efb", poolBudget.EventFetchWorkers,
+			"live_poll", poolBudget.LivePollConcurrency,
+			"replay", poolBudget.ReplayConcurrency,
+			"headroom", poolBudget.Headroom,
+		)
+
 		poolCfg := postgresbackend.PoolConfig{
 			WriteMaxConns:           writePoolMaxConns,
 			WriteMinConns:           writePoolMinConns,
-			ReadMaxConns:            readPoolMaxConns,
+			ReadMaxConns:            int32(poolBudget.ReadPoolEffectiveSize()),
 			ReadMinConns:            readPoolMinConns,
+			LivePollMaxConns:        int32(poolBudget.LivePollPoolSize),
+			LivePollMinConns:        int32(poolBudget.LivePollPoolSize / 2),
 			SyncCommit:              syncCommit,
 			RangeMuxWorkers:         rangeMuxWorkers,
 			MaxConnLifetime:         poolMaxConnLifetimeDuration,
@@ -945,7 +986,9 @@ func runServer(cmd *cobra.Command, args []string) error {
 			"writePoolMaxConns", poolCfg.WriteMaxConns,
 			"writePoolMinConns", poolCfg.WriteMinConns,
 			"readPoolMaxConns", poolCfg.ReadMaxConns,
-			"readPoolMinConns", poolCfg.ReadMinConns)
+			"readPoolMinConns", poolCfg.ReadMinConns,
+			"livePollPoolMaxConns", poolCfg.LivePollMaxConns,
+			"livePollPoolMinConns", poolCfg.LivePollMinConns)
 
 	default:
 		return fmt.Errorf("unsupported backend type: %s (supported: postgres)", backendType)
@@ -1010,6 +1053,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		WatcherReplayDeliveryTimeout: replayDeliveryTimeoutDuration,
 		MaxReplayConcurrency:         maxReplayConcurrency,
 		MaxLivePollConcurrency:       maxLivePollConcurrency,
+		WatchIndexScanLimit:          watchIndexScanLimit,
 		WatchFlushInterval:           watchFlushDuration,
 		// Watch registry tuning (C4)
 		RegistryHeartbeatInterval: regHeartbeatDuration,

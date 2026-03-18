@@ -1281,13 +1281,34 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 
 	// --- Success path ---
 
+	// Compute which watch patterns match the written keys BEFORE advancing
+	// the watermark. This is a pure in-memory operation against the
+	// WatchRegistry (no I/O). The result is used by NotifyKeys to wake
+	// only the watchers interested in these keys.
+	var matchedPatterns map[string]struct{}
+	if len(batch.keys) > 0 {
+		writtenKeys := make([]string, 0, len(batch.keys))
+		for k := range batch.keys {
+			writtenKeys = append(writtenKeys, k)
+		}
+		matchedPatterns = cq.server.store.MatchWatchPatternKeys(writtenKeys)
+	}
+
 	// Advance watermark BEFORE broadcasting results to clients.
 	// This ensures that a client doing an immediate follow-up Range sees
 	// Header.Revision >= CreateRevision (SafeRevision has advanced).
-	// markRevisionsComplete triggers notifySubscribers → watermarkSubscriber → Notify
-	// which wakes all watchers to check for new events.
+	// markRevisionsComplete triggers notifySubscribers → watermarkSubscriber,
+	// but watermarkSubscriber will skip the broadcast Notify() for this
+	// advance because NotifyKeys (below) stores the safe revision first.
 	markRevisionsComplete(revisionClient, allocatedRevisions)
 	revisionsCompleted = true
+
+	// Targeted notification: wake only watchers whose patterns match the
+	// written keys. This replaces the broadcast Notify() for local writes,
+	// eliminating the thundering-herd where every write woke every watcher.
+	if len(matchedPatterns) > 0 {
+		cq.server.broadcaster.NotifyKeys(matchedPatterns)
+	}
 
 	// Send results to each command
 	broadcastResults(batch, results)
@@ -1948,6 +1969,16 @@ func (cq *CommandQueue) logPoolStats() {
 		"acquireCount", readStats.AcquireCount(),
 		"acquireDuration", fmt.Sprintf("%.2fms", float64(readStats.AcquireDuration().Nanoseconds())/1e6),
 	)
+
+	if lpStats := backend.LivePollPoolStats(); lpStats != nil {
+		logger.Info("LivePollPool",
+			"total", lpStats.TotalConns(),
+			"inUse", lpStats.AcquiredConns(),
+			"idle", lpStats.IdleConns(),
+			"acquireCount", lpStats.AcquireCount(),
+			"acquireDuration", fmt.Sprintf("%.2fms", float64(lpStats.AcquireDuration().Nanoseconds())/1e6),
+		)
+	}
 }
 
 // summarizeInts returns a compact string representation of an int slice
