@@ -1570,16 +1570,26 @@ func TestWatch_ProgressNotifications(t *testing.T) {
 		_, err := cli.Put(ctx, key, "value1")
 		require.NoError(t, err)
 
-		// Receive the PUT event
-		select {
-		case resp := <-ch:
-			require.NoError(t, resp.Err())
-			require.Len(t, resp.Events, 1)
-			require.Equal(t, clientv3.EventTypePut, resp.Events[0].Type)
-			require.Equal(t, key, string(resp.Events[0].Kv.Key))
-			require.Equal(t, "value1", string(resp.Events[0].Kv.Value))
-		case <-time.After(watchTimeout()):
-			t.Fatal("timeout waiting for PUT event")
+		// Receive the PUT event, skipping any progress notifications that
+		// may arrive first (the post-replay progress notification can be
+		// delivered before the PUT event reaches the watcher).
+		putReceived := false
+		for !putReceived {
+			select {
+			case resp := <-ch:
+				require.NoError(t, resp.Err())
+				if resp.IsProgressNotify() {
+					t.Logf("Skipping early progress notification at revision %d", resp.Header.Revision)
+					continue
+				}
+				require.Len(t, resp.Events, 1)
+				require.Equal(t, clientv3.EventTypePut, resp.Events[0].Type)
+				require.Equal(t, key, string(resp.Events[0].Kv.Key))
+				require.Equal(t, "value1", string(resp.Events[0].Kv.Value))
+				putReceived = true
+			case <-time.After(watchTimeout()):
+				t.Fatal("timeout waiting for PUT event")
+			}
 		}
 
 		// Now the watcher should be up to date and eligible for progress notifications
@@ -2131,4 +2141,104 @@ func TestWatchEventDeliveryTiming(t *testing.T) {
 			t.Fatalf("timeout waiting for watch event (iteration %d)", i)
 		}
 	}
+}
+
+// TestWatchHeaderRevisionNoOvershoot is a regression test for the bug where
+// watchHeaderRevision used SafeRevision() sampled at send time rather than the
+// max event revision. Under concurrent load on other keys, SafeRevision could
+// advance 3-6 revisions beyond the batch's max event revision, causing the
+// header to promise delivery of revisions that hadn't been polled yet. On
+// watch reconnection, clients would skip those revisions permanently.
+//
+// The fix (watchHeaderRevision now returns max(event.ModRevision) only) means
+// header revision must always equal the batch's max event revision for
+// single-event responses, and never exceed it for multi-event batches.
+func TestWatchHeaderRevisionNoOvershoot(t *testing.T) {
+	cli := mustSetup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	watchKey := fmt.Sprintf("overshoot-target-%d", time.Now().UnixNano())
+
+	watcher := clientv3.NewWatcher(cli)
+	defer watcher.Close()
+
+	ch := watcher.Watch(ctx, watchKey)
+
+	// Ensure watch is fully established
+	time.Sleep(100 * time.Millisecond)
+
+	// Start heavy write load on OTHER keys to advance SafeRevision rapidly.
+	// Previously, this caused watchHeaderRevision to return SafeRevision (which
+	// raced ahead) instead of the batch's max event revision.
+	loadCtx, loadCancel := context.WithCancel(ctx)
+	var loadWg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		loadWg.Add(1)
+		go func(id int) {
+			defer loadWg.Done()
+			for j := 0; ; j++ {
+				select {
+				case <-loadCtx.Done():
+					return
+				default:
+				}
+				key := fmt.Sprintf("overshoot-load-%d/%d-%d", time.Now().UnixNano(), id, j)
+				_, _ = cli.Put(loadCtx, key, "load")
+			}
+		}(i)
+	}
+
+	// Give the load generators time to ramp up so SafeRevision advances rapidly
+	time.Sleep(200 * time.Millisecond)
+
+	// Write to the watched key multiple times under load and verify that the
+	// header revision exactly equals the event's ModRevision (not SafeRevision).
+	iterations := 10
+	var lastHeaderRev int64
+	for i := 0; i < iterations; i++ {
+		putResp, err := cli.Put(ctx, watchKey, fmt.Sprintf("value-%d", i))
+		require.NoError(t, err)
+
+		select {
+		case resp := <-ch:
+			require.NoError(t, resp.Err())
+			require.Len(t, resp.Events, 1, "expected exactly 1 event per response")
+
+			event := resp.Events[0]
+
+			// The critical assertion: header revision must equal the event's
+			// ModRevision, not SafeRevision which may have raced ahead.
+			require.Equal(t, event.Kv.ModRevision, resp.Header.Revision,
+				"iteration %d: Header.Revision (%d) must equal event.Kv.ModRevision (%d); "+
+					"if Header.Revision is higher, the old SafeRevision overshoot bug has regressed "+
+					"(putResp.Header.Revision=%d)",
+				i, resp.Header.Revision, event.Kv.ModRevision, putResp.Header.Revision)
+
+			// Also verify the event matches the put
+			require.Equal(t, putResp.Header.Revision, event.Kv.ModRevision,
+				"iteration %d: event.Kv.ModRevision should match put response revision",
+				i)
+
+			// Header revisions across responses must be monotonically increasing
+			if lastHeaderRev > 0 {
+				require.Greater(t, resp.Header.Revision, lastHeaderRev,
+					"iteration %d: header revision %d should be > previous %d",
+					i, resp.Header.Revision, lastHeaderRev)
+			}
+			lastHeaderRev = resp.Header.Revision
+
+			t.Logf("iteration %d: put_rev=%d event_rev=%d header_rev=%d",
+				i, putResp.Header.Revision, event.Kv.ModRevision, resp.Header.Revision)
+
+		case <-time.After(shortWatchTimeout()):
+			t.Fatalf("timeout waiting for watch event (iteration %d)", i)
+		}
+	}
+
+	// Stop load generators
+	loadCancel()
+	loadWg.Wait()
+
+	t.Logf("All %d iterations passed: header revision always equaled event revision under concurrent load", iterations)
 }

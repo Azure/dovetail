@@ -42,6 +42,11 @@ const (
 	// close during graceful shutdown before abandoning the close.
 	defaultCloseTimeout = 5 * time.Second
 
+	// cleanupRollbackTimeout bounds how long a Rollback() call may block during
+	// async snapshot cleanup. If the server-side Rollback exceeds this timeout,
+	// pgx destroys the connection (safe — the pool creates a replacement).
+	cleanupRollbackTimeout = 5 * time.Second
+
 	// defaultMaxConnLifetime is the maximum lifetime of a connection before it
 	// is closed and replaced. Prevents stale connections from accumulating.
 	defaultMaxConnLifetime = 30 * time.Minute
@@ -83,13 +88,17 @@ const (
 	DefaultWriteMinConns int32 = 10
 
 	// DefaultReadMaxConns is the default maximum number of connections in the
-	// read pool. The read pool must accommodate dedicated connections held by
-	// infrastructure workers (RangeQueryMultiplexer, KeyLookupBatcher) plus
-	// dynamic connections for user requests and background tasks.
-	// Budget: 4 range-mux + 32 KLB + 28 dynamic = 64 read.
-	// Total: 64 read + 30 write = 94, fits PostgreSQL default max_connections=100.
-	// Production deployments should tune PostgreSQL max_connections accordingly.
-	DefaultReadMaxConns int32 = 64
+	// read pool. The read pool budget is dynamically sized by ComputePoolBudget()
+	// in pool_sizing.go, which allocates connections to permanent workers
+	// (RangeQueryMultiplexer, KeyLookupBatcher, EventFetchBatcher), transient
+	// semaphore-gated consumers (live-poll, replay), and dynamic headroom.
+	//
+	// At pool=150: range_mux=4, klb=40, efb=8, live_poll=37, replay=10, headroom=51.
+	//
+	// NOTE: Total connections (150 read + 30 write = 180) exceed PostgreSQL's
+	// default max_connections=100. Production deployments must increase
+	// PostgreSQL max_connections to at least ReadMaxConns + WriteMaxConns.
+	DefaultReadMaxConns int32 = 150
 
 	// DefaultReadMinConns is the default minimum number of connections kept
 	// warm in the read pool.
@@ -146,6 +155,13 @@ type PoolConfig struct {
 
 	// Revision block allocation (0 = use compiled default)
 	RevisionBlockSize int64 // Revisions allocated per sequence block (default: 10000)
+
+	// LivePollMaxConns is the max connections for the dedicated live-poll pool.
+	// When > 0, a separate pgxpool is created for live-poll snapshot queries,
+	// eliminating contention between live-poll and other read operations.
+	// The read pool's MaxConns is reduced by this amount.
+	LivePollMaxConns int32
+	LivePollMinConns int32
 }
 
 // DefaultPoolConfig returns the default pool configuration
@@ -244,6 +260,7 @@ func prewarmPool(ctx context.Context, pool *pgxpool.Pool, count int32) error {
 type Backend struct {
 	pool               *pgxpool.Pool          // Write pool - for transactions and writes
 	readPool           *pgxpool.Pool          // Read pool - dedicated for snapshots/reads (higher concurrency)
+	livePollPool       *pgxpool.Pool          // Live-poll pool - dedicated for live-poll snapshot queries (nil if not configured)
 	rangeMultiplexer   *RangeQueryMultiplexer // Multiplexer for range queries (reduces connection overhead)
 	keyLookupBatcher   *KeyLookupBatcher      // Batcher for single-key lookups (reduces connection overhead)
 	eventFetchBatcher  *EventFetchBatcher     // Batcher for event-by-ID lookups (reduces connection overhead)
@@ -269,6 +286,7 @@ type cleanupItem struct {
 var _ backend.PipelinedBackend = (*Backend)(nil)
 var _ backend.StatelessSnapshotBackend = (*Backend)(nil)
 var _ backend.EventBatchBackend = (*Backend)(nil)
+var _ backend.LivePollSnapshotBackend = (*Backend)(nil)
 
 // acquireCtx returns ctx with a deadline if it doesn't already have one.
 // This is a defense-in-depth safety net: if the caller's context has no
@@ -412,10 +430,62 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		return nil, fmt.Errorf("failed to prewarm read pool: %w", err)
 	}
 
+	// ============================================================
+	// Live-Poll Pool Configuration (optional)
+	// ============================================================
+	// Dedicated pool for live-poll snapshot queries, eliminating contention
+	// between live-poll consumers and other read operations (replay, range, KLB).
+	// The pool's MaxConns acts as a natural concurrency limiter, replacing the
+	// previous semaphore-based approach.
+	var livePollPool *pgxpool.Pool
+	if cfg.LivePollMaxConns > 0 {
+		livePollConfig, err := pgxpool.ParseConfig(dsn)
+		if err != nil {
+			writePool.Close()
+			readPool.Close()
+			cancel()
+			return nil, fmt.Errorf("failed to parse live-poll config: %w", err)
+		}
+
+		livePollConfig.MaxConns = cfg.LivePollMaxConns
+		livePollConfig.MinConns = cfg.LivePollMinConns
+		livePollConfig.MaxConnLifetime = maxConnLifetime
+		livePollConfig.MaxConnLifetimeJitter = maxConnLifetimeJitter
+		livePollConfig.MaxConnIdleTime = maxConnIdleTime
+		livePollConfig.HealthCheckPeriod = healthCheckPeriod
+
+		livePollConfig.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
+		livePollConfig.ConnConfig.StatementCacheCapacity = readStmtCacheSize
+
+		if livePollConfig.ConnConfig.RuntimeParams == nil {
+			livePollConfig.ConnConfig.RuntimeParams = make(map[string]string)
+		}
+		livePollConfig.ConnConfig.RuntimeParams["application_name"] = "dovetail-livepoll"
+
+		livePollPool, err = pgxpool.NewWithConfig(context.Background(), livePollConfig)
+		if err != nil {
+			writePool.Close()
+			readPool.Close()
+			cancel()
+			return nil, fmt.Errorf("failed to create live-poll pool: %w", err)
+		}
+
+		if err := prewarmPool(context.Background(), livePollPool, livePollConfig.MinConns); err != nil {
+			writePool.Close()
+			readPool.Close()
+			livePollPool.Close()
+			cancel()
+			return nil, fmt.Errorf("failed to prewarm live-poll pool: %w", err)
+		}
+	}
+
 	// Test connections on both pools
 	if err := writePool.Ping(context.Background()); err != nil {
 		writePool.Close()
 		readPool.Close()
+		if livePollPool != nil {
+			livePollPool.Close()
+		}
 		cancel()
 		return nil, fmt.Errorf("failed to ping postgres (write pool): %w", err)
 	}
@@ -423,6 +493,9 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	if err := readPool.Ping(context.Background()); err != nil {
 		writePool.Close()
 		readPool.Close()
+		if livePollPool != nil {
+			livePollPool.Close()
+		}
 		cancel()
 		return nil, fmt.Errorf("failed to ping postgres (read pool): %w", err)
 	}
@@ -437,6 +510,9 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	if err := createSchema(writePool, resolvedRevisionBlockSize); err != nil {
 		writePool.Close()
 		readPool.Close()
+		if livePollPool != nil {
+			livePollPool.Close()
+		}
 		cancel()
 		return nil, fmt.Errorf("failed to create schema: %w", err)
 	}
@@ -446,6 +522,9 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	if err != nil {
 		writePool.Close()
 		readPool.Close()
+		if livePollPool != nil {
+			livePollPool.Close()
+		}
 		cancel()
 		return nil, fmt.Errorf("failed to get cluster ID: %w", err)
 	}
@@ -453,6 +532,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	b := &Backend{
 		pool:               writePool,
 		readPool:           readPool,
+		livePollPool:       livePollPool,
 		clusterID:          clusterID,
 		ctx:                opCtx,
 		cancel:             cancel,
@@ -554,7 +634,9 @@ func (b *Backend) cleanupWorker() {
 						return // Channel closed
 					}
 					if item != nil && item.tx != nil {
-						_ = item.tx.Rollback(context.Background())
+						rbCtx, rbCancel := context.WithTimeout(context.Background(), cleanupRollbackTimeout)
+						_ = item.tx.Rollback(rbCtx)
+						rbCancel()
 					}
 					if item != nil && item.conn != nil {
 						item.conn.Release()
@@ -568,7 +650,9 @@ func (b *Backend) cleanupWorker() {
 				return // Channel closed
 			}
 			if item != nil && item.tx != nil {
-				_ = item.tx.Rollback(context.Background())
+				rbCtx, rbCancel := context.WithTimeout(context.Background(), cleanupRollbackTimeout)
+				_ = item.tx.Rollback(rbCtx)
+				rbCancel()
 			}
 			if item != nil && item.conn != nil {
 				item.conn.Release()
@@ -703,6 +787,58 @@ func (b *Backend) GetSnapshot(ctx context.Context) (backend.Snapshot, error) {
 	}, nil
 }
 
+// GetLivePollSnapshot creates a read-only snapshot from the dedicated live-poll pool.
+//
+// This is identical to GetSnapshot but acquires from livePollPool instead of readPool,
+// eliminating contention between live-poll consumers and other read operations.
+// The pool's MaxConns acts as a natural concurrency limiter.
+//
+// Falls back to GetSnapshot if no live-poll pool is configured.
+func (b *Backend) GetLivePollSnapshot(ctx context.Context) (backend.Snapshot, error) {
+	if b.livePollPool == nil {
+		return b.GetSnapshot(ctx)
+	}
+
+	// Check if backend context is already cancelled
+	select {
+	case <-b.ctx.Done():
+		return nil, fmt.Errorf("backend is closing: %w", b.ctx.Err())
+	default:
+	}
+
+	// Check if caller's context is already cancelled
+	select {
+	case <-ctx.Done():
+		return nil, fmt.Errorf("context cancelled: %w", ctx.Err())
+	default:
+	}
+
+	// Acquire from the dedicated live-poll pool
+	acquireCtx, acquireCancel := b.acquireCtx(ctx)
+	defer acquireCancel()
+	conn, err := b.livePollPool.Acquire(acquireCtx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to acquire connection for live-poll snapshot: %w", err)
+	}
+
+	// Start a REPEATABLE READ read-only transaction for snapshot isolation
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		conn.Release()
+		return nil, fmt.Errorf("failed to begin live-poll snapshot transaction: %w", err)
+	}
+
+	return &Snapshot{
+		backend: b,
+		conn:    conn,
+		tx:      tx,
+		ctx:     b.ctx, // Use backend context for ongoing operations
+	}, nil
+}
+
 // GetStatelessSnapshot creates a read-only snapshot WITHOUT transaction overhead.
 //
 // Unlike GetSnapshot which starts a REPEATABLE READ transaction (adding 1-2ms overhead),
@@ -778,6 +914,15 @@ func (b *Backend) GetReadPool() *pgxpool.Pool {
 // Useful for monitoring connection pool health and identifying bottlenecks.
 func (b *Backend) PoolStats() (write, read *pgxpool.Stat) {
 	return b.pool.Stat(), b.readPool.Stat()
+}
+
+// LivePollPoolStats returns connection pool statistics for the dedicated live-poll pool.
+// Returns nil if no live-poll pool is configured.
+func (b *Backend) LivePollPoolStats() *pgxpool.Stat {
+	if b.livePollPool == nil {
+		return nil
+	}
+	return b.livePollPool.Stat()
 }
 
 // GetRangeMultiplexer returns the range query multiplexer for efficient batched reads
@@ -899,6 +1044,9 @@ func (b *Backend) Close() error {
 	go func() {
 		b.pool.Close()     // Close write pool
 		b.readPool.Close() // Close read pool
+		if b.livePollPool != nil {
+			b.livePollPool.Close() // Close live-poll pool
+		}
 		close(done)
 	}()
 

@@ -37,7 +37,9 @@ func (s *Snapshot) Close() error {
 	// If backend is closed, the cleanup channel is closed - do synchronous cleanup.
 	// Check this before trying to send to avoid panic on closed channel.
 	if s.backend.closed.Load() {
-		_ = s.tx.Rollback(context.Background())
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), cleanupRollbackTimeout)
+		_ = s.tx.Rollback(rbCtx)
+		rbCancel()
 		s.conn.Release()
 		return nil
 	}
@@ -54,7 +56,9 @@ func (s *Snapshot) Close() error {
 			logger.Warn("Cleanup channel full, using synchronous fallback",
 				"total_fallbacks", s.backend.cleanupFallbacks.Load())
 		}
-		_ = s.tx.Rollback(context.Background())
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), cleanupRollbackTimeout)
+		_ = s.tx.Rollback(rbCtx)
+		rbCancel()
 		s.conn.Release()
 	}
 	return nil
@@ -520,6 +524,82 @@ func (s *Snapshot) ForEachEventInRevisionRange(ctx context.Context, minRevision,
 			&event.PrevKvValue, &event.PrevKvCreateRevision, &event.PrevKvModRevision, &event.PrevKvVersion, &event.PrevKvLease); err != nil {
 			returnPooledEvent(event)
 			return fmt.Errorf("failed to scan event: %w", err)
+		}
+		if !fn(event) {
+			returnPooledEvent(event)
+			break // Stop iteration — fall through to rows.Err() check
+		}
+		returnPooledEvent(event)
+	}
+
+	return rows.Err()
+}
+
+// ForEachEventInRevisionRangeFiltered iterates over events in a revision range with an optional
+// key filter pushed down to SQL. This avoids fetching all events in a revision range and
+// filtering in Go, dramatically speeding up historical replay for narrow key patterns.
+//
+// Key filtering semantics:
+//   - key == nil: no key filter (same as ForEachEventInRevisionRange)
+//   - key != nil && rangeEnd == nil: exact key match (WHERE e.key = $3)
+//   - key != nil && rangeEnd != nil: range match (WHERE e.key >= $3 AND e.key < $4)
+func (s *Snapshot) ForEachEventInRevisionRangeFiltered(ctx context.Context, minRevision, maxRevision int64, limit int, key, rangeEnd []byte, fn func(*Event) bool) error {
+	if s.closed {
+		return fmt.Errorf("snapshot is closed")
+	}
+
+	// Fast path: no key filter — delegate to the existing unfiltered method.
+	if key == nil {
+		return s.ForEachEventInRevisionRange(ctx, minRevision, maxRevision, limit, fn)
+	}
+
+	// Build query with key filter pushed into the WHERE clause so PostgreSQL can
+	// use the kv_events_key_revision_idx composite index instead of scanning the
+	// entire revision range.
+	var query string
+	var args []any
+	if rangeEnd == nil {
+		// Exact key match.
+		query = `
+			SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
+			       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0),
+			       p.value, COALESCE(p.create_revision, 0), COALESCE(p.mod_revision, 0), COALESCE(p.version, 0), COALESCE(p.lease_id, 0)
+			FROM kv_events e
+			LEFT JOIN kv_events p ON e.prev_event_id = p.event_id
+			WHERE e.revision >= $1 AND e.revision <= $2 AND e.key = $3
+			ORDER BY e.revision, e.event_id
+		`
+		args = []any{minRevision, maxRevision, key}
+	} else {
+		// Range/prefix match: [key, rangeEnd).
+		query = `
+			SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
+			       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0),
+			       p.value, COALESCE(p.create_revision, 0), COALESCE(p.mod_revision, 0), COALESCE(p.version, 0), COALESCE(p.lease_id, 0)
+			FROM kv_events e
+			LEFT JOIN kv_events p ON e.prev_event_id = p.event_id
+			WHERE e.revision >= $1 AND e.revision <= $2 AND e.key >= $3 AND e.key < $4
+			ORDER BY e.revision, e.event_id
+		`
+		args = []any{minRevision, maxRevision, key, rangeEnd}
+	}
+	if limit > 0 {
+		query += fmt.Sprintf(" LIMIT %d", limit)
+	}
+
+	rows, err := s.tx.Query(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("failed to query filtered events: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		event := getPooledEvent()
+		if err := rows.Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
+			&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID,
+			&event.PrevKvValue, &event.PrevKvCreateRevision, &event.PrevKvModRevision, &event.PrevKvVersion, &event.PrevKvLease); err != nil {
+			returnPooledEvent(event)
+			return fmt.Errorf("failed to scan filtered event: %w", err)
 		}
 		if !fn(event) {
 			returnPooledEvent(event)

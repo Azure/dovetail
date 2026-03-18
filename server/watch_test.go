@@ -33,6 +33,9 @@ func (m *mockWatchStorer) MaxCommittedRevision() int64                   { retur
 func (m *mockWatchStorer) SafeRevision() int64                           { return 0 }
 func (m *mockWatchStorer) Begin(_ context.Context) (*Transaction, error) { return nil, nil }
 func (m *mockWatchStorer) Snapshot(_ context.Context) (*Snapshot, error) { return nil, nil }
+func (m *mockWatchStorer) LivePollSnapshot(_ context.Context) (*Snapshot, error) {
+	return nil, nil
+}
 func (m *mockWatchStorer) GetBackendSnapshot(_ context.Context) (backend.Snapshot, error) {
 	return nil, nil
 }
@@ -52,6 +55,9 @@ func (m *mockWatchStorer) UnregisterRangeWatch(start, end []byte) {
 func (m *mockWatchStorer) WatchRegistryStats() WatchStats                { return WatchStats{} }
 func (m *mockWatchStorer) WatchRegistryPatternStats() []WatchPatternInfo { return nil }
 func (m *mockWatchStorer) DatabaseSize(_ context.Context) (int64, error) { return 0, nil }
+func (m *mockWatchStorer) MatchWatchPatternKeys(_ []string) map[string]struct{} {
+	return nil
+}
 
 func TestUnregisterWatchPattern(t *testing.T) {
 	t.Parallel()
@@ -714,6 +720,7 @@ func (b *mockStreamBroadcaster) Get(watchID int64) *WatcherInfo {
 	return b.watchers[watchID]
 }
 func (b *mockStreamBroadcaster) WatcherHealthStats() []WatcherHealthSnap { return nil }
+func (b *mockStreamBroadcaster) NotifyKeys(_ map[string]struct{})        {}
 
 // TestStreamBatchesPendingEvents verifies that stream() batches multiple ready
 // events into a single Send() call instead of sending each event individually.
@@ -977,6 +984,184 @@ func TestParseWatchFilters(t *testing.T) {
 					t.Errorf("parseWatchFilters()[%d] = %v, want %v", i, got[i], tt.want[i])
 				}
 			}
+		})
+	}
+}
+
+func TestWatchHeaderRevision(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		events []*mvccpb.Event
+		want   int64
+	}{
+		{
+			name:   "no events returns zero",
+			events: nil,
+			want:   0,
+		},
+		{
+			name:   "empty events slice returns zero",
+			events: []*mvccpb.Event{},
+			want:   0,
+		},
+		{
+			name: "single event returns its revision",
+			events: []*mvccpb.Event{
+				{Kv: &mvccpb.KeyValue{ModRevision: 5}},
+				{Kv: &mvccpb.KeyValue{ModRevision: 8}},
+			},
+			want: 8,
+		},
+		{
+			name: "returns max event revision",
+			events: []*mvccpb.Event{
+				{Kv: &mvccpb.KeyValue{ModRevision: 15}},
+			},
+			want: 15,
+		},
+		{
+			name: "multiple events returns highest",
+			events: []*mvccpb.Event{
+				{Kv: &mvccpb.KeyValue{ModRevision: 12}},
+				{Kv: &mvccpb.KeyValue{ModRevision: 20}},
+				{Kv: &mvccpb.KeyValue{ModRevision: 15}},
+			},
+			want: 20,
+		},
+		{
+			name: "nil Kv events are skipped",
+			events: []*mvccpb.Event{
+				{Kv: nil},
+				{Kv: &mvccpb.KeyValue{ModRevision: 8}},
+			},
+			want: 8,
+		},
+		{
+			name: "mix of nil and high revision events",
+			events: []*mvccpb.Event{
+				{Kv: nil},
+				{Kv: &mvccpb.KeyValue{ModRevision: 25}},
+				{Kv: nil},
+			},
+			want: 25,
+		},
+		{
+			name: "single event",
+			events: []*mvccpb.Event{
+				{Kv: &mvccpb.KeyValue{ModRevision: 5}},
+			},
+			want: 5,
+		},
+		{
+			name: "equal revision events",
+			events: []*mvccpb.Event{
+				{Kv: &mvccpb.KeyValue{ModRevision: 10}},
+			},
+			want: 10,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := watchHeaderRevision(tt.events)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// mockSafeRevStorer wraps mockWatchStorer to return a configurable SafeRevision.
+type mockSafeRevStorer struct {
+	mockWatchStorer
+	safeRev int64
+}
+
+func (m *mockSafeRevStorer) SafeRevision() int64 { return m.safeRev }
+
+func TestMinLastDeliveredRevision(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		activeIDs    []int64         // watch IDs in activeWatches map
+		watchers     map[int64]int64 // watchID -> lastDeliveredRevision (via startRev+1)
+		safeRevision int64           // fallback when no active watchers
+		want         int64
+	}{
+		{
+			name:         "no active watchers returns SafeRevision",
+			activeIDs:    nil,
+			watchers:     nil,
+			safeRevision: 100,
+			want:         100,
+		},
+		{
+			name:      "single watcher returns its lastDeliveredRevision",
+			activeIDs: []int64{1},
+			watchers:  map[int64]int64{1: 50},
+			want:      50,
+		},
+		{
+			name:      "multiple watchers returns minimum",
+			activeIDs: []int64{1, 2, 3},
+			watchers:  map[int64]int64{1: 80, 2: 50, 3: 120},
+			want:      50,
+		},
+		{
+			name:         "active watch ID not found in broadcaster is skipped",
+			activeIDs:    []int64{1, 99},
+			watchers:     map[int64]int64{1: 75},
+			safeRevision: 200,
+			want:         75,
+		},
+		{
+			name:         "all active watch IDs missing from broadcaster returns SafeRevision",
+			activeIDs:    []int64{99, 100},
+			watchers:     nil,
+			safeRevision: 150,
+			want:         150,
+		},
+		{
+			name:      "single watcher with zero lastDeliveredRevision",
+			activeIDs: []int64{1},
+			watchers:  map[int64]int64{1: 0},
+			want:      0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Build mock broadcaster with watchers
+			watcherMap := make(map[int64]*WatcherInfo)
+			for id, lastRev := range tt.watchers {
+				// NewWatcherInfo sets lastDeliveredRevision = startRev - 1.
+				// To get lastDeliveredRevision == lastRev, set startRev = lastRev + 1,
+				// but that's fragile. Instead, create then manually advance.
+				wi := NewWatcherInfo(id, 1, []byte("/test"), nil, false, false, nil)
+				wi.SetLastDeliveredRevision(lastRev)
+				watcherMap[id] = wi
+			}
+			broadcaster := &mockStreamBroadcaster{watchers: watcherMap}
+
+			store := &mockSafeRevStorer{safeRev: tt.safeRevision}
+
+			srv := &Server{
+				store:       store,
+				broadcaster: broadcaster,
+			}
+
+			activeWatches := make(map[int64]bool)
+			for _, id := range tt.activeIDs {
+				activeWatches[id] = true
+			}
+			var mu sync.RWMutex
+
+			got := srv.minLastDeliveredRevision(activeWatches, &mu)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

@@ -156,7 +156,7 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 		return nil, err
 	}
 
-	// For CountOnly, we're done
+	// For CountOnly, we're done (racy counts from out-of-order commits are acceptable)
 	if request.CountOnly {
 		return resp, nil
 	}
@@ -212,7 +212,7 @@ func (s *Server) executeRangeViaMultiplexer(ctx context.Context, request *etcdse
 	resp.Count = count
 	resp.More = hasMore
 
-	// For CountOnly, we're done
+	// For CountOnly, we're done (racy counts from out-of-order commits are acceptable)
 	if request.CountOnly {
 		return resp, nil
 	}

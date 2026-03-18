@@ -23,19 +23,87 @@ const (
 	watchFlushTickerInterval = 250 * time.Millisecond
 )
 
-// watchHeaderRevision computes the correct Header.Revision for a watch response.
-// In multi-instance mode, events may be committed by a different instance whose
-// revisions have not yet been reflected in the local store.Revision() (which
-// tracks only locally-committed revisions). The etcd contract requires
-// Header.Revision >= max(event.Kv.ModRevision) for all events in the response.
-func watchHeaderRevision(storeRevision int64, events []*mvccpb.Event) int64 {
-	rev := storeRevision
+// watchHeaderRevision computes the correct Header.Revision for a watch response
+// containing events. It returns the maximum ModRevision across all events in the
+// batch, matching etcd's synced watcher notify() behavior where the header revision
+// equals the transaction revision (i.e., the highest event revision in the batch).
+//
+// Previously this function also accepted a safeRevision parameter and returned
+// max(safeRevision, max(event.ModRevision)). That caused a race: SafeRevision()
+// was sampled live at send time in stream(), but pollEvents() scanned up to a
+// potentially earlier SafeRevision captured at poll start. The gap allowed the
+// header to promise delivery of revisions that hadn't been polled yet — the root
+// cause of kube-apiserver "cache consistency check failed" errors at scale.
+//
+// In multi-instance mode, events from other instances may have ModRevisions higher
+// than the local SafeRevision. Since this function returns max(event.ModRevision),
+// the etcd contract Header.Revision >= max(event.Kv.ModRevision) is satisfied
+// naturally.
+//
+// This function should only be called for event-bearing responses (len(events) > 0).
+// Progress notifications and control messages use SafeRevision() directly.
+func watchHeaderRevision(events []*mvccpb.Event) int64 {
+	var rev int64
 	for _, evt := range events {
 		if evt.Kv != nil && evt.Kv.ModRevision > rev {
 			rev = evt.Kv.ModRevision
 		}
 	}
 	return rev
+}
+
+// logWatchEventAudit emits a structured audit log for each batch of events sent
+// to a watch client. At DEBUG level it logs full batch details; at WARN level it
+// alerts when the header revision exceeds the batch max by more than 1 (potential
+// cache consistency issue for kube-apiserver).
+func logWatchEventAudit(ctx context.Context, watchID int64, headerRevision int64, batch []*mvccpb.Event, safeRev int64, maxCommittedRev int64, sendSite string) {
+	if len(batch) == 0 {
+		return
+	}
+
+	var batchMinRev, batchMaxRev int64
+	batchMinRev = batch[0].Kv.ModRevision
+	batchMaxRev = batch[0].Kv.ModRevision
+	for _, e := range batch[1:] {
+		if e.Kv.ModRevision < batchMinRev {
+			batchMinRev = e.Kv.ModRevision
+		}
+		if e.Kv.ModRevision > batchMaxRev {
+			batchMaxRev = e.Kv.ModRevision
+		}
+	}
+
+	// Header overshoot detection: the header revision for event-bearing responses
+	// must equal the max ModRevision in the batch. This invariant was previously
+	// violated when SafeRevision() was used at send time — the root cause of
+	// kube-apiserver cache consistency errors. Now that header revision uses only
+	// max(event.ModRevision) via watchHeaderRevision(), this should never fire.
+	// If it does, a regression has been introduced.
+	if headerRevision > batchMaxRev {
+		logger.WarnContext(ctx, "watch_event_audit: header revision exceeds batch",
+			"watchID", watchID,
+			"headerRevision", headerRevision,
+			"batchMinRev", batchMinRev,
+			"batchMaxRev", batchMaxRev,
+			"eventCount", len(batch),
+			"safeRevision", safeRev,
+			"maxCommittedRevision", maxCommittedRev,
+			"sendSite", sendSite,
+		)
+	}
+
+	if logger.IsDebug() {
+		logger.DebugContext(ctx, "watch_event_audit",
+			"watchID", watchID,
+			"headerRevision", headerRevision,
+			"batchMinRev", batchMinRev,
+			"batchMaxRev", batchMaxRev,
+			"eventCount", len(batch),
+			"safeRevision", safeRev,
+			"maxCommittedRevision", maxCommittedRev,
+			"sendSite", sendSite,
+		)
+	}
 }
 
 // Watch watches for events happening or that have happened. Both input and output
@@ -46,6 +114,38 @@ func watchHeaderRevision(storeRevision int64, events []*mvccpb.Event) int64 {
 func (s *Server) Watch(w etcdserverpb.Watch_WatchServer) error {
 	s.watch(w)
 	return nil
+}
+
+// minLastDeliveredRevision returns the minimum lastDeliveredRevision across all
+// active watchers on this gRPC stream. This is the safe revision for a
+// ProgressRequest response (WatchID = InvalidWatchID) which broadcasts to all
+// substreams in the etcd client — each watcher advances its nextRev to
+// Header.Revision+1, so overshooting would cause event loss on reconnection.
+//
+// If there are no active watchers, returns SafeRevision() as a safe fallback
+// (there are no watchers to overshoot).
+func (s *Server) minLastDeliveredRevision(activeWatches map[int64]bool, mu *sync.RWMutex) int64 {
+	mu.RLock()
+	defer mu.RUnlock()
+
+	var minRev int64
+	first := true
+	for watchID := range activeWatches {
+		wi := s.broadcaster.Get(watchID)
+		if wi == nil {
+			continue
+		}
+		rev := wi.LastDeliveredRevision()
+		if first || rev < minRev {
+			minRev = rev
+			first = false
+		}
+	}
+	if first {
+		// No active watchers — use SafeRevision as fallback.
+		return s.store.SafeRevision()
+	}
+	return minRev
 }
 
 func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
@@ -147,6 +247,9 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 				"end", string(t.CreateRequest.RangeEnd),
 				"prevKv", t.CreateRequest.PrevKv,
 				"startRevision", t.CreateRequest.StartRevision,
+				"resolvedStartRev", startRev,
+				"safeRevision", s.store.SafeRevision(),
+				"maxCommittedRevision", s.store.Revision(),
 				"progressNotify", t.CreateRequest.ProgressNotify,
 				"fragment", t.CreateRequest.Fragment,
 				"filters", len(t.CreateRequest.Filters),
@@ -154,7 +257,7 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 
 			response := &etcdserverpb.WatchResponse{
 				Header: &etcdserverpb.ResponseHeader{
-					Revision: s.store.Revision(),
+					Revision: s.store.SafeRevision(),
 				},
 				WatchId: watchID,
 				Created: true,
@@ -203,7 +306,7 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 			}
 			if err := w.Send(&etcdserverpb.WatchResponse{
 				Header: &etcdserverpb.ResponseHeader{
-					Revision: s.store.Revision(),
+					Revision: s.store.SafeRevision(),
 				},
 				Canceled:     true,
 				CancelReason: rpctypes.ErrGRPCWatchCanceled.Error(),
@@ -217,9 +320,18 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 			delete(activeWatches, t.CancelRequest.WatchId)
 			activeWatchesMu.Unlock()
 		case *etcdserverpb.WatchRequest_ProgressRequest:
+			// Use the minimum lastDeliveredRevision across all active watchers
+			// on this gRPC stream. This mirrors etcd's progressIfSync() which
+			// only sends a progress notification when ALL watchers are synced
+			// through the store's current revision. Using SafeRevision() here
+			// would race: pollEvents() may not have scanned up to SafeRevision
+			// yet, so the progress header would promise delivery of revisions
+			// that haven't been polled — causing kube-apiserver watchCache to
+			// advance its resourceVersion past events it hasn't received.
+			progressRev := s.minLastDeliveredRevision(activeWatches, &activeWatchesMu)
 			if err := w.Send(&etcdserverpb.WatchResponse{
 				Header: &etcdserverpb.ResponseHeader{
-					Revision: s.store.Revision(),
+					Revision: progressRev,
 				},
 				WatchId: int64(clientv3.InvalidWatchID),
 			}); err != nil && !clientv3.IsConnCanceled(err) {
@@ -270,12 +382,13 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 			if len(batch) > 0 {
 				response := etcdserverpb.WatchResponse{
 					Header: &etcdserverpb.ResponseHeader{
-						Revision: watchHeaderRevision(s.store.Revision(), batch),
+						Revision: watchHeaderRevision(batch),
 					},
 					WatchId: watchID,
 					Events:  batch,
 				}
 				s.setCommonHeaders(response.Header)
+				logWatchEventAudit(ctx, watchID, response.Header.Revision, batch, s.store.SafeRevision(), s.store.Revision(), "ctxDone")
 				if err := w.Send(&response); err != nil && !clientv3.IsConnCanceled(err) {
 					logger.ErrorContext(ctx, "Failed to flush final batch on context cancel", "watchID", watchID, "error", err)
 				}
@@ -291,12 +404,13 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 			for len(batch) > s.opts.MaxWatchBatchSize && s.opts.MaxWatchBatchSize > 0 {
 				response := etcdserverpb.WatchResponse{
 					Header: &etcdserverpb.ResponseHeader{
-						Revision: watchHeaderRevision(s.store.Revision(), batch[:s.opts.MaxWatchBatchSize]),
+						Revision: watchHeaderRevision(batch[:s.opts.MaxWatchBatchSize]),
 					},
 					WatchId: watchID,
 					Events:  batch[:s.opts.MaxWatchBatchSize],
 				}
 				s.setCommonHeaders(response.Header)
+				logWatchEventAudit(ctx, watchID, response.Header.Revision, batch[:s.opts.MaxWatchBatchSize], s.store.SafeRevision(), s.store.Revision(), "batchSplit")
 				sendStart := time.Now()
 				if err := w.Send(&response); err != nil {
 					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
@@ -313,12 +427,13 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 
 			response := &etcdserverpb.WatchResponse{
 				Header: &etcdserverpb.ResponseHeader{
-					Revision: watchHeaderRevision(s.store.Revision(), batch),
+					Revision: watchHeaderRevision(batch),
 				},
 				WatchId: watchID,
 				Events:  batch,
 			}
 			s.setCommonHeaders(response.Header)
+			logWatchEventAudit(ctx, watchID, response.Header.Revision, batch, s.store.SafeRevision(), s.store.Revision(), "flushTicker")
 			sendStart := time.Now()
 			if err := w.Send(response); err != nil {
 				logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
@@ -335,10 +450,15 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 
 			// Handle progress notification events (marked by nil Kv)
 			if msg.Kv == nil {
-				// Send progress notification immediately without batching
+				// Use lastDeliveredRevision instead of SafeRevision() to avoid
+				// overshooting. pollEvents() updates lastDeliveredRevision after
+				// scanning through events — it represents the highest revision
+				// this watcher has been verified through, mirroring etcd's
+				// "synced" invariant. SafeRevision() can race ahead of what
+				// pollEvents() has actually scanned.
 				response := &etcdserverpb.WatchResponse{
 					Header: &etcdserverpb.ResponseHeader{
-						Revision: s.store.Revision(),
+						Revision: watcherInfo.LastDeliveredRevision(),
 					},
 					WatchId: watchID,
 				}
@@ -378,12 +498,13 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 						if len(batch) > 0 {
 							response := &etcdserverpb.WatchResponse{
 								Header: &etcdserverpb.ResponseHeader{
-									Revision: watchHeaderRevision(s.store.Revision(), batch),
+									Revision: watchHeaderRevision(batch),
 								},
 								WatchId: watchID,
 								Events:  batch,
 							}
 							s.setCommonHeaders(response.Header)
+							logWatchEventAudit(ctx, watchID, response.Header.Revision, batch, s.store.SafeRevision(), s.store.Revision(), "drainProgress")
 							sendStart := time.Now()
 							if err := w.Send(response); err != nil {
 								logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
@@ -394,10 +515,10 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 							batch = batch[:0]
 						}
 
-						// Send progress notification
+						// Send progress notification (see site 2 comment above for rationale)
 						response := &etcdserverpb.WatchResponse{
 							Header: &etcdserverpb.ResponseHeader{
-								Revision: s.store.Revision(),
+								Revision: watcherInfo.LastDeliveredRevision(),
 							},
 							WatchId: watchID,
 						}
@@ -435,12 +556,13 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 
 					response := &etcdserverpb.WatchResponse{
 						Header: &etcdserverpb.ResponseHeader{
-							Revision: watchHeaderRevision(s.store.Revision(), batch[:end]),
+							Revision: watchHeaderRevision(batch[:end]),
 						},
 						WatchId: watchID,
 						Events:  batch[:end],
 					}
 					s.setCommonHeaders(response.Header)
+					logWatchEventAudit(ctx, watchID, response.Header.Revision, batch[:end], s.store.SafeRevision(), s.store.Revision(), "drainFlush")
 					sendStart := time.Now()
 					if err := w.Send(response); err != nil {
 						logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
@@ -458,12 +580,13 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 			if len(batch) > 0 {
 				response := etcdserverpb.WatchResponse{
 					Header: &etcdserverpb.ResponseHeader{
-						Revision: watchHeaderRevision(s.store.Revision(), batch),
+						Revision: watchHeaderRevision(batch),
 					},
 					WatchId: watchID,
 					Events:  batch,
 				}
 				s.setCommonHeaders(response.Header)
+				logWatchEventAudit(ctx, watchID, response.Header.Revision, batch, s.store.SafeRevision(), s.store.Revision(), "cancel")
 				if err := w.Send(&response); err != nil && !clientv3.IsConnCanceled(err) {
 					logger.ErrorContext(w.Context(), "Failed to flush final batch before cancel", "watchID", watchID, "error", err)
 				}
@@ -471,7 +594,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 
 			if err := w.Send(&etcdserverpb.WatchResponse{
 				Header: &etcdserverpb.ResponseHeader{
-					Revision: s.store.Revision(),
+					Revision: s.store.SafeRevision(),
 				},
 				WatchId:      watchID,
 				Canceled:     true,
@@ -490,12 +613,13 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 			if len(batch) > 0 {
 				response := etcdserverpb.WatchResponse{
 					Header: &etcdserverpb.ResponseHeader{
-						Revision: watchHeaderRevision(s.store.Revision(), batch),
+						Revision: watchHeaderRevision(batch),
 					},
 					WatchId: watchID,
 					Events:  batch,
 				}
 				s.setCommonHeaders(response.Header)
+				logWatchEventAudit(ctx, watchID, response.Header.Revision, batch, s.store.SafeRevision(), s.store.Revision(), "watcherCancel")
 				if err := w.Send(&response); err != nil && !clientv3.IsConnCanceled(err) {
 					logger.ErrorContext(ctx, "Failed to flush final batch before watcher cancel", "watchID", watchID, "error", err)
 				}
@@ -503,7 +627,7 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 
 			if err := w.Send(&etcdserverpb.WatchResponse{
 				Header: &etcdserverpb.ResponseHeader{
-					Revision: s.store.Revision(),
+					Revision: s.store.SafeRevision(),
 				},
 				Canceled:     true,
 				CancelReason: "cancelled",

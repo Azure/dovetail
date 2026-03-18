@@ -71,6 +71,7 @@ type Storer interface {
 	// Transaction management
 	Begin(ctx context.Context) (*Transaction, error)
 	Snapshot(ctx context.Context) (*Snapshot, error)
+	LivePollSnapshot(ctx context.Context) (*Snapshot, error)
 	GetBackendSnapshot(ctx context.Context) (backend.Snapshot, error)
 
 	// Compaction
@@ -88,6 +89,13 @@ type Storer interface {
 	UnregisterRangeWatch(start, end []byte)
 	WatchRegistryStats() WatchStats
 	WatchRegistryPatternStats() []WatchPatternInfo
+
+	// MatchWatchPatternKeys returns the set of watch pattern key strings that
+	// match one or more of the given keys. The returned set uses the same
+	// PatternKey format as WatchRegistry.Match() (exact key string,
+	// "prefix:<prefix>", or "range:<encoded>"), enabling O(1) comparison
+	// against WatcherInfo.patternKey in the broadcaster's NotifyKeys method.
+	MatchWatchPatternKeys(keys []string) map[string]struct{}
 }
 
 // WatermarkSubscriber provides a channel-based subscription for watermark updates.
@@ -581,6 +589,20 @@ func (s *Store) StatelessSnapshot(ctx context.Context) (backend.StatelessSnapsho
 	return statelessBackend.GetStatelessSnapshot(ctx)
 }
 
+// LivePollSnapshot returns a snapshot from the dedicated live-poll pool.
+// This eliminates contention between live-poll consumers and other read operations.
+// Falls back to a regular snapshot if the backend doesn't support live-poll pools.
+func (s *Store) LivePollSnapshot(ctx context.Context) (*Snapshot, error) {
+	if lpBackend, ok := s.backend.(backend.LivePollSnapshotBackend); ok {
+		snapshot, err := lpBackend.GetLivePollSnapshot(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get live-poll snapshot: %w", err)
+		}
+		return NewSnapshot(s.namespace, snapshot, s), nil
+	}
+	return s.Snapshot(ctx)
+}
+
 func (s *Store) CompactedRevision() int64 {
 	return atomic.LoadInt64(&s.compactedRevision)
 }
@@ -702,6 +724,26 @@ func (s *Store) WatchRegistryStats() WatchStats {
 // WatchRegistryPatternStats returns per-pattern detail for every registered watch.
 func (s *Store) WatchRegistryPatternStats() []WatchPatternInfo {
 	return s.watchRegistry.PatternStats()
+}
+
+// MatchWatchPatternKeys returns the deduplicated set of watch pattern key strings
+// that match one or more of the given keys. Each key is checked against exact,
+// prefix, and range patterns in the WatchRegistry. The returned set uses the same
+// PatternKey format as WatchRegistry.Match(), enabling targeted watcher notification.
+func (s *Store) MatchWatchPatternKeys(keys []string) map[string]struct{} {
+	if s.watchRegistry == nil || len(keys) == 0 {
+		return nil
+	}
+	matched := make(map[string]struct{})
+	for _, k := range keys {
+		for _, wik := range s.watchRegistry.Match(s.namespace, []byte(k)) {
+			matched[wik.PatternKey] = struct{}{}
+		}
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+	return matched
 }
 
 // Cache helper methods
