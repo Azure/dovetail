@@ -1173,8 +1173,8 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 // ackCurrentVersion writes an acknowledgment for the given watch registry version
 // and broadcasts an ack notification via pg_notify to wake peers blocked in WaitForPeerAck.
 func (wr *WatchRegistry) ackCurrentVersion(version int64) {
-	if version <= 0 || wr.store == nil {
-		return // No version to ack, or test mode
+	if version < 0 || wr.store == nil {
+		return // Invalid version, or test mode
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), registryBackendTimeout)
