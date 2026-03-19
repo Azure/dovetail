@@ -4680,3 +4680,117 @@ func TestDefaultBroadcaster_PollSem_LimitsConcurrency(t *testing.T) {
 		<-b.pollSem
 	}
 }
+
+// ============================================================
+// batchFetchPrevKvEvents Tests
+// ============================================================
+
+func TestBatchFetchPrevKvEvents(t *testing.T) {
+	t.Parallel()
+
+	prevEvent10 := &backend.Event{EventID: 10, Key: []byte("/a"), Value: []byte("prev-a")}
+	prevEvent20 := &backend.Event{EventID: 20, Key: []byte("/b"), Value: []byte("prev-b")}
+
+	tests := []struct {
+		name       string
+		entries    []*backend.WatchIndexEntry
+		fetchMap   map[int64]*backend.Event
+		fetchErr   error
+		wantNil    bool
+		wantIDs    []int64 // expected IDs passed to BatchGetEventsByIDs
+		wantResult map[int64]*backend.Event
+	}{
+		{
+			name:    "empty entries",
+			entries: []*backend.WatchIndexEntry{},
+			wantNil: true,
+		},
+		{
+			name: "all entries have PrevEventID zero",
+			entries: []*backend.WatchIndexEntry{
+				{EventID: 1, PrevEventID: 0},
+				{EventID: 2, PrevEventID: 0},
+			},
+			wantNil: true,
+		},
+		{
+			name: "single entry with prev",
+			entries: []*backend.WatchIndexEntry{
+				{EventID: 1, PrevEventID: 10},
+			},
+			fetchMap:   map[int64]*backend.Event{10: prevEvent10},
+			wantIDs:    []int64{10},
+			wantResult: map[int64]*backend.Event{10: prevEvent10},
+		},
+		{
+			name: "deduplicates PrevEventIDs",
+			entries: []*backend.WatchIndexEntry{
+				{EventID: 1, PrevEventID: 10},
+				{EventID: 2, PrevEventID: 10},
+				{EventID: 3, PrevEventID: 20},
+			},
+			fetchMap: map[int64]*backend.Event{10: prevEvent10, 20: prevEvent20},
+			wantIDs:  []int64{10, 20},
+			wantResult: map[int64]*backend.Event{
+				10: prevEvent10,
+				20: prevEvent20,
+			},
+		},
+		{
+			name: "mixed zero and nonzero PrevEventID",
+			entries: []*backend.WatchIndexEntry{
+				{EventID: 1, PrevEventID: 0},
+				{EventID: 2, PrevEventID: 10},
+				{EventID: 3, PrevEventID: 0},
+			},
+			fetchMap:   map[int64]*backend.Event{10: prevEvent10},
+			wantIDs:    []int64{10},
+			wantResult: map[int64]*backend.Event{10: prevEvent10},
+		},
+		{
+			name: "backend error returns nil gracefully",
+			entries: []*backend.WatchIndexEntry{
+				{EventID: 1, PrevEventID: 10},
+			},
+			fetchErr: errors.New("db connection lost"),
+			wantNil:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var capturedIDs []int64
+			mock := &mockBackendSnapshot{
+				batchGetEventsByIDsFn: func(_ context.Context, eventIDs []int64) (map[int64]*backend.Event, error) {
+					capturedIDs = eventIDs
+					if tt.fetchErr != nil {
+						return nil, tt.fetchErr
+					}
+					return tt.fetchMap, nil
+				},
+			}
+
+			snap := NewSnapshot("test", mock, nil)
+			b := &DefaultBroadcaster{}
+			ctx := context.Background()
+
+			result := b.batchFetchPrevKvEvents(ctx, snap, tt.entries)
+
+			if tt.wantNil {
+				assert.Nil(t, result)
+			} else {
+				require.NotNil(t, result)
+				assert.Equal(t, tt.wantResult, result)
+			}
+
+			// Verify deduplication: check that the correct IDs were passed
+			if tt.wantIDs != nil {
+				require.NotNil(t, capturedIDs)
+				// Sort both for stable comparison since map iteration order is non-deterministic
+				assert.ElementsMatch(t, tt.wantIDs, capturedIDs)
+			}
+		})
+	}
+}
