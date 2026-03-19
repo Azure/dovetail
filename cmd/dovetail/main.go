@@ -193,8 +193,8 @@ var (
 	// Cache tuning (C13)
 	cacheMaxDiskUsage int64
 	cacheShardCount   int
-	// Pebble disk cache tuning (C18)
-	cacheDiskEnabled                     bool
+	// Cache toggle + Pebble disk cache tuning (C18)
+	cacheEnabled                         bool
 	cacheDiskMemTableSize                int
 	cacheDiskMemTableStopWritesThreshold int
 	cacheDiskMaxConcurrentCompactions    int
@@ -369,8 +369,8 @@ var envVarBindings = []envVarBinding{
 	{flag: "cache-max-disk-usage", envVar: "DOVETAIL_CACHE_MAX_DISK_USAGE"},
 	{flag: "cache-shard-count", envVar: "DOVETAIL_CACHE_SHARD_COUNT"},
 
-	// Pebble disk cache tuning (C18)
-	{flag: "cache-disk-enabled", envVar: "DOVETAIL_CACHE_DISK_ENABLED"},
+	// Cache toggle + Pebble disk cache tuning (C18)
+	{flag: "cache-enabled", envVar: "DOVETAIL_CACHE_ENABLED"},
 	{flag: "cache-disk-memtable-size", envVar: "DOVETAIL_CACHE_DISK_MEMTABLE_SIZE"},
 	{flag: "cache-disk-memtable-stop-writes-threshold", envVar: "DOVETAIL_CACHE_DISK_MEMTABLE_STOP_WRITES_THRESHOLD"},
 	{flag: "cache-disk-max-concurrent-compactions", envVar: "DOVETAIL_CACHE_DISK_MAX_CONCURRENT_COMPACTIONS"},
@@ -685,8 +685,8 @@ func main() {
 	rootCmd.Flags().Int64Var(&cacheMaxDiskUsage, "cache-max-disk-usage", 10737418240, "Maximum disk space for on-disk cache in bytes (default: 10 GB)")
 	rootCmd.Flags().IntVar(&cacheShardCount, "cache-shard-count", 128, "Number of shards in in-memory cache (default: 128, must be power of 2)")
 
-	// Pebble disk cache tuning flags (C18)
-	rootCmd.Flags().BoolVar(&cacheDiskEnabled, "cache-disk-enabled", true, "Enable Pebble disk cache layer (default: true, false = memory-only)")
+	// Cache toggle + Pebble disk cache tuning flags (C18)
+	rootCmd.Flags().BoolVar(&cacheEnabled, "cache-enabled", true, "Enable event cache (both memory and disk layers). Set to false to disable caching entirely and serve all reads from the database.")
 	rootCmd.Flags().IntVar(&cacheDiskMemTableSize, "cache-disk-memtable-size", 0, "Pebble memtable size in bytes (default: 32 MB, 0 = use default)")
 	rootCmd.Flags().IntVar(&cacheDiskMemTableStopWritesThreshold, "cache-disk-memtable-stop-writes-threshold", 0, "Memtables allowed before Pebble stalls writes (default: 4, 0 = use default)")
 	rootCmd.Flags().IntVar(&cacheDiskMaxConcurrentCompactions, "cache-disk-max-concurrent-compactions", 0, "Max concurrent Pebble compactions (default: 2, 0 = use default)")
@@ -1112,8 +1112,8 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// Cache tuning (C13)
 		CacheMaxDiskUsage: cacheMaxDiskUsage,
 		CacheShardCount:   cacheShardCount,
-		// Pebble disk cache tuning (C18)
-		CacheDiskEnabled:                     &cacheDiskEnabled,
+		// Cache toggle + Pebble disk cache tuning (C18)
+		CacheEnabled:                         &cacheEnabled,
 		CacheDiskMemTableSize:                cacheDiskMemTableSize,
 		CacheDiskMemTableStopWritesThreshold: cacheDiskMemTableStopWritesThreshold,
 		CacheDiskMaxConcurrentCompactions:    cacheDiskMaxConcurrentCompactions,
