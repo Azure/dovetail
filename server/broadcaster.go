@@ -1011,6 +1011,7 @@ func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 	ticker := time.NewTicker(b.watcherPollDuration)
 	defer ticker.Stop()
 
+	// Outer loop: wait for a wake-up signal (notification or ticker) then poll.
 	for {
 		select {
 		case <-ctx.Done():
@@ -1018,7 +1019,9 @@ func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 		case <-w.ctx.Done():
 			return
 		case <-w.notifyCh:
-			// Drain any additional notifications to avoid unnecessary polls.
+			// Notification-driven wake: a write matched this watcher's pattern.
+			// Drain any additional notifications that arrived in the meantime
+			// to coalesce multiple rapid writes into a single poll cycle.
 			draining := true
 			for draining {
 				select {
@@ -1028,14 +1031,18 @@ func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 				}
 			}
 		case <-ticker.C:
-			// Fallback poll to ensure eventual delivery.
+			// Timer-driven fallback: ensures delivery even if a notification
+			// was missed (e.g., the watcher was registered on a different
+			// instance that hasn't discovered the pattern yet).
 		}
 
-		// Poll in a tight loop while there are more entries to fetch.
-		// This avoids the 100ms ticker delay between batches when the
-		// watcher is catching up through a large backlog.
+		// Inner loop: poll repeatedly while the watch index has more entries
+		// than fit in a single batch (bounded by watchIndexScanLimit). This
+		// avoids waiting for the next ticker or notification when the watcher
+		// is catching up through a large backlog of events.
 		for {
-			// Acquire poll semaphore to limit concurrent DB access.
+			// Acquire poll semaphore to limit concurrent DB access across
+			// all watchers sharing the live-poll connection pool.
 			select {
 			case b.pollSem <- struct{}{}:
 			case <-ctx.Done():
@@ -1054,10 +1061,10 @@ func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 				logger.Warn("Watcher poll error",
 					"watchID", w.WatchID(),
 					"error", err)
-				break
+				break // Exit inner loop; outer loop will wait for next wake signal.
 			}
 			if !hasMore {
-				break
+				break // All entries consumed; outer loop will wait for next wake signal.
 			}
 			// Check for cancellation between re-polls.
 			select {

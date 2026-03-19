@@ -2,6 +2,8 @@ package server
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -268,4 +270,215 @@ func TestSnapshotEventToPackedEntryPooled_ConcurrentSafety(t *testing.T) {
 	for g := 0; g < goroutines; g++ {
 		<-done
 	}
+}
+
+// ============================================================
+// RevisionsFiltered Tests
+// ============================================================
+
+// TestRevisionsFiltered tests the RevisionsFiltered method on Snapshot.
+func TestRevisionsFiltered(t *testing.T) {
+	t.Parallel()
+
+	events := []*backend.Event{
+		{EventID: 1, Revision: 10, Key: []byte("/a/1"), Value: []byte("v1"), EventType: backend.EventTypePut, CreateRevision: 10, ModRevision: 10, Version: 1},
+		{EventID: 2, Revision: 11, Key: []byte("/b/2"), Value: []byte("v2"), EventType: backend.EventTypePut, CreateRevision: 11, ModRevision: 11, Version: 1},
+		{EventID: 3, Revision: 12, Key: []byte("/a/3"), Value: []byte("v3"), EventType: backend.EventTypeDelete, CreateRevision: 5, ModRevision: 12, Version: 3},
+		{EventID: 4, Revision: 13, Key: []byte("/c/4"), Value: []byte("v4"), EventType: backend.EventTypePut, CreateRevision: 13, ModRevision: 13, Version: 1},
+	}
+
+	tests := []struct {
+		name         string
+		key          []byte
+		rangeEnd     []byte
+		backendErr   error
+		callbackErr  error
+		stopAtIndex  int // callback returns false at this index (-1 = never stop)
+		wantKeys     []string
+		wantErr      bool
+		wantErrMatch string
+	}{
+		{
+			name:        "no filter returns all events",
+			key:         nil,
+			rangeEnd:    nil,
+			stopAtIndex: -1,
+			wantKeys:    []string{"/a/1", "/b/2", "/a/3", "/c/4"},
+		},
+		{
+			name:        "exact key filter",
+			key:         []byte("/a/1"),
+			rangeEnd:    nil,
+			stopAtIndex: -1,
+			wantKeys:    []string{"/a/1"},
+		},
+		{
+			name:        "range filter [/a, /b)",
+			key:         []byte("/a"),
+			rangeEnd:    []byte("/b"),
+			stopAtIndex: -1,
+			wantKeys:    []string{"/a/1", "/a/3"},
+		},
+		{
+			name:        "range filter no matches",
+			key:         []byte("/z"),
+			rangeEnd:    []byte("/zz"),
+			stopAtIndex: -1,
+			wantKeys:    nil,
+		},
+		{
+			name:        "exact key no match",
+			key:         []byte("/nonexistent"),
+			rangeEnd:    nil,
+			stopAtIndex: -1,
+			wantKeys:    nil,
+		},
+		{
+			name:        "callback stops early",
+			key:         nil,
+			rangeEnd:    nil,
+			stopAtIndex: 1, // stop after second event
+			wantKeys:    []string{"/a/1", "/b/2"},
+		},
+		{
+			name:         "callback error propagates",
+			key:          nil,
+			rangeEnd:     nil,
+			callbackErr:  errors.New("callback failed"),
+			stopAtIndex:  0,
+			wantKeys:     []string{"/a/1"},
+			wantErr:      true,
+			wantErrMatch: "callback failed",
+		},
+		{
+			name:         "backend error propagates",
+			key:          nil,
+			rangeEnd:     nil,
+			backendErr:   errors.New("backend failure"),
+			stopAtIndex:  -1,
+			wantKeys:     nil,
+			wantErr:      true,
+			wantErrMatch: "backend failure",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			mock := &mockBackendSnapshot{
+				forEachEventFn: func(_ context.Context, _, _ int64, _ int, fn func(*backend.Event) bool) error {
+					if tt.backendErr != nil {
+						return tt.backendErr
+					}
+					for _, e := range events {
+						if !fn(e) {
+							return nil
+						}
+					}
+					return nil
+				},
+			}
+
+			snap := NewSnapshot("test", mock, nil)
+			ctx := context.Background()
+
+			var gotKeys []string
+			callCount := 0
+			err := snap.RevisionsFiltered(ctx, 1, 100, 0, tt.key, tt.rangeEnd, func(k []byte, entry PackedRevisionEntry) (bool, error) {
+				gotKeys = append(gotKeys, string(k))
+				if tt.callbackErr != nil && callCount >= tt.stopAtIndex {
+					callCount++
+					return false, tt.callbackErr
+				}
+				if tt.stopAtIndex >= 0 && callCount >= tt.stopAtIndex {
+					callCount++
+					return false, nil
+				}
+				callCount++
+				return true, nil
+			})
+
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErrMatch)
+			} else {
+				require.NoError(t, err)
+			}
+
+			if tt.wantKeys == nil {
+				assert.Empty(t, gotKeys)
+			} else {
+				assert.Equal(t, tt.wantKeys, gotKeys)
+			}
+		})
+	}
+}
+
+// TestRevisionsFiltered_PackedEntryData verifies that the packed entry
+// contains correct data from the source event.
+func TestRevisionsFiltered_PackedEntryData(t *testing.T) {
+	t.Parallel()
+
+	event := &backend.Event{
+		EventID:        42,
+		PrevEventID:    41,
+		Revision:       100,
+		CreateRevision: 50,
+		ModRevision:    100,
+		Version:        7,
+		LeaseID:        12345,
+		Key:            []byte("/test/key"),
+		Value:          []byte("test-value"),
+		EventType:      backend.EventTypePut,
+	}
+
+	mock := &mockBackendSnapshot{
+		forEachEventFn: func(_ context.Context, _, _ int64, _ int, fn func(*backend.Event) bool) error {
+			fn(event)
+			return nil
+		},
+	}
+
+	snap := NewSnapshot("test", mock, nil)
+	ctx := context.Background()
+
+	err := snap.RevisionsFiltered(ctx, 1, 200, 0, nil, nil, func(k []byte, entry PackedRevisionEntry) (bool, error) {
+		assert.Equal(t, []byte("/test/key"), k)
+		assert.Equal(t, int64(100), entry.Revision())
+		assert.Equal(t, int64(50), entry.CreateRevision())
+		assert.Equal(t, int64(100), entry.ModRevision())
+		assert.Equal(t, int64(7), entry.Version())
+		assert.Equal(t, int64(12345), entry.Lease())
+		assert.Equal(t, int64(42), entry.EventID())
+		assert.Equal(t, int64(41), entry.PrevEventID())
+		assert.Equal(t, mvccpb.PUT, entry.EventType())
+		assert.Equal(t, []byte("/test/key"), entry.Key())
+		assert.Equal(t, []byte("test-value"), entry.Value())
+		return true, nil
+	})
+	require.NoError(t, err)
+}
+
+// TestRevisionsFiltered_EmptyResultSet verifies that no callback is invoked
+// when the backend returns no events.
+func TestRevisionsFiltered_EmptyResultSet(t *testing.T) {
+	t.Parallel()
+
+	mock := &mockBackendSnapshot{
+		forEachEventFn: func(_ context.Context, _, _ int64, _ int, fn func(*backend.Event) bool) error {
+			return nil // no events
+		},
+	}
+
+	snap := NewSnapshot("test", mock, nil)
+	ctx := context.Background()
+
+	called := false
+	err := snap.RevisionsFiltered(ctx, 1, 100, 0, nil, nil, func(_ []byte, _ PackedRevisionEntry) (bool, error) {
+		called = true
+		return true, nil
+	})
+	require.NoError(t, err)
+	assert.False(t, called, "callback should not be invoked for empty result set")
 }

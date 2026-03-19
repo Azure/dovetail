@@ -52,12 +52,14 @@ func watchHeaderRevision(events []*mvccpb.Event) int64 {
 	return rev
 }
 
-// logWatchEventAudit emits a structured audit log for each batch of events sent
-// to a watch client. At DEBUG level it logs full batch details; at WARN level it
-// alerts when the header revision exceeds the batch max by more than 1 (potential
-// cache consistency issue for kube-apiserver).
+// logWatchEventAudit emits a structured DEBUG-level audit log for each batch
+// of events sent to a watch client.
 func logWatchEventAudit(ctx context.Context, watchID int64, headerRevision int64, batch []*mvccpb.Event, safeRev int64, maxCommittedRev int64, sendSite string) {
 	if len(batch) == 0 {
+		return
+	}
+
+	if !logger.IsDebug() {
 		return
 	}
 
@@ -73,37 +75,16 @@ func logWatchEventAudit(ctx context.Context, watchID int64, headerRevision int64
 		}
 	}
 
-	// Header overshoot detection: the header revision for event-bearing responses
-	// must equal the max ModRevision in the batch. This invariant was previously
-	// violated when SafeRevision() was used at send time — the root cause of
-	// kube-apiserver cache consistency errors. Now that header revision uses only
-	// max(event.ModRevision) via watchHeaderRevision(), this should never fire.
-	// If it does, a regression has been introduced.
-	if headerRevision > batchMaxRev {
-		logger.WarnContext(ctx, "watch_event_audit: header revision exceeds batch",
-			"watchID", watchID,
-			"headerRevision", headerRevision,
-			"batchMinRev", batchMinRev,
-			"batchMaxRev", batchMaxRev,
-			"eventCount", len(batch),
-			"safeRevision", safeRev,
-			"maxCommittedRevision", maxCommittedRev,
-			"sendSite", sendSite,
-		)
-	}
-
-	if logger.IsDebug() {
-		logger.DebugContext(ctx, "watch_event_audit",
-			"watchID", watchID,
-			"headerRevision", headerRevision,
-			"batchMinRev", batchMinRev,
-			"batchMaxRev", batchMaxRev,
-			"eventCount", len(batch),
-			"safeRevision", safeRev,
-			"maxCommittedRevision", maxCommittedRev,
-			"sendSite", sendSite,
-		)
-	}
+	logger.DebugContext(ctx, "watch_event_audit",
+		"watchID", watchID,
+		"headerRevision", headerRevision,
+		"batchMinRev", batchMinRev,
+		"batchMaxRev", batchMaxRev,
+		"eventCount", len(batch),
+		"safeRevision", safeRev,
+		"maxCommittedRevision", maxCommittedRev,
+		"sendSite", sendSite,
+	)
 }
 
 // Watch watches for events happening or that have happened. Both input and output

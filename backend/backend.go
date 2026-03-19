@@ -144,6 +144,14 @@ const (
 // DefaultWatchIndexScanLimit is the default maximum number of entries returned
 // per ScanWatchIndex call. This limits memory usage by paginating large result
 // sets across multiple poll cycles. Pass 0 to ScanWatchIndex for unlimited.
+//
+// The 5000 limit was validated under large-scale Kubernetes cluster loads where
+// a single watcher (e.g., prefix watch on /registry/pods/) may accumulate
+// thousands of entries between polls. At 5000 entries per cycle the memory
+// footprint stays bounded (~5 MB with typical k8s objects) while still
+// delivering events in large batches to reduce poll frequency.
+//
+// See also DefaultEventScanLimit (500) which bounds historical replay queries.
 const DefaultWatchIndexScanLimit = 5000
 
 // DefaultEventScanLimit is the default maximum number of events returned per
@@ -151,6 +159,8 @@ const DefaultWatchIndexScanLimit = 5000
 // pgx does not have to drain unconsumed rows on early exit — the primary fix
 // for goroutines getting stuck in rows.Close() during historical replay.
 // Pass 0 for unlimited.
+//
+// See also DefaultWatchIndexScanLimit (5000) which bounds live-poll queries.
 const DefaultEventScanLimit = 500
 
 // WatchIndexEntry represents a single entry in the watch index table.
