@@ -37,9 +37,7 @@ func (s *Snapshot) Close() error {
 	// If backend is closed, the cleanup channel is closed - do synchronous cleanup.
 	// Check this before trying to send to avoid panic on closed channel.
 	if s.backend.closed.Load() {
-		rbCtx, rbCancel := context.WithTimeout(context.Background(), cleanupRollbackTimeout)
-		_ = s.tx.Rollback(rbCtx)
-		rbCancel()
+		rollbackWithTimeout(s.tx)
 		s.conn.Release()
 		return nil
 	}
@@ -56,9 +54,7 @@ func (s *Snapshot) Close() error {
 			logger.Warn("Cleanup channel full, using synchronous fallback",
 				"total_fallbacks", s.backend.cleanupFallbacks.Load())
 		}
-		rbCtx, rbCancel := context.WithTimeout(context.Background(), cleanupRollbackTimeout)
-		_ = s.tx.Rollback(rbCtx)
-		rbCancel()
+		rollbackWithTimeout(s.tx)
 		s.conn.Release()
 	}
 	return nil
