@@ -210,6 +210,24 @@ func (p *postgres) ClearData() error {
 		return fmt.Errorf("failed to drop dovetail sequences: %w", err)
 	}
 
+	// Clear watch registry tables so stale entries from prior tests
+	// don't cause peer-ack timeouts in multi-instance tests
+	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE kv_watch_registry"); err != nil {
+		return fmt.Errorf("failed to truncate kv_watch_registry: %w", err)
+	}
+	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE watch_registry_ack"); err != nil {
+		return fmt.Errorf("failed to truncate watch_registry_ack: %w", err)
+	}
+	if _, err := p.pool.Exec(ctx, "UPDATE watch_registry_version SET version = 0 WHERE id = true"); err != nil {
+		return fmt.Errorf("failed to reset watch_registry_version: %w", err)
+	}
+	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE kv_watch_index"); err != nil {
+		return fmt.Errorf("failed to truncate kv_watch_index: %w", err)
+	}
+	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE kv_watch_sequences"); err != nil {
+		return fmt.Errorf("failed to truncate kv_watch_sequences: %w", err)
+	}
+
 	return nil
 }
 

@@ -987,7 +987,7 @@ func (t *Transaction) UpdateWatchRegistryAck(ctx context.Context, instanceID str
 		INSERT INTO watch_registry_ack (instance_id, acked_version, startup_epoch, heartbeat_at)
 		VALUES ($1, $2, $3, now())
 		ON CONFLICT (instance_id)
-		DO UPDATE SET acked_version = $2, startup_epoch = $3, heartbeat_at = now()
+		DO UPDATE SET acked_version = GREATEST(watch_registry_ack.acked_version, $2), startup_epoch = $3, heartbeat_at = now()
 	`, instanceID, version, startupEpoch)
 	if err != nil {
 		return fmt.Errorf("failed to update watch registry ack: %w", err)

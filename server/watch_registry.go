@@ -213,6 +213,16 @@ func (wr *WatchRegistry) Stop() error {
 	}
 	wr.wg.Wait()
 
+	// Clean up own ack entry so peers don't see a stale entry from this instance.
+	// Best-effort: TTL-based CleanupStaleWatchRegistryAcks is the fallback.
+	if wr.pool != nil {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), registryBackendTimeout)
+		defer cleanupCancel()
+		if _, err := wr.pool.Exec(cleanupCtx, "DELETE FROM watch_registry_ack WHERE instance_id = $1", wr.instanceID); err != nil {
+			logger.Warn("WatchRegistry: Failed to clean up ack entry on stop", "error", err, "instanceID", wr.instanceID)
+		}
+	}
+
 	// Remove all local registrations from the backend
 	wr.mu.Lock()
 	defer wr.mu.Unlock()
@@ -1096,7 +1106,6 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 
 	// Add any new cluster patterns locally (with refCount=0 to indicate cluster-only)
 	wr.mu.Lock()
-	defer wr.mu.Unlock()
 
 	// Track which patterns were found
 	foundPatterns := make(map[string]bool)
@@ -1164,9 +1173,11 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 		}
 	}
 
+	wr.mu.Unlock()
+
 	// Write an ack for the current version to signal the registering peer that
-	// this instance has loaded the new patterns. The ack is written in its own
-	// transaction (outside the RLock above, which has been released by Unlock).
+	// this instance has loaded the new patterns. The ack is written outside the
+	// write lock to avoid blocking Match()/HasMatches() during the DB round-trip.
 	wr.ackCurrentVersion(currentVersion)
 }
 
