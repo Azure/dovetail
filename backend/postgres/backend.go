@@ -105,6 +105,16 @@ const (
 	DefaultReadMinConns int32 = 10
 )
 
+// rollbackWithTimeout issues a Rollback with a bounded timeout so a slow
+// or unreachable server cannot block the caller indefinitely. If the
+// Rollback exceeds cleanupRollbackTimeout, pgx destroys the connection
+// (safe — the pool creates a replacement).
+func rollbackWithTimeout(tx pgx.Tx) {
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupRollbackTimeout)
+	_ = tx.Rollback(ctx)
+	cancel()
+}
+
 // PoolConfig holds connection pool configuration for the PostgreSQL backend
 type PoolConfig struct {
 	WriteMaxConns int32
@@ -634,9 +644,7 @@ func (b *Backend) cleanupWorker() {
 						return // Channel closed
 					}
 					if item != nil && item.tx != nil {
-						rbCtx, rbCancel := context.WithTimeout(context.Background(), cleanupRollbackTimeout)
-						_ = item.tx.Rollback(rbCtx)
-						rbCancel()
+						rollbackWithTimeout(item.tx)
 					}
 					if item != nil && item.conn != nil {
 						item.conn.Release()
@@ -650,9 +658,7 @@ func (b *Backend) cleanupWorker() {
 				return // Channel closed
 			}
 			if item != nil && item.tx != nil {
-				rbCtx, rbCancel := context.WithTimeout(context.Background(), cleanupRollbackTimeout)
-				_ = item.tx.Rollback(rbCtx)
-				rbCancel()
+				rollbackWithTimeout(item.tx)
 			}
 			if item != nil && item.conn != nil {
 				item.conn.Release()
@@ -745,46 +751,7 @@ func (b *Backend) BeginPipelined(ctx context.Context) (backend.PipelinedTxn, err
 // IMPORTANT: Callers MUST call Close() when done to release the connection back
 // to the pool. Failing to close snapshots will exhaust the connection pool.
 func (b *Backend) GetSnapshot(ctx context.Context) (backend.Snapshot, error) {
-	// Check if backend context is already cancelled
-	select {
-	case <-b.ctx.Done():
-		return nil, fmt.Errorf("backend is closing: %w", b.ctx.Err())
-	default:
-	}
-
-	// Check if caller's context is already cancelled
-	select {
-	case <-ctx.Done():
-		return nil, fmt.Errorf("context cancelled: %w", ctx.Err())
-	default:
-	}
-
-	// Acquire a dedicated connection from the READ pool using the caller's context.
-	// acquireCtx adds a safety-net deadline if the caller's context has none,
-	// preventing indefinite blocking when the pool is exhausted.
-	acquireCtx, acquireCancel := b.acquireCtx(ctx)
-	defer acquireCancel()
-	conn, err := b.readPool.Acquire(acquireCtx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to acquire connection for snapshot: %w", err)
-	}
-
-	// Start a REPEATABLE READ read-only transaction for snapshot isolation
-	tx, err := conn.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
-	})
-	if err != nil {
-		conn.Release()
-		return nil, fmt.Errorf("failed to begin snapshot transaction: %w", err)
-	}
-
-	return &Snapshot{
-		backend: b,
-		conn:    conn,
-		tx:      tx,
-		ctx:     b.ctx, // Use backend context for ongoing operations
-	}, nil
+	return b.getSnapshotFromPool(ctx, b.readPool, "snapshot")
 }
 
 // GetLivePollSnapshot creates a read-only snapshot from the dedicated live-poll pool.
@@ -798,7 +765,12 @@ func (b *Backend) GetLivePollSnapshot(ctx context.Context) (backend.Snapshot, er
 	if b.livePollPool == nil {
 		return b.GetSnapshot(ctx)
 	}
+	return b.getSnapshotFromPool(ctx, b.livePollPool, "live-poll snapshot")
+}
 
+// getSnapshotFromPool acquires a connection from pool, starts a REPEATABLE READ
+// read-only transaction, and returns a Snapshot. The label is used in error messages.
+func (b *Backend) getSnapshotFromPool(ctx context.Context, pool *pgxpool.Pool, label string) (backend.Snapshot, error) {
 	// Check if backend context is already cancelled
 	select {
 	case <-b.ctx.Done():
@@ -813,12 +785,14 @@ func (b *Backend) GetLivePollSnapshot(ctx context.Context) (backend.Snapshot, er
 	default:
 	}
 
-	// Acquire from the dedicated live-poll pool
+	// Acquire a dedicated connection using the caller's context.
+	// acquireCtx adds a safety-net deadline if the caller's context has none,
+	// preventing indefinite blocking when the pool is exhausted.
 	acquireCtx, acquireCancel := b.acquireCtx(ctx)
 	defer acquireCancel()
-	conn, err := b.livePollPool.Acquire(acquireCtx)
+	conn, err := pool.Acquire(acquireCtx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to acquire connection for live-poll snapshot: %w", err)
+		return nil, fmt.Errorf("failed to acquire connection for %s: %w", label, err)
 	}
 
 	// Start a REPEATABLE READ read-only transaction for snapshot isolation
@@ -828,7 +802,7 @@ func (b *Backend) GetLivePollSnapshot(ctx context.Context) (backend.Snapshot, er
 	})
 	if err != nil {
 		conn.Release()
-		return nil, fmt.Errorf("failed to begin live-poll snapshot transaction: %w", err)
+		return nil, fmt.Errorf("failed to begin %s transaction: %w", label, err)
 	}
 
 	return &Snapshot{
