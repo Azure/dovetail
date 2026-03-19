@@ -619,6 +619,7 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 			END AS resource_type,
 			count(*) AS cnt
 		FROM kv_latest
+		WHERE event_type = 0
 		GROUP BY resource_type
 		ORDER BY cnt DESC
 	`)
