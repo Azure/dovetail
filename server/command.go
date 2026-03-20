@@ -1979,6 +1979,16 @@ func (cq *CommandQueue) logPoolStats() {
 			"acquireDuration", fmt.Sprintf("%.2fms", float64(lpStats.AcquireDuration().Nanoseconds())/1e6),
 		)
 	}
+
+	if leaseStats := backend.LeasePoolStats(); leaseStats != nil {
+		logger.Info("LeasePool",
+			"total", leaseStats.TotalConns(),
+			"inUse", leaseStats.AcquiredConns(),
+			"idle", leaseStats.IdleConns(),
+			"acquireCount", leaseStats.AcquireCount(),
+			"acquireDuration", fmt.Sprintf("%.2fms", float64(leaseStats.AcquireDuration().Nanoseconds())/1e6),
+		)
+	}
 }
 
 // summarizeInts returns a compact string representation of an int slice

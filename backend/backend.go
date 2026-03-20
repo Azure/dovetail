@@ -844,6 +844,20 @@ type LivePollSnapshotBackend interface {
 	GetLivePollSnapshot(ctx context.Context) (Snapshot, error)
 }
 
+// LeasePoolBackend is implemented by backends that provide a dedicated
+// connection pool for lease write operations (keepalive, grant, revoke, expiry).
+// This eliminates contention between high-frequency lease operations and
+// KV write operations that share the main write pool. At scale (100K+ nodes
+// renewing leases every ~10s), lease keepalives can starve the write pool
+// and cause KV/Txn timeouts.
+type LeasePoolBackend interface {
+	Backend
+
+	// BeginLease creates a pipelined transaction from the dedicated lease pool.
+	// Falls back to BeginPipelined on the write pool if no lease pool is configured.
+	BeginLease(ctx context.Context) (PipelinedTxn, error)
+}
+
 // EventFetcher is implemented by types that can fetch events by ID.
 // This is used by the event cache to load events from the database.
 type EventFetcher interface {

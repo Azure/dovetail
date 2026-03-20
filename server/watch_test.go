@@ -32,6 +32,9 @@ func (m *mockWatchStorer) CompactedRevision() int64                      { retur
 func (m *mockWatchStorer) MaxCommittedRevision() int64                   { return 0 }
 func (m *mockWatchStorer) SafeRevision() int64                           { return 0 }
 func (m *mockWatchStorer) Begin(_ context.Context) (*Transaction, error) { return nil, nil }
+func (m *mockWatchStorer) BeginLease(_ context.Context) (*Transaction, error) {
+	return nil, nil
+}
 func (m *mockWatchStorer) Snapshot(_ context.Context) (*Snapshot, error) { return nil, nil }
 func (m *mockWatchStorer) LivePollSnapshot(_ context.Context) (*Snapshot, error) {
 	return nil, nil
