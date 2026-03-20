@@ -176,8 +176,8 @@ type Options struct {
 	CacheMaxDiskUsage int64 // Maximum disk space for on-disk cache in bytes (default 10 GB)
 	CacheShardCount   int   // Number of shards in in-memory cache (default 128, must be power of 2)
 
-	// Pebble disk cache tuning (C18)
-	CacheDiskEnabled                     *bool // Enable Pebble disk cache layer (default true, nil = true)
+	// Cache toggle + Pebble disk cache tuning (C18)
+	CacheEnabled                         *bool // Enable event cache (both memory and disk). nil = default (true)
 	CacheDiskMemTableSize                int   // Pebble memtable size in bytes (default 32 MB)
 	CacheDiskMemTableStopWritesThreshold int   // Memtables allowed before write stall (default 4)
 	CacheDiskMaxConcurrentCompactions    int   // Max concurrent Pebble compactions (default 2)
@@ -281,8 +281,8 @@ func NewServer(opts *Options) (*Server, error) {
 		concreteStore.sequencerBatchSize = opts.SequencerBatchSize
 		concreteStore.compactionBatchSize = opts.CompactionBatchSize
 
-		// Wire Pebble disk cache tuning parameters to the CacheManager
-		concreteStore.cacheManager.diskEnabled = opts.CacheDiskEnabled
+		// Wire cache toggle and Pebble disk cache tuning parameters to the CacheManager
+		concreteStore.cacheManager.enabled = opts.CacheEnabled
 		concreteStore.cacheManager.diskMemTableSize = opts.CacheDiskMemTableSize
 		concreteStore.cacheManager.diskMemTableStopWritesThreshold = opts.CacheDiskMemTableStopWritesThreshold
 		concreteStore.cacheManager.diskMaxConcurrentCompactions = opts.CacheDiskMaxConcurrentCompactions
