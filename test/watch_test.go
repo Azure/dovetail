@@ -176,11 +176,14 @@ func TestWatch_Comprehensive(t *testing.T) {
 		case resp := <-ch:
 			require.NoError(t, resp.Err())
 			require.Len(t, resp.Events, 1)
-			require.Equal(t, clientv3.EventTypeDelete, resp.Events[0].Type)
-			require.Equal(t, key, string(resp.Events[0].Kv.Key))
-			require.Empty(t, resp.Events[0].Kv.Value) // Delete events should have empty value
-			require.NotNil(t, resp.Events[0].PrevKv)
-			require.Equal(t, "to-delete", string(resp.Events[0].PrevKv.Value))
+			event := resp.Events[0]
+			require.Equal(t, clientv3.EventTypeDelete, event.Type)
+			require.Equal(t, key, string(event.Kv.Key))
+			require.Empty(t, event.Kv.Value, "DELETE events should have empty value")
+			require.Equal(t, int64(0), event.Kv.CreateRevision, "DELETE events should have CreateRevision=0")
+			require.Equal(t, int64(0), event.Kv.Version, "DELETE events should have Version=0")
+			require.NotNil(t, event.PrevKv)
+			require.Equal(t, "to-delete", string(event.PrevKv.Value))
 		case <-ctx.Done():
 			t.Fatal("timeout waiting for watch event")
 		}
@@ -1969,6 +1972,756 @@ func TestWatch_ExactWriteOrder(t *testing.T) {
 		}
 
 		t.Logf("Successfully verified all %d events received in exact write order", receivedEvents)
+	})
+}
+
+// TestWatch_DeleteEvents verifies that DELETE events are correctly delivered
+// to watchers across all watch types (prefix, range, range-delete, re-creation
+// cycles, filter options) with correct etcd-convention field values.
+func TestWatch_DeleteEvents(t *testing.T) {
+	cli := mustSetup(t)
+	ctx := context.Background()
+
+	t.Run("PrefixWatchReceivesDeleteEvents", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, watchTimeout())
+		defer cancel()
+
+		prefix := fmt.Sprintf("prefix-del-%d/", time.Now().UnixNano())
+		keys := []string{prefix + "key1", prefix + "key2", prefix + "key3"}
+		values := []string{"val1", "val2", "val3"}
+
+		// Create 3 keys under the prefix
+		var lastPutRev int64
+		for i, key := range keys {
+			resp, err := cli.Put(ctx, key, values[i])
+			require.NoError(t, err)
+			lastPutRev = resp.Header.Revision
+		}
+
+		// Start prefix watch from after the PUTs
+		watcher := clientv3.NewWatcher(cli)
+		defer watcher.Close()
+
+		ch := watcher.Watch(ctx, prefix, clientv3.WithPrefix(), clientv3.WithPrevKV(),
+			clientv3.WithRev(lastPutRev+1), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
+
+		// Delete key2
+		_, err := cli.Delete(ctx, keys[1])
+		require.NoError(t, err)
+
+		// Verify the DELETE event
+		select {
+		case resp := <-ch:
+			require.NoError(t, resp.Err())
+			require.Len(t, resp.Events, 1)
+			event := resp.Events[0]
+			require.Equal(t, clientv3.EventTypeDelete, event.Type, "expected DELETE event type")
+			require.Equal(t, keys[1], string(event.Kv.Key), "expected deleted key")
+			require.Empty(t, event.Kv.Value, "DELETE events should have empty value")
+			require.Equal(t, int64(0), event.Kv.CreateRevision, "DELETE events should have CreateRevision=0")
+			require.Equal(t, int64(0), event.Kv.Version, "DELETE events should have Version=0")
+			require.NotNil(t, event.PrevKv, "PrevKv should be set when WithPrevKV is used")
+			require.Equal(t, values[1], string(event.PrevKv.Value), "PrevKv should contain the last PUT value")
+		case <-ctx.Done():
+			t.Fatal("timeout waiting for DELETE event on prefix watch")
+		}
+	})
+
+	t.Run("RangeWatchReceivesDeleteEvents", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, watchTimeout())
+		defer cancel()
+
+		base := fmt.Sprintf("range-del-%d/", time.Now().UnixNano())
+		keys := []string{base + "a", base + "b", base + "c"}
+		values := []string{"alpha", "bravo", "charlie"}
+
+		// Create 3 keys in range
+		var lastPutRev int64
+		for i, key := range keys {
+			resp, err := cli.Put(ctx, key, values[i])
+			require.NoError(t, err)
+			lastPutRev = resp.Header.Revision
+		}
+
+		// Start range watch [base+"a", base+"d")
+		watcher := clientv3.NewWatcher(cli)
+		defer watcher.Close()
+
+		ch := watcher.Watch(ctx, base+"a", clientv3.WithRange(base+"d"), clientv3.WithPrevKV(),
+			clientv3.WithRev(lastPutRev+1), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
+
+		// Delete key "b"
+		_, err := cli.Delete(ctx, keys[1])
+		require.NoError(t, err)
+
+		// Verify the DELETE event
+		select {
+		case resp := <-ch:
+			require.NoError(t, resp.Err())
+			require.Len(t, resp.Events, 1)
+			event := resp.Events[0]
+			require.Equal(t, clientv3.EventTypeDelete, event.Type, "expected DELETE event type")
+			require.Equal(t, keys[1], string(event.Kv.Key), "expected deleted key")
+			require.Empty(t, event.Kv.Value, "DELETE events should have empty value")
+			require.Equal(t, int64(0), event.Kv.CreateRevision, "DELETE events should have CreateRevision=0")
+			require.Equal(t, int64(0), event.Kv.Version, "DELETE events should have Version=0")
+			require.NotNil(t, event.PrevKv, "PrevKv should be set when WithPrevKV is used")
+			require.Equal(t, values[1], string(event.PrevKv.Value), "PrevKv should contain the last PUT value")
+		case <-ctx.Done():
+			t.Fatal("timeout waiting for DELETE event on range watch")
+		}
+	})
+
+	t.Run("RangeDeleteGeneratesPerKeyEvents", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 2*watchTimeout())
+		defer cancel()
+
+		prefix := fmt.Sprintf("rdel-%d/", time.Now().UnixNano())
+		keys := []string{
+			prefix + "key-01",
+			prefix + "key-02",
+			prefix + "key-03",
+			prefix + "key-04",
+			prefix + "key-05",
+		}
+		values := []string{"v1", "v2", "v3", "v4", "v5"}
+
+		// Create 5 keys under prefix
+		var lastPutRev int64
+		for i, key := range keys {
+			resp, err := cli.Put(ctx, key, values[i])
+			require.NoError(t, err)
+			lastPutRev = resp.Header.Revision
+		}
+
+		// Start prefix watch from after PUTs
+		watcher := clientv3.NewWatcher(cli)
+		defer watcher.Close()
+
+		ch := watcher.Watch(ctx, prefix, clientv3.WithPrefix(), clientv3.WithPrevKV(),
+			clientv3.WithRev(lastPutRev+1), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
+
+		// Range delete all keys under prefix in a single call
+		delResp, err := cli.Delete(ctx, prefix, clientv3.WithPrefix())
+		require.NoError(t, err)
+		require.Equal(t, int64(len(keys)), delResp.Deleted, "should delete all %d keys", len(keys))
+
+		// Collect all DELETE events
+		type deleteEvent struct {
+			key    string
+			prevKv string
+			modRev int64
+		}
+		var events []deleteEvent
+		timeout := time.After(watchTimeout())
+
+		for len(events) < len(keys) {
+			select {
+			case resp := <-ch:
+				require.NoError(t, resp.Err())
+				for _, event := range resp.Events {
+					require.Equal(t, clientv3.EventTypeDelete, event.Type,
+						"all events from range delete should be DELETE type")
+					require.Empty(t, event.Kv.Value, "DELETE events should have empty value")
+					require.Equal(t, int64(0), event.Kv.CreateRevision,
+						"DELETE events should have CreateRevision=0")
+					require.Equal(t, int64(0), event.Kv.Version,
+						"DELETE events should have Version=0")
+					require.NotNil(t, event.PrevKv, "PrevKv should be set")
+
+					events = append(events, deleteEvent{
+						key:    string(event.Kv.Key),
+						prevKv: string(event.PrevKv.Value),
+						modRev: event.Kv.ModRevision,
+					})
+				}
+			case <-timeout:
+				t.Fatalf("timeout: received %d of %d expected DELETE events", len(events), len(keys))
+			}
+		}
+
+		require.Len(t, events, len(keys), "should receive exactly %d DELETE events", len(keys))
+
+		// Verify events are in key order (lexicographic)
+		for i, event := range events {
+			require.Equal(t, keys[i], event.key,
+				"event %d: expected key %s, got %s", i, keys[i], event.key)
+			require.Equal(t, values[i], event.prevKv,
+				"event %d: expected PrevKv value %s, got %s", i, values[i], event.prevKv)
+		}
+
+		// All DELETE events from a single range delete should share the same revision
+		for i := 1; i < len(events); i++ {
+			require.Equal(t, events[0].modRev, events[i].modRev,
+				"all DELETE events from a single range delete should share the same ModRevision")
+		}
+
+		t.Logf("Successfully verified %d DELETE events in key order with shared revision %d",
+			len(events), events[0].modRev)
+	})
+
+	t.Run("CreateDeleteCreateCycle", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 2*watchTimeout())
+		defer cancel()
+
+		prefix := fmt.Sprintf("cdc-cycle-%d/", time.Now().UnixNano())
+		key := prefix + "pod"
+
+		// Start prefix watch
+		watcher := clientv3.NewWatcher(cli)
+		defer watcher.Close()
+
+		ch := watcher.Watch(ctx, prefix, clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
+
+		// Round 1: create → delete
+		putResp1, err := cli.Put(ctx, key, "generation-1")
+		require.NoError(t, err)
+		createRev1 := putResp1.Header.Revision
+
+		_, err = cli.Delete(ctx, key)
+		require.NoError(t, err)
+
+		// Round 2: re-create → delete
+		putResp2, err := cli.Put(ctx, key, "generation-2")
+		require.NoError(t, err)
+		createRev2 := putResp2.Header.Revision
+
+		_, err = cli.Delete(ctx, key)
+		require.NoError(t, err)
+
+		// Round 3: re-create (final)
+		putResp3, err := cli.Put(ctx, key, "generation-3")
+		require.NoError(t, err)
+		createRev3 := putResp3.Header.Revision
+
+		// Each re-creation must get a new CreateRevision
+		require.Less(t, createRev1, createRev2, "createRev2 should be greater than createRev1")
+		require.Less(t, createRev2, createRev3, "createRev3 should be greater than createRev2")
+
+		// Expected event sequence: PUT, DELETE, PUT, DELETE, PUT
+		type expectedEvent struct {
+			eventType     mvccpb.Event_EventType
+			value         string
+			createRev     int64
+			version       int64
+			checkCreateRv bool // whether to assert CreateRevision
+		}
+		expected := []expectedEvent{
+			{clientv3.EventTypePut, "generation-1", createRev1, 1, true},
+			{clientv3.EventTypeDelete, "", 0, 0, true},
+			{clientv3.EventTypePut, "generation-2", createRev2, 1, true},
+			{clientv3.EventTypeDelete, "", 0, 0, true},
+			{clientv3.EventTypePut, "generation-3", createRev3, 1, true},
+		}
+
+		// Collect all 5 events
+		var receivedEvents []*clientv3.Event
+		timeout := time.After(watchTimeout())
+
+		for len(receivedEvents) < len(expected) {
+			select {
+			case resp := <-ch:
+				require.NoError(t, resp.Err())
+				for _, event := range resp.Events {
+					receivedEvents = append(receivedEvents, event)
+				}
+			case <-timeout:
+				t.Fatalf("timeout: received %d of %d expected events", len(receivedEvents), len(expected))
+			}
+		}
+
+		require.Len(t, receivedEvents, len(expected), "should receive exactly %d events", len(expected))
+
+		// Verify each event
+		var lastModRev int64
+		for i, event := range receivedEvents {
+			exp := expected[i]
+			require.Equal(t, exp.eventType, event.Type,
+				"event %d: expected type %v", i, exp.eventType)
+			require.Equal(t, key, string(event.Kv.Key),
+				"event %d: all events should be for the same key", i)
+
+			if exp.eventType == clientv3.EventTypePut {
+				require.Equal(t, exp.value, string(event.Kv.Value),
+					"event %d: expected value %s", i, exp.value)
+			} else {
+				require.Empty(t, event.Kv.Value,
+					"event %d: DELETE events should have empty value", i)
+			}
+
+			if exp.checkCreateRv {
+				require.Equal(t, exp.createRev, event.Kv.CreateRevision,
+					"event %d: expected CreateRevision=%d", i, exp.createRev)
+				require.Equal(t, exp.version, event.Kv.Version,
+					"event %d: expected Version=%d", i, exp.version)
+			}
+
+			// Verify monotonic revisions
+			require.Greater(t, event.Kv.ModRevision, lastModRev,
+				"event %d: revision should be monotonically increasing", i)
+			lastModRev = event.Kv.ModRevision
+		}
+
+		t.Logf("Successfully verified create-delete-create cycle: createRevs=%d,%d,%d",
+			createRev1, createRev2, createRev3)
+	})
+
+	t.Run("NOPUTFilterDeliversOnlyDeletes", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, watchTimeout())
+		defer cancel()
+
+		prefix := fmt.Sprintf("noput-filter-%d/", time.Now().UnixNano())
+		keys := []string{prefix + "key1", prefix + "key2", prefix + "key3"}
+
+		// Create 3 keys
+		var lastPutRev int64
+		for _, key := range keys {
+			resp, err := cli.Put(ctx, key, "initial")
+			require.NoError(t, err)
+			lastPutRev = resp.Header.Revision
+		}
+
+		// Start prefix watch with NOPUT filter (WithFilterPut)
+		watcher := clientv3.NewWatcher(cli)
+		defer watcher.Close()
+
+		ch := watcher.Watch(ctx, prefix, clientv3.WithPrefix(), clientv3.WithFilterPut(),
+			clientv3.WithRev(lastPutRev+1), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
+
+		// PUT a 4th key — should NOT be delivered
+		_, err := cli.Put(ctx, prefix+"key4", "new-key")
+		require.NoError(t, err)
+
+		// DELETE key1 — should be delivered
+		_, err = cli.Delete(ctx, keys[0])
+		require.NoError(t, err)
+
+		// Verify only the DELETE event arrives
+		select {
+		case resp := <-ch:
+			require.NoError(t, resp.Err())
+			require.Len(t, resp.Events, 1)
+			event := resp.Events[0]
+			require.Equal(t, clientv3.EventTypeDelete, event.Type,
+				"NOPUT filter should only deliver DELETE events")
+			require.Equal(t, keys[0], string(event.Kv.Key))
+		case <-ctx.Done():
+			t.Fatal("timeout waiting for DELETE event with NOPUT filter")
+		}
+
+		// Verify no additional events arrive (the PUT should have been filtered)
+		select {
+		case resp := <-ch:
+			if !resp.IsProgressNotify() {
+				t.Fatalf("received unexpected event with NOPUT filter: type=%v key=%s",
+					resp.Events[0].Type, string(resp.Events[0].Kv.Key))
+			}
+		case <-time.After(500 * time.Millisecond):
+			// Correct: no PUT events leaked through
+		}
+	})
+
+	t.Run("DeleteWithoutPrevKvFlag", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, watchTimeout())
+		defer cancel()
+
+		key := fmt.Sprintf("del-no-prevkv-%d", time.Now().UnixNano())
+
+		// Create the key
+		putResp, err := cli.Put(ctx, key, "some-value")
+		require.NoError(t, err)
+
+		// Start watch WITHOUT WithPrevKV
+		watcher := clientv3.NewWatcher(cli)
+		defer watcher.Close()
+
+		ch := watcher.Watch(ctx, key, clientv3.WithRev(putResp.Header.Revision+1),
+			clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
+
+		// Delete the key
+		_, err = cli.Delete(ctx, key)
+		require.NoError(t, err)
+
+		// Verify DELETE event with no PrevKv
+		select {
+		case resp := <-ch:
+			require.NoError(t, resp.Err())
+			require.Len(t, resp.Events, 1)
+			event := resp.Events[0]
+			require.Equal(t, clientv3.EventTypeDelete, event.Type)
+			require.Equal(t, key, string(event.Kv.Key))
+			require.Empty(t, event.Kv.Value, "DELETE events should have empty value")
+			require.Equal(t, int64(0), event.Kv.CreateRevision,
+				"DELETE events should have CreateRevision=0")
+			require.Equal(t, int64(0), event.Kv.Version,
+				"DELETE events should have Version=0")
+			require.Nil(t, event.PrevKv,
+				"PrevKv should be nil when WithPrevKV is not used")
+		case <-ctx.Done():
+			t.Fatal("timeout waiting for DELETE event without PrevKv")
+		}
+	})
+
+	// ConcurrentBatchMixedPutDelete fires PUTs and DELETEs from multiple goroutines
+	// simultaneously to exercise the multi-command batch path in executeBatchGroup.
+	// When multiple writers target different keys under the same prefix, their commands
+	// may be batched into a single transaction. This test verifies that:
+	// 1. All events (PUTs and DELETEs) are delivered to a prefix watcher
+	// 2. Events arrive in monotonically increasing revision order
+	// 3. DELETE events have correct etcd-convention fields (CreateRevision=0, Version=0)
+	// 4. No events are lost or duplicated under concurrent write pressure
+	t.Run("ConcurrentBatchMixedPutDelete", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 3*watchTimeout())
+		defer cancel()
+
+		prefix := fmt.Sprintf("concurrent-batch-%d/", time.Now().UnixNano())
+		numKeys := 10
+
+		// Phase 1: Create all keys sequentially so we have something to delete
+		for i := 0; i < numKeys; i++ {
+			_, err := cli.Put(ctx, fmt.Sprintf("%skey-%02d", prefix, i), fmt.Sprintf("initial-%d", i))
+			require.NoError(t, err)
+		}
+
+		// Get current revision after setup
+		getResp, err := cli.Get(ctx, prefix, clientv3.WithPrefix(), clientv3.WithCountOnly())
+		require.NoError(t, err)
+		watchStartRev := getResp.Header.Revision + 1
+
+		// Start prefix watcher before concurrent writes
+		watcher := clientv3.NewWatcher(cli)
+		defer watcher.Close()
+
+		ch := watcher.Watch(ctx, prefix, clientv3.WithPrefix(), clientv3.WithPrevKV(),
+			clientv3.WithRev(watchStartRev), clientv3.WithCreatedNotify())
+		waitForWatchCreated(t, ch, watchTimeout())
+
+		// Phase 2: Fire concurrent PUTs and DELETEs from multiple goroutines.
+		// Even-numbered keys get deleted, odd-numbered keys get updated.
+		// This creates a mixed PUT+DELETE workload that is likely to batch.
+		var wg sync.WaitGroup
+		errCh := make(chan error, numKeys)
+
+		for i := 0; i < numKeys; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				key := fmt.Sprintf("%skey-%02d", prefix, idx)
+				if idx%2 == 0 {
+					// DELETE even-numbered keys
+					_, err := cli.Delete(ctx, key)
+					if err != nil {
+						errCh <- fmt.Errorf("delete key-%02d: %w", idx, err)
+					}
+				} else {
+					// UPDATE odd-numbered keys
+					_, err := cli.Put(ctx, key, fmt.Sprintf("updated-%d", idx))
+					if err != nil {
+						errCh <- fmt.Errorf("put key-%02d: %w", idx, err)
+					}
+				}
+			}(i)
+		}
+
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			require.NoError(t, err)
+		}
+
+		// Phase 3: Collect all events from the watcher
+		// Expect numKeys events total: numKeys/2 DELETEs + numKeys/2 PUTs
+		expectedEvents := numKeys
+		var events []*clientv3.Event
+		timeout := time.After(watchTimeout())
+
+		for len(events) < expectedEvents {
+			select {
+			case resp := <-ch:
+				require.NoError(t, resp.Err())
+				events = append(events, resp.Events...)
+			case <-timeout:
+				t.Fatalf("timeout: received %d of %d expected events", len(events), expectedEvents)
+			}
+		}
+
+		require.Len(t, events, expectedEvents,
+			"should receive exactly %d events (%d PUTs + %d DELETEs)",
+			expectedEvents, numKeys/2, numKeys/2)
+
+		// Phase 4: Validate events
+		var putCount, deleteCount int
+		var lastModRev int64
+		deleteKeys := make(map[string]bool)
+		putKeys := make(map[string]bool)
+
+		for i, event := range events {
+			// Revisions must be monotonically non-decreasing
+			// (concurrent ops in the same batch may share a revision)
+			require.GreaterOrEqual(t, event.Kv.ModRevision, lastModRev,
+				"event %d: revision %d should be >= previous %d",
+				i, event.Kv.ModRevision, lastModRev)
+			lastModRev = event.Kv.ModRevision
+
+			switch event.Type {
+			case clientv3.EventTypePut:
+				putCount++
+				putKeys[string(event.Kv.Key)] = true
+				require.NotEmpty(t, event.Kv.Value, "PUT events should have a value")
+				require.Greater(t, event.Kv.CreateRevision, int64(0),
+					"PUT events should have CreateRevision > 0")
+				require.Greater(t, event.Kv.Version, int64(0),
+					"PUT events should have Version > 0")
+				require.NotNil(t, event.PrevKv, "PrevKv should be set for updates")
+
+			case clientv3.EventTypeDelete:
+				deleteCount++
+				deleteKeys[string(event.Kv.Key)] = true
+				require.Empty(t, event.Kv.Value,
+					"DELETE events should have empty value")
+				require.Equal(t, int64(0), event.Kv.CreateRevision,
+					"DELETE events should have CreateRevision=0")
+				require.Equal(t, int64(0), event.Kv.Version,
+					"DELETE events should have Version=0")
+				require.NotNil(t, event.PrevKv,
+					"DELETE PrevKv should be set (WithPrevKV was used)")
+			}
+		}
+
+		require.Equal(t, numKeys/2, putCount,
+			"should have %d PUT events", numKeys/2)
+		require.Equal(t, numKeys/2, deleteCount,
+			"should have %d DELETE events", numKeys/2)
+
+		// Verify the correct keys were PUT vs DELETEd
+		for i := 0; i < numKeys; i++ {
+			key := fmt.Sprintf("%skey-%02d", prefix, i)
+			if i%2 == 0 {
+				require.True(t, deleteKeys[key],
+					"even key %s should have been deleted", key)
+			} else {
+				require.True(t, putKeys[key],
+					"odd key %s should have been updated", key)
+			}
+		}
+
+		t.Logf("Successfully verified %d concurrent events (%d PUTs + %d DELETEs) "+
+			"with monotonic revisions", len(events), putCount, deleteCount)
+	})
+}
+
+// TestWatch_DeleteEventOrdering verifies that historical replay delivers DELETE
+// events in correct write order to new watchers. This is critical for Kubernetes
+// list-then-watch patterns where a new watcher must see the complete history.
+func TestWatch_DeleteEventOrdering(t *testing.T) {
+	cli := mustSetup(t)
+	ctx := context.Background()
+
+	t.Run("HistoricalDeleteEventsInWriteOrder", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 2*watchTimeout())
+		defer cancel()
+
+		prefix := fmt.Sprintf("hist-del-order-%d/", time.Now().UnixNano())
+
+		// Write a mixed sequence of PUTs and DELETEs
+		// Sequence: PUT key1, PUT key2, PUT key3, DELETE key2, PUT key4, DELETE key1
+		putResp1, err := cli.Put(ctx, prefix+"key1", "val1")
+		require.NoError(t, err)
+		startRev := putResp1.Header.Revision
+
+		putResp2, err := cli.Put(ctx, prefix+"key2", "val2")
+		require.NoError(t, err)
+
+		putResp3, err := cli.Put(ctx, prefix+"key3", "val3")
+		require.NoError(t, err)
+
+		delResp1, err := cli.Delete(ctx, prefix+"key2")
+		require.NoError(t, err)
+
+		putResp4, err := cli.Put(ctx, prefix+"key4", "val4")
+		require.NoError(t, err)
+
+		delResp2, err := cli.Delete(ctx, prefix+"key1")
+		require.NoError(t, err)
+
+		t.Logf("Operations: PUT key1@%d, PUT key2@%d, PUT key3@%d, DEL key2@%d, PUT key4@%d, DEL key1@%d",
+			putResp1.Header.Revision, putResp2.Header.Revision, putResp3.Header.Revision,
+			delResp1.Header.Revision, putResp4.Header.Revision, delResp2.Header.Revision)
+
+		// Now start a NEW watcher from the starting revision — forces historical replay
+		watcher := clientv3.NewWatcher(cli)
+		defer watcher.Close()
+
+		ch := watcher.Watch(ctx, prefix, clientv3.WithPrefix(), clientv3.WithRev(startRev))
+
+		// Expected event sequence in exact write order
+		type expectedEvent struct {
+			key       string
+			eventType mvccpb.Event_EventType
+			value     string
+			modRev    int64
+		}
+		expected := []expectedEvent{
+			{prefix + "key1", clientv3.EventTypePut, "val1", putResp1.Header.Revision},
+			{prefix + "key2", clientv3.EventTypePut, "val2", putResp2.Header.Revision},
+			{prefix + "key3", clientv3.EventTypePut, "val3", putResp3.Header.Revision},
+			{prefix + "key2", clientv3.EventTypeDelete, "", delResp1.Header.Revision},
+			{prefix + "key4", clientv3.EventTypePut, "val4", putResp4.Header.Revision},
+			{prefix + "key1", clientv3.EventTypeDelete, "", delResp2.Header.Revision},
+		}
+
+		// Collect all events
+		var receivedEvents []*clientv3.Event
+		timeout := time.After(watchTimeout())
+
+		for len(receivedEvents) < len(expected) {
+			select {
+			case resp := <-ch:
+				require.NoError(t, resp.Err())
+				for _, event := range resp.Events {
+					receivedEvents = append(receivedEvents, event)
+				}
+			case <-timeout:
+				t.Fatalf("timeout: received %d of %d expected events", len(receivedEvents), len(expected))
+			}
+		}
+
+		require.Len(t, receivedEvents, len(expected),
+			"should receive exactly %d events", len(expected))
+
+		// Verify exact order and content
+		var lastModRev int64
+		for i, event := range receivedEvents {
+			exp := expected[i]
+			require.Equal(t, exp.eventType, event.Type,
+				"event %d: expected type %v, got %v", i, exp.eventType, event.Type)
+			require.Equal(t, exp.key, string(event.Kv.Key),
+				"event %d: expected key %s, got %s", i, exp.key, string(event.Kv.Key))
+			require.Equal(t, exp.modRev, event.Kv.ModRevision,
+				"event %d: expected ModRevision %d, got %d", i, exp.modRev, event.Kv.ModRevision)
+
+			if exp.eventType == clientv3.EventTypePut {
+				require.Equal(t, exp.value, string(event.Kv.Value),
+					"event %d: expected value %s", i, exp.value)
+			} else {
+				require.Empty(t, event.Kv.Value,
+					"event %d: DELETE events should have empty value", i)
+				require.Equal(t, int64(0), event.Kv.CreateRevision,
+					"event %d: DELETE events should have CreateRevision=0", i)
+				require.Equal(t, int64(0), event.Kv.Version,
+					"event %d: DELETE events should have Version=0", i)
+			}
+
+			// Verify monotonically increasing revisions
+			require.GreaterOrEqual(t, event.Kv.ModRevision, lastModRev,
+				"event %d: revision should be monotonically non-decreasing", i)
+			lastModRev = event.Kv.ModRevision
+		}
+
+		t.Logf("Successfully verified %d historical events in exact write order", len(receivedEvents))
+	})
+
+	t.Run("HistoricalRangeDeleteEventsInOrder", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 2*watchTimeout())
+		defer cancel()
+
+		prefix := fmt.Sprintf("hist-rdel-order-%d/", time.Now().UnixNano())
+		keys := []string{prefix + "a", prefix + "b", prefix + "c"}
+		values := []string{"alpha", "bravo", "charlie"}
+
+		// Create 3 keys in order
+		putResp1, err := cli.Put(ctx, keys[0], values[0])
+		require.NoError(t, err)
+		startRev := putResp1.Header.Revision
+
+		_, err = cli.Put(ctx, keys[1], values[1])
+		require.NoError(t, err)
+
+		_, err = cli.Put(ctx, keys[2], values[2])
+		require.NoError(t, err)
+
+		// Range delete all keys
+		delResp, err := cli.Delete(ctx, prefix, clientv3.WithPrefix())
+		require.NoError(t, err)
+		require.Equal(t, int64(len(keys)), delResp.Deleted)
+
+		t.Logf("PUT keys at revisions starting from %d, range-delete at revision %d",
+			startRev, delResp.Header.Revision)
+
+		// Start a NEW watcher from the first PUT's revision — forces historical replay
+		watcher := clientv3.NewWatcher(cli)
+		defer watcher.Close()
+
+		ch := watcher.Watch(ctx, prefix, clientv3.WithPrefix(), clientv3.WithRev(startRev))
+
+		// Collect all 6 events (3 PUTs + 3 DELETEs)
+		expectedTotal := len(keys) * 2
+		var receivedEvents []*clientv3.Event
+		timeout := time.After(watchTimeout())
+
+		for len(receivedEvents) < expectedTotal {
+			select {
+			case resp := <-ch:
+				require.NoError(t, resp.Err())
+				for _, event := range resp.Events {
+					receivedEvents = append(receivedEvents, event)
+				}
+			case <-timeout:
+				t.Fatalf("timeout: received %d of %d expected events", len(receivedEvents), expectedTotal)
+			}
+		}
+
+		require.Len(t, receivedEvents, expectedTotal,
+			"should receive exactly %d events (3 PUTs + 3 DELETEs)", expectedTotal)
+
+		// First 3 events should be PUTs in key order
+		for i := 0; i < len(keys); i++ {
+			event := receivedEvents[i]
+			require.Equal(t, clientv3.EventTypePut, event.Type,
+				"event %d: expected PUT", i)
+			require.Equal(t, keys[i], string(event.Kv.Key),
+				"event %d: expected key %s", i, keys[i])
+			require.Equal(t, values[i], string(event.Kv.Value),
+				"event %d: expected value %s", i, values[i])
+		}
+
+		// Last 3 events should be DELETEs in key order, all sharing the same revision
+		var deleteRevision int64
+		for i := 0; i < len(keys); i++ {
+			event := receivedEvents[len(keys)+i]
+			require.Equal(t, clientv3.EventTypeDelete, event.Type,
+				"event %d: expected DELETE", len(keys)+i)
+			require.Equal(t, keys[i], string(event.Kv.Key),
+				"event %d: expected key %s", len(keys)+i, keys[i])
+			require.Empty(t, event.Kv.Value,
+				"event %d: DELETE events should have empty value", len(keys)+i)
+			require.Equal(t, int64(0), event.Kv.CreateRevision,
+				"event %d: DELETE events should have CreateRevision=0", len(keys)+i)
+			require.Equal(t, int64(0), event.Kv.Version,
+				"event %d: DELETE events should have Version=0", len(keys)+i)
+
+			if i == 0 {
+				deleteRevision = event.Kv.ModRevision
+			} else {
+				require.Equal(t, deleteRevision, event.Kv.ModRevision,
+					"all DELETE events from range delete should share the same revision")
+			}
+		}
+
+		// Verify overall revision monotonicity
+		for i := 1; i < len(receivedEvents); i++ {
+			require.GreaterOrEqual(t, receivedEvents[i].Kv.ModRevision, receivedEvents[i-1].Kv.ModRevision,
+				"event %d: revision should be monotonically non-decreasing", i)
+		}
+
+		t.Logf("Successfully verified %d historical events: 3 PUTs then 3 DELETEs at revision %d",
+			len(receivedEvents), deleteRevision)
 	})
 }
 
