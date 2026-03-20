@@ -195,7 +195,6 @@ type PoolSnapshot struct {
 	Write     PoolStatEntry  `json:"write"`
 	Read      PoolStatEntry  `json:"read"`
 	LivePoll  *PoolStatEntry `json:"live_poll,omitempty"`
-	Lease     *PoolStatEntry `json:"lease,omitempty"`
 }
 
 // PoolStatEntry represents a single connection pool's statistics.
@@ -239,11 +238,6 @@ func (c *AdminCollector) collectPoolStats() {
 	if lpStats := pgBackend.LivePollPoolStats(); lpStats != nil {
 		entry := poolStatToEntry(lpStats)
 		snap.LivePoll = &entry
-	}
-
-	if leaseStats := pgBackend.LeasePoolStats(); leaseStats != nil {
-		entry := poolStatToEntry(leaseStats)
-		snap.Lease = &entry
 	}
 
 	data, err := json.Marshal(snap)

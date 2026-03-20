@@ -558,29 +558,3 @@ func (s *Server) executeDeleteRangeInTxn(ctx context.Context, txn *Transaction, 
 	response.Deleted = count
 	return response, nil
 }
-
-// leaseExpiredCacheCleanup periodically evicts expired entries from the
-// leaseExpiredCache to prevent unbounded memory growth.  Runs until ctx
-// is cancelled.  Each tick removes entries older than leaseExpiredCacheTTL.
-func (s *Server) leaseExpiredCacheCleanup(ctx context.Context) {
-	defer s.wg.Done()
-
-	const cleanupInterval = 30 * time.Second
-	ticker := time.NewTicker(cleanupInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-ticker.C:
-			s.leaseExpiredCacheMu.Lock()
-			for id, entry := range s.leaseExpiredCache {
-				if now.Sub(entry.cachedAt) >= leaseExpiredCacheTTL {
-					delete(s.leaseExpiredCache, id)
-				}
-			}
-			s.leaseExpiredCacheMu.Unlock()
-		}
-	}
-}

@@ -38,9 +38,6 @@ func (m *mockBroadcasterStorer) MaxCommittedRevision() int64    { panic("not imp
 func (m *mockBroadcasterStorer) Begin(ctx context.Context) (*Transaction, error) {
 	panic("not implemented")
 }
-func (m *mockBroadcasterStorer) BeginLease(ctx context.Context) (*Transaction, error) {
-	panic("not implemented")
-}
 func (m *mockBroadcasterStorer) GetBackendSnapshot(ctx context.Context) (backend.Snapshot, error) {
 	panic("not implemented")
 }

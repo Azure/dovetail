@@ -38,8 +38,6 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().Int32Var(&writePoolMinConns, "write-pool-min-conns", 10, "")
 	cmd.Flags().Int32Var(&readPoolMaxConns, "read-pool-max-conns", 30, "")
 	cmd.Flags().Int32Var(&readPoolMinConns, "read-pool-min-conns", 10, "")
-	cmd.Flags().Int32Var(&leasePoolMaxConns, "lease-pool-max-conns", 20, "")
-	cmd.Flags().Int32Var(&leasePoolMinConns, "lease-pool-min-conns", 5, "")
 	cmd.Flags().IntVar(&writeBatchSize, "write-batch-size", 1000, "")
 	cmd.Flags().IntVar(&writeBatchWaitMs, "write-batch-wait-ms", 10, "")
 	cmd.Flags().IntVar(&readBatchSize, "read-batch-size", 500, "")

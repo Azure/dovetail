@@ -91,8 +91,9 @@ RETRY:
 		return nil, status.Errorf(codes.ResourceExhausted, "too many retries due to write conflicts")
 	}
 
-	// Use the dedicated lease pool to avoid contending with the shared write pool
-	txn, err := s.store.BeginLease(ctx)
+	// Use serializable=true to ensure the lease is visible immediately after Commit returns
+	// This prevents race conditions where LeaseRevoke is called before the lease is visible
+	txn, err := s.store.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -184,8 +185,9 @@ RETRY:
 		return nil, status.Errorf(codes.ResourceExhausted, "too many retries due to write conflicts")
 	}
 
-	// Use the dedicated lease pool to avoid contending with the shared write pool
-	txn, err := s.store.BeginLease(ctx)
+	// Use serializable=true to ensure proper ordering and visibility of lease operations
+	// This prevents race conditions where a lease might not be visible yet
+	txn, err := s.store.Begin(ctx)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to begin transaction: %v", err)
 	}
@@ -297,7 +299,7 @@ func (s *Server) LeaseKeepAlive(server etcdserverpb.Lease_LeaseKeepAliveServer) 
 			return status.Errorf(codes.ResourceExhausted, "too many retries due to write conflicts")
 		}
 
-		txn, err := s.store.BeginLease(server.Context())
+		txn, err := s.store.Begin(server.Context())
 		if err != nil {
 			return status.Errorf(codes.Internal, "failed to begin transaction: %v", err)
 		}
@@ -323,7 +325,7 @@ func (s *Server) LeaseKeepAlive(server etcdserverpb.Lease_LeaseKeepAliveServer) 
 			}
 
 			// Use KeepaliveLeaseNew which automatically calculates new expiration
-			logger.DebugContext(server.Context(), "LeaseKeepAlive: refreshing lease",
+			logger.InfoContext(server.Context(), "LeaseKeepAlive: refreshing lease",
 				"leaseID", req.GetID(),
 				"oldExpires", expires,
 				"ttl", ttl)
@@ -806,7 +808,7 @@ RETRY:
 		return fmt.Errorf("too many retries due to write conflicts")
 	}
 
-	txn, err := s.store.BeginLease(ctx)
+	txn, err := s.store.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
