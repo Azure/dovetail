@@ -103,15 +103,6 @@ const (
 	// DefaultReadMinConns is the default minimum number of connections kept
 	// warm in the read pool.
 	DefaultReadMinConns int32 = 10
-
-	// DefaultLeasePoolMaxConns is the default maximum connections for the
-	// dedicated lease pool. Sized for ~10K keepalives/sec with pipelined
-	// transactions (~1ms each). 20 connections provide ~20K txns/sec capacity.
-	DefaultLeasePoolMaxConns int32 = 20
-
-	// DefaultLeasePoolMinConns is the default minimum connections kept warm
-	// in the lease pool.
-	DefaultLeasePoolMinConns int32 = 5
 )
 
 // rollbackWithTimeout issues a Rollback with a bounded timeout so a slow
@@ -181,15 +172,6 @@ type PoolConfig struct {
 	// The read pool's MaxConns is reduced by this amount.
 	LivePollMaxConns int32
 	LivePollMinConns int32
-
-	// LeasePoolMaxConns is the max connections for the dedicated lease pool.
-	// When > 0, a separate pgxpool is created for lease write operations
-	// (keepalive, grant, revoke, expiry), eliminating contention between
-	// high-frequency lease operations and KV writes on the main write pool.
-	// At 100K+ nodes renewing every ~10s, lease keepalives generate ~10K txns/sec
-	// that can starve the write pool and cause KV/Txn timeouts.
-	LeasePoolMaxConns int32
-	LeasePoolMinConns int32
 }
 
 // DefaultPoolConfig returns the default pool configuration
@@ -289,7 +271,6 @@ type Backend struct {
 	pool               *pgxpool.Pool          // Write pool - for transactions and writes
 	readPool           *pgxpool.Pool          // Read pool - dedicated for snapshots/reads (higher concurrency)
 	livePollPool       *pgxpool.Pool          // Live-poll pool - dedicated for live-poll snapshot queries (nil if not configured)
-	leasePool          *pgxpool.Pool          // Lease pool - dedicated for lease write operations (nil if not configured)
 	rangeMultiplexer   *RangeQueryMultiplexer // Multiplexer for range queries (reduces connection overhead)
 	keyLookupBatcher   *KeyLookupBatcher      // Batcher for single-key lookups (reduces connection overhead)
 	eventFetchBatcher  *EventFetchBatcher     // Batcher for event-by-ID lookups (reduces connection overhead)
@@ -316,7 +297,6 @@ var _ backend.PipelinedBackend = (*Backend)(nil)
 var _ backend.StatelessSnapshotBackend = (*Backend)(nil)
 var _ backend.EventBatchBackend = (*Backend)(nil)
 var _ backend.LivePollSnapshotBackend = (*Backend)(nil)
-var _ backend.LeasePoolBackend = (*Backend)(nil)
 
 // acquireCtx returns ctx with a deadline if it doesn't already have one.
 // This is a defense-in-depth safety net: if the caller's context has no
@@ -509,78 +489,12 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		}
 	}
 
-	// ============================================================
-	// Lease Pool Configuration (optional)
-	// ============================================================
-	// Dedicated pool for lease write operations (keepalive, grant, revoke, expiry),
-	// eliminating contention between high-frequency lease operations and KV writes
-	// on the main write pool. At 100K+ nodes renewing every ~10s, lease keepalives
-	// generate ~10K txns/sec that can starve the shared write pool.
-	var leasePool *pgxpool.Pool
-	if cfg.LeasePoolMaxConns > 0 {
-		leasePoolConfig, err := pgxpool.ParseConfig(dsn)
-		if err != nil {
-			writePool.Close()
-			readPool.Close()
-			if livePollPool != nil {
-				livePollPool.Close()
-			}
-			cancel()
-			return nil, fmt.Errorf("failed to parse lease pool config: %w", err)
-		}
-
-		leasePoolConfig.MaxConns = cfg.LeasePoolMaxConns
-		leasePoolConfig.MinConns = cfg.LeasePoolMinConns
-		leasePoolConfig.MaxConnLifetime = maxConnLifetime
-		leasePoolConfig.MaxConnLifetimeJitter = maxConnLifetimeJitter
-		leasePoolConfig.MaxConnIdleTime = maxConnIdleTime
-		leasePoolConfig.HealthCheckPeriod = healthCheckPeriod
-
-		leasePoolConfig.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
-		leasePoolConfig.ConnConfig.StatementCacheCapacity = writeStmtCacheSize
-
-		if leasePoolConfig.ConnConfig.RuntimeParams == nil {
-			leasePoolConfig.ConnConfig.RuntimeParams = make(map[string]string)
-		}
-		leasePoolConfig.ConnConfig.RuntimeParams["application_name"] = "dovetail-lease"
-
-		// Use same sync_commit setting as write pool
-		if cfg.SyncCommit != "" {
-			leasePoolConfig.ConnConfig.RuntimeParams["synchronous_commit"] = cfg.SyncCommit
-		}
-
-		leasePool, err = pgxpool.NewWithConfig(context.Background(), leasePoolConfig)
-		if err != nil {
-			writePool.Close()
-			readPool.Close()
-			if livePollPool != nil {
-				livePollPool.Close()
-			}
-			cancel()
-			return nil, fmt.Errorf("failed to create lease pool: %w", err)
-		}
-
-		if err := prewarmPool(context.Background(), leasePool, leasePoolConfig.MinConns); err != nil {
-			writePool.Close()
-			readPool.Close()
-			if livePollPool != nil {
-				livePollPool.Close()
-			}
-			leasePool.Close()
-			cancel()
-			return nil, fmt.Errorf("failed to prewarm lease pool: %w", err)
-		}
-	}
-
 	// Test connections on both pools
 	if err := writePool.Ping(context.Background()); err != nil {
 		writePool.Close()
 		readPool.Close()
 		if livePollPool != nil {
 			livePollPool.Close()
-		}
-		if leasePool != nil {
-			leasePool.Close()
 		}
 		cancel()
 		return nil, fmt.Errorf("failed to ping postgres (write pool): %w", err)
@@ -591,9 +505,6 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		readPool.Close()
 		if livePollPool != nil {
 			livePollPool.Close()
-		}
-		if leasePool != nil {
-			leasePool.Close()
 		}
 		cancel()
 		return nil, fmt.Errorf("failed to ping postgres (read pool): %w", err)
@@ -612,9 +523,6 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		if livePollPool != nil {
 			livePollPool.Close()
 		}
-		if leasePool != nil {
-			leasePool.Close()
-		}
 		cancel()
 		return nil, fmt.Errorf("failed to create schema: %w", err)
 	}
@@ -627,9 +535,6 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		if livePollPool != nil {
 			livePollPool.Close()
 		}
-		if leasePool != nil {
-			leasePool.Close()
-		}
 		cancel()
 		return nil, fmt.Errorf("failed to get cluster ID: %w", err)
 	}
@@ -638,7 +543,6 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		pool:               writePool,
 		readPool:           readPool,
 		livePollPool:       livePollPool,
-		leasePool:          leasePool,
 		clusterID:          clusterID,
 		ctx:                opCtx,
 		cancel:             cancel,
@@ -838,56 +742,6 @@ func (b *Backend) BeginPipelined(ctx context.Context) (backend.PipelinedTxn, err
 	}, nil
 }
 
-// BeginLease returns a pipelined connection from the dedicated lease pool.
-// This isolates lease operations (keepalive, grant, revoke, expiry) from
-// KV write operations, preventing write pool starvation under high lease load.
-// Falls back to BeginPipelined (shared write pool) if no lease pool is configured.
-func (b *Backend) BeginLease(ctx context.Context) (backend.PipelinedTxn, error) {
-	// If no dedicated lease pool, fall back to shared write pool
-	if b.leasePool == nil {
-		return b.BeginPipelined(ctx)
-	}
-
-	// Check if backend context is already cancelled (backend is closing)
-	select {
-	case <-b.ctx.Done():
-		return nil, fmt.Errorf("backend is closing: %w", b.ctx.Err())
-	default:
-	}
-
-	// Check if caller's context is already cancelled
-	select {
-	case <-ctx.Done():
-		return nil, fmt.Errorf("context cancelled: %w", ctx.Err())
-	default:
-	}
-
-	acquireCtx, acquireCancel := b.acquireCtx(ctx)
-	defer acquireCancel()
-
-	start := time.Now()
-	conn, err := b.leasePool.Acquire(acquireCtx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to acquire lease pool connection: %w", err)
-	}
-
-	// Warn on slow lease pool acquisition — indicates pool is under-provisioned
-	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
-		stat := b.leasePool.Stat()
-		logger.Warn("slow lease pool acquire",
-			"elapsed", elapsed,
-			"totalConns", stat.TotalConns(),
-			"idleConns", stat.IdleConns(),
-			"acquiredConns", stat.AcquiredConns(),
-		)
-	}
-
-	return &PipelinedTxn{
-		conn: conn,
-		ctx:  ctx, // Use caller's context for timeout propagation
-	}, nil
-}
-
 // GetSnapshot creates a read-only snapshot with true snapshot isolation.
 //
 // This implementation acquires a dedicated database connection and starts a
@@ -1045,15 +899,6 @@ func (b *Backend) LivePollPoolStats() *pgxpool.Stat {
 	return b.livePollPool.Stat()
 }
 
-// LeasePoolStats returns connection pool statistics for the dedicated lease pool.
-// Returns nil if no lease pool is configured.
-func (b *Backend) LeasePoolStats() *pgxpool.Stat {
-	if b.leasePool == nil {
-		return nil
-	}
-	return b.leasePool.Stat()
-}
-
 // GetRangeMultiplexer returns the range query multiplexer for efficient batched reads
 func (b *Backend) GetRangeMultiplexer() *RangeQueryMultiplexer {
 	return b.rangeMultiplexer
@@ -1175,9 +1020,6 @@ func (b *Backend) Close() error {
 		b.readPool.Close() // Close read pool
 		if b.livePollPool != nil {
 			b.livePollPool.Close() // Close live-poll pool
-		}
-		if b.leasePool != nil {
-			b.leasePool.Close() // Close lease pool
 		}
 		close(done)
 	}()

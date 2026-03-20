@@ -70,7 +70,6 @@ type Storer interface {
 
 	// Transaction management
 	Begin(ctx context.Context) (*Transaction, error)
-	BeginLease(ctx context.Context) (*Transaction, error)
 	Snapshot(ctx context.Context) (*Snapshot, error)
 	LivePollSnapshot(ctx context.Context) (*Snapshot, error)
 	GetBackendSnapshot(ctx context.Context) (backend.Snapshot, error)
@@ -500,42 +499,6 @@ func (s *Store) Close() error {
 // which allocates revisions per-command and tracks them for commit/abandon.
 func (s *Store) Begin(ctx context.Context) (*Transaction, error) {
 	return s.BeginWithRevision(ctx, 0) // revision 0 = placeholder, will be set per-command
-}
-
-// BeginLease creates a pipelined transaction on the dedicated lease pool.
-// If the backend supports LeasePoolBackend, it uses the lease pool to avoid
-// contending with the shared write pool. Otherwise, it falls back to Begin().
-func (s *Store) BeginLease(ctx context.Context) (*Transaction, error) {
-	if s.closed.Load() {
-		return nil, fmt.Errorf("store is closed")
-	}
-
-	var backendTxn backend.Txn
-	var err error
-
-	if leaseBackend, ok := s.backend.(backend.LeasePoolBackend); ok {
-		backendTxn, err = leaseBackend.BeginLease(ctx)
-	} else if pipelinedBackend, ok := s.backend.(backend.PipelinedBackend); ok {
-		backendTxn, err = pipelinedBackend.BeginPipelined(ctx)
-	} else {
-		backendTxn, err = s.backend.Begin(ctx)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	t := &Transaction{
-		backendTxn:         backendTxn,
-		namespace:          s.namespace,
-		watchRegistry:      s.watchRegistry,
-		committed:          make(chan struct{}),
-		transactionManager: s,
-		store:              s,
-		pendingLatest:      make(map[string]*pendingEntry, pendingLatestMapPreSize),
-		queuedEntries:      make([]queuedEntry, 0, queuedEntriesPreAllocCapacity),
-	}
-
-	return t, nil
 }
 
 // BeginWithRevision creates a transaction with a pre-allocated revision.

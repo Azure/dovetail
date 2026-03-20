@@ -55,9 +55,6 @@ func (m *mockMaintenanceStorer) SafeRevision() int64            { panic("not imp
 func (m *mockMaintenanceStorer) Begin(ctx context.Context) (*Transaction, error) {
 	panic("not implemented")
 }
-func (m *mockMaintenanceStorer) BeginLease(ctx context.Context) (*Transaction, error) {
-	panic("not implemented")
-}
 func (m *mockMaintenanceStorer) Snapshot(ctx context.Context) (*Snapshot, error) {
 	panic("not implemented")
 }

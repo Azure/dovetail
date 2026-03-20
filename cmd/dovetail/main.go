@@ -90,8 +90,6 @@ var (
 	writePoolMinConns int32
 	readPoolMaxConns  int32
 	readPoolMinConns  int32
-	leasePoolMaxConns int32
-	leasePoolMinConns int32
 	// Batching configuration
 	writeBatchSize   int
 	writeBatchWaitMs int
@@ -246,8 +244,6 @@ var envVarBindings = []envVarBinding{
 	{flag: "write-pool-min-conns", envVar: "DOVETAIL_WRITE_POOL_MIN_CONNS"},
 	{flag: "read-pool-max-conns", envVar: "DOVETAIL_READ_POOL_MAX_CONNS"},
 	{flag: "read-pool-min-conns", envVar: "DOVETAIL_READ_POOL_MIN_CONNS"},
-	{flag: "lease-pool-max-conns", envVar: "DOVETAIL_LEASE_POOL_MAX_CONNS"},
-	{flag: "lease-pool-min-conns", envVar: "DOVETAIL_LEASE_POOL_MIN_CONNS"},
 
 	// Batching
 	{flag: "write-batch-size", envVar: "DOVETAIL_WRITE_BATCH_SIZE"},
@@ -564,8 +560,6 @@ func main() {
 	rootCmd.Flags().Int32Var(&writePoolMinConns, "write-pool-min-conns", defaultPool.WriteMinConns, "Minimum connections in write pool")
 	rootCmd.Flags().Int32Var(&readPoolMaxConns, "read-pool-max-conns", defaultPool.ReadMaxConns, "Maximum connections in read pool")
 	rootCmd.Flags().Int32Var(&readPoolMinConns, "read-pool-min-conns", defaultPool.ReadMinConns, "Minimum connections in read pool")
-	rootCmd.Flags().Int32Var(&leasePoolMaxConns, "lease-pool-max-conns", postgresbackend.DefaultLeasePoolMaxConns, "Maximum connections in dedicated lease pool (0 = use write pool)")
-	rootCmd.Flags().Int32Var(&leasePoolMinConns, "lease-pool-min-conns", postgresbackend.DefaultLeasePoolMinConns, "Minimum connections in dedicated lease pool")
 
 	// Batching configuration flags
 	rootCmd.Flags().IntVar(&writeBatchSize, "write-batch-size", 1000, "Maximum commands per write batch")
@@ -966,8 +960,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 			ReadMinConns:            readPoolMinConns,
 			LivePollMaxConns:        int32(poolBudget.LivePollPoolSize),
 			LivePollMinConns:        int32(poolBudget.LivePollPoolSize / 2),
-			LeasePoolMaxConns:       leasePoolMaxConns,
-			LeasePoolMinConns:       leasePoolMinConns,
 			SyncCommit:              syncCommit,
 			RangeMuxWorkers:         rangeMuxWorkers,
 			MaxConnLifetime:         poolMaxConnLifetimeDuration,
@@ -1003,9 +995,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 			"readPoolMaxConns", poolCfg.ReadMaxConns,
 			"readPoolMinConns", poolCfg.ReadMinConns,
 			"livePollPoolMaxConns", poolCfg.LivePollMaxConns,
-			"livePollPoolMinConns", poolCfg.LivePollMinConns,
-			"leasePoolMaxConns", poolCfg.LeasePoolMaxConns,
-			"leasePoolMinConns", poolCfg.LeasePoolMinConns)
+			"livePollPoolMinConns", poolCfg.LivePollMinConns)
 
 	default:
 		return fmt.Errorf("unsupported backend type: %s (supported: postgres)", backendType)
