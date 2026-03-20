@@ -37,7 +37,7 @@ serves as a persistent second tier. Both layers are managed by a single
 │  │  • Configurable memtable, compaction, and block cache             │  │
 │  │  • Fast access (~microseconds)                                    │  │
 │  │  • Bounded by --cache-max-disk-usage (default: 10 GB)             │  │
-│  │  • Can be disabled with --cache-enabled=false                     │  │
+│  │  • Can be disabled with --cache-disk-enabled=false                │  │
 │  └────────────────────────────┬──────────────────────────────────────┘  │
 │                               │ miss                                    │
 │                               ▼                                         │
@@ -172,16 +172,17 @@ A background goroutine checks disk usage every minute. When usage exceeds
 `--cache-max-disk-usage`, it evicts the oldest entries (by revision key order)
 until usage drops below 80% of the limit.
 
-### Disabling the Cache
+### Disabling Disk Cache
 
-Set `--cache-enabled=false` to disable the entire cache subsystem (both the
-in-memory MemCache and the Pebble DiskCache). All reads will go directly to
-PostgreSQL. This is useful for:
+Set `--cache-disk-enabled=false` to replace Pebble with a no-op backing store.
+MemCache still operates normally but entries are lost on restart. This is useful for:
 
-- Environments where memory or disk resources are constrained
-- Debugging to rule out cache-related issues
+- Environments where disk I/O is expensive or unavailable
 - Testing and development
-- Deployments where PostgreSQL latency is acceptable without caching
+- Deployments where the working set fits entirely in memory
+
+When disabled, a `noOpCache` is used as the backing store — it discards all writes
+and returns `ErrKeyNotFound` for all reads.
 
 ## Cache Population
 
@@ -293,7 +294,7 @@ Typical cache hit rates depend on workload:
 | `--cache-shard-count` | `DOVETAIL_CACHE_SHARD_COUNT` | `128` | MemCache shards (must be power of 2) |
 | `--cache-max-disk-usage` | `DOVETAIL_CACHE_MAX_DISK_USAGE` | `10737418240` | Max disk for DiskCache (10 GB) |
 | `--cache-channel-buffer-size` | `DOVETAIL_CACHE_CHANNEL_BUFFER_SIZE` | `10000` | Async cache write channel capacity |
-| `--cache-enabled` | `DOVETAIL_CACHE_ENABLED` | `true` | Enable event cache (both memory and disk) |
+| `--cache-disk-enabled` | `DOVETAIL_CACHE_DISK_ENABLED` | `true` | Enable Pebble disk cache layer |
 
 ### Pebble Disk Cache Tuning Flags
 

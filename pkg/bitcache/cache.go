@@ -185,7 +185,8 @@ func (p *BufferPool) Put(buf []byte) {
 }
 
 // noOpCache is a Cache implementation that stores nothing and always returns
-// ErrKeyNotFound. It can be used as a stub when caching is not desired.
+// ErrKeyNotFound. It is used as the backing store for MemCache when Pebble
+// disk persistence is disabled (--cache-disk-enabled=false).
 type noOpCache[V any] struct{}
 
 // NewNoOpCache creates a no-op cache that discards all writes and returns

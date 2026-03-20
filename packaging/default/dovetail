@@ -513,13 +513,13 @@
 #DOVETAIL_CACHE_SHARD_COUNT=128
 
 # =============================================================================
-# CACHE TOGGLE + PEBBLE DISK CACHE TUNING
+# PEBBLE DISK CACHE TUNING
 # =============================================================================
 
-# Enable event cache (both memory and disk layers). Set to false to disable
-# caching entirely and serve all reads from the database.
-# CLI flag: --cache-enabled
-#DOVETAIL_CACHE_ENABLED=true
+# Enable or disable the Pebble disk cache layer. When false, only the in-memory
+# MemCache layer is used; entries are lost on restart. Default is true.
+# CLI flag: --cache-disk-enabled
+#DOVETAIL_CACHE_DISK_ENABLED=true
 
 # Pebble memtable size in bytes. Larger values batch more writes before flushing
 # to L0 (default: 32 MB).

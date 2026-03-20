@@ -234,11 +234,11 @@ When running as a systemd service, all configuration is typically done through
 | `--cache-max-disk-usage` | `DOVETAIL_CACHE_MAX_DISK_USAGE` | `10737418240` | Maximum disk space for on-disk cache in bytes (10 GB) |
 | `--cache-shard-count` | `DOVETAIL_CACHE_SHARD_COUNT` | `128` | Number of shards in in-memory cache (must be power of 2) |
 
-### Cache Toggle + Pebble Disk Cache Tuning Flags
+### Pebble Disk Cache Tuning Flags
 
 | Flag | Environment Variable | Default | Description |
 |------|---------------------|---------|-------------|
-| `--cache-enabled` | `DOVETAIL_CACHE_ENABLED` | `true` | Enable event cache (both memory and disk layers). Set to `false` to disable caching entirely. |
+| `--cache-disk-enabled` | `DOVETAIL_CACHE_DISK_ENABLED` | `true` | Enable Pebble disk cache layer. Set to `false` for memory-only caching. |
 | `--cache-disk-memtable-size` | `DOVETAIL_CACHE_DISK_MEMTABLE_SIZE` | `33554432` | Pebble memtable size in bytes (32 MB) |
 | `--cache-disk-memtable-stop-writes-threshold` | `DOVETAIL_CACHE_DISK_MEMTABLE_STOP_WRITES_THRESHOLD` | `4` | Number of memtables before Pebble stalls writes (must be ≥ 2) |
 | `--cache-disk-max-concurrent-compactions` | `DOVETAIL_CACHE_DISK_MAX_CONCURRENT_COMPACTIONS` | `2` | Maximum concurrent Pebble compaction operations |

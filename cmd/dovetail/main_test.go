@@ -158,8 +158,8 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&cacheMaxDiskUsage, "cache-max-disk-usage", 10737418240, "")
 	cmd.Flags().IntVar(&cacheShardCount, "cache-shard-count", 128, "")
 
-	// Cache toggle + Pebble disk cache tuning (C18)
-	cmd.Flags().BoolVar(&cacheEnabled, "cache-enabled", true, "")
+	// Pebble disk cache tuning (C18)
+	cmd.Flags().BoolVar(&cacheDiskEnabled, "cache-disk-enabled", true, "")
 	cmd.Flags().IntVar(&cacheDiskMemTableSize, "cache-disk-memtable-size", 0, "")
 	cmd.Flags().IntVar(&cacheDiskMemTableStopWritesThreshold, "cache-disk-memtable-stop-writes-threshold", 0, "")
 	cmd.Flags().IntVar(&cacheDiskMaxConcurrentCompactions, "cache-disk-max-concurrent-compactions", 0, "")
@@ -298,8 +298,8 @@ func resetFlags() {
 	// Cache tuning (C13)
 	cacheMaxDiskUsage = 0
 	cacheShardCount = 0
-	// Cache toggle + Pebble disk cache tuning (C18)
-	cacheEnabled = false
+	// Pebble disk cache tuning (C18)
+	cacheDiskEnabled = false
 	cacheDiskMemTableSize = 0
 	cacheDiskMemTableStopWritesThreshold = 0
 	cacheDiskMaxConcurrentCompactions = 0
