@@ -631,6 +631,10 @@ func (s *Server) Open(ctx context.Context) error {
 
 	logger.InfoContext(ctx, "Server startup complete", "duration", time.Since(serverOpenStart))
 
+	// Start lease expired cache cleanup to prevent unbounded memory growth
+	s.wg.Add(1)
+	go s.leaseExpiredCacheCleanup(ctx)
+
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
