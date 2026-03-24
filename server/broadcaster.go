@@ -941,6 +941,30 @@ func (b *DefaultBroadcaster) WatcherHealthStats() []WatcherHealthSnap {
 	return snaps
 }
 
+// MinActiveRevision returns the minimum LastDeliveredRevision across all active
+// watchers, or 0 if no watchers are registered. This is used by the compaction
+// worker to avoid advancing the compacted revision past active watcher cursors,
+// which would cause PrevKv=nil errors when watch index entries and their
+// referenced events are deleted before the watcher processes them.
+func (b *DefaultBroadcaster) MinActiveRevision() int64 {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	var minRev int64
+	first := true
+	for _, w := range b.watchers {
+		rev := w.LastDeliveredRevision()
+		if first || rev < minRev {
+			minRev = rev
+			first = false
+		}
+	}
+	if first {
+		return 0 // no watchers
+	}
+	return minRev
+}
+
 // Cancel sends cancellation errors to all watchers with start revision <= rev.
 //
 // This is typically called during compaction to notify watchers that their
@@ -1108,6 +1132,25 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) (ha
 	if lastRev < w.startRev-1 {
 		lastRev = w.startRev - 1
 		lastSeq = 0
+	}
+
+	// Compaction guard: if the watcher's cursor has fallen behind the compacted
+	// revision, signal cancellation with ErrGRPCCompacted so the client performs
+	// a fresh list+watch. This catches historical gaps (from before the
+	// compaction-guard fix), external Compact API calls that bypass the
+	// auto-advance cap, and edge cases where compaction advanced between
+	// watcher creation and first poll.
+	compactedRev := b.store.CompactedRevision()
+	if compactedRev > 0 && lastRev < compactedRev {
+		logger.WarnContext(ctx, "Watcher cursor behind compacted revision, cancelling",
+			"watchID", w.WatchID(), "lastDeliveredRevision", lastRev,
+			"compactedRevision", compactedRev)
+		select {
+		case w.CancelCh() <- rpctypes.ErrGRPCCompacted:
+		default:
+		}
+		return false, fmt.Errorf("watcher %d behind compacted revision %d (cursor at %d)",
+			w.WatchID(), compactedRev, lastRev)
 	}
 
 	if safeRev <= lastRev {

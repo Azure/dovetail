@@ -453,9 +453,31 @@ func (w *ReadBatchWorker) executeBatchDirect(batchToExecute []*QueuedRangeQuery)
 			entries = entries[:q.Query.Limit]
 		}
 
+		// When paginating, get the total count of matching keys.
+		// The etcd API contract requires RangeResponse.Count to be the total number
+		// of keys matching the range, not just the page size.
+		totalCount := int64(len(entries))
+		if hasMore && err == nil {
+			var count int64
+			var countErr error
+			if len(q.Query.EndKey) == 0 {
+				countErr = conn.Conn().QueryRow(w.ctx,
+					`SELECT COUNT(*) FROM kv_latest WHERE key >= $1 AND event_type = 0`,
+					q.Query.StartKey).Scan(&count)
+			} else {
+				countErr = conn.Conn().QueryRow(w.ctx,
+					`SELECT COUNT(*) FROM kv_latest WHERE key >= $1 AND key < $2 AND event_type = 0`,
+					q.Query.StartKey, q.Query.EndKey).Scan(&count)
+			}
+			if countErr == nil {
+				totalCount = count
+			}
+			// On count error, fall back to page count — better than failing the request
+		}
+
 		q.ResultCh <- RangeResult{
 			Entries: entries,
-			Count:   int64(len(entries)),
+			Count:   totalCount,
 			HasMore: hasMore,
 			Error:   err,
 		}

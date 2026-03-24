@@ -179,6 +179,12 @@ type Store struct {
 	compactionGap       int64         // Revisions behind current for auto-compaction (0 = use package default)
 	compactionBatchSize int           // Rows deleted per batch during background compaction (0 = use package default)
 
+	// minActiveRevisionFn returns the minimum LastDeliveredRevision across all
+	// active watchers. Used by background compaction to avoid advancing past
+	// watcher cursors. Nil means no constraint (compaction proceeds as today).
+	// Set via SetMinActiveRevisionFn after broadcaster is created.
+	minActiveRevisionFn func() int64
+
 	// lastCleanedRevision tracks the highest compacted revision that has been
 	// fully cleaned up by compactEventRows. Memory-only; re-scans from zero on restart.
 	lastCleanedRevision int64
@@ -642,6 +648,13 @@ func (s *Store) LivePollSnapshot(ctx context.Context) (*Snapshot, error) {
 
 func (s *Store) CompactedRevision() int64 {
 	return atomic.LoadInt64(&s.compactedRevision)
+}
+
+// SetMinActiveRevisionFn sets a callback that returns the minimum
+// LastDeliveredRevision across all active watchers. The compaction worker
+// uses this to avoid advancing the compacted revision past watcher cursors.
+func (s *Store) SetMinActiveRevisionFn(fn func() int64) {
+	s.minActiveRevisionFn = fn
 }
 
 // loadCompactedRevision loads the compacted revision from the backend

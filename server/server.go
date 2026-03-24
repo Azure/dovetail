@@ -526,6 +526,15 @@ func (s *Server) Open(ctx context.Context) error {
 	}
 	s.broadcaster = broadcaster
 
+	// Wire compaction guard: cap auto-advance at the minimum active watcher cursor.
+	// This prevents compaction from deleting watch index entries and events that
+	// active watchers still need for PrevKv lookups.
+	if store, ok := s.store.(*Store); ok {
+		if db, ok := broadcaster.(*DefaultBroadcaster); ok {
+			store.SetMinActiveRevisionFn(db.MinActiveRevision)
+		}
+	}
+
 	// Configure watch registry and start cluster coordination
 	if store, ok := s.store.(*Store); ok {
 		// Configure skipInitialDiscovery for faster test startup

@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -593,14 +594,23 @@ func (s *Server) stream(ctx context.Context, watchID int64, w etcdserverpb.Watch
 				}
 			}
 
-			if err := w.Send(&etcdserverpb.WatchResponse{
+			// When the cancel reason is ErrGRPCCompacted, include CompactRevision
+			// in the response so the client knows to re-list from the compacted
+			// revision. This matches the pattern used at watch creation time.
+			cancelResponse := &etcdserverpb.WatchResponse{
 				Header: &etcdserverpb.ResponseHeader{
 					Revision: s.store.SafeRevision(),
 				},
 				WatchId:      watchID,
 				Canceled:     true,
 				CancelReason: reason.Error(),
-			}); err != nil {
+			}
+			if errors.Is(reason, rpctypes.ErrGRPCCompacted) {
+				cancelResponse.CompactRevision = s.store.CompactedRevision()
+			}
+			s.setCommonHeaders(cancelResponse.Header)
+
+			if err := w.Send(cancelResponse); err != nil {
 				logger.ErrorContext(w.Context(), "Failed watch setup", "watchID", watchID, "error", err)
 			}
 

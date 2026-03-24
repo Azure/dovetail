@@ -49,6 +49,14 @@ func (s *Store) CompactEvents(ctx context.Context, compactRevision int64) error 
 func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 	defer s.wg.Done()
 
+	// A negative compaction interval disables background compaction entirely.
+	// This is useful for diagnostics to confirm whether compaction is causing
+	// issues (e.g., PrevKv=nil errors from prematurely deleted events).
+	if s.compactionInterval < 0 {
+		logger.InfoContext(ctx, "Background compaction disabled (negative compaction interval)")
+		return
+	}
+
 	// Create local signal channel for USR2 to trigger compaction
 	compactionSignal := make(chan os.Signal, 1)
 	signal.Notify(compactionSignal, syscall.SIGUSR2)
@@ -71,9 +79,20 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 		case <-compactionSignal:
 			// USR2 signal received, trigger compaction with current revision
 			currentRevision := s.Revision()
-			logger.InfoContext(ctx, "USR2 signal received, triggering compaction", "revision", currentRevision)
+			targetRev := currentRevision
 
-			if err := s.SetCompactedRevision(ctx, currentRevision); err != nil {
+			// Cap at minimum active watcher cursor to avoid compacting data
+			// that watchers still need for PrevKv lookups.
+			if fn := s.minActiveRevisionFn; fn != nil {
+				if minRev := fn(); minRev > 0 && targetRev >= minRev {
+					targetRev = minRev - 1
+					logger.InfoContext(ctx, "USR2 compaction capped by active watcher",
+						"requestedRevision", currentRevision, "cappedRevision", targetRev, "minWatcherRevision", minRev)
+				}
+			}
+
+			logger.InfoContext(ctx, "USR2 signal received, triggering compaction", "revision", targetRev)
+			if err := s.SetCompactedRevision(ctx, targetRev); err != nil {
 				logger.ErrorContext(ctx, "failed to set compacted revision after USR2 signal", "error", err)
 			}
 		case <-t.C:
@@ -86,6 +105,21 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 				gap = s.compactionGap
 			}
 			newCompactRev := s.Revision() - gap
+
+			// Cap at minimum active watcher cursor to avoid compacting data
+			// that watchers still need for PrevKv lookups. Watch index entries
+			// and their referenced kv_events rows must survive until all
+			// watchers have delivered them.
+			if fn := s.minActiveRevisionFn; fn != nil {
+				if minRev := fn(); minRev > 0 && newCompactRev >= minRev {
+					newCompactRev = minRev - 1
+					if logger.IsDebug() {
+						logger.DebugContext(ctx, "Compaction auto-advance capped by active watcher",
+							"cappedRevision", newCompactRev, "minWatcherRevision", minRev)
+					}
+				}
+			}
+
 			if newCompactRev > s.CompactedRevision() {
 				if err := s.SetCompactedRevision(ctx, newCompactRev); err != nil {
 					logger.WarnContext(ctx, "Background compaction failed for revision", "revision", newCompactRev, "error", err.Error())
@@ -99,10 +133,13 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 // It deletes rows in three phases, each in small batches to avoid blocking:
 //
 //  1. Delete tombstones from kv_latest (event_type=1 below compacted revision)
-//  2. Delete old events from kv_events that are NOT referenced by kv_latest as
-//     either the current event (event_id) or the previous event (prev_event_id).
-//     Preserving the previous event ensures watch delivery can populate PrevKv.
-//  3. Delete old watch index entries below compacted revision
+//  2. Delete old watch index entries below compacted revision
+//  3. Delete old events from kv_events that are NOT referenced by kv_latest
+//     (current event_id or prev_event_id) AND NOT referenced by any surviving
+//     kv_watch_index entry (prev_event_id). Phase 2 runs first so that only
+//     watch index entries at revision >= compactedRev survive, bounding the
+//     anti-join scan. This ordering prevents deleting kv_events rows that
+//     surviving watch index entries still need for PrevKv lookups.
 //
 // Uses NOT EXISTS anti-joins with batched LIMIT for kv_events deletion.
 // The lastCleanedRevision is memory-only; on restart it re-scans from zero (safe but slow once).
@@ -157,40 +194,9 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		time.Sleep(compactionBatchSleep)
 	}
 
-	// Phase 2: Delete old events from kv_events not referenced by kv_latest
-	// Uses two NOT EXISTS anti-joins:
-	//   1. Preserve the current event for every live key (l.event_id = e.event_id)
-	//   2. Preserve the previous event for every live key (l2.prev_event_id = e.event_id)
-	//      so that watch event delivery can populate PrevKv via GetEventByID.
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		result, err := pool.Exec(ctx, `
-			DELETE FROM kv_events WHERE ctid IN (
-				SELECT e.ctid FROM kv_events e
-				WHERE e.revision < $1
-				  AND NOT EXISTS (SELECT 1 FROM kv_latest l WHERE l.event_id = e.event_id)
-				  AND NOT EXISTS (SELECT 1 FROM kv_latest l2 WHERE l2.prev_event_id = e.event_id)
-				ORDER BY e.revision LIMIT $2
-			)
-		`, compactedRev, batchSize)
-		if err != nil {
-			logger.WarnContext(ctx, "Compaction: failed to delete kv_events rows",
-				"error", err, "compacted_revision", compactedRev)
-			return
-		}
-
-		if result.RowsAffected() < int64(batchSize) {
-			break // Done with this phase
-		}
-		time.Sleep(compactionBatchSleep)
-	}
-
-	// Phase 3: Delete old watch index entries
+	// Phase 2: Delete old watch index entries (BEFORE kv_events deletion)
+	// Must run before Phase 3 so that surviving watch index entries are bounded
+	// and the Phase 3 anti-join against kv_watch_index.prev_event_id is efficient.
 	for {
 		select {
 		case <-ctx.Done():
@@ -205,6 +211,42 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		`, compactedRev, batchSize)
 		if err != nil {
 			logger.WarnContext(ctx, "Compaction: failed to delete kv_watch_index rows",
+				"error", err, "compacted_revision", compactedRev)
+			return
+		}
+
+		if result.RowsAffected() < int64(batchSize) {
+			break // Done with this phase
+		}
+		time.Sleep(compactionBatchSleep)
+	}
+
+	// Phase 3: Delete old events from kv_events not referenced by kv_latest
+	// or surviving kv_watch_index entries.
+	// Uses three NOT EXISTS anti-joins:
+	//   1. Preserve the current event for every live key (l.event_id = e.event_id)
+	//   2. Preserve the previous event for every live key (l2.prev_event_id = e.event_id)
+	//   3. Preserve events referenced as prev_event_id by surviving watch index entries
+	//      (w.prev_event_id = e.event_id) so PrevKv lookups succeed during watch delivery.
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		result, err := pool.Exec(ctx, `
+			DELETE FROM kv_events WHERE ctid IN (
+				SELECT e.ctid FROM kv_events e
+				WHERE e.revision < $1
+				  AND NOT EXISTS (SELECT 1 FROM kv_latest l WHERE l.event_id = e.event_id)
+				  AND NOT EXISTS (SELECT 1 FROM kv_latest l2 WHERE l2.prev_event_id = e.event_id)
+				  AND NOT EXISTS (SELECT 1 FROM kv_watch_index w WHERE w.prev_event_id = e.event_id)
+				ORDER BY e.revision LIMIT $2
+			)
+		`, compactedRev, batchSize)
+		if err != nil {
+			logger.WarnContext(ctx, "Compaction: failed to delete kv_events rows",
 				"error", err, "compacted_revision", compactedRev)
 			return
 		}
