@@ -1299,6 +1299,12 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) (ha
 	// causing stale progress notifications and kube-apiserver bookmark expiry.
 	if !hitLimit {
 		w.SetLastDeliveredCursor(safeRev, 0)
+	} else {
+		// hitLimit: we scanned exactly watchIndexScanLimit entries but did
+		// not reach safeRev. Advance the cursor to the last scanned entry
+		// so the next poll resumes from here and progress notifications
+		// reflect the true scan frontier, not the last matched event.
+		w.SetLastDeliveredCursor(lastEntryRev, lastEntrySeq)
 	}
 
 	return hitLimit, nil
