@@ -4865,3 +4865,118 @@ func TestBatchFetchPrevKvEvents(t *testing.T) {
 		})
 	}
 }
+
+// TestPollEvents_HitLimit_AdvancesCursorToScanFrontier verifies that when
+// pollEvents scans exactly watchIndexScanLimit entries (hitLimit=true), the
+// watcher's LastDeliveredRevision advances to the last scanned entry's
+// revision (the scan frontier) rather than staying at the last matched
+// event's ModRevision. Without this, progress notifications report stale
+// revisions and kube-apiserver logs "Too large resource version" errors.
+func TestPollEvents_HitLimit_AdvancesCursorToScanFrontier(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		entries        []backend.WatchIndexEntry
+		scanLimit      int
+		safeRevision   int64
+		wantHitLimit   bool
+		wantLastDelRev int64
+	}{
+		{
+			name: "hitLimit true advances cursor to scan frontier",
+			entries: []backend.WatchIndexEntry{
+				{
+					PatternType: backend.WatchPatternExact, PatternKey: []byte("key"),
+					Revision: 60, Sequence: 1, EventKey: []byte("key"),
+					EventType: backend.EventTypePut, EventValue: []byte("v1"),
+					CreateRevision: 60, ModRevision: 60, Version: 1,
+				},
+				{
+					PatternType: backend.WatchPatternExact, PatternKey: []byte("key"),
+					Revision: 70, Sequence: 1, EventKey: []byte("key"),
+					EventType: backend.EventTypePut, EventValue: []byte("v2"),
+					CreateRevision: 60, ModRevision: 70, Version: 2,
+				},
+				{
+					PatternType: backend.WatchPatternExact, PatternKey: []byte("key"),
+					Revision: 80, Sequence: 1, EventKey: []byte("key"),
+					EventType: backend.EventTypePut, EventValue: []byte("v3"),
+					CreateRevision: 60, ModRevision: 80, Version: 3,
+				},
+			},
+			scanLimit:      3, // exactly matches entry count → hitLimit=true
+			safeRevision:   200,
+			wantHitLimit:   true,
+			wantLastDelRev: 80, // scan frontier, not safeRev (200)
+		},
+		{
+			name: "hitLimit false advances cursor to safeRevision",
+			entries: []backend.WatchIndexEntry{
+				{
+					PatternType: backend.WatchPatternExact, PatternKey: []byte("key"),
+					Revision: 60, Sequence: 1, EventKey: []byte("key"),
+					EventType: backend.EventTypePut, EventValue: []byte("v1"),
+					CreateRevision: 60, ModRevision: 60, Version: 1,
+				},
+				{
+					PatternType: backend.WatchPatternExact, PatternKey: []byte("key"),
+					Revision: 70, Sequence: 1, EventKey: []byte("key"),
+					EventType: backend.EventTypePut, EventValue: []byte("v2"),
+					CreateRevision: 60, ModRevision: 70, Version: 2,
+				},
+			},
+			scanLimit:      3, // 2 entries < limit of 3 → hitLimit=false
+			safeRevision:   200,
+			wantHitLimit:   false,
+			wantLastDelRev: 200, // safeRev, because all entries up to safeRev were scanned
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			mockBackend := &mockBackendSnapshot{
+				scanWatchIndexFn: func(_ context.Context, _ backend.WatchPatternType, _ []byte, _, _, _ int64, _ int) (backend.WatchIndexIterator, error) {
+					return newMockWatchIndexIterator(tt.entries), nil
+				},
+			}
+
+			store := &mockBroadcasterStorer{
+				revisionFn:     func() int64 { return tt.safeRevision },
+				safeRevisionFn: func() int64 { return tt.safeRevision },
+				snapshotFn: func(ctx context.Context) (*Snapshot, error) {
+					return NewSnapshot("", mockBackend, nil), nil
+				},
+			}
+
+			b := NewBroadcaster(store).(*DefaultBroadcaster)
+			b.watchIndexScanLimit = tt.scanLimit
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			err := b.Open(ctx)
+			require.NoError(t, err)
+			defer b.Close()
+
+			watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
+			w := b.Get(watchID)
+			w.SetLastDeliveredRevision(50)
+
+			hitLimit, err := b.pollEvents(ctx, w)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantHitLimit, hitLimit, "hitLimit mismatch")
+
+			// Drain events so we can inspect final cursor position.
+			for len(w.EventCh()) > 0 {
+				<-w.EventCh()
+			}
+
+			assert.Equal(t, tt.wantLastDelRev, w.LastDeliveredRevision(),
+				"LastDeliveredRevision should be %d (scan frontier) when hitLimit=%v",
+				tt.wantLastDelRev, tt.wantHitLimit)
+		})
+	}
+}
