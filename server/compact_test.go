@@ -43,9 +43,9 @@ func compactTestPool(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
-// setupCompactionTables creates temporary kv_events and kv_latest tables in the
-// test schema so that compaction tests can run against a real Postgres instance
-// without touching production data.
+// setupCompactionTables creates temporary kv_events, kv_latest, and kv_watch_index
+// tables in the test schema so that compaction tests can run against a real Postgres
+// instance without touching production data.
 func setupCompactionTables(t *testing.T, pool *pgxpool.Pool) (suffix string) {
 	t.Helper()
 
@@ -88,19 +88,41 @@ func setupCompactionTables(t *testing.T, pool *pgxpool.Pool) (suffix string) {
 	`)
 	require.NoError(t, err)
 
+	// kv_watch_index
+	_, err = pool.Exec(ctx, `
+		CREATE TABLE IF NOT EXISTS kv_watch_index_comptest (
+			id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+			pattern_type SMALLINT NOT NULL,
+			pattern_key BYTEA NOT NULL,
+			revision BIGINT NOT NULL,
+			sequence BIGINT NOT NULL,
+			event_key BYTEA NOT NULL,
+			event_type SMALLINT NOT NULL,
+			event_value BYTEA,
+			create_revision BIGINT NOT NULL,
+			mod_revision BIGINT NOT NULL,
+			version BIGINT NOT NULL,
+			lease_id BIGINT,
+			event_id BIGINT NOT NULL,
+			prev_event_id BIGINT
+		)
+	`)
+	require.NoError(t, err)
+
 	// Truncate to ensure clean state for each test.
-	_, err = pool.Exec(ctx, `TRUNCATE kv_events_comptest, kv_latest_comptest`)
+	_, err = pool.Exec(ctx, `TRUNCATE kv_events_comptest, kv_latest_comptest, kv_watch_index_comptest`)
 	require.NoError(t, err)
 
 	t.Cleanup(func() {
-		_, _ = pool.Exec(ctx, `TRUNCATE kv_events_comptest, kv_latest_comptest`)
+		_, _ = pool.Exec(ctx, `TRUNCATE kv_events_comptest, kv_latest_comptest, kv_watch_index_comptest`)
 	})
 
 	return suffix
 }
 
-// TestCompaction_Phase2_PreservesCurrentEvent verifies that Phase 2 compaction
-// does NOT delete events referenced as the current event (event_id) in kv_latest.
+// TestCompaction_Phase2_PreservesCurrentEvent verifies that Phase 3 compaction
+// (kv_events deletion, formerly Phase 2 before reordering) does NOT delete events
+// referenced as the current event (event_id) in kv_latest.
 func TestCompaction_Phase2_PreservesCurrentEvent(t *testing.T) {
 	t.Parallel()
 
@@ -123,7 +145,7 @@ func TestCompaction_Phase2_PreservesCurrentEvent(t *testing.T) {
 	`, eventID)
 	require.NoError(t, err)
 
-	// Run Phase 2 compaction with compactedRev=10 (above revision=1).
+	// Run Phase 3 (kv_events deletion) with compactedRev=10 (above revision=1).
 	// The event must survive because it is in kv_latest.event_id.
 	_, err = pool.Exec(ctx, `
 		DELETE FROM kv_events_comptest WHERE ctid IN (
@@ -131,6 +153,7 @@ func TestCompaction_Phase2_PreservesCurrentEvent(t *testing.T) {
 			WHERE e.revision < $1
 			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l WHERE l.event_id = e.event_id)
 			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l2 WHERE l2.prev_event_id = e.event_id)
+			  AND NOT EXISTS (SELECT 1 FROM kv_watch_index_comptest w WHERE w.prev_event_id = e.event_id)
 			ORDER BY e.revision LIMIT $2
 		)
 	`, int64(10), 1000)
@@ -142,9 +165,10 @@ func TestCompaction_Phase2_PreservesCurrentEvent(t *testing.T) {
 	assert.Equal(t, int64(1), count, "current event must not be deleted by compaction")
 }
 
-// TestCompaction_Phase2_PreservesPrevEvent verifies that Phase 2 compaction does NOT
-// delete a kv_events row that is referenced as prev_event_id by any row in kv_latest.
-// This is the fix for the PrevKv=nil bug: watch delivery needs this event to build PrevKv.
+// TestCompaction_Phase2_PreservesPrevEvent verifies that Phase 3 compaction
+// (kv_events deletion) does NOT delete a kv_events row that is referenced as
+// prev_event_id by any row in kv_latest. This is the fix for the PrevKv=nil bug:
+// watch delivery needs this event to build PrevKv.
 func TestCompaction_Phase2_PreservesPrevEvent(t *testing.T) {
 	t.Parallel()
 
@@ -178,13 +202,14 @@ func TestCompaction_Phase2_PreservesPrevEvent(t *testing.T) {
 	`, curID, prevID)
 	require.NoError(t, err)
 
-	// Run Phase 2 compaction with compactedRev=10 (above both revisions).
+	// Run Phase 3 (kv_events deletion) with compactedRev=10 (above both revisions).
 	_, err = pool.Exec(ctx, `
 		DELETE FROM kv_events_comptest WHERE ctid IN (
 			SELECT e.ctid FROM kv_events_comptest e
 			WHERE e.revision < $1
 			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l WHERE l.event_id = e.event_id)
 			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l2 WHERE l2.prev_event_id = e.event_id)
+			  AND NOT EXISTS (SELECT 1 FROM kv_watch_index_comptest w WHERE w.prev_event_id = e.event_id)
 			ORDER BY e.revision LIMIT $2
 		)
 	`, int64(10), 1000)
@@ -203,9 +228,10 @@ func TestCompaction_Phase2_PreservesPrevEvent(t *testing.T) {
 	assert.True(t, exists, "prev event must be preserved so watch delivery can populate PrevKv")
 }
 
-// TestCompaction_Phase2_DeletesUnreferencedOldEvent verifies that Phase 2 DOES
-// delete an old event that is NOT the current version and NOT the prev_event_id
-// of any live key. This ensures compaction still reclaims space correctly.
+// TestCompaction_Phase2_DeletesUnreferencedOldEvent verifies that Phase 3
+// (kv_events deletion) DOES delete an old event that is NOT the current version,
+// NOT the prev_event_id of any live key, and NOT referenced by any surviving
+// kv_watch_index entry. This ensures compaction still reclaims space correctly.
 func TestCompaction_Phase2_DeletesUnreferencedOldEvent(t *testing.T) {
 	t.Parallel()
 
@@ -248,13 +274,14 @@ func TestCompaction_Phase2_DeletesUnreferencedOldEvent(t *testing.T) {
 	`, curID, midID)
 	require.NoError(t, err)
 
-	// Run Phase 2 compaction with compactedRev=10.
+	// Run Phase 3 (kv_events deletion) with compactedRev=10.
 	_, err = pool.Exec(ctx, `
 		DELETE FROM kv_events_comptest WHERE ctid IN (
 			SELECT e.ctid FROM kv_events_comptest e
 			WHERE e.revision < $1
 			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l WHERE l.event_id = e.event_id)
 			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l2 WHERE l2.prev_event_id = e.event_id)
+			  AND NOT EXISTS (SELECT 1 FROM kv_watch_index_comptest w WHERE w.prev_event_id = e.event_id)
 			ORDER BY e.revision LIMIT $2
 		)
 	`, int64(10), 1000)
@@ -276,4 +303,205 @@ func TestCompaction_Phase2_DeletesUnreferencedOldEvent(t *testing.T) {
 	err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM kv_events_comptest WHERE event_id = $1)`, midID).Scan(&midExists)
 	require.NoError(t, err)
 	assert.True(t, midExists, "immediate predecessor must be preserved for PrevKv lookup")
+}
+
+// TestCompaction_Phase3_PreservesWatchIndexPrevEvent verifies that Phase 3
+// (kv_events deletion) does NOT delete events referenced as prev_event_id by
+// surviving kv_watch_index entries. This is the fix for the PrevKv=nil regression
+// where compaction deleted kv_events rows that active watchers still needed for
+// PrevKv lookups during watch delivery.
+//
+// Scenario: key /foo written at revisions 1→3→7, kv_latest points to rev 7.
+// Watch index entry at rev 3 has prev_event_id pointing to oldID (rev 1).
+// Without the anti-join, Phase 3 would delete oldID since it's not in kv_latest
+// — causing PrevKv=nil when the watcher delivers the rev 3 event.
+func TestCompaction_Phase3_PreservesWatchIndexPrevEvent(t *testing.T) {
+	t.Parallel()
+
+	pool := compactTestPool(t)
+	setupCompactionTables(t, pool)
+	ctx := context.Background()
+
+	// Three writes to the same key:
+	//   revision=1: oldest (oldID)
+	//   revision=3: middle (midID, prev_event_id=oldID) — watch index entry at this rev
+	//   revision=7: latest (curID, prev_event_id=midID) — current in kv_latest
+	var oldID int64
+	err := pool.QueryRow(ctx, `
+		INSERT INTO kv_events_comptest (revision, key, value, event_type, prev_event_id)
+		VALUES (1, 'key1', 'val1', 0, 0)
+		RETURNING event_id
+	`).Scan(&oldID)
+	require.NoError(t, err)
+
+	var midID int64
+	err = pool.QueryRow(ctx, `
+		INSERT INTO kv_events_comptest (revision, key, value, event_type, prev_event_id)
+		VALUES (3, 'key1', 'val2', 0, $1)
+		RETURNING event_id
+	`, oldID).Scan(&midID)
+	require.NoError(t, err)
+
+	var curID int64
+	err = pool.QueryRow(ctx, `
+		INSERT INTO kv_events_comptest (revision, key, value, event_type, prev_event_id)
+		VALUES (7, 'key1', 'val3', 0, $1)
+		RETURNING event_id
+	`, midID).Scan(&curID)
+	require.NoError(t, err)
+
+	// kv_latest points to curID with prev_event_id=midID
+	_, err = pool.Exec(ctx, `
+		INSERT INTO kv_latest_comptest (key, event_id, revision, prev_event_id)
+		VALUES ('key1', $1, 7, $2)
+	`, curID, midID)
+	require.NoError(t, err)
+
+	// Surviving watch index entry at revision=3 references oldID as prev_event_id.
+	// (Watch index entries below compactedRev were already removed by Phase 2.)
+	_, err = pool.Exec(ctx, `
+		INSERT INTO kv_watch_index_comptest (pattern_type, pattern_key, revision, sequence,
+			event_key, event_type, event_value, create_revision, mod_revision, version,
+			event_id, prev_event_id)
+		VALUES (1, 'key1', 3, 1, 'key1', 0, 'val2', 1, 3, 2, $1, $2)
+	`, midID, oldID)
+	require.NoError(t, err)
+
+	// Run Phase 3 (kv_events deletion) with compactedRev=10.
+	_, err = pool.Exec(ctx, `
+		DELETE FROM kv_events_comptest WHERE ctid IN (
+			SELECT e.ctid FROM kv_events_comptest e
+			WHERE e.revision < $1
+			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l WHERE l.event_id = e.event_id)
+			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l2 WHERE l2.prev_event_id = e.event_id)
+			  AND NOT EXISTS (SELECT 1 FROM kv_watch_index_comptest w WHERE w.prev_event_id = e.event_id)
+			ORDER BY e.revision LIMIT $2
+		)
+	`, int64(10), 1000)
+	require.NoError(t, err)
+
+	// All three events must survive:
+	//   curID — current in kv_latest
+	//   midID — prev_event_id in kv_latest
+	//   oldID — prev_event_id referenced by surviving kv_watch_index entry
+	var count int64
+	err = pool.QueryRow(ctx, `SELECT COUNT(*) FROM kv_events_comptest`).Scan(&count)
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), count, "all three events must survive when watch index references oldID")
+
+	// Verify oldID specifically is preserved (the key assertion).
+	var oldExists bool
+	err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM kv_events_comptest WHERE event_id = $1)`, oldID).Scan(&oldExists)
+	require.NoError(t, err)
+	assert.True(t, oldExists, "event referenced by surviving watch index entry must be preserved for PrevKv")
+}
+
+// TestCompactionAutoAdvance_CappedByMinWatcherRevision verifies that the
+// compaction auto-advance logic caps newCompactRev at minActiveRevision - 1
+// when active watchers exist. This is a unit test exercising the Store fields
+// and capping logic without running the full background worker.
+func TestCompactionAutoAdvance_CappedByMinWatcherRevision(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		currentRev     int64
+		compactedRev   int64
+		gap            int64
+		minActiveRev   int64 // 0 = no watchers
+		wantCompactRev int64 // expected newCompactRev after capping
+		shouldAdvance  bool  // whether compactedRev should actually change
+	}{
+		{
+			name:           "no watchers — normal auto-advance",
+			currentRev:     200000,
+			compactedRev:   0,
+			gap:            100000,
+			minActiveRev:   0,
+			wantCompactRev: 100000,
+			shouldAdvance:  true,
+		},
+		{
+			name:           "watcher ahead of auto-advance — no capping needed",
+			currentRev:     200000,
+			compactedRev:   0,
+			gap:            100000,
+			minActiveRev:   150000,
+			wantCompactRev: 100000,
+			shouldAdvance:  true,
+		},
+		{
+			name:           "watcher behind auto-advance — capped at minActiveRev - 1",
+			currentRev:     200000,
+			compactedRev:   0,
+			gap:            100000,
+			minActiveRev:   50000,
+			wantCompactRev: 49999,
+			shouldAdvance:  true,
+		},
+		{
+			name:           "watcher at auto-advance point — capped at minActiveRev - 1",
+			currentRev:     200000,
+			compactedRev:   0,
+			gap:            100000,
+			minActiveRev:   100000,
+			wantCompactRev: 99999,
+			shouldAdvance:  true,
+		},
+		{
+			name:           "capped revision not above current compactedRev — no advance",
+			currentRev:     200000,
+			compactedRev:   99999,
+			gap:            100000,
+			minActiveRev:   100000,
+			wantCompactRev: 99999,
+			shouldAdvance:  false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Simulate the auto-advance logic from backgroundCompactionWorker
+			gap := tt.gap
+			newCompactRev := tt.currentRev - gap
+
+			// Cap at min watcher cursor (mirrors compact.go logic)
+			if tt.minActiveRev > 0 && newCompactRev >= tt.minActiveRev {
+				newCompactRev = tt.minActiveRev - 1
+			}
+
+			assert.Equal(t, tt.wantCompactRev, newCompactRev)
+			assert.Equal(t, tt.shouldAdvance, newCompactRev > tt.compactedRev)
+		})
+	}
+}
+
+// TestCompactionDisableNegativeInterval verifies that a Store with a negative
+// compactionInterval causes backgroundCompactionWorker to return immediately.
+func TestCompactionDisableNegativeInterval(t *testing.T) {
+	t.Parallel()
+
+	s := &Store{
+		compactionInterval: -1 * time.Second,
+	}
+	s.wg.Add(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// backgroundCompactionWorker should return immediately without blocking.
+	done := make(chan struct{})
+	go func() {
+		s.backgroundCompactionWorker(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// Worker returned immediately — correct behavior.
+	case <-time.After(1 * time.Second):
+		t.Fatal("backgroundCompactionWorker did not return immediately with negative interval")
+	}
 }

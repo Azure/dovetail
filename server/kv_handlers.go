@@ -30,10 +30,31 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 		return nil, err
 	}
 
-	// This ensures Header.Revision >= CreateRevision/ModRevision for all returned
-	// KVs, which is an etcd invariant that kube-apiserver relies on for cache
-	// consistency tracking.
-	responseRevision := s.store.Revision()
+	// For latest queries (Revision==0), use SafeRevision to guarantee
+	// consistency between the response header revision and the data returned.
+	// SafeRevision is a watermark: all revisions <= it have been committed.
+	// This prevents out-of-order concurrent commits from creating a gap where
+	// the header claims a revision whose data is not yet fully visible,
+	// which causes kube-apiserver watch cache divergence.
+	//
+	// Setting request.Revision routes the query through the snapshot path
+	// (REPEATABLE READ on kv_events WHERE revision <= SafeRevision), avoiding
+	// the multiplexed/stateless paths that read kv_latest without transaction
+	// isolation and may include data from revisions beyond SafeRevision.
+	var responseRevision int64
+	if request.Revision == 0 {
+		responseRevision = s.store.SafeRevision()
+		request.Revision = responseRevision
+
+		// SafeRevision should never be below CompactedRevision, but guard
+		// against edge cases (e.g., freshly restored backup).
+		if responseRevision > 0 && responseRevision < s.store.CompactedRevision() {
+			responseRevision = s.store.CompactedRevision()
+			request.Revision = responseRevision
+		}
+	} else {
+		responseRevision = s.store.Revision()
+	}
 	resp, err = s.executeRangeInTxn(ctx, request, responseRevision)
 	if err != nil {
 		return nil, err
@@ -281,6 +302,27 @@ func (s *Server) Compact(ctx context.Context, request *etcdserverpb.CompactionRe
 
 	if compactRevision <= currentCompacted {
 		return nil, rpctypes.ErrGRPCCompacted
+	}
+
+	// Cap at minimum active watcher cursor to avoid compacting data that
+	// watchers still need for PrevKv lookups, matching the cap applied in
+	// backgroundCompactionWorker's auto-advance and USR2 paths.
+	if store, ok := s.store.(*Store); ok {
+		if fn := store.minActiveRevisionFn; fn != nil {
+			if minRev := fn(); minRev > 0 && compactRevision >= minRev {
+				compactRevision = minRev - 1
+				logger.InfoContext(ctx, "Compact API capped by active watcher",
+					"requestedRevision", request.Revision, "cappedRevision", compactRevision, "minWatcherRevision", minRev)
+			}
+		}
+	}
+
+	// After capping, if the revision no longer advances compaction, return success
+	// without performing a no-op compaction.
+	if compactRevision <= currentCompacted {
+		return &etcdserverpb.CompactionResponse{
+			Header: newResponseHeaderRevision(s.clusterInfo, currentRevision),
+		}, nil
 	}
 
 	// Use async compaction - updates compacted revision immediately and queues background deletion

@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -685,11 +687,14 @@ type mockWatchStream struct {
 func (m *mockWatchStream) Send(resp *etcdserverpb.WatchResponse) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// Deep copy events to prevent aliasing with batch slice reuse
+	// Deep copy to prevent aliasing with batch slice reuse
 	copied := &etcdserverpb.WatchResponse{
-		Header:  resp.Header,
-		WatchId: resp.WatchId,
-		Events:  make([]*mvccpb.Event, len(resp.Events)),
+		Header:          resp.Header,
+		WatchId:         resp.WatchId,
+		Events:          make([]*mvccpb.Event, len(resp.Events)),
+		Canceled:        resp.Canceled,
+		CancelReason:    resp.CancelReason,
+		CompactRevision: resp.CompactRevision,
 	}
 	copy(copied.Events, resp.Events)
 	m.responses = append(m.responses, copied)
@@ -1165,6 +1170,137 @@ func TestMinLastDeliveredRevision(t *testing.T) {
 
 			got := srv.minLastDeliveredRevision(activeWatches, &mu)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// mockCompactStorer wraps mockWatchStorer with configurable SafeRevision and CompactedRevision.
+type mockCompactStorer struct {
+	mockWatchStorer
+	safeRev      int64
+	compactedRev int64
+}
+
+func (m *mockCompactStorer) SafeRevision() int64         { return m.safeRev }
+func (m *mockCompactStorer) CompactedRevision() int64    { return m.compactedRev }
+func (m *mockCompactStorer) Revision() int64             { return m.safeRev }
+func (m *mockCompactStorer) MaxCommittedRevision() int64 { return m.safeRev }
+
+// TestStreamCancelHandler_CompactedRevision verifies that when a watcher is
+// cancelled due to compaction (ErrGRPCCompacted), the stream() cancel handler
+// sets CompactRevision in the WatchResponse. For non-compaction cancels,
+// CompactRevision must remain zero.
+func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                string
+		cancelErr           error
+		compactedRev        int64
+		wantCanceled        bool
+		wantCompactRevision int64
+		wantReasonContains  string
+	}{
+		{
+			name:                "compaction cancel includes CompactRevision",
+			cancelErr:           rpctypes.ErrGRPCCompacted,
+			compactedRev:        500,
+			wantCanceled:        true,
+			wantCompactRevision: 500,
+			wantReasonContains:  "compacted",
+		},
+		{
+			name:                "wrapped compaction error includes CompactRevision",
+			cancelErr:           fmt.Errorf("poll detected gap: %w", rpctypes.ErrGRPCCompacted),
+			compactedRev:        300,
+			wantCanceled:        true,
+			wantCompactRevision: 300,
+			wantReasonContains:  "compacted",
+		},
+		{
+			name:                "non-compaction cancel has zero CompactRevision",
+			cancelErr:           errors.New("watcher cancelled by user"),
+			compactedRev:        500,
+			wantCanceled:        true,
+			wantCompactRevision: 0,
+			wantReasonContains:  "watcher cancelled by user",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			const watchID = int64(42)
+
+			watcherInfo := NewWatcherInfo(watchID, 1, []byte("/test/"), []byte("/test0"), false, false, nil)
+
+			broadcaster := &mockStreamBroadcaster{
+				watchers: map[int64]*WatcherInfo{watchID: watcherInfo},
+			}
+
+			store := &mockCompactStorer{
+				safeRev:      1000,
+				compactedRev: tt.compactedRev,
+			}
+
+			srv := &Server{
+				store:       store,
+				broadcaster: broadcaster,
+				opts: &Options{
+					MaxWatchBatchSize: 100,
+				},
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stream := &mockWatchStream{ctx: ctx}
+
+			req := &etcdserverpb.WatchRequest_CreateRequest{
+				CreateRequest: &etcdserverpb.WatchCreateRequest{
+					Key:      []byte("/test/"),
+					RangeEnd: []byte("/test0"),
+				},
+			}
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				srv.stream(ctx, watchID, stream, req, nil, nil)
+			}()
+
+			// Give stream() time to enter the select loop
+			time.Sleep(50 * time.Millisecond)
+
+			// Send cancel signal via the watcher's cancelCh
+			watcherInfo.cancelCh <- tt.cancelErr
+
+			// Wait for stream() to exit
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("stream() did not exit after cancel signal")
+			}
+
+			// Find the cancel response
+			stream.mu.Lock()
+			defer stream.mu.Unlock()
+
+			var cancelResp *etcdserverpb.WatchResponse
+			for _, resp := range stream.responses {
+				if resp.Canceled {
+					cancelResp = resp
+					break
+				}
+			}
+
+			require.NotNil(t, cancelResp, "expected a cancel response")
+			assert.True(t, cancelResp.Canceled, "response should be marked as canceled")
+			assert.Contains(t, cancelResp.CancelReason, tt.wantReasonContains,
+				"cancel reason should contain %q", tt.wantReasonContains)
+			assert.Equal(t, tt.wantCompactRevision, cancelResp.CompactRevision,
+				"CompactRevision should be %d for cancel reason %q", tt.wantCompactRevision, tt.cancelErr)
+			assert.Equal(t, watchID, cancelResp.WatchId, "response should carry the correct watchID")
 		})
 	}
 }

@@ -394,9 +394,27 @@ func (w *rangeWorker) executeBatch() {
 				entries = entries[:req.Limit]
 			}
 
+			// When paginating, get the total count of matching keys.
+			// The etcd API contract requires RangeResponse.Count to be the total number
+			// of keys matching the range, not just the page size.
+			totalCount := int64(len(entries))
+			if hasMore && err == nil {
+				countQuery, countArgs := buildCountQuery(req)
+				var count int64
+				if countErr := w.conn.Conn().QueryRow(w.ctx, countQuery, countArgs...).Scan(&count); countErr != nil {
+					if isConnectionError(countErr) {
+						needsReconnect = true
+					}
+					// Fall back to page count on error — better than failing the request
+					totalCount = int64(len(entries))
+				} else {
+					totalCount = count
+				}
+			}
+
 			req.ResultCh <- RangeResponse{
 				Entries: entries,
-				Count:   int64(len(entries)),
+				Count:   totalCount,
 				HasMore: hasMore,
 				Error:   err,
 			}

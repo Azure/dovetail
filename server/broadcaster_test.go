@@ -25,15 +25,16 @@ import (
 // Also implements WatermarkSubscriber so the broadcaster can subscribe to
 // watermark updates without needing a real RevisionSequencer.
 type mockBroadcasterStorer struct {
-	snapshotFn     func(ctx context.Context) (*Snapshot, error)
-	safeRevisionFn func() int64
-	revisionFn     func() int64
-	watermarkCh    chan int64 // if non-nil, returned by SubscribeWatermark
+	snapshotFn        func(ctx context.Context) (*Snapshot, error)
+	safeRevisionFn    func() int64
+	revisionFn        func() int64
+	compactedRevision int64      // returned by CompactedRevision(); default 0
+	watermarkCh       chan int64 // if non-nil, returned by SubscribeWatermark
 }
 
 func (m *mockBroadcasterStorer) Open(ctx context.Context) error { panic("not implemented") }
 func (m *mockBroadcasterStorer) Close() error                   { panic("not implemented") }
-func (m *mockBroadcasterStorer) CompactedRevision() int64       { panic("not implemented") }
+func (m *mockBroadcasterStorer) CompactedRevision() int64       { return m.compactedRevision }
 func (m *mockBroadcasterStorer) MaxCommittedRevision() int64    { panic("not implemented") }
 func (m *mockBroadcasterStorer) Begin(ctx context.Context) (*Transaction, error) {
 	panic("not implemented")
@@ -156,6 +157,65 @@ func (m *mockBackendSnapshot) ForEachEventInRevisionRangeFiltered(ctx context.Co
 
 func (m *mockBackendSnapshot) GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error) {
 	return 0, false, nil
+}
+
+// TestMinActiveRevision verifies that MinActiveRevision returns the minimum
+// lastDeliveredRevision across all registered watchers, or 0 when none exist.
+func TestMinActiveRevision(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		watchers map[int64]int64 // watchID -> lastDeliveredRevision
+		want     int64
+	}{
+		{
+			name:     "no watchers returns 0",
+			watchers: nil,
+			want:     0,
+		},
+		{
+			name:     "single watcher returns its revision",
+			watchers: map[int64]int64{1: 50},
+			want:     50,
+		},
+		{
+			name:     "multiple watchers returns minimum",
+			watchers: map[int64]int64{1: 80, 2: 50, 3: 120},
+			want:     50,
+		},
+		{
+			name:     "single watcher at revision 0",
+			watchers: map[int64]int64{1: 0},
+			want:     0,
+		},
+		{
+			name:     "all watchers at same revision",
+			watchers: map[int64]int64{1: 100, 2: 100, 3: 100},
+			want:     100,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			store := &mockBroadcasterStorer{}
+			b := &DefaultBroadcaster{
+				store:    store,
+				watchers: make(map[int64]*WatcherInfo),
+			}
+
+			for id, lastRev := range tt.watchers {
+				wi := NewWatcherInfo(id, 1, []byte("/test"), nil, false, false, nil)
+				wi.SetLastDeliveredRevision(lastRev)
+				b.watchers[id] = wi
+			}
+
+			got := b.MinActiveRevision()
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }
 
 func (m *mockBackendSnapshot) RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]backend.LatestEntry, error) {

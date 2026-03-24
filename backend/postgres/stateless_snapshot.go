@@ -299,7 +299,21 @@ func (s *StatelessSnapshot) RangeLatestWithOptions(ctx context.Context, opts *ba
 		entries = entries[:opts.Limit]
 	}
 
-	return entries, int64(len(entries)), hasMore, nil
+	// When paginating, we need the total count of matching keys (not just the page size).
+	// The etcd API contract requires RangeResponse.Count to be the total number of keys
+	// matching the range, which kube-apiserver uses to drive pagination:
+	//   hasMore = int64(len(getResp.Kvs)) < getResp.Count
+	// If Count == len(Kvs), pagination stops after the first page.
+	totalCount := int64(len(entries))
+	if hasMore {
+		count, err := s.countLatestWithOptions(ctx, opts)
+		if err != nil {
+			return nil, 0, false, fmt.Errorf("failed to get total count for pagination: %w", err)
+		}
+		totalCount = count
+	}
+
+	return entries, totalCount, hasMore, nil
 }
 
 // countLatestWithOptions returns the count of matching entries without fetching them.

@@ -1040,7 +1040,21 @@ func (s *Snapshot) RangeLatestWithOptions(ctx context.Context, opts *backend.Ran
 		entries = entries[:opts.Limit]
 	}
 
-	return entries, int64(len(entries)), hasMore, nil
+	// When paginating, we need the total count of matching keys (not just the page size).
+	// The etcd API contract requires RangeResponse.Count to be the total number of keys
+	// matching the range, which kube-apiserver uses to drive pagination:
+	//   hasMore = int64(len(getResp.Kvs)) < getResp.Count
+	// If Count == len(Kvs), pagination stops after the first page.
+	totalCount := int64(len(entries))
+	if hasMore {
+		count, err := s.countLatestWithOptions(ctx, opts)
+		if err != nil {
+			return nil, 0, false, fmt.Errorf("failed to get total count for pagination: %w", err)
+		}
+		totalCount = count
+	}
+
+	return entries, totalCount, hasMore, nil
 }
 
 // countLatestWithOptions returns the count of matching entries without fetching them.
@@ -1244,7 +1258,21 @@ func (s *Snapshot) RangeAtRevisionWithOptions(ctx context.Context, revision int6
 		entries = entries[:opts.Limit]
 	}
 
-	return entries, int64(len(entries)), hasMore, nil
+	// When paginating, we need the total count of matching keys (not just the page size).
+	// The etcd API contract requires RangeResponse.Count to be the total number of keys
+	// matching the range, which kube-apiserver uses to drive pagination:
+	//   hasMore = int64(len(getResp.Kvs)) < getResp.Count
+	// If Count == len(Kvs), pagination stops after the first page.
+	totalCount := int64(len(entries))
+	if hasMore {
+		count, err := s.countAtRevisionWithOptions(ctx, revision, opts)
+		if err != nil {
+			return nil, 0, false, fmt.Errorf("failed to get total count for pagination: %w", err)
+		}
+		totalCount = count
+	}
+
+	return entries, totalCount, hasMore, nil
 }
 
 // countAtRevisionWithOptions returns the count for historical queries.
@@ -1280,8 +1308,11 @@ func (s *Snapshot) buildAtRevisionWithOptionsQuery(revision int64, opts *backend
 		argNum++
 	}
 
-	// Lease expiration filter stays in the inner WHERE for efficiency.
-	innerWhere += " AND (e.lease_id = 0 OR le.expires_at > NOW())"
+	// NOTE: No lease expiration filter here. Historical queries must return keys as they
+	// existed at the requested revision. Lease expiration generates DELETE events which are
+	// correctly handled by the outer event_type = 0 filter. Filtering by real-time lease
+	// expiry (le.expires_at > NOW()) would incorrectly exclude keys that were alive at the
+	// historical revision but whose leases have since expired.
 
 	// Revision filters
 	if opts.MinModRevision > 0 {
@@ -1318,11 +1349,11 @@ func (s *Snapshot) buildAtRevisionWithOptionsQuery(revision int64, opts *backend
 	// Inner query: DISTINCT ON picks the latest event (any type) per key at or before revision.
 	// Outer query: WHERE event_type = 0 keeps only keys whose latest event is a PUT (i.e. the key exists).
 	// Keys whose latest event is a DELETE are correctly excluded.
+	// No LEFT JOIN kv_leases — lease expiry is handled via DELETE events, not real-time clock checks.
 	query := fmt.Sprintf(`
 		SELECT key, event_id FROM (
 			SELECT DISTINCT ON (e.key) e.key, e.event_id, e.event_type, e.create_revision, e.mod_revision, e.version, e.value
 			FROM kv_events e
-			LEFT JOIN kv_leases le ON e.lease_id = le.lease_id AND e.lease_id != 0
 			WHERE %s
 			ORDER BY e.key, e.revision DESC, e.event_id DESC
 		) subq
@@ -1350,8 +1381,9 @@ func (s *Snapshot) buildAtRevisionCountQuery(revision int64, opts *backend.Range
 		argNum++
 	}
 
-	// Lease expiration filter stays in the inner WHERE for efficiency.
-	innerWhere += " AND (e.lease_id = 0 OR le.expires_at > NOW())"
+	// NOTE: No lease expiration filter here. Historical count queries must count keys as they
+	// existed at the requested revision. Lease expiration generates DELETE events which are
+	// correctly handled by the outer event_type = 0 filter.
 
 	// Revision filters
 	if opts.MinModRevision > 0 {
@@ -1377,11 +1409,11 @@ func (s *Snapshot) buildAtRevisionCountQuery(revision int64, opts *backend.Range
 	// Inner query: DISTINCT ON picks the latest event (any type) per key at or before revision.
 	// Outer query: WHERE event_type = 0 counts only keys whose latest event is a PUT (i.e. the key exists).
 	// Keys whose latest event is a DELETE are correctly excluded from the count.
+	// No LEFT JOIN kv_leases — lease expiry is handled via DELETE events, not real-time clock checks.
 	query := fmt.Sprintf(`
 		SELECT COUNT(*) FROM (
 			SELECT DISTINCT ON (e.key) e.key, e.event_type
 			FROM kv_events e
-			LEFT JOIN kv_leases le ON e.lease_id = le.lease_id AND e.lease_id != 0
 			WHERE %s
 			ORDER BY e.key, e.revision DESC, e.event_id DESC
 		) subq
