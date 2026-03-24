@@ -99,6 +99,8 @@ func logWatchEventAudit(ctx context.Context, watchID int64, headerRevision int64
 // for several watches at once. The entire event history can be watched starting from the
 // last compaction revision.
 func (s *Server) Watch(w etcdserverpb.Watch_WatchServer) error {
+	s.activeWatchStreams.Add(1)
+	defer s.activeWatchStreams.Add(-1)
 	s.watch(w)
 	return nil
 }

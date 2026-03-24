@@ -54,6 +54,7 @@ var categories = []string{
 	"keyspace",
 	"process",
 	"readpipeline",
+	"grpcconn",
 }
 
 // handleMetrics returns the latest snapshot for all categories.

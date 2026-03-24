@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,6 +41,19 @@ const (
 var slowRequestLogCounter atomic.Uint64
 
 var NewBroadcasterFn func(store Storer) Broadcaster
+
+// grpcStreamWorkerCount returns the number of gRPC stream workers to use.
+// When configured as 0, it defaults to runtime.NumCPU().
+func grpcStreamWorkerCount(configured uint32) uint32 {
+	if configured > 0 {
+		return configured
+	}
+	n := runtime.NumCPU()
+	if n < 4 {
+		n = 4
+	}
+	return uint32(n)
+}
 
 type Options struct {
 	Port    string
@@ -234,6 +248,12 @@ type Server struct {
 	// Nil when the admin UI is disabled.
 	adminCollector *AdminCollector
 
+	// grpcConnStats tracks active gRPC connections via stats.Handler.
+	grpcConnStats *grpcConnStats
+
+	// activeWatchStreams counts the number of active Watch() gRPC streams.
+	activeWatchStreams atomic.Int64
+
 	// leaderElection manages leader election for multi-instance support.
 	// Always initialized when LeaderElectionConfig is provided in Options.
 	leaderElection *LeaderElection
@@ -410,15 +430,19 @@ func (s *Server) Open(ctx context.Context) error {
 	s.mux = mux
 	logger.InfoContext(ctx, "Server opened", "section", "listener", "duration", time.Since(listenerStart))
 
+	// Initialize gRPC connection stats handler for observability
+	s.grpcConnStats = &grpcConnStats{}
+
 	grpcStart := time.Now()
 	grpc.EnableTracing = false
 	// Create gRPC server with error logging interceptors and keepalive options
 	grpcOpts := []grpc.ServerOption{
+		grpc.StatsHandler(s.grpcConnStats),
 		grpc.UnaryInterceptor(s.errorLoggingUnaryInterceptor),
 		grpc.StreamInterceptor(s.errorLoggingStreamInterceptor),
 		grpc.InitialWindowSize(s.opts.GRPCInitialWindowSize),
 		grpc.InitialConnWindowSize(s.opts.GRPCInitialConnWindowSize),
-		grpc.NumStreamWorkers(s.opts.GRPCStreamWorkers),
+		grpc.NumStreamWorkers(grpcStreamWorkerCount(s.opts.GRPCStreamWorkers)),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
 			MaxConnectionIdle:     s.opts.GRPCKeepaliveMaxIdle,
 			MaxConnectionAge:      s.opts.GRPCKeepaliveMaxAge,
@@ -691,6 +715,9 @@ func (s *Server) Open(ctx context.Context) error {
 			}
 		}
 	}()
+
+	// Start periodic gRPC connection metrics logger
+	s.grpcConnStats.startLogger(ctx, &s.wg)
 
 	return nil
 }

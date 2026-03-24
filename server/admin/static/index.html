@@ -277,6 +277,21 @@
 
       </div><!-- end pipeline row -->
 
+      <!-- gRPC Connections card (full-width) -->
+      <div class="card" id="grpcconn-card">
+        <div class="card-header">
+          <span class="card-title">gRPC Connections</span>
+        </div>
+        <div class="card-subtitle">Active TCP connections and watch streams. Sudden drops signal MaxConnectionAge rollovers or network issues.</div>
+        <div class="stat-grid" id="grpcconn-stats">
+          <div class="stat"><div class="stat-value primary" id="grpcconn-active">—</div><div class="stat-label">Active Conns</div></div>
+          <div class="stat"><div class="stat-value" id="grpcconn-watch-streams">—</div><div class="stat-label">Watch Streams</div></div>
+          <div class="stat"><div class="stat-value" id="grpcconn-accepts-sec">—</div><div class="stat-label">Accepts/sec</div></div>
+          <div class="stat"><div class="stat-value warning" id="grpcconn-closes-sec">—</div><div class="stat-label">Closes/sec</div></div>
+        </div>
+        <div class="chart-container" id="grpcconn-chart"></div>
+      </div>
+
       <!-- Connection Pools card (full-width) -->
       <div class="card" id="pool-card">
         <div class="card-header">
