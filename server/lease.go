@@ -323,10 +323,19 @@ func (s *Server) LeaseKeepAlive(server etcdserverpb.Lease_LeaseKeepAliveServer) 
 			}
 
 			// Use KeepaliveLeaseNew which automatically calculates new expiration
-			logger.DebugContext(server.Context(), "LeaseKeepAlive: refreshing lease",
-				"leaseID", req.GetID(),
-				"oldExpires", expires,
-				"ttl", ttl)
+			nowUnix := time.Now().UTC().Unix()
+			if expires > 0 && expires < nowUnix {
+				logger.WarnContext(server.Context(), "LeaseKeepAlive: reviving already-expired lease",
+					"leaseID", req.GetID(),
+					"expiredAgo", nowUnix-expires,
+					"oldExpires", expires,
+					"ttl", ttl)
+			} else {
+				logger.DebugContext(server.Context(), "LeaseKeepAlive: refreshing lease",
+					"leaseID", req.GetID(),
+					"oldExpires", expires,
+					"ttl", ttl)
+			}
 
 			if err := txn.KeepaliveLeaseNew(req.GetID()); err != nil {
 				return status.Errorf(codes.Internal, "failed to update lease: %v", err)
