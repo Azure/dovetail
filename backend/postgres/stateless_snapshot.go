@@ -343,8 +343,9 @@ func (s *StatelessSnapshot) buildLatestWithOptionsQuery(opts *backend.RangeQuery
 		argNum++
 	}
 
-	// Lease expiration filter - use denormalized lease_id from kv_latest
-	whereClause += " AND (l.lease_id = 0 OR le.expires_at > NOW())"
+	// Lease expiration is NOT filtered here — expired-lease keys remain visible
+	// until the background expiration worker generates a DELETE event, matching
+	// etcd's lease visibility semantics.
 
 	// Revision filters - use denormalized columns from kv_latest
 	if opts.MinModRevision > 0 {
@@ -377,7 +378,6 @@ func (s *StatelessSnapshot) buildLatestWithOptionsQuery(opts *backend.RangeQuery
 	query := fmt.Sprintf(`
 		SELECT l.key, l.event_id
 		FROM kv_latest l
-		LEFT JOIN kv_leases le ON l.lease_id = le.lease_id AND l.lease_id != 0
 		WHERE %s
 		ORDER BY %s%s
 	`, whereClause, orderBy, limitClause)
@@ -398,7 +398,9 @@ func (s *StatelessSnapshot) buildLatestCountQuery(opts *backend.RangeQueryOption
 		argNum++
 	}
 
-	whereClause += " AND (l.lease_id = 0 OR le.expires_at > NOW())"
+	// Lease expiration is NOT filtered in read queries — expired-lease keys
+	// remain visible until the background expiration worker generates a DELETE
+	// event, matching etcd's lease visibility semantics.
 
 	if opts.MinModRevision > 0 {
 		whereClause += fmt.Sprintf(" AND l.mod_revision >= $%d", argNum)
@@ -423,7 +425,6 @@ func (s *StatelessSnapshot) buildLatestCountQuery(opts *backend.RangeQueryOption
 	query := fmt.Sprintf(`
 		SELECT COUNT(*)
 		FROM kv_latest l
-		LEFT JOIN kv_leases le ON l.lease_id = le.lease_id AND l.lease_id != 0
 		WHERE %s
 	`, whereClause)
 

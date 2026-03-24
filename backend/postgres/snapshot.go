@@ -1070,7 +1070,10 @@ func (s *Snapshot) countLatestWithOptions(ctx context.Context, opts *backend.Ran
 }
 
 // buildLatestWithOptionsQuery builds the SQL query for RangeLatestWithOptions.
-// The query reads from kv_latest directly (denormalized columns) and LEFT JOINs kv_leases for lease filtering.
+// The query reads from kv_latest directly (denormalized columns).
+// Lease expiration is NOT filtered here — expired-lease keys remain visible
+// until the background expiration worker generates a DELETE event, matching
+// etcd's lease visibility semantics.
 func (s *Snapshot) buildLatestWithOptionsQuery(opts *backend.RangeQueryOptions) (string, []interface{}) {
 	// Build dynamic ORDER BY clause
 	orderBy := s.buildOrderByClause(opts.SortTarget, opts.SortOrder)
@@ -1086,8 +1089,9 @@ func (s *Snapshot) buildLatestWithOptionsQuery(opts *backend.RangeQueryOptions) 
 		argNum++
 	}
 
-	// Lease expiration filter: include keys with no lease OR active lease
-	whereClause += " AND (l.lease_id = 0 OR le.expires_at > NOW())"
+	// Lease expiration is NOT filtered here — expired-lease keys remain visible
+	// until the background expiration worker generates a DELETE event, matching
+	// etcd's lease visibility semantics.
 
 	// Revision filters - use denormalized columns from kv_latest
 	if opts.MinModRevision > 0 {
@@ -1122,7 +1126,6 @@ func (s *Snapshot) buildLatestWithOptionsQuery(opts *backend.RangeQueryOptions) 
 	query := fmt.Sprintf(`
 		SELECT l.key, l.event_id
 		FROM kv_latest l
-		LEFT JOIN kv_leases le ON l.lease_id = le.lease_id AND l.lease_id != 0
 		WHERE %s
 		ORDER BY %s%s
 	`, whereClause, orderBy, limitClause)
@@ -1143,8 +1146,9 @@ func (s *Snapshot) buildLatestCountQuery(opts *backend.RangeQueryOptions) (strin
 		argNum++
 	}
 
-	// Lease expiration filter - use denormalized lease_id from kv_latest
-	whereClause += " AND (l.lease_id = 0 OR le.expires_at > NOW())"
+	// Lease expiration is NOT filtered here — expired-lease keys remain visible
+	// until the background expiration worker generates a DELETE event, matching
+	// etcd's lease visibility semantics.
 
 	// Revision filters - use denormalized columns from kv_latest
 	if opts.MinModRevision > 0 {
@@ -1170,7 +1174,6 @@ func (s *Snapshot) buildLatestCountQuery(opts *backend.RangeQueryOptions) (strin
 	query := fmt.Sprintf(`
 		SELECT COUNT(*)
 		FROM kv_latest l
-		LEFT JOIN kv_leases le ON l.lease_id = le.lease_id AND l.lease_id != 0
 		WHERE %s
 	`, whereClause)
 

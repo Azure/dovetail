@@ -412,13 +412,12 @@ func (t *PipelinedTxn) GetLeaseNew(ctx context.Context, leaseID int64) (*LeaseEn
 }
 
 // GrantLease creates a new lease in kv_leases.
+// Uses PostgreSQL now() for clock consistency with keepalive and expiry detection.
 func (t *PipelinedTxn) GrantLease(ctx context.Context, leaseID int64, ttlSeconds int32) error {
-	expiresAt := time.Now().Add(time.Duration(ttlSeconds) * time.Second)
-
 	_, err := t.conn.Exec(ctx, `
 		INSERT INTO kv_leases (lease_id, ttl_seconds, expires_at)
-		VALUES ($1, $2, $3)
-	`, leaseID, ttlSeconds, expiresAt)
+		VALUES ($1, $2, now() + interval '1 second' * $3)
+	`, leaseID, ttlSeconds, ttlSeconds)
 	if err != nil {
 		return fmt.Errorf("failed to grant lease: %w", err)
 	}
@@ -865,11 +864,11 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 			w.EventValue, w.CreateRevision, w.ModRevision, w.Version, w.LeaseID, w.EventID, w.PrevEventID)
 	}
 
-	// Add lease grants
+	// Add lease grants — use PostgreSQL now() for clock consistency with
+	// keepalive (also uses now()) and expiry detection (expires_at <= now()).
 	for _, grant := range req.LeaseGrants {
-		expiresAt := time.Now().Add(time.Duration(grant.TTLSeconds) * time.Second)
-		batch.Queue(`INSERT INTO kv_leases (lease_id, ttl_seconds, expires_at) VALUES ($1, $2, $3)`,
-			grant.LeaseID, grant.TTLSeconds, expiresAt)
+		batch.Queue(`INSERT INTO kv_leases (lease_id, ttl_seconds, expires_at) VALUES ($1, $2, now() + interval '1 second' * $3)`,
+			grant.LeaseID, grant.TTLSeconds, grant.TTLSeconds)
 	}
 
 	// Add lease keepalives

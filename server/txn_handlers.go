@@ -20,23 +20,7 @@ import (
 const (
 	// txnTimeout is the context timeout for the Txn RPC.
 	txnTimeout = 10 * time.Second
-
-	// leaseExpiredCheckTimeout is the context timeout for querying the database
-	// to check whether a lease has expired during transaction validation.
-	leaseExpiredCheckTimeout = 500 * time.Millisecond
-
-	// leaseExpiredCacheTTL is how long a cached lease-expired result is considered
-	// valid.  A short TTL avoids opening a new snapshot (read-pool connection) for
-	// every key with a lease during range queries and Txn comparisons, while still
-	// detecting expiry within a bounded delay.
-	leaseExpiredCacheTTL = 2 * time.Second
 )
-
-// leaseExpiredEntry is a short-lived cache entry for isLeaseExpired results.
-type leaseExpiredEntry struct {
-	expired  bool
-	cachedAt time.Time
-}
 
 func (s *Server) Txn(ctx context.Context, request *etcdserverpb.TxnRequest) (resp *etcdserverpb.TxnResponse, err error) {
 	timeout := txnTimeout
@@ -157,55 +141,6 @@ func (s *Server) evaluateComparison(ctx context.Context, txn *Transaction, cmp *
 	}
 }
 
-// isLeaseExpired returns true if the lease does not exist or has expired.
-// Results are cached for leaseExpiredCacheTTL to avoid opening a new snapshot
-// (read-pool connection) for every key with a lease during range queries and
-// Txn comparisons.
-func (s *Server) isLeaseExpired(leaseID int64) bool {
-	if leaseID == 0 {
-		return false
-	}
-
-	now := time.Now()
-
-	// Fast path: check the cache under a read lock.
-	s.leaseExpiredCacheMu.RLock()
-	entry, ok := s.leaseExpiredCache[leaseID]
-	s.leaseExpiredCacheMu.RUnlock()
-	if ok && now.Sub(entry.cachedAt) < leaseExpiredCacheTTL {
-		return entry.expired
-	}
-
-	// Slow path: query the database.
-	ctx, cancel := context.WithTimeout(context.Background(), leaseExpiredCheckTimeout)
-	defer cancel()
-
-	snapshot, err := s.store.Snapshot(ctx)
-	if err != nil {
-		// On error, assume lease is expired to be safe
-		return true
-	}
-	defer snapshot.Close()
-
-	expires, _, err := snapshot.GetLease(ctx, leaseID)
-	if err != nil || expires == -1 {
-		// Lease not found or error - treat as expired
-		s.cacheLeaseExpired(leaseID, true, now)
-		return true
-	}
-
-	expired := now.UTC().Unix() > expires
-	s.cacheLeaseExpired(leaseID, expired, now)
-	return expired
-}
-
-// cacheLeaseExpired stores a lease-expired result in the short-lived cache.
-func (s *Server) cacheLeaseExpired(leaseID int64, expired bool, now time.Time) {
-	s.leaseExpiredCacheMu.Lock()
-	s.leaseExpiredCache[leaseID] = leaseExpiredEntry{expired: expired, cachedAt: now}
-	s.leaseExpiredCacheMu.Unlock()
-}
-
 // evaluateComparisonWithDetails evaluates a comparison and returns both result and detailed info for logging
 func (s *Server) evaluateComparisonWithDetails(ctx context.Context, txn *Transaction, cmp *etcdserverpb.Compare) (bool, string, error) {
 	var kv *mvccpb.KeyValue
@@ -230,12 +165,6 @@ func (s *Server) evaluateComparisonWithDetails(ctx context.Context, txn *Transac
 				Lease:          packed.Lease(),
 				CreateRevision: packed.CreateRevision(),
 				Value:          packed.Value(),
-			}
-
-			// Check if the lease is expired, if so, we treat it as not available
-			if s.isLeaseExpired(kv.Lease) {
-				keyExists = false
-				kv = nil
 			}
 		}
 	}
@@ -285,10 +214,6 @@ func (s *Server) evaluateComparisonWithDetails(ctx context.Context, txn *Transac
 		actualModRev := int64(0)
 		if kv != nil && eventType != mvccpb.DELETE {
 			actualModRev = kv.ModRevision
-		}
-
-		if kv != nil && s.isLeaseExpired(kv.Lease) {
-			actualModRev = 0
 		}
 
 		targetMod := cmp.TargetUnion.(*etcdserverpb.Compare_ModRevision).ModRevision
@@ -557,30 +482,4 @@ func (s *Server) executeDeleteRangeInTxn(ctx context.Context, txn *Transaction, 
 
 	response.Deleted = count
 	return response, nil
-}
-
-// leaseExpiredCacheCleanup periodically evicts expired entries from the
-// leaseExpiredCache to prevent unbounded memory growth.  Runs until ctx
-// is cancelled.  Each tick removes entries older than leaseExpiredCacheTTL.
-func (s *Server) leaseExpiredCacheCleanup(ctx context.Context) {
-	defer s.wg.Done()
-
-	const cleanupInterval = 30 * time.Second
-	ticker := time.NewTicker(cleanupInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-ticker.C:
-			s.leaseExpiredCacheMu.Lock()
-			for id, entry := range s.leaseExpiredCache {
-				if now.Sub(entry.cachedAt) >= leaseExpiredCacheTTL {
-					delete(s.leaseExpiredCache, id)
-				}
-			}
-			s.leaseExpiredCacheMu.Unlock()
-		}
-	}
 }

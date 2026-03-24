@@ -437,7 +437,9 @@ func (w *rangeWorker) executeBatch() {
 }
 
 // buildRangeQuery builds a dynamic SQL query for a range request.
-// The query reads from kv_latest directly (denormalized columns) and LEFT JOINs kv_leases for lease filtering.
+// The query reads from kv_latest directly (denormalized columns).
+// Lease expiration is NOT filtered — expired-lease keys remain visible until
+// the background expiration worker generates a DELETE event, matching etcd semantics.
 func buildRangeQuery(req *RangeRequest) (string, []interface{}) {
 	// Build ORDER BY clause
 	orderBy := buildOrderByClause(req.SortTarget, req.SortOrder)
@@ -453,8 +455,9 @@ func buildRangeQuery(req *RangeRequest) (string, []interface{}) {
 		argNum++
 	}
 
-	// Lease expiration filter: include keys with no lease OR active lease
-	whereClause += " AND (l.lease_id = 0 OR le.expires_at > NOW())"
+	// Lease expiration is NOT filtered here — expired-lease keys remain visible
+	// until the background expiration worker generates a DELETE event, matching
+	// etcd's lease visibility semantics.
 
 	// Revision filters - use denormalized columns from kv_latest
 	if req.MinModRevision > 0 {
@@ -488,7 +491,6 @@ func buildRangeQuery(req *RangeRequest) (string, []interface{}) {
 	query := fmt.Sprintf(`
 		SELECT l.key, l.event_id, l.revision
 		FROM kv_latest l
-		LEFT JOIN kv_leases le ON l.lease_id = le.lease_id AND l.lease_id != 0
 		WHERE %s
 		ORDER BY %s%s
 	`, whereClause, orderBy, limitClause)
@@ -508,8 +510,9 @@ func buildCountQuery(req *RangeRequest) (string, []interface{}) {
 		argNum++
 	}
 
-	// Lease expiration filter
-	whereClause += " AND (l.lease_id = 0 OR le.expires_at > NOW())"
+	// Lease expiration is NOT filtered in read queries — expired-lease keys
+	// remain visible until the background expiration worker generates a DELETE
+	// event, matching etcd's lease visibility semantics.
 
 	// Revision filters
 	if req.MinModRevision > 0 {
@@ -535,7 +538,6 @@ func buildCountQuery(req *RangeRequest) (string, []interface{}) {
 	query := fmt.Sprintf(`
 		SELECT COUNT(*)
 		FROM kv_latest l
-		LEFT JOIN kv_leases le ON l.lease_id = le.lease_id AND l.lease_id != 0
 		WHERE %s
 	`, whereClause)
 
