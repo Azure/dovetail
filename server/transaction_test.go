@@ -1,7 +1,14 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Azure/dovetail/backend"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
 )
@@ -57,6 +64,240 @@ func TestEventToPackedEntry(t *testing.T) {
 			// Note: eventToPackedEntry is tested indirectly through Transaction.GetLatest
 			// Since it's a conversion function, we verify the inputs match the output format
 			_ = event
+		})
+	}
+}
+
+// mockGetLatestTxn implements backend.Txn for testing GetLatest().
+// Only GetLatestEvent is implemented; all other methods panic.
+type mockGetLatestTxn struct {
+	backend.PipelinedTxn // embed to satisfy interface
+	getLatestEventFn     func(ctx context.Context, key []byte) (*backend.Event, error)
+}
+
+func (m *mockGetLatestTxn) GetLatestEvent(ctx context.Context, key []byte) (*backend.Event, error) {
+	if m.getLatestEventFn != nil {
+		return m.getLatestEventFn(ctx, key)
+	}
+	return nil, nil
+}
+
+// TestPrefetchedDataToPackedEntry verifies the conversion helper produces correct
+// PackedRevisionEntry values from PrefetchedData.
+func TestPrefetchedDataToPackedEntry(t *testing.T) {
+	t.Parallel()
+
+	pd := &PrefetchedData{
+		Version:        3,
+		CreateRevision: 50,
+		ModRevision:    100,
+		Lease:          42,
+		EventID:        999,
+		Value:          []byte("hello"),
+	}
+
+	packed := prefetchedDataToPackedEntry([]byte("mykey"), pd)
+
+	assert.Equal(t, []byte("mykey"), packed.Key())
+	assert.Equal(t, int64(100), packed.ModRevision())
+	assert.Equal(t, int64(100), packed.Revision())
+	assert.Equal(t, int64(50), packed.CreateRevision())
+	assert.Equal(t, int64(3), packed.Version())
+	assert.Equal(t, int64(42), packed.Lease())
+	assert.Equal(t, int64(999), packed.EventID())
+	assert.Equal(t, mvccpb.PUT, packed.EventType())
+	assert.Equal(t, []byte("hello"), packed.Value())
+}
+
+// TestPrefetchedDataToPackedEntry_NilValue verifies that nil Value in PrefetchedData
+// (from metadata-only prefetch) is correctly preserved.
+func TestPrefetchedDataToPackedEntry_NilValue(t *testing.T) {
+	t.Parallel()
+
+	pd := &PrefetchedData{
+		Version:        1,
+		CreateRevision: 10,
+		ModRevision:    10,
+		Lease:          0,
+		EventID:        1,
+		Value:          nil, // metadata-only prefetch path
+	}
+
+	packed := prefetchedDataToPackedEntry([]byte("key"), pd)
+
+	assert.Equal(t, int64(10), packed.ModRevision())
+	assert.Equal(t, int64(1), packed.Version())
+	assert.Empty(t, packed.Value()) // nil becomes empty after packing
+}
+
+// TestGetLatest_UsesPrefetchedData verifies that GetLatest() checks prefetchedData
+// before falling through to the database query.
+func TestGetLatest_UsesPrefetchedData(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name            string
+		pendingLatest   map[string]*pendingEntry
+		prefetchedData  map[string]*PrefetchedData
+		dbEvent         *backend.Event
+		dbErr           error
+		key             string
+		wantModRevision int64
+		wantVersion     int64
+		wantNil         bool
+		wantDBCalled    bool
+	}{
+		{
+			name: "key in prefetchedData with metadata",
+			prefetchedData: map[string]*PrefetchedData{
+				"/key1": {
+					Version:        5,
+					CreateRevision: 10,
+					ModRevision:    50,
+					Lease:          0,
+					EventID:        100,
+					Value:          []byte("val"),
+				},
+			},
+			key:             "/key1",
+			wantModRevision: 50,
+			wantVersion:     5,
+			wantDBCalled:    false,
+		},
+		{
+			name: "key in prefetchedData with CreateRevision 0 returns nil",
+			prefetchedData: map[string]*PrefetchedData{
+				"/deleted": {
+					Version:        0,
+					CreateRevision: 0, // not found / deleted marker
+					ModRevision:    0,
+				},
+			},
+			key:          "/deleted",
+			wantNil:      true,
+			wantDBCalled: false,
+		},
+		{
+			name:           "key NOT in prefetchedData falls through to DB",
+			prefetchedData: map[string]*PrefetchedData{},
+			dbEvent: &backend.Event{
+				Key:            []byte("/other"),
+				EventID:        200,
+				Revision:       75,
+				CreateRevision: 20,
+				ModRevision:    75,
+				Version:        3,
+				Value:          []byte("dbval"),
+			},
+			key:             "/other",
+			wantModRevision: 75,
+			wantVersion:     3,
+			wantDBCalled:    true,
+		},
+		{
+			name: "pendingLatest takes priority over prefetchedData",
+			pendingLatest: map[string]*pendingEntry{
+				"/key1": {
+					entry: &RevisionEntry{
+						Key:            []byte("/key1"),
+						ModRevision:    99,
+						Version:        10,
+						CreateRevision: 5,
+						Revision:       99,
+						Type:           mvccpb.PUT,
+					},
+				},
+			},
+			prefetchedData: map[string]*PrefetchedData{
+				"/key1": {
+					Version:        5,
+					CreateRevision: 10,
+					ModRevision:    50,
+				},
+			},
+			key:             "/key1",
+			wantModRevision: 99, // from pendingLatest, not prefetchedData
+			wantVersion:     10,
+			wantDBCalled:    false,
+		},
+		{
+			name:           "nil prefetchedData falls through to DB",
+			prefetchedData: nil,
+			dbEvent: &backend.Event{
+				Key:            []byte("/key1"),
+				EventID:        300,
+				Revision:       80,
+				CreateRevision: 30,
+				ModRevision:    80,
+				Version:        4,
+				Value:          []byte("dbval2"),
+			},
+			key:             "/key1",
+			wantModRevision: 80,
+			wantVersion:     4,
+			wantDBCalled:    true,
+		},
+		{
+			name:           "DB returns nil event",
+			prefetchedData: map[string]*PrefetchedData{},
+			dbEvent:        nil,
+			key:            "/nonexistent",
+			wantNil:        true,
+			wantDBCalled:   true,
+		},
+		{
+			name:           "DB returns error",
+			prefetchedData: map[string]*PrefetchedData{},
+			dbErr:          errors.New("connection lost"),
+			key:            "/key1",
+			wantNil:        true,
+			wantDBCalled:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dbCalled := false
+			mockTxn := &mockGetLatestTxn{
+				getLatestEventFn: func(_ context.Context, key []byte) (*backend.Event, error) {
+					dbCalled = true
+					if tt.dbErr != nil {
+						return nil, tt.dbErr
+					}
+					return tt.dbEvent, nil
+				},
+			}
+
+			txn := &Transaction{
+				backendTxn:     mockTxn,
+				pendingLatest:  tt.pendingLatest,
+				prefetchedData: tt.prefetchedData,
+			}
+			if txn.pendingLatest == nil {
+				txn.pendingLatest = make(map[string]*pendingEntry)
+			}
+
+			result, err := txn.GetLatest(context.Background(), []byte(tt.key))
+
+			assert.Equal(t, tt.wantDBCalled, dbCalled, "DB call expectation mismatch")
+
+			if tt.dbErr != nil {
+				require.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
+
+			if tt.wantNil {
+				assert.Nil(t, result)
+				return
+			}
+
+			require.NotNil(t, result)
+			assert.Equal(t, tt.wantModRevision, result.ModRevision())
+			assert.Equal(t, tt.wantVersion, result.Version())
 		})
 	}
 }

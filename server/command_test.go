@@ -727,6 +727,7 @@ func (m *mockCommand) Execute(ctx context.Context, txn *Transaction, revision in
 func (m *mockCommand) Keys() [][]byte    { return m.keys }
 func (m *mockCommand) Type() string      { return "Mock" }
 func (m *mockCommand) NeedsPrevKv() bool { return m.needsPrev }
+func (m *mockCommand) NeedsValue() bool  { return false }
 
 // newMockQueuedCommand creates a QueuedCommand suitable for testing batch logic.
 func newMockQueuedCommand(keys ...string) *QueuedCommand {
@@ -1172,4 +1173,175 @@ func TestResetTimer_AlreadyFired(t *testing.T) {
 	}
 
 	timer.Stop()
+}
+
+// TestTxnCommand_ComputeKeys_IncludesCompareKeys verifies that computeKeys includes
+// keys from Compare predicates, not just Success/Failure operations.
+func TestTxnCommand_ComputeKeys_IncludesCompareKeys(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		request  *etcdserverpb.TxnRequest
+		wantKeys []string
+	}{
+		{
+			name: "compare key same as put key",
+			request: &etcdserverpb.TxnRequest{
+				Compare: []*etcdserverpb.Compare{
+					{Key: []byte("/masterleases/10.1.0.4"), Target: etcdserverpb.Compare_MOD},
+				},
+				Success: []*etcdserverpb.RequestOp{
+					{Request: &etcdserverpb.RequestOp_RequestPut{
+						RequestPut: &etcdserverpb.PutRequest{Key: []byte("/masterleases/10.1.0.4")},
+					}},
+				},
+			},
+			wantKeys: []string{"/masterleases/10.1.0.4"},
+		},
+		{
+			name: "compare key different from put key",
+			request: &etcdserverpb.TxnRequest{
+				Compare: []*etcdserverpb.Compare{
+					{Key: []byte("/locks/mylock"), Target: etcdserverpb.Compare_CREATE},
+				},
+				Success: []*etcdserverpb.RequestOp{
+					{Request: &etcdserverpb.RequestOp_RequestPut{
+						RequestPut: &etcdserverpb.PutRequest{Key: []byte("/data/mykey")},
+					}},
+				},
+			},
+			wantKeys: []string{"/locks/mylock", "/data/mykey"},
+		},
+		{
+			name: "compare only, no success/failure ops",
+			request: &etcdserverpb.TxnRequest{
+				Compare: []*etcdserverpb.Compare{
+					{Key: []byte("/check/key1"), Target: etcdserverpb.Compare_VERSION},
+					{Key: []byte("/check/key2"), Target: etcdserverpb.Compare_MOD},
+				},
+			},
+			wantKeys: []string{"/check/key1", "/check/key2"},
+		},
+		{
+			name: "multiple compares with duplicates",
+			request: &etcdserverpb.TxnRequest{
+				Compare: []*etcdserverpb.Compare{
+					{Key: []byte("/key1"), Target: etcdserverpb.Compare_MOD},
+					{Key: []byte("/key1"), Target: etcdserverpb.Compare_VERSION},
+				},
+				Success: []*etcdserverpb.RequestOp{
+					{Request: &etcdserverpb.RequestOp_RequestPut{
+						RequestPut: &etcdserverpb.PutRequest{Key: []byte("/key1")},
+					}},
+				},
+			},
+			wantKeys: []string{"/key1"},
+		},
+		{
+			name: "empty compare key skipped",
+			request: &etcdserverpb.TxnRequest{
+				Compare: []*etcdserverpb.Compare{
+					{Key: []byte{}, Target: etcdserverpb.Compare_MOD},
+					{Key: []byte("/real/key"), Target: etcdserverpb.Compare_MOD},
+				},
+			},
+			wantKeys: []string{"/real/key"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := &TxnCommand{request: tt.request}
+			keys := cmd.computeKeys()
+
+			gotKeys := make([]string, len(keys))
+			for i, k := range keys {
+				gotKeys[i] = string(k)
+			}
+			assert.ElementsMatch(t, tt.wantKeys, gotKeys)
+		})
+	}
+}
+
+// TestTxnCommand_NeedsValue verifies that NeedsValue returns true only when
+// a Compare predicate targets Compare_VALUE.
+func TestTxnCommand_NeedsValue(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		req  *etcdserverpb.TxnRequest
+		want bool
+	}{
+		{
+			name: "no compares",
+			req:  &etcdserverpb.TxnRequest{},
+			want: false,
+		},
+		{
+			name: "compare MOD only",
+			req: &etcdserverpb.TxnRequest{
+				Compare: []*etcdserverpb.Compare{
+					{Key: []byte("/key"), Target: etcdserverpb.Compare_MOD},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "compare VERSION only",
+			req: &etcdserverpb.TxnRequest{
+				Compare: []*etcdserverpb.Compare{
+					{Key: []byte("/key"), Target: etcdserverpb.Compare_VERSION},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "compare CREATE only",
+			req: &etcdserverpb.TxnRequest{
+				Compare: []*etcdserverpb.Compare{
+					{Key: []byte("/key"), Target: etcdserverpb.Compare_CREATE},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "compare LEASE only",
+			req: &etcdserverpb.TxnRequest{
+				Compare: []*etcdserverpb.Compare{
+					{Key: []byte("/key"), Target: etcdserverpb.Compare_LEASE},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "compare VALUE triggers true",
+			req: &etcdserverpb.TxnRequest{
+				Compare: []*etcdserverpb.Compare{
+					{Key: []byte("/key"), Target: etcdserverpb.Compare_VALUE},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "mixed compares with VALUE",
+			req: &etcdserverpb.TxnRequest{
+				Compare: []*etcdserverpb.Compare{
+					{Key: []byte("/key1"), Target: etcdserverpb.Compare_MOD},
+					{Key: []byte("/key2"), Target: etcdserverpb.Compare_VALUE},
+				},
+			},
+			want: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := &TxnCommand{request: tt.req}
+			assert.Equal(t, tt.want, cmd.NeedsValue())
+		})
+	}
 }

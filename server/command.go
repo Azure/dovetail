@@ -360,6 +360,11 @@ type Command interface {
 	// (i.e., the Value field from the previous event). Commands that don't need PrevKv
 	// can use a faster metadata-only prefetch path.
 	NeedsPrevKv() bool
+
+	// NeedsValue returns true if this command requires the current value data
+	// for comparison (e.g., Compare_VALUE in Txn). Commands that need values
+	// trigger the full event prefetch path even if no PrevKv is requested.
+	NeedsValue() bool
 }
 
 // CommandResult holds the result of executing a command
@@ -1354,10 +1359,15 @@ func (cq *CommandQueue) prefetchKeysIntoCache(ctx context.Context, store *Store,
 	defer releaseUserKeysMap(userKeys)
 
 	needsPrevKv := false
+	needsValue := false
 	for _, qc := range batch.commands {
 		// Check if this command needs PrevKv (requires value data)
 		if qc.Command.NeedsPrevKv() {
 			needsPrevKv = true
+		}
+		// Check if this command needs current value for comparison (e.g., Compare_VALUE)
+		if qc.Command.NeedsValue() {
+			needsValue = true
 		}
 		cmdKeys := qc.Command.Keys()
 		// Use pre-converted keyStrings to avoid allocation per key when available
@@ -1389,8 +1399,8 @@ func (cq *CommandQueue) prefetchKeysIntoCache(ctx context.Context, store *Store,
 	}
 	keysList := keysListWrapper.keys
 
-	// Fast path: If no commands need PrevKv, use metadata-only query (no value transfer)
-	if !needsPrevKv {
+	// Fast path: If no commands need PrevKv or current values, use metadata-only query (no value transfer)
+	if !needsPrevKv && !needsValue {
 		return cq.prefetchMetadataOnly(ctx, txn.backendTxn, userKeys, keysList)
 	}
 
@@ -2058,6 +2068,10 @@ func (c *PutCommand) NeedsPrevKv() bool {
 	return c.request.PrevKv
 }
 
+func (c *PutCommand) NeedsValue() bool {
+	return false
+}
+
 // DeleteRangeCommand implements Command for DeleteRange operations
 type DeleteRangeCommand struct {
 	server  *Server
@@ -2103,6 +2117,10 @@ func (c *DeleteRangeCommand) Type() string {
 
 func (c *DeleteRangeCommand) NeedsPrevKv() bool {
 	return c.request.PrevKv
+}
+
+func (c *DeleteRangeCommand) NeedsValue() bool {
+	return false
 }
 
 // TxnCommand implements Command for Txn operations
@@ -2199,9 +2217,17 @@ func (c *TxnCommand) Keys() [][]byte {
 	return c.computeKeys()
 }
 
-// computeKeys collects all unique keys from Success and Failure operations
+// computeKeys collects all unique keys from Compare, Success and Failure operations.
+// Compare keys are included so they are prefetched, eliminating redundant DB queries
+// during compare evaluation.
 func (c *TxnCommand) computeKeys() [][]byte {
 	keys := make(map[string]struct{})
+	// Include compare keys so they are prefetched
+	for _, cmp := range c.request.Compare {
+		if len(cmp.Key) > 0 {
+			keys[string(cmp.Key)] = struct{}{}
+		}
+	}
 	c.collectKeys(c.request.Success, keys)
 	c.collectKeys(c.request.Failure, keys)
 
@@ -2235,6 +2261,17 @@ func (c *TxnCommand) Type() string {
 
 func (c *TxnCommand) NeedsPrevKv() bool {
 	return c.checkPrevKvInOperations(c.request.Success) || c.checkPrevKvInOperations(c.request.Failure)
+}
+
+// NeedsValue returns true if any Compare predicate targets the key's value,
+// which requires the full event prefetch path to populate PrefetchedData.Value.
+func (c *TxnCommand) NeedsValue() bool {
+	for _, cmp := range c.request.Compare {
+		if cmp.Target == etcdserverpb.Compare_VALUE {
+			return true
+		}
+	}
+	return false
 }
 
 // checkPrevKvInOperations recursively checks if any operation in the list needs PrevKv
