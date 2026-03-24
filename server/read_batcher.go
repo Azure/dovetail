@@ -400,20 +400,52 @@ func (w *ReadBatchWorker) executeBatchDirect(batchToExecute []*QueuedRangeQuery)
 			fetchLimit = q.Query.Limit + 1
 		}
 
+		maxRev := q.Query.MaxModRevision
+
 		if len(q.Query.EndKey) == 0 {
 			// Unbounded range (WithFromKey)
+			if maxRev > 0 {
+				if fetchLimit > 0 {
+					batch.Queue(`
+						SELECT key, event_id, revision FROM kv_latest
+						WHERE key >= $1 AND event_type = 0 AND revision <= $2
+						ORDER BY key LIMIT $3
+					`, q.Query.StartKey, maxRev, fetchLimit)
+				} else {
+					batch.Queue(`
+						SELECT key, event_id, revision FROM kv_latest
+						WHERE key >= $1 AND event_type = 0 AND revision <= $2
+						ORDER BY key
+					`, q.Query.StartKey, maxRev)
+				}
+			} else {
+				if fetchLimit > 0 {
+					batch.Queue(`
+						SELECT key, event_id, revision FROM kv_latest
+						WHERE key >= $1 AND event_type = 0
+						ORDER BY key LIMIT $2
+					`, q.Query.StartKey, fetchLimit)
+				} else {
+					batch.Queue(`
+						SELECT key, event_id, revision FROM kv_latest
+						WHERE key >= $1 AND event_type = 0
+						ORDER BY key
+					`, q.Query.StartKey)
+				}
+			}
+		} else if maxRev > 0 {
 			if fetchLimit > 0 {
 				batch.Queue(`
 					SELECT key, event_id, revision FROM kv_latest
-					WHERE key >= $1 AND event_type = 0
-					ORDER BY key LIMIT $2
-				`, q.Query.StartKey, fetchLimit)
+					WHERE key >= $1 AND key < $2 AND event_type = 0 AND revision <= $3
+					ORDER BY key LIMIT $4
+				`, q.Query.StartKey, q.Query.EndKey, maxRev, fetchLimit)
 			} else {
 				batch.Queue(`
 					SELECT key, event_id, revision FROM kv_latest
-					WHERE key >= $1 AND event_type = 0
+					WHERE key >= $1 AND key < $2 AND event_type = 0 AND revision <= $3
 					ORDER BY key
-				`, q.Query.StartKey)
+				`, q.Query.StartKey, q.Query.EndKey, maxRev)
 			}
 		} else if fetchLimit > 0 {
 			batch.Queue(`
@@ -460,14 +492,27 @@ func (w *ReadBatchWorker) executeBatchDirect(batchToExecute []*QueuedRangeQuery)
 		if hasMore && err == nil {
 			var count int64
 			var countErr error
+			maxRev := q.Query.MaxModRevision
 			if len(q.Query.EndKey) == 0 {
-				countErr = conn.Conn().QueryRow(w.ctx,
-					`SELECT COUNT(*) FROM kv_latest WHERE key >= $1 AND event_type = 0`,
-					q.Query.StartKey).Scan(&count)
+				if maxRev > 0 {
+					countErr = conn.Conn().QueryRow(w.ctx,
+						`SELECT COUNT(*) FROM kv_latest WHERE key >= $1 AND event_type = 0 AND revision <= $2`,
+						q.Query.StartKey, maxRev).Scan(&count)
+				} else {
+					countErr = conn.Conn().QueryRow(w.ctx,
+						`SELECT COUNT(*) FROM kv_latest WHERE key >= $1 AND event_type = 0`,
+						q.Query.StartKey).Scan(&count)
+				}
 			} else {
-				countErr = conn.Conn().QueryRow(w.ctx,
-					`SELECT COUNT(*) FROM kv_latest WHERE key >= $1 AND key < $2 AND event_type = 0`,
-					q.Query.StartKey, q.Query.EndKey).Scan(&count)
+				if maxRev > 0 {
+					countErr = conn.Conn().QueryRow(w.ctx,
+						`SELECT COUNT(*) FROM kv_latest WHERE key >= $1 AND key < $2 AND event_type = 0 AND revision <= $3`,
+						q.Query.StartKey, q.Query.EndKey, maxRev).Scan(&count)
+				} else {
+					countErr = conn.Conn().QueryRow(w.ctx,
+						`SELECT COUNT(*) FROM kv_latest WHERE key >= $1 AND key < $2 AND event_type = 0`,
+						q.Query.StartKey, q.Query.EndKey).Scan(&count)
+				}
 			}
 			if countErr == nil {
 				totalCount = count

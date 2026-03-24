@@ -30,27 +30,34 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 		return nil, err
 	}
 
-	// For latest queries (Revision==0), use SafeRevision to guarantee
-	// consistency between the response header revision and the data returned.
-	// SafeRevision is a watermark: all revisions <= it have been committed.
-	// This prevents out-of-order concurrent commits from creating a gap where
-	// the header claims a revision whose data is not yet fully visible,
-	// which causes kube-apiserver watch cache divergence.
+	// For latest queries (Revision==0), use SafeRevision for the response
+	// header to guarantee consistency with the watch cache. SafeRevision is a
+	// watermark: all revisions <= it have been committed with no gaps.
+	// This prevents kube-apiserver watch cache divergence where the header
+	// claims a revision whose preceding data is not yet fully visible.
 	//
-	// Setting request.Revision routes the query through the snapshot path
-	// (REPEATABLE READ on kv_events WHERE revision <= SafeRevision), avoiding
-	// the multiplexed/stateless paths that read kv_latest without transaction
-	// isolation and may include data from revisions beyond SafeRevision.
+	// The actual data query still uses the fast kv_latest path (multiplexer
+	// or stateless) by leaving request.Revision == 0. We bound the data via
+	// MaxModRevision so kv_latest only returns keys with ModRevision <= SafeRevision,
+	// ensuring the returned data is consistent with the header revision.
 	var responseRevision int64
 	if request.Revision == 0 {
 		responseRevision = s.store.SafeRevision()
-		request.Revision = responseRevision
 
 		// SafeRevision should never be below CompactedRevision, but guard
 		// against edge cases (e.g., freshly restored backup).
 		if responseRevision > 0 && responseRevision < s.store.CompactedRevision() {
 			responseRevision = s.store.CompactedRevision()
-			request.Revision = responseRevision
+		}
+
+		// Cap kv_latest data at SafeRevision so the returned keys are
+		// consistent with the header revision. Without this, kv_latest
+		// may include keys committed out-of-order ahead of the watermark,
+		// causing kube-apiserver's watch cache consistency check to fail.
+		if responseRevision > 0 {
+			if request.MaxModRevision == 0 || request.MaxModRevision > responseRevision {
+				request.MaxModRevision = responseRevision
+			}
 		}
 	} else {
 		responseRevision = s.store.Revision()

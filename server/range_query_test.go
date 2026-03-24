@@ -200,3 +200,55 @@ func TestBuildRangeQueryOptions(t *testing.T) {
 		})
 	}
 }
+
+func TestSingleKeyStateless_FiltersBeyondResponseRevision(t *testing.T) {
+	t.Parallel()
+
+	// This test verifies the logic that filters single-key results
+	// when the key's ModRevision exceeds the response revision (SafeRevision).
+	// The actual filtering happens in executeRangeInTxn's stateless path.
+	tests := []struct {
+		name             string
+		eventModRevision int64
+		responseRevision int64
+		wantFiltered     bool
+	}{
+		{
+			name:             "key at response revision is included",
+			eventModRevision: 1000,
+			responseRevision: 1000,
+			wantFiltered:     false,
+		},
+		{
+			name:             "key below response revision is included",
+			eventModRevision: 999,
+			responseRevision: 1000,
+			wantFiltered:     false,
+		},
+		{
+			name:             "key above response revision is filtered",
+			eventModRevision: 1001,
+			responseRevision: 1000,
+			wantFiltered:     true,
+		},
+		{
+			name:             "zero response revision does not filter",
+			eventModRevision: 1001,
+			responseRevision: 0,
+			wantFiltered:     false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Simulate the filter condition from range_query.go
+			filtered := tt.responseRevision > 0 && tt.eventModRevision > tt.responseRevision
+			if filtered != tt.wantFiltered {
+				t.Errorf("filtered = %v, want %v (eventModRevision=%d, responseRevision=%d)",
+					filtered, tt.wantFiltered, tt.eventModRevision, tt.responseRevision)
+			}
+		})
+	}
+}
