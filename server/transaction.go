@@ -574,6 +574,17 @@ func (t *Transaction) GetLatest(ctx context.Context, key []byte) (PackedRevision
 		return PackRevisionEntry(pending.entry), nil
 	}
 
+	// Check prefetchedData - eliminates redundant DB queries for keys already
+	// fetched during the batch prefetch phase (e.g., Txn compare keys).
+	if t.prefetchedData != nil {
+		if pd, ok := t.prefetchedData[string(key)]; ok {
+			if pd.CreateRevision == 0 {
+				return nil, nil // Key not found or deleted
+			}
+			return prefetchedDataToPackedEntry(key, pd), nil
+		}
+	}
+
 	// Query kv_events/kv_latest tables
 	event, err := t.backendTxn.GetLatestEvent(ctx, key)
 	if err != nil {
@@ -585,6 +596,27 @@ func (t *Transaction) GetLatest(ctx context.Context, key []byte) (PackedRevision
 
 	// Convert backend.Event to PackedRevisionEntry
 	return eventToPackedEntry(event), nil
+}
+
+// prefetchedDataToPackedEntry converts PrefetchedData to a PackedRevisionEntry.
+// This eliminates redundant DB queries by using data already fetched during the
+// batch prefetch phase. Deleted keys are excluded from prefetchedData (they have
+// CreateRevision == 0), so all entries here are guaranteed to be PUT type.
+func prefetchedDataToPackedEntry(key []byte, pd *PrefetchedData) PackedRevisionEntry {
+	entry := AcquireRevisionEntry()
+	defer ReleaseRevisionEntry(entry)
+
+	entry.Key = key
+	entry.Revision = pd.ModRevision // revision == mod_revision always
+	entry.CreateRevision = pd.CreateRevision
+	entry.ModRevision = pd.ModRevision
+	entry.Version = pd.Version
+	entry.Lease = pd.Lease
+	entry.EventID = pd.EventID
+	entry.Type = mvccpb.PUT // Deleted keys excluded from prefetchedData
+	entry.Value = pd.Value  // May be nil on metadata-only prefetch path
+
+	return PackRevisionEntry(entry)
 }
 
 // eventToPackedEntry converts a backend.Event to a PackedRevisionEntry.
