@@ -37,8 +37,10 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 					return resp, nil
 				}
 
-				// Check lease expiration using database query (multi-instance support)
-				if event.LeaseID > 0 && s.isLeaseExpired(event.LeaseID) {
+				// Filter keys beyond the response revision (SafeRevision).
+				// kv_latest may contain keys committed out-of-order ahead
+				// of the watermark; treat them as not-yet-visible.
+				if responseRevision > 0 && event.ModRevision > responseRevision {
 					return resp, nil
 				}
 
@@ -84,11 +86,6 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 			return resp, nil
 		}
 
-		// Check lease expiration using database query (multi-instance support)
-		if entry.Kv.Lease > 0 && s.isLeaseExpired(entry.Kv.Lease) {
-			return resp, nil
-		}
-
 		resp.Kvs = append(resp.Kvs, entry.Kv)
 		resp.Count = 1
 		return resp, nil
@@ -103,11 +100,6 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 
 		if packed != nil {
 			if packed.EventType() == mvccpb.DELETE {
-				return resp, nil
-			}
-
-			// Check lease expiration using database query (multi-instance support)
-			if packed.Lease() > 0 && s.isLeaseExpired(packed.Lease()) {
 				return resp, nil
 			}
 
