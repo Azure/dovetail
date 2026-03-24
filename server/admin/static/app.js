@@ -52,6 +52,7 @@
   var processMemChart  = null;
   var processNetChart  = null;
   var processDiskChart = null;
+  var grpcConnChart = null;
 
   // RPC per-method charts: Map<method, { line: ECharts, heat: ECharts }>
   var rpcCharts = {};
@@ -62,12 +63,14 @@
   var watchDeliveryHistory = [];
   var readPipelineHistory = [];
   var processHistory = [];
+  var grpcConnHistory = [];
 
   // Previous snapshots for delta calculations (cumulative counters)
   var prevCmdq = null;
   var prevWatch = null;
   var prevReadPipeline = null;
   var prevProcess = null;
+  var prevGRPCConn = null;
 
   // ---------------------------------------------------------------------------
   // Formatting helpers
@@ -453,6 +456,37 @@
     if (poolHistory.length > 60) poolHistory.shift();
 
     renderPoolChart();
+  }
+
+  function updateGRPCConn(data) {
+    if (!data) return;
+    setText('grpcconn-active', fmtNum(data.active_conns));
+    setText('grpcconn-watch-streams', fmtNum(data.watch_streams));
+
+    var intervalSec = POLL_INTERVAL / 1000;
+    var acceptsSec = 0;
+    var closesSec = 0;
+    if (prevGRPCConn) {
+      var da = data.total_accepts - prevGRPCConn.total_accepts;
+      var dc = data.total_closes - prevGRPCConn.total_closes;
+      if (da >= 0) acceptsSec = da / intervalSec;
+      if (dc >= 0) closesSec = dc / intervalSec;
+    }
+    prevGRPCConn = { total_accepts: data.total_accepts, total_closes: data.total_closes };
+
+    setText('grpcconn-accepts-sec', acceptsSec.toFixed(1));
+    setText('grpcconn-closes-sec', closesSec.toFixed(1));
+
+    grpcConnHistory.push({
+      time: new Date(),
+      active: data.active_conns || 0,
+      watchStreams: data.watch_streams || 0,
+      acceptsSec: acceptsSec,
+      closesSec: closesSec,
+    });
+    if (grpcConnHistory.length > 60) grpcConnHistory.shift();
+
+    renderGRPCConnChart();
   }
 
   function updateCache(data) {
@@ -873,6 +907,103 @@
           data: livePollTotal,
           lineStyle: { color: COLORS.success, width: 1, type: 'dashed' },
           itemStyle: { color: COLORS.success },
+          symbol: 'none',
+        },
+      ],
+    });
+  }
+
+  function renderGRPCConnChart() {
+    if (grpcConnHistory.length < 2) return;
+    if (!grpcConnChart) {
+      grpcConnChart = initChart('grpcconn-chart');
+      if (!grpcConnChart) return;
+    }
+
+    var times = [];
+    var active = [];
+    var watchStreams = [];
+    var acceptsSec = [];
+    var closesSec = [];
+
+    for (var i = 0; i < grpcConnHistory.length; i++) {
+      times.push(fmtTime(grpcConnHistory[i].time));
+      active.push(grpcConnHistory[i].active);
+      watchStreams.push(grpcConnHistory[i].watchStreams);
+      acceptsSec.push(grpcConnHistory[i].acceptsSec);
+      closesSec.push(grpcConnHistory[i].closesSec);
+    }
+
+    grpcConnChart.setOption({
+      backgroundColor: CHART_DEFAULTS.backgroundColor,
+      textStyle: CHART_DEFAULTS.textStyle,
+      grid: CHART_DEFAULTS.grid,
+      tooltip: CHART_DEFAULTS.tooltip,
+      legend: {
+        show: true,
+        top: 0,
+        right: 0,
+        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
+        itemWidth: 12,
+        itemHeight: 8,
+      },
+      xAxis: {
+        type: 'category',
+        data: times,
+        axisLine: { lineStyle: { color: COLORS.border } },
+        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
+        axisTick: { show: false },
+      },
+      yAxis: [
+        {
+          type: 'value',
+          name: 'Connections',
+          splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
+          axisLabel: { color: COLORS.textMuted, fontSize: 10 },
+        },
+        {
+          type: 'value',
+          name: '/sec',
+          splitLine: { show: false },
+          axisLabel: { color: COLORS.textMuted, fontSize: 10 },
+        },
+      ],
+      series: [
+        {
+          name: 'Active Conns',
+          type: 'line',
+          yAxisIndex: 0,
+          data: active,
+          lineStyle: { color: COLORS.primary, width: 2 },
+          itemStyle: { color: COLORS.primary },
+          symbol: 'none',
+          areaStyle: { color: COLORS.primary, opacity: 0.08 },
+        },
+        {
+          name: 'Watch Streams',
+          type: 'line',
+          yAxisIndex: 0,
+          data: watchStreams,
+          lineStyle: { color: COLORS.success, width: 2 },
+          itemStyle: { color: COLORS.success },
+          symbol: 'none',
+        },
+        {
+          name: 'Accepts/sec',
+          type: 'line',
+          yAxisIndex: 1,
+          data: acceptsSec,
+          lineStyle: { color: COLORS.warning, width: 1.5 },
+          itemStyle: { color: COLORS.warning },
+          symbol: 'none',
+        },
+        {
+          name: 'Closes/sec',
+          type: 'line',
+          yAxisIndex: 1,
+          data: closesSec,
+          lineStyle: { color: COLORS.error, width: 1.5 },
+          itemStyle: { color: COLORS.error },
           symbol: 'none',
         },
       ],
@@ -1797,6 +1928,7 @@
         updateKeySpace(data.keyspace);
         updateReadPipeline(data.readpipeline);
         updateProcess(data.process);
+        updateGRPCConn(data.grpcconn);
       })
       .catch(function (err) {
         console.warn('Failed to fetch metrics:', err);
@@ -1834,6 +1966,7 @@
     if (processMemChart)  processMemChart.resize();
     if (processNetChart)  processNetChart.resize();
     if (processDiskChart) processDiskChart.resize();
+    if (grpcConnChart) grpcConnChart.resize();
     var ids = Object.keys(rpcCharts);
     for (var i = 0; i < ids.length; i++) {
       var pair = rpcCharts[ids[i]];

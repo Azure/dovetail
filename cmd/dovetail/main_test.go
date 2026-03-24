@@ -62,7 +62,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&slowOperationThresholdFlag, "slow-operation-threshold", "250ms", "")
 	cmd.Flags().Int32Var(&grpcInitialWindowSize, "grpc-initial-window-size", 64*1024, "")
 	cmd.Flags().Int32Var(&grpcInitialConnWindowSize, "grpc-initial-conn-window-size", 512*1024, "")
-	cmd.Flags().Uint32Var(&grpcStreamWorkers, "grpc-stream-workers", 64, "")
+	cmd.Flags().Uint32Var(&grpcStreamWorkers, "grpc-stream-workers", 0, "")
 	cmd.Flags().Uint32Var(&grpcMaxConcurrentStreams, "grpc-max-concurrent-streams", 256, "")
 	cmd.Flags().StringVar(&grpcKeepaliveMaxIdle, "grpc-keepalive-max-idle", "15m", "")
 	cmd.Flags().StringVar(&grpcKeepaliveMaxAge, "grpc-keepalive-max-age", "30m", "")

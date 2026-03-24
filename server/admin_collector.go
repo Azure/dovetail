@@ -33,6 +33,7 @@ const (
 	categoryRevision     = "revision"
 	categoryKeySpace     = "keyspace"
 	categoryReadPipeline = "readpipeline"
+	categoryGRPCConn     = "grpcconn"
 )
 
 // AdminCollector runs a background goroutine that periodically gathers server
@@ -114,6 +115,7 @@ func (c *AdminCollector) collectMetrics(ctx context.Context) {
 	c.collectRevisionStats(ctx)
 	c.collectReadPipelineStats()
 	c.collectProcessStats()
+	c.collectGRPCConnStats()
 }
 
 // ---------- RPC metrics ----------
@@ -300,6 +302,7 @@ func (c *AdminCollector) collectWatchStats() {
 		PrefixWatches: stats.PrefixWatches,
 		RangeWatches:  stats.RangeWatches,
 		TotalWatches:  stats.TotalWatches,
+		ActiveStreams: int(c.server.activeWatchStreams.Load()),
 	}
 
 	// Collect per-pattern detail
@@ -691,5 +694,39 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 
 	if err := c.store.WriteSnapshot(categoryKeySpace, data); err != nil {
 		logger.Debug("admin collector: failed to write key space metrics", "error", err)
+	}
+}
+
+// ---------- gRPC connection stats ----------
+
+// GRPCConnSnapshot is the JSON-serializable gRPC connection metrics.
+type GRPCConnSnapshot struct {
+	Timestamp    time.Time `json:"ts"`
+	ActiveConns  int64     `json:"active_conns"`
+	TotalAccepts int64     `json:"total_accepts"`
+	TotalCloses  int64     `json:"total_closes"`
+	WatchStreams int64     `json:"watch_streams"`
+}
+
+func (c *AdminCollector) collectGRPCConnStats() {
+	if c.server.grpcConnStats == nil {
+		return
+	}
+
+	snap := GRPCConnSnapshot{
+		Timestamp:    time.Now(),
+		ActiveConns:  c.server.grpcConnStats.ActiveConns(),
+		TotalAccepts: c.server.grpcConnStats.TotalAccepts(),
+		TotalCloses:  c.server.grpcConnStats.TotalCloses(),
+		WatchStreams: c.server.activeWatchStreams.Load(),
+	}
+
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return
+	}
+
+	if err := c.store.WriteSnapshot(categoryGRPCConn, data); err != nil {
+		logger.Debug("admin collector: failed to write gRPC conn stats", "error", err)
 	}
 }
