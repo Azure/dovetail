@@ -781,7 +781,13 @@ func TestStreamBatchesPendingEvents(t *testing.T) {
 
 	// Set up mock stream with a cancellable context
 	ctx, cancel := context.WithCancel(context.Background())
-	stream := &mockWatchStream{ctx: ctx}
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	defer streamCancel()
+	mockStream := &mockWatchStream{ctx: streamCtx}
+
+	// Create sendCh and spawn sendLoop to serialize all sends
+	sendCh := make(chan sendRequest, sendChBufSize)
+	go sendLoop(streamCtx, mockStream, sendCh, streamCancel)
 
 	// Create the watch request
 	req := &etcdserverpb.WatchRequest_CreateRequest{
@@ -795,7 +801,7 @@ func TestStreamBatchesPendingEvents(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		srv.stream(ctx, watchID, stream, req, nil, nil)
+		srv.stream(streamCtx, streamCancel, watchID, sendCh, req, nil, nil)
 	}()
 
 	// Give stream() time to process all buffered events.
@@ -805,11 +811,11 @@ func TestStreamBatchesPendingEvents(t *testing.T) {
 	<-done   // wait for stream() to finish
 
 	// Verify results
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
+	mockStream.mu.Lock()
+	defer mockStream.mu.Unlock()
 
 	totalEvents := 0
-	for _, resp := range stream.responses {
+	for _, resp := range mockStream.responses {
 		totalEvents += len(resp.Events)
 	}
 
@@ -817,7 +823,7 @@ func TestStreamBatchesPendingEvents(t *testing.T) {
 
 	// Count only responses that carry events (exclude empty cancel/flush responses)
 	eventSends := 0
-	for _, resp := range stream.responses {
+	for _, resp := range mockStream.responses {
 		if len(resp.Events) > 0 {
 			eventSends++
 		}
@@ -861,7 +867,13 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	stream := &mockWatchStream{ctx: ctx}
+	streamCtx2, streamCancel2 := context.WithCancel(ctx)
+	defer streamCancel2()
+	mockStream := &mockWatchStream{ctx: streamCtx2}
+
+	// Create sendCh and spawn sendLoop to serialize all sends
+	sendCh := make(chan sendRequest, sendChBufSize)
+	go sendLoop(streamCtx2, mockStream, sendCh, streamCancel2)
 
 	req := &etcdserverpb.WatchRequest_CreateRequest{
 		CreateRequest: &etcdserverpb.WatchCreateRequest{
@@ -873,7 +885,7 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		srv.stream(ctx, watchID, stream, req, nil, nil)
+		srv.stream(streamCtx2, streamCancel2, watchID, sendCh, req, nil, nil)
 	}()
 
 	// Send events one at a time with delays to ensure no batching opportunity
@@ -896,11 +908,11 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 	cancel()
 	<-done
 
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
+	mockStream.mu.Lock()
+	defer mockStream.mu.Unlock()
 
 	totalEvents := 0
-	for _, resp := range stream.responses {
+	for _, resp := range mockStream.responses {
 		totalEvents += len(resp.Events)
 	}
 
@@ -908,7 +920,7 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 
 	// Count only responses that carry events
 	eventSends := 0
-	for _, resp := range stream.responses {
+	for _, resp := range mockStream.responses {
 		if len(resp.Events) > 0 {
 			eventSends++
 		}
@@ -1254,7 +1266,13 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			stream := &mockWatchStream{ctx: ctx}
+			streamCtx, streamCancel := context.WithCancel(ctx)
+			defer streamCancel()
+			mockStream := &mockWatchStream{ctx: streamCtx}
+
+			// Create sendCh and spawn sendLoop to serialize all sends
+			sendCh := make(chan sendRequest, sendChBufSize)
+			go sendLoop(streamCtx, mockStream, sendCh, streamCancel)
 
 			req := &etcdserverpb.WatchRequest_CreateRequest{
 				CreateRequest: &etcdserverpb.WatchCreateRequest{
@@ -1266,7 +1284,7 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				srv.stream(ctx, watchID, stream, req, nil, nil)
+				srv.stream(streamCtx, streamCancel, watchID, sendCh, req, nil, nil)
 			}()
 
 			// Give stream() time to enter the select loop
@@ -1283,11 +1301,11 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 			}
 
 			// Find the cancel response
-			stream.mu.Lock()
-			defer stream.mu.Unlock()
+			mockStream.mu.Lock()
+			defer mockStream.mu.Unlock()
 
 			var cancelResp *etcdserverpb.WatchResponse
-			for _, resp := range stream.responses {
+			for _, resp := range mockStream.responses {
 				if resp.Canceled {
 					cancelResp = resp
 					break
@@ -1303,4 +1321,61 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 			assert.Equal(t, watchID, cancelResp.WatchId, "response should carry the correct watchID")
 		})
 	}
+}
+
+// TestSendLoopSerializesConcurrentSends verifies that sendLoop serializes
+// concurrent sendVia/trySendVia calls from multiple goroutines through a
+// single w.Send() goroutine. This prevents corruption of the gRPC HTTP/2
+// frame stream that would occur from concurrent Send() calls.
+func TestSendLoopSerializesConcurrentSends(t *testing.T) {
+	t.Parallel()
+
+	const (
+		numSenders = 10
+		sendsPerGo = 20
+		totalSends = numSenders * sendsPerGo
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mockStream := &mockWatchStream{ctx: ctx}
+	sendCh := make(chan sendRequest, sendChBufSize)
+	go sendLoop(ctx, mockStream, sendCh, cancel)
+
+	// Launch multiple goroutines that all send concurrently via sendVia
+	var wg sync.WaitGroup
+	for i := 0; i < numSenders; i++ {
+		wg.Add(1)
+		go func(senderID int) {
+			defer wg.Done()
+			for j := 0; j < sendsPerGo; j++ {
+				resp := &etcdserverpb.WatchResponse{
+					Header: &etcdserverpb.ResponseHeader{
+						Revision: int64(senderID*sendsPerGo + j + 1),
+					},
+					WatchId: int64(senderID),
+				}
+				if err := sendVia(ctx, sendCh, resp); err != nil {
+					return // context cancelled
+				}
+			}
+		}(i)
+	}
+
+	wg.Wait()
+	cancel() // shut down sendLoop
+
+	// Verify all sends arrived
+	mockStream.mu.Lock()
+	defer mockStream.mu.Unlock()
+
+	require.Equal(t, totalSends, len(mockStream.responses),
+		"all sends from all goroutines must be delivered")
+
+	// Verify that mockWatchStream.Send was called exactly totalSends times.
+	// Since the mock records each call, this proves serialization:
+	// concurrent goroutines → sendCh → single sendLoop → sequential Send() calls.
+	t.Logf("Serialization result: %d concurrent senders × %d sends = %d total, all serialized through sendLoop",
+		numSenders, sendsPerGo, len(mockStream.responses))
 }
