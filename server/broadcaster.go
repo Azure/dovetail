@@ -1251,36 +1251,7 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) (ha
 	}
 
 	var events []mvccpb.Event
-	var modRevAboveSafe, revisionMismatch int
 	for _, entry := range entries {
-		// Guard: watch index entry's Revision should always equal ModRevision.
-		// A mismatch indicates a bug in the write path or data corruption.
-		if entry.Revision != entry.ModRevision {
-			revisionMismatch++
-			logger.WarnContext(ctx, "pollEvents: watch index revision != modRevision",
-				"watchID", w.WatchID(),
-				"key", string(entry.EventKey),
-				"revision", entry.Revision,
-				"modRevision", entry.ModRevision,
-				"eventType", entry.EventType,
-				"sequence", entry.Sequence,
-			)
-		}
-
-		// Guard: ModRevision should be <= safeRev since we queried up to safeRev.
-		// If the watch index entry has a higher ModRevision, the data is inconsistent.
-		if entry.ModRevision > safeRev {
-			modRevAboveSafe++
-			logger.WarnContext(ctx, "pollEvents: event modRevision exceeds safeRev",
-				"watchID", w.WatchID(),
-				"key", string(entry.EventKey),
-				"modRevision", entry.ModRevision,
-				"safeRev", safeRev,
-				"revision", entry.Revision,
-				"eventType", entry.EventType,
-			)
-		}
-
 		event := b.buildEventFromWatchIndexEntry(ctx, snap, entry, prevKvMap)
 		if event == nil {
 			continue
@@ -1298,41 +1269,6 @@ func (b *DefaultBroadcaster) pollEvents(ctx context.Context, w *WatcherInfo) (ha
 	// Release snapshot BEFORE blocking on channel delivery so a
 	// slow watcher does not hold a read-pool connection.
 	snap.Close()
-
-	// Per-poll summary for registry watchers: emit at INFO level when entries
-	// were scanned so we can correlate watch delivery with exact-RV queries.
-	if entriesScanned > 0 && isRegistryWatcher(w.key) {
-		var minModRev, maxModRev int64
-		var putCount, deleteCount int
-		for _, entry := range entries {
-			if minModRev == 0 || entry.ModRevision < minModRev {
-				minModRev = entry.ModRevision
-			}
-			if entry.ModRevision > maxModRev {
-				maxModRev = entry.ModRevision
-			}
-			if entry.EventType == backend.EventTypeDelete {
-				deleteCount++
-			} else {
-				putCount++
-			}
-		}
-		logger.InfoContext(ctx, "pollEvents: registry watcher poll summary",
-			"watchID", w.WatchID(),
-			"key", string(w.key),
-			"safeRev", safeRev,
-			"lastRev", lastRev,
-			"entriesScanned", entriesScanned,
-			"eventsMatched", len(events),
-			"putCount", putCount,
-			"deleteCount", deleteCount,
-			"minModRev", minModRev,
-			"maxModRev", maxModRev,
-			"modRevAboveSafe", modRevAboveSafe,
-			"revisionMismatch", revisionMismatch,
-			"hitLimit", entriesScanned >= b.watchIndexScanLimit,
-		)
-	}
 
 	if logger.IsDebug() {
 		logger.DebugContext(ctx, "pollEvents scan complete",
@@ -1469,21 +1405,6 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 		if w.ctx.Err() == nil && ctx.Err() == nil {
 			lastDelRev, lastDelSeq := w.LastDeliveredCursor()
 			safeRevAtTransition := b.store.SafeRevision()
-
-			// Guard: detect if replay did not advance lastDeliveredRevision to
-			// at least safeRevision. A gap means the live poll will start from
-			// lastDelRev+1, potentially missing events in (lastDelRev, safeRev].
-			if lastDelRev < safeRevAtTransition && isRegistryWatcher(w.key) {
-				logger.WarnContext(ctx, "replay-to-live transition: cursor gap detected",
-					"watchID", w.WatchID(),
-					"lastDeliveredRev", lastDelRev,
-					"lastDeliveredSeq", lastDelSeq,
-					"safeRevision", safeRevAtTransition,
-					"maxCommittedRevision", b.store.Revision(),
-					"startRev", w.startRev,
-					"key", string(w.key),
-				)
-			}
 
 			logger.Info("Replay-to-live transition",
 				"watchID", w.WatchID(),
@@ -1764,28 +1685,6 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 				return pageEvents[i].eventID < pageEvents[j].eventID
 			})
 
-			// Guard: verify strict ordering after sort. If the sort is correct,
-			// each event should have (revision, eventID) > the previous one.
-			// A violation here would indicate duplicate eventIDs or corrupt data.
-			if len(pageEvents) > 1 && isRegistryWatcher(w.key) {
-				for i := 1; i < len(pageEvents); i++ {
-					prev := pageEvents[i-1]
-					curr := pageEvents[i]
-					if curr.revision < prev.revision || (curr.revision == prev.revision && curr.eventID <= prev.eventID) {
-						logger.WarnContext(ctx, "replay: page events not strictly ordered after sort",
-							"watchID", w.WatchID(),
-							"index", i,
-							"prevRevision", prev.revision,
-							"prevEventID", prev.eventID,
-							"currRevision", curr.revision,
-							"currEventID", curr.eventID,
-							"key", string(w.key),
-						)
-						break // Only log the first violation per page
-					}
-				}
-			}
-
 			// Deliver page events to the watcher.
 			// Use a blocking send with a per-event delivery timeout. During replay
 			// the replay goroutine is the sole producer writing to w.ch, so blocking
@@ -1877,32 +1776,17 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 	}
 
 	lastDelRev, lastDelSeq := w.LastDeliveredCursor()
-	if isRegistryWatcher(w.key) {
-		logger.Info("Replay complete",
-			"watchID", w.WatchID(),
-			"startRev", w.startRev,
-			"safeRevision", safeRev,
-			"maxCommittedRevision", b.store.Revision(),
-			"compactedRevision", b.store.CompactedRevision(),
-			"eventsDelivered", replayEventsDelivered,
-			"duration", time.Since(replayStart),
-			"lastDeliveredRev", lastDelRev,
-			"lastDeliveredSeq", lastDelSeq,
-			"key", string(w.key),
-		)
-	} else {
-		logger.Info("Replay complete",
-			"watchID", w.WatchID(),
-			"startRev", w.startRev,
-			"safeRevision", safeRev,
-			"maxCommittedRevision", b.store.Revision(),
-			"eventsDelivered", replayEventsDelivered,
-			"duration", time.Since(replayStart),
-			"lastDeliveredRev", lastDelRev,
-			"lastDeliveredSeq", lastDelSeq,
-			"key", string(w.key),
-		)
-	}
+	logger.Info("Replay complete",
+		"watchID", w.WatchID(),
+		"startRev", w.startRev,
+		"safeRevision", safeRev,
+		"maxCommittedRevision", b.store.Revision(),
+		"eventsDelivered", replayEventsDelivered,
+		"duration", time.Since(replayStart),
+		"lastDeliveredRev", lastDelRev,
+		"lastDeliveredSeq", lastDelSeq,
+		"key", string(w.key),
+	)
 
 	return nil
 }
