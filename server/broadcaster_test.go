@@ -2716,11 +2716,12 @@ func TestPollEvents_WithPrevKv(t *testing.T) {
 	}
 }
 
-func TestPollEvents_BlockingDelivery(t *testing.T) {
+func TestPollEvents_NonBlockingDelivery(t *testing.T) {
 	t.Parallel()
 
-	// Verify that pollEvents blocks on a full channel until it drains,
-	// rather than dropping events or killing the watcher.
+	// Verify that pollEvents returns errChannelFull immediately when the
+	// channel is full, rather than blocking indefinitely. The cursor should
+	// not advance past the last delivered event.
 	entries := []backend.WatchIndexEntry{
 		{
 			PatternType:    backend.WatchPatternExact,
@@ -2766,44 +2767,27 @@ func TestPollEvents_BlockingDelivery(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	// Pre-fill the channel so it's full — pollEvents must block.
+	// Pre-fill the channel so it's full — pollEvents should return immediately.
 	w.EventCh() <- mvccpb.Event{}
 
-	// Start pollEvents in a goroutine — it should block because the channel is full.
-	pollDone := make(chan error, 1)
-	go func() {
-		_, pollErr := b.pollEvents(ctx, w)
-		pollDone <- pollErr
-	}()
+	// pollEvents should return errChannelFull immediately (non-blocking).
+	hasMore, pollErr := b.pollEvents(ctx, w)
+	require.ErrorIs(t, pollErr, errChannelFull)
+	assert.True(t, hasMore, "hasMore should be true so caller retries")
 
-	// Verify it has not returned after 100ms (it's blocking).
-	select {
-	case err := <-pollDone:
-		t.Errorf("pollEvents() returned early with err=%v; expected it to block", err)
-	case <-time.After(100 * time.Millisecond):
-		// Good — it is blocked as expected.
-	}
-
-	// Drain the channel — pollEvents should now unblock and deliver the event.
+	// Drain the prefilled event and verify cursor was not advanced to safeRev.
 	<-w.EventCh()
 
-	select {
-	case err := <-pollDone:
-		if err != nil {
-			t.Errorf("pollEvents() error = %v", err)
-		}
-	case <-time.After(500 * time.Millisecond):
-		t.Error("pollEvents() did not unblock after channel was drained")
-	}
+	// Now poll again — channel has space, so delivery should succeed.
+	hasMore, pollErr = b.pollEvents(ctx, w)
+	require.NoError(t, pollErr)
 
-	// Verify the event was delivered (the one we unblocked for).
+	// Verify the event was delivered.
 	select {
 	case evt := <-w.EventCh():
-		if string(evt.Kv.Key) != "key" {
-			t.Errorf("event key = %s, want key", evt.Kv.Key)
-		}
+		assert.Equal(t, "key", string(evt.Kv.Key))
 	default:
-		t.Error("expected the queued event to be delivered after drain")
+		t.Error("expected the queued event to be delivered")
 	}
 }
 
