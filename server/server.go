@@ -104,9 +104,6 @@ type Options struct {
 	GRPCInitialConnWindowSize       int32         // Per-connection flow control window size (default 512 KiB)
 	GRPCStreamWorkers               uint32        // Number of goroutines for processing gRPC streams (default 64)
 	GRPCMaxConcurrentStreams        uint32        // Max concurrent streams per gRPC connection (default 256, 0 = unlimited)
-	GRPCKeepaliveMaxIdle            time.Duration // Max idle time before GoAway (default 15m)
-	GRPCKeepaliveMaxAge             time.Duration // Max connection age before forced close (default 30m)
-	GRPCKeepaliveMaxAgeGrace        time.Duration // Grace period for in-flight RPCs after max age (default 5m)
 	GRPCKeepaliveTime               time.Duration // Interval between server keepalive pings (default 5s)
 	GRPCKeepaliveTimeout            time.Duration // Timeout waiting for keepalive ping ack (default 1s)
 	GRPCKeepaliveEnforcementMinTime time.Duration // Min interval between client pings (default 5s)
@@ -444,11 +441,8 @@ func (s *Server) Open(ctx context.Context) error {
 		grpc.InitialConnWindowSize(s.opts.GRPCInitialConnWindowSize),
 		grpc.NumStreamWorkers(grpcStreamWorkerCount(s.opts.GRPCStreamWorkers)),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
-			MaxConnectionIdle:     s.opts.GRPCKeepaliveMaxIdle,
-			MaxConnectionAge:      s.opts.GRPCKeepaliveMaxAge,
-			MaxConnectionAgeGrace: s.opts.GRPCKeepaliveMaxAgeGrace,
-			Time:                  s.opts.GRPCKeepaliveTime,
-			Timeout:               s.opts.GRPCKeepaliveTimeout,
+			Time:    s.opts.GRPCKeepaliveTime,
+			Timeout: s.opts.GRPCKeepaliveTimeout,
 		}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 			MinTime:             s.opts.GRPCKeepaliveEnforcementMinTime,

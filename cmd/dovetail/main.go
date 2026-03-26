@@ -118,9 +118,6 @@ var (
 	grpcInitialConnWindowSize       int32
 	grpcStreamWorkers               uint32
 	grpcMaxConcurrentStreams        uint32
-	grpcKeepaliveMaxIdle            string
-	grpcKeepaliveMaxAge             string
-	grpcKeepaliveMaxAgeGrace        string
 	grpcKeepaliveTime               string
 	grpcKeepaliveTimeout            string
 	grpcKeepaliveEnforcementMinTime string
@@ -279,9 +276,6 @@ var envVarBindings = []envVarBinding{
 	{flag: "grpc-initial-conn-window-size", envVar: "DOVETAIL_GRPC_INITIAL_CONN_WINDOW_SIZE"},
 	{flag: "grpc-stream-workers", envVar: "DOVETAIL_GRPC_STREAM_WORKERS"},
 	{flag: "grpc-max-concurrent-streams", envVar: "DOVETAIL_GRPC_MAX_CONCURRENT_STREAMS"},
-	{flag: "grpc-keepalive-max-idle", envVar: "DOVETAIL_GRPC_KEEPALIVE_MAX_IDLE"},
-	{flag: "grpc-keepalive-max-age", envVar: "DOVETAIL_GRPC_KEEPALIVE_MAX_AGE"},
-	{flag: "grpc-keepalive-max-age-grace", envVar: "DOVETAIL_GRPC_KEEPALIVE_MAX_AGE_GRACE"},
 	{flag: "grpc-keepalive-time", envVar: "DOVETAIL_GRPC_KEEPALIVE_TIME"},
 	{flag: "grpc-keepalive-timeout", envVar: "DOVETAIL_GRPC_KEEPALIVE_TIMEOUT"},
 	{flag: "grpc-keepalive-enforcement-min-time", envVar: "DOVETAIL_GRPC_KEEPALIVE_ENFORCEMENT_MIN_TIME"},
@@ -597,9 +591,6 @@ func main() {
 	rootCmd.Flags().Int32Var(&grpcInitialConnWindowSize, "grpc-initial-conn-window-size", 512*1024, "Per-connection gRPC flow control window size in bytes (default: 524288)")
 	rootCmd.Flags().Uint32Var(&grpcStreamWorkers, "grpc-stream-workers", 0, "Number of goroutines for processing gRPC streams (0 = auto: runtime.NumCPU)")
 	rootCmd.Flags().Uint32Var(&grpcMaxConcurrentStreams, "grpc-max-concurrent-streams", 256, "Max concurrent gRPC streams per connection (default: 256, 0 = unlimited)")
-	rootCmd.Flags().StringVar(&grpcKeepaliveMaxIdle, "grpc-keepalive-max-idle", "15m", "Max idle time before gRPC server sends GoAway (default: 15m)")
-	rootCmd.Flags().StringVar(&grpcKeepaliveMaxAge, "grpc-keepalive-max-age", "30m", "Max connection age before forced close (default: 30m)")
-	rootCmd.Flags().StringVar(&grpcKeepaliveMaxAgeGrace, "grpc-keepalive-max-age-grace", "5m", "Grace period for in-flight RPCs after max age (default: 5m)")
 	rootCmd.Flags().StringVar(&grpcKeepaliveTime, "grpc-keepalive-time", "30s", "Interval between server keepalive pings (default: 30s)")
 	rootCmd.Flags().StringVar(&grpcKeepaliveTimeout, "grpc-keepalive-timeout", "5s", "Timeout waiting for keepalive ping ack (default: 5s)")
 	rootCmd.Flags().StringVar(&grpcKeepaliveEnforcementMinTime, "grpc-keepalive-enforcement-min-time", "5s", "Min interval between client pings (default: 5s)")
@@ -780,18 +771,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	slowOpThreshold, err := parseDuration("slow-operation-threshold", slowOperationThresholdFlag)
-	if err != nil {
-		return err
-	}
-	grpcKAMaxIdle, err := parseDuration("grpc-keepalive-max-idle", grpcKeepaliveMaxIdle)
-	if err != nil {
-		return err
-	}
-	grpcKAMaxAge, err := parseDuration("grpc-keepalive-max-age", grpcKeepaliveMaxAge)
-	if err != nil {
-		return err
-	}
-	grpcKAMaxAgeGrace, err := parseDuration("grpc-keepalive-max-age-grace", grpcKeepaliveMaxAgeGrace)
 	if err != nil {
 		return err
 	}
@@ -1052,9 +1031,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 		GRPCInitialConnWindowSize:       grpcInitialConnWindowSize,
 		GRPCStreamWorkers:               grpcStreamWorkers,
 		GRPCMaxConcurrentStreams:        grpcMaxConcurrentStreams,
-		GRPCKeepaliveMaxIdle:            grpcKAMaxIdle,
-		GRPCKeepaliveMaxAge:             grpcKAMaxAge,
-		GRPCKeepaliveMaxAgeGrace:        grpcKAMaxAgeGrace,
 		GRPCKeepaliveTime:               grpcKATime,
 		GRPCKeepaliveTimeout:            grpcKATimeout,
 		GRPCKeepaliveEnforcementMinTime: grpcKAEnforcementMinTime,

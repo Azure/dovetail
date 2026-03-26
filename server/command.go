@@ -1071,6 +1071,8 @@ func markRevisionsComplete(client RevisionClient, revisions []int64) {
 	defer cancel()
 	if err := client.MarkComplete(ctx, revisions); err != nil {
 		logger.Warn("Failed to mark revisions complete", "revisions", len(revisions), "error", err)
+	} else if logger.IsDebug() {
+		logger.Debug("Marked revisions complete", "count", len(revisions), "revisions", revisions)
 	}
 }
 
@@ -1238,6 +1240,9 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 				break
 			}
 			allocatedRevisions = append(allocatedRevisions, revision)
+			if logger.IsDebug() {
+				logger.Debug("Allocated revision", "revision", revision, "command", i, "batchSize", len(batch.commands))
+			}
 
 			txn.SetRevision(revision)
 			result, err := qc.Command.Execute(qc.Ctx, txn, revision)

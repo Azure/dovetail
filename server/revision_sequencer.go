@@ -399,6 +399,15 @@ func (s *RevisionSequencer) advanceWatermarkLocked() {
 	// Local subscribers must always be notified here because MarkComplete can arrive
 	// via gRPC from followers, not just from local batch commits.
 	if currentVisible > startVisible {
+		if logger.IsDebug() {
+			logger.Debug("Watermark advanced",
+				"from", startVisible,
+				"to", currentVisible,
+				"advanced", currentVisible-startVisible,
+				"pendingHeapSize", len(s.pendingHeap),
+			)
+		}
+
 		// Notify local subscribers (pattern workers, watchers)
 		s.notifySubscribers(currentVisible)
 
@@ -777,6 +786,10 @@ func (s *RevisionSequencer) watermarkSyncWorker() {
 	ticker := time.NewTicker(s.watermarkSyncInterval)
 	defer ticker.Stop()
 
+	// Separate ticker for periodic watermark stats logging (every 10s).
+	statsTicker := time.NewTicker(10 * time.Second)
+	defer statsTicker.Stop()
+
 	for {
 		select {
 		case <-s.leaderCtx.Done():
@@ -786,8 +799,22 @@ func (s *RevisionSequencer) watermarkSyncWorker() {
 		case <-ticker.C:
 			s.syncWatermark()
 			s.detectAndRecoverStuckWatermark()
+		case <-statsTicker.C:
+			s.logWatermarkStats()
 		}
 	}
+}
+
+// logWatermarkStats emits a periodic INFO-level log with key watermark metrics.
+func (s *RevisionSequencer) logWatermarkStats() {
+	stats := s.Stats()
+	logger.Info("Revision watermark",
+		"safeRevision", stats.VisibleRevision,
+		"nextRevision", stats.NextRevision,
+		"pendingHeapSize", stats.PendingHeapSize,
+		"watermarkGap", stats.WatermarkGap,
+		"heapMin", stats.HeapMin,
+	)
 }
 
 // detectAndRecoverStuckWatermark checks for and recovers from stuck watermark conditions.
@@ -925,6 +952,7 @@ func (s *RevisionSequencer) Stats() RevisionSequencerStats {
 		InstanceID:      s.instanceID,
 		PendingHeapSize: pendingCount,
 		WatermarkGap:    gap,
+		HeapMin:         heapMin,
 	}
 }
 
@@ -936,4 +964,5 @@ type RevisionSequencerStats struct {
 	InstanceID      string
 	PendingHeapSize int
 	WatermarkGap    int64
+	HeapMin         int64
 }
