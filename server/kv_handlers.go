@@ -30,34 +30,30 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 		return nil, err
 	}
 
-	// For latest queries (Revision==0), use SafeRevision for the response
-	// header to guarantee consistency with the watch cache. SafeRevision is a
-	// watermark: all revisions <= it have been committed with no gaps.
-	// This prevents kube-apiserver watch cache divergence where the header
-	// claims a revision whose preceding data is not yet fully visible.
+	// For latest queries (Revision==0), choose the response header revision:
 	//
-	// The actual data query still uses the fast kv_latest path (multiplexer
-	// or stateless) by leaving request.Revision == 0. We bound the data via
-	// MaxModRevision so kv_latest only returns keys with ModRevision <= SafeRevision,
-	// ensuring the returned data is consistent with the header revision.
+	// Leader / single-instance: use SafeRevision — a contiguous watermark
+	// where all revisions <= it have been committed with no gaps. This
+	// prevents kube-apiserver watch cache divergence. The read path falls
+	// back to kv_events for any key whose kv_latest has ModRevision >
+	// SafeRevision (rare: only during out-of-order concurrent commits).
+	//
+	// Follower: use MaxCommittedRevision (= Revision()) — the watermark
+	// propagated from the leader. Data filtering is skipped on followers
+	// because kv_latest may legitimately contain revisions beyond the
+	// follower's local watermark due to pg_notify propagation latency.
 	var responseRevision int64
 	if request.Revision == 0 {
-		responseRevision = s.store.SafeRevision()
+		if s.isFollower() {
+			responseRevision = s.store.Revision()
+		} else {
+			responseRevision = s.store.SafeRevision()
+		}
 
-		// SafeRevision should never be below CompactedRevision, but guard
+		// responseRevision should never be below CompactedRevision, but guard
 		// against edge cases (e.g., freshly restored backup).
 		if responseRevision > 0 && responseRevision < s.store.CompactedRevision() {
 			responseRevision = s.store.CompactedRevision()
-		}
-
-		// Cap kv_latest data at SafeRevision so the returned keys are
-		// consistent with the header revision. Without this, kv_latest
-		// may include keys committed out-of-order ahead of the watermark,
-		// causing kube-apiserver's watch cache consistency check to fail.
-		if responseRevision > 0 {
-			if request.MaxModRevision == 0 || request.MaxModRevision > responseRevision {
-				request.MaxModRevision = responseRevision
-			}
 		}
 	} else {
 		// Exact-revision query (e.g., kube-apiserver cache consistency check).
@@ -326,28 +322,10 @@ func (s *Server) Compact(ctx context.Context, request *etcdserverpb.CompactionRe
 		return nil, rpctypes.ErrGRPCCompacted
 	}
 
-	// Cap at minimum active watcher cursor to avoid compacting data that
-	// watchers still need for PrevKv lookups, matching the cap applied in
-	// backgroundCompactionWorker's auto-advance and USR2 paths.
-	if store, ok := s.store.(*Store); ok {
-		if fn := store.minActiveRevisionFn; fn != nil {
-			if minRev := fn(); minRev > 0 && compactRevision >= minRev {
-				compactRevision = minRev - 1
-				logger.InfoContext(ctx, "Compact API capped by active watcher",
-					"requestedRevision", request.Revision, "cappedRevision", compactRevision, "minWatcherRevision", minRev)
-			}
-		}
-	}
-
-	// After capping, if the revision no longer advances compaction, return success
-	// without performing a no-op compaction.
-	if compactRevision <= currentCompacted {
-		return &etcdserverpb.CompactionResponse{
-			Header: newResponseHeaderRevision(s.clusterInfo, currentRevision),
-		}, nil
-	}
-
 	// Use async compaction - updates compacted revision immediately and queues background deletion
+	// Note: no watcher capping here — the Compact API must match etcd semantics.
+	// Internal paths (auto-advance, USR2) in backgroundCompactionWorker apply
+	// their own capping via minActiveRevisionFn to protect active watchers.
 	if err := s.store.CompactEvents(ctx, compactRevision); err != nil {
 		return nil, err
 	}

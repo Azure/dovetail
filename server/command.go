@@ -1313,6 +1313,21 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 	markRevisionsComplete(revisionClient, allocatedRevisions)
 	revisionsCompleted = true
 
+	// Wait for the watermark to reach this batch's max revision. When
+	// concurrent batches run in parallel, batch B (rev 100) can commit
+	// before batch A (rev 99), leaving SafeRevision at 98. The read path
+	// caps results at SafeRevision, so without this wait the client's
+	// immediate follow-up Get could miss its own write.
+	maxAllocated := allocatedRevisions[len(allocatedRevisions)-1]
+	if err := store.WaitForRevision(ctx, maxAllocated); err != nil {
+		// Context cancelled (shutdown or batch timeout) — still send
+		// results since the DB commit already succeeded.
+		logger.WarnContext(ctx, "WaitForRevision interrupted after commit",
+			"maxRevision", maxAllocated,
+			"safeRevision", store.SafeRevision(),
+			"error", err)
+	}
+
 	// Targeted notification: wake only watchers whose patterns match the
 	// written keys. This replaces the broadcast Notify() for local writes,
 	// eliminating the thundering-herd where every write woke every watcher.

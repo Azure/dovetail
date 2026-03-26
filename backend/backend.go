@@ -818,6 +818,12 @@ type DirectQueryBackend interface {
 	// This avoids acquiring a dedicated connection, reducing pool contention.
 	// Returns (event, found, error). Returns (nil, false, nil) if key not found.
 	GetLatestEventDirect(ctx context.Context, key []byte) (*Event, bool, error)
+
+	// GetEventAtRevisionDirect fetches the most recent event for a key at or before
+	// the given revision, using a direct pool query against kv_events. This is the
+	// fallback when kv_latest has been updated beyond the requested revision.
+	// Returns (event, error). Returns (nil, nil) if no event found.
+	GetEventAtRevisionDirect(ctx context.Context, key []byte, revision int64) (*Event, error)
 }
 
 // EventBatchBackend is implemented by backends that support batched event-by-ID lookups.

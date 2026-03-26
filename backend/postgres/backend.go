@@ -1137,6 +1137,32 @@ func (b *Backend) GetLatestEventDirect(ctx context.Context, key []byte) (*backen
 	return &event, true, nil
 }
 
+// GetEventAtRevisionDirect fetches the most recent event for a key at or before the
+// given revision, using a direct pool query against kv_events. This is the fallback
+// when kv_latest has been updated beyond the requested revision by a concurrent batch.
+// Returns (event, error). Returns (nil, nil) if no event found at or before the revision.
+func (b *Backend) GetEventAtRevisionDirect(ctx context.Context, key []byte, revision int64) (*backend.Event, error) {
+	var event backend.Event
+	err := b.readPool.QueryRow(ctx, `
+		SELECT event_id, revision, key, value, event_type,
+		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
+		FROM kv_events
+		WHERE key = $1 AND revision <= $2
+		ORDER BY revision DESC, event_id DESC
+		LIMIT 1
+	`, key, revision).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
+		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
+
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get event at revision direct: %w", err)
+	}
+
+	return &event, nil
+}
+
 // Close releases all resources
 func (b *Backend) Close() error {
 	b.cancel() // Cancel all pending operations, signals cleanup workers to drain
