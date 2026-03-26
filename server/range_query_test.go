@@ -3,13 +3,9 @@ package server
 import (
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
 	"github.com/Azure/dovetail/backend"
 
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/mvccpb"
 )
 
 func TestBuildRangeQueryOptions(t *testing.T) {
@@ -253,138 +249,6 @@ func TestSingleKeyStateless_FiltersBeyondResponseRevision(t *testing.T) {
 				t.Errorf("filtered = %v, want %v (eventModRevision=%d, responseRevision=%d)",
 					filtered, tt.wantFiltered, tt.eventModRevision, tt.responseRevision)
 			}
-		})
-	}
-}
-
-func TestExtractNamespaceName(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name          string
-		prefix        string
-		key           string
-		wantNamespace string
-		wantName      string
-	}{
-		{
-			name:          "namespaced resource (pods)",
-			prefix:        "/registry/pods/",
-			key:           "/registry/pods/default/nginx",
-			wantNamespace: "default",
-			wantName:      "nginx",
-		},
-		{
-			name:          "namespaced resource (kube-system)",
-			prefix:        "/registry/pods/",
-			key:           "/registry/pods/kube-system/coredns-abc123",
-			wantNamespace: "kube-system",
-			wantName:      "coredns-abc123",
-		},
-		{
-			name:          "cluster-scoped resource (nodes)",
-			prefix:        "/registry/nodes/",
-			key:           "/registry/nodes/worker-1",
-			wantNamespace: "",
-			wantName:      "worker-1",
-		},
-		{
-			name:          "cluster-scoped with API group",
-			prefix:        "/registry/apiregistration.k8s.io/apiservices/",
-			key:           "/registry/apiregistration.k8s.io/apiservices/v1.apps",
-			wantNamespace: "",
-			wantName:      "v1.apps",
-		},
-		{
-			name:          "leases (namespaced)",
-			prefix:        "/registry/leases/",
-			key:           "/registry/leases/kube-system/kube-scheduler",
-			wantNamespace: "kube-system",
-			wantName:      "kube-scheduler",
-		},
-		{
-			name:          "clusterroles (cluster-scoped)",
-			prefix:        "/registry/clusterroles/",
-			key:           "/registry/clusterroles/system:controller:namespace-controller",
-			wantNamespace: "",
-			wantName:      "system:controller:namespace-controller",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			namespace, name := extractNamespaceName(tt.prefix, tt.key)
-			assert.Equal(t, tt.wantNamespace, namespace, "namespace")
-			assert.Equal(t, tt.wantName, name, "name")
-		})
-	}
-}
-
-func TestComputeK8sDigest(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name       string
-		prefix     string
-		kvs        []*mvccpb.KeyValue
-		wantDigest string
-	}{
-		{
-			name:   "two namespaced pods",
-			prefix: "/registry/pods/",
-			kvs: []*mvccpb.KeyValue{
-				{Key: []byte("/registry/pods/default/nginx"), ModRevision: 100},
-				{Key: []byte("/registry/pods/kube-system/coredns"), ModRevision: 200},
-			},
-			wantDigest: "a872b381203301f8",
-		},
-		{
-			name:   "single cluster-scoped node",
-			prefix: "/registry/nodes/",
-			kvs: []*mvccpb.KeyValue{
-				{Key: []byte("/registry/nodes/worker-1"), ModRevision: 50},
-			},
-			wantDigest: "101dfd52a757ba50",
-		},
-		{
-			name:       "empty list",
-			prefix:     "/registry/pods/",
-			kvs:        []*mvccpb.KeyValue{},
-			wantDigest: "cbf29ce484222325",
-		},
-		{
-			name:   "single namespaced item",
-			prefix: "/registry/pods/",
-			kvs: []*mvccpb.KeyValue{
-				{Key: []byte("/registry/pods/default/nginx"), ModRevision: 42},
-			},
-			wantDigest: "fe07480511157b4e",
-		},
-		{
-			name:   "cluster-scoped with API group prefix",
-			prefix: "/registry/apiregistration.k8s.io/apiservices/",
-			kvs: []*mvccpb.KeyValue{
-				{Key: []byte("/registry/apiregistration.k8s.io/apiservices/v1.apps"), ModRevision: 10},
-			},
-			wantDigest: "c06218e9cb4b24d5",
-		},
-		{
-			name:   "order matters - reversed items produce different digest",
-			prefix: "/registry/pods/",
-			kvs: []*mvccpb.KeyValue{
-				{Key: []byte("/registry/pods/kube-system/coredns"), ModRevision: 200},
-				{Key: []byte("/registry/pods/default/nginx"), ModRevision: 100},
-			},
-			wantDigest: "b1b479656e7eb95a",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			digest := computeK8sDigest(tt.prefix, tt.kvs)
-			require.Equal(t, tt.wantDigest, digest)
 		})
 	}
 }

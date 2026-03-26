@@ -569,25 +569,6 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 		snap.WatermarkGap = seq.WatermarkGap
 	}
 
-	// Log elevated watermark gap at INFO for post-mortem diagnosis.
-	if snap.WatermarkGap > 100 {
-		logger.Info("Elevated watermark gap",
-			"watermarkGap", snap.WatermarkGap,
-			"visibleRevision", snap.VisibleRevision,
-			"maxCommittedRevision", snap.MaxCommittedRevision,
-			"nextRevision", snap.NextRevision,
-			"inFlightEstimate", snap.InFlightEstimate,
-		)
-	} else if logger.IsDebug() {
-		logger.Debug("Revision stats",
-			"visibleRevision", snap.VisibleRevision,
-			"maxCommittedRevision", snap.MaxCommittedRevision,
-			"nextRevision", snap.NextRevision,
-			"watermarkGap", snap.WatermarkGap,
-			"inFlightEstimate", snap.InFlightEstimate,
-		)
-	}
-
 	// Carry forward storage fields written by collectKeySpace (30s ticker).
 	c.storageMu.RLock()
 	snap.ActiveKeys = c.storageActiveKeys

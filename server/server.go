@@ -710,9 +710,6 @@ func (s *Server) Open(ctx context.Context) error {
 		}
 	}()
 
-	// Start periodic gRPC connection metrics logger
-	s.grpcConnStats.startLogger(ctx, &s.wg)
-
 	return nil
 }
 

@@ -63,15 +63,6 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 		// point-in-time state, which correctly surfaces keys whose
 		// kv_latest row has since been overwritten by a newer revision.
 		responseRevision = request.Revision
-		logger.InfoContext(ctx, "Exact-revision Range query",
-			"requestedRevision", request.Revision,
-			"responseRevision", responseRevision,
-			"safeRevision", s.store.SafeRevision(),
-			"maxCommittedRevision", s.store.MaxCommittedRevision(),
-			"key", string(request.Key),
-			"end", string(request.RangeEnd),
-			"limit", request.Limit,
-		)
 	}
 	resp, err = s.executeRangeInTxn(ctx, request, responseRevision)
 	if err != nil {

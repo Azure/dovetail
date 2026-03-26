@@ -3,19 +3,12 @@ package server
 import (
 	"context"
 	"sync/atomic"
-	"time"
 
 	"google.golang.org/grpc/stats"
-
-	"github.com/Azure/dovetail/pkg/logger"
 )
 
-// grpcConnStatsInterval is how often gRPC connection metrics are logged.
-const grpcConnStatsInterval = 10 * time.Second
-
 // grpcConnStats implements grpc/stats.Handler to track active gRPC connections
-// and total accepts/closes for observability. It also runs an optional periodic
-// logger goroutine following the same pattern as CommandQueue.metricsLogger.
+// and total accepts/closes for observability.
 type grpcConnStats struct {
 	activeConns  atomic.Int64
 	totalAccepts atomic.Int64
@@ -63,49 +56,4 @@ func (s *grpcConnStats) TotalAccepts() int64 {
 // TotalCloses returns the cumulative connection close count.
 func (s *grpcConnStats) TotalCloses() int64 {
 	return s.totalCloses.Load()
-}
-
-// startLogger runs a periodic logger that reports gRPC connection deltas.
-// It follows the CommandQueue.metricsLogger pattern: ticker + skip-if-idle.
-// The goroutine exits when ctx is cancelled.
-func (s *grpcConnStats) startLogger(ctx context.Context, wg interface {
-	Add(int)
-	Done()
-}) {
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		ticker := time.NewTicker(grpcConnStatsInterval)
-		defer ticker.Stop()
-
-		var lastAccepts, lastCloses int64
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				accepts := s.totalAccepts.Load()
-				closes := s.totalCloses.Load()
-				active := s.activeConns.Load()
-
-				deltaAccepts := accepts - lastAccepts
-				deltaCloses := closes - lastCloses
-				lastAccepts = accepts
-				lastCloses = closes
-
-				// Skip logging when idle (no connection changes)
-				if deltaAccepts == 0 && deltaCloses == 0 {
-					continue
-				}
-
-				logger.Info("gRPC connections",
-					"active", active,
-					"accepts", deltaAccepts,
-					"closes", deltaCloses,
-					"total_accepts", accepts,
-					"total_closes", closes,
-				)
-			}
-		}
-	}()
 }

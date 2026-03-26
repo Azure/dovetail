@@ -36,24 +36,6 @@ const (
 	sendTimeout = 5 * time.Second
 )
 
-// registryPrefix is the key prefix for the resource type under active debugging.
-// Guard logging is emitted at INFO level for watchers matching this prefix.
-var registryPrefix = []byte("/registry/pods/")
-
-// isRegistryWatcher returns true if the watcher's key falls under the active
-// registry prefix (/registry/pods/).
-func isRegistryWatcher(key []byte) bool {
-	return bytes.HasPrefix(key, registryPrefix)
-}
-
-// keyRevInfo tracks the last delivered revision and event type for a watched key.
-// Used by processWatchEvent to detect duplicates, regressions, and anomalous
-// event sequences (e.g., DELETE→DELETE without an intervening PUT).
-type keyRevInfo struct {
-	rev       int64
-	eventType mvccpb.Event_EventType
-}
-
 // watchHeaderRevision computes the correct Header.Revision for a watch response
 // containing events. It returns the maximum ModRevision across all events in the
 // batch, matching etcd's synced watcher notify() behavior where the header revision
@@ -81,66 +63,6 @@ func watchHeaderRevision(events []*mvccpb.Event) int64 {
 		}
 	}
 	return rev
-}
-
-// logWatchEventAudit emits a structured audit log for each batch of events
-// sent to a watch client. For registry watchers (/registry/ prefix), it logs
-// at INFO level with put/delete counts to aid cache inconsistency debugging.
-// For non-registry watchers, it logs at DEBUG level.
-func logWatchEventAudit(ctx context.Context, watchID int64, headerRevision int64, batch []*mvccpb.Event, safeRev int64, maxCommittedRev int64, sendSite string, watcherKey []byte) {
-	if len(batch) == 0 {
-		return
-	}
-
-	isRegistry := isRegistryWatcher(watcherKey)
-	if !isRegistry && !logger.IsDebug() {
-		return
-	}
-
-	var batchMinRev, batchMaxRev int64
-	var putCount, deleteCount int
-	batchMinRev = batch[0].Kv.ModRevision
-	batchMaxRev = batch[0].Kv.ModRevision
-	for _, e := range batch {
-		if e.Kv.ModRevision < batchMinRev {
-			batchMinRev = e.Kv.ModRevision
-		}
-		if e.Kv.ModRevision > batchMaxRev {
-			batchMaxRev = e.Kv.ModRevision
-		}
-		if e.Type == mvccpb.DELETE {
-			deleteCount++
-		} else {
-			putCount++
-		}
-	}
-
-	if isRegistry {
-		logger.InfoContext(ctx, "watch_event_audit",
-			"watchID", watchID,
-			"headerRevision", headerRevision,
-			"batchMinRev", batchMinRev,
-			"batchMaxRev", batchMaxRev,
-			"eventCount", len(batch),
-			"putCount", putCount,
-			"deleteCount", deleteCount,
-			"safeRevision", safeRev,
-			"maxCommittedRevision", maxCommittedRev,
-			"sendSite", sendSite,
-			"key", string(watcherKey),
-		)
-	} else {
-		logger.DebugContext(ctx, "watch_event_audit",
-			"watchID", watchID,
-			"headerRevision", headerRevision,
-			"batchMinRev", batchMinRev,
-			"batchMaxRev", batchMaxRev,
-			"eventCount", len(batch),
-			"safeRevision", safeRev,
-			"maxCommittedRevision", maxCommittedRev,
-			"sendSite", sendSite,
-		)
-	}
 }
 
 // Watch watches for events happening or that have happened. Both input and output
@@ -548,7 +470,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 	var (
 		batch      []*mvccpb.Event
 		maxRev     int64
-		keyLastRev = make(map[string]keyRevInfo) // per-key highest modRevision and event type delivered
+		keyLastRev = make(map[string]int64) // per-key highest modRevision delivered
 	)
 	flushInterval := watchFlushTickerInterval
 	if s.opts.WatchFlushInterval > 0 {
@@ -575,7 +497,6 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 					Events:  batch,
 				}
 				s.setCommonHeaders(response.Header)
-				logWatchEventAudit(ctx, watchID, response.Header.Revision, batch, s.store.SafeRevision(), s.store.Revision(), "ctxDone", watcherInfo.Key())
 				trySendVia(ctx, sendCh, &response)
 			}
 			return
@@ -595,7 +516,6 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 					Events:  batch[:s.opts.MaxWatchBatchSize],
 				}
 				s.setCommonHeaders(response.Header)
-				logWatchEventAudit(ctx, watchID, response.Header.Revision, batch[:s.opts.MaxWatchBatchSize], s.store.SafeRevision(), s.store.Revision(), "batchSplit", watcherInfo.Key())
 				sendStart := time.Now()
 				if err := sendVia(ctx, sendCh, &response); err != nil {
 					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
@@ -618,7 +538,6 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 				Events:  batch,
 			}
 			s.setCommonHeaders(response.Header)
-			logWatchEventAudit(ctx, watchID, response.Header.Revision, batch, s.store.SafeRevision(), s.store.Revision(), "flushTicker", watcherInfo.Key())
 			sendStart := time.Now()
 			if err := sendVia(ctx, sendCh, response); err != nil {
 				logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
@@ -689,7 +608,6 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 								Events:  batch,
 							}
 							s.setCommonHeaders(response.Header)
-							logWatchEventAudit(ctx, watchID, response.Header.Revision, batch, s.store.SafeRevision(), s.store.Revision(), "drainProgress", watcherInfo.Key())
 							sendStart := time.Now()
 							if err := sendVia(ctx, sendCh, response); err != nil {
 								logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
@@ -747,7 +665,6 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 						Events:  batch[:end],
 					}
 					s.setCommonHeaders(response.Header)
-					logWatchEventAudit(ctx, watchID, response.Header.Revision, batch[:end], s.store.SafeRevision(), s.store.Revision(), "drainFlush", watcherInfo.Key())
 					sendStart := time.Now()
 					if err := sendVia(ctx, sendCh, response); err != nil {
 						logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
@@ -771,7 +688,6 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 					Events:  batch,
 				}
 				s.setCommonHeaders(response.Header)
-				logWatchEventAudit(ctx, watchID, response.Header.Revision, batch, s.store.SafeRevision(), s.store.Revision(), "cancel", watcherInfo.Key())
 				trySendVia(ctx, sendCh, &response)
 			}
 
@@ -817,7 +733,7 @@ func (s *Server) processWatchEvent(
 	watchID int64,
 	watcherInfo *WatcherInfo,
 	prevKv bool,
-	keyLastRev map[string]keyRevInfo,
+	keyLastRev map[string]int64,
 	maxRev *int64,
 ) *mvccpb.Event {
 	if !s.eventMatchesWatcher(msg, watcherInfo) {
@@ -845,25 +761,23 @@ func (s *Server) processWatchEvent(
 	// Detect per-key duplicate, regression, or anomalous event sequence.
 	keyStr := string(msg.Kv.Key)
 	if prev, seen := keyLastRev[keyStr]; seen {
-		if msg.Kv.ModRevision == prev.rev {
+		if msg.Kv.ModRevision == prev {
 			// Exact duplicate: same key, same revision delivered twice.
 			logger.WarnContext(ctx, "watch stream: per-key exact duplicate detected",
 				"watchID", watchID,
 				"key", keyStr,
 				"modRev", msg.Kv.ModRevision,
-				"prevEventType", prev.eventType,
 				"eventType", msg.Type,
 				"startRev", watcherInfo.StartRevision(),
 				"lastDeliveredRev", watcherInfo.LastDeliveredRevision(),
 			)
-		} else if msg.Kv.ModRevision < prev.rev {
+		} else if msg.Kv.ModRevision < prev {
 			// True regression: event is older than what was already delivered.
 			logger.WarnContext(ctx, "watch stream: per-key revision regression detected",
 				"watchID", watchID,
 				"key", keyStr,
 				"modRev", msg.Kv.ModRevision,
-				"prevModRevForKey", prev.rev,
-				"prevEventType", prev.eventType,
+				"prevModRevForKey", prev,
 				"eventType", msg.Type,
 				"maxDeliveredRev", *maxRev,
 				"startRev", watcherInfo.StartRevision(),
@@ -872,25 +786,11 @@ func (s *Server) processWatchEvent(
 		}
 	}
 
-	// Guard: ModRevision exceeds MaxCommittedRevision — the event is from the future.
-	maxCommittedRev := s.store.Revision()
-	if msg.Kv.ModRevision > maxCommittedRev {
-		logger.WarnContext(ctx, "watch stream: event modRevision exceeds maxCommittedRevision",
-			"watchID", watchID,
-			"key", keyStr,
-			"modRev", msg.Kv.ModRevision,
-			"maxCommittedRevision", maxCommittedRev,
-			"safeRevision", s.store.SafeRevision(),
-			"eventType", msg.Type,
-			"createRev", msg.Kv.CreateRevision,
-		)
-	}
-
 	// Update tracking variables.
 	if msg.Kv.ModRevision > *maxRev {
 		*maxRev = msg.Kv.ModRevision
 	}
-	keyLastRev[keyStr] = keyRevInfo{rev: msg.Kv.ModRevision, eventType: msg.Type}
+	keyLastRev[keyStr] = msg.Kv.ModRevision
 
 	if logger.IsDebug() {
 		logger.DebugContext(ctx, "Received event", "watchID", watchID, "key", string(msg.Kv.Key), "modRev", msg.Kv.ModRevision, "type", msg.Type, "maxRev", *maxRev)
@@ -926,18 +826,6 @@ func (s *Server) processWatchEvent(
 		eventCopy.Kv.Value = nil
 		eventCopy.Kv.CreateRevision = 0
 		eventCopy.Kv.Version = 0
-
-		// Guard: DELETE should not have non-zero CreateRevision or Version in the
-		// original message. If it does, that suggests data corruption upstream.
-		if msg.Kv.CreateRevision == 0 && msg.Kv.Version == 0 && msg.Kv.ModRevision == 0 {
-			logger.WarnContext(ctx, "watch stream: DELETE event has all-zero metadata",
-				"watchID", watchID,
-				"key", keyStr,
-				"modRev", msg.Kv.ModRevision,
-				"createRev", msg.Kv.CreateRevision,
-				"version", msg.Kv.Version,
-			)
-		}
 	}
 
 	return &eventCopy

@@ -3,10 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"fmt"
-	"hash/fnv"
-	"strconv"
-	"strings"
 
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
@@ -194,80 +190,6 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 	resp.Kvs = kvs
 	resp.More = hasMore
 
-	// Digest and summary logging for exact-revision queries.
-	// These queries are used by kube-apiserver's cache consistency check
-	// (DetectCacheInconsistency) which computes an FNV-1 digest over
-	// namespace/name/resourceVersion per object.  We compute the same
-	// digest Dovetail-side so that if the digests differ we know the
-	// divergence is in the watch cache, not in Dovetail's snapshot.
-	if request.Revision != 0 {
-		if len(resp.Kvs) > 0 {
-			var minMod, maxMod int64
-			prevKey := ""
-			outOfOrder := false
-			duplicateKeys := 0
-			modAboveRequested := 0
-			seenKeys := make(map[string]struct{}, len(resp.Kvs))
-
-			for i, kv := range resp.Kvs {
-				keyStr := string(kv.Key)
-
-				// Anomaly detection
-				if _, seen := seenKeys[keyStr]; seen {
-					duplicateKeys++
-				}
-				seenKeys[keyStr] = struct{}{}
-
-				if keyStr < prevKey {
-					outOfOrder = true
-				}
-				prevKey = keyStr
-
-				if kv.ModRevision > request.Revision {
-					modAboveRequested++
-				}
-
-				if i == 0 || kv.ModRevision < minMod {
-					minMod = kv.ModRevision
-				}
-				if kv.ModRevision > maxMod {
-					maxMod = kv.ModRevision
-				}
-			}
-
-			// Compute FNV-1 digest matching kube-apiserver's algorithm.
-			// The prefix (request.Key) is used to extract namespace/name from each key.
-			digest := computeK8sDigest(string(request.Key), resp.Kvs)
-
-			logger.InfoContext(ctx, "Exact-revision Range result",
-				"revision", request.Revision,
-				"key", string(request.Key),
-				"end", string(request.RangeEnd),
-				"count", len(resp.Kvs),
-				"totalCount", resp.Count,
-				"hasMore", resp.More,
-				"firstKey", string(resp.Kvs[0].Key),
-				"lastKey", string(resp.Kvs[len(resp.Kvs)-1].Key),
-				"minModRevision", minMod,
-				"maxModRevision", maxMod,
-				"duplicateKeys", duplicateKeys,
-				"outOfOrder", outOfOrder,
-				"modAboveRequested", modAboveRequested,
-				"fnv1Digest", digest,
-			)
-		} else {
-			logger.InfoContext(ctx, "Exact-revision Range result",
-				"revision", request.Revision,
-				"key", string(request.Key),
-				"end", string(request.RangeEnd),
-				"count", 0,
-				"totalCount", resp.Count,
-				"hasMore", resp.More,
-				"fnv1Digest", "0",
-			)
-		}
-	}
-
 	if logger.IsDebug() {
 		for _, kv := range resp.Kvs {
 			logger.DebugContext(ctx, "Range Found", "key", string(kv.Key), "modRev", kv.ModRevision, "createRev", kv.CreateRevision, "version", kv.Version, "lease", kv.Lease)
@@ -275,52 +197,6 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 	}
 
 	return resp, nil
-}
-
-// computeK8sDigest computes an FNV-1 digest over the response KVs that matches
-// the algorithm used by kube-apiserver's DetectCacheInconsistency checker.
-//
-// The kube-apiserver feeds each object's namespace, name, and resourceVersion
-// (ModRevision as a decimal string) into a single running fnv.New64() hash:
-//
-//	h.Write([]byte(namespace))
-//	h.Write([]byte("/"))
-//	h.Write([]byte(name))
-//	h.Write([]byte("/"))
-//	h.Write([]byte(strconv.FormatInt(modRevision, 10)))
-//
-// The prefix parameter (e.g. "/registry/pods/") is stripped from each key to
-// extract namespace and name.  For namespaced resources the remaining path is
-// "namespace/name"; for cluster-scoped resources it is just "name".
-//
-// IMPORTANT: This digest is only valid for a single page of results.  The
-// kube-apiserver accumulates the hash across all pages using the same hasher,
-// so for paginated responses the caller must combine page digests or compare
-// only when hasMore==false.
-func computeK8sDigest(prefix string, kvs []*mvccpb.KeyValue) string {
-	h := fnv.New64()
-	for _, kv := range kvs {
-		namespace, name := extractNamespaceName(prefix, string(kv.Key))
-		h.Write([]byte(namespace))
-		h.Write([]byte("/"))
-		h.Write([]byte(name))
-		h.Write([]byte("/"))
-		h.Write([]byte(strconv.FormatInt(kv.ModRevision, 10)))
-	}
-	return fmt.Sprintf("%x", h.Sum64())
-}
-
-// extractNamespaceName parses namespace and name from an etcd key by stripping
-// the given prefix.  For namespaced resources (e.g. key="/registry/pods/default/nginx",
-// prefix="/registry/pods/") it returns ("default", "nginx").  For cluster-scoped
-// resources (e.g. key="/registry/nodes/worker-1", prefix="/registry/nodes/") it
-// returns ("", "worker-1").
-func extractNamespaceName(prefix, key string) (namespace, name string) {
-	remaining := strings.TrimPrefix(key, prefix)
-	if idx := strings.Index(remaining, "/"); idx >= 0 {
-		return remaining[:idx], remaining[idx+1:]
-	}
-	return "", remaining
 }
 
 // executeRangeViaMultiplexer handles latest Range queries using the multiplexed path.

@@ -2,12 +2,9 @@ package server
 
 import (
 	"context"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/stats"
 )
 
@@ -57,35 +54,4 @@ func TestGRPCConnStats_TagRPCAndHandleRPC_NoOp(t *testing.T) {
 
 	// HandleRPC should not panic
 	s.HandleRPC(ctx, &stats.InPayload{})
-}
-
-func TestGRPCConnStats_StartLogger(t *testing.T) {
-	t.Parallel()
-
-	s := &grpcConnStats{}
-	ctx, cancel := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
-
-	s.startLogger(ctx, &wg)
-
-	// Simulate some activity so the logger has data
-	s.HandleConn(context.Background(), &stats.ConnBegin{})
-
-	// Let the logger tick at least once (interval is 10s, but we just need
-	// to verify it starts and shuts down cleanly)
-	time.Sleep(50 * time.Millisecond)
-
-	cancel()
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		// Logger shut down cleanly
-	case <-time.After(5 * time.Second):
-		require.Fail(t, "logger goroutine did not shut down within timeout")
-	}
 }
