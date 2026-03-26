@@ -64,9 +64,6 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().Int32Var(&grpcInitialConnWindowSize, "grpc-initial-conn-window-size", 512*1024, "")
 	cmd.Flags().Uint32Var(&grpcStreamWorkers, "grpc-stream-workers", 0, "")
 	cmd.Flags().Uint32Var(&grpcMaxConcurrentStreams, "grpc-max-concurrent-streams", 256, "")
-	cmd.Flags().StringVar(&grpcKeepaliveMaxIdle, "grpc-keepalive-max-idle", "15m", "")
-	cmd.Flags().StringVar(&grpcKeepaliveMaxAge, "grpc-keepalive-max-age", "30m", "")
-	cmd.Flags().StringVar(&grpcKeepaliveMaxAgeGrace, "grpc-keepalive-max-age-grace", "5m", "")
 	cmd.Flags().StringVar(&grpcKeepaliveTime, "grpc-keepalive-time", "30s", "")
 	cmd.Flags().StringVar(&grpcKeepaliveTimeout, "grpc-keepalive-timeout", "5s", "")
 	cmd.Flags().StringVar(&grpcKeepaliveEnforcementMinTime, "grpc-keepalive-enforcement-min-time", "5s", "")
@@ -223,9 +220,6 @@ func resetFlags() {
 	grpcInitialConnWindowSize = 0
 	grpcStreamWorkers = 0
 	grpcMaxConcurrentStreams = 0
-	grpcKeepaliveMaxIdle = ""
-	grpcKeepaliveMaxAge = ""
-	grpcKeepaliveMaxAgeGrace = ""
 	grpcKeepaliveTime = ""
 	grpcKeepaliveTimeout = ""
 	grpcKeepaliveEnforcementMinTime = ""
