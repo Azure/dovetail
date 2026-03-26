@@ -267,6 +267,12 @@ func (s *Store) SafeRevision() int64 {
 	return s.revisionSequencer.SafeRevision()
 }
 
+// WaitForRevision blocks until SafeRevision >= rev or ctx is cancelled.
+// Used by the command queue to guarantee read-after-write consistency.
+func (s *Store) WaitForRevision(ctx context.Context, rev int64) error {
+	return s.revisionSequencer.WaitForRevision(ctx, rev)
+}
+
 // DatabaseSize returns the total size of the database in bytes.
 func (s *Store) DatabaseSize(ctx context.Context) (int64, error) {
 	return s.backend.DatabaseSize(ctx)
@@ -904,6 +910,18 @@ func (s *Store) GetLatestStateless(ctx context.Context, key []byte) (*backend.Ev
 	// Single direct query that joins kv_latest with kv_events
 	// No connection acquisition - pool manages it internally
 	return directBackend.GetLatestEventDirect(ctx, key)
+}
+
+// GetEventAtRevisionStateless fetches the most recent event for a key at or before
+// the given revision, using a direct pool query against kv_events. This is the
+// fallback when kv_latest has been updated beyond the requested revision.
+// Returns (event, error). Returns (nil, nil) if no event found.
+func (s *Store) GetEventAtRevisionStateless(ctx context.Context, key []byte, revision int64) (*backend.Event, error) {
+	directBackend, ok := s.backend.(backend.DirectQueryBackend)
+	if !ok {
+		return nil, nil
+	}
+	return directBackend.GetEventAtRevisionDirect(ctx, key, revision)
 }
 
 // watchIndexWorker processes watch index writes in the background.

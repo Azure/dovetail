@@ -434,6 +434,47 @@ func (s *RevisionSequencer) SafeRevision() int64 {
 	return s.GetVisibleRevision()
 }
 
+// WaitForRevision blocks until the visible revision (watermark) reaches at
+// least the given revision or the context is cancelled. It first checks the
+// fast path (already visible), then subscribes to watermark notifications.
+// This is used to guarantee read-after-write consistency: a batch that
+// committed revision N must not return to the client until SafeRevision >= N.
+func (s *RevisionSequencer) WaitForRevision(ctx context.Context, rev int64) error {
+	// Fast path: already visible
+	if s.visibleRevision.Load() >= rev {
+		return nil
+	}
+
+	// Subscribe to watermark advances and wait
+	ch := s.Subscribe()
+	defer s.Unsubscribe(ch)
+
+	// Re-check after subscribing to avoid missed notification
+	if s.visibleRevision.Load() >= rev {
+		return nil
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case newVisible, ok := <-ch:
+			if !ok {
+				// Channel closed (e.g., sequencer shutdown)
+				return errors.New("watermark subscriber closed")
+			}
+			if newVisible >= rev {
+				return nil
+			}
+			// Watermark advanced but not enough, keep waiting.
+			// Re-read atomic in case we missed a non-blocking send.
+			if s.visibleRevision.Load() >= rev {
+				return nil
+			}
+		}
+	}
+}
+
 // SequencerSnapshot holds a point-in-time view of the sequencer's key counters.
 type SequencerSnapshot struct {
 	VisibleRevision    int64 // Watermark: all revisions at or below this are committed

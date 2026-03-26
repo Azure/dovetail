@@ -799,6 +799,13 @@ func (s *Server) GetStore() Storer {
 	return s.store
 }
 
+// isFollower returns true when this instance is running in multi-instance mode
+// and is NOT the current leader.  Single-instance deployments (no leader
+// election) are treated as "leader" so that SafeRevision capping applies.
+func (s *Server) isFollower() bool {
+	return s.leaderElection != nil && !s.leaderElection.IsLeader()
+}
+
 // gRPC interceptors for error logging
 
 // errorLoggingUnaryInterceptor logs all errors returned from unary RPC handlers

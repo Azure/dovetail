@@ -23,7 +23,7 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 	// This avoids per-query connection pool acquisition which is the main bottleneck.
 	if request.Revision == 0 && len(request.RangeEnd) > 0 {
 		if store, ok := s.store.(*Store); ok {
-			return s.executeRangeViaMultiplexer(ctx, request, resp, store)
+			return s.executeRangeViaMultiplexer(ctx, request, resp, store, responseRevision)
 		}
 	}
 
@@ -41,11 +41,20 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 					return resp, nil
 				}
 
-				// Filter keys beyond the response revision (SafeRevision).
-				// kv_latest may contain keys committed out-of-order ahead
-				// of the watermark; treat them as not-yet-visible.
-				if responseRevision > 0 && event.ModRevision > responseRevision {
-					return resp, nil
+				// On the leader, kv_latest may contain keys committed
+				// out-of-order ahead of the watermark (SafeRevision).
+				// Fall back to kv_events for the version at or before
+				// the response revision. Skipped on followers where the
+				// watermark lags due to pg_notify propagation latency.
+				if !s.isFollower() && responseRevision > 0 && event.ModRevision > responseRevision {
+					fallbackEvent, fbErr := store.GetEventAtRevisionStateless(ctx, request.Key, responseRevision)
+					if fbErr != nil {
+						return nil, fbErr
+					}
+					if fallbackEvent == nil || fallbackEvent.EventType == backend.EventTypeDelete {
+						return resp, nil
+					}
+					event = fallbackEvent
 				}
 
 				kv := &mvccpb.KeyValue{
@@ -316,7 +325,7 @@ func extractNamespaceName(prefix, key string) (namespace, name string) {
 
 // executeRangeViaMultiplexer handles latest Range queries using the multiplexed path.
 // This avoids per-query connection pool acquisition, reducing contention.
-func (s *Server) executeRangeViaMultiplexer(ctx context.Context, request *etcdserverpb.RangeRequest, resp *etcdserverpb.RangeResponse, store *Store) (*etcdserverpb.RangeResponse, error) {
+func (s *Server) executeRangeViaMultiplexer(ctx context.Context, request *etcdserverpb.RangeRequest, resp *etcdserverpb.RangeResponse, store *Store, responseRevision int64) (*etcdserverpb.RangeResponse, error) {
 	opts := buildRangeQueryOptions(request)
 
 	// Use multiplexed path for latest range queries
@@ -339,9 +348,26 @@ func (s *Server) executeRangeViaMultiplexer(ctx context.Context, request *etcdse
 		return nil, err
 	}
 
-	// Build KeyValue slice from events
+	// Build KeyValue slice from events.
+	// On the leader, when responseRevision == SafeRevision, keys whose
+	// kv_latest has been updated beyond SafeRevision need a fallback to
+	// kv_events. This is skipped on followers where the local watermark
+	// lags behind PostgreSQL due to pg_notify propagation latency.
 	kvs := make([]*mvccpb.KeyValue, 0, len(events))
 	for _, event := range events {
+		if !s.isFollower() && responseRevision > 0 && event.ModRevision > responseRevision {
+			// kv_latest was updated beyond SafeRevision by a concurrent batch.
+			// Fall back to kv_events for the version at or before SafeRevision.
+			fallback, fbErr := store.GetEventAtRevisionStateless(ctx, event.Key, responseRevision)
+			if fbErr != nil {
+				return nil, fbErr
+			}
+			if fallback == nil || fallback.EventType == backend.EventTypeDelete {
+				continue // Key did not exist at SafeRevision
+			}
+			event = fallback
+		}
+
 		kv := &mvccpb.KeyValue{
 			Key:            event.Key,
 			CreateRevision: event.CreateRevision,
