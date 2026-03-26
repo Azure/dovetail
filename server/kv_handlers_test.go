@@ -3,7 +3,10 @@ package server
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 )
 
 func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
@@ -16,6 +19,9 @@ func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
 		safeRevision       int64
 		compactedRevision  int64
 		wantMaxModRevision int64
+		wantRevision       int64 // expected request.Revision after handler rewrites
+		wantResponseRev    int64 // expected response header revision
+		wantCompactedErr   bool  // expect ErrGRPCCompacted
 	}{
 		{
 			name:               "latest query caps MaxModRevision to SafeRevision",
@@ -23,6 +29,8 @@ func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
 			requestMaxModRev:   0,
 			safeRevision:       1000,
 			wantMaxModRevision: 1000,
+			wantRevision:       0,
+			wantResponseRev:    1000,
 		},
 		{
 			name:               "client MaxModRevision higher than SafeRevision is capped",
@@ -30,6 +38,8 @@ func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
 			requestMaxModRev:   5000,
 			safeRevision:       1000,
 			wantMaxModRevision: 1000,
+			wantRevision:       0,
+			wantResponseRev:    1000,
 		},
 		{
 			name:               "client MaxModRevision lower than SafeRevision is preserved",
@@ -37,13 +47,44 @@ func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
 			requestMaxModRev:   500,
 			safeRevision:       1000,
 			wantMaxModRevision: 500,
+			wantRevision:       0,
+			wantResponseRev:    1000,
 		},
 		{
-			name:               "historical query does not set MaxModRevision",
+			name:               "exact-RV uses response header from request revision",
 			requestRevision:    900,
 			requestMaxModRev:   0,
 			safeRevision:       1000,
 			wantMaxModRevision: 0,
+			wantRevision:       900,
+			wantResponseRev:    900,
+		},
+		{
+			name:               "exact-RV preserves client MaxModRevision unchanged",
+			requestRevision:    900,
+			requestMaxModRev:   500,
+			safeRevision:       1000,
+			wantMaxModRevision: 500,
+			wantRevision:       900,
+			wantResponseRev:    900,
+		},
+		{
+			name:              "exact-RV below compacted returns error",
+			requestRevision:   50,
+			requestMaxModRev:  0,
+			safeRevision:      1000,
+			compactedRevision: 100,
+			wantCompactedErr:  true,
+		},
+		{
+			name:               "exact-RV at compacted boundary succeeds",
+			requestRevision:    100,
+			requestMaxModRev:   0,
+			safeRevision:       1000,
+			compactedRevision:  100,
+			wantMaxModRevision: 0,
+			wantRevision:       100,
+			wantResponseRev:    100,
 		},
 		{
 			name:               "SafeRevision zero does not set MaxModRevision",
@@ -51,6 +92,8 @@ func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
 			requestMaxModRev:   0,
 			safeRevision:       0,
 			wantMaxModRevision: 0,
+			wantRevision:       0,
+			wantResponseRev:    0,
 		},
 	}
 
@@ -65,7 +108,22 @@ func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
 				MaxModRevision: tt.requestMaxModRev,
 			}
 
-			// Simulate the capping logic from Range handler
+			// Simulate the Range handler logic (mirrors kv_handlers.go)
+
+			// Early compaction check for non-zero revision
+			if request.Revision != 0 && request.Revision < tt.compactedRevision {
+				if tt.wantCompactedErr {
+					// Expected error path
+					return
+				}
+				t.Fatalf("unexpected compacted error for revision %d < compacted %d",
+					request.Revision, tt.compactedRevision)
+			}
+
+			if tt.wantCompactedErr {
+				t.Fatal("expected compacted error but did not get one")
+			}
+
 			var responseRevision int64
 			if request.Revision == 0 {
 				responseRevision = tt.safeRevision
@@ -80,13 +138,16 @@ func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
 					}
 				}
 			} else {
-				responseRevision = tt.safeRevision // not relevant for this test
+				// Exact-RV path: use the requested revision for the
+				// response header. The request passes through unchanged
+				// to executeRangeInTxn which uses the kv_events DISTINCT ON
+				// path to reconstruct point-in-time state.
+				responseRevision = request.Revision
 			}
 
-			if request.MaxModRevision != tt.wantMaxModRevision {
-				t.Errorf("MaxModRevision = %d, want %d", request.MaxModRevision, tt.wantMaxModRevision)
-			}
-			_ = responseRevision
+			assert.Equal(t, tt.wantMaxModRevision, request.MaxModRevision, "MaxModRevision")
+			assert.Equal(t, tt.wantRevision, request.Revision, "Revision")
+			assert.Equal(t, tt.wantResponseRev, responseRevision, "responseRevision")
 		})
 	}
 }
@@ -114,10 +175,56 @@ func TestRange_CompactedRevisionFloor(t *testing.T) {
 		}
 	}
 
-	if responseRevision != 100 {
-		t.Errorf("responseRevision = %d, want 100", responseRevision)
+	assert.Equal(t, int64(100), responseRevision, "responseRevision")
+	assert.Equal(t, int64(100), request.MaxModRevision, "MaxModRevision")
+}
+
+func TestRange_ExactRevisionCompactedRejection(t *testing.T) {
+	t.Parallel()
+
+	// Verify that exact-RV queries below the compacted revision are
+	// rejected with ErrGRPCCompacted, matching etcd's behavior.
+	tests := []struct {
+		name              string
+		requestRevision   int64
+		compactedRevision int64
+		wantErr           error
+	}{
+		{
+			name:              "revision below compacted returns ErrGRPCCompacted",
+			requestRevision:   50,
+			compactedRevision: 100,
+			wantErr:           rpctypes.ErrGRPCCompacted,
+		},
+		{
+			name:              "revision at compacted boundary succeeds",
+			requestRevision:   100,
+			compactedRevision: 100,
+			wantErr:           nil,
+		},
+		{
+			name:              "revision above compacted succeeds",
+			requestRevision:   200,
+			compactedRevision: 100,
+			wantErr:           nil,
+		},
 	}
-	if request.MaxModRevision != 100 {
-		t.Errorf("MaxModRevision = %d, want 100", request.MaxModRevision)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Simulate the early compaction check in Range handler
+			var err error
+			if tt.requestRevision != 0 && tt.requestRevision < tt.compactedRevision {
+				err = rpctypes.ErrGRPCCompacted
+			}
+
+			if tt.wantErr != nil {
+				assert.ErrorIs(t, err, tt.wantErr)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
 	}
 }

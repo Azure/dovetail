@@ -60,7 +60,22 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 			}
 		}
 	} else {
-		responseRevision = s.store.Revision()
+		// Exact-revision query (e.g., kube-apiserver cache consistency check).
+		// Use the requested revision for the response header so the caller
+		// sees the revision it asked for.  The query itself uses the
+		// kv_events DISTINCT ON path (in executeRangeInTxn) to reconstruct
+		// point-in-time state, which correctly surfaces keys whose
+		// kv_latest row has since been overwritten by a newer revision.
+		responseRevision = request.Revision
+		logger.InfoContext(ctx, "Exact-revision Range query",
+			"requestedRevision", request.Revision,
+			"responseRevision", responseRevision,
+			"safeRevision", s.store.SafeRevision(),
+			"maxCommittedRevision", s.store.MaxCommittedRevision(),
+			"key", string(request.Key),
+			"end", string(request.RangeEnd),
+			"limit", request.Limit,
+		)
 	}
 	resp, err = s.executeRangeInTxn(ctx, request, responseRevision)
 	if err != nil {
