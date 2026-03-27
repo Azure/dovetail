@@ -37,7 +37,7 @@ const (
 
 	// expectedIndexCount is the number of indexes createSchema creates.
 	// IMPORTANT: update this when adding or removing indexes.
-	expectedIndexCount = 14
+	expectedIndexCount = 9
 
 	// expectedSequenceCount is the number of sequences createSchema creates.
 	// Update this whenever a new CREATE SEQUENCE is added to createSchema.
@@ -62,7 +62,7 @@ const (
 // creating the new tables. This avoids cumulative lock contention on busy
 // production databases that caused the shared ddlTimeout to be exceeded.
 //
-// Returns (true, nil) when the database has exactly 11 tables, 13 indexes,
+// Returns (true, nil) when the database has exactly 11 tables, 9 indexes,
 // 1 sequence, and ≥15 migration columns — i.e. fully migrated except for
 // the 2 new tables.
 func missingNewTablesOnly(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
@@ -119,9 +119,6 @@ func schemaIsComplete(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 			   AND indexname IN (
 			     'kv_events_revision_idx','kv_events_key_idx','kv_events_event_id_idx',
 			     'kv_events_key_revision_idx',
-			     'kv_latest_event_id_idx','kv_latest_create_revision_idx',
-			     'kv_latest_mod_revision_idx','kv_latest_version_idx',
-			     'kv_latest_prev_event_id_idx',
 			     'kv_leases_expires_at_idx','kv_key_leases_key_idx',
 			     'kv_watch_registry_heartbeat_idx',
 			     'kv_watch_index_scan_idx','kv_watch_index_revision_idx'
@@ -284,6 +281,26 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_events_mod_revision_idx`)
 	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_events_version_idx`)
 
+	// Migration: Drop all secondary indexes on kv_latest to enable HOT (Heap Only Tuple)
+	// updates. Any indexed column that changes on every UPSERT blocks HOT; with only the
+	// primary key (key BYTEA) left, Postgres can update kv_latest rows in-place when a
+	// free slot exists on the same heap page (fillfactor=70 reserves that space).
+	//
+	// Query impact:
+	//   - kv_latest_event_id_idx / kv_latest_prev_event_id_idx: compaction Phase 3 anti-join
+	//     is rewritten to join on l.key = e.key (PK scan) — valid because prev_event_id in
+	//     kv_latest always references the same key's prior event.
+	//   - kv_latest_version_idx: was ORDER BY only (SortByVersion); K8s never uses this sort.
+	//   - kv_latest_create_revision_idx: WithMinCreateRev/WithMaxCreateRev + SortByCreate;
+	//     K8s never uses these filters, so PK-range-scan + post-filter is acceptable.
+	//   - kv_latest_mod_revision_idx: WithMinModRev/WithMaxModRev watch resumption (warm path);
+	//     K8s always pairs with a key prefix so PK-range + post-filter is acceptable.
+	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_latest_event_id_idx`)
+	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_latest_create_revision_idx`)
+	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_latest_mod_revision_idx`)
+	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_latest_version_idx`)
+	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_latest_prev_event_id_idx`)
+
 	// Tune autovacuum for kv_events: highest churn from bulk DELETEs during compaction
 	_, _ = pool.Exec(ddlCtx, `
 		ALTER TABLE kv_events SET (
@@ -297,7 +314,10 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// Phase 1.2: Create kv_latest table (materialized index)
 	// ============================================================
 	// One row per key, pointing to the latest event.
-	// Configured with fillfactor for updates. Has event_id index for compaction anti-join queries.
+	// Configured with fillfactor=70 to enable HOT (Heap Only Tuple) updates.
+	// No secondary indexes — the PK (key BYTEA) is the only index, so every
+	// column can change on UPSERT without blocking HOT. The compaction anti-join
+	// and all range queries use PK scans with post-filtering instead.
 	_, err = pool.Exec(ddlCtx, fmt.Sprintf(`
 		CREATE TABLE IF NOT EXISTS kv_latest (
 			key BYTEA PRIMARY KEY,
@@ -349,48 +369,6 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 		  AND e.prev_event_id > 0
 	`)
 	logger.Debug("Schema: created kv_latest", "duration", time.Since(start))
-
-	// Create event_id index for efficient compaction NOT EXISTS anti-join queries.
-	// During compaction, we delete kv_events rows where NOT EXISTS a matching kv_latest row.
-	start = time.Now()
-	_, err = pool.Exec(ddlCtx, `
-		CREATE INDEX IF NOT EXISTS kv_latest_event_id_idx ON kv_latest (event_id)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_latest_event_id_idx: %w", err)
-	}
-
-	// Create indexes on denormalized columns for range query sorting/filtering.
-	_, err = pool.Exec(ddlCtx, `
-		CREATE INDEX IF NOT EXISTS kv_latest_create_revision_idx ON kv_latest (create_revision)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_latest_create_revision_idx: %w", err)
-	}
-
-	_, err = pool.Exec(ddlCtx, `
-		CREATE INDEX IF NOT EXISTS kv_latest_mod_revision_idx ON kv_latest (mod_revision)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_latest_mod_revision_idx: %w", err)
-	}
-
-	_, err = pool.Exec(ddlCtx, `
-		CREATE INDEX IF NOT EXISTS kv_latest_version_idx ON kv_latest (version)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_latest_version_idx: %w", err)
-	}
-
-	// Partial index for the compaction anti-join: find keys whose predecessor event
-	// must be preserved. The WHERE clause excludes first-version keys (prev_event_id=0)
-	// keeping the index small — only keys that have been updated at least once are indexed.
-	_, err = pool.Exec(ddlCtx, `
-		CREATE INDEX IF NOT EXISTS kv_latest_prev_event_id_idx ON kv_latest (prev_event_id) WHERE prev_event_id > 0
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_latest_prev_event_id_idx: %w", err)
-	}
 
 	// Tune autovacuum for kv_latest: constant UPSERTs + tombstone DELETEs during compaction
 	_, _ = pool.Exec(ddlCtx, `

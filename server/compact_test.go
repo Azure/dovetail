@@ -151,8 +151,11 @@ func TestCompaction_Phase2_PreservesCurrentEvent(t *testing.T) {
 		DELETE FROM kv_events_comptest WHERE ctid IN (
 			SELECT e.ctid FROM kv_events_comptest e
 			WHERE e.revision < $1
-			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l WHERE l.event_id = e.event_id)
-			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l2 WHERE l2.prev_event_id = e.event_id)
+			  AND NOT EXISTS (
+			      SELECT 1 FROM kv_latest_comptest l
+			      WHERE l.key = e.key
+			        AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id)
+			  )
 			  AND NOT EXISTS (SELECT 1 FROM kv_watch_index_comptest w WHERE w.prev_event_id = e.event_id)
 			ORDER BY e.revision LIMIT $2
 		)
@@ -207,8 +210,11 @@ func TestCompaction_Phase2_PreservesPrevEvent(t *testing.T) {
 		DELETE FROM kv_events_comptest WHERE ctid IN (
 			SELECT e.ctid FROM kv_events_comptest e
 			WHERE e.revision < $1
-			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l WHERE l.event_id = e.event_id)
-			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l2 WHERE l2.prev_event_id = e.event_id)
+			  AND NOT EXISTS (
+			      SELECT 1 FROM kv_latest_comptest l
+			      WHERE l.key = e.key
+			        AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id)
+			  )
 			  AND NOT EXISTS (SELECT 1 FROM kv_watch_index_comptest w WHERE w.prev_event_id = e.event_id)
 			ORDER BY e.revision LIMIT $2
 		)
@@ -279,8 +285,11 @@ func TestCompaction_Phase2_DeletesUnreferencedOldEvent(t *testing.T) {
 		DELETE FROM kv_events_comptest WHERE ctid IN (
 			SELECT e.ctid FROM kv_events_comptest e
 			WHERE e.revision < $1
-			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l WHERE l.event_id = e.event_id)
-			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l2 WHERE l2.prev_event_id = e.event_id)
+			  AND NOT EXISTS (
+			      SELECT 1 FROM kv_latest_comptest l
+			      WHERE l.key = e.key
+			        AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id)
+			  )
 			  AND NOT EXISTS (SELECT 1 FROM kv_watch_index_comptest w WHERE w.prev_event_id = e.event_id)
 			ORDER BY e.revision LIMIT $2
 		)
@@ -372,8 +381,11 @@ func TestCompaction_Phase3_PreservesWatchIndexPrevEvent(t *testing.T) {
 		DELETE FROM kv_events_comptest WHERE ctid IN (
 			SELECT e.ctid FROM kv_events_comptest e
 			WHERE e.revision < $1
-			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l WHERE l.event_id = e.event_id)
-			  AND NOT EXISTS (SELECT 1 FROM kv_latest_comptest l2 WHERE l2.prev_event_id = e.event_id)
+			  AND NOT EXISTS (
+			      SELECT 1 FROM kv_latest_comptest l
+			      WHERE l.key = e.key
+			        AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id)
+			  )
 			  AND NOT EXISTS (SELECT 1 FROM kv_watch_index_comptest w WHERE w.prev_event_id = e.event_id)
 			ORDER BY e.revision LIMIT $2
 		)

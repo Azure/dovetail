@@ -133,15 +133,14 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 // It deletes rows in three phases, each in small batches to avoid blocking:
 //
 //  1. Delete tombstones from kv_latest (event_type=1 below compacted revision)
-//  2. Delete old watch index entries below compacted revision
-//  3. Delete old events from kv_events that are NOT referenced by kv_latest
-//     (current event_id or prev_event_id) AND NOT referenced by any surviving
-//     kv_watch_index entry (prev_event_id). Phase 2 runs first so that only
-//     watch index entries at revision >= compactedRev survive, bounding the
-//     anti-join scan. This ordering prevents deleting kv_events rows that
-//     surviving watch index entries still need for PrevKv lookups.
+//  2. Delete old watch index entries below compacted revision (BEFORE Phase 3
+//     so that surviving entries bound the Phase 3 anti-join scan)
+//  3. Delete old events from kv_events not referenced by kv_latest or surviving
+//     kv_watch_index entries. Uses a PK-based anti-join on kv_latest (l.key = e.key)
+//     to avoid secondary indexes, enabling HOT updates on kv_latest. Preserves
+//     both the current and immediate predecessor event per live key, plus events
+//     still needed by surviving watch index entries for PrevKv lookups.
 //
-// Uses NOT EXISTS anti-joins with batched LIMIT for kv_events deletion.
 // The lastCleanedRevision is memory-only; on restart it re-scans from zero (safe but slow once).
 func (s *Store) compactEventRows(ctx context.Context) {
 	// Only postgres backend supports row-level compaction
@@ -223,11 +222,22 @@ func (s *Store) compactEventRows(ctx context.Context) {
 
 	// Phase 3: Delete old events from kv_events not referenced by kv_latest
 	// or surviving kv_watch_index entries.
-	// Uses three NOT EXISTS anti-joins:
-	//   1. Preserve the current event for every live key (l.event_id = e.event_id)
-	//   2. Preserve the previous event for every live key (l2.prev_event_id = e.event_id)
-	//   3. Preserve events referenced as prev_event_id by surviving watch index entries
-	//      (w.prev_event_id = e.event_id) so PrevKv lookups succeed during watch delivery.
+	// Uses a PK-based anti-join on kv_latest (l.key = e.key) to avoid secondary
+	// indexes, enabling HOT updates on kv_latest (fillfactor=70 leaves room for
+	// in-page updates as long as no indexed columns change):
+	//
+	//   NOT EXISTS (SELECT 1 FROM kv_latest l
+	//               WHERE l.key = e.key
+	//                 AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id))
+	//
+	// Invariant: prev_event_id in kv_latest always references the same key's prior
+	// event (set by the UPSERT: prev_event_id = kv_latest.event_id ON CONFLICT).
+	// Therefore joining on l.key = e.key is sufficient to scope the anti-join
+	// without needing a separate index on event_id or prev_event_id.
+	//
+	// A second NOT EXISTS on kv_watch_index preserves events still needed for
+	// PrevKv lookups by surviving watch index entries (Phase 2 already removed
+	// entries below compactedRev, bounding this scan).
 	for {
 		select {
 		case <-ctx.Done():
@@ -239,8 +249,11 @@ func (s *Store) compactEventRows(ctx context.Context) {
 			DELETE FROM kv_events WHERE ctid IN (
 				SELECT e.ctid FROM kv_events e
 				WHERE e.revision < $1
-				  AND NOT EXISTS (SELECT 1 FROM kv_latest l WHERE l.event_id = e.event_id)
-				  AND NOT EXISTS (SELECT 1 FROM kv_latest l2 WHERE l2.prev_event_id = e.event_id)
+				  AND NOT EXISTS (
+				      SELECT 1 FROM kv_latest l
+				      WHERE l.key = e.key
+				        AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id)
+				  )
 				  AND NOT EXISTS (SELECT 1 FROM kv_watch_index w WHERE w.prev_event_id = e.event_id)
 				ORDER BY e.revision LIMIT $2
 			)
