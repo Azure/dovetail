@@ -23,17 +23,20 @@ const (
 	// whether disk usage exceeds the configured limit.
 	defaultDiskCheckInterval = 1 * time.Minute
 
-	// defaultMemTableSize is the Pebble memtable size. Larger values batch
-	// more writes in memory before flushing to L0 (32 MB).
-	defaultMemTableSize = 32 << 20
+	// defaultMemTableSize is the Pebble memtable size. Smaller values flush
+	// to L0 faster, reducing the window where batch data is pinned on the Go
+	// heap (critical with CGO_ENABLED=0 where all Pebble allocations are
+	// Go-managed). 16 MB × 4 memtables = 64 MB worst-case retention.
+	defaultMemTableSize = 16 << 20
 
 	// defaultL0CompactionThreshold is the number of L0 files that triggers
 	// Pebble compaction. Lower values keep read amplification down.
 	defaultL0CompactionThreshold = 8
 
-	// defaultBlockCacheSize is the Pebble block cache size. A larger cache
-	// reduces disk I/O and shard lock contention (256 MB).
-	defaultBlockCacheSize = 256 * 1024 * 1024
+	// defaultBlockCacheSize is the Pebble block cache size. With CGO_ENABLED=0,
+	// the block cache lives on the Go heap, so a smaller value reduces GC
+	// pressure. The MemCache layer above is the primary read cache (64 MB).
+	defaultBlockCacheSize = 64 * 1024 * 1024
 
 	// defaultMemTableStopWritesThreshold is the number of memtables allowed
 	// before Pebble stalls writes waiting for flush. With 4 flush workers,

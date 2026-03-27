@@ -20,9 +20,10 @@ import (
 
 const (
 	// watcherEventChannelBufferSize is the capacity of each watcher's event channel.
-	// With LIMIT-based pagination (default 500 entries per poll), a smaller buffer
-	// suffices while still absorbing bursts without blocking the broadcaster loop.
-	watcherEventChannelBufferSize = 512
+	// With LIMIT-based pagination (default 500 entries per poll) and the
+	// errChannelFull non-blocking backoff mechanism, a 1024-element buffer
+	// balances burst absorption against per-watcher memory cost (~56 KB each).
+	watcherEventChannelBufferSize = 1024
 
 	// watcherPollInterval is how often the broadcaster's poll loop checks for new events
 	// when no notification has been received.

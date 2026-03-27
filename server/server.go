@@ -107,6 +107,8 @@ type Options struct {
 	GRPCKeepaliveTime               time.Duration // Interval between server keepalive pings (default 5s)
 	GRPCKeepaliveTimeout            time.Duration // Timeout waiting for keepalive ping ack (default 1s)
 	GRPCKeepaliveEnforcementMinTime time.Duration // Min interval between client pings (default 5s)
+	GRPCMaxConnectionAge            time.Duration // Max age of a gRPC connection before graceful close (0 = disabled)
+	GRPCMaxConnectionAgeGrace       time.Duration // Grace period after MaxConnectionAge before forceful close
 
 	// Command queue tuning (C2)
 	WriteMaxRetries         int           // Max retries for write conflicts (default 10)
@@ -441,8 +443,10 @@ func (s *Server) Open(ctx context.Context) error {
 		grpc.InitialConnWindowSize(s.opts.GRPCInitialConnWindowSize),
 		grpc.NumStreamWorkers(grpcStreamWorkerCount(s.opts.GRPCStreamWorkers)),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
-			Time:    s.opts.GRPCKeepaliveTime,
-			Timeout: s.opts.GRPCKeepaliveTimeout,
+			Time:                  s.opts.GRPCKeepaliveTime,
+			Timeout:               s.opts.GRPCKeepaliveTimeout,
+			MaxConnectionAge:      s.opts.GRPCMaxConnectionAge,
+			MaxConnectionAgeGrace: s.opts.GRPCMaxConnectionAgeGrace,
 		}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 			MinTime:             s.opts.GRPCKeepaliveEnforcementMinTime,
