@@ -117,7 +117,7 @@ type Options struct {
 	CacheChannelBufferSize  int           // Capacity of the async cache write channel (default 10000)
 
 	// Watch system tuning (C3)
-	WatcherEventBufferSize       int           // Capacity of each watcher's event channel (default 10240)
+	WatcherEventBufferSize       int           // Capacity of each watcher's event channel (default 2048)
 	WatcherPollInterval          time.Duration // How often a watcher polls for new events (default 100ms)
 	WatcherHistoricalTimeout     time.Duration // Timeout for historical event snapshot acquisition (default 5s)
 	WatchFlushInterval           time.Duration // How often watch responses flush accumulated events (default 250ms)

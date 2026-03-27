@@ -20,10 +20,11 @@ import (
 
 const (
 	// watcherEventChannelBufferSize is the capacity of each watcher's event channel.
-	// With LIMIT-based pagination (default 500 entries per poll) and the
-	// errChannelFull non-blocking backoff mechanism, a 1024-element buffer
-	// balances burst absorption against per-watcher memory cost (~56 KB each).
-	watcherEventChannelBufferSize = 1024
+	// With LIMIT-based pagination (default 5000 entries per poll) and the
+	// errChannelFull non-blocking backoff mechanism, a 2048-element buffer
+	// absorbs high-churn prefix bursts (e.g. /registry/leases/) without
+	// deferring delivery, at the cost of ~2x per-watcher memory (~112 KB each).
+	watcherEventChannelBufferSize = 2048
 
 	// watcherPollInterval is how often the broadcaster's poll loop checks for new events
 	// when no notification has been received.
@@ -724,7 +725,7 @@ type DefaultBroadcaster struct {
 	progressInterval time.Duration
 
 	// watcherEventBufSize is the capacity of each watcher's event channel.
-	// Defaults to watcherEventChannelBufferSize (10240).
+	// Defaults to watcherEventChannelBufferSize (2048).
 	watcherEventBufSize int
 
 	// watcherPollDuration is how often each watcher's poll loop checks for new events.
@@ -859,16 +860,6 @@ func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rang
 		"maxCommittedRevision", b.store.Revision(),
 		"needsReplay", startRev > 0,
 	)
-
-	if startRev > 0 && startRev < safeRev {
-		logger.Warn("Watcher registered with startRev behind safeRevision",
-			"watchID", b.watchID,
-			"startRev", startRev,
-			"safeRevision", safeRev,
-			"revisionGap", safeRev-startRev,
-			"key", string(key),
-		)
-	}
 
 	return b.watchID
 }

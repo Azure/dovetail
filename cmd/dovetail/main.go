@@ -608,7 +608,7 @@ func main() {
 	rootCmd.Flags().IntVar(&cacheChannelBufferSize, "cache-channel-buffer-size", 10000, "Capacity of the async cache write channel (default: 10000)")
 
 	// Watch system tuning flags (C3)
-	rootCmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", 1024, "Capacity of each watcher's event channel (default: 1024)")
+	rootCmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", 2048, "Capacity of each watcher's event channel (default: 2048)")
 	rootCmd.Flags().StringVar(&watcherPollInterval, "watcher-poll-interval", "100ms", "How often a watcher polls for new events (default: 100ms)")
 	rootCmd.Flags().StringVar(&watcherHistoricalTimeout, "watcher-historical-timeout", "5s", "Timeout for historical event snapshot acquisition (default: 5s)")
 	rootCmd.Flags().StringVar(&watcherReplayDeliveryTimeout, "watcher-replay-delivery-timeout", "30s", "Per-event delivery timeout during historical replay (default: 30s)")

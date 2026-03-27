@@ -3834,16 +3834,21 @@ func TestSendHistoricalEvents_ReplayDeliveryTimeout(t *testing.T) {
 	}
 	defer b.Close()
 
-	watchID := b.RegisterWithFilter(1, []byte("key"), nil, false, false, nil)
-	watcher := b.Get(watchID)
-	if watcher == nil {
-		t.Fatal("watcher not found after registration")
-	}
+	// Create the watcher directly to avoid spawning a background replayHistoricalEvents
+	// goroutine (via RegisterWithFilter) that would race with the direct call below.
+	watcher := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+	watcher.ch = make(chan mvccpb.Event, 2)
 
 	// Fill the channel completely — no consumer is draining it.
 	for i := 0; i < cap(watcher.EventCh()); i++ {
 		watcher.EventCh() <- mvccpb.Event{}
 	}
+
+	// Register the watcher directly in the broadcaster's map so that the
+	// Unregister call inside sendHistoricalEvents can find and cancel it.
+	b.mu.Lock()
+	b.watchers[watcher.WatchID()] = watcher
+	b.mu.Unlock()
 
 	start := time.Now()
 	err = b.sendHistoricalEvents(ctx, watcher)
@@ -3863,7 +3868,7 @@ func TestSendHistoricalEvents_ReplayDeliveryTimeout(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 
 	// Watcher should have been unregistered.
-	if w := b.Get(watchID); w != nil {
+	if w := b.Get(watcher.WatchID()); w != nil {
 		t.Error("watcher should have been unregistered after replay delivery timeout")
 	}
 }
