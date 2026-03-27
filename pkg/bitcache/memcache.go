@@ -239,8 +239,11 @@ const (
 	estimatedMapEntryOverhead = 32
 
 	// defaultMaxMemoryBytes is the default memory budget for the in-memory
-	// cache layer when no explicit limit is provided (1 GB).
-	defaultMaxMemoryBytes = 1 * 1024 * 1024 * 1024
+	// cache layer when no explicit limit is provided. The DiskCache provides
+	// the main persistent cache; the MemCache is a hot-path optimization.
+	// 256 MB keeps the GC accounting gap (swapAndCollect logical-free-before-
+	// physical-GC) manageable at ~512–768 MB worst-case.
+	defaultMaxMemoryBytes = 256 * 1024 * 1024
 
 	// defaultFlushWorkers is the number of background goroutines that flush
 	// dirty pages to the backing DiskCache. More workers provide diminishing

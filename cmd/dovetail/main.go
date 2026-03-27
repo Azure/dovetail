@@ -121,6 +121,8 @@ var (
 	grpcKeepaliveTime               string
 	grpcKeepaliveTimeout            string
 	grpcKeepaliveEnforcementMinTime string
+	grpcMaxConnectionAge            string
+	grpcMaxConnectionAgeGrace       string
 	// Command queue tuning (C2)
 	writeMaxRetries         int
 	writeMaxInflightBatches int
@@ -279,6 +281,8 @@ var envVarBindings = []envVarBinding{
 	{flag: "grpc-keepalive-time", envVar: "DOVETAIL_GRPC_KEEPALIVE_TIME"},
 	{flag: "grpc-keepalive-timeout", envVar: "DOVETAIL_GRPC_KEEPALIVE_TIMEOUT"},
 	{flag: "grpc-keepalive-enforcement-min-time", envVar: "DOVETAIL_GRPC_KEEPALIVE_ENFORCEMENT_MIN_TIME"},
+	{flag: "grpc-max-connection-age", envVar: "DOVETAIL_GRPC_MAX_CONNECTION_AGE"},
+	{flag: "grpc-max-connection-age-grace", envVar: "DOVETAIL_GRPC_MAX_CONNECTION_AGE_GRACE"},
 
 	// Command queue tuning (C2)
 	{flag: "write-max-retries", envVar: "DOVETAIL_WRITE_MAX_RETRIES"},
@@ -594,6 +598,8 @@ func main() {
 	rootCmd.Flags().StringVar(&grpcKeepaliveTime, "grpc-keepalive-time", "30s", "Interval between server keepalive pings (default: 30s)")
 	rootCmd.Flags().StringVar(&grpcKeepaliveTimeout, "grpc-keepalive-timeout", "5s", "Timeout waiting for keepalive ping ack (default: 5s)")
 	rootCmd.Flags().StringVar(&grpcKeepaliveEnforcementMinTime, "grpc-keepalive-enforcement-min-time", "5s", "Min interval between client pings (default: 5s)")
+	rootCmd.Flags().StringVar(&grpcMaxConnectionAge, "grpc-max-connection-age", "1h", "Max age of a gRPC connection before graceful close (default: 1h, 0 = disabled)")
+	rootCmd.Flags().StringVar(&grpcMaxConnectionAgeGrace, "grpc-max-connection-age-grace", "5m", "Grace period after MaxConnectionAge before forceful close (default: 5m)")
 
 	// Command queue tuning flags (C2)
 	rootCmd.Flags().IntVar(&writeMaxRetries, "write-max-retries", 10, "Max retries for write conflicts (default: 10)")
@@ -602,7 +608,7 @@ func main() {
 	rootCmd.Flags().IntVar(&cacheChannelBufferSize, "cache-channel-buffer-size", 10000, "Capacity of the async cache write channel (default: 10000)")
 
 	// Watch system tuning flags (C3)
-	rootCmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", 10*1024, "Capacity of each watcher's event channel (default: 10240)")
+	rootCmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", 1024, "Capacity of each watcher's event channel (default: 1024)")
 	rootCmd.Flags().StringVar(&watcherPollInterval, "watcher-poll-interval", "100ms", "How often a watcher polls for new events (default: 100ms)")
 	rootCmd.Flags().StringVar(&watcherHistoricalTimeout, "watcher-historical-timeout", "5s", "Timeout for historical event snapshot acquisition (default: 5s)")
 	rootCmd.Flags().StringVar(&watcherReplayDeliveryTimeout, "watcher-replay-delivery-timeout", "30s", "Per-event delivery timeout during historical replay (default: 30s)")
@@ -645,7 +651,7 @@ func main() {
 
 	// GC tuning flags (C19)
 	rootCmd.Flags().IntVar(&gcPercent, "gc-percent", defaultGCPercent, "Target GC percentage (GOGC). Higher values reduce GC frequency at the cost of more memory. 100 is Go's default. (default: 100)")
-	rootCmd.Flags().Int64Var(&memLimit, "mem-limit", 0, "Soft memory limit in bytes (GOMEMLIMIT). 0 = disabled. Set to ~80-90% of container memory limit for best GC performance. (default: 0)")
+	rootCmd.Flags().Int64Var(&memLimit, "mem-limit", 6*1024*1024*1024, "Soft memory limit in bytes (GOMEMLIMIT). 0 = disabled. Set to ~80-90% of container memory limit for best GC performance. (default: 6442450944)")
 
 	// Connection pool lifetime/health flags (C9)
 	rootCmd.Flags().StringVar(&poolMaxConnLifetime, "pool-max-conn-lifetime", "30m", "Max lifetime of a connection before replacement (default: 30m)")
@@ -783,6 +789,14 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	grpcKAEnforcementMinTime, err := parseDuration("grpc-keepalive-enforcement-min-time", grpcKeepaliveEnforcementMinTime)
+	if err != nil {
+		return err
+	}
+	grpcMaxConnAge, err := parseDuration("grpc-max-connection-age", grpcMaxConnectionAge)
+	if err != nil {
+		return err
+	}
+	grpcMaxConnAgeGrace, err := parseDuration("grpc-max-connection-age-grace", grpcMaxConnectionAgeGrace)
 	if err != nil {
 		return err
 	}
@@ -1034,6 +1048,8 @@ func runServer(cmd *cobra.Command, args []string) error {
 		GRPCKeepaliveTime:               grpcKATime,
 		GRPCKeepaliveTimeout:            grpcKATimeout,
 		GRPCKeepaliveEnforcementMinTime: grpcKAEnforcementMinTime,
+		GRPCMaxConnectionAge:            grpcMaxConnAge,
+		GRPCMaxConnectionAgeGrace:       grpcMaxConnAgeGrace,
 		// Command queue tuning (C2)
 		WriteMaxRetries:         writeMaxRetries,
 		WriteMaxInflightBatches: writeMaxInflightBatches,

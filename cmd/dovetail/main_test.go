@@ -67,6 +67,8 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&grpcKeepaliveTime, "grpc-keepalive-time", "30s", "")
 	cmd.Flags().StringVar(&grpcKeepaliveTimeout, "grpc-keepalive-timeout", "5s", "")
 	cmd.Flags().StringVar(&grpcKeepaliveEnforcementMinTime, "grpc-keepalive-enforcement-min-time", "5s", "")
+	cmd.Flags().StringVar(&grpcMaxConnectionAge, "grpc-max-connection-age", "1h", "")
+	cmd.Flags().StringVar(&grpcMaxConnectionAgeGrace, "grpc-max-connection-age-grace", "5m", "")
 
 	// Command queue tuning (C2)
 	cmd.Flags().IntVar(&writeMaxRetries, "write-max-retries", 10, "")
@@ -223,6 +225,8 @@ func resetFlags() {
 	grpcKeepaliveTime = ""
 	grpcKeepaliveTimeout = ""
 	grpcKeepaliveEnforcementMinTime = ""
+	grpcMaxConnectionAge = ""
+	grpcMaxConnectionAgeGrace = ""
 	// Command queue tuning (C2)
 	writeMaxRetries = 0
 	writeMaxInflightBatches = 0

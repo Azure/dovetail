@@ -12,8 +12,9 @@ import (
 
 const (
 	// defaultCacheMaxDiskUsage is the maximum disk space the on-disk event
-	// cache is allowed to consume before older entries are evicted (10 GB).
-	defaultCacheMaxDiskUsage = 10 * 1024 * 1024 * 1024
+	// cache is allowed to consume before older entries are evicted. Reduced
+	// from 10 GB to limit Pebble's Go-heap overhead under CGO_ENABLED=0.
+	defaultCacheMaxDiskUsage = 4 * 1024 * 1024 * 1024
 
 	// defaultMemCacheShardCount is the number of shards used by the in-memory
 	// cache layer. More shards reduce lock contention at the cost of slightly
