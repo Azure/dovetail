@@ -1064,11 +1064,12 @@ func (b *DefaultBroadcaster) watcherLoop(ctx context.Context, w *WatcherInfo) {
 			// instance that hasn't discovered the pattern yet).
 		}
 
-		// Inner loop: poll repeatedly while the watch index has more entries
-		// than fit in a single batch (bounded by watchIndexScanLimit). This
-		// avoids waiting for the next ticker or notification when the watcher
-		// is catching up through a large backlog of events.
-		for {
+		// Poll repeatedly while the watch index has more entries and the channel
+		// has room. Skip polling if the channel is already over half full — let
+		// stream() drain it first. This avoids issuing a DB query whose results
+		// we cannot fully deliver, which would waste a pollSem slot and trigger
+		// the errChannelFull backoff path unnecessarily.
+		for len(w.ch) <= cap(w.ch)/2 {
 			// Acquire poll semaphore to limit concurrent DB access across
 			// all watchers sharing the live-poll connection pool.
 			select {
@@ -1395,18 +1396,6 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 		// Spawn a live watcherLoop for this watcher now that replay is complete,
 		// but only if neither the broadcaster nor the watcher has been cancelled.
 		if w.ctx.Err() == nil && ctx.Err() == nil {
-			lastDelRev, lastDelSeq := w.LastDeliveredCursor()
-			safeRevAtTransition := b.store.SafeRevision()
-
-			logger.Info("Replay-to-live transition",
-				"watchID", w.WatchID(),
-				"lastDeliveredRev", lastDelRev,
-				"lastDeliveredSeq", lastDelSeq,
-				"safeRevision", safeRevAtTransition,
-				"maxCommittedRevision", b.store.Revision(),
-				"key", string(w.key),
-			)
-
 			// Inject a progress notification immediately after replay completes.
 			// kube-apiserver (v1.33+) requires a bookmark event to mark the end
 			// of the initial events stream. Without this, the cacher logs
@@ -1416,10 +1405,6 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 			if w.ProgressNotify() {
 				select {
 				case w.ch <- mvccpb.Event{Type: mvccpb.PUT, Kv: nil}:
-					logger.Info("Sent post-replay progress notification",
-						"watchID", w.WatchID(),
-						"lastDeliveredRev", lastDelRev,
-					)
 				case <-w.ctx.Done():
 				case <-ctx.Done():
 				}
@@ -1461,8 +1446,6 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 // and may lag behind the actual committed revisions. This method waits for the watermark to
 // reach startRev before scanning, so that the full historical range is available.
 func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *WatcherInfo) error {
-	replayStart := time.Now()
-	var replayEventsDelivered int64
 
 	// Fast path: if startRev is beyond the highest committed revision, there are
 	// no historical events to deliver. This handles clients reconnecting with
@@ -1700,7 +1683,6 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 					return w.ctx.Err()
 				case w.ch <- info.event:
 					w.SetLastDeliveredRevision(info.revision)
-					replayEventsDelivered++
 				case <-deliveryTimer.C:
 					logger.Warn("Watcher replay delivery timeout, unregistering",
 						"watchID", w.WatchID(),
@@ -1766,19 +1748,6 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 	if w.LastDeliveredRevision() < safeRev {
 		w.SetLastDeliveredRevision(safeRev)
 	}
-
-	lastDelRev, lastDelSeq := w.LastDeliveredCursor()
-	logger.Info("Replay complete",
-		"watchID", w.WatchID(),
-		"startRev", w.startRev,
-		"safeRevision", safeRev,
-		"maxCommittedRevision", b.store.Revision(),
-		"eventsDelivered", replayEventsDelivered,
-		"duration", time.Since(replayStart),
-		"lastDeliveredRev", lastDelRev,
-		"lastDeliveredSeq", lastDelSeq,
-		"key", string(w.key),
-	)
 
 	return nil
 }
