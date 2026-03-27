@@ -2779,7 +2779,7 @@ func TestPollEvents_NonBlockingDelivery(t *testing.T) {
 	<-w.EventCh()
 
 	// Now poll again — channel has space, so delivery should succeed.
-	hasMore, pollErr = b.pollEvents(ctx, w)
+	_, pollErr = b.pollEvents(ctx, w)
 	require.NoError(t, pollErr)
 
 	// Verify the event was delivered.
