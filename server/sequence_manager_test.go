@@ -20,8 +20,8 @@ func TestNewSequenceManager(t *testing.T) {
 	if sm.patternSequencers == nil {
 		t.Error("patternSequencers is nil")
 	}
-	if sm.flake == nil {
-		t.Error("flake generator is nil")
+	if sm.idGen == nil {
+		t.Error("idGen is nil")
 	}
 }
 
