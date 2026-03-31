@@ -22,7 +22,6 @@ require (
 	github.com/anishathalye/porcupine v1.1.0
 	github.com/cespare/xxhash v1.1.0
 	github.com/cockroachdb/pebble v1.1.5
-	github.com/davidnarayan/go-flake v0.0.0-20180604195229-c680a61bf75c
 	github.com/jackc/pgx/v5 v5.9.1
 	github.com/mattn/go-isatty v0.0.20
 	github.com/rs/zerolog v1.34.0

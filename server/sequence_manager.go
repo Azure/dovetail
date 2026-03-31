@@ -7,17 +7,17 @@ import (
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
-
-	goflake "github.com/davidnarayan/go-flake"
 )
 
 // SequenceManager consolidates sequence allocation fields and methods for the Store.
-// It manages pattern sequencers and provides globally unique IDs via Snowflake.
+// It manages pattern sequencers and provides globally unique IDs via a cached-timestamp
+// monotonic counter (see monotonicID).
 type SequenceManager struct {
 	backend backend.Backend
 
-	// Snowflake-style ID generator for globally unique, monotonically increasing IDs
-	flake *goflake.Flake
+	// idGen is a lock-free monotonic uint64 ID generator used for globally
+	// unique, monotonically increasing watch-event sequence numbers.
+	idGen *monotonicID
 
 	// Configurable sequencer batch size (0 = use backend default)
 	sequencerBatchSize uint64
@@ -29,23 +29,21 @@ type SequenceManager struct {
 }
 
 // NewSequenceManager creates a new SequenceManager.
-// Returns an error if the flake generator cannot be created.
 func NewSequenceManager(be backend.Backend, sequencerBatchSize uint64) (*SequenceManager, error) {
-	flake, err := goflake.New()
-	if err != nil {
-		return nil, fmt.Errorf("failed to create flake generator: %w", err)
-	}
-
 	return &SequenceManager{
 		backend:            be,
 		patternSequencers:  make(map[string]backend.Sequencer),
-		flake:              flake,
+		idGen:              newMonotonicID(),
 		sequencerBatchSize: sequencerBatchSize,
 	}, nil
 }
 
-// Close closes all sequencers to unblock any pending Next() calls.
+// Close closes all sequencers to unblock any pending Next() calls,
+// and stops the background ID generator goroutine.
 func (sm *SequenceManager) Close() error {
+	// Stop the background ticker goroutine and wait for it to exit.
+	sm.idGen.Stop()
+
 	sm.patternSequencersMu.Lock()
 	defer sm.patternSequencersMu.Unlock()
 
@@ -59,10 +57,11 @@ func (sm *SequenceManager) Close() error {
 }
 
 // NextSequence allocates and returns the next sequence number for a pattern.
-// Uses a Snowflake-style ID generator for globally unique, monotonically increasing IDs.
+// Uses a cached-timestamp monotonic counter for globally unique, monotonically
+// increasing IDs with no external dependencies and no DNS resolution.
 // This method is thread-safe.
 func (sm *SequenceManager) NextSequence(seqKey []byte) (uint64, error) {
-	return uint64(sm.flake.NextId()), nil
+	return sm.idGen.NextID(), nil
 }
 
 // GetCurrentSequence returns the current sequence number for a pattern.
