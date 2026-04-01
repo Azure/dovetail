@@ -2226,9 +2226,7 @@ func TestWatch_DeleteEvents(t *testing.T) {
 			select {
 			case resp := <-ch:
 				require.NoError(t, resp.Err())
-				for _, event := range resp.Events {
-					receivedEvents = append(receivedEvents, event)
-				}
+				receivedEvents = append(receivedEvents, resp.Events...)
 			case <-timeout:
 				t.Fatalf("timeout: received %d of %d expected events", len(receivedEvents), len(expected))
 			}
@@ -2584,9 +2582,7 @@ func TestWatch_DeleteEventOrdering(t *testing.T) {
 			select {
 			case resp := <-ch:
 				require.NoError(t, resp.Err())
-				for _, event := range resp.Events {
-					receivedEvents = append(receivedEvents, event)
-				}
+				receivedEvents = append(receivedEvents, resp.Events...)
 			case <-timeout:
 				t.Fatalf("timeout: received %d of %d expected events", len(receivedEvents), len(expected))
 			}
@@ -2669,9 +2665,7 @@ func TestWatch_DeleteEventOrdering(t *testing.T) {
 			select {
 			case resp := <-ch:
 				require.NoError(t, resp.Err())
-				for _, event := range resp.Events {
-					receivedEvents = append(receivedEvents, event)
-				}
+				receivedEvents = append(receivedEvents, resp.Events...)
 			case <-timeout:
 				t.Fatalf("timeout: received %d of %d expected events", len(receivedEvents), expectedTotal)
 			}
