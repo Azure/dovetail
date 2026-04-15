@@ -24,7 +24,7 @@ func (s *clusterHandler) MemberList(_ context.Context, _ *etcdserverpb.MemberLis
 	}
 
 	return &etcdserverpb.MemberListResponse{
-		Header:  newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+		Header:  newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store)),
 		Members: []*etcdserverpb.Member{member},
 	}, nil
 }

@@ -460,3 +460,66 @@ func TestNextRequestID(t *testing.T) {
 		}
 	})
 }
+
+func TestEffectiveRevision(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		revision     int64
+		safeRevision int64
+		want         int64
+	}{
+		{
+			name:         "revision ahead (leader steady state)",
+			revision:     100,
+			safeRevision: 95,
+			want:         100,
+		},
+		{
+			name:         "equal revisions",
+			revision:     100,
+			safeRevision: 100,
+			want:         100,
+		},
+		{
+			name:         "safe revision ahead (follower lag)",
+			revision:     95,
+			safeRevision: 100,
+			want:         100,
+		},
+		{
+			name:         "both zero (startup)",
+			revision:     0,
+			safeRevision: 0,
+			want:         0,
+		},
+		{
+			name:         "revision is 1, safe revision is 0",
+			revision:     1,
+			safeRevision: 0,
+			want:         1,
+		},
+		{
+			name:         "large gap - safe revision far ahead",
+			revision:     50,
+			safeRevision: 200,
+			want:         200,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			store := &mockStorer{
+				revision:     tt.revision,
+				safeRevision: tt.safeRevision,
+			}
+			got := effectiveRevision(store)
+			if got != tt.want {
+				t.Errorf("effectiveRevision() = %d, want %d (revision=%d, safeRevision=%d)",
+					got, tt.want, tt.revision, tt.safeRevision)
+			}
+		})
+	}
+}

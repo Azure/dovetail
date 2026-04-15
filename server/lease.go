@@ -133,7 +133,7 @@ RETRY:
 	// Leases are now tracked only in PostgreSQL.
 
 	return &etcdserverpb.LeaseGrantResponse{
-		Header: newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+		Header: newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store)),
 		ID:     leaseID,
 		TTL:    ttl,
 	}, nil
@@ -260,7 +260,7 @@ RETRY:
 	// Note: In-memory lease tracking removed for multi-instance support.
 
 	return &etcdserverpb.LeaseRevokeResponse{
-		Header: newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+		Header: newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store)),
 	}, nil
 }
 
@@ -335,7 +335,7 @@ func (s *Server) LeaseKeepAlive(server etcdserverpb.Lease_LeaseKeepAliveServer) 
 			_ = ttl // TTL used below for response
 
 			resp := &etcdserverpb.LeaseKeepAliveResponse{
-				Header: newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+				Header: newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store)),
 				ID:     req.ID,
 				TTL:    ttl, // Send the TTL duration, not the expiration timestamp
 			}
@@ -373,7 +373,7 @@ func (s *Server) LeaseTimeToLive(ctx context.Context, request *etcdserverpb.Leas
 	if expires == -1 && originalTTL == -1 {
 		// Return TTL: -1 for non-existent leases (etcd behavior)
 		response := &etcdserverpb.LeaseTimeToLiveResponse{
-			Header:     newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+			Header:     newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store)),
 			ID:         request.ID,
 			TTL:        -1,
 			GrantedTTL: 0,
@@ -388,7 +388,7 @@ func (s *Server) LeaseTimeToLive(ctx context.Context, request *etcdserverpb.Leas
 	// If lease has expired, return TTL of -1 (etcd behavior for expired leases)
 	if remainingTTL <= 0 {
 		response := &etcdserverpb.LeaseTimeToLiveResponse{
-			Header:     newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+			Header:     newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store)),
 			ID:         request.ID,
 			TTL:        -1,
 			GrantedTTL: originalTTL,
@@ -407,7 +407,7 @@ func (s *Server) LeaseTimeToLive(ctx context.Context, request *etcdserverpb.Leas
 	}
 
 	response := &etcdserverpb.LeaseTimeToLiveResponse{
-		Header:     newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+		Header:     newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store)),
 		ID:         request.ID,
 		TTL:        remainingTTL,
 		GrantedTTL: originalTTL,
@@ -453,7 +453,7 @@ func (s *Server) LeaseLeases(ctx context.Context, _ *etcdserverpb.LeaseLeasesReq
 	}
 
 	return &etcdserverpb.LeaseLeasesResponse{
-		Header: newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+		Header: newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store)),
 		Leases: leases,
 	}, nil
 }
@@ -563,7 +563,7 @@ func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, snapshot
 		entriesToDelete = append(entriesToDelete, packed)
 	}
 
-	revision := s.store.Revision()
+	revision := effectiveRevision(s.store)
 	if len(keysToDelete) > 0 {
 		revision = txn.Revision()
 	}
