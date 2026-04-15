@@ -1,3 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 // Package snapshot provides utilities for creating and reading etcd-compatible
 // bbolt snapshot files. This enables bidirectional migration between dovetail
 // and etcd.

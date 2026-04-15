@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
 # etcd compatibility test suite for Kubernetes
 # Tests the minimum etcd functionality required by kube-apiserver
 # Usage: ./etcd-test.sh <endpoint>

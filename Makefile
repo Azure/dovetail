@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Dovetail Makefile
 # Build, test, and cross-compile dovetail and dovetail-ctl binaries
 

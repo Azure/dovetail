@@ -1,3 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 // Package admin provides the embedded admin dashboard for Dovetail.
 // It serves API endpoints for metrics data and a single-page static UI
 // that renders charts using Apache ECharts.

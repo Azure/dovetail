@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 FROM scratch
 
 # NOTE: This image is built FROM scratch and therefore has no shell or system libraries.
