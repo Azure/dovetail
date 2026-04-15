@@ -226,6 +226,19 @@ func (s *Server) logRPC(ctx context.Context, msg string, args ...any) func(error
 	}
 }
 
+// effectiveRevision returns the best-known current revision for use in
+// response headers. In multi-instance mode, SafeRevision (watermark) can
+// advance ahead of MaxCommittedRevision due to goroutine scheduling delay
+// in watermarkRevisionSyncer. Returns max(Revision, SafeRevision) to
+// prevent returning a header revision behind the actual visible data.
+func effectiveRevision(store Storer) int64 {
+	rev := store.Revision()
+	if sr := store.SafeRevision(); sr > rev {
+		return sr
+	}
+	return rev
+}
+
 func newResponseHeaderRevision(clusterInfo clusterInfo, rev int64) *etcdserverpb.ResponseHeader {
 	return &etcdserverpb.ResponseHeader{
 		ClusterId: clusterInfo.clusterId,

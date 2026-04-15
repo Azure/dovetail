@@ -45,7 +45,7 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 	var responseRevision int64
 	if request.Revision == 0 {
 		if s.isFollower() {
-			responseRevision = s.store.Revision()
+			responseRevision = effectiveRevision(s.store)
 		} else {
 			responseRevision = s.store.SafeRevision()
 		}
@@ -94,11 +94,11 @@ func (s *Server) Put(ctx context.Context, request *etcdserverpb.PutRequest) (res
 
 	// Early validation - create header inline only if needed for error returns
 	if request.Lease != 0 && request.IgnoreLease {
-		hdr := newResponseHeaderRevision(s.clusterInfo, s.store.Revision())
+		hdr := newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store))
 		return &etcdserverpb.PutResponse{Header: hdr}, rpctypes.ErrGRPCLeaseProvided
 	}
 	if len(request.Value) > 0 && request.IgnoreValue {
-		hdr := newResponseHeaderRevision(s.clusterInfo, s.store.Revision())
+		hdr := newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store))
 		return &etcdserverpb.PutResponse{Header: hdr}, rpctypes.ErrGRPCValueProvided
 	}
 
@@ -288,16 +288,8 @@ func (s *Server) Compact(ctx context.Context, request *etcdserverpb.CompactionRe
 	defer s.logRPC(ctx, "Compact", "revision", request.Revision)(err)
 
 	compactRevision := request.Revision
-	currentRevision := s.store.Revision()
+	currentRevision := effectiveRevision(s.store)
 	currentCompacted := s.store.CompactedRevision()
-
-	// In multi-instance mode, SafeRevision() (watermark from leader) may be ahead
-	// of this instance's local maxCommittedRevision. Use the higher value to avoid
-	// incorrectly rejecting valid compaction requests as "future revision".
-	safeRevision := s.store.SafeRevision()
-	if safeRevision > currentRevision {
-		currentRevision = safeRevision
-	}
 
 	// Validate the revision
 	if compactRevision <= 0 || compactRevision == currentCompacted {

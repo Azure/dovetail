@@ -38,14 +38,14 @@ type maintenanceHandler struct {
 
 func (s *maintenanceHandler) Alarm(_ context.Context, _ *etcdserverpb.AlarmRequest) (*etcdserverpb.AlarmResponse, error) {
 	return &etcdserverpb.AlarmResponse{
-		Header: newResponseHeaderRevision(s.clusterInfo, s.store.Revision()),
+		Header: newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store)),
 	}, nil
 }
 
 func (s *maintenanceHandler) Status(ctx context.Context, _ *etcdserverpb.StatusRequest) (resp *etcdserverpb.StatusResponse, err error) {
 	defer logRPC(ctx, "Status")(err)
 
-	revision := s.store.Revision()
+	revision := effectiveRevision(s.store)
 
 	dbSize, err := s.store.DatabaseSize(ctx)
 	if err != nil {
