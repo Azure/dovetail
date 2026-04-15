@@ -1,3 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 // Package adminstore provides a lightweight PebbleDB-backed time-series metrics
 // store for the Dovetail admin dashboard. It is designed to be best-effort,
 // low-overhead, and bounded in disk usage.

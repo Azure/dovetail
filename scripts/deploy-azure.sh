@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
 
 # Azure deployment script for Dovetail
 # Creates PostgreSQL Flexible Server and Ubuntu VM with systemd service configured

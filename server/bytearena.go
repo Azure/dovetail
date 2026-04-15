@@ -1,3 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 package server
 
 // byteArena is a simple bump-pointer allocator that reduces GC pressure by
