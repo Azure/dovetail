@@ -567,10 +567,12 @@ func (cq *CommandQueue) StartCacheWorker() {
 // Close shuts down the command queue
 func (cq *CommandQueue) Close() {
 	cq.cancel()
-	// Close all executor input channels
-	for _, executor := range cq.executors {
-		close(executor.inputCh)
-	}
+	// Do NOT close executor.inputCh here. Each executor's run() loop terminates
+	// via its own ctx.Done() case (which fires when cq.cancel() is called above).
+	// Closing the channel here races with Submit() goroutines that are in a select
+	// with the send case — if the scheduler picks the send case after the channel
+	// is closed, it panics. Context cancellation is the sole shutdown signal.
+
 	// Wait for all executors to finish first - they may still be sending to cacheCh
 	cq.executorWg.Wait()
 	// Now safe to close cache channel since no executors are sending to it
