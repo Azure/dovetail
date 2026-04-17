@@ -48,7 +48,7 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 	var responseRevision int64
 	if request.Revision == 0 {
 		if s.isFollower() {
-			responseRevision = effectiveRevision(s.store)
+			responseRevision = s.store.Revision()
 		} else {
 			responseRevision = s.store.SafeRevision()
 		}

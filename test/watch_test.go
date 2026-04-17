@@ -2385,15 +2385,16 @@ func TestWatch_DeleteEvents(t *testing.T) {
 		numKeys := 10
 
 		// Phase 1: Create all keys sequentially so we have something to delete
+		var lastPutRev int64
 		for i := 0; i < numKeys; i++ {
-			_, err := cli.Put(ctx, fmt.Sprintf("%skey-%02d", prefix, i), fmt.Sprintf("initial-%d", i))
+			putResp, err := cli.Put(ctx, fmt.Sprintf("%skey-%02d", prefix, i), fmt.Sprintf("initial-%d", i))
 			require.NoError(t, err)
+			lastPutRev = putResp.Header.Revision
 		}
 
-		// Get current revision after setup
-		getResp, err := cli.Get(ctx, prefix, clientv3.WithPrefix(), clientv3.WithCountOnly())
-		require.NoError(t, err)
-		watchStartRev := getResp.Header.Revision + 1
+		// Use the last Put's revision directly — avoids a separate GET that
+		// could land on a follower with a stale MaxCommittedRevision.
+		watchStartRev := lastPutRev + 1
 
 		// Start prefix watcher before concurrent writes
 		watcher := clientv3.NewWatcher(cli)
