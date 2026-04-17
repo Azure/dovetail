@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Azure/dovetail/actions/workflows/ci.yml"><img src="https://github.com/Azure/dovetail/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/Azure/dovetail/actions/workflows/e2e.yml"><img src="https://github.com/Azure/dovetail/actions/workflows/e2e.yml/badge.svg" alt="E2E"></a>
+  <a href="https://github.com/Azure/dovetail/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/Azure/dovetail/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/Azure/dovetail/actions/workflows/e2e.yml?query=branch%3Amain"><img src="https://github.com/Azure/dovetail/actions/workflows/e2e.yml/badge.svg?branch=main" alt="E2E"></a>
   <a href="https://github.com/Azure/dovetail/releases"><img src="https://img.shields.io/github/v/release/Azure/dovetail" alt="Release"></a>
   <a href="https://img.shields.io/github/go-mod/go-version/Azure/dovetail"><img src="https://img.shields.io/github/go-mod/go-version/Azure/dovetail" alt="Go"></a>
   <a href="https://goreportcard.com/report/github.com/Azure/dovetail"><img src="https://goreportcard.com/badge/github.com/Azure/dovetail" alt="Go Report Card"></a>
