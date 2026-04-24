@@ -22,7 +22,7 @@ require (
 	github.com/anishathalye/porcupine v1.1.0
 	github.com/cespare/xxhash v1.1.0
 	github.com/cockroachdb/pebble v1.1.5
-	github.com/jackc/pgx/v5 v5.9.1
+	github.com/jackc/pgx/v5 v5.9.2
 	github.com/mattn/go-isatty v0.0.21
 	github.com/rs/zerolog v1.35.0
 	github.com/shirou/gopsutil/v4 v4.26.3
