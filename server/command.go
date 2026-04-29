@@ -1261,8 +1261,16 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 		}
 
 		if executeErr != nil {
-			// Rollback and send error to all commands in batch
 			txn.Rollback(ctx)
+			if backend.IsRetriableError(executeErr) {
+				logger.Debug("command execution hit retriable error, retrying",
+					"num_commands", len(batch.commands),
+					"retry", retries+1,
+					"error", executeErr,
+				)
+				continue // retry with next iteration
+			}
+			// Non-retriable execution error
 			broadcastError(batch, executeErr)
 			return nil // defer marks allocated revisions complete
 		}
