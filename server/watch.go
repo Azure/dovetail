@@ -775,9 +775,13 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 	}
 }
 
-// processWatchEvent validates, deduplicates, and deep-copies a raw event from
-// the watcher channel. It returns the processed event copy ready for batching,
-// or nil if the event should be skipped (filtered, progress notification, etc.).
+// processWatchEvent validates and prepares a raw event from the watcher channel.
+// It returns the event (mutated in-place) ready for batching, or nil if the
+// event should be skipped (filtered, progress notification, etc.).
+//
+// The caller must pass a per-watcher value copy (e.g. &msg where msg came from
+// <-watcherInfo.ch). This function mutates the event in-place for DELETE
+// field zeroing and PrevKv stripping — safe because each watcher owns its copy.
 //
 // Side effects:
 //   - Calls watcherInfo.IncrEventsDropped() for filtered events
@@ -852,39 +856,25 @@ func (s *Server) processWatchEvent(
 		logger.DebugContext(ctx, "Received event", "watchID", watchID, "key", string(msg.Kv.Key), "modRev", msg.Kv.ModRevision, "type", msg.Type, "maxRev", *maxRev)
 	}
 
-	// Create a proper deep copy of the event to avoid modifying the original.
-	// Combine Key and Value into a single allocation to reduce GC pressure.
-	keyLen := len(msg.Kv.Key)
-	valueLen := len(msg.Kv.Value)
-	combined := make([]byte, keyLen+valueLen)
-	copy(combined[:keyLen], msg.Kv.Key)
-	copy(combined[keyLen:], msg.Kv.Value)
+	// The event received from the watcher channel is already a per-watcher
+	// value copy built by pollEvents (eventToSend := *event) or
+	// replayHistoricalEvents (event: *event). The Kv pointer references a
+	// KeyValue allocated specifically for this watcher — no other goroutine
+	// holds a reference. We can mutate it in-place without a deep copy.
 
-	eventCopy := mvccpb.Event{
-		Type: msg.Type,
-		Kv: &mvccpb.KeyValue{
-			Key:            combined[:keyLen],
-			CreateRevision: msg.Kv.CreateRevision,
-			ModRevision:    msg.Kv.ModRevision,
-			Version:        msg.Kv.Version,
-			Value:          combined[keyLen:],
-			Lease:          msg.Kv.Lease,
-		},
-	}
-
-	// Handle PrevKv properly - only include if requested and present
-	if prevKv && msg.PrevKv != nil {
-		eventCopy.PrevKv = msg.PrevKv
+	// Strip PrevKv if the watcher did not request it
+	if !prevKv {
+		msg.PrevKv = nil
 	}
 
 	// For delete events, ensure the value is nil but preserve the key and metadata
-	if eventCopy.Type == mvccpb.DELETE {
-		eventCopy.Kv.Value = nil
-		eventCopy.Kv.CreateRevision = 0
-		eventCopy.Kv.Version = 0
+	if msg.Type == mvccpb.DELETE {
+		msg.Kv.Value = nil
+		msg.Kv.CreateRevision = 0
+		msg.Kv.Version = 0
 	}
 
-	return &eventCopy
+	return msg
 }
 
 // unregisterWatchPattern removes the watch pattern registration from the store.
