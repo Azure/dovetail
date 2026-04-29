@@ -7,8 +7,10 @@
 BINARY_DIR := bin
 DOVETAIL_SRC := ./cmd/dovetail
 DOVETAIL_CTL_SRC := ./cmd/dovetail-ctl
+ETCDBENCH_SRC := ./cmd/etcdbench
 DOVETAIL_BIN := $(BINARY_DIR)/dovetail
 DOVETAIL_CTL_BIN := $(BINARY_DIR)/dovetail-ctl
+ETCDBENCH_BIN := $(BINARY_DIR)/etcdbench
 
 # Build flags
 CGO_ENABLED := 0
@@ -17,13 +19,13 @@ GO_BUILD := CGO_ENABLED=$(CGO_ENABLED) go build
 # Platforms for cross-compilation
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: all build dovetail dovetail-ctl clean test test-int test-etcd test-multi test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s
+.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-int test-etcd test-multi test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s
 
 # Default target
 all: build
 
 # Build both binaries for current platform
-build: dovetail dovetail-ctl
+build: dovetail dovetail-ctl etcdbench
 
 # Build dovetail binary
 dovetail:
@@ -34,6 +36,11 @@ dovetail:
 dovetail-ctl:
 	@mkdir -p $(BINARY_DIR)
 	$(GO_BUILD) -o $(DOVETAIL_CTL_BIN) $(DOVETAIL_CTL_SRC)
+
+# Build etcdbench binary
+etcdbench:
+	@mkdir -p $(BINARY_DIR)
+	$(GO_BUILD) -o $(ETCDBENCH_BIN) $(ETCDBENCH_SRC)
 
 # Cross-compile for all platforms
 cross-compile:

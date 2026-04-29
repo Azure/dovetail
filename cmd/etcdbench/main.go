@@ -1,0 +1,196 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+// etcdbench is a load testing tool that simulates the etcd operation patterns of a
+// large Kubernetes cluster under ClusterLoader2 (CL2) benchmark conditions.
+//
+// It exercises an etcd-compatible server (etcd or Dovetail) directly using the etcd
+// client v3 API, without requiring a Kubernetes API server, kubelets, or controllers.
+//
+// The workload pattern mirrors what a 5000-node K8s cluster generates:
+//   - Bulk key creation via Txn CAS (simulating object creation)
+//   - High-rate CAS updates (simulating controller reconciliation)
+//   - Many concurrent watch streams (simulating kubelets + controllers)
+//   - Range queries with prefix/limit (simulating LIST operations)
+//   - Lease grant + keepalive (simulating node heartbeats)
+//
+// Usage:
+//
+//	etcdbench --endpoints=localhost:2379
+//	etcdbench --endpoints=dovetail:2379 --keys=150000 --watches=10000 --qps=5000
+//	etcdbench --endpoints=host:2379 --cert=cert.pem --key=key.pem --cacert=ca.pem
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
+)
+
+func main() {
+	cfg := DefaultConfig()
+
+	// Connection flags
+	var endpoints string
+	flag.StringVar(&endpoints, "endpoints", "localhost:2379", "Comma-separated etcd endpoints")
+	flag.StringVar(&cfg.TLS.CertFile, "cert", "", "TLS client certificate file")
+	flag.StringVar(&cfg.TLS.KeyFile, "key", "", "TLS client key file")
+	flag.StringVar(&cfg.TLS.CAFile, "cacert", "", "TLS CA certificate file")
+	flag.BoolVar(&cfg.TLS.SkipVerify, "tls-skip-verify", false, "Skip TLS verification")
+
+	// Workload flags
+	var totalKeys int
+	flag.IntVar(&totalKeys, "keys", cfg.Namespaces*cfg.KeysPerNS, "Total number of keys to create")
+	flag.IntVar(&cfg.Namespaces, "namespaces", cfg.Namespaces, "Number of namespace prefixes")
+	flag.IntVar(&cfg.ValueSize, "value-size", cfg.ValueSize, "Value size in bytes")
+	flag.IntVar(&cfg.WatchCount, "watches", cfg.WatchCount, "Number of concurrent watch streams")
+	flag.IntVar(&cfg.Concurrency, "concurrency", cfg.Concurrency, "Number of concurrent worker goroutines")
+	flag.IntVar(&cfg.QPS, "qps", cfg.QPS, "Target operations per second for writes")
+	flag.IntVar(&cfg.LeaseCount, "leases", cfg.LeaseCount, "Number of leases (simulates node heartbeats)")
+	flag.IntVar(&cfg.LeaseTTL, "lease-ttl", cfg.LeaseTTL, "Lease TTL in seconds")
+	flag.IntVar(&cfg.ChurnRatio, "churn-ratio", cfg.ChurnRatio, "Update-to-create QPS ratio during steady state")
+	flag.IntVar(&cfg.RangeQPS, "range-qps", cfg.RangeQPS, "Range/list query rate")
+
+	// Duration flags
+	flag.DurationVar(&cfg.SteadyDuration, "duration", cfg.SteadyDuration, "Duration of steady-state phase")
+	flag.DurationVar(&cfg.WarmupDuration, "warmup", cfg.WarmupDuration, "Duration of warm-up phase")
+
+	// Clients
+	var numClients int
+	flag.IntVar(&numClients, "clients", 10, "Number of etcd client connections")
+
+	flag.Parse()
+
+	// Resolve endpoints
+	cfg.Endpoints = strings.Split(endpoints, ",")
+
+	// Compute KeysPerNS from total keys
+	if cfg.Namespaces > 0 {
+		cfg.KeysPerNS = totalKeys / cfg.Namespaces
+	}
+
+	// Create multiple client connections to distribute load
+	fmt.Printf("Connecting to %v...\n", cfg.Endpoints)
+	clients, err := createClients(cfg, numClients)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to create etcd clients: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() {
+		for _, c := range clients {
+			c.Close()
+		}
+	}()
+	fmt.Printf("Created %d write client connections\n", numClients)
+
+	// Create separate client pool for watches to avoid starving write operations.
+	// Watch streams are long-lived and can saturate gRPC connections.
+	watchClients, err := createClients(cfg, numClients)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to create watch clients: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() {
+		for _, c := range watchClients {
+			c.Close()
+		}
+	}()
+	fmt.Printf("Created %d watch client connections\n", numClients)
+
+	// Setup context with signal handling
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		fmt.Println("\nReceived interrupt, shutting down gracefully...")
+		cancel()
+	}()
+
+	// Run the benchmark
+	reporter := NewReporter()
+	runner := NewRunner(clients, watchClients, cfg, reporter)
+	if err := runner.Run(ctx); err != nil && err != context.Canceled {
+		fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func createClients(cfg Config, count int) ([]*clientv3.Client, error) {
+	tlsCfg, err := buildTLSConfig(cfg.TLS)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build TLS config: %w", err)
+	}
+
+	clients := make([]*clientv3.Client, 0, count)
+	for i := 0; i < count; i++ {
+		clientCfg := clientv3.Config{
+			Endpoints:   cfg.Endpoints,
+			DialTimeout: 10 * time.Second,
+			TLS:         tlsCfg,
+			DialOptions: []grpc.DialOption{
+				grpc.WithBlock(),
+			},
+		}
+
+		cli, err := clientv3.New(clientCfg)
+		if err != nil {
+			// Close already-created clients
+			for _, c := range clients {
+				c.Close()
+			}
+			return nil, fmt.Errorf("failed to create client %d: %w", i, err)
+		}
+		clients = append(clients, cli)
+	}
+
+	fmt.Printf("  Connected %d clients to %v\n", count, cfg.Endpoints)
+	return clients, nil
+}
+
+func buildTLSConfig(cfg TLSConfig) (*tls.Config, error) {
+	if cfg.CertFile == "" && cfg.KeyFile == "" && cfg.CAFile == "" {
+		if cfg.SkipVerify {
+			return &tls.Config{InsecureSkipVerify: true}, nil
+		}
+		return nil, nil // No TLS
+	}
+
+	tlsCfg := &tls.Config{
+		InsecureSkipVerify: cfg.SkipVerify,
+	}
+
+	if cfg.CertFile != "" && cfg.KeyFile != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load client cert/key: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+
+	if cfg.CAFile != "" {
+		caCert, err := os.ReadFile(cfg.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read CA file: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caCert) {
+			return nil, fmt.Errorf("failed to parse CA certificate")
+		}
+		tlsCfg.RootCAs = pool
+	}
+
+	return tlsCfg, nil
+}
