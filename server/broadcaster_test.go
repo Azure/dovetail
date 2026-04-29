@@ -4463,16 +4463,19 @@ func TestDefaultBroadcaster_NotifyKeys_TargetedWake(t *testing.T) {
 	b.watchID++
 	w1 := NewWatcherInfo(b.watchID, 0, []byte("/registry/pods/foo"), nil, false, false, nil)
 	b.watchers[b.watchID] = w1
+	b.watchersByPattern[w1.patternKey] = append(b.watchersByPattern[w1.patternKey], w1)
 
 	// Watcher 2: prefix /registry/pods/
 	b.watchID++
 	w2 := NewWatcherInfo(b.watchID, 0, []byte("/registry/pods/"), []byte("/registry/pods0"), false, false, nil)
 	b.watchers[b.watchID] = w2
+	b.watchersByPattern[w2.patternKey] = append(b.watchersByPattern[w2.patternKey], w2)
 
 	// Watcher 3: exact key /registry/leases/foo (should NOT be notified)
 	b.watchID++
 	w3 := NewWatcherInfo(b.watchID, 0, []byte("/registry/leases/foo"), nil, false, false, nil)
 	b.watchers[b.watchID] = w3
+	b.watchersByPattern[w3.patternKey] = append(b.watchersByPattern[w3.patternKey], w3)
 
 	b.mu.Unlock()
 
@@ -4531,11 +4534,13 @@ func TestDefaultBroadcaster_NotifyKeys_PrefixMatch(t *testing.T) {
 	b.watchID++
 	w1 := NewWatcherInfo(b.watchID, 0, []byte("/registry/pods/"), []byte("/registry/pods0"), false, false, nil)
 	b.watchers[b.watchID] = w1
+	b.watchersByPattern[w1.patternKey] = append(b.watchersByPattern[w1.patternKey], w1)
 
 	// Watcher 2: prefix /registry/leases/ (should NOT be notified)
 	b.watchID++
 	w2 := NewWatcherInfo(b.watchID, 0, []byte("/registry/leases/"), []byte("/registry/leases0"), false, false, nil)
 	b.watchers[b.watchID] = w2
+	b.watchersByPattern[w2.patternKey] = append(b.watchersByPattern[w2.patternKey], w2)
 
 	b.mu.Unlock()
 

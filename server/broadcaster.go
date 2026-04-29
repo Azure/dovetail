@@ -716,6 +716,11 @@ type DefaultBroadcaster struct {
 	// Protected by mu.
 	watchers map[int64]*WatcherInfo
 
+	// watchersByPattern indexes watchers by their patternKey for fast
+	// targeted notification. NotifyKeys iterates only matched patterns
+	// instead of scanning all watchers. Protected by mu.
+	watchersByPattern map[string][]*WatcherInfo
+
 	// store is the underlying storage backend being monitored for events.
 	store Storer
 
@@ -790,6 +795,7 @@ func NewBroadcaster(store Storer) Broadcaster {
 	b := &DefaultBroadcaster{
 		store:                           store,
 		watchers:                        make(map[int64]*WatcherInfo),
+		watchersByPattern:               make(map[string][]*WatcherInfo),
 		progressInterval:                progressNotificationInterval,
 		watcherEventBufSize:             watcherEventChannelBufferSize,
 		watcherPollDuration:             watcherPollInterval,
@@ -835,6 +841,7 @@ func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rang
 	}
 
 	b.watchers[b.watchID] = watcherInfo
+	b.watchersByPattern[watcherInfo.patternKey] = append(b.watchersByPattern[watcherInfo.patternKey], watcherInfo)
 
 	safeRev := b.store.SafeRevision()
 
@@ -1014,6 +1021,7 @@ func (b *DefaultBroadcaster) Unregister(id int64) {
 		wi, ok = b.watchers[id]
 		if ok {
 			delete(b.watchers, id)
+			b.removeFromPatternIndex(wi)
 		}
 	}()
 
@@ -1902,6 +1910,7 @@ func (b *DefaultBroadcaster) Close() {
 	for k := range b.watchers {
 		delete(b.watchers, k)
 	}
+	b.watchersByPattern = make(map[string][]*WatcherInfo)
 	b.mu.Unlock()
 
 	// Cancel broadcaster context (will stop all goroutines)
@@ -1974,12 +1983,31 @@ func (b *DefaultBroadcaster) NotifyKeys(matchedPatternKeys map[string]struct{}) 
 
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	for _, w := range b.watchers {
-		if _, matches := matchedPatternKeys[w.patternKey]; matches {
+	for key := range matchedPatternKeys {
+		for _, w := range b.watchersByPattern[key] {
 			select {
 			case w.notifyCh <- struct{}{}:
 			default:
 			}
+		}
+	}
+}
+
+// removeFromPatternIndex removes a watcher from the watchersByPattern index.
+// Must be called with b.mu held for writing.
+func (b *DefaultBroadcaster) removeFromPatternIndex(w *WatcherInfo) {
+	key := w.patternKey
+	watchers := b.watchersByPattern[key]
+	for i, candidate := range watchers {
+		if candidate == w {
+			// Swap-delete for O(1) removal
+			watchers[i] = watchers[len(watchers)-1]
+			watchers[len(watchers)-1] = nil // avoid memory leak
+			b.watchersByPattern[key] = watchers[:len(watchers)-1]
+			if len(b.watchersByPattern[key]) == 0 {
+				delete(b.watchersByPattern, key)
+			}
+			return
 		}
 	}
 }
