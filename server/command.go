@@ -1514,15 +1514,66 @@ var backendEventPool = sync.Pool{
 	},
 }
 
+// byteBufPools provides size-class bucketed pools for byte buffers used by
+// deserializeEvent. Bucket sizes: 1KB, 4KB, 16KB, 64KB, 256KB, 1MB.
+// Buffers larger than 1MB are not pooled.
+var byteBufPools [6]sync.Pool
+
+// byteBufSizes defines the size classes for the bucketed byte buffer pool.
+var byteBufSizes = [6]int{1024, 4096, 16384, 65536, 262144, 1048576}
+
+func init() {
+	for i := range byteBufPools {
+		size := byteBufSizes[i]
+		byteBufPools[i].New = func() interface{} {
+			buf := make([]byte, size)
+			return &buf
+		}
+	}
+}
+
+// getBuf returns a byte buffer of at least the requested size from the pool.
+// Returns nil if size exceeds the maximum pool bucket (1MB).
+func getBuf(size int) []byte {
+	for i, bucketSize := range byteBufSizes {
+		if size <= bucketSize {
+			bp := byteBufPools[i].Get().(*[]byte)
+			return (*bp)[:size]
+		}
+	}
+	// Too large to pool
+	return make([]byte, size)
+}
+
+// putBuf returns a byte buffer to the appropriate pool bucket.
+// Buffers larger than 1MB or nil buffers are ignored.
+func putBuf(buf []byte) {
+	if buf == nil {
+		return
+	}
+	c := cap(buf)
+	for i, bucketSize := range byteBufSizes {
+		if c == bucketSize {
+			buf = buf[:c]
+			byteBufPools[i].Put(&buf)
+			return
+		}
+	}
+	// Not from our pool (wrong size or too large) — let GC handle it
+}
+
 // returnBackendEvent returns a backend.Event to the pool for reuse.
 // The caller MUST NOT use the event after calling this function.
 func returnBackendEvent(e *backend.Event) {
 	if e == nil {
 		return
 	}
+	// Return pooled byte buffer if present
+	putBuf(e.PoolBuf)
 	// Clear references to allow Key/Value to be GC'd
 	e.Key = nil
 	e.Value = nil
+	e.PoolBuf = nil
 	backendEventPool.Put(e)
 }
 
@@ -1633,19 +1684,20 @@ func deserializeEvent(data []byte) *backend.Event {
 		return nil
 	}
 
-	// Allocate single buffer for both Key and Value to reduce allocations
+	// Use pooled buffer for both Key and Value to reduce GC pressure
 	totalLen := keyLen + valueLen
 	if totalLen > 0 {
-		combined := make([]byte, totalLen)
+		combined := getBuf(totalLen)
 		copy(combined[:keyLen], data[offset:offset+keyLen])
 		e.Key = combined[:keyLen]
 
 		if valueLen > 0 {
-			copy(combined[keyLen:], data[valueOffset+4:valueOffset+4+valueLen])
-			e.Value = combined[keyLen:]
+			copy(combined[keyLen:totalLen], data[valueOffset+4:valueOffset+4+valueLen])
+			e.Value = combined[keyLen:totalLen]
 		} else {
 			e.Value = nil
 		}
+		e.PoolBuf = combined[:totalLen]
 	} else {
 		e.Key = nil
 		e.Value = nil
@@ -1737,9 +1789,7 @@ func (cq *CommandQueue) prefetchKeysFromEvents(ctx context.Context, txn backend.
 	}
 
 	// Step 3: Convert backend.Event to PrefetchedData (using pool to reduce allocations)
-	// Note: We extract data from events first, then return events to pool.
-	// pd.Value references the same underlying byte slice as event.Value, which remains
-	// valid after returning the event struct to the pool (pool only clears the reference).
+	// We must copy event.Value because returnBackendEvent returns the pooled byte buffer.
 	prefetched := make(map[string]*PrefetchedData, len(events))
 	for keyStr, event := range events {
 		// Skip tombstones (deleted keys) but still return event to pool
@@ -1753,7 +1803,7 @@ func (cq *CommandQueue) prefetchKeysFromEvents(ctx context.Context, txn backend.
 		pd.ModRevision = event.ModRevision
 		pd.Lease = event.LeaseID
 		pd.EventID = event.EventID // Use EventID for PrevEventID
-		pd.Value = event.Value
+		pd.Value = append([]byte(nil), event.Value...)
 		prefetched[keyStr] = pd
 		// Return event to pool after extracting data
 		returnBackendEvent(event)

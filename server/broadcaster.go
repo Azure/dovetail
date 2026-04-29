@@ -1828,13 +1828,14 @@ func (b *DefaultBroadcaster) buildEventFromWatchIndexEntry(ctx context.Context, 
 		}
 		if prevEvent != nil {
 			event.PrevKv = &mvccpb.KeyValue{
-				Key:            prevEvent.Key,
-				Value:          prevEvent.Value,
+				Key:            append([]byte(nil), prevEvent.Key...),
+				Value:          append([]byte(nil), prevEvent.Value...),
 				CreateRevision: prevEvent.CreateRevision,
 				ModRevision:    prevEvent.ModRevision,
 				Version:        prevEvent.Version,
 				Lease:          prevEvent.LeaseID,
 			}
+			returnBackendEvent(prevEvent)
 		}
 	}
 

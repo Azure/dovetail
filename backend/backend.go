@@ -93,6 +93,12 @@ type Event struct {
 	PrevKvModRevision    int64
 	PrevKvVersion        int64
 	PrevKvLease          int64
+
+	// PoolBuf holds the pooled byte buffer backing Key and Value slices.
+	// When non-nil, this buffer must be returned to the byte buffer pool
+	// when the Event is no longer needed. Do not access Key or Value after
+	// the buffer is returned.
+	PoolBuf []byte
 }
 
 // LatestEntry represents an entry mapping a key to its latest event.
