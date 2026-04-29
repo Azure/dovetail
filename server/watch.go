@@ -551,9 +551,8 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 	defer s.unregisterWatchPattern(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
 
 	var (
-		batch      []*mvccpb.Event
-		maxRev     int64
-		keyLastRev = make(map[string]int64) // per-key highest modRevision delivered
+		batch  []*mvccpb.Event
+		maxRev int64
 	)
 	flushInterval := watchFlushTickerInterval
 	if s.opts.WatchFlushInterval > 0 {
@@ -648,7 +647,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 			}
 
 			// Process the first event
-			if evt := s.processWatchEvent(ctx, &msg, watchID, watcherInfo, t.CreateRequest.PrevKv, keyLastRev, &maxRev); evt != nil {
+			if evt := s.processWatchEvent(ctx, &msg, watchID, watcherInfo, t.CreateRequest.PrevKv, &maxRev); evt != nil {
 				batch = append(batch, evt)
 			}
 
@@ -700,7 +699,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 						break drainLoop
 					}
 
-					if evt := s.processWatchEvent(ctx, &nextMsg, watchID, watcherInfo, t.CreateRequest.PrevKv, keyLastRev, &maxRev); evt != nil {
+					if evt := s.processWatchEvent(ctx, &nextMsg, watchID, watcherInfo, t.CreateRequest.PrevKv, &maxRev); evt != nil {
 						batch = append(batch, evt)
 					}
 				default:
@@ -785,15 +784,14 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 //
 // Side effects:
 //   - Calls watcherInfo.IncrEventsDropped() for filtered events
-//   - Updates maxRev and keyLastRev tracking state
-//   - Logs warnings for out-of-order or per-key regression events
+//   - Updates maxRev tracking state
+//   - Logs warnings for out-of-order events
 func (s *Server) processWatchEvent(
 	ctx context.Context,
 	msg *mvccpb.Event,
 	watchID int64,
 	watcherInfo *WatcherInfo,
 	prevKv bool,
-	keyLastRev map[string]int64,
 	maxRev *int64,
 ) *mvccpb.Event {
 	if !s.eventMatchesWatcher(msg, watcherInfo) {
@@ -818,39 +816,10 @@ func (s *Server) processWatchEvent(
 		)
 	}
 
-	// Detect per-key duplicate, regression, or anomalous event sequence.
-	keyStr := string(msg.Kv.Key)
-	if prev, seen := keyLastRev[keyStr]; seen {
-		if msg.Kv.ModRevision == prev {
-			// Exact duplicate: same key, same revision delivered twice.
-			logger.WarnContext(ctx, "watch stream: per-key exact duplicate detected",
-				"watchID", watchID,
-				"key", keyStr,
-				"modRev", msg.Kv.ModRevision,
-				"eventType", msg.Type,
-				"startRev", watcherInfo.StartRevision(),
-				"lastDeliveredRev", watcherInfo.LastDeliveredRevision(),
-			)
-		} else if msg.Kv.ModRevision < prev {
-			// True regression: event is older than what was already delivered.
-			logger.WarnContext(ctx, "watch stream: per-key revision regression detected",
-				"watchID", watchID,
-				"key", keyStr,
-				"modRev", msg.Kv.ModRevision,
-				"prevModRevForKey", prev,
-				"eventType", msg.Type,
-				"maxDeliveredRev", *maxRev,
-				"startRev", watcherInfo.StartRevision(),
-				"lastDeliveredRev", watcherInfo.LastDeliveredRevision(),
-			)
-		}
-	}
-
 	// Update tracking variables.
 	if msg.Kv.ModRevision > *maxRev {
 		*maxRev = msg.Kv.ModRevision
 	}
-	keyLastRev[keyStr] = msg.Kv.ModRevision
 
 	if logger.IsDebug() {
 		logger.DebugContext(ctx, "Received event", "watchID", watchID, "key", string(msg.Kv.Key), "modRev", msg.Kv.ModRevision, "type", msg.Type, "maxRev", *maxRev)
