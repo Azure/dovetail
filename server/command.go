@@ -968,9 +968,6 @@ func (e *Executor) executeBatch() {
 			e.queue.metrics.batchesExecuted.Add(1)
 			e.queue.metrics.commandsProcessed.Add(batchSize)
 
-			// Release semaphore slot to allow next batch to proceed
-			<-e.inFlightSem
-
 			// Remove keys owned by this batch from activeKeys and signal completion
 			e.activeKeysMu.Lock()
 			for key := range thisBatch.keys {
@@ -996,7 +993,17 @@ func (e *Executor) executeBatch() {
 			batchCommandsPool.Put(batchToExecute.commandsPtr)
 		}()
 
-		e.queue.executeBatchGroup(batchToExecute)
+		postCommit := e.queue.executeBatchGroup(batchToExecute)
+
+		// Release semaphore BEFORE post-commit work (NotifyKeys, cacheEventEntries).
+		// These operations don't need the in-flight slot and would otherwise block
+		// new batches from starting (~1.5s for NotifyKeys + 330ms for cache writes).
+		<-e.inFlightSem
+
+		// Execute post-commit work outside the semaphore
+		if postCommit != nil {
+			postCommit()
+		}
 	}()
 }
 
@@ -1135,7 +1142,7 @@ func (cq *CommandQueue) cacheEventEntries(store *Store, txn *Transaction, prefet
 }
 
 // executeBatchGroup executes a group of non-conflicting commands in a single backend transaction
-func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
+func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 	// Use cq.ctx as parent so shutdown cancellation propagates to all operations.
 	// The timeout prevents infinite retries under sustained contention.
 	ctx, cancel := context.WithTimeout(cq.ctx, cq.batchTimeout)
@@ -1144,7 +1151,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 	// Check for shutdown (context may already be cancelled)
 	if ctx.Err() != nil {
 		broadcastError(batch, errors.New("command queue closed"))
-		return
+		return nil
 	}
 
 	store := cq.server.store.(*Store)
@@ -1203,7 +1210,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 		txn, err = store.BeginWithRevision(ctx, 0) // revision 0 = placeholder, will be set per-command
 		if err != nil {
 			broadcastError(batch, err)
-			return // defer marks allocated revisions complete
+			return nil // defer marks allocated revisions complete
 		}
 
 		// Prime the transaction cache with a batch get of all keys
@@ -1216,7 +1223,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 				// Rollback and send error to all commands in batch
 				txn.Rollback(ctx)
 				broadcastError(batch, err)
-				return // defer marks allocated revisions complete
+				return nil // defer marks allocated revisions complete
 			}
 			prefetchDone = true
 		}
@@ -1257,7 +1264,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 			// Rollback and send error to all commands in batch
 			txn.Rollback(ctx)
 			broadcastError(batch, executeErr)
-			return // defer marks allocated revisions complete
+			return nil // defer marks allocated revisions complete
 		}
 
 		// Commit the transaction (which commits the backend transaction)
@@ -1275,7 +1282,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 			// Rollback for non-retriable errors.
 			txn.Rollback(ctx)
 			broadcastError(batch, err)
-			return // defer marks allocated revisions complete
+			return nil // defer marks allocated revisions complete
 		}
 
 		// Commit succeeded - exit retry loop
@@ -1286,7 +1293,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 	// Check if we exhausted all retries without success
 	if !commitSucceeded {
 		broadcastError(batch, rpctypes.ErrTooManyRequests)
-		return // defer marks allocated revisions complete
+		return nil // defer marks allocated revisions complete
 	}
 
 	// --- Success path ---
@@ -1328,21 +1335,11 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 			"error", err)
 	}
 
-	// Targeted notification: wake only watchers whose patterns match the
-	// written keys. This replaces the broadcast Notify() for local writes,
-	// eliminating the thundering-herd where every write woke every watcher.
-	if len(matchedPatterns) > 0 {
-		cq.server.broadcaster.NotifyKeys(matchedPatterns)
-	}
-
 	// Send results to each command
 	broadcastResults(batch, results)
 
 	// Return results slice to pool now that we're done with it
 	releaseCommandResults(resultsWrapper)
-
-	// After successful commit, collect event_id cache entries and write to cache
-	cq.cacheEventEntries(store, txn, prefetchCacheWrites)
 
 	// Determine max revision for logging
 	var maxRevision int64
@@ -1356,7 +1353,16 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
 			"maxRevision", maxRevision,
 			"allocatedRevisions", len(allocatedRevisions))
 	}
-	// Function ends, defer runs: cleanup only (revisions already completed)
+
+	// Return post-commit work to be executed after the in-flight semaphore is released.
+	// NotifyKeys wakes watchers (~1.5s with 10K watchers) and cacheEventEntries writes
+	// to the event cache (~330ms). Neither needs the in-flight slot.
+	return func() {
+		if len(matchedPatterns) > 0 {
+			cq.server.broadcaster.NotifyKeys(matchedPatterns)
+		}
+		cq.cacheEventEntries(store, txn, prefetchCacheWrites)
+	}
 }
 
 // PrefetchedData holds pre-computed data for a key to avoid GetLatest() calls during execution
