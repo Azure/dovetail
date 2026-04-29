@@ -1,0 +1,137 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package main
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// OpType identifies the type of etcd operation being measured.
+type OpType string
+
+const (
+	OpPut    OpType = "put"
+	OpTxn    OpType = "txn"
+	OpRange  OpType = "range"
+	OpWatch  OpType = "watch_delivery"
+	OpDelete OpType = "delete"
+	OpLease  OpType = "lease"
+)
+
+// Reporter collects latency samples and error counts per operation type.
+type Reporter struct {
+	mu       sync.Mutex
+	samples  map[OpType][]time.Duration
+	errors   map[OpType]*atomic.Int64
+	counters map[OpType]*atomic.Int64
+}
+
+// NewReporter creates a new Reporter instance.
+func NewReporter() *Reporter {
+	return &Reporter{
+		samples:  make(map[OpType][]time.Duration),
+		errors:   make(map[OpType]*atomic.Int64),
+		counters: make(map[OpType]*atomic.Int64),
+	}
+}
+
+// Record adds a latency sample for the given operation type.
+func (r *Reporter) Record(op OpType, d time.Duration) {
+	r.counter(op).Add(1)
+	r.mu.Lock()
+	r.samples[op] = append(r.samples[op], d)
+	r.mu.Unlock()
+}
+
+// RecordError increments the error counter for the given operation type.
+func (r *Reporter) RecordError(op OpType) {
+	r.errorCounter(op).Add(1)
+}
+
+// Count returns the total number of successful operations for the given type.
+func (r *Reporter) Count(op OpType) int64 {
+	return r.counter(op).Load()
+}
+
+// ErrorCount returns the total number of errors for the given type.
+func (r *Reporter) ErrorCount(op OpType) int64 {
+	return r.errorCounter(op).Load()
+}
+
+func (r *Reporter) counter(op OpType) *atomic.Int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.counters[op] == nil {
+		r.counters[op] = &atomic.Int64{}
+	}
+	return r.counters[op]
+}
+
+func (r *Reporter) errorCounter(op OpType) *atomic.Int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.errors[op] == nil {
+		r.errors[op] = &atomic.Int64{}
+	}
+	return r.errors[op]
+}
+
+// Report prints a summary of all collected metrics.
+func (r *Reporter) Report(elapsed time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	fmt.Println("\n==================== BENCHMARK RESULTS ====================")
+	fmt.Printf("Total duration: %s\n\n", elapsed.Round(time.Second))
+
+	ops := make([]OpType, 0, len(r.samples))
+	for op := range r.samples {
+		ops = append(ops, op)
+	}
+	sort.Slice(ops, func(i, j int) bool { return ops[i] < ops[j] })
+
+	for _, op := range ops {
+		samples := r.samples[op]
+		if len(samples) == 0 {
+			continue
+		}
+		sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+
+		count := int64(len(samples))
+		errCount := int64(0)
+		if c, ok := r.errors[op]; ok {
+			errCount = c.Load()
+		}
+		throughput := float64(count) / elapsed.Seconds()
+
+		fmt.Printf("--- %s ---\n", op)
+		fmt.Printf("  count:      %d (errors: %d)\n", count, errCount)
+		fmt.Printf("  throughput: %.1f ops/s\n", throughput)
+		fmt.Printf("  p50:        %s\n", percentile(samples, 50))
+		fmt.Printf("  p95:        %s\n", percentile(samples, 95))
+		fmt.Printf("  p99:        %s\n", percentile(samples, 99))
+		fmt.Printf("  max:        %s\n", samples[len(samples)-1])
+		fmt.Println()
+	}
+	fmt.Println("============================================================")
+}
+
+func percentile(sorted []time.Duration, p float64) time.Duration {
+	if len(sorted) == 0 {
+		return 0
+	}
+	idx := int(math.Ceil(p/100*float64(len(sorted)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
+	return sorted[idx]
+}
