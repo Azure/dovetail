@@ -111,13 +111,13 @@ func (c *EventCache) GetEventsByIDs(ctx context.Context, fetcher EventFetcher, e
 	missingIDsPtr := acquireInt64Slice(len(eventIDs))
 	defer releaseInt64Slice(missingIDsPtr)
 
-	// Step 1: Check cache for each event_id using int64 key directly
-	for _, eventID := range eventIDs {
-		if c.store != nil {
-			if cached, found := c.store.GetFromCache(eventID); found {
-				event := deserializeEvent(cached)
+	// Step 1: Batch check cache for all event IDs using sorted iterator scan
+	if c.store != nil {
+		cachedValues, found := c.store.BatchGetFromCache(eventIDs)
+		for i, eventID := range eventIDs {
+			if found[i] {
+				event := deserializeEvent(cachedValues[i])
 				if event != nil {
-					// VALIDATION: Log cache hits
 					logger.Debug("cache hit",
 						"event_id", eventID,
 						"cached_key", string(event.Key),
@@ -126,9 +126,11 @@ func (c *EventCache) GetEventsByIDs(ctx context.Context, fetcher EventFetcher, e
 					continue
 				}
 			}
+			// Cache miss
+			*missingIDsPtr = append(*missingIDsPtr, eventID)
 		}
-		// Cache miss
-		*missingIDsPtr = append(*missingIDsPtr, eventID)
+	} else {
+		*missingIDsPtr = append(*missingIDsPtr, eventIDs...)
 	}
 
 	// Step 2: Batch fetch missing from kv_events
