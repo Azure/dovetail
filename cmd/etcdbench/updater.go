@@ -188,20 +188,3 @@ func (u *Updater) RunMultiKeyTxn(ctx context.Context, keys []string, duration ti
 
 	wg.Wait()
 }
-
-// prefixes returns the key prefixes used during the benchmark for targeting updates.
-func prefixes() []string {
-	return []string{
-		"/registry/pods",
-		"/registry/deployments",
-		"/registry/replicasets",
-		"/registry/events",
-		"/registry/services",
-		"/registry/endpointslices",
-	}
-}
-
-// keyForIndex generates a key for the given prefix/namespace/index pattern.
-func keyForIndex(prefix string, ns int, idx int) string {
-	return fmt.Sprintf("/registry/%s/ns-%d/obj-%d", prefix, ns, idx)
-}

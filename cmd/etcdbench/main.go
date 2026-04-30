@@ -34,7 +34,6 @@ import (
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"google.golang.org/grpc"
 )
 
 func main() {
@@ -140,9 +139,6 @@ func createClients(cfg Config, count int) ([]*clientv3.Client, error) {
 			Endpoints:   cfg.Endpoints,
 			DialTimeout: 10 * time.Second,
 			TLS:         tlsCfg,
-			DialOptions: []grpc.DialOption{
-				grpc.WithBlock(),
-			},
 		}
 
 		cli, err := clientv3.New(clientCfg)
