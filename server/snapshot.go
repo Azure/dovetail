@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"time"
 
 	"github.com/Azure/dovetail/backend"
 
@@ -46,12 +45,6 @@ func (a *TxnSnapshotAdapter) BatchGetLatestEvents(ctx context.Context, keys [][]
 // GetEventAtRevision is not supported for transaction-based snapshots.
 // This method requires snapshot-level access and is not available through transactions.
 func (a *TxnSnapshotAdapter) GetEventAtRevision(ctx context.Context, key []byte, revision int64) (*backend.Event, error) {
-	return nil, nil
-}
-
-// GetEventsByRevisionRange is not supported for transaction-based snapshots.
-// This method requires snapshot-level access and is not available through transactions.
-func (a *TxnSnapshotAdapter) GetEventsByRevisionRange(ctx context.Context, minRevision, maxRevision int64) ([]*backend.Event, error) {
 	return nil, nil
 }
 
@@ -141,32 +134,6 @@ func (a *TxnSnapshotAdapter) GetKeysForLeases(ctx context.Context, leaseIDs []in
 // Watch index scanning requires snapshot-level access.
 func (a *TxnSnapshotAdapter) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (backend.WatchIndexIterator, error) {
 	return nil, errors.New("ScanWatchIndex not supported on TxnSnapshotAdapter")
-}
-
-// ScanWatchIndexAll is not supported for transaction-based snapshots.
-// Watch index scanning requires snapshot-level access.
-func (a *TxnSnapshotAdapter) ScanWatchIndexAll(ctx context.Context, minRevision, maxRevision int64) (backend.WatchIndexIterator, error) {
-	return nil, errors.New("ScanWatchIndexAll not supported on TxnSnapshotAdapter")
-}
-
-// ListWatchPatterns is not supported for transaction-based snapshots.
-func (a *TxnSnapshotAdapter) ListWatchPatterns(ctx context.Context) ([]*backend.WatchPatternRegistration, error) {
-	return nil, errors.New("ListWatchPatterns not supported on TxnSnapshotAdapter")
-}
-
-// CleanupStaleWatchPatterns is not supported for transaction-based snapshots.
-func (a *TxnSnapshotAdapter) CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error) {
-	return 0, errors.New("CleanupStaleWatchPatterns not supported on TxnSnapshotAdapter")
-}
-
-// GetWatchRegistryVersion is not supported for transaction-based snapshots.
-func (a *TxnSnapshotAdapter) GetWatchRegistryVersion(ctx context.Context) (int64, error) {
-	return 0, errors.New("GetWatchRegistryVersion not supported on TxnSnapshotAdapter")
-}
-
-// ListWatchRegistryAcks is not supported for transaction-based snapshots.
-func (a *TxnSnapshotAdapter) ListWatchRegistryAcks(ctx context.Context) ([]backend.WatchRegistryAck, error) {
-	return nil, errors.New("ListWatchRegistryAcks not supported on TxnSnapshotAdapter")
 }
 
 // GetCompactedRevision delegates to the underlying transaction.

@@ -325,7 +325,6 @@ func TestWatchRegistryConcurrentRegisterUnregister(t *testing.T) {
 			defer wg.Done()
 			for j := 0; j < numOperations; j++ {
 				key := []byte{byte(j % 256)}
-				registry.HasMatches(key)
 				registry.Match("default", key)
 			}
 		}()
