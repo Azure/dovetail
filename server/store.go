@@ -20,10 +20,6 @@ import (
 )
 
 const (
-	// watchIndexChannelBufferSize is the capacity of the async watch index write channel.
-	// Large buffer decouples commit-path latency from watch index persistence.
-	watchIndexChannelBufferSize = 10000
-
 	// nextRevisionTimeout is the context timeout when allocating the next revision
 	// from the RevisionSequencer during Store.NextRevision.
 	nextRevisionTimeout = 30 * time.Second
@@ -45,18 +41,6 @@ const (
 	// queuedEntriesPreAllocCapacity is the initial slice capacity for queuedEntries
 	// in a Transaction. Pre-allocated for a typical batch size.
 	queuedEntriesPreAllocCapacity = 64
-
-	// watchIndexBatchBufferCapacity is the initial capacity and flush threshold
-	// for the watch index background worker's write batch.
-	watchIndexBatchBufferCapacity = 1000
-
-	// watchIndexFlushTickerInterval is how often the watch index worker flushes
-	// accumulated entries, even if the batch hasn't reached capacity.
-	watchIndexFlushTickerInterval = 5 * time.Millisecond
-
-	// watchIndexFallbackTimeout is the context timeout when writing watch index
-	// entries synchronously because the async channel is full.
-	watchIndexFallbackTimeout = 5 * time.Second
 )
 
 // Storer defines the contract for store implementations
@@ -145,11 +129,6 @@ type Store struct {
 	// CacheManager for disk-backed caching with in-memory layer
 	cacheManager *CacheManager
 
-	// Async watch index write channel
-	// Watch index writes are queued here and processed by a background worker
-	// to remove write latency from the commit critical path
-	watchIndexCh chan []WatchIndexWrite
-
 	// ReadBatcher for batching range queries
 	readBatcher *ReadBatcher
 
@@ -207,12 +186,6 @@ type Store struct {
 	sequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (0 = use package default)
 }
 
-// WatchIndexWrite represents a watch index entry to be written asynchronously.
-// This uses the typed backend.WatchIndexEntry struct for the new relational table.
-type WatchIndexWrite struct {
-	Entry *backend.WatchIndexEntry
-}
-
 // NewStore creates a new Store with a provided index implementation.
 // This allows using either MemoryIndex or DiskIndex based on configuration.
 func NewStore(be backend.Backend, namespace string, cacheDir string, cacheMemorySize, cacheSegmentSize int64) Storer {
@@ -231,7 +204,6 @@ func NewStore(be backend.Backend, namespace string, cacheDir string, cacheMemory
 		instanceID:      instanceID,
 		sequenceManager: sequenceManager,
 		cacheManager:    NewCacheManager(cacheDir, cacheMemorySize, cacheSegmentSize, 0, 0), // cache params set later via Store config
-		watchIndexCh:    make(chan []WatchIndexWrite, watchIndexChannelBufferSize),          // Large buffer for async watch writes
 	}
 
 	// Create watch registry with cluster coordination
@@ -426,10 +398,6 @@ func (s *Store) Open(ctx context.Context) error {
 		}
 	}
 
-	// Start async watch index worker
-	s.wg.Add(1)
-	go s.watchIndexWorker(ctx)
-
 	// Start watermark→maxCommittedRevision sync worker for multi-instance support.
 	// On followers, maxCommittedRevision only updates from local transaction commits,
 	// but the watermark (visibleRevision) advances via pg_notify from the leader.
@@ -478,9 +446,6 @@ func (s *Store) Close() error {
 
 	// Cancel context to signal all workers to shutdown
 	s.cancelFn()
-
-	// Close the watch index channel to signal the watch index worker to finish
-	close(s.watchIndexCh)
 
 	// Close the read batcher if initialized
 	if s.readBatcher != nil {
@@ -925,103 +890,6 @@ func (s *Store) GetEventAtRevisionStateless(ctx context.Context, key []byte, rev
 		return nil, nil
 	}
 	return directBackend.GetEventAtRevisionDirect(ctx, key, revision)
-}
-
-// watchIndexWorker processes watch index writes in the background.
-// This removes watch index write latency from the commit critical path.
-func (s *Store) watchIndexWorker(ctx context.Context) {
-	defer s.wg.Done()
-
-	// Batch buffer for accumulating writes
-	batch := make([]WatchIndexWrite, 0, watchIndexBatchBufferCapacity)
-	ticker := time.NewTicker(watchIndexFlushTickerInterval)
-	defer ticker.Stop()
-
-	flushBatch := func() {
-		if len(batch) == 0 {
-			return
-		}
-
-		// Create a transaction and write all watch index entries
-		txn, err := s.backend.Begin(ctx)
-		if err != nil {
-			logger.Warn("Failed to begin transaction for watch index batch",
-				"error", err, "count", len(batch))
-			batch = batch[:0]
-			return
-		}
-
-		for _, entry := range batch {
-			if err := txn.InsertWatchIndex(ctx, entry.Entry); err != nil {
-				logger.Warn("Failed to insert watch index entry",
-					"error", err)
-			}
-		}
-
-		if err := txn.Commit(ctx); err != nil {
-			logger.Warn("Failed to commit watch index batch",
-				"error", err, "count", len(batch))
-		}
-
-		batch = batch[:0]
-	}
-
-	for {
-		select {
-		case entries, ok := <-s.watchIndexCh:
-			if !ok {
-				// Channel closed, flush remaining and exit
-				flushBatch()
-				return
-			}
-			batch = append(batch, entries...)
-			// Flush if batch is large enough
-			if len(batch) >= watchIndexBatchBufferCapacity {
-				flushBatch()
-			}
-		case <-ticker.C:
-			// Periodic flush to avoid unbounded latency
-			flushBatch()
-		case <-ctx.Done():
-			// Context cancelled, flush and exit
-			flushBatch()
-			return
-		}
-	}
-}
-
-// QueueWatchIndexWrites queues watch index writes to be processed asynchronously
-func (s *Store) QueueWatchIndexWrites(writes []WatchIndexWrite) {
-	if len(writes) == 0 {
-		return
-	}
-
-	select {
-	case s.watchIndexCh <- writes:
-		// Successfully queued
-	default:
-		// Channel full, write synchronously as fallback
-		logger.Warn("Watch index channel full, writing synchronously",
-			"count", len(writes))
-		ctx, cancel := context.WithTimeout(context.Background(), watchIndexFallbackTimeout)
-		defer cancel()
-		txn, err := s.backend.Begin(ctx)
-		if err != nil {
-			logger.Warn("Failed to begin fallback transaction for watch indexes",
-				"error", err)
-			return
-		}
-		for _, entry := range writes {
-			if err := txn.InsertWatchIndex(ctx, entry.Entry); err != nil {
-				logger.Warn("Failed to insert watch index entry in fallback",
-					"error", err)
-			}
-		}
-		if err := txn.Commit(ctx); err != nil {
-			logger.Warn("Failed to commit fallback watch index batch",
-				"error", err)
-		}
-	}
 }
 
 // SubscribeWatermark creates a channel that receives watermark (safe revision) updates.

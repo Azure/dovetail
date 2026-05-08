@@ -26,10 +26,10 @@ var (
 		},
 	}
 
-	// watchIndexWritesPool holds []WatchIndexWrite slices for watch index operations
+	// watchIndexWritesPool holds []*backend.WatchIndexEntry slices for watch index operations
 	watchIndexWritesPool = sync.Pool{
 		New: func() interface{} {
-			s := make([]WatchIndexWrite, 0, 192) // 64 * 3 typical multiplier
+			s := make([]*backend.WatchIndexEntry, 0, 192) // 64 * 3 typical multiplier
 			return &s
 		},
 	}
@@ -207,16 +207,16 @@ func (t *Transaction) parseWatchPattern(seqKey []byte) (WatchPatternType, []byte
 	return patternType, patternData, nil
 }
 
-// collectWatchIndexWrites generates watch index writes for the kv_watch_index table.
+// collectWatchIndexWrites generates watch index entries for the kv_watch_index table.
 // This returns WatchIndexEntry structs that will be written to the relational table.
-func (t *Transaction) collectWatchIndexWrites(key []byte, entry *RevisionEntry) []WatchIndexWrite {
+func (t *Transaction) collectWatchIndexWrites(key []byte, entry *RevisionEntry) []*backend.WatchIndexEntry {
 	// Match watch patterns for this key
 	matches := t.watchRegistry.Match(t.namespace, key)
 	if len(matches) == 0 {
 		return nil
 	}
 
-	writes := make([]WatchIndexWrite, 0, len(matches))
+	writes := make([]*backend.WatchIndexEntry, 0, len(matches))
 
 	// Generate watch index entries for each matching pattern
 	for _, match := range matches {
@@ -279,10 +279,7 @@ func (t *Transaction) collectWatchIndexWrites(key []byte, entry *RevisionEntry) 
 			PrevEventID:    entry.PrevEventID,
 		}
 
-		// Collect watch index write
-		writes = append(writes, WatchIndexWrite{
-			Entry: indexEntry,
-		})
+		writes = append(writes, indexEntry)
 
 		if logger.IsDebug() {
 			logger.Debug("Queueing watch index write",
@@ -336,11 +333,11 @@ func (t *Transaction) Commit(ctx context.Context) error {
 // Returns the request and a slice of event data for cache writes.
 func (t *Transaction) buildCommitRequest() (*backend.CommitBatchRequest, []*backend.Event) {
 	// Get watch index writes from pool
-	watchIndexWritesPtr := watchIndexWritesPool.Get().(*[]WatchIndexWrite)
+	watchIndexWritesPtr := watchIndexWritesPool.Get().(*[]*backend.WatchIndexEntry)
 	watchIndexWrites := (*watchIndexWritesPtr)[:0]
 	defer func() {
 		for i := range watchIndexWrites {
-			watchIndexWrites[i] = WatchIndexWrite{}
+			watchIndexWrites[i] = nil
 		}
 		*watchIndexWritesPtr = watchIndexWrites[:0]
 		watchIndexWritesPool.Put(watchIndexWritesPtr)
@@ -397,12 +394,6 @@ func (t *Transaction) buildCommitRequest() (*backend.CommitBatchRequest, []*back
 		}
 	}
 
-	// Convert watch index writes to backend format
-	watchIndexes := make([]*backend.WatchIndexEntry, 0, len(watchIndexWrites))
-	for _, w := range watchIndexWrites {
-		watchIndexes = append(watchIndexes, w.Entry)
-	}
-
 	// Convert lease grants
 	leaseGrants := make([]backend.LeaseGrant, 0, len(t.pendingLeaseGrants))
 	for _, g := range t.pendingLeaseGrants {
@@ -414,7 +405,7 @@ func (t *Transaction) buildCommitRequest() (*backend.CommitBatchRequest, []*back
 
 	return &backend.CommitBatchRequest{
 		Events:          events,
-		WatchIndexes:    watchIndexes,
+		WatchIndexes:    append([]*backend.WatchIndexEntry(nil), watchIndexWrites...),
 		LeaseGrants:     leaseGrants,
 		LeaseKeepalives: t.pendingLeaseKeepalives,
 		LeaseDeletes:    t.pendingLeaseDeletes,
