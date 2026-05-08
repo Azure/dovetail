@@ -398,10 +398,6 @@ type Txn interface {
 	// Watch Index Operations
 	// ============================================================
 
-	// InsertWatchIndex inserts a watch index entry for event delivery.
-	// The sequence number is automatically allocated from kv_watch_sequences.
-	InsertWatchIndex(ctx context.Context, entry *WatchIndexEntry) error
-
 	// GetNextWatchSequence returns the next sequence number for a pattern
 	// and atomically increments it. Used to ensure strict ordering of events
 	// within each watch pattern.

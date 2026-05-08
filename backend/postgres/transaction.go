@@ -490,22 +490,6 @@ func (t *Transaction) ForEachDeleteCandidate(ctx context.Context, startKey, endK
 	return count, nil
 }
 
-// InsertWatchIndex inserts a watch index entry for event delivery.
-func (t *Transaction) InsertWatchIndex(ctx context.Context, entry *backend.WatchIndexEntry) error {
-	_, err := t.tx.Exec(ctx, `
-		INSERT INTO kv_watch_index
-			(pattern_type, pattern_key, revision, sequence, event_key, event_type,
-			 event_value, create_revision, mod_revision, version, lease_id, event_id, prev_event_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-	`, entry.PatternType, entry.PatternKey, entry.Revision, entry.Sequence,
-		entry.EventKey, entry.EventType, entry.EventValue, entry.CreateRevision,
-		entry.ModRevision, entry.Version, entry.LeaseID, entry.EventID, entry.PrevEventID)
-	if err != nil {
-		return fmt.Errorf("failed to insert watch index entry: %w", err)
-	}
-	return nil
-}
-
 // GetNextWatchSequence returns the next sequence number for a pattern and atomically increments it.
 func (t *Transaction) GetNextWatchSequence(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte) (int64, error) {
 	var seq int64
@@ -739,16 +723,8 @@ func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchR
 		}
 	}
 
-	// Add watch index writes
-	for _, w := range req.WatchIndexes {
-		batch.Queue(`
-			INSERT INTO kv_watch_index
-				(pattern_type, pattern_key, revision, sequence, event_key, event_type,
-				 event_value, create_revision, mod_revision, version, lease_id, event_id, prev_event_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-		`, w.PatternType, w.PatternKey, w.Revision, w.Sequence, w.EventKey, w.EventType,
-			w.EventValue, w.CreateRevision, w.ModRevision, w.Version, w.LeaseID, w.EventID, w.PrevEventID)
-	}
+	// Add watch index writes (bulk unnest)
+	queueWatchIndexUnnest(batch, req.WatchIndexes)
 
 	// Add lease grants — use PostgreSQL now() for clock consistency with
 	// keepalive (also uses now()) and expiry detection (expires_at <= now()).
@@ -807,11 +783,11 @@ func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchR
 		}
 	}
 
-	// Process watch index write results
-	for range req.WatchIndexes {
+	// Process watch index bulk insert result
+	if len(req.WatchIndexes) > 0 {
 		if _, err := results.Exec(); err != nil {
 			results.Close()
-			return nil, fmt.Errorf("watch index write failed: %w", err)
+			return nil, fmt.Errorf("watch index bulk write failed: %w", err)
 		}
 	}
 
