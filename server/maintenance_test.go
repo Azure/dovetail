@@ -8,7 +8,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"testing"
-	"time"
 
 	"github.com/Azure/dovetail/backend"
 
@@ -145,10 +144,6 @@ func (m *mockSnapshotExporter) GetEventAtRevision(ctx context.Context, key []byt
 	return nil, nil
 }
 
-func (m *mockSnapshotExporter) GetEventsByRevisionRange(ctx context.Context, minRevision, maxRevision int64) ([]*backend.Event, error) {
-	return nil, nil
-}
-
 func (m *mockSnapshotExporter) GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error) {
 	return 0, false, nil
 }
@@ -190,26 +185,6 @@ func (m *mockSnapshotExporter) GetKeysForLeases(ctx context.Context, leaseIDs []
 }
 
 func (m *mockSnapshotExporter) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (backend.WatchIndexIterator, error) {
-	return nil, nil
-}
-
-func (m *mockSnapshotExporter) ScanWatchIndexAll(ctx context.Context, minRevision, maxRevision int64) (backend.WatchIndexIterator, error) {
-	return nil, nil
-}
-
-func (m *mockSnapshotExporter) ListWatchPatterns(ctx context.Context) ([]*backend.WatchPatternRegistration, error) {
-	return nil, nil
-}
-
-func (m *mockSnapshotExporter) CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error) {
-	return 0, nil
-}
-
-func (m *mockSnapshotExporter) GetWatchRegistryVersion(ctx context.Context) (int64, error) {
-	return 0, nil
-}
-
-func (m *mockSnapshotExporter) ListWatchRegistryAcks(ctx context.Context) ([]backend.WatchRegistryAck, error) {
 	return nil, nil
 }
 

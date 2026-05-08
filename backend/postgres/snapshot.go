@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
@@ -446,44 +445,6 @@ func (s *Snapshot) GetEventAtRevision(ctx context.Context, key []byte, revision 
 	return &event, nil
 }
 
-// GetEventsByRevisionRange retrieves all events in a revision range.
-// Used for watch streaming and compaction.
-// NOTE: This method loads all events into memory. For large ranges, prefer ForEachEventInRevisionRange.
-func (s *Snapshot) GetEventsByRevisionRange(ctx context.Context, startRevision, endRevision int64) ([]*Event, error) {
-	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
-	}
-
-	rows, err := s.tx.Query(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_events
-		WHERE revision >= $1 AND revision <= $2
-		ORDER BY revision, event_id
-	`, startRevision, endRevision)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query events by revision range: %w", err)
-	}
-	defer rows.Close()
-
-	var events []*Event
-	for rows.Next() {
-		event := &Event{}
-		err := rows.Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-			&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan event row: %w", err)
-		}
-		events = append(events, event)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("events by revision range row iteration error: %w", err)
-	}
-
-	return events, nil
-}
-
 // ForEachEventInRevisionRange iterates over events in a revision range without buffering in memory.
 // The callback receives each event one at a time. Return false from the callback to stop iteration.
 // This is more memory-efficient than GetEventsByRevisionRange for large ranges.
@@ -845,133 +806,6 @@ func (s *Snapshot) ScanWatchIndex(ctx context.Context, patternType backend.Watch
 		rows:  rows,
 		valid: false,
 	}, nil
-}
-
-// ScanWatchIndexAll returns an iterator over watch index entries across ALL patterns
-// within the given revision range. Entries are ordered by (pattern_type, pattern_key,
-// revision, sequence) for efficient fan-out to watchers grouped by pattern.
-// Uses the existing kv_watch_index_revision_idx on (revision) for the range filter.
-func (s *Snapshot) ScanWatchIndexAll(ctx context.Context, minRevision, maxRevision int64) (backend.WatchIndexIterator, error) {
-	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
-	}
-
-	rows, err := s.tx.Query(ctx, `
-		SELECT pattern_type, pattern_key, revision, sequence, event_key, event_type,
-		       event_value, create_revision, mod_revision, version, COALESCE(lease_id, 0), event_id, COALESCE(prev_event_id, 0)
-		FROM kv_watch_index
-		WHERE revision >= $1
-		  AND revision <= $2
-		ORDER BY pattern_type, pattern_key, revision, sequence
-	`, minRevision, maxRevision)
-	if err != nil {
-		return nil, fmt.Errorf("failed to scan watch index all: %w", err)
-	}
-
-	return &WatchIndexIteratorImpl{
-		rows:  rows,
-		valid: false,
-	}, nil
-}
-
-// ListWatchPatterns returns all registered watch patterns in the cluster.
-func (s *Snapshot) ListWatchPatterns(ctx context.Context) ([]*backend.WatchPatternRegistration, error) {
-	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
-	}
-
-	rows, err := s.tx.Query(ctx, `
-		SELECT pattern_type, pattern_key, instance_id, EXTRACT(EPOCH FROM heartbeat_at) * 1000000000
-		FROM kv_watch_registry
-	`)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list watch patterns: %w", err)
-	}
-	defer rows.Close()
-
-	var patterns []*backend.WatchPatternRegistration
-	for rows.Next() {
-		pattern := &backend.WatchPatternRegistration{}
-		var heartbeatNanos float64
-		if err := rows.Scan(&pattern.PatternType, &pattern.PatternKey, &pattern.InstanceID, &heartbeatNanos); err != nil {
-			return nil, fmt.Errorf("failed to scan watch pattern: %w", err)
-		}
-		pattern.HeartbeatAt = int64(heartbeatNanos)
-		patterns = append(patterns, pattern)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("watch patterns iteration error: %w", err)
-	}
-
-	return patterns, nil
-}
-
-// CleanupStaleWatchPatterns removes patterns with heartbeat older than the given time.
-// Returns the number of patterns removed.
-func (s *Snapshot) CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error) {
-	if s.closed {
-		return 0, fmt.Errorf("snapshot is closed")
-	}
-
-	result, err := s.tx.Exec(ctx, `
-		DELETE FROM kv_watch_registry WHERE heartbeat_at < $1
-	`, olderThan)
-	if err != nil {
-		return 0, fmt.Errorf("failed to cleanup stale watch patterns: %w", err)
-	}
-
-	return result.RowsAffected(), nil
-}
-
-// GetWatchRegistryVersion returns the current watch registry version.
-func (s *Snapshot) GetWatchRegistryVersion(ctx context.Context) (int64, error) {
-	if s.closed {
-		return 0, fmt.Errorf("snapshot is closed")
-	}
-
-	var version int64
-	err := s.tx.QueryRow(ctx, `
-		SELECT version FROM watch_registry_version WHERE id = true
-	`).Scan(&version)
-	if err != nil {
-		return 0, fmt.Errorf("failed to get watch registry version: %w", err)
-	}
-	return version, nil
-}
-
-// ListWatchRegistryAcks returns all watch registry acknowledgments.
-func (s *Snapshot) ListWatchRegistryAcks(ctx context.Context) ([]backend.WatchRegistryAck, error) {
-	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
-	}
-
-	rows, err := s.tx.Query(ctx, `
-		SELECT instance_id, acked_version, startup_epoch,
-		       EXTRACT(EPOCH FROM heartbeat_at) * 1000000000
-		FROM watch_registry_ack
-	`)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list watch registry acks: %w", err)
-	}
-	defer rows.Close()
-
-	var acks []backend.WatchRegistryAck
-	for rows.Next() {
-		var ack backend.WatchRegistryAck
-		var heartbeatNanos float64
-		if err := rows.Scan(&ack.InstanceID, &ack.AckedVersion, &ack.StartupEpoch, &heartbeatNanos); err != nil {
-			return nil, fmt.Errorf("failed to scan watch registry ack: %w", err)
-		}
-		ack.HeartbeatAt = int64(heartbeatNanos)
-		acks = append(acks, ack)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("watch registry acks iteration error: %w", err)
-	}
-
-	return acks, nil
 }
 
 // GetCompactedRevision retrieves the compacted revision from storage.

@@ -108,7 +108,6 @@ func (m *mockBroadcasterStorer) UnsubscribeWatermark(ch chan int64) {}
 // mockBackendSnapshot implements backend.Snapshot for testing
 type mockBackendSnapshot struct {
 	scanWatchIndexFn      func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error)
-	scanWatchIndexAllFn   func(ctx context.Context, minRev, maxRev int64) (backend.WatchIndexIterator, error)
 	getEventByIDFn        func(ctx context.Context, eventID int64) (*backend.Event, error)
 	batchGetEventsByIDsFn func(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error)
 	forEachEventFn        func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error
@@ -124,10 +123,6 @@ func (m *mockBackendSnapshot) BatchGetLatestEvents(ctx context.Context, keys [][
 }
 
 func (m *mockBackendSnapshot) GetEventAtRevision(ctx context.Context, key []byte, revision int64) (*backend.Event, error) {
-	return nil, nil
-}
-
-func (m *mockBackendSnapshot) GetEventsByRevisionRange(ctx context.Context, minRevision, maxRevision int64) ([]*backend.Event, error) {
 	return nil, nil
 }
 
@@ -291,30 +286,6 @@ func (m *mockBackendSnapshot) ScanWatchIndex(ctx context.Context, patternType ba
 	}
 	// Return empty iterator by default to avoid nil pointer dereference
 	return newMockWatchIndexIterator(nil), nil
-}
-
-func (m *mockBackendSnapshot) ScanWatchIndexAll(ctx context.Context, minRevision, maxRevision int64) (backend.WatchIndexIterator, error) {
-	if m.scanWatchIndexAllFn != nil {
-		return m.scanWatchIndexAllFn(ctx, minRevision, maxRevision)
-	}
-	// Return empty iterator by default to avoid nil pointer dereference
-	return newMockWatchIndexIterator(nil), nil
-}
-
-func (m *mockBackendSnapshot) ListWatchPatterns(ctx context.Context) ([]*backend.WatchPatternRegistration, error) {
-	return nil, nil
-}
-
-func (m *mockBackendSnapshot) CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error) {
-	return 0, nil
-}
-
-func (m *mockBackendSnapshot) GetWatchRegistryVersion(ctx context.Context) (int64, error) {
-	return 0, nil
-}
-
-func (m *mockBackendSnapshot) ListWatchRegistryAcks(ctx context.Context) ([]backend.WatchRegistryAck, error) {
-	return nil, nil
 }
 
 func (m *mockBackendSnapshot) GetCompactedRevision(ctx context.Context) (int64, error) {

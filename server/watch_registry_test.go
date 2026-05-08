@@ -21,10 +21,6 @@ func TestWatchRegistryExact(t *testing.T) {
 	registry.RegisterExact(key)
 
 	// Verify it matches
-	if !registry.HasMatches(key) {
-		t.Error("Expected key to match after registration")
-	}
-
 	matches := registry.Match(namespace, key)
 	if len(matches) != 1 {
 		t.Errorf("Expected 1 match, got %d", len(matches))
@@ -266,7 +262,6 @@ func TestWatchRegistryConcurrency(t *testing.T) {
 	go func() {
 		for i := 0; i < 100; i++ {
 			registry.Match(namespace, []byte("/foo/bar"))
-			registry.HasMatches([]byte("/bar"))
 			registry.Stats()
 		}
 		done <- true

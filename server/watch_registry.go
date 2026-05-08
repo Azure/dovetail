@@ -546,33 +546,6 @@ func (wr *WatchRegistry) getPatternLock(patternKey string) *sync.Mutex {
 	return lock
 }
 
-// HasMatches returns true if the key matches any watch pattern
-func (wr *WatchRegistry) HasMatches(key []byte) bool {
-	wr.mu.RLock()
-	defer wr.mu.RUnlock()
-
-	// Quick check for exact match
-	if _, exists := wr.exactWatches[string(key)]; exists {
-		return true
-	}
-
-	// Check prefix matches
-	for _, pattern := range wr.prefixWatches {
-		if bytes.HasPrefix(key, pattern.Prefix) {
-			return true
-		}
-	}
-
-	// Check range matches
-	for _, pattern := range wr.rangeWatches {
-		if bytes.Compare(key, pattern.RangeStart) >= 0 && bytes.Compare(key, pattern.RangeEnd) < 0 {
-			return true
-		}
-	}
-
-	return false
-}
-
 // Stats returns statistics about registered watches
 type WatchStats struct {
 	ExactWatches  int

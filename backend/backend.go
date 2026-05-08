@@ -523,11 +523,6 @@ type Snapshot interface {
 	// Returns nil if the key doesn't exist at that revision or events aren't supported.
 	GetEventAtRevision(ctx context.Context, key []byte, revision int64) (*Event, error)
 
-	// GetEventsByRevisionRange retrieves events within a revision range.
-	// Returns nil if events aren't supported.
-	// NOTE: This method loads all events into memory. For large ranges, prefer ForEachEventInRevisionRange.
-	GetEventsByRevisionRange(ctx context.Context, minRevision, maxRevision int64) ([]*Event, error)
-
 	// ForEachEventInRevisionRange iterates over events in a revision range without buffering in memory.
 	// The callback receives each event one at a time. Return false from the callback to stop iteration.
 	// This is more memory-efficient than GetEventsByRevisionRange for large ranges.
@@ -620,35 +615,6 @@ type Snapshot interface {
 	// If limit > 0, at most limit entries are returned. Pass 0 for unlimited.
 	// Caller must call Close() on the iterator when done.
 	ScanWatchIndex(ctx context.Context, patternType WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (WatchIndexIterator, error)
-
-	// ScanWatchIndexAll returns an iterator over watch index entries across ALL patterns
-	// within the given revision range. Entries are ordered by (pattern_type, pattern_key,
-	// revision, sequence) so the caller can fan out results to matching watchers efficiently.
-	// This is used by the broadcaster's single poll loop to bulk-read events for all watchers
-	// in one DB round-trip, keeping connection usage at O(1) regardless of watcher count.
-	// Caller must call Close() on the iterator when done.
-	ScanWatchIndexAll(ctx context.Context, minRevision, maxRevision int64) (WatchIndexIterator, error)
-
-	// ============================================================
-	// Watch Registry Operations
-	// ============================================================
-
-	// ListWatchPatterns returns all registered watch patterns in the cluster.
-	ListWatchPatterns(ctx context.Context) ([]*WatchPatternRegistration, error)
-
-	// CleanupStaleWatchPatterns removes patterns with heartbeat older than the given time.
-	// Returns the number of patterns removed.
-	CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error)
-
-	// ============================================================
-	// Watch Registry Version Operations
-	// ============================================================
-
-	// GetWatchRegistryVersion returns the current watch registry version.
-	GetWatchRegistryVersion(ctx context.Context) (int64, error)
-
-	// ListWatchRegistryAcks returns all watch registry acknowledgments.
-	ListWatchRegistryAcks(ctx context.Context) ([]WatchRegistryAck, error)
 
 	// ============================================================
 	// Compacted Revision Operations
