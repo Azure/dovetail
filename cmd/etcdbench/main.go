@@ -64,6 +64,10 @@ func main() {
 	flag.DurationVar(&cfg.SteadyDuration, "duration", cfg.SteadyDuration, "Duration of steady-state phase")
 	flag.DurationVar(&cfg.WarmupDuration, "warmup", cfg.WarmupDuration, "Duration of warm-up phase")
 
+	// Mode
+	var mode string
+	flag.StringVar(&mode, "mode", "full", "Benchmark mode: full (default CL2 simulation) or delete (focused delete benchmark)")
+
 	// Clients
 	var numClients int
 	flag.IntVar(&numClients, "clients", 10, "Number of etcd client connections")
@@ -72,6 +76,30 @@ func main() {
 
 	// Resolve endpoints
 	cfg.Endpoints = strings.Split(endpoints, ",")
+
+	// Apply delete-mode defaults for flags the user didn't explicitly set.
+	if mode == "delete" {
+		explicitFlags := map[string]bool{}
+		flag.Visit(func(f *flag.Flag) { explicitFlags[f.Name] = true })
+		if !explicitFlags["keys"] {
+			totalKeys = 10000
+		}
+		if !explicitFlags["watches"] {
+			cfg.WatchCount = 10
+		}
+		if !explicitFlags["concurrency"] {
+			cfg.Concurrency = 100
+		}
+		if !explicitFlags["qps"] {
+			cfg.QPS = 0 // unlimited — measure max throughput
+		}
+		if !explicitFlags["value-size"] {
+			cfg.ValueSize = 256
+		}
+		if !explicitFlags["namespaces"] {
+			cfg.Namespaces = 100
+		}
+	}
 
 	// Compute KeysPerNS from total keys
 	if cfg.Namespaces > 0 {
@@ -120,9 +148,21 @@ func main() {
 
 	// Run the benchmark
 	reporter := NewReporter()
-	runner := NewRunner(clients, watchClients, cfg, reporter)
-	if err := runner.Run(ctx); err != nil && err != context.Canceled {
-		fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
+	switch mode {
+	case "delete":
+		bench := NewDeleteBench(clients, watchClients, cfg, reporter)
+		if err := bench.Run(ctx); err != nil && err != context.Canceled {
+			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "full":
+		runner := NewRunner(clients, watchClients, cfg, reporter)
+		if err := runner.Run(ctx); err != nil && err != context.Canceled {
+			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
+			os.Exit(1)
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: full, delete)\n", mode)
 		os.Exit(1)
 	}
 }

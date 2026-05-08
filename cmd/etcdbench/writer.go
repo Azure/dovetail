@@ -35,7 +35,10 @@ func NewWriter(clients []*clientv3.Client, cfg Config, reporter *Reporter) *Writ
 // It uses Txn with If(CreateRevision == 0) to simulate Kubernetes create semantics.
 // Returns the list of keys created.
 func (w *Writer) CreateKeys(ctx context.Context, count int, keyPrefix string) []string {
-	limiter := rate.NewLimiter(rate.Limit(w.cfg.QPS), w.cfg.QPS)
+	var limiter *rate.Limiter
+	if w.cfg.QPS > 0 {
+		limiter = rate.NewLimiter(rate.Limit(w.cfg.QPS), w.cfg.QPS)
+	}
 	var mu sync.Mutex
 	var keys []string
 	var wg sync.WaitGroup
@@ -44,8 +47,8 @@ func (w *Writer) CreateKeys(ctx context.Context, count int, keyPrefix string) []
 	value := randomValue(w.cfg.ValueSize)
 
 	progressInterval := count / 10
-	if progressInterval < 1 {
-		progressInterval = 1
+	if progressInterval < 1000 {
+		progressInterval = 1000
 	}
 	startTime := time.Now()
 
@@ -53,8 +56,10 @@ func (w *Writer) CreateKeys(ctx context.Context, count int, keyPrefix string) []
 		if ctx.Err() != nil {
 			break
 		}
-		if err := limiter.Wait(ctx); err != nil {
-			break
+		if limiter != nil {
+			if err := limiter.Wait(ctx); err != nil {
+				break
+			}
 		}
 
 		if i > 0 && i%progressInterval == 0 {
@@ -106,13 +111,16 @@ func (w *Writer) CreateKeys(ctx context.Context, count int, keyPrefix string) []
 
 // DeleteKeys deletes the given keys at the configured QPS.
 func (w *Writer) DeleteKeys(ctx context.Context, keys []string) {
-	limiter := rate.NewLimiter(rate.Limit(w.cfg.QPS), w.cfg.QPS)
+	var limiter *rate.Limiter
+	if w.cfg.QPS > 0 {
+		limiter = rate.NewLimiter(rate.Limit(w.cfg.QPS), w.cfg.QPS)
+	}
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, w.cfg.Concurrency)
 
 	progressInterval := len(keys) / 10
-	if progressInterval < 1 {
-		progressInterval = 1
+	if progressInterval < 1000 {
+		progressInterval = 1000
 	}
 	startTime := time.Now()
 
@@ -125,8 +133,10 @@ func (w *Writer) DeleteKeys(ctx context.Context, keys []string) {
 		if ctx.Err() != nil {
 			break
 		}
-		if err := limiter.Wait(ctx); err != nil {
-			break
+		if limiter != nil {
+			if err := limiter.Wait(ctx); err != nil {
+				break
+			}
 		}
 
 		sem <- struct{}{}
