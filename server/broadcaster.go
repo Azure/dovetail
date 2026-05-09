@@ -1346,12 +1346,21 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 		prevKvMap = b.batchFetchPrevKvEvents(ctx, snap, entries)
 	}
 
-	// Build events from entries.
-	events := make([]mvccpb.Event, 0, len(entries))
+	// Build events paired with their watch-index cursor coordinates.
+	type indexedEvent struct {
+		event    mvccpb.Event
+		revision int64 // from WatchIndexEntry.Revision
+		sequence int64 // from WatchIndexEntry.Sequence
+	}
+	events := make([]indexedEvent, 0, len(entries))
 	for _, entry := range entries {
 		event := b.buildEventFromWatchIndexEntry(ctx, snap, entry, prevKvMap)
 		if event != nil {
-			events = append(events, *event)
+			events = append(events, indexedEvent{
+				event:    *event,
+				revision: entry.Revision,
+				sequence: entry.Sequence,
+			})
 		}
 	}
 
@@ -1387,29 +1396,32 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 		delivered := 0
 		channelFull := false
 		for i := range events {
-			evt := &events[i]
+			ie := &events[i]
 
 			// Skip events below this watcher's cursor.
-			evtRev := evt.Kv.ModRevision
-			if evtRev < wLastRev || (evtRev == wLastRev && lastEntrySeq <= wLastSeq) {
+			if ie.revision < wLastRev || (ie.revision == wLastRev && ie.sequence <= wLastSeq) {
 				continue
 			}
 
 			// Apply per-watcher filters.
-			if !b.eventMatchesWatcher(evt, w) {
+			if !b.eventMatchesWatcher(&ie.event, w) {
 				continue
 			}
 
-			eventToSend := *evt
+			eventToSend := ie.event
 			if !w.prevKv {
 				eventToSend.PrevKv = nil
 			}
 
 			select {
 			case w.ch <- eventToSend:
+				// Advance cursor per-event so partial delivery is resumable.
+				w.SetLastDeliveredCursor(ie.revision, ie.sequence)
 				delivered++
 			default:
 				// Channel full — stop delivering to this watcher.
+				// Cursor already reflects the last successfully delivered event,
+				// so the next poll re-fetches from the correct position.
 				w.markChannelFull()
 				channelFull = true
 				break
@@ -1419,7 +1431,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 			}
 		}
 
-		// Advance cursor for this watcher.
+		// Advance cursor past the scanned range when all events were delivered.
 		if !channelFull {
 			if len(events) == 0 {
 				if entriesScanned == 0 {
@@ -1433,8 +1445,6 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 				w.SetLastDeliveredCursor(lastEntryRev, lastEntrySeq)
 			}
 		}
-		// If channel was full, cursor stays at wLastRev/wLastSeq so the next
-		// poll re-fetches from this watcher's position via minCursor.
 	}
 
 	return hitLimit, nil
