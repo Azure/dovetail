@@ -1424,7 +1424,6 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 				// so the next poll re-fetches from the correct position.
 				w.markChannelFull()
 				channelFull = true
-				break
 			}
 			if channelFull {
 				break
