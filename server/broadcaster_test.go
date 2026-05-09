@@ -157,6 +157,23 @@ func (m *mockBackendSnapshot) GetLatestEventID(ctx context.Context, key []byte) 
 	return 0, false, nil
 }
 
+// pollEventsForWatcher is a test helper that wraps a single watcher in a
+// temporary patternPoller and calls pollEventsForPattern. This allows existing
+// tests that used to call pollEvents(ctx, w) directly to work with the new
+// shared-poller architecture.
+func (b *DefaultBroadcaster) pollEventsForWatcher(ctx context.Context, w *WatcherInfo) (bool, error) {
+	backendPatternType, backendPatternKey := b.getWatchPatternInfo(w)
+	p := &patternPoller{
+		patternKey:         w.patternKey,
+		backendPatternType: backendPatternType,
+		backendPatternKey:  backendPatternKey,
+		notifyCh:           make(chan struct{}, 1),
+		watchers:           []*WatcherInfo{w},
+		needsPrevKv:        w.prevKv,
+	}
+	return b.pollEventsForPattern(ctx, p)
+}
+
 // TestMinActiveRevision verifies that MinActiveRevision returns the minimum
 // lastDeliveredRevision across all registered watchers, or 0 when none exist.
 func TestMinActiveRevision(t *testing.T) {
@@ -938,23 +955,29 @@ func TestDefaultBroadcaster_Notify(t *testing.T) {
 	}
 	defer b.Close()
 
-	// Manually create a watcher without spawning a watcherLoop so we can
-	// observe the notification on notifyCh without racing with the loop.
+	// Manually create a watcher with a patternPoller (without spawning pollLoop)
+	// so we can observe the notification on the poller's notifyCh.
 	b.mu.Lock()
 	b.watchID++
 	w := NewWatcherInfo(b.watchID, 0, []byte("key"), nil, false, false, nil)
 	b.watchers[b.watchID] = w
+	p := &patternPoller{
+		patternKey: w.patternKey,
+		notifyCh:   make(chan struct{}, 1),
+		watchers:   []*WatcherInfo{w},
+	}
+	b.patternPollers[w.patternKey] = p
 	b.mu.Unlock()
 
-	// Notify should send a signal to each watcher's per-watcher notifyCh.
+	// Notify should send a signal to each poller's notifyCh.
 	b.Notify()
 
 	// Verify the notification arrived.
 	select {
-	case <-w.notifyCh:
-		// Expected — per-watcher loop will pick this up
+	case <-p.notifyCh:
+		// Expected — pollLoop will pick this up
 	case <-time.After(100 * time.Millisecond):
-		t.Error("watcher notifyCh did not receive notification")
+		t.Error("poller notifyCh did not receive notification")
 	}
 }
 
@@ -983,7 +1006,7 @@ func TestDefaultBroadcaster_Notify_FullChannel(t *testing.T) {
 	// Register watcher
 	b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
 
-	// Multiple notifications should not block (per-watcher notifyCh has buffer of 1)
+	// Multiple notifications should not block (poller notifyCh has buffer of 1)
 	for i := 0; i < 10; i++ {
 		b.Notify()
 	}
@@ -1679,9 +1702,9 @@ func TestPollEvents_NoNewEvents(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(100)
 
-	_, err = b.pollEvents(ctx, w)
+	_, err = b.pollEventsForWatcher(ctx, w)
 	if err != nil {
-		t.Fatalf("pollEvents() error = %v", err)
+		t.Fatalf("pollEventsForWatcher() error = %v", err)
 	}
 
 	// No events should be delivered
@@ -1715,14 +1738,14 @@ func TestPollEvents_SnapshotError(t *testing.T) {
 	}
 	defer b.Close()
 
-	// Register watcher with lastDelivered < safeRev so pollEvents attempts a snapshot
+	// Register watcher with lastDelivered < safeRev so pollEventsForPattern attempts a snapshot
 	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	_, err = b.pollEvents(ctx, w)
+	_, err = b.pollEventsForWatcher(ctx, w)
 	if err == nil {
-		t.Error("pollEvents() expected error, got nil")
+		t.Error("pollEventsForWatcher() expected error, got nil")
 	}
 }
 
@@ -1762,9 +1785,9 @@ func TestPollEvents_IteratorError(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	_, err = b.pollEvents(ctx, w)
+	_, err = b.pollEventsForWatcher(ctx, w)
 	if err == nil {
-		t.Error("pollEvents() expected error, got nil")
+		t.Error("pollEventsForWatcher() expected error, got nil")
 	}
 	_ = w
 }
@@ -1816,9 +1839,9 @@ func TestPollEvents(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	_, err = b.pollEvents(ctx, w)
+	_, err = b.pollEventsForWatcher(ctx, w)
 	if err != nil {
-		t.Fatalf("pollEvents() error = %v", err)
+		t.Fatalf("pollEventsForWatcher() error = %v", err)
 	}
 
 	// Check event was sent
@@ -2308,9 +2331,9 @@ func TestPollEvents_EmptyEntries(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	_, err = b.pollEvents(ctx, w)
+	_, err = b.pollEventsForWatcher(ctx, w)
 	if err != nil {
-		t.Fatalf("pollEvents() error = %v", err)
+		t.Fatalf("pollEventsForWatcher() error = %v", err)
 	}
 
 	// No events delivered
@@ -2536,9 +2559,9 @@ func TestPollEvents_AlreadyDelivered(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(60) // Higher than entry's ModRevision of 50
 
-	_, err = b.pollEvents(ctx, w)
+	_, err = b.pollEventsForWatcher(ctx, w)
 	if err != nil {
-		t.Fatalf("pollEvents() error = %v", err)
+		t.Fatalf("pollEventsForWatcher() error = %v", err)
 	}
 
 	// Should not be delivered since the entry is outside the scan range [61, 100]
@@ -2597,9 +2620,9 @@ func TestPollEvents_FilteredOut(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	_, err = b.pollEvents(ctx, w)
+	_, err = b.pollEventsForWatcher(ctx, w)
 	if err != nil {
-		t.Fatalf("pollEvents() error = %v", err)
+		t.Fatalf("pollEventsForWatcher() error = %v", err)
 	}
 
 	// Event should be filtered out (DELETE vs PUT filter)
@@ -2672,9 +2695,9 @@ func TestPollEvents_WithPrevKv(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	_, err = b.pollEvents(ctx, w)
+	_, err = b.pollEventsForWatcher(ctx, w)
 	if err != nil {
-		t.Fatalf("pollEvents() error = %v", err)
+		t.Fatalf("pollEventsForWatcher() error = %v", err)
 	}
 
 	// Check event has PrevKv
@@ -2693,7 +2716,7 @@ func TestPollEvents_WithPrevKv(t *testing.T) {
 func TestPollEvents_NonBlockingDelivery(t *testing.T) {
 	t.Parallel()
 
-	// Verify that pollEvents returns errChannelFull immediately when the
+	// Verify that pollEventsForPattern skips delivery when the
 	// channel is full, rather than blocking indefinitely. The cursor should
 	// not advance past the last delivered event.
 	entries := []backend.WatchIndexEntry{
@@ -2741,19 +2764,23 @@ func TestPollEvents_NonBlockingDelivery(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	// Pre-fill the channel so it's full — pollEvents should return immediately.
+	// Pre-fill the channel so it's full — pollEventsForPattern should skip
+	// delivery to this watcher without blocking.
 	w.EventCh() <- mvccpb.Event{}
 
-	// pollEvents should return errChannelFull immediately (non-blocking).
-	hasMore, pollErr := b.pollEvents(ctx, w)
-	require.ErrorIs(t, pollErr, errChannelFull)
-	assert.True(t, hasMore, "hasMore should be true so caller retries")
+	// With channel full, poll should succeed but not deliver (cursor stays at 50).
+	_, pollErr := b.pollEventsForWatcher(ctx, w)
+	require.NoError(t, pollErr)
 
-	// Drain the prefilled event and verify cursor was not advanced to safeRev.
+	// Cursor should NOT have advanced past the original position.
+	lastRev := w.LastDeliveredRevision()
+	assert.Equal(t, int64(50), lastRev, "cursor should not advance when channel is full")
+
+	// Drain the prefilled event.
 	<-w.EventCh()
 
 	// Now poll again — channel has space, so delivery should succeed.
-	_, pollErr = b.pollEvents(ctx, w)
+	_, pollErr = b.pollEventsForWatcher(ctx, w)
 	require.NoError(t, pollErr)
 
 	// Verify the event was delivered.
@@ -2799,7 +2826,7 @@ func TestPollEvents_ContextCancelled(t *testing.T) {
 	cancel()
 
 	// Poll should return context error or handle gracefully
-	_, _ = b.pollEvents(ctx, w)
+	_, _ = b.pollEventsForWatcher(ctx, w)
 	// Error is expected due to cancelled context
 	b.Close()
 }
@@ -2984,7 +3011,7 @@ func TestWatcherLoop_NotifyChannel(t *testing.T) {
 	}
 	defer b.Close()
 
-	// Register watcher — spawns a watcherLoop goroutine.
+	// Register watcher — spawns a pollLoop goroutine.
 	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
 	w := b.Get(watchID)
 
@@ -2996,7 +3023,7 @@ func TestWatcherLoop_NotifyChannel(t *testing.T) {
 		}
 	}
 
-	// Give watcher loop time to drain notifications and call pollEvents.
+	// Give watcher loop time to drain notifications and call pollEventsForPattern.
 	time.Sleep(50 * time.Millisecond)
 }
 
@@ -3203,8 +3230,8 @@ func TestPollEvents_WatcherContextCancelled(t *testing.T) {
 	// Cancel the watcher's context
 	w.Cancel()
 
-	// pollEvents should return watcher's context error gracefully
-	_, _ = b.pollEvents(ctx, w)
+	// pollEventsForPattern should return watcher's context error gracefully
+	_, _ = b.pollEventsForWatcher(ctx, w)
 	// Watcher context is cancelled, events should not be delivered
 }
 
@@ -3427,7 +3454,7 @@ func TestWatcherLoop_DrainNotifications(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 
 	// Fill the per-watcher notify channel and send multiple notifications.
-	// The draining loop in watcherLoop should consolidate these into one poll.
+	// The draining loop in pollLoop should consolidate these into one poll.
 	for i := 0; i < 10; i++ {
 		select {
 		case w.notifyCh <- struct{}{}:
@@ -3538,9 +3565,9 @@ func TestPollEvents_NoPrevKvStrip(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	_, err = b.pollEvents(ctx, w)
+	_, err = b.pollEventsForWatcher(ctx, w)
 	if err != nil {
-		t.Fatalf("pollEvents() error = %v", err)
+		t.Fatalf("pollEventsForWatcher() error = %v", err)
 	}
 
 	// Check event does NOT have PrevKv since watcher.prevKv = false
@@ -3661,9 +3688,9 @@ func TestPollEvents_ScanWatchIndexError(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	_, err = b.pollEvents(ctx, w)
+	_, err = b.pollEventsForWatcher(ctx, w)
 	if err == nil {
-		t.Error("pollEvents() expected error, got nil")
+		t.Error("pollEventsForWatcher() expected error, got nil")
 	}
 }
 
@@ -3703,7 +3730,7 @@ func TestSendHistoricalEvents_FutureStartRevision(t *testing.T) {
 
 	// The fast-path clamps lastDeliveredRevision to max(SafeRevision, startRev-1).
 	// SafeRevision=5 < startRev-1=99, so the result is 99 (startRev-1), not 5.
-	// Setting to SafeRevision(5) would allow pollEvents to scan kv_watch_index
+	// Setting to SafeRevision(5) would allow pollEventsForPattern to scan kv_watch_index
 	// from revision 6 — below startRev=100 — and re-deliver stale entries from
 	// prior watches on the same pattern, causing "Cache consistency check failed".
 	if watcher.LastDeliveredRevision() != 99 {
@@ -3718,7 +3745,7 @@ func TestSendHistoricalEvents_FutureStartRevision(t *testing.T) {
 
 // TestSendHistoricalEvents_FastPathClampsToStartRevMinus1 verifies that when
 // SafeRevision lags below startRev-1, the fast-path clamps lastDeliveredRevision
-// to startRev-1 rather than the lower SafeRevision. This prevents pollEvents from
+// to startRev-1 rather than the lower SafeRevision. This prevents pollEventsForPattern from
 // scanning kv_watch_index below startRev and re-delivering stale events from prior
 // watches on the same pattern.
 func TestSendHistoricalEvents_FastPathClampsToStartRevMinus1(t *testing.T) {
@@ -3726,7 +3753,7 @@ func TestSendHistoricalEvents_FastPathClampsToStartRevMinus1(t *testing.T) {
 
 	// SafeRevision=3 lags behind startRev-1=9. This is the dangerous case that
 	// caused kube-apiserver "Cache consistency check failed": without the clamp,
-	// lastDeliveredRevision would be set to 3, causing pollEvents to scan
+	// lastDeliveredRevision would be set to 3, causing pollEventsForPatternForPattern to scan
 	// kv_watch_index from revision 4 — below startRev=10 — and pick up stale
 	// entries from a prior watch registration on the same pattern.
 	store := &mockBroadcasterStorer{
@@ -4426,27 +4453,43 @@ func TestDefaultBroadcaster_NotifyKeys_TargetedWake(t *testing.T) {
 	require.NoError(t, b.Open(ctx))
 	defer b.Close()
 
-	// Manually create watchers without spawning watcherLoop so we can
-	// observe notification on notifyCh without racing with the loop.
+	// Manually create watchers with pattern pollers (without spawning pollLoop)
+	// so we can observe notification on the poller's notifyCh.
 	b.mu.Lock()
 
 	// Watcher 1: exact key /registry/pods/foo
 	b.watchID++
 	w1 := NewWatcherInfo(b.watchID, 0, []byte("/registry/pods/foo"), nil, false, false, nil)
 	b.watchers[b.watchID] = w1
-	b.watchersByPattern[w1.patternKey] = append(b.watchersByPattern[w1.patternKey], w1)
+	p1 := &patternPoller{
+		patternKey: w1.patternKey,
+		notifyCh:   make(chan struct{}, 1),
+		watchers:   []*WatcherInfo{w1},
+	}
+	b.patternPollers[w1.patternKey] = p1
 
 	// Watcher 2: prefix /registry/pods/
 	b.watchID++
 	w2 := NewWatcherInfo(b.watchID, 0, []byte("/registry/pods/"), []byte("/registry/pods0"), false, false, nil)
 	b.watchers[b.watchID] = w2
-	b.watchersByPattern[w2.patternKey] = append(b.watchersByPattern[w2.patternKey], w2)
+	p2 := &patternPoller{
+		patternKey: w2.patternKey,
+		notifyCh:   make(chan struct{}, 1),
+		watchers:   []*WatcherInfo{w2},
+	}
+	b.patternPollers[w2.patternKey] = p2
 
 	// Watcher 3: exact key /registry/leases/foo (should NOT be notified)
 	b.watchID++
 	w3 := NewWatcherInfo(b.watchID, 0, []byte("/registry/leases/foo"), nil, false, false, nil)
 	b.watchers[b.watchID] = w3
-	b.watchersByPattern[w3.patternKey] = append(b.watchersByPattern[w3.patternKey], w3)
+	p3 := &patternPoller{
+		patternKey: w3.patternKey,
+		notifyCh:   make(chan struct{}, 1),
+		watchers:   []*WatcherInfo{w3},
+	}
+	b.patternPollers[w3.patternKey] = p3
+	b.patternPollers[w3.patternKey] = p3
 
 	b.mu.Unlock()
 
@@ -4456,26 +4499,26 @@ func TestDefaultBroadcaster_NotifyKeys_TargetedWake(t *testing.T) {
 	}
 	b.NotifyKeys(matchedPatterns)
 
-	// w1 should receive notification (exact match)
+	// p1 should receive notification (exact match)
 	select {
-	case <-w1.notifyCh:
+	case <-p1.notifyCh:
 		// expected
 	case <-time.After(100 * time.Millisecond):
-		t.Error("watcher w1 should have been notified")
+		t.Error("poller p1 should have been notified")
 	}
 
-	// w2 should NOT receive notification (prefix pattern not in set)
+	// p2 should NOT receive notification (prefix pattern not in set)
 	select {
-	case <-w2.notifyCh:
-		t.Error("watcher w2 should NOT have been notified")
+	case <-p2.notifyCh:
+		t.Error("poller p2 should NOT have been notified")
 	case <-time.After(50 * time.Millisecond):
 		// expected
 	}
 
-	// w3 should NOT receive notification (different key)
+	// p3 should NOT receive notification (different key)
 	select {
-	case <-w3.notifyCh:
-		t.Error("watcher w3 should NOT have been notified")
+	case <-p3.notifyCh:
+		t.Error("poller p3 should NOT have been notified")
 	case <-time.After(50 * time.Millisecond):
 		// expected
 	}
@@ -4505,13 +4548,23 @@ func TestDefaultBroadcaster_NotifyKeys_PrefixMatch(t *testing.T) {
 	b.watchID++
 	w1 := NewWatcherInfo(b.watchID, 0, []byte("/registry/pods/"), []byte("/registry/pods0"), false, false, nil)
 	b.watchers[b.watchID] = w1
-	b.watchersByPattern[w1.patternKey] = append(b.watchersByPattern[w1.patternKey], w1)
+	p1 := &patternPoller{
+		patternKey: w1.patternKey,
+		notifyCh:   make(chan struct{}, 1),
+		watchers:   []*WatcherInfo{w1},
+	}
+	b.patternPollers[w1.patternKey] = p1
 
 	// Watcher 2: prefix /registry/leases/ (should NOT be notified)
 	b.watchID++
 	w2 := NewWatcherInfo(b.watchID, 0, []byte("/registry/leases/"), []byte("/registry/leases0"), false, false, nil)
 	b.watchers[b.watchID] = w2
-	b.watchersByPattern[w2.patternKey] = append(b.watchersByPattern[w2.patternKey], w2)
+	p2 := &patternPoller{
+		patternKey: w2.patternKey,
+		notifyCh:   make(chan struct{}, 1),
+		watchers:   []*WatcherInfo{w2},
+	}
+	b.patternPollers[w2.patternKey] = p2
 
 	b.mu.Unlock()
 
@@ -4521,18 +4574,18 @@ func TestDefaultBroadcaster_NotifyKeys_PrefixMatch(t *testing.T) {
 	}
 	b.NotifyKeys(matchedPatterns)
 
-	// w1 should receive notification
+	// p1 should receive notification
 	select {
-	case <-w1.notifyCh:
+	case <-p1.notifyCh:
 		// expected
 	case <-time.After(100 * time.Millisecond):
-		t.Error("prefix watcher w1 should have been notified")
+		t.Error("prefix poller p1 should have been notified")
 	}
 
-	// w2 should NOT receive notification
+	// p2 should NOT receive notification
 	select {
-	case <-w2.notifyCh:
-		t.Error("lease prefix watcher w2 should NOT have been notified")
+	case <-p2.notifyCh:
+		t.Error("lease prefix poller p2 should NOT have been notified")
 	case <-time.After(50 * time.Millisecond):
 		// expected
 	}
@@ -4633,11 +4686,17 @@ func TestWatermarkSubscriber_SuppressesRedundantNotify(t *testing.T) {
 	require.NoError(t, b.Open(ctx))
 	defer b.Close()
 
-	// Manually create a watcher without spawning watcherLoop
+	// Manually create a watcher with patternPoller without spawning pollLoop
 	b.mu.Lock()
 	b.watchID++
 	w := NewWatcherInfo(b.watchID, 0, []byte("key"), nil, false, false, nil)
 	b.watchers[b.watchID] = w
+	p := &patternPoller{
+		patternKey: w.patternKey,
+		notifyCh:   make(chan struct{}, 1),
+		watchers:   []*WatcherInfo{w},
+	}
+	b.patternPollers[w.patternKey] = p
 	b.mu.Unlock()
 
 	// Simulate that NotifyKeys already handled revision 50
@@ -4645,13 +4704,13 @@ func TestWatermarkSubscriber_SuppressesRedundantNotify(t *testing.T) {
 
 	// Now simulate a watermark advance for rev 50 (already handled)
 	// watermarkSubscriber should skip the Notify() call
-	// We test this by checking that the watcher's notifyCh does NOT receive a signal
+	// We test this by checking that the poller's notifyCh does NOT receive a signal
 	// when we call Notify() manually after setting lastNotifiedRev
 
 	// First verify Notify() still works normally
 	b.Notify()
 	select {
-	case <-w.notifyCh:
+	case <-p.notifyCh:
 		// expected — Notify() always works
 	case <-time.After(100 * time.Millisecond):
 		t.Error("Notify() should still work")
@@ -4835,7 +4894,7 @@ func TestBatchFetchPrevKvEvents(t *testing.T) {
 }
 
 // TestPollEvents_HitLimit_AdvancesCursorToScanFrontier verifies that when
-// pollEvents scans exactly watchIndexScanLimit entries (hitLimit=true), the
+// pollEventsForPattern scans exactly watchIndexScanLimit entries (hitLimit=true), the
 // watcher's LastDeliveredRevision advances to the last scanned entry's
 // revision (the scan frontier) rather than staying at the last matched
 // event's ModRevision. Without this, progress notifications report stale
@@ -4933,7 +4992,7 @@ func TestPollEvents_HitLimit_AdvancesCursorToScanFrontier(t *testing.T) {
 			w := b.Get(watchID)
 			w.SetLastDeliveredRevision(50)
 
-			hitLimit, err := b.pollEvents(ctx, w)
+			hitLimit, err := b.pollEventsForWatcher(ctx, w)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantHitLimit, hitLimit, "hitLimit mismatch")
 
