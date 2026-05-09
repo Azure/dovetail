@@ -49,6 +49,13 @@ func (r *Reporter) Record(op OpType, d time.Duration) {
 	r.mu.Unlock()
 }
 
+// RecordBatch increments the counter for the given operation type by count,
+// without recording individual latency samples. Use this for high-throughput
+// paths where per-event latency is not meaningful (e.g., watch event consumption).
+func (r *Reporter) RecordBatch(op OpType, count int) {
+	r.counter(op).Add(int64(count))
+}
+
 // RecordError increments the error counter for the given operation type.
 func (r *Reporter) RecordError(op OpType) {
 	r.errorCounter(op).Add(1)
