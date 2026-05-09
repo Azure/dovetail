@@ -125,13 +125,9 @@ func (w *Watcher) runWatch(ctx context.Context, cli *clientv3.Client, prefix str
 				w.reporter.RecordError(OpWatch)
 				return
 			}
-			// Record delivery time for each event
-			now := time.Now()
-			for range resp.Events {
-				// We can't measure true end-to-end latency without embedding timestamps
-				// in values, but we record the receive time to measure throughput
-				w.reporter.Record(OpWatch, time.Since(now))
-			}
+			// Count events for throughput reporting — no per-event processing
+			// to ensure the consume loop drains the gRPC stream as fast as possible.
+			w.reporter.RecordBatch(OpWatch, len(resp.Events))
 		}
 	}
 }
