@@ -125,7 +125,6 @@
 # DOVETAIL_LOG_LEVEL takes precedence over LOG_LEVEL if both are set.
 # CLI flag: --log-level
 #DOVETAIL_LOG_LEVEL=INFO
-#LOG_LEVEL=INFO
 
 # =============================================================================
 # REQUEST LIMITS
@@ -153,9 +152,15 @@
 
 # Read pool — used for range queries and read operations.
 # CLI flag: --read-pool-max-conns
-#DOVETAIL_READ_POOL_MAX_CONNS=64
+#DOVETAIL_READ_POOL_MAX_CONNS=150
 # CLI flag: --read-pool-min-conns
 #DOVETAIL_READ_POOL_MIN_CONNS=10
+
+# Lease pool — used for lease keep-alive operations.
+# CLI flag: --lease-pool-max-conns
+#DOVETAIL_LEASE_POOL_MAX_CONNS=20
+# CLI flag: --lease-pool-min-conns
+#DOVETAIL_LEASE_POOL_MIN_CONNS=5
 
 # =============================================================================
 # BATCHING
@@ -202,10 +207,9 @@
 # CLI flag: --read-workers
 #DOVETAIL_READ_WORKERS=4
 
-# Number of range query multiplexer workers. Higher values improve range query
-# parallelism at the cost of more connection usage.
+# Number of range query multiplexer workers. 0 = auto-size based on read pool.
 # CLI flag: --range-mux-workers
-#DOVETAIL_RANGE_MULTIPLEXER_WORKERS=4
+#DOVETAIL_RANGE_MULTIPLEXER_WORKERS=0
 
 # Interval for sending watch progress notifications (Go duration syntax).
 # CLI flag: --progress-interval
@@ -235,29 +239,29 @@
 # CLI flag: --grpc-initial-conn-window-size
 #DOVETAIL_GRPC_INITIAL_CONN_WINDOW_SIZE=524288
 
-# Number of goroutines for processing gRPC streams.
+# Number of goroutines for processing gRPC streams. 0 = auto (runtime.NumCPU).
 # CLI flag: --grpc-stream-workers
-#DOVETAIL_GRPC_STREAM_WORKERS=64
+#DOVETAIL_GRPC_STREAM_WORKERS=0
 
-# Max idle time before gRPC server sends GoAway (Go duration syntax).
-# CLI flag: --grpc-keepalive-max-idle
-#DOVETAIL_GRPC_KEEPALIVE_MAX_IDLE=15m
+# Maximum number of concurrent streams per gRPC connection.
+# CLI flag: --grpc-max-concurrent-streams
+#DOVETAIL_GRPC_MAX_CONCURRENT_STREAMS=256
 
 # Max connection age before forced close (Go duration syntax).
-# CLI flag: --grpc-keepalive-max-age
-#DOVETAIL_GRPC_KEEPALIVE_MAX_AGE=30m
+# CLI flag: --grpc-max-connection-age
+#DOVETAIL_GRPC_MAX_CONNECTION_AGE=1h
 
 # Grace period for in-flight RPCs after max age (Go duration syntax).
-# CLI flag: --grpc-keepalive-max-age-grace
-#DOVETAIL_GRPC_KEEPALIVE_MAX_AGE_GRACE=5m
+# CLI flag: --grpc-max-connection-age-grace
+#DOVETAIL_GRPC_MAX_CONNECTION_AGE_GRACE=5m
 
 # Interval between server keepalive pings (Go duration syntax).
 # CLI flag: --grpc-keepalive-time
-#DOVETAIL_GRPC_KEEPALIVE_TIME=5s
+#DOVETAIL_GRPC_KEEPALIVE_TIME=30s
 
 # Timeout waiting for keepalive ping ack (Go duration syntax).
 # CLI flag: --grpc-keepalive-timeout
-#DOVETAIL_GRPC_KEEPALIVE_TIMEOUT=1s
+#DOVETAIL_GRPC_KEEPALIVE_TIMEOUT=5s
 
 # Minimum interval between client pings before server treats as abuse.
 # CLI flag: --grpc-keepalive-enforcement-min-time
@@ -289,7 +293,7 @@
 
 # Capacity of each watcher's event channel.
 # CLI flag: --watcher-event-buffer-size
-#DOVETAIL_WATCHER_EVENT_BUFFER_SIZE=10240
+#DOVETAIL_WATCHER_EVENT_BUFFER_SIZE=2048
 
 # How often a watcher polls for new events (Go duration syntax).
 # CLI flag: --watcher-poll-interval
@@ -307,6 +311,22 @@
 # CLI flag: --max-watch-batch-size
 #DOVETAIL_MAX_WATCH_BATCH_SIZE=1000
 
+# Timeout for delivering replay events to a watcher (Go duration syntax).
+# CLI flag: --watcher-replay-delivery-timeout
+#DOVETAIL_WATCHER_REPLAY_DELIVERY_TIMEOUT=30s
+
+# Max concurrent replay goroutines. 0 = auto-size from read pool.
+# CLI flag: --max-replay-concurrency
+#DOVETAIL_MAX_REPLAY_CONCURRENCY=0
+
+# Max concurrent live poll goroutines. 0 = auto-size from read pool.
+# CLI flag: --max-live-poll-concurrency
+#DOVETAIL_MAX_LIVE_POLL_CONCURRENCY=0
+
+# Max rows scanned per watch index query. 0 = default (5000).
+# CLI flag: --watch-index-scan-limit
+#DOVETAIL_WATCH_INDEX_SCAN_LIMIT=0
+
 # =============================================================================
 # WATCH REGISTRY TUNING
 # =============================================================================
@@ -323,6 +343,10 @@
 # Must be greater than --registry-heartbeat-interval.
 # CLI flag: --registry-ttl
 #DOVETAIL_REGISTRY_TTL=1h
+
+# Timeout for watch sync operations (Go duration syntax).
+# CLI flag: --watch-sync-timeout
+#DOVETAIL_WATCH_SYNC_TIMEOUT=2s
 
 # =============================================================================
 # REVISION SEQUENCER TUNING
@@ -371,7 +395,7 @@
 
 # Max expired leases processed per expiry cycle.
 # CLI flag: --max-expired-leases-per-cycle
-#DOVETAIL_MAX_EXPIRED_LEASES_PER_CYCLE=1000
+#DOVETAIL_MAX_EXPIRED_LEASES_PER_CYCLE=200
 
 # =============================================================================
 # RPC TIMEOUTS
@@ -424,7 +448,7 @@
 # limit is approached. Set to ~80-90% of the container memory limit for best
 # results. 0 = disabled.
 # CLI flag: --mem-limit
-#DOVETAIL_MEM_LIMIT=0
+#DOVETAIL_MEM_LIMIT=6442450944
 
 # =============================================================================
 # CONNECTION POOL LIFETIME & HEALTH
@@ -447,6 +471,10 @@
 # Interval between health checks on idle connections in the pool.
 # CLI flag: --pool-health-check-period
 #DOVETAIL_POOL_HEALTH_CHECK_PERIOD=30s
+
+# Timeout for acquiring a connection from any pool (Go duration syntax).
+# CLI flag: --pool-acquire-timeout
+#DOVETAIL_POOL_ACQUIRE_TIMEOUT=30s
 
 # Prepared statements cached per write pool connection.
 # CLI flag: --write-pool-statement-cache
@@ -476,9 +504,9 @@
 # KEY LOOKUP BATCHER TUNING
 # =============================================================================
 
-# Number of dedicated key lookup workers.
+# Number of dedicated key lookup workers. 0 = auto.
 # CLI flag: --key-lookup-workers
-#DOVETAIL_KEY_LOOKUP_WORKERS=32
+#DOVETAIL_KEY_LOOKUP_WORKERS=0
 
 # Max keys per key lookup batch before flush.
 # CLI flag: --key-lookup-batch-size
@@ -491,6 +519,26 @@
 # Input channel buffer size per key lookup worker.
 # CLI flag: --key-lookup-input-buffer
 #DOVETAIL_KEY_LOOKUP_INPUT_BUFFER=10000
+
+# =============================================================================
+# EVENT FETCH BATCHER TUNING
+# =============================================================================
+
+# Number of event fetch workers. 0 = auto.
+# CLI flag: --event-fetch-workers
+#DOVETAIL_EVENT_FETCH_WORKERS=0
+
+# Max events per fetch batch before flush.
+# CLI flag: --event-fetch-batch-size
+#DOVETAIL_EVENT_FETCH_BATCH_SIZE=2000
+
+# Max time to wait before flushing event fetch batch (Go duration syntax).
+# CLI flag: --event-fetch-batch-wait
+#DOVETAIL_EVENT_FETCH_BATCH_WAIT=2ms
+
+# Input channel buffer size for event fetch batcher.
+# CLI flag: --event-fetch-input-buffer
+#DOVETAIL_EVENT_FETCH_INPUT_BUFFER=10000
 
 # =============================================================================
 # SEQUENCER TUNING
@@ -521,34 +569,30 @@
 # CLI flag: --cache-enabled
 #DOVETAIL_CACHE_ENABLED=true
 
-# Pebble memtable size in bytes. Larger values batch more writes before flushing
-# to L0 (default: 32 MB).
+# Pebble memtable size in bytes. 0 = Pebble default (~32 MB).
 # CLI flag: --cache-disk-memtable-size
-#DOVETAIL_CACHE_DISK_MEMTABLE_SIZE=33554432
+#DOVETAIL_CACHE_DISK_MEMTABLE_SIZE=0
 
-# Number of memtables allowed before Pebble stalls writes. Must be >= 2.
-# With 4 flush workers, the Pebble default of 2 is too low (default: 4).
+# Number of memtables allowed before Pebble stalls writes. 0 = Pebble default (4).
 # CLI flag: --cache-disk-memtable-stop-writes-threshold
-#DOVETAIL_CACHE_DISK_MEMTABLE_STOP_WRITES_THRESHOLD=4
+#DOVETAIL_CACHE_DISK_MEMTABLE_STOP_WRITES_THRESHOLD=0
 
-# Maximum concurrent compaction operations. Higher values speed up compaction
-# at the cost of more CPU and I/O (default: 2).
+# Maximum concurrent compaction operations. 0 = Pebble default (2).
 # CLI flag: --cache-disk-max-concurrent-compactions
-#DOVETAIL_CACHE_DISK_MAX_CONCURRENT_COMPACTIONS=2
+#DOVETAIL_CACHE_DISK_MAX_CONCURRENT_COMPACTIONS=0
 
-# Number of L0 files that triggers compaction (default: 8).
+# Number of L0 files that triggers compaction. 0 = Pebble default (8).
 # CLI flag: --cache-disk-l0-compaction-threshold
-#DOVETAIL_CACHE_DISK_L0_COMPACTION_THRESHOLD=8
+#DOVETAIL_CACHE_DISK_L0_COMPACTION_THRESHOLD=0
 
 # Number of L0 files at which Pebble stalls writes. 0 = auto
 # (L0CompactionThreshold * 3, i.e. 24 with default settings).
 # CLI flag: --cache-disk-l0-stop-writes-threshold
 #DOVETAIL_CACHE_DISK_L0_STOP_WRITES_THRESHOLD=0
 
-# Pebble block cache size in bytes. A larger cache reduces disk I/O for reads
-# (default: 256 MB).
+# Pebble block cache size in bytes. 0 = Pebble default (~256 MB).
 # CLI flag: --cache-disk-cache-size
-#DOVETAIL_CACHE_DISK_CACHE_SIZE=268435456
+#DOVETAIL_CACHE_DISK_CACHE_SIZE=0
 
 # =============================================================================
 # MAINTENANCE TUNING
