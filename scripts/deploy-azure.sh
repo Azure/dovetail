@@ -349,37 +349,13 @@ package_upgrade: true
 
 users:
   - default
-  - name: dovetail
-    system: true
-    shell: /usr/sbin/nologin
 
 write_files:
-  - path: /etc/systemd/system/dovetail.service
+  - path: /etc/default/dovetail
     content: |
-      [Unit]
-      Description=Dovetail etcd-compatible server
-      After=network.target
-
-      [Service]
-      Type=simple
-      User=dovetail
-      Group=dovetail
-      ExecStart=/usr/local/bin/dovetail \\
-          --namespace=${NAMESPACE} \\
-          --postgres-dsn=${pg_dsn} \\
-          --cache-dir=/var/lib/dovetail/cache
-      Restart=always
-      RestartSec=5
-      LimitNOFILE=65536
-
-      [Install]
-      WantedBy=multi-user.target
-
-runcmd:
-  - mkdir -p /var/lib/dovetail/cache
-  - chown -R dovetail:dovetail /var/lib/dovetail
-  - chmod 750 /var/lib/dovetail
-  - systemctl daemon-reload
+      DOVETAIL_NAMESPACE=${NAMESPACE}
+      DOVETAIL_POSTGRES_DSN=${pg_dsn}
+      DOVETAIL_CACHE_DIR=/var/lib/dovetail/cache
 EOF
 }
 
@@ -635,17 +611,20 @@ VM_PUBLIC_IP=$(az network public-ip show \
 # Save credentials
 save_credentials "$PG_HOST" "$VM_PUBLIC_IP"
 
-# 10. Build and deploy dovetail binary
+# 10. Build and install dovetail .deb package
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-DOVETAIL_BINARY="$PROJECT_DIR/bin/dovetail"
 
-log "Building dovetail binary..."
-(cd "$PROJECT_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/dovetail ./cmd/dovetail)
-
-if [[ ! -f "$DOVETAIL_BINARY" ]]; then
-    error "Build failed: $DOVETAIL_BINARY not found"
+log "Building dovetail .deb package..."
+if ! (cd "$PROJECT_DIR" && goreleaser release --snapshot --skip=publish,sign,docker --clean) ; then
+    error "Failed to build dovetail .deb package. Ensure goreleaser is installed."
 fi
+
+DEB_FILE=$(find "$PROJECT_DIR/dist" -name "dovetail_*_linux_amd64.deb" -type f | head -1)
+if [[ -z "$DEB_FILE" ]]; then
+    error "Build failed: no .deb package found in dist/"
+fi
+log "Built package: $(basename "$DEB_FILE")"
 
 log "Waiting for VM SSH to become available..."
 for i in $(seq 1 30); do
@@ -658,19 +637,15 @@ for i in $(seq 1 30); do
     sleep 5
 done
 
-log "Copying dovetail binary to VM..."
-scp -o StrictHostKeyChecking=no "$DOVETAIL_BINARY" "azureuser@${VM_PUBLIC_IP}:/tmp/dovetail"
+log "Copying .deb package to VM..."
+scp -o StrictHostKeyChecking=no "$DEB_FILE" "azureuser@${VM_PUBLIC_IP}:/tmp/dovetail.deb"
 
-log "Installing dovetail binary and starting service..."
-ssh -o StrictHostKeyChecking=no "azureuser@${VM_PUBLIC_IP}" "
-    sudo mkdir -p /var/lib/dovetail/cache &&
-    sudo chown -R dovetail:dovetail /var/lib/dovetail &&
-    sudo mv /tmp/dovetail /usr/local/bin/dovetail &&
-    sudo chmod +x /usr/local/bin/dovetail &&
-    sudo systemctl daemon-reload &&
-    sudo systemctl enable dovetail &&
-    sudo systemctl restart dovetail
-"
+log "Waiting for cloud-init to finish..."
+ssh -o StrictHostKeyChecking=no "azureuser@${VM_PUBLIC_IP}" "sudo cloud-init status --wait" >/dev/null 2>&1
+
+log "Installing dovetail .deb package..."
+ssh -o StrictHostKeyChecking=no "azureuser@${VM_PUBLIC_IP}" \
+    "sudo dpkg -i --force-confold /tmp/dovetail.deb && rm -f /tmp/dovetail.deb && sudo systemctl restart dovetail"
 
 # 11. Verify dovetail is running
 log "Waiting for dovetail to start..."
