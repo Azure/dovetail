@@ -383,7 +383,7 @@ func TestRevisionsFiltered(t *testing.T) {
 				},
 			}
 
-			snap := NewSnapshot("test", mock, nil)
+			snap := NewSnapshot(mock, nil)
 			ctx := context.Background()
 
 			var gotKeys []string
@@ -443,7 +443,7 @@ func TestRevisionsFiltered_PackedEntryData(t *testing.T) {
 		},
 	}
 
-	snap := NewSnapshot("test", mock, nil)
+	snap := NewSnapshot(mock, nil)
 	ctx := context.Background()
 
 	err := snap.RevisionsFiltered(ctx, 1, 200, 0, nil, nil, func(k []byte, entry PackedRevisionEntry) (bool, error) {
@@ -474,7 +474,7 @@ func TestRevisionsFiltered_EmptyResultSet(t *testing.T) {
 		},
 	}
 
-	snap := NewSnapshot("test", mock, nil)
+	snap := NewSnapshot(mock, nil)
 	ctx := context.Background()
 
 	called := false

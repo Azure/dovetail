@@ -47,9 +47,6 @@ func main() {
 	// Add TLS certificate management commands
 	rootCmd.AddCommand(NewTLSCommand())
 
-	// Add namespace management commands (includes compact and delete)
-	rootCmd.AddCommand(NewNamespaceCommand())
-
 	// Add snapshot management commands (restore, status)
 	rootCmd.AddCommand(NewSnapshotCommand())
 

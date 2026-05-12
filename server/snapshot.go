@@ -172,16 +172,14 @@ var eventPool = sync.Pool{
 // Note: revisionEntryPool is defined in revision_encoding.go alongside RevisionEntry
 
 type Snapshot struct {
-	namespace  string
 	snapshot   backend.Snapshot
 	store      *Store      // Reference to store for cache access
 	eventCache *EventCache // Event cache for split-query optimization
 }
 
-// NewSnapshot creates a new Snapshot with the given namespace, backend snapshot, and index snapshot.
-func NewSnapshot(namespace string, backendSnapshot backend.Snapshot, store *Store) *Snapshot {
+// NewSnapshot creates a new Snapshot with the given backend snapshot and store.
+func NewSnapshot(backendSnapshot backend.Snapshot, store *Store) *Snapshot {
 	return &Snapshot{
-		namespace:  namespace,
 		snapshot:   backendSnapshot,
 		eventCache: NewEventCache(store),
 		store:      store,

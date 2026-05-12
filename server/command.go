@@ -235,11 +235,6 @@ func AcquirePutCommand(server *Server, request *etcdserverpb.PutRequest) *PutCom
 	cmd := putCommandPool.Get().(*PutCommand)
 	cmd.server = server
 	cmd.request = request
-	if store, ok := server.store.(*Store); ok {
-		cmd.namespace = store.namespace
-	} else {
-		cmd.namespace = ""
-	}
 	cmd.keys[0] = request.Key
 	return cmd
 }
@@ -1446,7 +1441,7 @@ func (cq *CommandQueue) prefetchKeysIntoCache(ctx context.Context, store *Store,
 	}
 
 	// Use the event-based path (kv_events/kv_latest tables)
-	return cq.prefetchKeysFromEvents(ctx, txn.backendTxn, txn.namespace, userKeys, eventIDs)
+	return cq.prefetchKeysFromEvents(ctx, txn.backendTxn, userKeys, eventIDs)
 }
 
 // prefetchMetadataOnly uses a single join query to fetch only metadata (no values).
@@ -1732,7 +1727,7 @@ type CacheEntry struct {
 // Step 2: Query kv_events only for cache misses
 // Step 3: Queue cache writes for async processing and build PrefetchedData
 // Returns: prefetched data, pending cache writes, error
-func (cq *CommandQueue) prefetchKeysFromEvents(ctx context.Context, txn backend.Txn, namespace string, userKeys map[string][]byte, keyToEventID map[string]int64) (map[string]*PrefetchedData, []CacheEntry, error) {
+func (cq *CommandQueue) prefetchKeysFromEvents(ctx context.Context, txn backend.Txn, userKeys map[string][]byte, keyToEventID map[string]int64) (map[string]*PrefetchedData, []CacheEntry, error) {
 	// Step 1: Batch check bitcache for all event_ids
 	store := cq.server.store.(*Store)
 	events := make(map[string]*backend.Event, len(keyToEventID))
@@ -2112,23 +2107,17 @@ func summarizeInts(vals []int) string {
 
 // PutCommand implements Command for Put operations
 type PutCommand struct {
-	server    *Server
-	request   *etcdserverpb.PutRequest
-	namespace string
-	keys      [][]byte // Cached keys slice to avoid allocation on each Keys() call
+	server  *Server
+	request *etcdserverpb.PutRequest
+	keys    [][]byte // Cached keys slice to avoid allocation on each Keys() call
 }
 
 // NewPutCommand creates a new Put command
 func NewPutCommand(server *Server, request *etcdserverpb.PutRequest) *PutCommand {
-	namespace := ""
-	if store, ok := server.store.(*Store); ok {
-		namespace = store.namespace
-	}
 	return &PutCommand{
-		server:    server,
-		request:   request,
-		namespace: namespace,
-		keys:      [][]byte{request.Key}, // Allocate once at creation
+		server:  server,
+		request: request,
+		keys:    [][]byte{request.Key}, // Allocate once at creation
 	}
 }
 

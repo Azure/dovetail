@@ -97,7 +97,6 @@ type WatermarkSubscriber interface {
 
 type Store struct {
 	backend    backend.Backend
-	namespace  string
 	instanceID string // Unique identifier for this instance in the cluster
 
 	cancelFn context.CancelFunc
@@ -188,7 +187,7 @@ type Store struct {
 
 // NewStore creates a new Store with a provided index implementation.
 // This allows using either MemoryIndex or DiskIndex based on configuration.
-func NewStore(be backend.Backend, namespace string, cacheDir string, cacheMemorySize, cacheSegmentSize int64) Storer {
+func NewStore(be backend.Backend, cacheDir string, cacheMemorySize, cacheSegmentSize int64) Storer {
 	// Generate unique instance ID (hostname + process ID + timestamp)
 	hostname, _ := os.Hostname()
 	instanceID := fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), time.Now().UnixNano())
@@ -200,7 +199,6 @@ func NewStore(be backend.Backend, namespace string, cacheDir string, cacheMemory
 
 	store := &Store{
 		backend:         be,
-		namespace:       namespace,
 		instanceID:      instanceID,
 		sequenceManager: sequenceManager,
 		cacheManager:    NewCacheManager(cacheDir, cacheMemorySize, cacheSegmentSize, 0, 0), // cache params set later via Store config
@@ -213,7 +211,7 @@ func NewStore(be backend.Backend, namespace string, cacheDir string, cacheMemory
 		pool = pgBackend.GetPool()
 	}
 	store.pool = pool
-	store.watchRegistry = NewWatchRegistry(store, pool, instanceID, namespace)
+	store.watchRegistry = NewWatchRegistry(store, pool, instanceID)
 
 	return store
 }
@@ -308,7 +306,7 @@ func (s *Store) Open(ctx context.Context) error {
 	compactedRev := s.loadCompactedRevision(ctx)
 	logger.InfoContext(ctx, "Store opened", "section", "init_revision", "duration", time.Since(initRevisionStart))
 
-	logger.InfoContext(ctx, "Store opened", "namespace", s.namespace,
+	logger.InfoContext(ctx, "Store opened",
 		"revision", s.Revision(),
 		"compactedRevision", compactedRev)
 
@@ -506,7 +504,6 @@ func (s *Store) BeginLease(ctx context.Context) (*Transaction, error) {
 
 	t := &Transaction{
 		backendTxn:         backendTxn,
-		namespace:          s.namespace,
 		watchRegistry:      s.watchRegistry,
 		committed:          make(chan struct{}),
 		transactionManager: s,
@@ -548,7 +545,6 @@ func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transac
 	t := &Transaction{
 		backendTxn:         backendTxn,
 		revision:           revision,
-		namespace:          s.namespace,
 		watchRegistry:      s.watchRegistry,
 		committed:          make(chan struct{}),
 		transactionManager: s,
@@ -581,7 +577,7 @@ func (s *Store) Snapshot(ctx context.Context) (*Snapshot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get snapshot: %w", err)
 	}
-	return NewSnapshot(s.namespace, snapshot, s), nil
+	return NewSnapshot(snapshot, s), nil
 }
 
 // GetBackendSnapshot returns a raw backend snapshot for direct database access.
@@ -615,7 +611,7 @@ func (s *Store) LivePollSnapshot(ctx context.Context) (*Snapshot, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to get live-poll snapshot: %w", err)
 		}
-		return NewSnapshot(s.namespace, snapshot, s), nil
+		return NewSnapshot(snapshot, s), nil
 	}
 	return s.Snapshot(ctx)
 }
@@ -763,7 +759,7 @@ func (s *Store) MatchWatchPatternKeys(keys []string) map[string]struct{} {
 	}
 	matched := make(map[string]struct{})
 	for _, k := range keys {
-		for _, wik := range s.watchRegistry.Match(s.namespace, []byte(k)) {
+		for _, wik := range s.watchRegistry.Match([]byte(k)) {
 			matched[wik.PatternKey] = struct{}{}
 		}
 	}
@@ -1200,7 +1196,7 @@ func (s *Store) GetEventsOrderedStateless(ctx context.Context, entries []backend
 		}
 		defer snapshot.Close()
 
-		serverSnapshot := NewSnapshot(s.namespace, snapshot, s)
+		serverSnapshot := NewSnapshot(snapshot, s)
 		return serverSnapshot.GetEventsOrdered(ctx, entries)
 	}
 	defer fetcher.Close()

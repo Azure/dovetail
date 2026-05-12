@@ -56,8 +56,6 @@ type pendingLeaseGrant struct {
 }
 
 type Transaction struct {
-	namespace string
-
 	// Revision is the revision number assigned to this transaction
 	revision int64
 
@@ -114,28 +112,23 @@ func (t *Transaction) GetWatchRegistry() *WatchRegistry {
 	return t.watchRegistry
 }
 
-// GetNamespace returns the namespace
-func (t *Transaction) GetNamespace() string {
-	return t.namespace
-}
-
 // GetRevision returns the revision number assigned to this transaction
 func (t *Transaction) GetRevision() int64 {
 	return t.revision
 }
 
 func (t *Transaction) RangePrefix(ctx context.Context, key []byte, fn func(key []byte, packed PackedRevisionEntry) (bool, error)) error {
-	snapshot := NewSnapshot(t.namespace, NewTxnSnapshotAdapter(t.backendTxn), t.store)
+	snapshot := NewSnapshot(NewTxnSnapshotAdapter(t.backendTxn), t.store)
 	return snapshot.RangePrefix(ctx, key, fn)
 }
 
 func (t *Transaction) Range(ctx context.Context, minKey, maxKey []byte, fn func(key []byte, entry PackedRevisionEntry) (bool, error)) error {
-	snapshot := NewSnapshot(t.namespace, NewTxnSnapshotAdapter(t.backendTxn), t.store)
+	snapshot := NewSnapshot(NewTxnSnapshotAdapter(t.backendTxn), t.store)
 	return snapshot.Range(ctx, minKey, maxKey, fn)
 }
 
 func (t *Transaction) GetAtRevision(ctx context.Context, key []byte, revision int64) (*mvccpb.Event, error) {
-	snapshot := NewSnapshot(t.namespace, NewTxnSnapshotAdapter(t.backendTxn), t.store)
+	snapshot := NewSnapshot(NewTxnSnapshotAdapter(t.backendTxn), t.store)
 	return snapshot.GetAtRevision(ctx, key, revision)
 }
 
@@ -211,7 +204,7 @@ func (t *Transaction) parseWatchPattern(seqKey []byte) (WatchPatternType, []byte
 // This returns WatchIndexEntry structs that will be written to the relational table.
 func (t *Transaction) collectWatchIndexWrites(key []byte, entry *RevisionEntry) []*backend.WatchIndexEntry {
 	// Match watch patterns for this key
-	matches := t.watchRegistry.Match(t.namespace, key)
+	matches := t.watchRegistry.Match(key)
 	if len(matches) == 0 {
 		return nil
 	}

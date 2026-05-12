@@ -58,7 +58,6 @@ services:
       - --port=3379
       - --backend=postgres
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
-      - --namespace=dovetail
       - --cache-memory-size=4294967296
       - --grpc-address=dovetail-1:50051
     depends_on:
@@ -82,7 +81,6 @@ services:
       - --port=3379
       - --backend=postgres
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
-      - --namespace=dovetail
       - --cache-memory-size=4294967296
       - --grpc-address=dovetail-2:50051
     depends_on:

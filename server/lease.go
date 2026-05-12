@@ -5,8 +5,6 @@ package server
 
 import (
 	"context"
-	"encoding/binary"
-	"errors"
 	"fmt"
 	"math/rand"
 	"time"
@@ -459,27 +457,6 @@ func (s *Server) LeaseLeases(ctx context.Context, _ *etcdserverpb.LeaseLeasesReq
 		Header: newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store)),
 		Leases: leases,
 	}, nil
-}
-
-// extractLeaseIDFromKey extracts the lease ID from a packed lease key
-func (s *Server) extractLeaseIDFromKey(key []byte) (int64, error) {
-	// Lease key format: namespace_len(2) + namespace + "/lease/" + lease_id(8)
-	if len(key) < 2 {
-		return 0, errors.New("invalid lease key: too short")
-	}
-
-	namespaceLen := int(binary.BigEndian.Uint16(key[:2]))
-	expectedMinLen := 2 + namespaceLen + 7 + 8 // namespace_len + namespace + "/lease/" + lease_id
-
-	if len(key) < expectedMinLen {
-		return 0, errors.New("invalid lease key: insufficient length")
-	}
-
-	// Extract lease ID from the last 8 bytes
-	leaseIDBytes := key[len(key)-8:]
-	leaseID := int64(binary.BigEndian.Uint64(leaseIDBytes))
-
-	return leaseID, nil
 }
 
 // getKeysForLease finds all keys associated with a specific lease ID using kv_key_leases
