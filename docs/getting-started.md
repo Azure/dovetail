@@ -74,7 +74,6 @@ services:
     command:
       - --port=3379
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
-      - --namespace=default
     depends_on:
       postgres:
         condition: service_healthy
@@ -129,7 +128,6 @@ First, start Dovetail with the Docker Compose setup above, or run it directly:
 ```bash
 ./dovetail \
   --port=3379 \
-  --namespace=k3s \
   --postgres-dsn="postgres://postgres:postgres@localhost:5432/dovetail?sslmode=disable"
 ```
 
@@ -174,7 +172,6 @@ kubectl get pods -A
 
 ```bash
 ./dovetail \
-  --namespace=my-cluster \
   --postgres-dsn="postgres://user:pass@localhost:5432/dovetail?sslmode=disable"
 ```
 
@@ -182,7 +179,6 @@ kubectl get pods -A
 
 ```bash
 ./dovetail \
-  --namespace=my-cluster \
   --postgres-dsn="postgres://user:pass@localhost:5432/dovetail?sslmode=disable" \
   --cert-file=/path/to/server.crt \
   --key-file=/path/to/server.key \
@@ -195,7 +191,6 @@ kubectl get pods -A
 ```bash
 ./dovetail \
   --port=2379 \
-  --namespace=my-cluster \
   --postgres-dsn="postgres://user:pass@localhost:5432/dovetail?sslmode=disable"
 ```
 
@@ -205,7 +200,6 @@ kubectl get pods -A
 
 | Flag | Description | Example |
 |------|-------------|---------|
-| `--namespace` | Cluster identity (required) | `--namespace=prod` |
 | `--postgres-dsn` | PostgreSQL connection string | `--postgres-dsn="postgres://..."` |
 
 ### Optional Flags
@@ -260,15 +254,6 @@ etcdctl watch /key
 Dovetail includes a management CLI:
 
 ```bash
-# List namespaces
-./dovetail-ctl --postgres-dsn="postgres://..." namespace list
-
-# Create namespace
-./dovetail-ctl --postgres-dsn="postgres://..." namespace create my-namespace
-
-# Delete namespace
-./dovetail-ctl --postgres-dsn="postgres://..." namespace delete my-namespace
-
 # Compact old revisions
 ./dovetail-ctl --postgres-dsn="postgres://..." compact --revision=1000
 ```

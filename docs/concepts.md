@@ -224,19 +224,18 @@ etcdctl lease keep-alive $lease
 # Key is deleted when lease expires or client stops keeping alive
 ```
 
-## Namespaces
+## Data Isolation
 
-Namespaces provide data isolation for multi-tenancy.
+Dovetail supports data isolation at the PostgreSQL level. Multiple independent Dovetail deployments can share the same PostgreSQL infrastructure by using separate databases or schemas, each with its own dedicated database user.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                       Multi-Tenant Architecture                          │
+│                       PostgreSQL Database                                │
 │                                                                         │
 │  ┌───────────────────────────────────────────────────────────────────┐  │
-│  │                      PostgreSQL Database                          │  │
 │  │                                                                   │  │
 │  │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐               │  │
-│  │  │ Namespace:  │  │ Namespace:  │  │ Namespace:  │               │  │
+│  │  │  Schema:    │  │  Schema:    │  │  Schema:    │               │  │
 │  │  │  "prod"     │  │  "staging"  │  │  "dev"      │               │  │
 │  │  │             │  │             │  │             │               │  │
 │  │  │  /foo = a   │  │  /foo = x   │  │  /foo = 1   │               │  │
@@ -246,33 +245,17 @@ Namespaces provide data isolation for multi-tenancy.
 │  │  Same keys, completely isolated data                              │  │
 │  └───────────────────────────────────────────────────────────────────┘  │
 │                                                                         │
-│  Dovetail Instance                                                      │
-│  └── --namespace=prod (one namespace per instance)                      │
+│  Each Dovetail instance connects with a dedicated PostgreSQL user       │
+│  whose search_path points to its own schema.                            │
 │                                                                         │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Namespace Properties
+### Isolation Properties
 
-- Each Dovetail instance serves one namespace
-- Namespaces share PostgreSQL tables but have isolated data
-- Namespace is specified at server startup
-- Namespace names: alphanumeric plus hyphens
-
-### Creating Namespaces
-
-Namespaces are created implicitly when a Dovetail instance starts. Use `dovetail-ctl` for management:
-
-```bash
-# List namespaces
-dovetail-ctl --postgres-dsn="..." namespace list
-
-# Create namespace
-dovetail-ctl --postgres-dsn="..." namespace create my-namespace
-
-# Delete namespace (removes all data!)
-dovetail-ctl --postgres-dsn="..." namespace delete my-namespace
-```
+- Each deployment uses a dedicated PostgreSQL schema and user
+- Schemas share PostgreSQL tables structure but have isolated data
+- Isolation is configured via the PostgreSQL DSN (connection string)
 
 ## Transactions
 

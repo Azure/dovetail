@@ -37,7 +37,6 @@ etcd is designed for small-scale coordination workloads:
 Dovetail is well-suited for:
 
 - **Large-scale Kubernetes**: Clusters with many nodes or objects
-- **Multi-tenant platforms**: Multiple namespaces sharing infrastructure
 - **Existing PostgreSQL infrastructure**: Organizations already running PostgreSQL
 - **Simplified operations**: Teams familiar with PostgreSQL but not etcd
 
@@ -88,16 +87,16 @@ All data is stored in PostgreSQL:
 - All instances are stateless and equivalent
 - PostgreSQL handles consistency and durability
 
-### Multi-Tenancy
+### Data Isolation
 
-Run multiple independent clusters in a single PostgreSQL database:
+Run multiple independent clusters using separate PostgreSQL databases or schemas:
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                         PostgreSQL Database                              │
 │                                                                         │
 │  ┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐         │
-│  │   Namespace A   │  │   Namespace B   │  │   Namespace C   │         │
+│  │   Schema A      │  │   Schema B      │  │   Schema C      │         │
 │  │                 │  │                 │  │                 │         │
 │  │  K3s Cluster 1  │  │  K3s Cluster 2  │  │  K3s Cluster 3  │         │
 │  └─────────────────┘  └─────────────────┘  └─────────────────┘         │
@@ -172,7 +171,7 @@ docker run -d --name postgres \
 
 docker run -d --name dovetail \
   --link postgres \
-  dovetail --namespace=default \
+  dovetail \
   --postgres-dsn="postgres://postgres:secret@postgres/postgres"
 
 # Use etcdctl

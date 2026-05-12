@@ -88,7 +88,7 @@ This happens when you request a revision that has been removed during a compacti
 
 **Symptom**: A Get request returns no result for a key you expect to exist.
 
-*   **Wrong Namespace**: Verify that the Dovetail instance is using the correct `--namespace` and `--postgres-dsn`.
+*   **Wrong DSN**: Verify that the Dovetail instance is using the correct `--postgres-dsn`.
 *   **Expired Lease**: Check if the key was attached to a lease that expired.
 *   **Old Revision**: Ensure you aren't reading from an old revision where the key didn't exist yet.
 
@@ -110,14 +110,6 @@ This happens when you request a revision that has been removed during a compacti
 *   **Optimize**: Identify expensive queries or high GC pressure using CPU profiles.
 
 ## Startup Issues
-
-### Invalid Namespace
-
-**Symptom**: `Error: invalid namespace 'my_ns': namespace must contain only letters, numbers, and hyphens`
-
-Dovetail namespaces only support alphanumeric characters and hyphens.
-*   **Valid**: `prod`, `cluster-1`, `k3s-data`.
-*   **Invalid**: `my_ns`, `cluster.1`.
 
 ### Port Already in Use
 

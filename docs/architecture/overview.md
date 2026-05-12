@@ -199,13 +199,9 @@ Dovetail scales horizontally by adding more application instances:
 | **Watch connections** | Add more Dovetail instances |
 | **Storage** | Non-partitioned tables with background row-level compaction |
 
-### Multi-Tenancy
+### Data Isolation
 
-Dovetail supports multiple independent namespaces within a single PostgreSQL database:
-
-- Each namespace has isolated key-value data
-- Namespaces share database infrastructure but not data
-- Namespace is specified at server startup via `--namespace` flag
+Dovetail supports data isolation at the PostgreSQL database/schema level. Multiple independent Dovetail deployments can share the same PostgreSQL infrastructure by using separate databases or schemas.
 
 ## Comparison with etcd
 

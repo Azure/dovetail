@@ -14,7 +14,6 @@ When running as a systemd service, all configuration is typically done through
 
 | Flag | Environment Variable | Description |
 |------|---------------------|-------------|
-| `--namespace` | `DOVETAIL_NAMESPACE` | Namespace identifier for this instance. Must contain only letters, numbers, and hyphens. |
 | `--postgres-dsn` | `DOVETAIL_POSTGRES_DSN` | PostgreSQL connection string (visible in `ps` — use DSN file in production) |
 | `--postgres-dsn-file` | `DOVETAIL_POSTGRES_DSN_FILE` | Path to file containing PostgreSQL connection string (recommended for production) |
 
@@ -276,17 +275,6 @@ with clear error messages:
 | Cache shards | `--cache-shard-count` must be a power of 2 |
 | DSN exclusivity | `--postgres-dsn` and `--postgres-dsn-file` are mutually exclusive |
 
-### Namespace Validation
-
-Namespace must:
-- Not be empty
-- Contain only letters (a-z, A-Z), numbers (0-9), and hyphens (-)
-
-Invalid namespaces:
-- `my_namespace` (underscore not allowed)
-- `my.namespace` (dot not allowed)
-- `` (empty)
-
 ### DSN Validation
 
 The PostgreSQL DSN is validated at startup. Common errors:
@@ -342,7 +330,6 @@ Enable TLS encryption for client connections:
 
 ```bash
 dovetail \
-  --namespace=default \
   --postgres-dsn="postgres://..." \
   --cert-file=/etc/dovetail/server.crt \
   --key-file=/etc/dovetail/server.key
@@ -359,7 +346,6 @@ Require client certificates:
 
 ```bash
 dovetail \
-  --namespace=default \
   --postgres-dsn="postgres://..." \
   --cert-file=/etc/dovetail/server.crt \
   --key-file=/etc/dovetail/server.key \
@@ -381,14 +367,11 @@ etcdctl \
 
 ### Cache Directory
 
-The cache directory stores the Pebble-backed disk cache. Each namespace gets a subdirectory:
+The cache directory stores the Pebble-backed disk cache:
 
 ```
 /var/lib/dovetail/cache/
-├── namespace1/
-│   └── (Pebble LSM data files)
-└── namespace2/
-    └── (Pebble LSM data files)
+└── (Pebble LSM data files)
 ```
 
 ### Cache Sizing
@@ -444,7 +427,6 @@ dovetail --read-workers=8 ...
 ```bash
 dovetail \
   --port=3379 \
-  --namespace=dev \
   --postgres-dsn="postgres://postgres:postgres@localhost:5432/dovetail?sslmode=disable" \
   --cache-dir=/tmp/dovetail-cache
 ```
@@ -454,7 +436,6 @@ dovetail \
 ```bash
 dovetail \
   --port=3379 \
-  --namespace=prod \
   --postgres-dsn="postgres://dovetail:secret@db.internal:5432/dovetail?sslmode=require" \
   --cert-file=/etc/dovetail/server.crt \
   --key-file=/etc/dovetail/server.key \
@@ -467,7 +448,6 @@ dovetail \
 ```bash
 dovetail \
   --port=3379 \
-  --namespace=prod \
   --postgres-dsn="postgres://dovetail:secret@db.internal:5432/dovetail?sslmode=verify-full&sslrootcert=/etc/dovetail/db-ca.crt" \
   --cert-file=/etc/dovetail/server.crt \
   --key-file=/etc/dovetail/server.key \
@@ -482,7 +462,6 @@ dovetail \
 ```bash
 dovetail \
   --port=3379 \
-  --namespace=k3s-cluster \
   --postgres-dsn="postgres://dovetail:secret@localhost:5432/dovetail?sslmode=disable" \
   --cache-dir=/var/lib/dovetail/cache
 ```
@@ -492,10 +471,6 @@ dovetail \
 The management CLI uses the same PostgreSQL DSN:
 
 ```bash
-# Namespace operations
-dovetail-ctl namespace list \
-  --postgres-dsn="postgres://..."
-
 # TLS certificate generation
 dovetail-ctl tls ca --output-dir=/etc/dovetail/pki
 dovetail-ctl tls server \

@@ -21,7 +21,6 @@ docker run -d \
   -p 3379:3379 \
   -e POSTGRES_DSN="postgres://user:pass@host:5432/dovetail?sslmode=disable" \
   ghcr.io/azure/dovetail:latest \
-  --namespace=default \
   --postgres-dsn="$POSTGRES_DSN"
 ```
 
@@ -49,7 +48,6 @@ services:
     ports:
       - "3379:3379"
     command:
-      - --namespace=default
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
     depends_on:
       postgres:
@@ -74,7 +72,6 @@ Type=simple
 User=dovetail
 Group=dovetail
 ExecStart=/usr/local/bin/dovetail \
-    --namespace=default \
     --postgres-dsn=postgres://dovetail:password@localhost:5432/dovetail?sslmode=disable \
     --cache-dir=/var/lib/dovetail/cache
 Restart=always
@@ -97,7 +94,7 @@ sudo systemctl start dovetail
 
 ### Load Balancer Configuration
 
-Dovetail uses gRPC, so it needs Layer 4 (TCP) load balancing. Multiple Dovetail instances for the same namespace can sit behind a load balancer. Since instances are stateless, any instance can handle any request for its assigned namespace.
+Dovetail uses gRPC, so it needs Layer 4 (TCP) load balancing. Multiple Dovetail instances can sit behind a load balancer. Since instances are stateless, any instance can handle any request.
 
 #### HAProxy Example
 
@@ -180,7 +177,7 @@ For more database details, see the [PostgreSQL guide](postgresql.md).
 
 ### Dovetail HA
 
-Deploy multiple Dovetail instances for redundancy. Since Dovetail instances are stateless, any instance can handle any request for its assigned namespace.
+Deploy multiple Dovetail instances for redundancy. Since Dovetail instances are stateless, any instance can handle any request.
 
 A load balancer is **not required** but can be used. In Kubernetes, the API server maintains long-lived gRPC connections to etcd, and the total connection count is relatively low compared to the number of clients connecting to the API server itself.
 
@@ -198,18 +195,18 @@ Secure your deployment with TLS. Dovetail supports both server-side TLS and mutu
 
 ## Multi-Tenancy
 
-Dovetail supports multi-tenancy through namespaces. Each namespace maps to a separate PostgreSQL schema and database user, providing strong data isolation.
+Dovetail supports multi-tenancy through PostgreSQL schema-level isolation. Each tenant uses a separate PostgreSQL schema and database user, providing strong data isolation.
 
-Each namespace:
+Each tenant:
 *   Has its own PostgreSQL schema and dedicated database user.
-*   Needs its own set of Dovetail instances, each configured with the appropriate `--postgres-dsn` and `--namespace`.
+*   Needs its own set of Dovetail instances, each configured with the appropriate `--postgres-dsn`.
 *   Can share the same PostgreSQL server, or use a dedicated database for additional isolation.
 
 This architecture supports several scaling strategies:
 
-*   **Schema-based sharding** — Compatible with [Citus](https://www.citusdata.com/) for automatic distribution of namespace schemas across PostgreSQL nodes.
-*   **Multiple PostgreSQL databases** — Namespaces can be spread across separate PostgreSQL databases or servers for stronger resource isolation.
+*   **Schema-based sharding** — Compatible with [Citus](https://www.citusdata.com/) for automatic distribution of schemas across PostgreSQL nodes.
+*   **Multiple PostgreSQL databases** — Tenants can be spread across separate PostgreSQL databases or servers for stronger resource isolation.
 *   **CockroachDB** — Compatible with [CockroachDB](https://www.cockroachlabs.com/) as a PostgreSQL-compatible backend, providing built-in distributed storage and automatic replication.
-*   **Kubernetes operator** — The [dovetail-operator](https://github.com/Azure/dovetail-operator) automates namespace provisioning and lifecycle management on Kubernetes.
+*   **Kubernetes operator** — The [dovetail-operator](https://github.com/Azure/dovetail-operator) automates tenant provisioning and lifecycle management on Kubernetes.
 
 For more information, see the [Namespace Management](namespace-management.md) guide.

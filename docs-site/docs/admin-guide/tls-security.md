@@ -26,7 +26,6 @@ This mode encrypts the connection but doesn't require client certificates.
 
 ```bash
 dovetail \
-  --namespace=default \
   --postgres-dsn="..." \
   --cert-file=/etc/dovetail/server.crt \
   --key-file=/etc/dovetail/server.key
@@ -44,7 +43,6 @@ This mode requires both the server and the client to present certificates signed
 
 ```bash
 dovetail \
-  --namespace=default \
   --postgres-dsn="..." \
   --cert-file=/etc/dovetail/server.crt \
   --key-file=/etc/dovetail/server.key \

@@ -17,7 +17,6 @@ See [Deployment](deployment.md) for details.
 
 | Flag | Environment Variable | Description |
 |:---|:---|:---|
-| `--namespace` | `DOVETAIL_NAMESPACE` | Namespace identifier. Must contain only letters, numbers, and hyphens. |
 | `--postgres-dsn` | `DOVETAIL_POSTGRES_DSN` | PostgreSQL connection string (visible in `ps` — use DSN file in production). |
 | `--postgres-dsn-file` | `DOVETAIL_POSTGRES_DSN_FILE` | Path to file containing PostgreSQL connection string (recommended for production). |
 
@@ -279,14 +278,6 @@ Dovetail validates flag combinations at startup and rejects invalid configuratio
 | Cache shards | `--cache-shard-count` must be a power of 2 |
 | DSN exclusivity | `--postgres-dsn` and `--postgres-dsn-file` are mutually exclusive |
 
-### Namespace Validation
-
-Namespaces must:
-- Not be empty
-- Contain only letters (a-z, A-Z), numbers (0-9), and hyphens (-)
-
-**Invalid examples:** `my_namespace` (underscore), `my.namespace` (dot).
-
 ### DSN Validation
 
 The PostgreSQL DSN is validated at startup. Common errors:
@@ -336,14 +327,11 @@ postgres://user:password@localhost:5432/dovetail?pool_max_conns=50&pool_min_conn
 
 ### Cache Directory
 
-Each namespace gets its own subdirectory:
+The cache directory stores the Pebble-backed disk cache:
 
 ```
 /var/lib/dovetail/cache/
-├── namespace1/
-│   └── (Pebble LSM data files)
-└── namespace2/
-    └── (Pebble LSM data files)
+└── (Pebble LSM data files)
 ```
 
 ### Cache Sizing
@@ -393,7 +381,6 @@ dovetail --read-workers=8 ...
 ```bash
 dovetail \
   --port=3379 \
-  --namespace=dev \
   --postgres-dsn="postgres://postgres:postgres@localhost:5432/dovetail?sslmode=disable" \
   --cache-dir=/tmp/dovetail-cache
 ```
@@ -403,7 +390,6 @@ dovetail \
 ```bash
 dovetail \
   --port=3379 \
-  --namespace=prod \
   --postgres-dsn="postgres://dovetail:secret@db.internal:5432/dovetail?sslmode=require" \
   --cert-file=/etc/dovetail/server.crt \
   --key-file=/etc/dovetail/server.key \
@@ -416,7 +402,6 @@ dovetail \
 ```bash
 dovetail \
   --port=3379 \
-  --namespace=k3s-cluster \
   --postgres-dsn="postgres://dovetail:secret@localhost:5432/dovetail?sslmode=disable" \
   --cache-dir=/var/lib/dovetail/cache
 ```

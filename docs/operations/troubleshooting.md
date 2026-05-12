@@ -199,7 +199,7 @@ Error: rpc error: code = OutOfRange desc = required revision has been compacted
 | Cause | Solution |
 |-------|----------|
 | Key doesn't exist | Verify key spelling/encoding |
-| Wrong namespace | Check Dovetail `--namespace` |
+| Wrong DSN | Check Dovetail `--postgres-dsn` |
 | Lease expired | Key was deleted with lease |
 | Read at old revision | Use current revision |
 
@@ -295,17 +295,14 @@ du -sh /var/lib/dovetail/cache/*
 
 ## Startup Issues
 
-### Invalid Namespace
+### Invalid Configuration
 
 **Symptom:**
 ```
-Error: invalid namespace 'my_ns': namespace must contain only letters, numbers, and hyphens
+Error: invalid configuration
 ```
 
-**Solution:** Use valid namespace format (letters, numbers, hyphens only).
-
-Valid: `my-namespace`, `prod`, `cluster-1`
-Invalid: `my_namespace`, `my.ns`, `ns:1`
+**Solution:** Check all configuration flags and environment variables are valid.
 
 ### Schema Migration Failed
 

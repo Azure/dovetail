@@ -83,7 +83,7 @@ go tool pprof -http=:8080 http://localhost:6060/debug/pprof/profile
 Logs are output in structured JSON format:
 
 ```json
-{"time":"2024-01-15T10:30:00.000000Z","level":"INFO","msg":"Server listening","port":"3379","namespace":"default"}
+{"time":"2024-01-15T10:30:00.000000Z","level":"INFO","msg":"Server listening","port":"3379"}
 ```
 
 ### Runtime Log Level Change
@@ -104,7 +104,7 @@ Set initial log level via environment variable:
 
 ```bash
 export LOG_LEVEL=DEBUG
-dovetail --namespace=default --postgres-dsn="..."
+dovetail --postgres-dsn="..."
 ```
 
 ## Key Metrics
