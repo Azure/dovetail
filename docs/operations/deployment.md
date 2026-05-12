@@ -60,8 +60,7 @@ docker run -d \
   --name dovetail \
   -p 3379:3379 \
   -e POSTGRES_DSN="postgres://user:pass@host:5432/dovetail?sslmode=disable" \
-  dovetail \
-  --namespace=default \
+  ghcr.io/azure/dovetail:latest \
   --postgres-dsn="$POSTGRES_DSN"
 ```
 
@@ -88,7 +87,6 @@ services:
     ports:
       - "3379:3379"
     command:
-      - --namespace=default
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
     depends_on:
       postgres:
@@ -104,7 +102,7 @@ Dovetail ships with a systemd unit and environment file when installed from the
 deb/rpm package. All configuration is via `/etc/default/dovetail`:
 
 ```bash
-# 1. Edit the environment file (at minimum: DOVETAIL_NAMESPACE and DSN)
+# 1. Edit the environment file (at minimum: DSN)
 sudo vim /etc/default/dovetail
 
 # 2. Enable and start
@@ -209,7 +207,6 @@ spec:
       - name: dovetail
         image: dovetail:latest
         args:
-          - --namespace=k8s-datastore
           - --postgres-dsn=$(POSTGRES_DSN)
         ports:
         - containerPort: 3379
@@ -304,7 +301,6 @@ stringData:
 
 ```bash
 dovetail \
-  --namespace=default \
   --postgres-dsn="..." \
   --cert-file=/etc/dovetail/server.crt \
   --key-file=/etc/dovetail/server.key
@@ -314,7 +310,6 @@ dovetail \
 
 ```bash
 dovetail \
-  --namespace=default \
   --postgres-dsn="..." \
   --cert-file=/etc/dovetail/server.crt \
   --key-file=/etc/dovetail/server.key \
@@ -391,9 +386,9 @@ For Dovetail high availability:
 | All Dovetail instances | Service unavailable | Restart instances |
 | PostgreSQL primary | Service unavailable | PostgreSQL failover |
 
-## Multi-Tenancy
+## Data Isolation
 
-Deploy multiple namespaces for different workloads:
+Deploy separate Dovetail instances with different PostgreSQL databases or schemas for different workloads:
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -405,7 +400,6 @@ Deploy multiple namespaces for different workloads:
     ▼                       ▼                               ▼
 ┌─────────────┐       ┌─────────────┐               ┌─────────────┐
 │  Dovetail   │       │  Dovetail   │               │  Dovetail   │
-│ namespace:  │       │ namespace:  │               │ namespace:  │
 │   prod      │       │  staging    │               │   dev       │
 └──────┬──────┘       └──────┬──────┘               └──────┬──────┘
        │                     │                             │
@@ -418,10 +412,10 @@ Deploy multiple namespaces for different workloads:
                     └─────────────────┘
 ```
 
-Each namespace:
-- Has isolated data
+Each deployment:
+- Has isolated data via separate database schemas or databases
 - Requires separate Dovetail instance(s)
-- Shares PostgreSQL infrastructure
+- Can share PostgreSQL infrastructure
 
 ## Next Steps
 

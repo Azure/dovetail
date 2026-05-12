@@ -83,15 +83,11 @@ dovetail-ctl tls create-client-cert \
 | `--organization` | `Dovetail Client` | Organization name. |
 | `--valid-days` | `365` | Certificate validity in days. |
 
-## Namespace Commands
-
-The `namespace` subcommand group is reserved for future namespace management operations. Currently, namespace setup is performed using standard PostgreSQL tools. See the [Namespace Management](/admin-guide/namespace-management) guide for details.
-
 ## Examples
 
-### Complete Workflow: Setting up a Secure Namespace
+### Complete Workflow: Setting up a Secure Deployment
 
-1.  **Set up the namespace in PostgreSQL**:
+1.  **Set up the database schema in PostgreSQL**:
     ```sql
     CREATE SCHEMA tenant_prod;
     CREATE USER dovetail_prod WITH PASSWORD 'secure-password';
@@ -113,7 +109,7 @@ The `namespace` subcommand group is reserved for future namespace management ope
 
 3.  **Start Dovetail with these settings**:
     ```bash
-    dovetail --namespace=prod \
+    dovetail \
       --postgres-dsn="postgres://dovetail_prod:secure-password@localhost:5432/dovetail" \
       --cert-file=certs/server.crt \
       --key-file=certs/server.key \

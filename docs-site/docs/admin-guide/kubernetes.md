@@ -54,7 +54,6 @@ spec:
       - name: dovetail
         image: ghcr.io/azure/dovetail:latest
         args:
-          - --namespace=k8s-datastore
           - --postgres-dsn=$(POSTGRES_DSN)
         ports:
         - containerPort: 3379

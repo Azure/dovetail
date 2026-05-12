@@ -64,49 +64,6 @@ VACUUM FULL;
 
 **Note**: `VACUUM FULL` locks tables and may impact availability.
 
-## Namespace Management
-
-### Listing Namespaces
-
-Query PostgreSQL directly:
-
-```sql
--- Find distinct namespaces (from key prefixes)
-SELECT DISTINCT substring(key::text, 1, position('/' in key::text) - 1)
-FROM kv_events
-LIMIT 100;
-```
-
-### Creating a Namespace
-
-Namespaces are created implicitly when a Dovetail instance starts:
-
-```bash
-dovetail --namespace=new-namespace --postgres-dsn="..."
-```
-
-### Deleting a Namespace
-
-**Warning**: This permanently deletes all data for the namespace.
-
-Currently, namespace deletion requires direct PostgreSQL queries:
-
-```sql
--- Delete all data for a namespace (BE CAREFUL!)
--- This affects all tables with namespace-scoped data
-
--- First, identify the namespace's data extent
-SELECT min(revision), max(revision)
-FROM kv_events
-WHERE key LIKE '\x...'  -- namespace prefix
-```
-
-For safe namespace deletion, consider:
-1. Stop all Dovetail instances for the namespace
-2. Backup the data first
-3. Delete via PostgreSQL
-4. Verify deletion
-
 ## Certificate Rotation
 
 ### Generating New Certificates
@@ -245,7 +202,7 @@ The cache directory can grow over time. Monitor and clean if needed:
 du -sh /var/lib/dovetail/cache/*
 
 # Clear cache (safe during operation, but impacts performance)
-rm -rf /var/lib/dovetail/cache/namespace/*
+rm -rf /var/lib/dovetail/cache/*
 ```
 
 **Note**: Clearing the cache is safe but causes temporary performance degradation as the cache rebuilds.
