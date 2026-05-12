@@ -23,7 +23,6 @@ func newTestCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&port, "port", "3379", "")
 	cmd.Flags().StringVar(&pprofPort, "pprof-port", "6060", "")
-	cmd.Flags().StringVar(&namespace, "namespace", "", "")
 	cmd.Flags().StringVar(&certFile, "cert-file", "", "")
 	cmd.Flags().StringVar(&keyFile, "key-file", "", "")
 	cmd.Flags().BoolVar(&clientCertAuth, "client-cert-auth", false, "")
@@ -184,7 +183,6 @@ func newTestCmd() *cobra.Command {
 func resetFlags() {
 	port = ""
 	pprofPort = ""
-	namespace = ""
 	certFile = ""
 	keyFile = ""
 	clientCertAuth = false
@@ -344,12 +342,6 @@ func TestResolveEnvVars(t *testing.T) {
 			name:      "default used when neither flag nor env var set",
 			checkFlag: "port",
 			want:      "3379",
-		},
-		{
-			name:      "string env var for namespace",
-			envVars:   map[string]string{"DOVETAIL_NAMESPACE": "prod-cluster"},
-			checkFlag: "namespace",
-			want:      "prod-cluster",
 		},
 		{
 			name:      "bool env var true",
@@ -699,32 +691,4 @@ func TestResolvePostgresDSN_ConflictDSNEnvAndFileFlag(t *testing.T) {
 	_, _, err := resolvePostgresDSN(cmd)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "conflicting configuration")
-}
-
-func TestIsValidNamespace(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name      string
-		namespace string
-		want      bool
-	}{
-		{name: "valid lowercase", namespace: "production", want: true},
-		{name: "valid with hyphens", namespace: "k3s-cluster-1", want: true},
-		{name: "valid uppercase", namespace: "MyCluster", want: true},
-		{name: "valid numbers only", namespace: "123", want: true},
-		{name: "empty string", namespace: "", want: false},
-		{name: "contains underscore", namespace: "my_cluster", want: false},
-		{name: "contains dot", namespace: "my.cluster", want: false},
-		{name: "contains space", namespace: "my cluster", want: false},
-		{name: "contains slash", namespace: "my/cluster", want: false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			got := isValidNamespace(tt.namespace)
-			assert.Equal(t, tt.want, got)
-		})
-	}
 }

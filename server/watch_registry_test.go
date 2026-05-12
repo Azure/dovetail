@@ -13,37 +13,35 @@ import (
 )
 
 func TestWatchRegistryExact(t *testing.T) {
-	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
-	namespace := "default"
+	registry := NewWatchRegistry(nil, nil, "test-instance")
 	key := []byte("/foo/bar")
 
 	// Register exact watch
 	registry.RegisterExact(key)
 
 	// Verify it matches
-	matches := registry.Match(namespace, key)
+	matches := registry.Match(key)
 	if len(matches) != 1 {
 		t.Errorf("Expected 1 match, got %d", len(matches))
 	}
 
 	// Different key should not match exact
 	otherKey := []byte("/foo/baz")
-	matches = registry.Match(namespace, otherKey)
+	matches = registry.Match(otherKey)
 	if len(matches) != 0 {
 		t.Error("Expected no match for different key")
 	}
 
 	// Unregister
 	registry.UnregisterExact(key)
-	matches = registry.Match(namespace, key)
+	matches = registry.Match(key)
 	if len(matches) != 0 {
 		t.Error("Expected no match after unregistration")
 	}
 }
 
 func TestWatchRegistryPrefix(t *testing.T) {
-	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
-	namespace := "default"
+	registry := NewWatchRegistry(nil, nil, "test-instance")
 
 	prefix := []byte("/foo/")
 
@@ -64,7 +62,7 @@ func TestWatchRegistryPrefix(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		matches := registry.Match(namespace, tc.key)
+		matches := registry.Match(tc.key)
 		hasPrefix := len(matches) > 0
 
 		if hasPrefix != tc.shouldMatch {
@@ -74,15 +72,14 @@ func TestWatchRegistryPrefix(t *testing.T) {
 
 	// Unregister
 	registry.UnregisterPrefix(prefix)
-	matches := registry.Match(namespace, []byte("/foo/bar"))
+	matches := registry.Match([]byte("/foo/bar"))
 	if len(matches) > 0 {
 		t.Error("Expected no match after unregistration")
 	}
 }
 
 func TestWatchRegistryRange(t *testing.T) {
-	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
-	namespace := "default"
+	registry := NewWatchRegistry(nil, nil, "test-instance")
 
 	start := []byte("/foo/")
 	end := []byte("/foo0")
@@ -106,7 +103,7 @@ func TestWatchRegistryRange(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		matches := registry.Match(namespace, tc.key)
+		matches := registry.Match(tc.key)
 		hasRange := len(matches) > 0
 
 		if hasRange != tc.shouldMatch {
@@ -116,15 +113,14 @@ func TestWatchRegistryRange(t *testing.T) {
 
 	// Unregister
 	registry.UnregisterRange(start, end)
-	matches := registry.Match(namespace, []byte("/foo/bar"))
+	matches := registry.Match([]byte("/foo/bar"))
 	if len(matches) > 0 {
 		t.Error("Expected no match after unregistration")
 	}
 }
 
 func TestWatchRegistryMultipleMatches(t *testing.T) {
-	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
-	namespace := "default"
+	registry := NewWatchRegistry(nil, nil, "test-instance")
 	key := []byte("/foo/bar")
 
 	// Register multiple patterns that all match the same key
@@ -133,7 +129,7 @@ func TestWatchRegistryMultipleMatches(t *testing.T) {
 	registry.RegisterPrefix([]byte("/foo/b"))
 	registry.RegisterRange([]byte("/foo/"), []byte("/foo0"))
 
-	matches := registry.Match(namespace, key)
+	matches := registry.Match(key)
 
 	// Should match: 1 exact + 2 prefixes + 1 range = 4 total
 	if len(matches) != 4 {
@@ -142,7 +138,7 @@ func TestWatchRegistryMultipleMatches(t *testing.T) {
 }
 
 func TestWatchRegistryStats(t *testing.T) {
-	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
+	registry := NewWatchRegistry(nil, nil, "test-instance")
 
 	// Register various watches
 	registry.RegisterExact([]byte("/foo"))
@@ -169,7 +165,7 @@ func TestWatchRegistryStats(t *testing.T) {
 }
 
 func TestWatchRegistryDuplicateRegistration(t *testing.T) {
-	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
+	registry := NewWatchRegistry(nil, nil, "test-instance")
 
 	key := []byte("/foo")
 	prefix := []byte("/foo/")
@@ -199,8 +195,7 @@ func TestWatchRegistryDuplicateRegistration(t *testing.T) {
 }
 
 func TestWatchRegistryMatch(t *testing.T) {
-	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
-	namespace := "default"
+	registry := NewWatchRegistry(nil, nil, "test-instance")
 	key := []byte("/foo/bar")
 
 	// Register multiple patterns
@@ -209,7 +204,7 @@ func TestWatchRegistryMatch(t *testing.T) {
 	registry.RegisterRange([]byte("/foo/"), []byte("/foo0"))
 
 	// Get matching watch index keys
-	matches := registry.Match(namespace, key)
+	matches := registry.Match(key)
 
 	// Verify correct number of matches: 1 exact + 1 prefix + 1 range = 3
 	if len(matches) != 3 {
@@ -225,14 +220,13 @@ func TestWatchRegistryMatch(t *testing.T) {
 }
 
 func TestWatchRegistryMatchNoMatches(t *testing.T) {
-	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
-	namespace := "default"
+	registry := NewWatchRegistry(nil, nil, "test-instance")
 	key := []byte("/unmatched/key")
 
 	// Don't register any watches
 
 	// Get matching watch index keys
-	matches := registry.Match(namespace, key)
+	matches := registry.Match(key)
 
 	// Should have no matches since no watches registered
 	if len(matches) != 0 {
@@ -241,8 +235,7 @@ func TestWatchRegistryMatchNoMatches(t *testing.T) {
 }
 
 func TestWatchRegistryConcurrency(t *testing.T) {
-	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
-	namespace := "default"
+	registry := NewWatchRegistry(nil, nil, "test-instance")
 
 	// Test concurrent registration and matching
 	done := make(chan bool)
@@ -261,7 +254,7 @@ func TestWatchRegistryConcurrency(t *testing.T) {
 	// Reader goroutine
 	go func() {
 		for i := 0; i < 100; i++ {
-			registry.Match(namespace, []byte("/foo/bar"))
+			registry.Match([]byte("/foo/bar"))
 			registry.Stats()
 		}
 		done <- true
@@ -319,7 +312,7 @@ func TestWatchRegistryVersionIncrement(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			wr := NewWatchRegistry(nil, nil, "test-instance", "default")
+			wr := NewWatchRegistry(nil, nil, "test-instance")
 
 			// First registration (new pattern) — returns 0 with nil store
 			v1 := tc.register(wr)
@@ -341,7 +334,7 @@ func TestWatchRegistryVersionIncrement(t *testing.T) {
 func TestWaitForPeerAck_NoVersion(t *testing.T) {
 	t.Parallel()
 
-	wr := NewWatchRegistry(nil, nil, "test-instance", "default")
+	wr := NewWatchRegistry(nil, nil, "test-instance")
 	ctx := context.Background()
 
 	start := time.Now()
@@ -358,7 +351,7 @@ func TestWaitForPeerAck_NoVersion(t *testing.T) {
 func TestWaitForPeerAck_NilStore(t *testing.T) {
 	t.Parallel()
 
-	wr := NewWatchRegistry(nil, nil, "test-instance", "default")
+	wr := NewWatchRegistry(nil, nil, "test-instance")
 	ctx := context.Background()
 
 	start := time.Now()
@@ -375,7 +368,7 @@ func TestWaitForPeerAck_NilStore(t *testing.T) {
 func TestWaitForPeerAck_CancelledContext(t *testing.T) {
 	t.Parallel()
 
-	wr := NewWatchRegistry(nil, nil, "test-instance", "default")
+	wr := NewWatchRegistry(nil, nil, "test-instance")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // Cancel immediately
 
@@ -389,14 +382,14 @@ func TestWaitForPeerAck_CancelledContext(t *testing.T) {
 func TestWatchRegistryStartupEpoch(t *testing.T) {
 	t.Parallel()
 
-	wr1 := NewWatchRegistry(nil, nil, "instance-1", "default")
+	wr1 := NewWatchRegistry(nil, nil, "instance-1")
 	assert.Greater(t, wr1.startupEpoch, int64(0),
 		"startup epoch should be positive (UnixNano)")
 
 	// Small sleep to ensure a different timestamp
 	time.Sleep(time.Millisecond)
 
-	wr2 := NewWatchRegistry(nil, nil, "instance-2", "default")
+	wr2 := NewWatchRegistry(nil, nil, "instance-2")
 	assert.Greater(t, wr2.startupEpoch, int64(0))
 	assert.NotEqual(t, wr1.startupEpoch, wr2.startupEpoch,
 		"different registries should have different startup epochs")
@@ -407,7 +400,7 @@ func TestWatchRegistryStartupEpoch(t *testing.T) {
 func TestWatchRegistryAckNotifyChannel(t *testing.T) {
 	t.Parallel()
 
-	wr := NewWatchRegistry(nil, nil, "test-instance", "default")
+	wr := NewWatchRegistry(nil, nil, "test-instance")
 
 	// Channel should be non-nil and buffered with capacity 1
 	require.NotNil(t, wr.ackNotifyCh)

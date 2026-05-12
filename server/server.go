@@ -62,7 +62,6 @@ type Options struct {
 	Port    string
 	Backend backend.Backend
 
-	Namespace         string
 	MaxWatchBatchSize int
 
 	// TLS configuration
@@ -216,7 +215,6 @@ type Options struct {
 type clusterInfo struct {
 	clusterId uint64
 	memberId  uint64
-	namespace string
 	raftTerm  uint64
 }
 
@@ -277,11 +275,10 @@ func NewServer(opts *Options) (*Server, error) {
 	info := clusterInfo{
 		clusterId: opts.Backend.GetClusterID(),
 		memberId:  rand.Uint64(),
-		namespace: opts.Namespace,
 		raftTerm:  1,
 	}
 
-	store := NewStore(opts.Backend, opts.Namespace, opts.CacheDir, opts.CacheMemorySize, opts.CacheSegmentSize)
+	store := NewStore(opts.Backend, opts.CacheDir, opts.CacheMemorySize, opts.CacheSegmentSize)
 
 	// Wire configurable tuning parameters to the concrete Store before Open() is called.
 	if concreteStore, ok := store.(*Store); ok {

@@ -154,7 +154,7 @@ func TestBuildCommitRequest_WatchIndexesSurvivePoolReturn(t *testing.T) {
 	t.Parallel()
 
 	// Set up a WatchRegistry with a prefix pattern that matches our test key.
-	registry := NewWatchRegistry(nil, nil, "test-instance", "default")
+	registry := NewWatchRegistry(nil, nil, "test-instance")
 	registry.prefixWatches["/registry/pods/"] = &WatchPattern{
 		Type:     WatchPatternPrefix,
 		Prefix:   []byte("/registry/pods/"),
@@ -162,7 +162,6 @@ func TestBuildCommitRequest_WatchIndexesSurvivePoolReturn(t *testing.T) {
 	}
 
 	txn := &Transaction{
-		namespace:          "default",
 		revision:           100,
 		watchRegistry:      registry,
 		pendingLatest:      make(map[string]*pendingEntry),

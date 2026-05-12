@@ -122,7 +122,6 @@ type WatchRegistry struct {
 	store                     *Store
 	pool                      *pgxpool.Pool // For pg_notify LISTEN/NOTIFY
 	instanceID                string
-	namespace                 string
 	registryHeartbeatInterval time.Duration
 	registryCleanupInterval   time.Duration
 	registryTTL               time.Duration
@@ -150,7 +149,7 @@ type WatchRegistry struct {
 
 // NewWatchRegistry creates a new watch registry with cluster coordination.
 // The pool parameter is optional and enables reactive pattern discovery via pg_notify.
-func NewWatchRegistry(store *Store, pool *pgxpool.Pool, instanceID string, namespace string) *WatchRegistry {
+func NewWatchRegistry(store *Store, pool *pgxpool.Pool, instanceID string) *WatchRegistry {
 	return &WatchRegistry{
 		exactWatches:              make(map[string]*WatchPattern),
 		prefixWatches:             make(map[string]*WatchPattern),
@@ -159,7 +158,6 @@ func NewWatchRegistry(store *Store, pool *pgxpool.Pool, instanceID string, names
 		store:                     store,
 		pool:                      pool,
 		instanceID:                instanceID,
-		namespace:                 namespace,
 		registryHeartbeatInterval: defaultRegistryHeartbeatInterval,
 		registryCleanupInterval:   defaultRegistryCleanupInterval,
 		registryTTL:               defaultRegistryTTL,
@@ -183,8 +181,7 @@ func (wr *WatchRegistry) Start(ctx context.Context) error {
 	wr.mu.Unlock()
 
 	logger.Info("WatchRegistry: Starting cluster coordination",
-		"instanceID", wr.instanceID,
-		"namespace", wr.namespace)
+		"instanceID", wr.instanceID)
 
 	// Register this instance in watch_registry_ack immediately so that
 	// checkPeerAcks can discover us. Without this, an instance with no
@@ -449,7 +446,7 @@ func (wr *WatchRegistry) GetInstanceID() string {
 // Match finds all watch patterns that match the given key and returns pre-computed watch index keys
 // Uses a monotonic sequence number per pattern for gap-free event consumption
 // Sequence allocation is deferred - the actual increment happens during writeWatchIndexes
-func (wr *WatchRegistry) Match(namespace string, key []byte) []WatchIndexKey {
+func (wr *WatchRegistry) Match(key []byte) []WatchIndexKey {
 	wr.mu.RLock()
 	defer wr.mu.RUnlock()
 

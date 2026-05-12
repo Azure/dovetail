@@ -13,11 +13,6 @@
 # REQUIRED — The service will not start without these
 # =============================================================================
 
-# Namespace identifier for this Dovetail instance. Must contain only letters,
-# numbers, and hyphens (e.g., "prod", "k3s-cluster-1").
-# CLI flag: --namespace
-#DOVETAIL_NAMESPACE=
-
 # PostgreSQL connection string. Use EXACTLY ONE of the two options below.
 #
 # Option 1: Inline DSN (visible in environment — avoid on shared hosts)
@@ -82,7 +77,7 @@
 # CACHE
 # =============================================================================
 
-# Directory for the disk-backed event cache. Each namespace gets a subdirectory.
+# Directory for the disk-backed event cache.
 # Compiled default is /tmp/dovetail-cache; /var/lib/dovetail/cache is recommended
 # for production deployments.
 # CLI flag: --cache-dir
@@ -104,7 +99,7 @@
 # CLI flag: --admin-ui
 #DOVETAIL_ADMIN_UI=true
 
-# Directory for admin metrics storage. Each namespace gets a subdirectory.
+# Directory for admin metrics storage.
 # CLI flag: --admin-metrics-dir
 #DOVETAIL_ADMIN_METRICS_DIR=/tmp/dovetail-admin-metrics
 

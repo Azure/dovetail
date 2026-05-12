@@ -70,7 +70,6 @@ var (
 	port           string
 	pprofPort      string
 	pprofAddress   string
-	namespace      string
 	certFile       string
 	keyFile        string
 	clientCertAuth bool
@@ -220,7 +219,6 @@ var envVarBindings = []envVarBinding{
 	{flag: "port", envVar: "DOVETAIL_PORT"},
 	{flag: "pprof-port", envVar: "DOVETAIL_PPROF_PORT"},
 	{flag: "pprof-address", envVar: "DOVETAIL_PPROF_ADDRESS"},
-	{flag: "namespace", envVar: "DOVETAIL_NAMESPACE"},
 
 	// TLS
 	{flag: "cert-file", envVar: "DOVETAIL_CERT_FILE"},
@@ -501,13 +499,6 @@ func main() {
 				return err
 			}
 
-			// Validate required flags after env-var resolution.
-			// We cannot use cobra's MarkFlagRequired because it checks
-			// before PreRunE, which is before env vars are resolved.
-			if namespace == "" {
-				return fmt.Errorf("namespace is required: use --namespace or DOVETAIL_NAMESPACE")
-			}
-
 			// Configure logger with request-id as a priority key
 			// This runs after flags are parsed so jsonLogs is available
 			loggerConfig := &logger.Config{
@@ -536,7 +527,6 @@ func main() {
 	rootCmd.Flags().StringVar(&port, "port", "3379", "Port to listen on")
 	rootCmd.Flags().StringVar(&pprofPort, "pprof-port", "6060", "Port for pprof server (default: 6060)")
 	rootCmd.Flags().StringVar(&pprofAddress, "pprof-address", "localhost", "Address for pprof/admin server to bind to (default: localhost)")
-	rootCmd.Flags().StringVar(&namespace, "namespace", "", "Namespace for this dovetail instance (required)")
 	rootCmd.Flags().StringVar(&certFile, "cert-file", "", "TLS certificate file")
 	rootCmd.Flags().StringVar(&keyFile, "key-file", "", "TLS key file")
 	rootCmd.Flags().BoolVar(&clientCertAuth, "client-cert-auth", false, "Enable client certificate authentication")
@@ -714,19 +704,6 @@ func main() {
 	}
 }
 
-// isValidNamespace validates that namespace contains only letters, numbers, and hyphens
-func isValidNamespace(namespace string) bool {
-	if namespace == "" {
-		return false
-	}
-	for _, ch := range namespace {
-		if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') && ch != '-' {
-			return false
-		}
-	}
-	return true
-}
-
 // parseDuration is a helper that parses a Go duration string with a descriptive flag name for errors.
 func parseDuration(flagName, value string) (time.Duration, error) {
 	d, err := time.ParseDuration(value)
@@ -737,11 +714,6 @@ func parseDuration(flagName, value string) (time.Duration, error) {
 }
 
 func runServer(cmd *cobra.Command, args []string) error {
-	// Validate namespace contains only letters, numbers, and hyphens
-	if !isValidNamespace(namespace) {
-		return fmt.Errorf("invalid namespace '%s': namespace must contain only letters, numbers, and hyphens", namespace)
-	}
-
 	// Configure runtime profiling for pprof data collection.
 	// Block profiling: records goroutines blocked on synchronization primitives.
 	// The rate is a nanosecond threshold — only events >= this duration are recorded.
@@ -1007,21 +979,17 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("unsupported backend type: %s (supported: postgres)", backendType)
 	}
 
-	// Use namespace as subdirectory within cache directory to support multiple instances
-	namespacedCacheDir := fmt.Sprintf("%s/%s", cacheDir, namespace)
-
 	opts := &server.Options{
 		Port:              port,
 		Backend:           backendImpl,
 		MaxWatchBatchSize: maxWatchBatchSize,
-		Namespace:         namespace,
 		// TLS configuration
 		CertFile:       certFile,
 		KeyFile:        keyFile,
 		ClientCertAuth: clientCertAuth,
 		TrustedCAFile:  trustedCAFile,
 		// Cache configuration
-		CacheDir:         namespacedCacheDir,
+		CacheDir:         cacheDir,
 		CacheMemorySize:  cacheMemorySize,
 		CacheSegmentSize: cacheSegmentSize,
 		// Batching configuration (resolved by PreRunE hook)
@@ -1034,7 +1002,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		MaxDeleteRange:  maxDeleteRange,
 		// Admin UI configuration
 		AdminEnabled:        adminEnabled,
-		AdminMetricsDir:     fmt.Sprintf("%s/%s", adminMetricsDir, namespace),
+		AdminMetricsDir:     adminMetricsDir,
 		AdminMetricsMaxDisk: adminMetricsMaxDisk,
 		// Worker tuning
 		WriteExecutors:   writeExecutors,
@@ -1159,7 +1127,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 	if err := server.Open(context.Background()); err != nil {
 		return fmt.Errorf("failed to open server: %w", err)
 	}
-	logger.Info("Server listening", "port", port, "namespace", namespace)
+	logger.Info("Server listening", "port", port)
 
 	// Start pprof + admin dashboard server.
 	// Must happen after server.Open() so the admin store is initialized.

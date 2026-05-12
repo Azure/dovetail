@@ -15,7 +15,6 @@ POSTGRES_TIER=""
 POSTGRES_STORAGE=128
 SSH_KEY_PATH=""
 SSH_KEY_PATH_USER_PROVIDED=false
-NAMESPACE=""
 SKIP_CONFIRMATION=false
 
 # Colors for output
@@ -81,7 +80,6 @@ Optional:
   --postgres-tier    PostgreSQL performance tier (e.g. P40, P50)
   --postgres-storage PostgreSQL storage size in GiB (default: 128)
   --ssh-key-path     Path to SSH public key (auto-detected from ~/.ssh/)
-  --namespace        Dovetail namespace (default: same as cluster-name)
   --yes, -y          Skip confirmation prompt
   --help             Show this help message
 
@@ -131,10 +129,6 @@ while [[ $# -gt 0 ]]; do
             SSH_KEY_PATH_USER_PROVIDED=true
             shift 2
             ;;
-        --namespace)
-            NAMESPACE="$2"
-            shift 2
-            ;;
         --yes|-y)
             SKIP_CONFIRMATION=true
             shift
@@ -158,8 +152,6 @@ if [[ ! "$CLUSTER_NAME" =~ ^[a-z0-9][a-z0-9-]*[a-z0-9]$|^[a-z0-9]$ ]]; then
     error "Cluster name must be lowercase alphanumeric with optional hyphens (not at start/end)"
 fi
 
-# Default namespace to cluster name
-NAMESPACE="${NAMESPACE:-$CLUSTER_NAME}"
 
 # Auto-detect or validate SSH key
 if [[ -z "$SSH_KEY_PATH" ]]; then
@@ -353,7 +345,6 @@ users:
 write_files:
   - path: /etc/default/dovetail
     content: |
-      DOVETAIL_NAMESPACE=${NAMESPACE}
       DOVETAIL_POSTGRES_DSN=${pg_dsn}
       DOVETAIL_CACHE_DIR=/var/lib/dovetail/cache
 EOF

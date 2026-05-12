@@ -18,7 +18,6 @@ services:
     command:
       - --port=3379
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
-      - --namespace=default
     depends_on:
       postgres:
         condition: service_healthy
