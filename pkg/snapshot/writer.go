@@ -218,6 +218,12 @@ func (w *Writer) WriteBackendMeta() error {
 	if _, err := w.tx.CreateBucketIfNotExists([]byte("authRoles")); err != nil {
 		return fmt.Errorf("failed to create authRoles bucket: %w", err)
 	}
+
+	// Create alarm bucket (etcd expects it for alarm state)
+	if _, err := w.tx.CreateBucketIfNotExists([]byte("alarm")); err != nil {
+		return fmt.Errorf("failed to create alarm bucket: %w", err)
+	}
+
 	// Note: meta bucket is already created in NewWriter, but etcd's backend
 	// expects a specific meta bucket name. The one we create is sufficient.
 

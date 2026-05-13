@@ -18,6 +18,9 @@ type RestoreOptions struct {
 	// Force clears existing data before restore if true.
 	// If false and data exists, restore will fail.
 	Force bool
+
+	// DryRun reports what would be restored without modifying the database.
+	DryRun bool
 }
 
 // Restorer restores etcd bbolt snapshots into dovetail's PostgreSQL backend.
@@ -42,6 +45,11 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 		return fmt.Errorf("failed to open snapshot: %w", err)
 	}
 	defer reader.Close()
+
+	// Dry-run mode: report snapshot contents without modifying the database
+	if r.opts.DryRun {
+		return r.dryRun(reader)
+	}
 
 	// Check if data exists
 	hasData, err := r.hasExistingData(ctx)
@@ -122,10 +130,24 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 		// Track latest event per key
 		keyStr := string(entry.KV.Key)
 		existing, exists := latestEvents[keyStr]
+		var prevEventID int64
+		if exists {
+			prevEventID = existing.eventID
+		}
 		if !exists || entry.MainRev > existing.revision {
+			var leaseIDVal int64
+			if leaseID != nil {
+				leaseIDVal = *leaseID
+			}
 			latestEvents[keyStr] = latestEventInfo{
-				eventID:  eventID,
-				revision: entry.MainRev,
+				eventID:        eventID,
+				revision:       entry.MainRev,
+				modRevision:    entry.KV.ModRevision,
+				createRevision: entry.KV.CreateRevision,
+				leaseID:        leaseIDVal,
+				version:        entry.KV.Version,
+				eventType:      eventType,
+				prevEventID:    prevEventID,
 			}
 		}
 
@@ -150,9 +172,9 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 	// Insert kv_latest entries
 	for keyStr, info := range latestEvents {
 		_, err := tx.Exec(ctx, `
-			INSERT INTO kv_latest (key, event_id, revision)
-			VALUES ($1, $2, $3)
-		`, []byte(keyStr), info.eventID, info.revision)
+			INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		`, []byte(keyStr), info.eventID, info.revision, info.modRevision, info.createRevision, info.leaseID, info.version, info.eventType, info.prevEventID)
 		if err != nil {
 			return fmt.Errorf("failed to insert latest entry for key: %w", err)
 		}
@@ -211,6 +233,14 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 		}
 	}
 
+	// Update revision watermark so the server reports the correct revision
+	_, err = tx.Exec(ctx, `
+		UPDATE revision_watermark SET visible_revision = $1, updated_at = NOW()
+	`, maxRevision)
+	if err != nil {
+		return fmt.Errorf("failed to update revision watermark: %w", err)
+	}
+
 	// Commit the transaction
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("failed to commit transaction: %w", err)
@@ -222,8 +252,14 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 }
 
 type latestEventInfo struct {
-	eventID  int64
-	revision int64
+	eventID        int64
+	revision       int64
+	modRevision    int64
+	createRevision int64
+	leaseID        int64
+	version        int64
+	eventType      int16
+	prevEventID    int64
 }
 
 // hasExistingData checks if the database contains any existing data.
@@ -269,9 +305,47 @@ func (r *Restorer) clearData(ctx context.Context) error {
 	_, _ = tx.Exec(ctx, `SELECT setval('kv_events_event_id_seq', 1, false)`)
 	_, _ = tx.Exec(ctx, `SELECT setval('revision_seq', 1, false)`)
 
+	// Reset revision watermark
+	_, _ = tx.Exec(ctx, `UPDATE revision_watermark SET visible_revision = 0, updated_at = NOW()`)
+
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("failed to commit clear data: %w", err)
 	}
+
+	return nil
+}
+
+// dryRun reports snapshot contents without modifying the database.
+func (r *Restorer) dryRun(reader *Reader) error {
+	keyCount, err := reader.GetKeyCount()
+	if err != nil {
+		return fmt.Errorf("failed to get key count: %w", err)
+	}
+
+	leaseCount, err := reader.GetLeaseCount()
+	if err != nil {
+		return fmt.Errorf("failed to get lease count: %w", err)
+	}
+
+	minRev, err := reader.GetMinRevision()
+	if err != nil {
+		return fmt.Errorf("failed to get min revision: %w", err)
+	}
+
+	maxRev, err := reader.GetMaxRevision()
+	if err != nil {
+		return fmt.Errorf("failed to get max revision: %w", err)
+	}
+
+	meta, err := reader.GetMetadata()
+	if err != nil {
+		return fmt.Errorf("failed to get metadata: %w", err)
+	}
+
+	fmt.Printf("Dry-run: snapshot contains %d keys, %d leases\n", keyCount, leaseCount)
+	fmt.Printf("  Revision range: %d - %d\n", minRev, maxRev)
+	fmt.Printf("  Compacted revision: %d\n", meta.FinishedCompactRev)
+	fmt.Printf("  Term: %d\n", meta.Term)
 
 	return nil
 }

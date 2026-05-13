@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/bbolt"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/server/v3/lease/leasepb"
 )
@@ -240,8 +241,23 @@ func TestWriterBackendMeta(t *testing.T) {
 	err = writer.Close()
 	require.NoError(t, err)
 
-	// Verify file exists and is valid
+	// Verify file exists and has expected buckets
 	_, err = os.Stat(path)
+	require.NoError(t, err)
+
+	// Open the bbolt file directly to verify bucket structure
+	db, err := bbolt.Open(path, 0600, &bbolt.Options{ReadOnly: true})
+	require.NoError(t, err)
+	defer db.Close()
+
+	expectedBuckets := []string{"key", "meta", "lease", "members", "members_removed", "cluster", "authUsers", "authRoles", "alarm"}
+	err = db.View(func(tx *bbolt.Tx) error {
+		for _, name := range expectedBuckets {
+			bkt := tx.Bucket([]byte(name))
+			assert.NotNilf(t, bkt, "expected bucket %q to exist", name)
+		}
+		return nil
+	})
 	require.NoError(t, err)
 }
 
