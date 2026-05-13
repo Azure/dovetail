@@ -287,6 +287,151 @@ e2e-k3s:
 	rm -rf $$TMPDIR && \
 	echo "=== E2E k3s PASSED ==="
 
+# E2E: Snapshot migration from etcd to Dovetail
+# Boots k8s on real etcd, creates test resources, takes snapshot,
+# restores into Dovetail+PostgreSQL, reboots k8s on Dovetail,
+# verifies resources survived the migration and new writes work.
+e2e-snapshot-migrate: build
+	@echo "=== E2E: Snapshot Migration (etcd → Dovetail) ==="
+	@echo "Cleaning up previous runs..."
+	@docker rm -f etcd-server etcd-k8s-init etcd-kube-apiserver etcd-kube-controller-manager etcd-kube-scheduler dovetail-server dovetail-postgres 2>/dev/null || true
+	@docker compose -f docker-compose.k8s-etcd.yml down -v 2>/dev/null || true
+	@docker compose -f docker-compose.k8s.yml down -v 2>/dev/null || true
+	@docker compose -f docker-compose.etcd.yml down -v 2>/dev/null || true
+	@docker compose -f docker-compose.dovetail.yml down -v 2>/dev/null || true
+	@rm -f kubeconfig/config
+	@mkdir -p kubeconfig
+	@trap 'echo "=== Teardown ==="; \
+		docker compose -f docker-compose.k8s.yml down -v 2>/dev/null; \
+		docker compose -f docker-compose.k8s-etcd.yml down -v 2>/dev/null; \
+		docker compose -f docker-compose.dovetail.yml down -v 2>/dev/null; \
+		docker compose -f docker-compose.etcd.yml down -v 2>/dev/null; \
+		rm -f /tmp/etcd-snapshot.db' EXIT; \
+	echo "=== Phase 1: Start etcd ===" && \
+	docker compose -f docker-compose.etcd.yml up -d --wait && \
+	echo "=== Phase 2: Start Kubernetes on etcd ===" && \
+	docker compose -f docker-compose.k8s-etcd.yml up -d && \
+	echo "Waiting for kubeconfig..."; \
+	for i in $$(seq 1 60); do \
+		if [ -f ./kubeconfig/config ]; then break; fi; \
+		if [ $$((i % 5)) -eq 0 ]; then echo "  still waiting... ($$i/60)"; fi; \
+		sleep 2; \
+	done && \
+	test -f ./kubeconfig/config || { echo "ERROR: kubeconfig not found"; exit 1; } && \
+	echo "Waiting for API server..."; \
+	for i in $$(seq 1 60); do \
+		HTTP_CODE=$$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:6444/readyz 2>/dev/null); \
+		if [ "$$HTTP_CODE" != "000" ]; then break; fi; \
+		sleep 2; \
+	done && \
+	TMPDIR=$$(mktemp -d) && \
+	grep 'certificate-authority-data' kubeconfig/config | awk '{print $$2}' | base64 -d > $$TMPDIR/ca.pem && \
+	grep 'client-certificate-data' kubeconfig/config | awk '{print $$2}' | base64 -d > $$TMPDIR/cert.pem && \
+	grep 'client-key-data' kubeconfig/config | awk '{print $$2}' | base64 -d > $$TMPDIR/key.pem && \
+	echo "Waiting for namespaces..."; \
+	for i in $$(seq 1 30); do \
+		NS_RAW=$$(curl -s --cacert $$TMPDIR/ca.pem --cert $$TMPDIR/cert.pem --key $$TMPDIR/key.pem \
+			https://localhost:6444/api/v1/namespaces 2>/dev/null); \
+		if echo "$$NS_RAW" | grep -q '"name"'; then break; fi; \
+		NS_RAW=""; \
+		sleep 2; \
+	done && \
+	test -n "$$NS_RAW" || { echo "ERROR: No namespaces found"; rm -rf $$TMPDIR; exit 1; } && \
+	echo "=== Phase 3: Create test resources ===" && \
+	echo "Creating test namespace..."; \
+	curl -sk --cacert $$TMPDIR/ca.pem --cert $$TMPDIR/cert.pem --key $$TMPDIR/key.pem \
+		-X POST -H 'Content-Type: application/json' \
+		-d '{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"snapshot-test"}}' \
+		https://localhost:6444/api/v1/namespaces > /dev/null && \
+	echo "Creating test ConfigMap..."; \
+	curl -sk --cacert $$TMPDIR/ca.pem --cert $$TMPDIR/cert.pem --key $$TMPDIR/key.pem \
+		-X POST -H 'Content-Type: application/json' \
+		-d '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"migration-test","namespace":"snapshot-test"},"data":{"key1":"value1","key2":"value2"}}' \
+		https://localhost:6444/api/v1/namespaces/snapshot-test/configmaps > /dev/null && \
+	echo "Creating test Secret..."; \
+	curl -sk --cacert $$TMPDIR/ca.pem --cert $$TMPDIR/cert.pem --key $$TMPDIR/key.pem \
+		-X POST -H 'Content-Type: application/json' \
+		-d '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"migration-secret","namespace":"snapshot-test"},"data":{"password":"cGFzc3dvcmQ="}}' \
+		https://localhost:6444/api/v1/namespaces/snapshot-test/secrets > /dev/null && \
+	echo "=== Phase 4: Take etcd snapshot ===" && \
+	docker exec etcd-server etcdctl snapshot save /etcd-data/snapshot.db --endpoints=http://localhost:2379 && \
+	docker cp etcd-server:/etcd-data/snapshot.db /tmp/etcd-snapshot.db && \
+	echo "Snapshot saved to /tmp/etcd-snapshot.db" && \
+	echo "=== Phase 5: Tear down k8s + etcd ===" && \
+	docker compose -f docker-compose.k8s-etcd.yml down -v && \
+	docker compose -f docker-compose.etcd.yml down -v && \
+	rm -f kubeconfig/config && \
+	echo "=== Phase 6: Start Dovetail + PostgreSQL ===" && \
+	docker compose -f docker-compose.dovetail.yml up -d --build --wait && \
+	echo "Waiting for Dovetail..."; \
+	for i in $$(seq 1 15); do \
+		if curl -sf http://localhost:3379/health >/dev/null 2>&1; then break; fi; \
+		sleep 2; \
+	done && \
+	echo "=== Phase 7: Restore snapshot into Dovetail ===" && \
+	./bin/dovetail-ctl snapshot restore /tmp/etcd-snapshot.db \
+		--dsn "postgres://postgres:postgres@127.0.0.1:5432/dovetail?sslmode=disable" \
+		--force && \
+	echo "Restarting Dovetail to pick up restored data..." && \
+	docker compose -f docker-compose.dovetail.yml restart dovetail && \
+	sleep 5 && \
+	for i in $$(seq 1 15); do \
+		if curl -sf http://localhost:3379/health >/dev/null 2>&1; then break; fi; \
+		sleep 2; \
+	done && \
+	echo "=== Phase 8: Start Kubernetes on Dovetail ===" && \
+	docker compose -f docker-compose.k8s.yml up -d && \
+	echo "Waiting for kubeconfig..."; \
+	for i in $$(seq 1 60); do \
+		if [ -f ./kubeconfig/config ]; then break; fi; \
+		sleep 2; \
+	done && \
+	test -f ./kubeconfig/config || { echo "ERROR: kubeconfig not found"; rm -rf $$TMPDIR; exit 1; } && \
+	echo "Waiting for API server..."; \
+	for i in $$(seq 1 60); do \
+		HTTP_CODE=$$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:6444/readyz 2>/dev/null); \
+		if [ "$$HTTP_CODE" != "000" ]; then break; fi; \
+		sleep 2; \
+	done && \
+	grep 'certificate-authority-data' kubeconfig/config | awk '{print $$2}' | base64 -d > $$TMPDIR/ca.pem && \
+	grep 'client-certificate-data' kubeconfig/config | awk '{print $$2}' | base64 -d > $$TMPDIR/cert.pem && \
+	grep 'client-key-data' kubeconfig/config | awk '{print $$2}' | base64 -d > $$TMPDIR/key.pem && \
+	echo "Waiting for namespaces..."; \
+	for i in $$(seq 1 30); do \
+		NS_RAW=$$(curl -s --cacert $$TMPDIR/ca.pem --cert $$TMPDIR/cert.pem --key $$TMPDIR/key.pem \
+			https://localhost:6444/api/v1/namespaces 2>/dev/null); \
+		if echo "$$NS_RAW" | grep -q '"name"'; then break; fi; \
+		NS_RAW=""; \
+		sleep 2; \
+	done && \
+	test -n "$$NS_RAW" || { echo "ERROR: No namespaces after migration"; rm -rf $$TMPDIR; exit 1; } && \
+	echo "=== Phase 9: Verify migrated resources ===" && \
+	echo "Checking snapshot-test namespace..."; \
+	NS_CHECK=$$(curl -s --cacert $$TMPDIR/ca.pem --cert $$TMPDIR/cert.pem --key $$TMPDIR/key.pem \
+		https://localhost:6444/api/v1/namespaces/snapshot-test 2>/dev/null); \
+	echo "$$NS_CHECK" | grep -q '"snapshot-test"' || { echo "FAIL: snapshot-test namespace not found"; rm -rf $$TMPDIR; exit 1; } && \
+	echo "  ✓ snapshot-test namespace exists" && \
+	echo "Checking migration-test ConfigMap..."; \
+	CM_CHECK=$$(curl -s --cacert $$TMPDIR/ca.pem --cert $$TMPDIR/cert.pem --key $$TMPDIR/key.pem \
+		https://localhost:6444/api/v1/namespaces/snapshot-test/configmaps/migration-test 2>/dev/null); \
+	echo "$$CM_CHECK" | grep -q '"value1"' || { echo "FAIL: migration-test ConfigMap not found or data missing"; echo "$$CM_CHECK"; rm -rf $$TMPDIR; exit 1; } && \
+	echo "  ✓ migration-test ConfigMap with correct data" && \
+	echo "Checking migration-secret Secret..."; \
+	SEC_CHECK=$$(curl -s --cacert $$TMPDIR/ca.pem --cert $$TMPDIR/cert.pem --key $$TMPDIR/key.pem \
+		https://localhost:6444/api/v1/namespaces/snapshot-test/secrets/migration-secret 2>/dev/null); \
+	echo "$$SEC_CHECK" | grep -q '"migration-secret"' || { echo "FAIL: migration-secret not found"; rm -rf $$TMPDIR; exit 1; } && \
+	echo "  ✓ migration-secret Secret exists" && \
+	echo "=== Phase 10: Verify new writes work ===" && \
+	echo "Creating post-migration ConfigMap..."; \
+	POST_RESP=$$(curl -sk --cacert $$TMPDIR/ca.pem --cert $$TMPDIR/cert.pem --key $$TMPDIR/key.pem \
+		-X POST -H 'Content-Type: application/json' \
+		-d '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"post-migration","namespace":"snapshot-test"},"data":{"created":"after-restore"}}' \
+		https://localhost:6444/api/v1/namespaces/snapshot-test/configmaps 2>/dev/null); \
+	echo "$$POST_RESP" | grep -q '"post-migration"' || { echo "FAIL: Could not create post-migration ConfigMap"; echo "$$POST_RESP"; rm -rf $$TMPDIR; exit 1; } && \
+	echo "  ✓ Post-migration write succeeded" && \
+	rm -rf $$TMPDIR && \
+	echo "=== E2E Snapshot Migration PASSED ==="
+
 # Remove build artifacts
 clean:
 	rm -rf $(BINARY_DIR)
@@ -328,8 +473,9 @@ help:
 	@echo "  fuzz           Run fuzz tests (default 30s, override: FUZZTIME=60s make fuzz)"
 	@echo ""
 	@echo "E2E:"
-	@echo "  e2e-kubeadm    Run K8s e2e test via kubeadm (docker-compose lifecycle)"
-	@echo "  e2e-k3s        Run K8s e2e test via k3s (docker-compose lifecycle)"
+	@echo "  e2e-kubeadm           Run K8s e2e test via kubeadm (docker-compose lifecycle)"
+	@echo "  e2e-k3s               Run K8s e2e test via k3s (docker-compose lifecycle)"
+	@echo "  e2e-snapshot-migrate  Migrate K8s from etcd to Dovetail via snapshot"
 	@echo ""
 	@echo "Utility:"
 	@echo "  clean          Remove bin/, dist/ directories and coverage.out"
