@@ -154,10 +154,10 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 		// If key has a lease, record the key-lease mapping
 		if leaseID != nil {
 			_, err := tx.Exec(ctx, `
-				INSERT INTO kv_key_leases (key, lease_id)
+				INSERT INTO kv_key_leases (lease_id, key)
 				VALUES ($1, $2)
-				ON CONFLICT (key) DO UPDATE SET lease_id = $2
-			`, entry.KV.Key, *leaseID)
+				ON CONFLICT DO NOTHING
+			`, *leaseID, entry.KV.Key)
 			if err != nil {
 				return fmt.Errorf("failed to insert key-lease mapping: %w", err)
 			}
