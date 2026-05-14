@@ -241,6 +241,22 @@ func (wr *WatchRegistry) Stop() error {
 	return nil
 }
 
+// Reset clears all in-memory watch patterns without touching the database.
+// Used during snapshot restore — the DB tables are already truncated by the restore process.
+// Active watch streams will break and clients must reconnect.
+func (wr *WatchRegistry) Reset() {
+	wr.mu.Lock()
+	defer wr.mu.Unlock()
+
+	wr.exactWatches = make(map[string]*WatchPattern)
+	wr.prefixWatches = make(map[string]*WatchPattern)
+	wr.rangeWatches = make(map[string]*WatchPattern)
+
+	wr.patternLocksMu.Lock()
+	wr.patternLocks = make(map[string]*sync.Mutex)
+	wr.patternLocksMu.Unlock()
+}
+
 // RegisterExact registers an exact key watch locally and in the cluster.
 // Returns the new watch registry version if a new pattern was created (> 0),
 // or 0 if this was a refcount increment on an existing pattern.

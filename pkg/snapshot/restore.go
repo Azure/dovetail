@@ -264,12 +264,12 @@ type latestEventInfo struct {
 
 // hasExistingData checks if the database contains any existing data.
 func (r *Restorer) hasExistingData(ctx context.Context) (bool, error) {
-	var count int64
-	err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM kv_events LIMIT 1`).Scan(&count)
+	var exists bool
+	err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM kv_events LIMIT 1)`).Scan(&exists)
 	if err != nil {
 		return false, err
 	}
-	return count > 0, nil
+	return exists, nil
 }
 
 // clearData removes all existing data from the database.
