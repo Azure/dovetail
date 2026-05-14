@@ -1,0 +1,38 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+syntax = "proto3";
+
+package dovetail;
+
+option go_package = "github.com/Azure/dovetail/proto";
+
+// RestoreService provides snapshot restore capabilities for a running Dovetail instance.
+// The client streams a snapshot file to the server, which restores it into the database
+// and reinitializes all in-memory state without requiring a process restart.
+service RestoreService {
+    // Restore streams a snapshot file to the server for restoration.
+    // The first message must contain metadata (force flag).
+    // Subsequent messages contain file data chunks.
+    rpc Restore(stream RestoreRequest) returns (RestoreResponse);
+}
+
+message RestoreRequest {
+    oneof payload {
+        RestoreMetadata metadata = 1;
+        bytes chunk = 2;
+    }
+}
+
+message RestoreMetadata {
+    // Force clears existing data before restore. If false and data exists, restore fails.
+    bool force = 1;
+}
+
+message RestoreResponse {
+    int64 key_count = 1;
+    int64 lease_count = 2;
+    int64 min_revision = 3;
+    int64 max_revision = 4;
+    string message = 5;
+}

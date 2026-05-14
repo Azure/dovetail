@@ -6,13 +6,19 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"time"
 
 	"go.etcd.io/bbolt"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/lease/leasepb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/snapshot"
+	pb "github.com/Azure/dovetail/proto"
 
 	"github.com/spf13/cobra"
 )
@@ -36,9 +42,11 @@ func NewSnapshotCommand() *cobra.Command {
 // NewSnapshotRestoreCommand creates the snapshot restore command
 func NewSnapshotRestoreCommand() *cobra.Command {
 	var (
-		dsn    string
-		force  bool
-		dryRun bool
+		dsn       string
+		endpoints []string
+		force     bool
+		dryRun    bool
+		timeout   time.Duration
 	)
 
 	cmd := &cobra.Command{
@@ -49,25 +57,37 @@ func NewSnapshotRestoreCommand() *cobra.Command {
 This command reads a bbolt snapshot file (created by etcdctl snapshot save) and
 imports all keys, values, and leases into the PostgreSQL database.
 
+Two modes are supported:
+  --endpoints: Stream the snapshot to a running dovetail server via gRPC (preferred)
+  --dsn: Connect directly to PostgreSQL (offline restore, server must be stopped)
+
 By default, the restore will fail if the database contains existing data.
 Use --force to clear existing data before restoring.
 
 Examples:
-  # Restore to an empty database
-  dovetail-ctl snapshot restore snapshot.db --dsn="postgres://user:pass@host/db"
+  # Restore via gRPC to a running server
+  dovetail-ctl snapshot restore snapshot.db --endpoints=localhost:3379 --force
 
-  # Force restore (clears existing data)
-  dovetail-ctl snapshot restore snapshot.db --dsn="postgres://user:pass@host/db" --force`,
+  # Restore directly to PostgreSQL (server must be stopped)
+  dovetail-ctl snapshot restore snapshot.db --dsn="postgres://user:pass@host/db" --force
+
+  # Dry-run (no connection needed)
+  dovetail-ctl snapshot restore snapshot.db --dry-run`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			snapshotPath := args[0]
-			return runSnapshotRestore(snapshotPath, dsn, force, dryRun)
+			if len(endpoints) > 0 {
+				return runSnapshotRestoreGRPC(snapshotPath, endpoints, force, timeout)
+			}
+			return runSnapshotRestore(snapshotPath, dsn, force, dryRun, timeout)
 		},
 	}
 
-	cmd.Flags().StringVar(&dsn, "dsn", "", "PostgreSQL connection string (required for restore)")
+	cmd.Flags().StringVar(&dsn, "dsn", "", "PostgreSQL connection string (for direct restore)")
+	cmd.Flags().StringSliceVar(&endpoints, "endpoints", nil, "Dovetail server endpoints (for gRPC restore)")
 	cmd.Flags().BoolVar(&force, "force", false, "Clear existing data before restore")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Report what would be restored without modifying the database")
+	cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Minute, "Timeout for the restore operation")
 
 	return cmd
 }
@@ -96,27 +116,42 @@ Examples:
 
 // NewSnapshotSaveCommand creates the snapshot save command
 func NewSnapshotSaveCommand() *cobra.Command {
-	var dsn string
+	var (
+		dsn       string
+		endpoints []string
+		timeout   time.Duration
+	)
 
 	cmd := &cobra.Command{
 		Use:   "save <snapshot-file>",
 		Short: "Save a snapshot from dovetail to a file",
-		Long: `Export dovetail's PostgreSQL data to an etcd-compatible bbolt snapshot file.
+		Long: `Export dovetail's data to an etcd-compatible bbolt snapshot file.
 
-This connects directly to the PostgreSQL database and exports all keys, values,
-and leases to a bbolt file that is compatible with etcdctl snapshot restore.
+Two modes are supported:
+  --endpoints: Use the etcd Maintenance.Snapshot gRPC API (preferred, works with running server)
+  --dsn: Connect directly to PostgreSQL (offline export)
 
 Examples:
-  # Save snapshot
+  # Save via gRPC from running server
+  dovetail-ctl snapshot save snapshot.db --endpoints=localhost:3379
+
+  # Save directly from PostgreSQL
   dovetail-ctl snapshot save snapshot.db --dsn="postgres://user:pass@host/db"`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runSnapshotSave(args[0], dsn)
+			if len(endpoints) > 0 {
+				return runSnapshotSaveGRPC(args[0], endpoints, timeout)
+			}
+			if dsn == "" {
+				return fmt.Errorf("either --endpoints or --dsn is required")
+			}
+			return runSnapshotSave(args[0], dsn, timeout)
 		},
 	}
 
-	cmd.Flags().StringVar(&dsn, "dsn", "", "PostgreSQL connection string (required)")
-	_ = cmd.MarkFlagRequired("dsn")
+	cmd.Flags().StringVar(&dsn, "dsn", "", "PostgreSQL connection string (for direct export)")
+	cmd.Flags().StringSliceVar(&endpoints, "endpoints", nil, "Dovetail server endpoints (for gRPC export)")
+	cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Minute, "Timeout for the save operation")
 
 	return cmd
 }
@@ -146,8 +181,62 @@ Examples:
 	return cmd
 }
 
-func runSnapshotSave(snapshotPath, dsn string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+func runSnapshotSaveGRPC(snapshotPath string, endpoints []string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	cfg := clientv3.Config{
+		Endpoints:   endpoints,
+		DialTimeout: 5 * time.Second,
+	}
+
+	cli, err := clientv3.New(cfg)
+	if err != nil {
+		return fmt.Errorf("failed to connect to dovetail: %w", err)
+	}
+	defer cli.Close()
+
+	startTime := time.Now()
+
+	// Use the etcd Maintenance.Snapshot API (streaming)
+	reader, err := cli.Snapshot(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to start snapshot: %w", err)
+	}
+
+	f, err := os.Create(snapshotPath)
+	if err != nil {
+		return fmt.Errorf("failed to create output file: %w", err)
+	}
+	defer f.Close()
+
+	var totalBytes int64
+	buf := make([]byte, 64*1024)
+	for {
+		n, readErr := reader.Read(buf)
+		if n > 0 {
+			if _, writeErr := f.Write(buf[:n]); writeErr != nil {
+				return fmt.Errorf("failed to write snapshot file: %w", writeErr)
+			}
+			totalBytes += int64(n)
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return fmt.Errorf("failed to read snapshot stream: %w", readErr)
+		}
+	}
+
+	fmt.Printf("Snapshot saved to: %s\n", snapshotPath)
+	fmt.Printf("  Size:     %d bytes\n", totalBytes)
+	fmt.Printf("  Duration: %v\n", time.Since(startTime))
+
+	return nil
+}
+
+func runSnapshotSave(snapshotPath, dsn string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	// Create backend with minimal pool config for export
@@ -190,6 +279,86 @@ func runSnapshotSave(snapshotPath, dsn string) error {
 	fmt.Printf("  Leases:       %d\n", result.LeaseCount)
 	fmt.Printf("  Min revision: %d\n", result.MinRev)
 	fmt.Printf("  Max revision: %d\n", result.MaxRev)
+	fmt.Printf("  Duration:     %v\n", time.Since(startTime))
+
+	return nil
+}
+
+func runSnapshotRestoreGRPC(snapshotPath string, endpoints []string, force bool, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	// Open the snapshot file
+	f, err := os.Open(snapshotPath)
+	if err != nil {
+		return fmt.Errorf("failed to open snapshot file: %w", err)
+	}
+	defer f.Close()
+
+	stat, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to stat snapshot file: %w", err)
+	}
+
+	fmt.Printf("Restoring snapshot: %s (%d bytes)\n", snapshotPath, stat.Size())
+
+	// Connect to the dovetail server
+	conn, err := grpc.NewClient(endpoints[0],
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		return fmt.Errorf("failed to connect to dovetail: %w", err)
+	}
+	defer conn.Close()
+
+	client := pb.NewRestoreServiceClient(conn)
+	stream, err := client.Restore(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to start restore stream: %w", err)
+	}
+
+	// Send metadata first
+	if err := stream.Send(&pb.RestoreRequest{
+		Payload: &pb.RestoreRequest_Metadata{
+			Metadata: &pb.RestoreMetadata{Force: force},
+		},
+	}); err != nil {
+		return fmt.Errorf("failed to send metadata: %w", err)
+	}
+
+	// Stream the file in chunks
+	startTime := time.Now()
+	buf := make([]byte, 64*1024)
+	var totalSent int64
+	for {
+		n, readErr := f.Read(buf)
+		if n > 0 {
+			if err := stream.Send(&pb.RestoreRequest{
+				Payload: &pb.RestoreRequest_Chunk{Chunk: buf[:n]},
+			}); err != nil {
+				return fmt.Errorf("failed to send chunk: %w", err)
+			}
+			totalSent += int64(n)
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return fmt.Errorf("failed to read snapshot file: %w", readErr)
+		}
+	}
+
+	// Close send and get response
+	resp, err := stream.CloseAndRecv()
+	if err != nil {
+		return fmt.Errorf("restore failed: %w", err)
+	}
+
+	fmt.Printf("Restore complete:\n")
+	fmt.Printf("  Keys:         %d\n", resp.KeyCount)
+	fmt.Printf("  Leases:       %d\n", resp.LeaseCount)
+	fmt.Printf("  Min revision: %d\n", resp.MinRevision)
+	fmt.Printf("  Max revision: %d\n", resp.MaxRevision)
 	fmt.Printf("  Duration:     %v\n", time.Since(startTime))
 
 	return nil
@@ -283,7 +452,7 @@ func runSnapshotVerify(snapshotPath string) error {
 	if len(issues) > 0 {
 		fmt.Printf("\nIssues found:\n")
 		for _, issue := range issues {
-			fmt.Printf("  ✗ %s\n", issue)
+			fmt.Printf("  - %s\n", issue)
 		}
 		return fmt.Errorf("verification failed: %d issue(s) found", len(issues))
 	}
@@ -292,7 +461,7 @@ func runSnapshotVerify(snapshotPath string) error {
 	return nil
 }
 
-func runSnapshotRestore(snapshotPath, dsn string, force, dryRun bool) error {
+func runSnapshotRestore(snapshotPath, dsn string, force, dryRun bool, timeout time.Duration) error {
 	fmt.Printf("Restoring snapshot from: %s\n", snapshotPath)
 
 	// Dry-run only needs the snapshot file, not a database connection
@@ -303,11 +472,11 @@ func runSnapshotRestore(snapshotPath, dsn string, force, dryRun bool) error {
 	}
 
 	if dsn == "" {
-		return fmt.Errorf("--dsn is required for restore (omit for --dry-run)")
+		return fmt.Errorf("--dsn or --endpoints is required for restore (omit for --dry-run)")
 	}
 
 	// Create a PostgreSQL connection pool
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	// Create backend with minimal pool config for restore

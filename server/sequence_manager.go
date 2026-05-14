@@ -59,6 +59,20 @@ func (sm *SequenceManager) Close() error {
 	return nil
 }
 
+// Reset clears all cached pattern sequencers so they are reloaded from the database.
+// Used during snapshot restore when DB sequences have been reset.
+func (sm *SequenceManager) Reset() {
+	sm.patternSequencersMu.Lock()
+	defer sm.patternSequencersMu.Unlock()
+
+	for _, seq := range sm.patternSequencers {
+		if err := seq.Close(); err != nil {
+			logger.Error("Failed to close sequencer during reset", "error", err)
+		}
+	}
+	sm.patternSequencers = make(map[string]backend.Sequencer)
+}
+
 // NextSequence allocates and returns the next sequence number for a pattern.
 // Uses a cached-timestamp monotonic counter for globally unique, monotonically
 // increasing IDs with no external dependencies and no DNS resolution.

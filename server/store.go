@@ -105,6 +105,10 @@ type Store struct {
 	// to prevent races with goroutines that may be accessing store resources.
 	closed atomic.Bool
 
+	// restoring indicates a snapshot restore is in progress.
+	// When set, Begin()/BeginLease() return UNAVAILABLE.
+	restoring atomic.Bool
+
 	mu sync.RWMutex
 	wg sync.WaitGroup
 
@@ -487,6 +491,9 @@ func (s *Store) BeginLease(ctx context.Context) (*Transaction, error) {
 	if s.closed.Load() {
 		return nil, fmt.Errorf("store is closed")
 	}
+	if s.restoring.Load() {
+		return nil, fmt.Errorf("store is restoring from snapshot")
+	}
 
 	var backendTxn backend.Txn
 	var err error
@@ -523,6 +530,9 @@ func (s *Store) BeginLease(ctx context.Context) (*Transaction, error) {
 func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transaction, error) {
 	if s.closed.Load() {
 		return nil, fmt.Errorf("store is closed")
+	}
+	if s.restoring.Load() {
+		return nil, fmt.Errorf("store is restoring from snapshot")
 	}
 
 	// Create backend transaction - this will be shared by all commands in a batch

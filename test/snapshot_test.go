@@ -5,6 +5,7 @@ package test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,9 +14,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	postgresbackend "github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/snapshot"
+	pb "github.com/Azure/dovetail/proto"
 	"github.com/Azure/dovetail/server"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -126,10 +130,9 @@ func TestSnapshotRoundTrip_DovetailToDovetail(t *testing.T) {
 	assert.Greater(t, result.EventCount, int64(0))
 	assert.Greater(t, result.LeaseCount, int64(0))
 
-	// Shut down server
+	// Shut down server (also closes backend)
 	cli.Close()
 	s.Close()
-	backend.Close()
 
 	// Verify snapshot file is readable
 	reader, err := snapshot.NewReader(snapshotPath)
@@ -166,7 +169,6 @@ func TestSnapshotRoundTrip_DovetailToDovetail(t *testing.T) {
 
 	require.NoError(t, s2.Open(ctx))
 	defer s2.Close()
-	defer backend2.Close()
 
 	cli2, err := clientv3.New(clientv3.Config{
 		Endpoints:   []string{"127.0.0.1:3379"},
@@ -294,10 +296,10 @@ func TestSnapshotRestore_Force(t *testing.T) {
 	assert.Equal(t, 1, count)
 
 	// Verify old data is gone
-	var key string
+	var key []byte
 	err = pg.Pool().QueryRow(ctx, "SELECT key FROM kv_events LIMIT 1").Scan(&key)
 	require.NoError(t, err)
-	assert.Equal(t, "/test/key1", key)
+	assert.Equal(t, "/test/key1", string(key))
 }
 
 // TestSnapshotRestore_DenormalizedColumns verifies kv_latest has correct denormalized columns
@@ -341,7 +343,7 @@ func TestSnapshotRestore_DenormalizedColumns(t *testing.T) {
 
 	// Check kv_latest has all denormalized columns
 	var (
-		key            string
+		key            []byte
 		eventID        int64
 		revision       int64
 		modRevision    int64
@@ -568,6 +570,469 @@ type kvMeta struct {
 	ModRevision    int64
 	Version        int64
 	Lease          int64
+}
+
+// TestSnapshotRestore_GRPC tests the gRPC-based restore path:
+// write data → export snapshot → restore via gRPC → verify data
+func TestSnapshotRestore_GRPC(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+	if os.Getenv("ETCD") == "1" {
+		t.Skip("skipping snapshot test in etcd mode")
+	}
+	checkDockerRunning(t)
+
+	testMutex.Lock()
+	defer testMutex.Unlock()
+
+	ctx := context.Background()
+	pg := GetSharedPostgres(ctx)
+
+	// Clear data for clean start
+	require.NoError(t, pg.ClearData())
+
+	// Create backend and server
+	backend, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
+	require.NoError(t, err)
+
+	s, err := server.NewServer(&server.Options{
+		Port:                 "3379",
+		Backend:              backend,
+		MaxWatchBatchSize:    1,
+		CacheDir:             "",
+		SkipInitialDiscovery: true,
+		MaxRequestBytes:      1572864,
+		LeaderElection: &server.LeaderElectionConfig{
+			HeartbeatInterval: 1 * time.Second,
+			LeaseTimeout:      5 * time.Second,
+			GRPCAddress:       "127.0.0.1:50051",
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, s.Open(ctx))
+
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:   []string{"127.0.0.1:3379"},
+		DialTimeout: 5 * time.Second,
+	})
+	require.NoError(t, err)
+
+	// Write some test data
+	_, err = cli.Put(ctx, "/grpc-restore/key1", "value1")
+	require.NoError(t, err)
+	_, err = cli.Put(ctx, "/grpc-restore/key2", "value2")
+	require.NoError(t, err)
+	_, err = cli.Put(ctx, "/grpc-restore/key3", "value3")
+	require.NoError(t, err)
+
+	// Export snapshot
+	snapshotPath := filepath.Join(t.TempDir(), "grpc-restore.db")
+	snap, err := backend.GetSnapshot(ctx)
+	require.NoError(t, err)
+	source := snap.(snapshot.SnapshotSource)
+	_, err = snapshot.Export(ctx, source, snapshotPath, snapshot.ExportOptions{MemberID: 1, RaftTerm: 1})
+	require.NoError(t, err)
+	snap.Close()
+
+	// Write additional data that should be wiped by restore
+	_, err = cli.Put(ctx, "/grpc-restore/key4", "should-disappear")
+	require.NoError(t, err)
+
+	// Restore via gRPC using the RestoreService
+	conn, err := grpc.NewClient("127.0.0.1:3379",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	restoreClient := pb.NewRestoreServiceClient(conn)
+	stream, err := restoreClient.Restore(ctx)
+	require.NoError(t, err)
+
+	// Send metadata
+	err = stream.Send(&pb.RestoreRequest{
+		Payload: &pb.RestoreRequest_Metadata{
+			Metadata: &pb.RestoreMetadata{Force: true},
+		},
+	})
+	require.NoError(t, err)
+
+	// Stream the snapshot file
+	f, err := os.Open(snapshotPath)
+	require.NoError(t, err)
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := f.Read(buf)
+		if n > 0 {
+			err = stream.Send(&pb.RestoreRequest{
+				Payload: &pb.RestoreRequest_Chunk{Chunk: buf[:n]},
+			})
+			require.NoError(t, err)
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	f.Close()
+
+	resp, err := stream.CloseAndRecv()
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), resp.KeyCount, "should have 3 keys (not 4)")
+	assert.True(t, resp.MaxRevision > 0)
+	t.Logf("gRPC restore: keys=%d leases=%d rev=%d-%d", resp.KeyCount, resp.LeaseCount, resp.MinRevision, resp.MaxRevision)
+
+	// Verify the server is operational after restore
+	// key4 should NOT exist (it was written after snapshot)
+	getResp, err := cli.Get(ctx, "/grpc-restore/key4")
+	require.NoError(t, err)
+	assert.Empty(t, getResp.Kvs, "key4 should not exist after restore")
+
+	// key1-3 should exist
+	getResp, err = cli.Get(ctx, "/grpc-restore/", clientv3.WithPrefix())
+	require.NoError(t, err)
+	assert.Len(t, getResp.Kvs, 3)
+
+	// Verify new writes work after restore
+	_, err = cli.Put(ctx, "/grpc-restore/post-restore", "new-value")
+	require.NoError(t, err)
+
+	getResp, err = cli.Get(ctx, "/grpc-restore/post-restore")
+	require.NoError(t, err)
+	require.Len(t, getResp.Kvs, 1)
+	assert.Equal(t, "new-value", string(getResp.Kvs[0].Value))
+
+	cli.Close()
+	s.Close()
+}
+
+// TestSnapshotRestore_GRPC_NonEmpty_Fails verifies gRPC restore fails without force on non-empty DB
+func TestSnapshotRestore_GRPC_NonEmpty_Fails(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+	if os.Getenv("ETCD") == "1" {
+		t.Skip("skipping snapshot test in etcd mode")
+	}
+	checkDockerRunning(t)
+
+	testMutex.Lock()
+	defer testMutex.Unlock()
+
+	ctx := context.Background()
+	pg := GetSharedPostgres(ctx)
+	require.NoError(t, pg.ClearData())
+
+	backend, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
+	require.NoError(t, err)
+
+	s, err := server.NewServer(&server.Options{
+		Port:                 "3379",
+		Backend:              backend,
+		MaxWatchBatchSize:    1,
+		CacheDir:             "",
+		SkipInitialDiscovery: true,
+		MaxRequestBytes:      1572864,
+		LeaderElection: &server.LeaderElectionConfig{
+			HeartbeatInterval: 1 * time.Second,
+			LeaseTimeout:      5 * time.Second,
+			GRPCAddress:       "127.0.0.1:50051",
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, s.Open(ctx))
+	defer s.Close()
+
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:   []string{"127.0.0.1:3379"},
+		DialTimeout: 5 * time.Second,
+	})
+	require.NoError(t, err)
+	defer cli.Close()
+
+	// Write data and export a snapshot
+	_, err = cli.Put(ctx, "/grpc-noforce/key1", "value1")
+	require.NoError(t, err)
+
+	snapshotPath := filepath.Join(t.TempDir(), "grpc-noforce.db")
+	snap, err := backend.GetSnapshot(ctx)
+	require.NoError(t, err)
+	source := snap.(snapshot.SnapshotSource)
+	_, err = snapshot.Export(ctx, source, snapshotPath, snapshot.ExportOptions{MemberID: 1, RaftTerm: 1})
+	require.NoError(t, err)
+	snap.Close()
+
+	// Try to restore without force — should fail because DB has data
+	conn, err := grpc.NewClient("127.0.0.1:3379",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	err = sendGRPCRestore(ctx, conn, snapshotPath, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "existing data")
+}
+
+// TestSnapshotRestore_GRPC_WithTombstonesAndLeases verifies gRPC restore handles
+// tombstones and leases correctly, including denormalized column verification.
+func TestSnapshotRestore_GRPC_WithTombstonesAndLeases(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+	if os.Getenv("ETCD") == "1" {
+		t.Skip("skipping snapshot test in etcd mode")
+	}
+	checkDockerRunning(t)
+
+	testMutex.Lock()
+	defer testMutex.Unlock()
+
+	ctx := context.Background()
+	pg := GetSharedPostgres(ctx)
+	require.NoError(t, pg.ClearData())
+
+	backend, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
+	require.NoError(t, err)
+
+	s, err := server.NewServer(&server.Options{
+		Port:                 "3379",
+		Backend:              backend,
+		MaxWatchBatchSize:    1,
+		CacheDir:             "",
+		SkipInitialDiscovery: true,
+		MaxRequestBytes:      1572864,
+		LeaderElection: &server.LeaderElectionConfig{
+			HeartbeatInterval: 1 * time.Second,
+			LeaseTimeout:      5 * time.Second,
+			GRPCAddress:       "127.0.0.1:50051",
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, s.Open(ctx))
+
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:   []string{"127.0.0.1:3379"},
+		DialTimeout: 5 * time.Second,
+	})
+	require.NoError(t, err)
+
+	// Create a lease
+	leaseResp, err := cli.Grant(ctx, 600) // 10 min TTL
+	require.NoError(t, err)
+
+	// Write data: key with lease, key without lease, key to delete
+	_, err = cli.Put(ctx, "/grpc-full/leased-key", "leased-value", clientv3.WithLease(leaseResp.ID))
+	require.NoError(t, err)
+	_, err = cli.Put(ctx, "/grpc-full/normal-key", "normal-value")
+	require.NoError(t, err)
+	_, err = cli.Put(ctx, "/grpc-full/deleted-key", "will-be-deleted")
+	require.NoError(t, err)
+
+	// Update a key to get version > 1
+	_, err = cli.Put(ctx, "/grpc-full/normal-key", "updated-value")
+	require.NoError(t, err)
+
+	// Delete a key to create a tombstone
+	_, err = cli.Delete(ctx, "/grpc-full/deleted-key")
+	require.NoError(t, err)
+
+	// Export snapshot
+	snapshotPath := filepath.Join(t.TempDir(), "grpc-full.db")
+	snap, err := backend.GetSnapshot(ctx)
+	require.NoError(t, err)
+	source := snap.(snapshot.SnapshotSource)
+	result, err := snapshot.Export(ctx, source, snapshotPath, snapshot.ExportOptions{MemberID: 1, RaftTerm: 1})
+	require.NoError(t, err)
+	snap.Close()
+	t.Logf("Exported: events=%d leases=%d", result.EventCount, result.LeaseCount)
+
+	// Shut down server
+	cli.Close()
+	s.Close()
+
+	// Clear data
+	require.NoError(t, pg.ClearData())
+
+	// Start fresh server
+	backend2, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
+	require.NoError(t, err)
+
+	s2, err := server.NewServer(&server.Options{
+		Port:                 "3379",
+		Backend:              backend2,
+		MaxWatchBatchSize:    1,
+		CacheDir:             "",
+		SkipInitialDiscovery: true,
+		MaxRequestBytes:      1572864,
+		LeaderElection: &server.LeaderElectionConfig{
+			HeartbeatInterval: 1 * time.Second,
+			LeaseTimeout:      5 * time.Second,
+			GRPCAddress:       "127.0.0.1:50051",
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, s2.Open(ctx))
+	defer s2.Close()
+
+	// Restore via gRPC
+	conn, err := grpc.NewClient("127.0.0.1:3379",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	err = sendGRPCRestore(ctx, conn, snapshotPath, true)
+	require.NoError(t, err)
+
+	// Verify via etcd client
+	cli2, err := clientv3.New(clientv3.Config{
+		Endpoints:   []string{"127.0.0.1:3379"},
+		DialTimeout: 5 * time.Second,
+	})
+	require.NoError(t, err)
+	defer cli2.Close()
+
+	// normal-key should exist with updated value
+	getResp, err := cli2.Get(ctx, "/grpc-full/normal-key")
+	require.NoError(t, err)
+	require.Len(t, getResp.Kvs, 1)
+	assert.Equal(t, "updated-value", string(getResp.Kvs[0].Value))
+	assert.Equal(t, int64(2), getResp.Kvs[0].Version, "version should be 2 (created + updated)")
+
+	// leased-key should exist
+	getResp, err = cli2.Get(ctx, "/grpc-full/leased-key")
+	require.NoError(t, err)
+	require.Len(t, getResp.Kvs, 1)
+	assert.Equal(t, "leased-value", string(getResp.Kvs[0].Value))
+	assert.Equal(t, int64(leaseResp.ID), getResp.Kvs[0].Lease, "lease ID should be preserved")
+
+	// deleted-key should NOT exist (tombstone means key is deleted)
+	getResp, err = cli2.Get(ctx, "/grpc-full/deleted-key")
+	require.NoError(t, err)
+	assert.Empty(t, getResp.Kvs, "deleted key should not be returned by Get")
+
+	// Verify denormalized columns in kv_latest via direct DB query
+	var (
+		eventType int16
+		version   int64
+	)
+	err = pg.Pool().QueryRow(ctx,
+		"SELECT event_type, version FROM kv_latest WHERE key = $1",
+		[]byte("/grpc-full/normal-key"),
+	).Scan(&eventType, &version)
+	require.NoError(t, err)
+	assert.Equal(t, int16(0), eventType, "normal key should have event_type=0 (PUT)")
+	assert.Equal(t, int64(2), version, "version should be 2")
+
+	// Verify new writes work after gRPC restore
+	_, err = cli2.Put(ctx, "/grpc-full/post-restore", "works")
+	require.NoError(t, err)
+	getResp, err = cli2.Get(ctx, "/grpc-full/post-restore")
+	require.NoError(t, err)
+	require.Len(t, getResp.Kvs, 1)
+	assert.Equal(t, "works", string(getResp.Kvs[0].Value))
+}
+
+// TestSnapshotRestore_GRPC_NoMetadata verifies gRPC restore fails when no metadata is sent
+func TestSnapshotRestore_GRPC_NoMetadata(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+	if os.Getenv("ETCD") == "1" {
+		t.Skip("skipping snapshot test in etcd mode")
+	}
+	checkDockerRunning(t)
+
+	testMutex.Lock()
+	defer testMutex.Unlock()
+
+	ctx := context.Background()
+	pg := GetSharedPostgres(ctx)
+	require.NoError(t, pg.ClearData())
+
+	backend, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
+	require.NoError(t, err)
+
+	s, err := server.NewServer(&server.Options{
+		Port:                 "3379",
+		Backend:              backend,
+		MaxWatchBatchSize:    1,
+		CacheDir:             "",
+		SkipInitialDiscovery: true,
+		MaxRequestBytes:      1572864,
+		LeaderElection: &server.LeaderElectionConfig{
+			HeartbeatInterval: 1 * time.Second,
+			LeaseTimeout:      5 * time.Second,
+			GRPCAddress:       "127.0.0.1:50051",
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, s.Open(ctx))
+	defer s.Close()
+
+	conn, err := grpc.NewClient("127.0.0.1:3379",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	restoreClient := pb.NewRestoreServiceClient(conn)
+	stream, err := restoreClient.Restore(ctx)
+	require.NoError(t, err)
+
+	// Send a chunk directly without metadata first
+	err = stream.Send(&pb.RestoreRequest{
+		Payload: &pb.RestoreRequest_Chunk{Chunk: []byte("not a snapshot")},
+	})
+	require.NoError(t, err)
+
+	_, err = stream.CloseAndRecv()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "metadata")
+}
+
+// sendGRPCRestore is a helper that streams a snapshot file to the gRPC restore endpoint.
+func sendGRPCRestore(ctx context.Context, conn *grpc.ClientConn, snapshotPath string, force bool) error {
+	restoreClient := pb.NewRestoreServiceClient(conn)
+	stream, err := restoreClient.Restore(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to create restore stream: %w", err)
+	}
+
+	// Send metadata
+	if err := stream.Send(&pb.RestoreRequest{
+		Payload: &pb.RestoreRequest_Metadata{
+			Metadata: &pb.RestoreMetadata{Force: force},
+		},
+	}); err != nil {
+		return fmt.Errorf("failed to send metadata: %w", err)
+	}
+
+	// Stream file
+	f, err := os.Open(snapshotPath)
+	if err != nil {
+		return fmt.Errorf("failed to open snapshot: %w", err)
+	}
+	defer f.Close()
+
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := f.Read(buf)
+		if n > 0 {
+			if err := stream.Send(&pb.RestoreRequest{
+				Payload: &pb.RestoreRequest_Chunk{Chunk: buf[:n]},
+			}); err != nil {
+				return fmt.Errorf("failed to send chunk: %w", err)
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+
+	_, err = stream.CloseAndRecv()
+	return err
 }
 
 // createTestKV creates an mvccpb.KeyValue for testing

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	postgresbackend "github.com/Azure/dovetail/backend/postgres"
 )
 
 const postgresMaxStartupRetries = 60
@@ -184,7 +186,7 @@ func (p *postgres) ClearData() error {
 	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE kv_compaction"); err != nil {
 		return fmt.Errorf("failed to truncate kv_compaction: %w", err)
 	}
-	if _, err := p.pool.Exec(ctx, "INSERT INTO kv_compaction (id, compacted_revision, compacted_event_id) VALUES (1, 0, 0) ON CONFLICT (id) DO NOTHING"); err != nil {
+	if _, err := p.pool.Exec(ctx, "INSERT INTO kv_compaction (id, compacted_revision) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET compacted_revision = 0"); err != nil {
 		return fmt.Errorf("failed to reset kv_compaction: %w", err)
 	}
 
@@ -242,6 +244,14 @@ func GetSharedPostgres(ctx context.Context) *postgres {
 
 	if sharedPostgres == nil {
 		sharedPostgres = MustStartPostgres(ctx)
+
+		// Ensure schema is initialized by creating and closing a backend.
+		// This is needed because ClearData() depends on all tables existing.
+		be, err := postgresbackend.NewBackend(sharedPostgres.dsn, postgresbackend.DefaultPoolConfig())
+		if err != nil {
+			panic(fmt.Sprintf("failed to initialize schema: %v", err))
+		}
+		be.Close()
 	}
 	return sharedPostgres
 }

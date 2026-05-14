@@ -23,6 +23,7 @@ import (
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/adminstore"
 	"github.com/Azure/dovetail/pkg/logger"
+	pb "github.com/Azure/dovetail/proto"
 
 	"github.com/soheilhy/cmux"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -462,6 +463,12 @@ func (s *Server) Open(ctx context.Context) error {
 	etcdserverpb.RegisterWatchServer(grpcServer, s)
 	etcdserverpb.RegisterMaintenanceServer(grpcServer, s.maintenanceHandler)
 	etcdserverpb.RegisterClusterServer(grpcServer, s.clusterHandler)
+	if concreteStore, ok := s.store.(*Store); ok && concreteStore.pool != nil {
+		pb.RegisterRestoreServiceServer(grpcServer, &restoreHandler{
+			store: concreteStore,
+			pool:  concreteStore.pool,
+		})
+	}
 
 	s.server = grpcServer
 

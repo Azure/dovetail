@@ -127,6 +127,15 @@ func (cm *CacheManager) Open(ctx context.Context) error {
 	return nil
 }
 
+// Reset closes and reopens the cache, clearing all cached data.
+// Used during snapshot restore to invalidate stale entries.
+func (cm *CacheManager) Reset(ctx context.Context) error {
+	if err := cm.Close(); err != nil {
+		return fmt.Errorf("failed to close cache during reset: %w", err)
+	}
+	return cm.Open(ctx)
+}
+
 // Close closes the cache and releases resources.
 func (cm *CacheManager) Close() error {
 	if cm.cache == nil {
