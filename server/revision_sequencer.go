@@ -136,6 +136,25 @@ type RevisionSequencer struct {
 
 	// skipDBSync disables database watermark syncing (used in tests without schema)
 	skipDBSync bool
+
+	// notifier abstracts cross-instance wake-up. Defaults to a pgNotifier
+	// built from pool lazily on first use; callers may inject an
+	// alternative via SetNotifier before StartFollowerListener or
+	// StartLeaderWorkers.
+	notifier Notifier
+}
+
+// SetNotifier installs the Notifier used for watermark advance broadcasts and
+// follower wake-ups. Must be called before StartFollowerListener /
+// StartLeaderWorkers.
+func (s *RevisionSequencer) SetNotifier(n Notifier) { s.notifier = n }
+
+// ensureNotifier lazily initialises s.notifier with a pgNotifier built from
+// the pool when no notifier has been injected.
+func (s *RevisionSequencer) ensureNotifier() {
+	if s.notifier == nil && s.pool != nil {
+		s.notifier = NewPGNotifier(s.pool)
+	}
 }
 
 // NewRevisionSequencer creates a new RevisionSequencer
@@ -554,7 +573,7 @@ func (s *RevisionSequencer) notifySubscribers(newVisible int64) {
 // broadcastWatermark sends a pg_notify to inform followers of the new watermark.
 // Called from watermarkBroadcaster goroutine, not directly from advanceWatermarkLocked.
 func (s *RevisionSequencer) broadcastWatermark(newVisible int64) {
-	if s.pool == nil {
+	if s.notifier == nil {
 		return
 	}
 
@@ -563,8 +582,7 @@ func (s *RevisionSequencer) broadcastWatermark(newVisible int64) {
 
 	// Use fmt.Sprintf to convert int64 to string since pg_notify requires text payload
 	payload := fmt.Sprintf("%d", newVisible)
-	_, err := s.pool.Exec(ctx, `SELECT pg_notify('watermark_advance', $1)`, payload)
-	if err != nil {
+	if err := s.notifier.Broadcast(ctx, "watermark_advance", payload); err != nil {
 		logger.Warn("Failed to broadcast watermark", "watermark", newVisible, "error", err)
 	}
 }
@@ -615,6 +633,8 @@ func (s *RevisionSequencer) StartLeaderWorkers() {
 	if s.isLeader.Load() {
 		return // Already running
 	}
+
+	s.ensureNotifier()
 
 	s.leaderCtx, s.leaderCancel = context.WithCancel(s.ctx)
 	s.isLeader.Store(true)
@@ -733,6 +753,8 @@ func (s *RevisionSequencer) StartFollowerListener(ctx context.Context) error {
 		return fmt.Errorf("pool is nil")
 	}
 
+	s.ensureNotifier()
+
 	s.wg.Add(1)
 	go s.listenForWatermarkUpdates(ctx)
 	return nil
@@ -743,74 +765,38 @@ func (s *RevisionSequencer) StartFollowerListener(ctx context.Context) error {
 func (s *RevisionSequencer) listenForWatermarkUpdates(ctx context.Context) {
 	defer s.wg.Done()
 
-	for {
-		// Acquire a dedicated connection for LISTEN
-		conn, err := s.pool.Acquire(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return // Context cancelled, shutting down
-			}
-			logger.Warn("Failed to acquire connection for watermark listener", "error", err)
-			time.Sleep(time.Second)
-			continue
+	if s.notifier == nil {
+		return
+	}
+
+	onWake := func(payload string) {
+		// Parse watermark from payload. Phase 3 will add durable-read
+		// fallback for poll-mode wake-ups (empty payload); for now this
+		// preserves the historical pg_notify-only behaviour.
+		var newWatermark int64
+		if _, err := fmt.Sscanf(payload, "%d", &newWatermark); err != nil {
+			logger.Warn("Invalid watermark payload", "payload", payload, "error", err)
+			return
 		}
 
-		// Clear any existing LISTEN subscriptions on this connection (defensive cleanup)
-		_, _ = conn.Exec(ctx, "UNLISTEN *")
+		// Update local watermark if it advanced
+		currentVisible := s.visibleRevision.Load()
+		if newWatermark > currentVisible {
+			s.visibleRevision.Store(newWatermark)
+			s.notifySubscribers(newWatermark)
 
-		// Subscribe to watermark notifications
-		_, err = conn.Exec(ctx, "LISTEN watermark_advance")
-		if err != nil {
-			conn.Release()
-			if ctx.Err() != nil {
-				return
-			}
-			logger.Warn("Failed to LISTEN for watermark updates", "error", err)
-			time.Sleep(time.Second)
-			continue
-		}
-
-		logger.Info("Watermark listener started", "instanceID", s.instanceID)
-
-		// Listen for notifications
-		for {
-			notification, err := conn.Conn().WaitForNotification(ctx)
-			if err != nil {
-				conn.Release()
-				if ctx.Err() != nil {
-					return // Context cancelled, shutting down
-				}
-				logger.Warn("Watermark listener error, reconnecting", "error", err)
-				time.Sleep(sequencerRetryDelay)
-				break // Reconnect
-			}
-
-			// Verify this is a watermark notification (defensive check)
-			if notification.Channel != "watermark_advance" {
-				continue
-			}
-
-			// Parse watermark from payload
-			var newWatermark int64
-			if _, err := fmt.Sscanf(notification.Payload, "%d", &newWatermark); err != nil {
-				logger.Warn("Invalid watermark payload", "payload", notification.Payload, "error", err)
-				continue
-			}
-
-			// Update local watermark if it advanced
-			currentVisible := s.visibleRevision.Load()
-			if newWatermark > currentVisible {
-				s.visibleRevision.Store(newWatermark)
-				s.notifySubscribers(newWatermark)
-
-				if logger.IsDebug() {
-					logger.Debug("Watermark updated from leader",
-						"oldWatermark", currentVisible,
-						"newWatermark", newWatermark,
-						"instanceID", s.instanceID)
-				}
+			if logger.IsDebug() {
+				logger.Debug("Watermark updated from leader",
+					"oldWatermark", currentVisible,
+					"newWatermark", newWatermark,
+					"instanceID", s.instanceID)
 			}
 		}
+	}
+
+	logger.Info("Watermark listener started", "instanceID", s.instanceID)
+	if err := s.notifier.Listen(ctx, "watermark_advance", onWake); err != nil {
+		logger.Warn("Watermark listener exited", "error", err)
 	}
 }
 

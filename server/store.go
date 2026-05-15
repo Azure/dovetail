@@ -160,6 +160,13 @@ type Store struct {
 	// nil for non-postgres backends.
 	pool *pgxpool.Pool
 
+	// notifier is the pluggable notification transport. Lazily initialised from
+	// pool the first time a broadcast/listen is required; tests and callers that
+	// want a non-default transport (e.g. polling) can install one via SetNotifier
+	// before Open.
+	notifier   Notifier
+	notifierMu sync.Mutex
+
 	// Configurable compaction parameters (set from Server.opts before Open)
 	compactionInterval  time.Duration // How often background compaction runs (0 = use package default)
 	compactionGap       int64         // Revisions behind current for auto-compaction (0 = use package default)
@@ -1056,10 +1063,35 @@ func (s *Store) watermarkRevisionSyncer(ctx context.Context) {
 	}
 }
 
+// SetNotifier installs an explicit Notifier implementation. If never called,
+// ensureNotifier lazily constructs a pgNotifier from s.pool when the pool is
+// non-nil. Must be called before Open.
+func (s *Store) SetNotifier(n Notifier) {
+	s.notifierMu.Lock()
+	defer s.notifierMu.Unlock()
+	s.notifier = n
+}
+
+// ensureNotifier lazily constructs the default pgNotifier from s.pool if no
+// notifier has been installed. Returns true if a usable notifier is available.
+// Returns false when there is no pool (test/in-memory mode).
+func (s *Store) ensureNotifier() bool {
+	s.notifierMu.Lock()
+	defer s.notifierMu.Unlock()
+	if s.notifier != nil {
+		return true
+	}
+	if s.pool == nil {
+		return false
+	}
+	s.notifier = NewPGNotifier(s.pool)
+	return true
+}
+
 // broadcastCompaction sends a pg_notify to inform other instances of a compaction advance.
 // Called after SetCompactedRevision() successfully commits the new value.
 func (s *Store) broadcastCompaction(revision int64) {
-	if s.pool == nil {
+	if !s.ensureNotifier() {
 		return
 	}
 
@@ -1067,18 +1099,17 @@ func (s *Store) broadcastCompaction(revision int64) {
 	defer cancel()
 
 	payload := fmt.Sprintf("%d", revision)
-	_, err := s.pool.Exec(ctx, `SELECT pg_notify('compaction_advance', $1)`, payload)
-	if err != nil {
+	if err := s.notifier.Broadcast(ctx, "compaction_advance", payload); err != nil {
 		logger.Warn("Failed to broadcast compaction advance", "revision", revision, "error", err)
 	}
 }
 
 // startCompactionListener starts a background goroutine that listens for
-// compaction_advance pg_notify messages and updates the in-memory compactedRevision.
+// compaction_advance notifications and updates the in-memory compactedRevision.
 // This ensures all instances (leader and followers) stay in sync with compaction state.
 // Should be called once during Open() for postgres backends.
 func (s *Store) startCompactionListener(ctx context.Context) {
-	if s.pool == nil {
+	if !s.ensureNotifier() {
 		return
 	}
 
@@ -1086,79 +1117,38 @@ func (s *Store) startCompactionListener(ctx context.Context) {
 	go s.listenForCompactionUpdates(ctx)
 }
 
-// listenForCompactionUpdates listens for compaction_advance notifications from PostgreSQL.
-// Updates the in-memory compactedRevision when another instance advances compaction.
-// Auto-reconnects on connection failures.
+// listenForCompactionUpdates listens for compaction_advance notifications via the
+// installed Notifier. Updates the in-memory compactedRevision when another
+// instance advances compaction. Reconnect/backoff is owned by the Notifier.
 func (s *Store) listenForCompactionUpdates(ctx context.Context) {
 	defer s.wg.Done()
 
-	for {
-		// Acquire a dedicated connection for LISTEN
-		conn, err := s.pool.Acquire(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return // Context cancelled, shutting down
-			}
-			logger.Warn("Failed to acquire connection for compaction listener", "error", err)
-			time.Sleep(time.Second)
-			continue
+	logger.Info("Compaction listener started", "instanceID", s.instanceID)
+
+	onWake := func(payload string) {
+		// Parse revision from payload
+		var newCompactedRevision int64
+		if _, err := fmt.Sscanf(payload, "%d", &newCompactedRevision); err != nil {
+			logger.Warn("Invalid compaction payload", "payload", payload, "error", err)
+			return
 		}
 
-		// Clear any existing LISTEN subscriptions on this connection (defensive cleanup)
-		_, _ = conn.Exec(ctx, "UNLISTEN *")
+		// Update local compacted revision if it advanced
+		currentCompacted := atomic.LoadInt64(&s.compactedRevision)
+		if newCompactedRevision > currentCompacted {
+			atomic.StoreInt64(&s.compactedRevision, newCompactedRevision)
 
-		// Subscribe to compaction notifications
-		_, err = conn.Exec(ctx, "LISTEN compaction_advance")
-		if err != nil {
-			conn.Release()
-			if ctx.Err() != nil {
-				return
-			}
-			logger.Warn("Failed to LISTEN for compaction updates", "error", err)
-			time.Sleep(time.Second)
-			continue
-		}
-
-		logger.Info("Compaction listener started", "instanceID", s.instanceID)
-
-		// Listen for notifications
-		for {
-			notification, err := conn.Conn().WaitForNotification(ctx)
-			if err != nil {
-				conn.Release()
-				if ctx.Err() != nil {
-					return // Context cancelled, shutting down
-				}
-				logger.Warn("Compaction listener error, reconnecting", "error", err)
-				time.Sleep(100 * time.Millisecond)
-				break // Reconnect
-			}
-
-			// Verify this is a compaction notification (defensive check)
-			if notification.Channel != "compaction_advance" {
-				continue
-			}
-
-			// Parse revision from payload
-			var newCompactedRevision int64
-			if _, err := fmt.Sscanf(notification.Payload, "%d", &newCompactedRevision); err != nil {
-				logger.Warn("Invalid compaction payload", "payload", notification.Payload, "error", err)
-				continue
-			}
-
-			// Update local compacted revision if it advanced
-			currentCompacted := atomic.LoadInt64(&s.compactedRevision)
-			if newCompactedRevision > currentCompacted {
-				atomic.StoreInt64(&s.compactedRevision, newCompactedRevision)
-
-				if logger.IsDebug() {
-					logger.Debug("Compacted revision updated from notification",
-						"oldCompactedRevision", currentCompacted,
-						"newCompactedRevision", newCompactedRevision,
-						"instanceID", s.instanceID)
-				}
+			if logger.IsDebug() {
+				logger.Debug("Compacted revision updated from notification",
+					"oldCompactedRevision", currentCompacted,
+					"newCompactedRevision", newCompactedRevision,
+					"instanceID", s.instanceID)
 			}
 		}
+	}
+
+	if err := s.notifier.Listen(ctx, "compaction_advance", onWake); err != nil {
+		logger.Warn("Compaction listener exited with error", "error", err)
 	}
 }
 

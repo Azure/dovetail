@@ -121,6 +121,8 @@ type WatchRegistry struct {
 	// Cluster coordination
 	store                     *Store
 	pool                      *pgxpool.Pool // For pg_notify LISTEN/NOTIFY
+	notifier                  Notifier      // Pluggable notification transport (lazily initialised from pool)
+	notifierMu                sync.Mutex
 	instanceID                string
 	registryHeartbeatInterval time.Duration
 	registryCleanupInterval   time.Duration
@@ -172,6 +174,33 @@ func (wr *WatchRegistry) SetSkipInitialDiscovery(skip bool) {
 	wr.mu.Lock()
 	defer wr.mu.Unlock()
 	wr.skipInitialDiscovery = skip
+}
+
+// SetNotifier installs an explicit Notifier implementation. If never called,
+// ensureNotifier lazily constructs a pgNotifier from wr.pool when the pool is
+// non-nil. This allows existing constructor signatures to remain stable while
+// callers that want polling or capability-gated transports can override the
+// default. Must be called before Start.
+func (wr *WatchRegistry) SetNotifier(n Notifier) {
+	wr.notifierMu.Lock()
+	defer wr.notifierMu.Unlock()
+	wr.notifier = n
+}
+
+// ensureNotifier lazily constructs the default pgNotifier from wr.pool if no
+// notifier has been installed. Returns true if a usable notifier is available
+// after the call. Returns false only when there is no pool (test/in-memory mode).
+func (wr *WatchRegistry) ensureNotifier() bool {
+	wr.notifierMu.Lock()
+	defer wr.notifierMu.Unlock()
+	if wr.notifier != nil {
+		return true
+	}
+	if wr.pool == nil {
+		return false
+	}
+	wr.notifier = NewPGNotifier(wr.pool)
+	return true
 }
 
 // Start begins cluster coordination loops
@@ -906,11 +935,10 @@ func (wr *WatchRegistry) startDiscoveryLoop() {
 // This enables reactive discovery so other instances can immediately pick up new patterns
 // without waiting for the periodic discovery interval.
 func (wr *WatchRegistry) broadcastPatternChange(ctx context.Context) {
-	if wr.pool == nil {
+	if !wr.ensureNotifier() {
 		return // No pool (non-postgres backend or tests)
 	}
-	_, err := wr.pool.Exec(ctx, `SELECT pg_notify('watch_pattern_changed', $1)`, wr.instanceID)
-	if err != nil {
+	if err := wr.notifier.Broadcast(ctx, "watch_pattern_changed", wr.instanceID); err != nil {
 		logger.Warn("WatchRegistry: Failed to broadcast pattern change", "error", err)
 	}
 }
@@ -920,7 +948,7 @@ func (wr *WatchRegistry) broadcastPatternChange(ctx context.Context) {
 // it triggers immediate cluster pattern discovery, enabling sub-second cross-instance
 // watch pattern propagation.
 func (wr *WatchRegistry) startPatternChangeListener() {
-	if wr.pool == nil {
+	if !wr.ensureNotifier() {
 		return // No pool (non-postgres backend or tests)
 	}
 
@@ -928,81 +956,41 @@ func (wr *WatchRegistry) startPatternChangeListener() {
 	go wr.listenForPatternChanges()
 }
 
-// listenForPatternChanges listens for pg_notify('watch_pattern_changed', ...) and triggers
-// immediate discovery when a notification is received. Reconnects automatically on error.
+// listenForPatternChanges listens for watch_pattern_changed notifications via the
+// installed Notifier and demultiplexes payloads into either ack-wake signals or
+// cluster pattern rediscovery. The Notifier owns reconnect/backoff semantics.
 func (wr *WatchRegistry) listenForPatternChanges() {
 	defer wr.wg.Done()
 
-	for {
-		// Acquire a dedicated connection for LISTEN
-		conn, err := wr.pool.Acquire(wr.ctx)
-		if err != nil {
-			if wr.ctx.Err() != nil {
-				return // Context cancelled, shutting down
-			}
-			logger.Warn("WatchRegistry: Failed to acquire connection for pattern listener", "error", err)
-			time.Sleep(time.Second)
-			continue
+	logger.Info("WatchRegistry: Pattern change listener started", "instanceID", wr.instanceID)
+
+	onWake := func(payload string) {
+		// Skip notifications from our own instance (pattern changes only, not acks)
+		if payload == wr.instanceID {
+			return
 		}
 
-		// Clear any existing LISTEN subscriptions on this connection
-		_, _ = conn.Exec(wr.ctx, "UNLISTEN *")
-
-		// Subscribe to pattern change notifications
-		_, err = conn.Exec(wr.ctx, "LISTEN watch_pattern_changed")
-		if err != nil {
-			conn.Release()
-			if wr.ctx.Err() != nil {
-				return
+		// Check if this is an ack broadcast from a peer
+		if strings.HasPrefix(payload, "ack:") {
+			select {
+			case wr.ackNotifyCh <- struct{}{}:
+			default:
+				// Channel already has a pending signal, no need to send another
 			}
-			logger.Warn("WatchRegistry: Failed to LISTEN for pattern changes", "error", err)
-			time.Sleep(time.Second)
-			continue
+			return
 		}
 
-		logger.Info("WatchRegistry: Pattern change listener started", "instanceID", wr.instanceID)
+		logger.Debug("WatchRegistry: Received pattern change notification",
+			"fromInstance", payload,
+			"instanceID", wr.instanceID)
 
-		// Listen for notifications
-		for {
-			notification, err := conn.Conn().WaitForNotification(wr.ctx)
-			if err != nil {
-				conn.Release()
-				if wr.ctx.Err() != nil {
-					return // Context cancelled, shutting down
-				}
-				logger.Warn("WatchRegistry: Pattern listener error, reconnecting", "error", err)
-				time.Sleep(time.Second)
-				break // Reconnect
-			}
+		// Trigger immediate discovery. An empty payload (e.g. from a poll-mode
+		// notifier) also falls through here, which is the desired behaviour.
+		wr.discoverClusterPatterns()
+	}
 
-			if notification.Channel != "watch_pattern_changed" {
-				continue
-			}
-
-			// Skip notifications from our own instance (pattern changes only, not acks)
-			if notification.Payload == wr.instanceID {
-				continue
-			}
-
-			// Check if this is an ack broadcast from a peer
-			if strings.HasPrefix(notification.Payload, "ack:") {
-				// A peer has acknowledged the current watch registry version.
-				// Wake any goroutines blocked in WaitForPeerAck.
-				select {
-				case wr.ackNotifyCh <- struct{}{}:
-				default:
-					// Channel already has a pending signal, no need to send another
-				}
-				continue
-			}
-
-			logger.Debug("WatchRegistry: Received pattern change notification",
-				"fromInstance", notification.Payload,
-				"instanceID", wr.instanceID)
-
-			// Trigger immediate discovery
-			wr.discoverClusterPatterns()
-		}
+	if err := wr.notifier.Listen(wr.ctx, "watch_pattern_changed", onWake); err != nil {
+		logger.Warn("WatchRegistry: Pattern change listener exited with error", "error", err)
 	}
 }
 
@@ -1209,11 +1197,10 @@ func (wr *WatchRegistry) ackCurrentVersion(version int64) {
 
 // broadcastAck sends a pg_notify with an "ack:" prefix to wake peers blocked in WaitForPeerAck.
 func (wr *WatchRegistry) broadcastAck(ctx context.Context) {
-	if wr.pool == nil {
+	if !wr.ensureNotifier() {
 		return
 	}
-	_, err := wr.pool.Exec(ctx, `SELECT pg_notify('watch_pattern_changed', $1)`, "ack:"+wr.instanceID)
-	if err != nil {
+	if err := wr.notifier.Broadcast(ctx, "watch_pattern_changed", "ack:"+wr.instanceID); err != nil {
 		logger.Warn("WatchRegistry: Failed to broadcast ack", "error", err)
 	}
 }
