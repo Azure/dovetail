@@ -306,6 +306,13 @@ type Backend struct {
 	revisionBlockSize  int64              // Configurable revision block size for sequence allocation
 	sequencerBatchSize uint64             // Configurable sequencer batch size (0 = use default)
 	acquireTimeout     time.Duration      // Safety net timeout for pool.Acquire when caller lacks deadline
+
+	// notifySupport caches the result of ProbeNotify. supportsNotifyKnown=false
+	// indicates the backend has not been probed yet.
+	notifyMu            sync.Mutex
+	supportsNotifyKnown bool
+	supportsNotify      bool
+	notifySupportReason string
 }
 
 // cleanupItem holds the resources to be cleaned up asynchronously
@@ -1016,6 +1023,42 @@ func (b *Backend) GetClusterID() uint64 {
 // GetPool returns the connection pool for creating native sequencers
 func (b *Backend) GetPool() *pgxpool.Pool {
 	return b.pool
+}
+
+// ProbeNotify runs ProbeNotifySupport against the write pool and caches the
+// result. Subsequent calls return the cached result without re-probing. A
+// non-positive timeout is replaced with the package default (500ms).
+//
+// ProbeNotify is safe to call concurrently; only the first probe performs I/O.
+func (b *Backend) ProbeNotify(ctx context.Context, timeout time.Duration) NotifyProbeResult {
+	b.notifyMu.Lock()
+	if b.supportsNotifyKnown {
+		res := NotifyProbeResult{Supported: b.supportsNotify, Reason: b.notifySupportReason}
+		b.notifyMu.Unlock()
+		return res
+	}
+	b.notifyMu.Unlock()
+
+	res := ProbeNotifySupport(ctx, b.pool, timeout)
+
+	b.notifyMu.Lock()
+	b.supportsNotifyKnown = true
+	b.supportsNotify = res.Supported
+	b.notifySupportReason = res.Reason
+	b.notifyMu.Unlock()
+	return res
+}
+
+// SupportsNotify reports whether the backend has been probed and supports
+// LISTEN/NOTIFY. The boolean ok is false if ProbeNotify has not been invoked
+// yet.
+func (b *Backend) SupportsNotify() (supported bool, reason string, ok bool) {
+	b.notifyMu.Lock()
+	defer b.notifyMu.Unlock()
+	if !b.supportsNotifyKnown {
+		return false, "", false
+	}
+	return b.supportsNotify, b.notifySupportReason, true
 }
 
 // DatabaseSize returns the total size of the current database in bytes.
