@@ -53,6 +53,9 @@ func main() {
 	// Add database management commands
 	rootCmd.AddCommand(NewDBCommand())
 
+	// Add maintenance commands
+	rootCmd.AddCommand(NewMaintenanceCommand())
+
 	if err := rootCmd.Execute(); err != nil {
 		logger.Error("Command execution failed", "error", err)
 		os.Exit(1)

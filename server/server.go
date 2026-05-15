@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -201,6 +202,9 @@ type Options struct {
 	CacheDiskL0StopWritesThreshold       int   // L0 files triggering write stall (default 24, i.e. 8*3)
 	CacheDiskCacheSize                   int64 // Pebble block cache size in bytes (default 256 MB)
 
+	// PostgreSQL maintenance (C20)
+	PGMaintenance PGMaintenanceConfig
+
 	// Maintenance tuning (C14)
 	DbSizeQuota       int64 // Database size quota reported in Status RPC in bytes (default 8 GB)
 	SnapshotChunkSize int   // Size of each chunk when streaming snapshots in bytes (default 64 KB)
@@ -294,6 +298,7 @@ func NewServer(opts *Options) (*Server, error) {
 		concreteStore.cacheShardCount = opts.CacheShardCount
 		concreteStore.sequencerBatchSize = opts.SequencerBatchSize
 		concreteStore.compactionBatchSize = opts.CompactionBatchSize
+		concreteStore.pgMaintenanceConfig = opts.PGMaintenance
 
 		// Wire cache toggle and Pebble disk cache tuning parameters to the CacheManager
 		concreteStore.cacheManager.enabled = opts.CacheEnabled
@@ -493,6 +498,10 @@ func (s *Server) Open(ctx context.Context) error {
 			s.adminStore = store
 			s.adminCollector = NewAdminCollector(store, s, s.metricsRecorder)
 			s.adminCollector.Start(ctx)
+			// Wire admin store to store for PG maintenance metrics
+			if concreteStore, ok := s.store.(*Store); ok {
+				concreteStore.adminStore = store
+			}
 			logger.InfoContext(ctx, "Server opened", "section", "admin_metrics", "duration", time.Since(adminStart))
 		}
 	}
@@ -799,6 +808,19 @@ func (s *Server) Close() error {
 // Used by the admin HTTP handler to serve dashboard API endpoints.
 func (s *Server) GetAdminStore() *adminstore.Store {
 	return s.adminStore
+}
+
+// GetMaintenanceStatus returns the current PG maintenance status as JSON, or nil.
+func (s *Server) GetMaintenanceStatus() json.RawMessage {
+	if concreteStore, ok := s.store.(*Store); ok {
+		if concreteStore.pgMaintenance != nil {
+			data, err := json.Marshal(concreteStore.pgMaintenance.Status())
+			if err == nil {
+				return data
+			}
+		}
+	}
+	return nil
 }
 
 // GetStore returns the server's Storer instance.

@@ -13,6 +13,7 @@ import (
 
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/backend/postgres"
+	"github.com/Azure/dovetail/pkg/adminstore"
 	"github.com/Azure/dovetail/pkg/bitcache"
 	"github.com/Azure/dovetail/pkg/logger"
 
@@ -187,6 +188,11 @@ type Store struct {
 
 	// Configurable sequencer parameters (set from Server.opts before Open, threaded to SequenceManager)
 	sequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (0 = use package default)
+
+	// PostgreSQL maintenance worker (leader-only, optional)
+	pgMaintenance       *PGMaintenanceWorker
+	pgMaintenanceConfig PGMaintenanceConfig
+	adminStore          *adminstore.Store // set by Server after Open
 }
 
 // NewStore creates a new Store with a provided index implementation.
@@ -974,6 +980,12 @@ func (s *Store) startCompactionWorker() {
 	s.wg.Add(1)
 	go s.backgroundCompactionWorker(s.compactionCtx)
 
+	// Start PG maintenance worker if configured (leader-only)
+	if s.pgMaintenanceConfig.Enabled && s.pool != nil {
+		s.pgMaintenance = NewPGMaintenanceWorker(s.pool, s.pgMaintenanceConfig, s.adminStore)
+		s.pgMaintenance.Start(s.compactionCtx)
+	}
+
 	logger.Info("Compaction worker started (leader)")
 }
 
@@ -984,6 +996,11 @@ func (s *Store) stopCompactionWorker() {
 	defer s.mu.Unlock()
 
 	if s.compactionCancel != nil {
+		// Stop PG maintenance worker first
+		if s.pgMaintenance != nil {
+			s.pgMaintenance.Stop()
+			s.pgMaintenance = nil
+		}
 		s.compactionCancel()
 		s.compactionCancel = nil
 		s.compactionCtx = nil

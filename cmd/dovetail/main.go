@@ -207,6 +207,19 @@ var (
 	// Maintenance tuning (C14)
 	dbSizeQuota       int64
 	snapshotChunkSize int
+	// PostgreSQL maintenance (C20)
+	pgMaintenanceEnabled      bool
+	pgMaintenanceInterval     string
+	pgVacuumCooldown          string
+	pgAnalyzeCooldown         string
+	pgReindexCooldown         string
+	pgDeadTupleThreshold      int64
+	pgDeadTupleRatio          float64
+	pgIndexBloatThreshold     float64
+	pgVacuumParallelWorkers   int
+	pgMaintenanceTimeBudget   string
+	pgMaintenanceWindow       string
+	pgMaintenanceLogRetention string
 	// Compaction tuning (C15)
 	revisionBlockSize   int64
 	compactionBatchSize int
@@ -384,6 +397,20 @@ var envVarBindings = []envVarBinding{
 	// Maintenance tuning (C14)
 	{flag: "db-size-quota", envVar: "DOVETAIL_DB_SIZE_QUOTA"},
 	{flag: "snapshot-chunk-size", envVar: "DOVETAIL_SNAPSHOT_CHUNK_SIZE"},
+
+	// PostgreSQL maintenance (C20)
+	{flag: "pg-maintenance-enabled", envVar: "DOVETAIL_PG_MAINTENANCE_ENABLED"},
+	{flag: "pg-maintenance-interval", envVar: "DOVETAIL_PG_MAINTENANCE_INTERVAL"},
+	{flag: "pg-vacuum-cooldown", envVar: "DOVETAIL_PG_VACUUM_COOLDOWN"},
+	{flag: "pg-analyze-cooldown", envVar: "DOVETAIL_PG_ANALYZE_COOLDOWN"},
+	{flag: "pg-reindex-cooldown", envVar: "DOVETAIL_PG_REINDEX_COOLDOWN"},
+	{flag: "pg-dead-tuple-threshold", envVar: "DOVETAIL_PG_DEAD_TUPLE_THRESHOLD"},
+	{flag: "pg-dead-tuple-ratio", envVar: "DOVETAIL_PG_DEAD_TUPLE_RATIO"},
+	{flag: "pg-index-bloat-threshold", envVar: "DOVETAIL_PG_INDEX_BLOAT_THRESHOLD"},
+	{flag: "pg-vacuum-parallel-workers", envVar: "DOVETAIL_PG_VACUUM_PARALLEL_WORKERS"},
+	{flag: "pg-maintenance-time-budget", envVar: "DOVETAIL_PG_MAINTENANCE_TIME_BUDGET"},
+	{flag: "pg-maintenance-window", envVar: "DOVETAIL_PG_MAINTENANCE_WINDOW"},
+	{flag: "pg-maintenance-log-retention", envVar: "DOVETAIL_PG_MAINTENANCE_LOG_RETENTION"},
 
 	// Compaction tuning (C15)
 	{flag: "revision-block-size", envVar: "DOVETAIL_REVISION_BLOCK_SIZE"},
@@ -694,6 +721,20 @@ func main() {
 	rootCmd.Flags().Int64Var(&dbSizeQuota, "db-size-quota", 8589934592, "Database size quota reported in Status RPC in bytes (default: 8 GB)")
 	rootCmd.Flags().IntVar(&snapshotChunkSize, "snapshot-chunk-size", 65536, "Size of each chunk when streaming snapshots in bytes (default: 64 KB)")
 
+	// PostgreSQL maintenance flags (C20)
+	rootCmd.Flags().BoolVar(&pgMaintenanceEnabled, "pg-maintenance-enabled", false, "Enable automatic PostgreSQL maintenance (VACUUM, ANALYZE, REINDEX)")
+	rootCmd.Flags().StringVar(&pgMaintenanceInterval, "pg-maintenance-interval", "5m", "How often to evaluate maintenance actions")
+	rootCmd.Flags().StringVar(&pgVacuumCooldown, "pg-vacuum-cooldown", "30m", "Minimum time between VACUUM on the same table")
+	rootCmd.Flags().StringVar(&pgAnalyzeCooldown, "pg-analyze-cooldown", "1h", "Minimum time between ANALYZE on the same table")
+	rootCmd.Flags().StringVar(&pgReindexCooldown, "pg-reindex-cooldown", "24h", "Minimum time between REINDEX on the same index")
+	rootCmd.Flags().Int64Var(&pgDeadTupleThreshold, "pg-dead-tuple-threshold", 10000, "Dead tuples before VACUUM is considered")
+	rootCmd.Flags().Float64Var(&pgDeadTupleRatio, "pg-dead-tuple-ratio", 0.05, "Dead/live tuple ratio above which VACUUM fires")
+	rootCmd.Flags().Float64Var(&pgIndexBloatThreshold, "pg-index-bloat-threshold", 0.3, "Estimated index bloat ratio above which REINDEX fires")
+	rootCmd.Flags().IntVar(&pgVacuumParallelWorkers, "pg-vacuum-parallel-workers", 0, "VACUUM parallel workers (0 = omit PARALLEL clause, use PG default)")
+	rootCmd.Flags().StringVar(&pgMaintenanceTimeBudget, "pg-maintenance-time-budget", "60s", "Maximum time per maintenance cycle for executing actions")
+	rootCmd.Flags().StringVar(&pgMaintenanceWindow, "pg-maintenance-window", "", "Maintenance window in UTC (HH:MM-HH:MM, empty = always)")
+	rootCmd.Flags().StringVar(&pgMaintenanceLogRetention, "pg-maintenance-log-retention", "24h", "How long maintenance log entries are kept")
+
 	// Compaction tuning flags (C15)
 	rootCmd.Flags().Int64Var(&revisionBlockSize, "revision-block-size", 10000, "Number of revisions allocated per sequence block (default: 10000, minimum: 100)")
 	rootCmd.Flags().IntVar(&compactionBatchSize, "compaction-batch-size", 1000, "Rows deleted per batch during background compaction (default: 1000, minimum: 100)")
@@ -820,6 +861,30 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	compactionIntervalDuration, err := parseDuration("compaction-interval", compactionInterval)
+	if err != nil {
+		return err
+	}
+	pgMaintenanceIntervalDuration, err := parseDuration("pg-maintenance-interval", pgMaintenanceInterval)
+	if err != nil {
+		return err
+	}
+	pgVacuumCooldownDuration, err := parseDuration("pg-vacuum-cooldown", pgVacuumCooldown)
+	if err != nil {
+		return err
+	}
+	pgAnalyzeCooldownDuration, err := parseDuration("pg-analyze-cooldown", pgAnalyzeCooldown)
+	if err != nil {
+		return err
+	}
+	pgReindexCooldownDuration, err := parseDuration("pg-reindex-cooldown", pgReindexCooldown)
+	if err != nil {
+		return err
+	}
+	pgMaintenanceTimeBudgetDuration, err := parseDuration("pg-maintenance-time-budget", pgMaintenanceTimeBudget)
+	if err != nil {
+		return err
+	}
+	pgMaintenanceLogRetentionDuration, err := parseDuration("pg-maintenance-log-retention", pgMaintenanceLogRetention)
 	if err != nil {
 		return err
 	}
@@ -1096,6 +1161,21 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// Maintenance tuning (C14)
 		DbSizeQuota:       dbSizeQuota,
 		SnapshotChunkSize: snapshotChunkSize,
+		// PostgreSQL maintenance (C20)
+		PGMaintenance: server.PGMaintenanceConfig{
+			Enabled:               pgMaintenanceEnabled,
+			Interval:              pgMaintenanceIntervalDuration,
+			VacuumCooldown:        pgVacuumCooldownDuration,
+			AnalyzeCooldown:       pgAnalyzeCooldownDuration,
+			ReindexCooldown:       pgReindexCooldownDuration,
+			DeadTupleThreshold:    pgDeadTupleThreshold,
+			DeadTupleRatio:        pgDeadTupleRatio,
+			IndexBloatThreshold:   pgIndexBloatThreshold,
+			VacuumParallelWorkers: pgVacuumParallelWorkers,
+			TimeBudget:            pgMaintenanceTimeBudgetDuration,
+			MaintenanceWindow:     pgMaintenanceWindow,
+			LogRetention:          pgMaintenanceLogRetentionDuration,
+		},
 		// Compaction tuning (C15)
 		RevisionBlockSize:   revisionBlockSize,
 		CompactionBatchSize: compactionBatchSize,
@@ -1142,6 +1222,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// Register admin dashboard handler if enabled
 		if opts.AdminEnabled {
 			adminHandler := admin.NewHandler(server.GetAdminStore())
+			adminHandler.SetMaintenanceStatusFunc(server.GetMaintenanceStatus)
 			mux.Handle("/admin/", adminHandler)
 			// Redirect root to admin dashboard for convenience
 			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

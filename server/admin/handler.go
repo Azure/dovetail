@@ -17,8 +17,9 @@ import (
 
 // Handler serves the admin dashboard and its API endpoints.
 type Handler struct {
-	store *adminstore.Store
-	mux   *http.ServeMux
+	store             *adminstore.Store
+	mux               *http.ServeMux
+	maintenanceStatus func() json.RawMessage // optional: returns live maintenance status
 }
 
 // NewHandler creates a new admin dashboard handler.
@@ -32,6 +33,7 @@ func NewHandler(store *adminstore.Store) *Handler {
 	// API endpoints
 	h.mux.HandleFunc("/admin/api/metrics", h.handleMetrics)
 	h.mux.HandleFunc("/admin/api/metrics/history", h.handleHistory)
+	h.mux.HandleFunc("/admin/api/maintenance/status", h.handleMaintenanceStatus)
 
 	// Static files (strip /admin/ prefix so static/index.html serves at /admin/index.html)
 	staticSub, _ := fs.Sub(staticFS, "static")
@@ -39,6 +41,11 @@ func NewHandler(store *adminstore.Store) *Handler {
 	h.mux.Handle("/admin/", http.StripPrefix("/admin/", fileServer))
 
 	return h
+}
+
+// SetMaintenanceStatusFunc sets the callback for live maintenance status.
+func (h *Handler) SetMaintenanceStatusFunc(fn func() json.RawMessage) {
+	h.maintenanceStatus = fn
 }
 
 // ServeHTTP implements http.Handler.
@@ -58,6 +65,7 @@ var categories = []string{
 	"process",
 	"readpipeline",
 	"grpcconn",
+	"database",
 }
 
 // handleMetrics returns the latest snapshot for all categories.
@@ -142,4 +150,23 @@ func (h *Handler) handleHistory(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(entries)
+}
+
+// handleMaintenanceStatus returns the live maintenance worker status.
+// GET /admin/api/maintenance/status
+func (h *Handler) handleMaintenanceStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if h.maintenanceStatus != nil {
+		data := h.maintenanceStatus()
+		if data != nil {
+			w.Write(data)
+			return
+		}
+	}
+	w.Write([]byte(`{"enabled":false}`))
 }
