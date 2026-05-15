@@ -41,7 +41,7 @@ Guides for running Dovetail in production.
 | [Configuration](operations/configuration.md) | Command-line flags, environment variables |
 | [PostgreSQL](operations/postgresql.md) | Database requirements, tuning, HA |
 | [Monitoring](operations/monitoring.md) | Health endpoints, profiling, logging |
-| [Backup](operations/backup.md) | Backup strategies, disaster recovery |
+| [Backup](operations/backup.md) | Snapshots, restore, etcd migration |
 | [Maintenance](operations/maintenance.md) | Compaction, certificates, upgrades |
 | [Troubleshooting](operations/troubleshooting.md) | Common issues and solutions |
 
