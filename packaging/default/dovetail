@@ -671,3 +671,45 @@
 # Increase if you want longer history; decrease to save disk in the metrics store.
 # CLI flag: --pg-maintenance-log-retention
 #DOVETAIL_PG_MAINTENANCE_LOG_RETENTION=24h
+# ============================================================================
+# POSTGRESQL NOTIFICATION MODE
+# ============================================================================
+
+# Notification mode for the Postgres backend. Controls how multi-instance
+# cross-process wake-up signals (leader changes, watermark advances, watch
+# pattern changes, compaction advances) are propagated.
+#   auto    - probe at startup; use LISTEN/NOTIFY when supported, otherwise poll
+#   notify  - force LISTEN/NOTIFY (warns if the backend probe failed)
+#   poll    - force polling (use on CockroachDB, YugabyteDB, or other backends
+#             without LISTEN/NOTIFY to suppress connection-error log noise)
+# CLI flag: --notify-mode
+#DOVETAIL_NOTIFY_MODE=auto
+
+# Timeout for the startup LISTEN/NOTIFY probe used by --notify-mode=auto.
+# Lower values speed up startup on slow databases at the cost of false-negative
+# probe results that would force polling unnecessarily.
+# CLI flag: --notify-probe-timeout
+#DOVETAIL_NOTIFY_PROBE_TIMEOUT=500ms
+
+# Poll cadence for leader changes when notify mode is poll.
+# CLI flag: --notify-poll-leader-interval
+#DOVETAIL_NOTIFY_POLL_LEADER_INTERVAL=1s
+
+# Poll cadence for revision-watermark advances when notify mode is poll.
+# Lower values reduce follower watermark lag at the cost of additional SELECTs.
+# CLI flag: --notify-poll-watermark-interval
+#DOVETAIL_NOTIFY_POLL_WATERMARK_INTERVAL=250ms
+
+# Poll cadence for watch-pattern changes when notify mode is poll.
+# CLI flag: --notify-poll-pattern-interval
+#DOVETAIL_NOTIFY_POLL_PATTERN_INTERVAL=1s
+
+# Poll cadence for watch_registry_ack advances when notify mode is poll.
+# Controls how quickly writers observe peer acknowledgements for pattern
+# registration on multi-instance deployments.
+# CLI flag: --notify-poll-ack-interval
+#DOVETAIL_NOTIFY_POLL_ACK_INTERVAL=500ms
+
+# Poll cadence for compaction advances when notify mode is poll.
+# CLI flag: --notify-poll-compaction-interval
+#DOVETAIL_NOTIFY_POLL_COMPACTION_INTERVAL=2s

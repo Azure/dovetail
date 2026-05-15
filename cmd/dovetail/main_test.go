@@ -105,6 +105,13 @@ func newTestCmd() *cobra.Command {
 	// Compaction tuning (C6)
 	cmd.Flags().StringVar(&compactionInterval, "compaction-interval", "3s", "")
 	cmd.Flags().Int64Var(&compactionGap, "compaction-gap", 100000, "")
+	cmd.Flags().StringVar(&notifyMode, "notify-mode", "auto", "")
+	cmd.Flags().StringVar(&notifyProbeTimeout, "notify-probe-timeout", "500ms", "")
+	cmd.Flags().StringVar(&notifyPollLeaderInterval, "notify-poll-leader-interval", "1s", "")
+	cmd.Flags().StringVar(&notifyPollWatermarkInterval, "notify-poll-watermark-interval", "250ms", "")
+	cmd.Flags().StringVar(&notifyPollPatternInterval, "notify-poll-pattern-interval", "1s", "")
+	cmd.Flags().StringVar(&notifyPollAckInterval, "notify-poll-ack-interval", "500ms", "")
+	cmd.Flags().StringVar(&notifyPollCompactionInterval, "notify-poll-compaction-interval", "2s", "")
 
 	// Lease management (C7)
 	cmd.Flags().Int64Var(&maxLeaseTTL, "max-lease-ttl", 9000000000, "")
@@ -269,6 +276,13 @@ func resetFlags() {
 	// Compaction tuning (C6)
 	compactionInterval = ""
 	compactionGap = 0
+	notifyMode = ""
+	notifyProbeTimeout = ""
+	notifyPollLeaderInterval = ""
+	notifyPollWatermarkInterval = ""
+	notifyPollPatternInterval = ""
+	notifyPollAckInterval = ""
+	notifyPollCompactionInterval = ""
 	// Lease management (C7)
 	maxLeaseTTL = 0
 	maxExpiredLeasesPerCycle = 0

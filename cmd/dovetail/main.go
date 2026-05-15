@@ -154,6 +154,14 @@ var (
 	// Compaction tuning (C6)
 	compactionInterval string
 	compactionGap      int64
+	// Notification mode (Postgres LISTEN/NOTIFY)
+	notifyMode                   string
+	notifyProbeTimeout           string
+	notifyPollLeaderInterval     string
+	notifyPollWatermarkInterval  string
+	notifyPollPatternInterval    string
+	notifyPollAckInterval        string
+	notifyPollCompactionInterval string
 	// Lease management (C7)
 	maxLeaseTTL              int64
 	maxExpiredLeasesPerCycle int
@@ -331,6 +339,14 @@ var envVarBindings = []envVarBinding{
 	// Compaction tuning (C6)
 	{flag: "compaction-interval", envVar: "DOVETAIL_COMPACTION_INTERVAL"},
 	{flag: "compaction-gap", envVar: "DOVETAIL_COMPACTION_GAP"},
+	// Postgres notification mode
+	{flag: "notify-mode", envVar: "DOVETAIL_NOTIFY_MODE"},
+	{flag: "notify-probe-timeout", envVar: "DOVETAIL_NOTIFY_PROBE_TIMEOUT"},
+	{flag: "notify-poll-leader-interval", envVar: "DOVETAIL_NOTIFY_POLL_LEADER_INTERVAL"},
+	{flag: "notify-poll-watermark-interval", envVar: "DOVETAIL_NOTIFY_POLL_WATERMARK_INTERVAL"},
+	{flag: "notify-poll-pattern-interval", envVar: "DOVETAIL_NOTIFY_POLL_PATTERN_INTERVAL"},
+	{flag: "notify-poll-ack-interval", envVar: "DOVETAIL_NOTIFY_POLL_ACK_INTERVAL"},
+	{flag: "notify-poll-compaction-interval", envVar: "DOVETAIL_NOTIFY_POLL_COMPACTION_INTERVAL"},
 
 	// Lease management (C7)
 	{flag: "max-lease-ttl", envVar: "DOVETAIL_MAX_LEASE_TTL"},
@@ -654,6 +670,14 @@ func main() {
 	// Compaction tuning flags (C6)
 	rootCmd.Flags().StringVar(&compactionInterval, "compaction-interval", "3s", "How often the background compaction worker runs (default: 3s)")
 	rootCmd.Flags().Int64Var(&compactionGap, "compaction-gap", 100000, "Revisions behind current at which compacted revision is auto-advanced (default: 100000)")
+	// Postgres notification mode
+	rootCmd.Flags().StringVar(&notifyMode, "notify-mode", "auto", "How cross-instance wake-up signals are propagated: 'auto' (probe at startup), 'notify' (force LISTEN/NOTIFY), or 'poll' (force polling for backends like CockroachDB/YugabyteDB).")
+	rootCmd.Flags().StringVar(&notifyProbeTimeout, "notify-probe-timeout", "500ms", "Timeout for the startup LISTEN/NOTIFY probe used by --notify-mode=auto.")
+	rootCmd.Flags().StringVar(&notifyPollLeaderInterval, "notify-poll-leader-interval", "1s", "Poll cadence for leader changes when notify mode is poll.")
+	rootCmd.Flags().StringVar(&notifyPollWatermarkInterval, "notify-poll-watermark-interval", "250ms", "Poll cadence for watermark advances when notify mode is poll.")
+	rootCmd.Flags().StringVar(&notifyPollPatternInterval, "notify-poll-pattern-interval", "1s", "Poll cadence for watch pattern changes when notify mode is poll.")
+	rootCmd.Flags().StringVar(&notifyPollAckInterval, "notify-poll-ack-interval", "500ms", "Poll cadence for watch registry ack advances when notify mode is poll.")
+	rootCmd.Flags().StringVar(&notifyPollCompactionInterval, "notify-poll-compaction-interval", "2s", "Poll cadence for compaction advances when notify mode is poll.")
 
 	// Lease management flags (C7)
 	rootCmd.Flags().Int64Var(&maxLeaseTTL, "max-lease-ttl", 9000000000, "Maximum lease TTL in seconds (default: 9000000000)")
@@ -861,6 +885,30 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	compactionIntervalDuration, err := parseDuration("compaction-interval", compactionInterval)
+	if err != nil {
+		return err
+	}
+	notifyProbeTimeoutDuration, err := parseDuration("notify-probe-timeout", notifyProbeTimeout)
+	if err != nil {
+		return err
+	}
+	notifyPollLeaderIntervalDuration, err := parseDuration("notify-poll-leader-interval", notifyPollLeaderInterval)
+	if err != nil {
+		return err
+	}
+	notifyPollWatermarkIntervalDuration, err := parseDuration("notify-poll-watermark-interval", notifyPollWatermarkInterval)
+	if err != nil {
+		return err
+	}
+	notifyPollPatternIntervalDuration, err := parseDuration("notify-poll-pattern-interval", notifyPollPatternInterval)
+	if err != nil {
+		return err
+	}
+	notifyPollAckIntervalDuration, err := parseDuration("notify-poll-ack-interval", notifyPollAckInterval)
+	if err != nil {
+		return err
+	}
+	notifyPollCompactionIntervalDuration, err := parseDuration("notify-poll-compaction-interval", notifyPollCompactionInterval)
 	if err != nil {
 		return err
 	}
@@ -1114,6 +1162,14 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// Compaction tuning (C6)
 		CompactionInterval: compactionIntervalDuration,
 		CompactionGap:      compactionGap,
+		// Notification mode (Postgres LISTEN/NOTIFY)
+		NotifyMode:                   notifyMode,
+		NotifyProbeTimeout:           notifyProbeTimeoutDuration,
+		NotifyPollLeaderInterval:     notifyPollLeaderIntervalDuration,
+		NotifyPollWatermarkInterval:  notifyPollWatermarkIntervalDuration,
+		NotifyPollPatternInterval:    notifyPollPatternIntervalDuration,
+		NotifyPollAckInterval:        notifyPollAckIntervalDuration,
+		NotifyPollCompactionInterval: notifyPollCompactionIntervalDuration,
 		// Lease management (C7)
 		MaxLeaseTTL:              maxLeaseTTL,
 		MaxExpiredLeasesPerCycle: maxExpiredLeasesPerCycle,
