@@ -90,8 +90,11 @@ type LeaderElection struct {
 	cancelFn context.CancelFunc
 	wg       sync.WaitGroup
 
-	// listenerConn is a dedicated connection for LISTEN/NOTIFY
-	listenerConn *pgxpool.Conn
+	// notifier abstracts the cross-instance wake-up mechanism. Defaults to
+	// a pgNotifier built from pool on Start(). Tests and callers wishing to
+	// use a polling implementation may inject one via SetNotifier before
+	// Start.
+	notifier Notifier
 }
 
 // NewLeaderElection creates a new LeaderElection instance.
@@ -134,12 +137,30 @@ func (le *LeaderElection) Start(ctx context.Context) error {
 		}
 	}
 
+	// Ensure a Notifier is available for cross-instance wake-ups.
+	le.ensureNotifier()
+
 	// Start background workers
 	le.wg.Add(2)
 	go le.heartbeatWorker(ctx)
 	go le.leaderChangeListener(ctx)
 
 	return nil
+}
+
+// SetNotifier installs the Notifier used for leader-change cross-instance
+// wake-ups. Must be called before Start; if not called, Start lazily
+// constructs a pgNotifier from the configured pool.
+func (le *LeaderElection) SetNotifier(n Notifier) {
+	le.notifier = n
+}
+
+// ensureNotifier lazily initialises le.notifier with a pgNotifier built from
+// the pool when no notifier has been injected.
+func (le *LeaderElection) ensureNotifier() {
+	if le.notifier == nil && le.pool != nil {
+		le.notifier = NewPGNotifier(le.pool)
+	}
 }
 
 // Stop gracefully stops the leader election process.
@@ -159,11 +180,6 @@ func (le *LeaderElection) Stop() error {
 		if err := le.Release(ctx); err != nil {
 			logger.Warn("Failed to release leadership during shutdown", "error", err)
 		}
-	}
-
-	// Close listener connection if we have one
-	if le.listenerConn != nil {
-		le.listenerConn.Release()
 	}
 
 	return nil
@@ -341,8 +357,10 @@ func (le *LeaderElection) notifyLeaderChange(leader *LeaderInfo) {
 
 // broadcastLeaderChange sends a NOTIFY to inform other instances of a leadership change.
 func (le *LeaderElection) broadcastLeaderChange(ctx context.Context) {
-	_, err := le.pool.Exec(ctx, `SELECT pg_notify('leader_change', $1)`, le.instanceID)
-	if err != nil {
+	if le.notifier == nil {
+		return
+	}
+	if err := le.notifier.Broadcast(ctx, "leader_change", le.instanceID); err != nil {
 		logger.Warn("Failed to broadcast leader change", "error", err)
 	}
 }
@@ -384,66 +402,29 @@ func (le *LeaderElection) heartbeatWorker(ctx context.Context) {
 	}
 }
 
-// leaderChangeListener listens for leader_change notifications from PostgreSQL.
+// leaderChangeListener listens for leader_change notifications via the Notifier.
+// On each wake-up it re-reads the current leader from the backend and fans the
+// change out to registered callbacks. Blocks until ctx is cancelled.
 func (le *LeaderElection) leaderChangeListener(ctx context.Context) {
 	defer le.wg.Done()
 
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
+	if le.notifier == nil {
+		return
+	}
 
-		// Acquire a connection for listening
-		conn, err := le.pool.Acquire(ctx)
+	onWake := func(payload string) {
+		logger.Debug("Received leader_change notification", "payload", payload)
+		leader, err := le.GetLeader(ctx)
 		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			logger.Error("Failed to acquire connection for leader listener", "error", err)
-			time.Sleep(time.Second)
-			continue
-		}
-
-		le.listenerConn = conn
-
-		// Start listening
-		_, err = conn.Exec(ctx, "LISTEN leader_change")
-		if err != nil {
-			logger.Error("Failed to LISTEN for leader_change", "error", err)
-			conn.Release()
-			time.Sleep(time.Second)
-			continue
-		}
-
-		logger.Debug("Listening for leader_change notifications")
-
-		// Wait for notifications
-		for {
-			notification, err := conn.Conn().WaitForNotification(ctx)
-			if err != nil {
-				if ctx.Err() != nil {
-					conn.Release()
-					return
-				}
-				logger.Error("Error waiting for notification", "error", err)
-				break
-			}
-
-			logger.Debug("Received leader_change notification",
-				"channel", notification.Channel,
-				"payload", notification.Payload)
-
-			// Fetch current leader and notify callbacks
-			leader, err := le.GetLeader(ctx)
-			if err != nil {
+			if ctx.Err() == nil {
 				logger.Warn("Failed to get leader after change notification", "error", err)
-			} else {
-				le.notifyLeaderChange(leader)
 			}
+			return
 		}
+		le.notifyLeaderChange(leader)
+	}
 
-		conn.Release()
+	if err := le.notifier.Listen(ctx, "leader_change", onWake); err != nil {
+		logger.Warn("Leader change listener exited", "error", err)
 	}
 }
