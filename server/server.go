@@ -147,6 +147,15 @@ type Options struct {
 	CompactionInterval time.Duration // How often the background compaction worker runs (default 3s)
 	CompactionGap      int64         // Revisions behind current at which compacted revision is auto-advanced (default 100000)
 
+	// Notification mode (Postgres LISTEN/NOTIFY)
+	NotifyMode                   string        // "auto" (default), "notify" (force), or "poll" (force)
+	NotifyProbeTimeout           time.Duration // Timeout for the startup LISTEN/NOTIFY probe (default 500ms)
+	NotifyPollLeaderInterval     time.Duration // Poll cadence for leader changes (default 1s)
+	NotifyPollWatermarkInterval  time.Duration // Poll cadence for watermark advances (default 250ms)
+	NotifyPollPatternInterval    time.Duration // Poll cadence for watch pattern changes (default 1s)
+	NotifyPollAckInterval        time.Duration // Poll cadence for watch_registry_ack advances (default 500ms)
+	NotifyPollCompactionInterval time.Duration // Poll cadence for compaction advances (default 2s)
+
 	// Lease management (C7)
 	MaxLeaseTTL              int64 // Maximum lease TTL in seconds (default 9000000000)
 	MaxExpiredLeasesPerCycle int   // Max expired leases processed per expiry cycle (default 1000)
@@ -354,7 +363,66 @@ func NewServer(opts *Options) (*Server, error) {
 		}
 	}
 
+	// Resolve the Notifier transport (LISTEN/NOTIFY vs polling) and install it
+	// on the Store, WatchRegistry, RevisionSequencer (later, in Store.Open),
+	// and LeaderElection so all four cross-instance wake-up channels use the
+	// same transport. This must happen after store + leaderElection are
+	// constructed but before Open is called so initial listeners pick it up.
+	if pgBackend, ok := opts.Backend.(*postgres.Backend); ok {
+		notifier := resolveNotifier(opts, pgBackend)
+		if concreteStore, ok := store.(*Store); ok {
+			concreteStore.SetNotifier(notifier)
+			if wr := concreteStore.GetWatchRegistry(); wr != nil {
+				wr.SetNotifier(notifier)
+				if opts.NotifyPollAckInterval > 0 {
+					wr.pollAckInterval = opts.NotifyPollAckInterval
+				}
+			}
+		}
+		if s.leaderElection != nil {
+			s.leaderElection.SetNotifier(notifier)
+		}
+	}
+
 	return s, nil
+}
+
+// resolveNotifier picks a Notifier implementation according to opts.NotifyMode.
+// In "auto" mode it probes the backend; otherwise it honours the operator's
+// explicit choice. The chosen transport is logged once at INFO.
+func resolveNotifier(opts *Options, pgBackend *postgres.Backend) Notifier {
+	mode := strings.ToLower(strings.TrimSpace(opts.NotifyMode))
+	if mode == "" {
+		mode = "auto"
+	}
+
+	pollInterval := opts.NotifyPollWatermarkInterval
+	if pollInterval <= 0 {
+		pollInterval = 250 * time.Millisecond
+	}
+
+	switch mode {
+	case "notify":
+		logger.Info("notify transport selected", "notify_mode", "notify", "source", "config")
+		return NewPGNotifier(pgBackend.GetPool())
+	case "poll":
+		logger.Info("notify transport selected", "notify_mode", "poll", "source", "config")
+		return NewPollNotifier(pollInterval)
+	default: // auto
+		probeTimeout := opts.NotifyProbeTimeout
+		if probeTimeout <= 0 {
+			probeTimeout = 500 * time.Millisecond
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), probeTimeout+time.Second)
+		defer cancel()
+		result := pgBackend.ProbeNotify(ctx, probeTimeout)
+		if result.Supported {
+			logger.Info("notify transport selected", "notify_mode", "notify", "source", "auto", "reason", result.Reason)
+			return NewPGNotifier(pgBackend.GetPool())
+		}
+		logger.Info("notify transport selected", "notify_mode", "poll", "source", "auto", "reason", result.Reason)
+		return NewPollNotifier(pollInterval)
+	}
 }
 
 // configureTLS creates a TLS configuration based on the server options

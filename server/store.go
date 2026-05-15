@@ -355,6 +355,12 @@ func (s *Store) Open(ctx context.Context) error {
 		revisionSequencerStart := time.Now()
 		s.revisionSequencer = NewRevisionSequencer(pgBackend.GetPool(), s.instanceID)
 
+		// Propagate the Store's Notifier to the sequencer so all
+		// LISTEN/NOTIFY-equivalent transport decisions are consistent.
+		if n := s.getNotifier(); n != nil {
+			s.revisionSequencer.SetNotifier(n)
+		}
+
 		// Override sequencer defaults from Store config fields (set from Server.opts)
 		if s.sequenceBumpSize > 0 {
 			s.revisionSequencer.bumpSize = s.sequenceBumpSize
@@ -1070,6 +1076,20 @@ func (s *Store) SetNotifier(n Notifier) {
 	s.notifierMu.Lock()
 	defer s.notifierMu.Unlock()
 	s.notifier = n
+}
+
+// getNotifier returns the currently installed Notifier or nil.
+func (s *Store) getNotifier() Notifier {
+	s.notifierMu.Lock()
+	defer s.notifierMu.Unlock()
+	return s.notifier
+}
+
+// GetWatchRegistry returns the WatchRegistry associated with the Store. It
+// is exposed primarily so that callers (e.g. Server) can install a shared
+// Notifier on the registry after Store construction.
+func (s *Store) GetWatchRegistry() *WatchRegistry {
+	return s.watchRegistry
 }
 
 // ensureNotifier lazily constructs the default pgNotifier from s.pool if no
