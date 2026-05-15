@@ -770,11 +770,24 @@ func (s *RevisionSequencer) listenForWatermarkUpdates(ctx context.Context) {
 	}
 
 	onWake := func(payload string) {
-		// Parse watermark from payload. Phase 3 will add durable-read
-		// fallback for poll-mode wake-ups (empty payload); for now this
-		// preserves the historical pg_notify-only behaviour.
 		var newWatermark int64
-		if _, err := fmt.Sscanf(payload, "%d", &newWatermark); err != nil {
+		if payload == "" {
+			// Poll-mode wake-up: payload-free signal from a pollNotifier.
+			// Read the durable watermark directly so we still advance even
+			// when LISTEN/NOTIFY is unavailable.
+			if s.pool == nil {
+				return
+			}
+			readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			err := s.pool.QueryRow(readCtx, `SELECT visible_revision FROM revision_watermark WHERE id = true`).Scan(&newWatermark)
+			cancel()
+			if err != nil {
+				if ctx.Err() == nil {
+					logger.Warn("Failed to read watermark in poll mode", "error", err)
+				}
+				return
+			}
+		} else if _, err := fmt.Sscanf(payload, "%d", &newWatermark); err != nil {
 			logger.Warn("Invalid watermark payload", "payload", payload, "error", err)
 			return
 		}

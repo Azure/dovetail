@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -139,6 +140,13 @@ type WatchRegistry struct {
 	// a signal is sent on this channel. The channel is never closed; it is drained
 	// by WaitForPeerAck callers.
 	ackNotifyCh chan struct{}
+
+	// pollAckInterval controls the cadence of pollAckWatcher when the Notifier
+	// does not support LISTEN/NOTIFY. Zero falls back to a 500ms default.
+	pollAckInterval time.Duration
+	// lastSeenAckVersion tracks the highest acked_version observed by
+	// pollAckWatcher so we only fire ackNotifyCh on advance.
+	lastSeenAckVersion atomic.Int64
 
 	// Lifecycle management
 	ctx      context.Context
@@ -954,6 +962,14 @@ func (wr *WatchRegistry) startPatternChangeListener() {
 
 	wr.wg.Add(1)
 	go wr.listenForPatternChanges()
+
+	// When the Notifier does not support LISTEN/NOTIFY, ack delivery via
+	// pg_notify is unavailable. Run a polling watcher that signals
+	// ackNotifyCh whenever the durable acked_version advances.
+	if !wr.notifier.SupportsNotify() {
+		wr.wg.Add(1)
+		go wr.pollAckWatcher()
+	}
 }
 
 // listenForPatternChanges listens for watch_pattern_changed notifications via the
@@ -991,6 +1007,60 @@ func (wr *WatchRegistry) listenForPatternChanges() {
 
 	if err := wr.notifier.Listen(wr.ctx, "watch_pattern_changed", onWake); err != nil {
 		logger.Warn("WatchRegistry: Pattern change listener exited with error", "error", err)
+	}
+}
+
+// pollAckWatcher periodically polls the maximum acked_version across the
+// watch_registry_ack table and signals ackNotifyCh whenever the value
+// advances. It exists to substitute for the "ack:"-prefixed pg_notify wake
+// path when the Notifier does not support LISTEN/NOTIFY.
+//
+// pollAckWatcher exits when wr.ctx is cancelled. The host (WatchRegistry)
+// owns the WaitGroup; defer wg.Done() is the first line.
+func (wr *WatchRegistry) pollAckWatcher() {
+	defer wr.wg.Done()
+
+	if wr.pool == nil {
+		return
+	}
+
+	interval := wr.pollAckInterval
+	if interval <= 0 {
+		interval = 500 * time.Millisecond
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	logger.Info("WatchRegistry: Poll-mode ack watcher started",
+		"instanceID", wr.instanceID,
+		"intervalMs", interval.Milliseconds())
+
+	for {
+		select {
+		case <-wr.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		readCtx, cancel := context.WithTimeout(wr.ctx, 2*time.Second)
+		var maxAck int64
+		err := wr.pool.QueryRow(readCtx, `SELECT COALESCE(MAX(acked_version), 0) FROM watch_registry_ack`).Scan(&maxAck)
+		cancel()
+		if err != nil {
+			if wr.ctx.Err() == nil {
+				logger.Warn("WatchRegistry: Poll-mode ack watcher query failed", "error", err)
+			}
+			continue
+		}
+
+		prev := wr.lastSeenAckVersion.Load()
+		if maxAck > prev && wr.lastSeenAckVersion.CompareAndSwap(prev, maxAck) {
+			select {
+			case wr.ackNotifyCh <- struct{}{}:
+			default:
+			}
+		}
 	}
 }
 
