@@ -2,6 +2,8 @@
  * CSS Module for the landing page
  */
 
+/* ───────── Hero ───────── */
+
 .heroBanner {
   padding: 6rem 0;
   position: relative;
@@ -33,7 +35,7 @@
   font-size: 3.5rem;
   font-weight: 800;
   margin-bottom: 24px;
-  color: #1a1a2e; /* Dark navy/black for contrast */
+  color: #1a1a2e;
 }
 
 [data-theme='dark'] .heroTitle {
@@ -41,16 +43,17 @@
 }
 
 .heroSubtitle {
-  font-size: 1.5rem;
+  font-size: 1.35rem;
   color: var(--ifm-color-content-secondary);
   margin-bottom: 32px;
-  max-width: 600px; /* Limit width for readability */
+  max-width: 600px;
+  line-height: 1.7;
 }
 
 .buttons {
   display: flex;
   align-items: center;
-  justify-content: flex-start; /* Align left */
+  justify-content: flex-start;
   gap: 16px;
   margin-top: 32px;
 }
@@ -81,6 +84,17 @@
   }
 }
 
+/* ───────── Shared ───────── */
+
+.sectionTitle {
+  text-align: center;
+  margin-bottom: 3rem;
+  font-size: 2.5rem;
+  font-weight: 700;
+}
+
+/* ───────── Features ───────── */
+
 .features {
   padding: 4rem 0;
   background-color: var(--ifm-background-color);
@@ -88,28 +102,29 @@
 
 .featuresGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-  gap: 24px;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 32px;
   margin-top: 2rem;
 }
 
-.featureCard {
-  padding: 24px;
-  border-radius: 12px;
-  background: var(--ifm-card-background-color);
-  border: 1px solid var(--ifm-color-emphasis-200);
-  transition: transform 0.2s ease, box-shadow 0.2s ease;
-  height: 100%;
+@media (max-width: 768px) {
+  .featuresGrid {
+    grid-template-columns: 1fr;
+  }
 }
 
-.featureCard:hover {
-  transform: translateY(-4px);
-  box-shadow: 0 12px 24px rgba(0, 0, 0, 0.1);
-  border-color: var(--ifm-color-primary);
+.featureCard {
+  text-align: center;
+  padding: 32px 24px;
+}
+
+.featureIcon {
+  font-size: 2.5rem;
+  margin-bottom: 16px;
 }
 
 .featureTitle {
-  font-size: 1.25rem;
+  font-size: 1.3rem;
   font-weight: 700;
   margin-bottom: 12px;
   color: var(--ifm-color-content);
@@ -119,23 +134,123 @@
   color: var(--ifm-color-content-secondary);
   line-height: 1.6;
   margin-bottom: 0;
+  max-width: 360px;
+  margin-left: auto;
+  margin-right: auto;
 }
 
-.quickNav {
+/* ───────── Built for Operations ───────── */
+
+.opsSection {
   padding: 4rem 0;
   background: var(--ifm-color-emphasis-100);
 }
 
-.sectionTitle {
+[data-theme='dark'] .opsSection {
+  background: var(--ifm-background-surface-color);
+}
+
+.opsGrid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 32px;
+  margin-top: 2rem;
+}
+
+@media (max-width: 996px) {
+  .opsGrid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+@media (max-width: 576px) {
+  .opsGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.opsCard {
   text-align: center;
-  margin-bottom: 3rem;
+  padding: 32px 24px;
+}
+
+.opsIcon {
   font-size: 2.5rem;
+  margin-bottom: 16px;
+}
+
+.opsTitle {
+  font-size: 1.3rem;
   font-weight: 700;
+  margin-bottom: 12px;
+  color: var(--ifm-color-content);
+}
+
+.opsDescription {
+  color: var(--ifm-color-content-secondary);
+  line-height: 1.6;
+  margin-bottom: 0;
+  max-width: 360px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+/* ───────── How It Works ───────── */
+
+.howItWorks {
+  padding: 4rem 0;
+  background-color: var(--ifm-background-color);
+}
+
+.howItWorksText {
+  text-align: center;
+  font-size: 1.15rem;
+  color: var(--ifm-color-content-secondary);
+  line-height: 1.7;
+  max-width: 720px;
+  margin: 0 auto 2rem;
+}
+
+.archDiagram {
+  text-align: center;
+}
+
+.archImage {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+
+/* ───────── Quickstart ───────── */
+
+.quickstart {
+  padding: 4rem 0;
+  background: var(--ifm-color-emphasis-100);
+}
+
+[data-theme='dark'] .quickstart {
+  background: var(--ifm-background-surface-color);
+}
+
+.quickstartCode {
+  max-width: 720px;
+  margin: 0 auto 2rem;
+}
+
+.quickstartCta {
+  text-align: center;
+}
+
+/* ───────── Explore Documentation ───────── */
+
+.quickNav {
+  padding: 4rem 0;
+  background-color: var(--ifm-background-color);
 }
 
 .navGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
   gap: 24px;
 }
 
@@ -172,7 +287,17 @@
   margin: 0;
 }
 
-/* Dark mode adjustments */
-[data-theme='dark'] .quickNav {
-  background: var(--ifm-background-surface-color);
+/* ───────── Credibility ───────── */
+
+.credibility {
+  padding: 2rem 0;
+  background-color: var(--ifm-background-color);
+  border-top: 1px solid var(--ifm-color-emphasis-200);
+}
+
+.credibilityText {
+  text-align: center;
+  color: var(--ifm-color-content-secondary);
+  font-size: 0.95rem;
+  margin: 0;
 }
