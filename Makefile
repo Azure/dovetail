@@ -19,7 +19,7 @@ GO_BUILD := CGO_ENABLED=$(CGO_ENABLED) go build
 # Platforms for cross-compilation
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-int test-etcd test-multi test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s
+.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-int test-etcd test-multi test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s docs-site
 
 # Default target
 all: build
@@ -446,6 +446,10 @@ fmt:
 vet:
 	go vet ./...
 
+# Run docs site locally
+docs-site:
+	cd docs-site && npm start
+
 # Show help
 help:
 	@echo "Dovetail Makefile Targets"
@@ -482,3 +486,4 @@ help:
 	@echo "  fmt            Run go fmt"
 	@echo "  vet            Run go vet"
 	@echo "  help           Show this help message"
+	@echo "  docs-site      Run docs site locally (dev server with hot reload)"

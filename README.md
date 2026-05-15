@@ -83,6 +83,8 @@ contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with any additio
 
 ## License
 
+For internal design documentation, see [`design/`](design/).
+
 Dovetail is licensed under the [MIT License](LICENSE).
 
 ## Trademarks
