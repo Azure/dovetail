@@ -5,11 +5,15 @@ title: "dovetail-ctl Reference"
 
 # dovetail-ctl Reference
 
-`dovetail-ctl` is the management CLI for Dovetail. It provides administrative operations that are not part of the standard etcd API, such as TLS certificate generation.
+`dovetail-ctl` is the management CLI for Dovetail. It provides administrative operations that are not part of the standard etcd API, including snapshot management, maintenance monitoring, and TLS certificate generation.
 
 ## Overview
 
-`dovetail-ctl` helps you set up TLS certificates for securing Dovetail deployments. It generates CA certificates, server certificates, and client certificates.
+`dovetail-ctl` provides three command groups:
+
+- **`snapshot`** — Save, restore, inspect, and verify etcd-compatible snapshots
+- **`maintenance`** — Monitor PostgreSQL automated maintenance status
+- **`tls`** — Generate CA, server, and client certificates for secure deployments
 
 ## Installation
 
@@ -19,6 +23,102 @@ title: "dovetail-ctl Reference"
 make dovetail-ctl
 # Binary is output to bin/dovetail-ctl
 ```
+
+## Snapshot Commands
+
+Manage etcd-compatible bbolt snapshots. Snapshots are portable between Dovetail and etcd in both directions. See [Backup & Recovery](../admin-guide/backup-recovery.md) for full usage guidance.
+
+### snapshot save
+
+Export data to an etcd-compatible bbolt snapshot file.
+
+```bash
+# Via gRPC (from a running server)
+dovetail-ctl snapshot save backup.db --endpoints=localhost:3379
+
+# Via direct PostgreSQL (no running server needed)
+dovetail-ctl snapshot save backup.db --dsn="postgres://user:pass@host/db"
+```
+
+| Flag | Default | Description |
+|:---|:---|:---|
+| `--endpoints` | | Dovetail server endpoints (for gRPC export). |
+| `--dsn` | | PostgreSQL connection string (for direct export). |
+| `--timeout` | `5m` | Timeout for the save operation. |
+
+### snapshot restore
+
+Restore an etcd-compatible snapshot into Dovetail.
+
+```bash
+# Via gRPC (to a running server)
+dovetail-ctl snapshot restore backup.db --endpoints=localhost:3379 --force
+
+# Via direct PostgreSQL (server must be stopped)
+dovetail-ctl snapshot restore backup.db --dsn="postgres://user:pass@host/db" --force
+
+# Dry-run (no connection needed)
+dovetail-ctl snapshot restore backup.db --dry-run
+```
+
+| Flag | Default | Description |
+|:---|:---|:---|
+| `--endpoints` | | Dovetail server endpoints (for gRPC restore). |
+| `--dsn` | | PostgreSQL connection string (for direct restore). |
+| `--force` | `false` | Clear existing data before restore. Required if the database already contains data. |
+| `--dry-run` | `false` | Report what would be restored without modifying the database. |
+| `--timeout` | `5m` | Timeout for the restore operation. |
+
+### snapshot status
+
+Display summary information about a snapshot file.
+
+```bash
+dovetail-ctl snapshot status backup.db
+```
+
+Output:
+```
+Snapshot: backup.db
+  Keys:              15234
+  Leases:            3
+  Min revision:      1
+  Max revision:      48291
+  Consistent index:  48291
+  Compacted rev:     45000
+  Term:              2
+```
+
+### snapshot verify
+
+Validate the structure and data integrity of a snapshot file.
+
+```bash
+dovetail-ctl snapshot verify backup.db
+```
+
+Checks that:
+- Required buckets exist (`key`, `meta`, `lease`)
+- All revision keys are correctly encoded
+- All key-value entries are valid protobuf
+- All lease entries are valid protobuf
+- Metadata fields are present and decodable
+
+## Maintenance Commands
+
+Monitor the built-in PostgreSQL maintenance worker. The maintenance worker must be enabled with `--pg-maintenance-enabled` on the Dovetail server. See [Maintenance](../admin-guide/maintenance.md) for configuration details.
+
+### maintenance status
+
+Display the current maintenance worker status including table stats, index stats, cooldowns, and recent actions.
+
+```bash
+dovetail-ctl maintenance status --endpoint=localhost:6060
+```
+
+| Flag | Default | Description |
+|:---|:---|:---|
+| `--endpoint` | `localhost:6060` | Address of the Dovetail admin/pprof server. |
 
 ## TLS Certificate Commands
 
