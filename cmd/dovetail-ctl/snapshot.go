@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"go.etcd.io/bbolt"
@@ -303,7 +304,8 @@ func runSnapshotRestoreGRPC(snapshotPath string, endpoints []string, force bool,
 	fmt.Printf("Restoring snapshot: %s (%d bytes)\n", snapshotPath, stat.Size())
 
 	// Connect to the dovetail server
-	conn, err := grpc.NewClient(endpoints[0],
+	endpoint := strings.TrimPrefix(strings.TrimPrefix(endpoints[0], "http://"), "https://")
+	conn, err := grpc.NewClient(endpoint,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	)
 	if err != nil {
