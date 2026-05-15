@@ -1128,7 +1128,21 @@ func (s *Store) listenForCompactionUpdates(ctx context.Context) {
 	onWake := func(payload string) {
 		// Parse revision from payload
 		var newCompactedRevision int64
-		if _, err := fmt.Sscanf(payload, "%d", &newCompactedRevision); err != nil {
+		if payload == "" {
+			// Poll-mode wake-up: read durable value when no payload.
+			if s.pool == nil {
+				return
+			}
+			readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			err := s.pool.QueryRow(readCtx, `SELECT compacted_revision FROM kv_compaction WHERE id = 1`).Scan(&newCompactedRevision)
+			cancel()
+			if err != nil {
+				if ctx.Err() == nil {
+					logger.Warn("Failed to read compacted revision in poll mode", "error", err)
+				}
+				return
+			}
+		} else if _, err := fmt.Sscanf(payload, "%d", &newCompactedRevision); err != nil {
 			logger.Warn("Invalid compaction payload", "payload", payload, "error", err)
 			return
 		}
