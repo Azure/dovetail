@@ -1,0 +1,151 @@
+# Self-contained stack: Citus (coordinator + 1 worker) + single-instance
+# Dovetail.
+#
+# Intended for e2e validation against a Postgres-wire-compatible alternative
+# backend. API-compatible with docker-compose.dovetail.yml (same host ports
+# 3379/50051/6060) so docker-compose.k8s.yml or docker-compose.k3s.yml can
+# layer on top unchanged.
+#
+# This stack loads the Citus extension but DOES NOT distribute Dovetail's
+# tables (no create_distributed_table calls). Citus therefore behaves as
+# vanilla Postgres-with-extension here. True distribution requires backend
+# changes (distribution column constraints) and is intentionally out of scope.
+#
+# LISTEN/NOTIFY on the coordinator works (it's just Postgres). Single-instance
+# Dovetail.
+#
+# Usage:
+#   docker compose -f docker-compose.dovetail-citus.yml up -d --build --wait
+#   docker compose -f docker-compose.dovetail-citus.yml down -v
+#
+# Platform: amd64 only (Citus images are amd64-first).
+
+services:
+  citus-coordinator:
+    image: citusdata/citus:13.0.1
+    platform: linux/amd64
+    container_name: dovetail-citus-coordinator
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=postgres
+    command: >
+      postgres
+      -c shared_preload_libraries=citus
+      -c max_connections=500
+      -c shared_buffers=256MB
+      -c work_mem=16MB
+      -c wal_buffers=16MB
+      -c synchronous_commit=off
+      -c checkpoint_completion_target=0.9
+      -c max_wal_size=4GB
+      -c min_wal_size=1GB
+    volumes:
+      - citus-coordinator-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+    networks:
+      - dovetail-citus-net
+
+  citus-worker-1:
+    image: citusdata/citus:13.0.1
+    platform: linux/amd64
+    container_name: dovetail-citus-worker-1
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=postgres
+    command: >
+      postgres
+      -c shared_preload_libraries=citus
+      -c max_connections=500
+      -c shared_buffers=256MB
+    volumes:
+      - citus-worker-1-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+    networks:
+      - dovetail-citus-net
+
+  citus-init:
+    image: citusdata/citus:13.0.1
+    platform: linux/amd64
+    container_name: dovetail-citus-init
+    depends_on:
+      citus-coordinator:
+        condition: service_healthy
+      citus-worker-1:
+        condition: service_healthy
+    environment:
+      - PGPASSWORD=postgres
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        # Ensure citus extension is loaded on both nodes (in postgres DB).
+        psql -h citus-coordinator -U postgres -d postgres -c "CREATE EXTENSION IF NOT EXISTS citus;"
+        psql -h citus-worker-1   -U postgres -d postgres -c "CREATE EXTENSION IF NOT EXISTS citus;"
+        # Create dovetail database on both nodes; load citus extension inside it.
+        psql -h citus-coordinator -U postgres -d postgres -tAc \
+          "SELECT 1 FROM pg_database WHERE datname='dovetail'" | grep -q 1 || \
+          psql -h citus-coordinator -U postgres -d postgres -c "CREATE DATABASE dovetail"
+        psql -h citus-worker-1   -U postgres -d postgres -tAc \
+          "SELECT 1 FROM pg_database WHERE datname='dovetail'" | grep -q 1 || \
+          psql -h citus-worker-1   -U postgres -d postgres -c "CREATE DATABASE dovetail"
+        psql -h citus-coordinator -U postgres -d dovetail -c "CREATE EXTENSION IF NOT EXISTS citus;"
+        psql -h citus-worker-1   -U postgres -d dovetail -c "CREATE EXTENSION IF NOT EXISTS citus;"
+        # Register coordinator and worker (idempotent — citus_add_node is upsert-like via citus_set_coordinator_host).
+        psql -h citus-coordinator -U postgres -d dovetail -c \
+          "SELECT citus_set_coordinator_host('citus-coordinator', 5432);"
+        psql -h citus-coordinator -U postgres -d dovetail -c \
+          "SELECT citus_add_node('citus-worker-1', 5432) WHERE NOT EXISTS (SELECT 1 FROM pg_dist_node WHERE nodename='citus-worker-1');"
+        echo "citus cluster ready"
+    restart: "no"
+    networks:
+      - dovetail-citus-net
+
+  dovetail:
+    build: .
+    container_name: dovetail-citus-server
+    ports:
+      - "3379:3379"
+      - "50051:50051"
+      - "6060:6060"
+    environment:
+      - LOG_LEVEL=INFO
+      - DOVETAIL_PPROF_ADDRESS=0.0.0.0
+      - DOVETAIL_WRITE_EXECUTORS=0
+      - DOVETAIL_READ_WORKERS=0
+      - DOVETAIL_RANGE_MULTIPLEXER_WORKERS=0
+    command:
+      - --port=3379
+      - --backend=postgres
+      - --postgres-dsn=postgres://postgres:postgres@citus-coordinator:5432/dovetail?sslmode=disable
+      - --cache-memory-size=4294967296
+      - --grpc-address=dovetail-citus-server:50051
+    depends_on:
+      citus-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - dovetail-citus-net
+
+volumes:
+  citus-coordinator-data:
+  citus-worker-1-data:
+
+networks:
+  dovetail-citus-net:
+    driver: bridge
+    name: dovetail-citus-net

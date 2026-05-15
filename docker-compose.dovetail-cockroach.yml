@@ -1,0 +1,98 @@
+# Self-contained stack: CockroachDB (single-node, insecure) + single-instance
+# Dovetail.
+#
+# Intended for e2e validation against a Postgres-wire-compatible alternative
+# backend. API-compatible with docker-compose.dovetail.yml (same host ports
+# 3379/50051/6060) so docker-compose.k8s.yml or docker-compose.k3s.yml can
+# layer on top unchanged.
+#
+# CockroachDB does not support LISTEN/NOTIFY. Dovetail's pg_notify and LISTEN
+# calls will error and be logged as warnings (verified non-fatal). In
+# single-instance mode all leader/watermark/pattern/compaction propagation
+# happens in-process, so functional correctness is preserved. Expect ~1 warn
+# line per second per channel in the Dovetail logs.
+#
+# Multi-instance Dovetail on CockroachDB is NOT supported by this stack.
+#
+# Usage:
+#   docker compose -f docker-compose.dovetail-cockroach.yml up -d --build --wait
+#   docker compose -f docker-compose.dovetail-cockroach.yml down -v
+#
+# Platform: amd64 only.
+
+services:
+  cockroach:
+    image: cockroachdb/cockroach:v24.3.3
+    platform: linux/amd64
+    container_name: dovetail-crdb
+    command: >
+      start-single-node
+      --insecure
+      --accept-sql-without-tls
+      --advertise-addr=cockroach
+    volumes:
+      - cockroach-data:/cockroach/cockroach-data
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "/cockroach/cockroach sql --insecure --host=localhost:26257 -e 'SELECT 1' >/dev/null 2>&1"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+    networks:
+      - dovetail-crdb-net
+
+  cockroach-init:
+    image: cockroachdb/cockroach:v24.3.3
+    platform: linux/amd64
+    container_name: dovetail-crdb-init
+    depends_on:
+      cockroach:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        /cockroach/cockroach sql --insecure --host=cockroach:26257 \
+          -e "CREATE DATABASE IF NOT EXISTS dovetail"
+        echo "dovetail database ready"
+    restart: "no"
+    networks:
+      - dovetail-crdb-net
+
+  dovetail:
+    build: .
+    container_name: dovetail-crdb-server
+    ports:
+      - "3379:3379"
+      - "50051:50051"
+      - "6060:6060"
+    environment:
+      - LOG_LEVEL=INFO
+      - DOVETAIL_PPROF_ADDRESS=0.0.0.0
+      - DOVETAIL_WRITE_EXECUTORS=0
+      - DOVETAIL_READ_WORKERS=0
+      - DOVETAIL_RANGE_MULTIPLEXER_WORKERS=0
+    command:
+      - --port=3379
+      - --backend=postgres
+      - --postgres-dsn=postgres://root@cockroach:26257/dovetail?sslmode=disable
+      - --cache-memory-size=4294967296
+      - --grpc-address=dovetail-crdb-server:50051
+    depends_on:
+      cockroach-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - dovetail-crdb-net
+
+volumes:
+  cockroach-data:
+
+networks:
+  dovetail-crdb-net:
+    driver: bridge
+    name: dovetail-crdb-net

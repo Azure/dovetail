@@ -19,7 +19,7 @@ GO_BUILD := CGO_ENABLED=$(CGO_ENABLED) go build
 # Platforms for cross-compilation
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-int test-etcd test-multi test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s docs-site
+.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-int test-etcd test-multi test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s e2e-kubeadm-yugabyte e2e-kubeadm-cockroach e2e-kubeadm-citus e2e-k3s-yugabyte e2e-k3s-cockroach e2e-k3s-citus docs-site
 
 # Default target
 all: build
@@ -120,22 +120,39 @@ fuzz:
 		go test ./pkg/snapshot -fuzz="^$$target$$" -fuzztime=$(FUZZTIME) -run='^$$' || exit 1; \
 	done
 
+# Backend selection for e2e targets.
+#
+# DOVETAIL_COMPOSE points to the compose file that brings up Dovetail + its
+# database. The default is the canonical PostgreSQL stack. Alternative
+# backend stacks (Yugabyte, CockroachDB, Citus) are wired via the
+# e2e-kubeadm-<backend> / e2e-k3s-<backend> wrapper targets below.
+DOVETAIL_COMPOSE ?= docker-compose.dovetail.yml
+
+# Container names that may be left behind by any of the Dovetail compose
+# stacks. Listed together so cleanup is the same regardless of which backend
+# the previous run used.
+DOVETAIL_E2E_CONTAINERS := \
+	dovetail-server dovetail-postgres \
+	dovetail-yb-server dovetail-yb dovetail-yb-init \
+	dovetail-crdb-server dovetail-crdb dovetail-crdb-init \
+	dovetail-citus-server dovetail-citus-coordinator dovetail-citus-worker-1 dovetail-citus-init
+
 # E2E: Kubernetes via kubeadm
 # Builds Dovetail, starts it with PostgreSQL, boots a kubeadm control plane,
 # verifies the cluster is operational, then tears everything down.
 e2e-kubeadm:
-	@echo "=== E2E: kubeadm ==="
+	@echo "=== E2E: kubeadm (backend compose: $(DOVETAIL_COMPOSE)) ==="
 	@echo "Cleaning up previous runs..."
-	@docker rm -f dovetail-k8s-init dovetail-kube-apiserver dovetail-kube-controller-manager dovetail-kube-scheduler dovetail-server dovetail-postgres 2>/dev/null || true
+	@docker rm -f dovetail-k8s-init dovetail-kube-apiserver dovetail-kube-controller-manager dovetail-kube-scheduler $(DOVETAIL_E2E_CONTAINERS) 2>/dev/null || true
 	@docker compose -f docker-compose.k8s.yml down -v 2>/dev/null || true
-	@docker compose -f docker-compose.dovetail.yml down -v 2>/dev/null || true
+	@docker compose -f $(DOVETAIL_COMPOSE) down -v 2>/dev/null || true
 	@rm -f kubeconfig/config
 	@mkdir -p kubeconfig
 	@trap 'echo "=== Teardown ==="; \
 		docker compose -f docker-compose.k8s.yml down -v; \
-		docker compose -f docker-compose.dovetail.yml down -v' EXIT; \
-	echo "Starting Dovetail + PostgreSQL..."; \
-	docker compose -f docker-compose.dovetail.yml up -d --build --wait && \
+		docker compose -f $(DOVETAIL_COMPOSE) down -v' EXIT; \
+	echo "Starting Dovetail backend stack ($(DOVETAIL_COMPOSE))..."; \
+	docker compose -f $(DOVETAIL_COMPOSE) up -d --build --wait && \
 	echo "Waiting for Dovetail to accept connections..."; \
 	for i in $$(seq 1 15); do \
 		if curl -sf http://localhost:3379/health >/dev/null 2>&1; then break; fi; \
@@ -202,18 +219,18 @@ e2e-kubeadm:
 # Builds Dovetail, starts it with PostgreSQL, boots a k3s cluster,
 # verifies the cluster is operational, then tears everything down.
 e2e-k3s:
-	@echo "=== E2E: k3s ==="
+	@echo "=== E2E: k3s (backend compose: $(DOVETAIL_COMPOSE)) ==="
 	@echo "Cleaning up previous runs..."
-	@docker rm -f dovetail-k3s-server dovetail-k3s-agent dovetail-kubeconfig-setup dovetail-server dovetail-postgres 2>/dev/null || true
+	@docker rm -f dovetail-k3s-server dovetail-k3s-agent dovetail-kubeconfig-setup $(DOVETAIL_E2E_CONTAINERS) 2>/dev/null || true
 	@docker compose -f docker-compose.k3s.yml down -v 2>/dev/null || true
-	@docker compose -f docker-compose.dovetail.yml down -v 2>/dev/null || true
+	@docker compose -f $(DOVETAIL_COMPOSE) down -v 2>/dev/null || true
 	@rm -f kubeconfig/config
 	@mkdir -p kubeconfig
 	@trap 'echo "=== Teardown ==="; \
 		docker compose -f docker-compose.k3s.yml down -v; \
-		docker compose -f docker-compose.dovetail.yml down -v' EXIT; \
-	echo "Starting Dovetail + PostgreSQL..."; \
-	docker compose -f docker-compose.dovetail.yml up -d --build --wait && \
+		docker compose -f $(DOVETAIL_COMPOSE) down -v' EXIT; \
+	echo "Starting Dovetail backend stack ($(DOVETAIL_COMPOSE))..."; \
+	docker compose -f $(DOVETAIL_COMPOSE) up -d --build --wait && \
 	echo "Waiting for Dovetail to accept connections..."; \
 	for i in $$(seq 1 15); do \
 		if curl -sf http://localhost:3379/health >/dev/null 2>&1; then break; fi; \
@@ -286,6 +303,32 @@ e2e-k3s:
 	fi && \
 	rm -rf $$TMPDIR && \
 	echo "=== E2E k3s PASSED ==="
+
+# E2E wrappers for alternative Postgres-wire-compatible backends.
+#
+# These re-invoke the canonical e2e-kubeadm / e2e-k3s recipes with a different
+# DOVETAIL_COMPOSE file. All are single-instance Dovetail and amd64-only.
+# See the corresponding docker-compose.dovetail-<backend>.yml header comments
+# for backend-specific caveats (notably: CockroachDB does not support
+# LISTEN/NOTIFY — Dovetail logs warnings but functions correctly in
+# single-instance mode).
+e2e-kubeadm-yugabyte:
+	@$(MAKE) e2e-kubeadm DOVETAIL_COMPOSE=docker-compose.dovetail-yugabyte.yml
+
+e2e-kubeadm-cockroach:
+	@$(MAKE) e2e-kubeadm DOVETAIL_COMPOSE=docker-compose.dovetail-cockroach.yml
+
+e2e-kubeadm-citus:
+	@$(MAKE) e2e-kubeadm DOVETAIL_COMPOSE=docker-compose.dovetail-citus.yml
+
+e2e-k3s-yugabyte:
+	@$(MAKE) e2e-k3s DOVETAIL_COMPOSE=docker-compose.dovetail-yugabyte.yml
+
+e2e-k3s-cockroach:
+	@$(MAKE) e2e-k3s DOVETAIL_COMPOSE=docker-compose.dovetail-cockroach.yml
+
+e2e-k3s-citus:
+	@$(MAKE) e2e-k3s DOVETAIL_COMPOSE=docker-compose.dovetail-citus.yml
 
 # E2E: Snapshot migration from etcd to Dovetail
 # Boots k8s on real etcd, creates test resources, takes snapshot,

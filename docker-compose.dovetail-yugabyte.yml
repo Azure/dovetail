@@ -1,0 +1,93 @@
+# Self-contained stack: YugabyteDB (YSQL) + single-instance Dovetail.
+#
+# Intended for e2e validation against a Postgres-wire-compatible alternative
+# backend. API-compatible with docker-compose.dovetail.yml (same host ports
+# 3379/50051/6060) so docker-compose.k8s.yml or docker-compose.k3s.yml can
+# layer on top unchanged.
+#
+# Single-instance only. Yugabyte's LISTEN/NOTIFY support varies by version;
+# Dovetail's NOTIFY paths fall back to local in-process propagation in
+# single-instance mode, so any LISTEN/NOTIFY no-op or error is non-fatal.
+#
+# Usage:
+#   docker compose -f docker-compose.dovetail-yugabyte.yml up -d --build --wait
+#   docker compose -f docker-compose.dovetail-yugabyte.yml down -v
+#
+# Platform: amd64 only (Yugabyte images are amd64-first).
+
+services:
+  yugabyte:
+    image: yugabytedb/yugabyte:2.25.1.0-b381
+    platform: linux/amd64
+    container_name: dovetail-yb
+    command: >
+      bin/yugabyted start
+      --background=false
+      --advertise_address=yugabyte
+    volumes:
+      - yugabyte-data:/home/yugabyte/var
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "bin/ysqlsh -h yugabyte -p 5433 -U yugabyte -d yugabyte -c 'select 1' >/dev/null 2>&1"
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 90s
+    restart: unless-stopped
+    networks:
+      - dovetail-yb-net
+
+  yugabyte-init:
+    image: yugabytedb/yugabyte:2.25.1.0-b381
+    platform: linux/amd64
+    container_name: dovetail-yb-init
+    depends_on:
+      yugabyte:
+        condition: service_healthy
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        bin/ysqlsh -h yugabyte -p 5433 -U yugabyte -d yugabyte -tAc \
+          "SELECT 1 FROM pg_database WHERE datname='dovetail'" | grep -q 1 || \
+          bin/ysqlsh -h yugabyte -p 5433 -U yugabyte -d yugabyte -c "CREATE DATABASE dovetail"
+        echo "dovetail database ready"
+    restart: "no"
+    networks:
+      - dovetail-yb-net
+
+  dovetail:
+    build: .
+    container_name: dovetail-yb-server
+    ports:
+      - "3379:3379"
+      - "50051:50051"
+      - "6060:6060"
+    environment:
+      - LOG_LEVEL=INFO
+      - DOVETAIL_PPROF_ADDRESS=0.0.0.0
+      - DOVETAIL_WRITE_EXECUTORS=0
+      - DOVETAIL_READ_WORKERS=0
+      - DOVETAIL_RANGE_MULTIPLEXER_WORKERS=0
+    command:
+      - --port=3379
+      - --backend=postgres
+      - --postgres-dsn=postgres://yugabyte@yugabyte:5433/dovetail?sslmode=disable
+      - --cache-memory-size=4294967296
+      - --grpc-address=dovetail-yb-server:50051
+    depends_on:
+      yugabyte-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - dovetail-yb-net
+
+volumes:
+  yugabyte-data:
+
+networks:
+  dovetail-yb-net:
+    driver: bridge
+    name: dovetail-yb-net
