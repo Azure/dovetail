@@ -612,3 +612,62 @@
 # Rows deleted per batch during background compaction (minimum: 100).
 # CLI flag: --compaction-batch-size
 #DOVETAIL_COMPACTION_BATCH_SIZE=1000
+
+# =============================================================================
+# POSTGRESQL MAINTENANCE (C20)
+# =============================================================================
+
+# Enable automatic PostgreSQL maintenance (VACUUM, ANALYZE, REINDEX).
+# When enabled, a leader-only background worker periodically evaluates table
+# health and executes maintenance actions within configured budgets and windows.
+# CLI flag: --pg-maintenance-enabled
+#DOVETAIL_PG_MAINTENANCE_ENABLED=false
+
+# How often to evaluate whether maintenance actions are needed.
+# CLI flag: --pg-maintenance-interval
+#DOVETAIL_PG_MAINTENANCE_INTERVAL=5m
+
+# Minimum time between VACUUM operations on the same table.
+# CLI flag: --pg-vacuum-cooldown
+#DOVETAIL_PG_VACUUM_COOLDOWN=30m
+
+# Minimum time between ANALYZE operations on the same table.
+# CLI flag: --pg-analyze-cooldown
+#DOVETAIL_PG_ANALYZE_COOLDOWN=1h
+
+# Minimum time between REINDEX operations on the same index.
+# CLI flag: --pg-reindex-cooldown
+#DOVETAIL_PG_REINDEX_COOLDOWN=24h
+
+# Absolute number of dead tuples before VACUUM is considered for a table.
+# CLI flag: --pg-dead-tuple-threshold
+#DOVETAIL_PG_DEAD_TUPLE_THRESHOLD=10000
+
+# Ratio of dead tuples to live tuples above which VACUUM fires.
+# CLI flag: --pg-dead-tuple-ratio
+#DOVETAIL_PG_DEAD_TUPLE_RATIO=0.05
+
+# Estimated index bloat ratio (0-1) above which REINDEX fires.
+# Requires 2 consecutive readings above threshold to avoid transient spikes.
+# CLI flag: --pg-index-bloat-threshold
+#DOVETAIL_PG_INDEX_BLOAT_THRESHOLD=0.3
+
+# VACUUM parallel workers. 0 = omit PARALLEL clause, letting PostgreSQL use
+# its default parallelism (typically min(indexes, max_parallel_maintenance_workers)).
+# CLI flag: --pg-vacuum-parallel-workers
+#DOVETAIL_PG_VACUUM_PARALLEL_WORKERS=0
+
+# Maximum time per maintenance cycle for executing actions.
+# CLI flag: --pg-maintenance-time-budget
+#DOVETAIL_PG_MAINTENANCE_TIME_BUDGET=60s
+
+# Maintenance window in UTC (HH:MM-HH:MM). Empty means actions can run anytime.
+# Example: "02:00-06:00" restricts maintenance to 2am-6am UTC.
+# CLI flag: --pg-maintenance-window
+#DOVETAIL_PG_MAINTENANCE_WINDOW=
+
+# How long maintenance action logs are retained in the admin dashboard.
+# Older entries are pruned at the start of each maintenance cycle.
+# Increase if you want longer history; decrease to save disk in the metrics store.
+# CLI flag: --pg-maintenance-log-retention
+#DOVETAIL_PG_MAINTENANCE_LOG_RETENTION=24h

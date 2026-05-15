@@ -249,6 +249,23 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | `--cache-disk-l0-stop-writes-threshold` | `DOVETAIL_CACHE_DISK_L0_STOP_WRITES_THRESHOLD` | `0` | L0 file count triggering write stall (0 = auto: L0CompactionThreshold × 3). |
 | `--cache-disk-cache-size` | `DOVETAIL_CACHE_DISK_CACHE_SIZE` | `268435456` | Pebble block cache size in bytes (256 MB). |
 
+### PostgreSQL Maintenance Flags
+
+| Flag | Environment Variable | Default | Description |
+|:---|:---|:---|:---|
+| `--pg-maintenance-enabled` | `DOVETAIL_PG_MAINTENANCE_ENABLED` | `false` | Enable automatic PostgreSQL maintenance (VACUUM, ANALYZE, REINDEX). |
+| `--pg-maintenance-interval` | `DOVETAIL_PG_MAINTENANCE_INTERVAL` | `5m` | How often to evaluate maintenance actions. |
+| `--pg-vacuum-cooldown` | `DOVETAIL_PG_VACUUM_COOLDOWN` | `30m` | Minimum time between VACUUM on the same table. |
+| `--pg-analyze-cooldown` | `DOVETAIL_PG_ANALYZE_COOLDOWN` | `1h` | Minimum time between ANALYZE on the same table. |
+| `--pg-reindex-cooldown` | `DOVETAIL_PG_REINDEX_COOLDOWN` | `24h` | Minimum time between REINDEX on the same index. |
+| `--pg-dead-tuple-threshold` | `DOVETAIL_PG_DEAD_TUPLE_THRESHOLD` | `10000` | Dead tuples before VACUUM is considered. |
+| `--pg-dead-tuple-ratio` | `DOVETAIL_PG_DEAD_TUPLE_RATIO` | `0.05` | Dead/live tuple ratio above which VACUUM fires. |
+| `--pg-index-bloat-threshold` | `DOVETAIL_PG_INDEX_BLOAT_THRESHOLD` | `0.3` | Estimated index bloat ratio above which REINDEX fires. |
+| `--pg-vacuum-parallel-workers` | `DOVETAIL_PG_VACUUM_PARALLEL_WORKERS` | `0` | VACUUM parallel workers (0 = omit PARALLEL clause, use PG default). |
+| `--pg-maintenance-time-budget` | `DOVETAIL_PG_MAINTENANCE_TIME_BUDGET` | `60s` | Maximum time per maintenance cycle for executing actions. |
+| `--pg-maintenance-window` | `DOVETAIL_PG_MAINTENANCE_WINDOW` | _(empty)_ | Maintenance window in UTC (HH:MM-HH:MM, empty = always). |
+| `--pg-maintenance-log-retention` | `DOVETAIL_PG_MAINTENANCE_LOG_RETENTION` | `24h` | How long maintenance log entries are kept. |
+
 ### Maintenance Tuning Flags
 
 | Flag | Environment Variable | Default | Description |

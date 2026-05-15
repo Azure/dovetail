@@ -53,6 +53,38 @@ VACUUM FULL kv_events;
 
 **Note**: `VACUUM FULL` locks the table. Don't run this on a live production instance if you need 100% availability.
 
+## Automated PostgreSQL Maintenance
+
+Dovetail includes a built-in maintenance worker that automatically runs VACUUM, ANALYZE, and REINDEX based on table statistics. Enable it with:
+
+```bash
+dovetail --pg-maintenance-enabled ...
+```
+
+The worker evaluates tables on a configurable interval (`--pg-maintenance-interval`, default 5m) and takes action when thresholds are exceeded:
+
+- **VACUUM** fires when dead tuples exceed `--pg-dead-tuple-threshold` (default 10,000) **and** the dead/live ratio exceeds `--pg-dead-tuple-ratio` (default 0.05).
+- **ANALYZE** fires when table statistics are stale, respecting `--pg-analyze-cooldown` (default 1h).
+- **REINDEX** fires when estimated index bloat exceeds `--pg-index-bloat-threshold` (default 0.3), respecting `--pg-reindex-cooldown` (default 24h).
+
+Each action type has a cooldown to prevent repeated operations on the same table or index. A time budget (`--pg-maintenance-time-budget`, default 60s) caps how long a single cycle can run.
+
+To restrict maintenance to off-peak hours, set a maintenance window:
+
+```bash
+--pg-maintenance-window="02:00-06:00"
+```
+
+Times are in UTC. An empty value (default) means maintenance can run at any time.
+
+Monitor maintenance status with `dovetail-ctl`:
+
+```bash
+dovetail-ctl maintenance status
+```
+
+See the [Configuration Reference](configuration.md#postgresql-maintenance-flags) for the full list of flags.
+
 ## Database Maintenance
 
 ### Vacuuming and Analyzing
