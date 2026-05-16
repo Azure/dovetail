@@ -11,7 +11,16 @@ PostgreSQL is the durable storage engine for Dovetail. This guide covers setup, 
 
 PostgreSQL is Dovetail's first-class, tier-1 backend. Both self-hosted PostgreSQL 15+ and managed offerings (Amazon RDS for PostgreSQL, Google Cloud SQL for PostgreSQL, Azure Database for PostgreSQL Flexible Server) are equally supported and recommended for production deployments. Managed PostgreSQL is typically the lowest-friction production path.
 
-Other Postgres-wire-compatible engines (CockroachDB, YugabyteDB, Citus, etc.) can be used for development or as tier-2 backends with feature gaps that are documented under [Distributed PostgreSQL Compatibility](#distributed-postgresql-compatibility).
+Other Postgres-wire-compatible engines (CockroachDB, YugabyteDB, Citus, etc.) can be used for development or as tier-2 backends with feature gaps that are documented under [Distributed PostgreSQL Compatibility](#distributed-postgresql-compatibility). For horizontal scale-out, Dovetail's recommended path is single-coordinator PostgreSQL with [Citus schema-based sharding](https://docs.citusdata.com/en/stable/get_started/concepts.html#schema-based-sharding), which composes cleanly with Dovetail's per-namespace schema model.
+
+## Running on Kubernetes
+
+For Kubernetes-native deployments, Dovetail integrates with two supported components:
+
+- **[CloudNativePG](https://cloudnative-pg.io/)** is the recommended operator for managing PostgreSQL on Kubernetes. It handles primary/replica topology, streaming replication, failover, backups, and point-in-time recovery, and produces standard PostgreSQL clusters that Dovetail consumes via a plain DSN.
+- **[dovetail-operator](https://github.com/Azure/dovetail-operator)** is the recommended way to manage one or more Dovetail instances on Kubernetes. It uses CloudNativePG internally to provision the PostgreSQL backend, so a single operator covers the full Dovetail-plus-Postgres lifecycle without requiring separate database tooling.
+
+If you are running Dovetail on Kubernetes, the dovetail-operator + CloudNativePG combination is the most direct supported path.
 
 ## Version Requirements
 
@@ -94,7 +103,7 @@ Citus is Postgres with a coordinator + worker topology. Because Citus runs full 
 Operational notes:
 
 - Dovetail's tables are **not distributed** by Citus; the extension is loaded but Dovetail's tables remain colocated on the coordinator.
-- For horizontal scale across workers, use [schema-level sharding](namespace-management.md) by calling `citus_schema_distribute('tenant_<namespace>')` per Dovetail namespace. This leverages Dovetail's existing per-namespace schema model rather than distributing individual tables.
+- For horizontal scale across workers, use [schema-level sharding](namespace-management.md) by calling `citus_schema_distribute('tenant_<namespace>')` per Dovetail namespace. This leverages Dovetail's existing per-namespace schema model rather than distributing individual tables. See the Citus documentation on [schema-based sharding](https://docs.citusdata.com/en/stable/get_started/concepts.html#schema-based-sharding) for the underlying model.
 - Schema-level sharding via `citus_schema_distribute` has not been load-tested by the Dovetail project. Treat it as exploratory.
 
 ## Database Setup
