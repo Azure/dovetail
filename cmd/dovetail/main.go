@@ -1028,7 +1028,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		maxLivePollConcurrency = poolBudget.LivePollConcurrency
 		maxReplayConcurrency = poolBudget.ReplayConcurrency
 
-		logger.Info("read pool budget",
+		logger.Info("Read pool budget",
 			"pool_size", poolBudget.PoolSize,
 			"read_pool_effective", poolBudget.ReadPoolEffectiveSize(),
 			"live_poll_pool", poolBudget.LivePollPoolSize,

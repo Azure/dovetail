@@ -403,10 +403,10 @@ func resolveNotifier(opts *Options, pgBackend *postgres.Backend) Notifier {
 
 	switch mode {
 	case "notify":
-		logger.Info("notify transport selected", "notify_mode", "notify", "source", "config")
+		logger.Info("Notify transport selected: LISTEN/NOTIFY (forced by config)", "notify_mode", "notify", "source", "config")
 		return NewPGNotifier(pgBackend.GetPool())
 	case "poll":
-		logger.Info("notify transport selected", "notify_mode", "poll", "source", "config")
+		logger.Info("Notify transport selected: polling (forced by config)", "notify_mode", "poll", "source", "config")
 		return NewPollNotifier(pollInterval)
 	default: // auto
 		probeTimeout := opts.NotifyProbeTimeout
@@ -417,10 +417,13 @@ func resolveNotifier(opts *Options, pgBackend *postgres.Backend) Notifier {
 		defer cancel()
 		result := pgBackend.ProbeNotify(ctx, probeTimeout)
 		if result.Supported {
-			logger.Info("notify transport selected", "notify_mode", "notify", "source", "auto", "reason", result.Reason)
+			logger.Info("Notify transport selected: LISTEN/NOTIFY (backend probe succeeded)", "notify_mode", "notify", "source", "auto")
 			return NewPGNotifier(pgBackend.GetPool())
 		}
-		logger.Info("notify transport selected", "notify_mode", "poll", "source", "auto", "reason", result.Reason)
+		logger.Info("Notify transport selected: polling (backend does not support LISTEN/NOTIFY)",
+			"notify_mode", "poll",
+			"source", "auto",
+			"probe_result", result.Reason)
 		return NewPollNotifier(pollInterval)
 	}
 }
