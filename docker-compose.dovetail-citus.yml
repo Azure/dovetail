@@ -139,7 +139,12 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
     networks:
-      - dovetail-citus-net
+      dovetail-citus-net:
+        # Alias so the kubeadm/k3s control-plane (which hardcodes
+        # http://dovetail-server:3379 as the etcd endpoint) can find us
+        # regardless of the per-backend container_name.
+        aliases:
+          - dovetail-server
 
 volumes:
   citus-coordinator-data:
