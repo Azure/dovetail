@@ -175,6 +175,20 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | `--compaction-interval` | `DOVETAIL_COMPACTION_INTERVAL` | `3s` | How often the background compaction worker runs. |
 | `--compaction-gap` | `DOVETAIL_COMPACTION_GAP` | `100000` | Revisions behind current at which compacted revision is auto-advanced. |
 
+### PostgreSQL Notification Mode
+
+Controls how Dovetail propagates cross-instance wake-up signals (leader changes, watermark advances, watch pattern changes, compaction advances) over the Postgres backend. See [PostgreSQL > Optional Features and Fallbacks](postgresql.md#optional-features-and-fallbacks).
+
+| Flag | Environment Variable | Default | Description |
+|:---|:---|:---|:---|
+| `--notify-mode` | `DOVETAIL_NOTIFY_MODE` | `auto` | Transport selection: `auto` (probe at startup), `notify` (force `LISTEN`/`NOTIFY`), or `poll` (force polling, recommended on CockroachDB / YugabyteDB). |
+| `--notify-probe-timeout` | `DOVETAIL_NOTIFY_PROBE_TIMEOUT` | `500ms` | Timeout for the startup `LISTEN`/`NOTIFY` probe used by `--notify-mode=auto`. |
+| `--notify-poll-leader-interval` | `DOVETAIL_NOTIFY_POLL_LEADER_INTERVAL` | `1s` | Poll cadence for leader changes when notify mode is poll. |
+| `--notify-poll-watermark-interval` | `DOVETAIL_NOTIFY_POLL_WATERMARK_INTERVAL` | `250ms` | Poll cadence for watermark advances when notify mode is poll. |
+| `--notify-poll-pattern-interval` | `DOVETAIL_NOTIFY_POLL_PATTERN_INTERVAL` | `1s` | Poll cadence for watch-pattern changes when notify mode is poll. |
+| `--notify-poll-ack-interval` | `DOVETAIL_NOTIFY_POLL_ACK_INTERVAL` | `500ms` | Poll cadence for watch registry ack advances when notify mode is poll. |
+| `--notify-poll-compaction-interval` | `DOVETAIL_NOTIFY_POLL_COMPACTION_INTERVAL` | `2s` | Poll cadence for compaction advances when notify mode is poll. |
+
 ### Lease Management Flags
 
 | Flag | Environment Variable | Default | Description |
