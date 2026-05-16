@@ -156,6 +156,7 @@ curl -o goroutines.txt 'http://localhost:6060/debug/pprof/goroutine?debug=2'
 | `context deadline exceeded` | The operation took too long. Check database performance. |
 | `rpc error: code = Unavailable` | The server is down or unreachable. |
 | `too many requests` | The server is being rate limited. |
+| Repeated `Failed to LISTEN` / `pg_notify` warnings | The Postgres-wire backend does not support `LISTEN` / `NOTIFY`. Set `--notify-mode=poll` (env `DOVETAIL_NOTIFY_MODE=poll`) to suppress the warnings and use the polling fallback. See [PostgreSQL > Optional Features and Fallbacks](postgresql.md#optional-features-and-fallbacks). |
 
 ## Getting Help
 

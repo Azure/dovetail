@@ -7,10 +7,95 @@ title: PostgreSQL
 
 PostgreSQL is the durable storage engine for Dovetail. This guide covers setup, configuration, and optimization for your database.
 
+## Overview
+
+PostgreSQL is Dovetail's first-class, tier-1 backend. Both self-hosted PostgreSQL 15+ and managed offerings (Amazon RDS for PostgreSQL, Google Cloud SQL for PostgreSQL, Azure Database for PostgreSQL Flexible Server) are equally supported and recommended for production deployments. Managed PostgreSQL is typically the lowest-friction production path.
+
+Other Postgres-wire-compatible engines (CockroachDB, YugabyteDB, Citus, etc.) can be used for development or as tier-2 backends with feature gaps that are documented under [Distributed PostgreSQL Compatibility](#distributed-postgresql-compatibility).
+
 ## Version Requirements
 
 *   **Minimum**: PostgreSQL 13
 *   **Recommended**: PostgreSQL 15 or newer
+
+## Required PostgreSQL Features
+
+Dovetail relies on the following SQL surface. Any wire-compatible backend that supports all of these features is suitable as a drop-in replacement:
+
+| Feature | Used For |
+| --- | --- |
+| `GENERATED ALWAYS AS IDENTITY` columns | Event log and watch-index primary keys |
+| `CREATE SEQUENCE` with monotonic `nextval` / `setval` | Revision allocation; **must be monotonic per-allocator** |
+| `INSERT ... ON CONFLICT DO UPDATE` / `DO NOTHING` | Upsert semantics for KV, leases, watch registry |
+| `RETURNING` clause | Returning generated revisions and event IDs |
+| Extended-query protocol with server-side prepared statements | Connection pool runs in `QueryExecModeCacheStatement` mode |
+| `pgx.Batch` / pipelined commands | Write-batching and watch index flushes |
+| `TIMESTAMPTZ` + interval arithmetic (`now() + interval '1 second' * X`) | Lease and heartbeat queries |
+| `GREATEST()` | Monotonic watermark updates |
+| `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` | Idempotent schema migrations |
+| `REPEATABLE READ` transaction isolation | Snapshot reads for consistent ranges |
+
+## Optional Features and Fallbacks
+
+Dovetail uses Postgres `LISTEN` / `NOTIFY` on four channels to propagate cross-instance wake-up signals:
+
+| Channel | Purpose |
+| --- | --- |
+| `leader_change` | Leader election transitions |
+| `watermark_advance` | Revision watermark advances |
+| `watch_pattern_changed` | Watch pattern registration changes (and ack signalling) |
+| `compaction_advance` | Compaction revision advances |
+
+In single-instance deployments these signals are propagated in-process and `LISTEN` / `NOTIFY` is not on the critical path. In multi-instance deployments they reduce cross-instance propagation latency by avoiding short polling intervals.
+
+When Dovetail starts it probes the backend with a `LISTEN` / `pg_notify` round-trip. If the probe fails (for example, on CockroachDB or YugabyteDB, which do not implement `LISTEN` / `NOTIFY`), Dovetail transparently falls back to a polling loop on the durable rows that back each channel: correctness is preserved, but follower watermark lag and watch ack latency increase to the configured poll interval.
+
+The probe and the resulting transport choice are controlled by `--notify-mode` (env `DOVETAIL_NOTIFY_MODE`):
+
+| Value | Behaviour |
+| --- | --- |
+| `auto` *(default)* | Probe at startup; use `LISTEN` / `NOTIFY` when supported, otherwise poll. |
+| `notify` | Force `LISTEN` / `NOTIFY`. Useful when probing is undesirable; will warn (but not fail) if the backend does not actually support it. |
+| `poll` | Force polling. Use this on CockroachDB, YugabyteDB, or other backends that lack `LISTEN` / `NOTIFY` to suppress repeated connection-error log noise. |
+
+The poll cadences are individually tunable via `--notify-poll-leader-interval`, `--notify-poll-watermark-interval`, `--notify-poll-pattern-interval`, `--notify-poll-ack-interval`, and `--notify-poll-compaction-interval`. See [Configuration](configuration.md#postgresql-notification-mode) for the full flag/env table.
+
+## Distributed PostgreSQL Compatibility
+
+Distributed Postgres-wire engines are attractive for global replication, multi-region active-active deployments, and horizontal scale-out. Dovetail's E2E test harness ships docker-compose files for CockroachDB, YugabyteDB, and Citus (`docker-compose.dovetail-cockroach.yml`, `docker-compose.dovetail-yugabyte.yml`, `docker-compose.dovetail-citus.yml`) so you can validate startup, schema bootstrap, and kube-apiserver readiness against any of them.
+
+These backends are **tier-2**: schema bootstrap and basic kube-apiserver readiness work, but performance is degraded, some Postgres-specific tuning is silently ignored, and they have not been certified under production load.
+
+### CockroachDB
+
+:::danger
+Multi-node CockroachDB is **not supported** as a Dovetail production backend. CockroachDB sequences are cached per-node and are **not guaranteed to be monotonic across nodes**, which violates Dovetail's etcd-revision invariant. Single-node CockroachDB is acceptable for development and the E2E test harness only.
+:::
+
+Operational notes:
+
+- `LISTEN` / `NOTIFY` is not implemented. With `--notify-mode=auto` Dovetail's probe detects this and engages the polling fallback automatically. Use `--notify-mode=poll` to skip the probe and suppress all related log noise.
+- `REPEATABLE READ` is transparently upgraded to `SERIALIZABLE`, which can elevate `40001` serialisation-failure retries under contention.
+- Aggressive autovacuum / `lock_timeout` `ALTER TABLE` settings are accepted as no-ops; they don't break startup but they don't take effect either.
+
+### YugabyteDB
+
+YugabyteDB's YSQL is wire-compatible with PostgreSQL but, like CockroachDB, ships sequences that are cached-and-monotonic per-node rather than per-cluster. Cross-tablet HA of Dovetail's sequence allocator has not been tested; **treat multi-node YugabyteDB as you would multi-node CockroachDB until proven otherwise**.
+
+Operational notes:
+
+- `LISTEN` / `NOTIFY` is not implemented. Use `--notify-mode=poll` (or rely on the auto-probe) to suppress repeated `Failed to LISTEN` warnings.
+- YSQL binds only to `advertise_address`; intra-cluster healthchecks must use that hostname rather than `127.0.0.1`.
+
+### Citus
+
+Citus is Postgres with a coordinator + worker topology. Because Citus runs full Postgres on the coordinator, `pg_notify` works end-to-end **when Dovetail's connection pool terminates at a single coordinator endpoint**. Cross-coordinator routing of `LISTEN` / `NOTIFY` traffic is not supported.
+
+Operational notes:
+
+- Dovetail's tables are **not distributed** by Citus; the extension is loaded but Dovetail's tables remain colocated on the coordinator.
+- For horizontal scale across workers, use [schema-level sharding](namespace-management.md) by calling `citus_schema_distribute('tenant_<namespace>')` per Dovetail namespace. This leverages Dovetail's existing per-namespace schema model rather than distributing individual tables.
+- Schema-level sharding via `citus_schema_distribute` has not been load-tested by the Dovetail project. Treat it as exploratory.
 
 ## Database Setup
 
