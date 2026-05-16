@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled]
+  schedule:
+    # Daily at 06:00 UTC — exercises the alt-backend (CockroachDB / YugabyteDB /
+    # Citus) compose stacks to catch portability regressions and image-pin rot.
+    - cron: '0 6 * * *'
 
 # Cancel in-progress runs for the same PR/branch
 concurrency:
@@ -241,3 +245,136 @@ jobs:
         run: |
           docker compose -f docker-compose.k3s.yml down -v
           docker compose -f docker-compose.dovetail.yml down -v
+
+  e2e-alt-backends:
+    # Exercises Dovetail bring-up against Postgres-wire-compatible distributed
+    # backends (CockroachDB, YugabyteDB, single-coordinator Citus). Triggers:
+    #   - schedule: daily at 06:00 UTC against main (regression / image-rot detection)
+    #   - pull_request: only when the 'run-e2e-alt-backends' label is applied
+    # Advisory only — continue-on-error keeps PR merge gates green even on red.
+    name: E2E alt-backend (${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 25
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'pull_request' &&
+       contains(github.event.pull_request.labels.*.name, 'run-e2e-alt-backends'))
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: cockroach
+            compose: docker-compose.dovetail-cockroach.yml
+            server_container: dovetail-crdb-server
+          - backend: yugabyte
+            compose: docker-compose.dovetail-yugabyte.yml
+            server_container: dovetail-yb-server
+          - backend: citus
+            compose: docker-compose.dovetail-citus.yml
+            server_container: dovetail-citus-server
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Create kubeconfig directory
+        run: mkdir -p kubeconfig
+
+      - name: Start Dovetail + ${{ matrix.backend }}
+        run: docker compose -f ${{ matrix.compose }} up -d --build --wait
+        timeout-minutes: 8
+
+      - name: Wait for Dovetail to be ready
+        run: |
+          echo "Waiting for Dovetail to be ready..."
+          for i in $(seq 1 30); do
+            if docker inspect --format='{{.State.Running}}' ${{ matrix.server_container }} 2>/dev/null | grep -q true; then
+              echo "Dovetail container is running"
+              break
+            fi
+            echo "Waiting... ($i/30)"
+            sleep 2
+          done
+          # Verify dovetail is accepting connections on port 3379
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:3379/ >/dev/null 2>&1 || \
+               (echo > /dev/tcp/localhost/3379) 2>/dev/null; then
+              echo "Dovetail is ready and accepting connections"
+              break
+            fi
+            echo "Waiting for dovetail to accept connections... ($i/30)"
+            sleep 2
+          done
+
+      - name: Start Kubernetes control plane (kubeadm)
+        run: docker compose -f docker-compose.k8s.yml up -d
+        timeout-minutes: 10
+
+      - name: Wait for kubeconfig
+        run: |
+          echo "Waiting for kubeconfig to be generated..."
+          for i in $(seq 1 90); do
+            if [ -f ./kubeconfig/config ]; then
+              echo "Kubeconfig found"
+              break
+            fi
+            echo "Waiting for kubeconfig... ($i/90)"
+            sleep 2
+          done
+          if [ ! -f ./kubeconfig/config ]; then
+            echo "ERROR: Kubeconfig not found after 3 minutes"
+            docker compose -f docker-compose.k8s.yml logs
+            exit 1
+          fi
+          # Fix ownership — file is created by root inside the container
+          sudo chown $(id -u):$(id -g) ./kubeconfig/config
+
+      - name: Wait for API server to be ready
+        run: |
+          echo "Waiting for kube-apiserver to be ready..."
+          for i in $(seq 1 60); do
+            if kubectl --kubeconfig=./kubeconfig/config get ns default >/dev/null 2>&1; then
+              echo "API server is ready"
+              break
+            fi
+            echo "Waiting for API server... ($i/60)"
+            sleep 5
+          done
+
+      - name: Verify cluster
+        run: |
+          export KUBECONFIG=./kubeconfig/config
+          echo "=== Namespaces ==="
+          kubectl get ns
+          echo ""
+          echo "=== Pods (all namespaces) ==="
+          kubectl get pods -A || true
+          echo ""
+          echo "=== Cluster info ==="
+          kubectl cluster-info || true
+
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          echo "=== Dovetail + ${{ matrix.backend }} logs ==="
+          docker compose -f ${{ matrix.compose }} logs --tail=200
+          echo ""
+          echo "=== K8s init logs ==="
+          docker compose -f docker-compose.k8s.yml logs k8s-init --tail=100
+          echo ""
+          echo "=== API server logs ==="
+          docker compose -f docker-compose.k8s.yml logs kube-apiserver --tail=100
+          echo ""
+          echo "=== Controller manager logs ==="
+          docker compose -f docker-compose.k8s.yml logs kube-controller-manager --tail=50
+          echo ""
+          echo "=== Scheduler logs ==="
+          docker compose -f docker-compose.k8s.yml logs kube-scheduler --tail=50
+
+      - name: Teardown
+        if: always()
+        run: |
+          docker compose -f docker-compose.k8s.yml down -v
+          docker compose -f ${{ matrix.compose }} down -v
