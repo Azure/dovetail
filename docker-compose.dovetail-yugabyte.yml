@@ -90,4 +90,6 @@ volumes:
 networks:
   dovetail-yb-net:
     driver: bridge
-    name: dovetail-yb-net
+    # Named 'dovetail-net' so the kubeadm/k3s control-plane compose files
+    # (which declare 'dovetail-net' as external) can attach without changes.
+    name: dovetail-net
