@@ -90,6 +90,7 @@ type Options struct {
 	// Request limits
 	MaxRequestBytes int64 // Maximum size of any request in bytes (default 1.5 MiB)
 	MaxDeleteRange  int64 // Maximum keys per DeleteRange operation (0 = unlimited)
+	MaxRestoreBytes int64 // Maximum total upload size of a Restore RPC in bytes (0 = unlimited)
 
 	// Admin UI configuration
 	AdminEnabled        bool   // Enable the embedded admin dashboard (default true)
@@ -636,8 +637,9 @@ func (s *Server) Open(ctx context.Context) error {
 	etcdserverpb.RegisterClusterServer(grpcServer, s.clusterHandler)
 	if concreteStore, ok := s.store.(*Store); ok && concreteStore.pool != nil {
 		pb.RegisterRestoreServiceServer(grpcServer, &restoreHandler{
-			store: concreteStore,
-			pool:  concreteStore.pool,
+			store:    concreteStore,
+			pool:     concreteStore.pool,
+			maxBytes: s.opts.MaxRestoreBytes,
 		})
 	}
 

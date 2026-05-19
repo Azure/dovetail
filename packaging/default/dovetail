@@ -141,6 +141,12 @@
 # CLI flag: --max-delete-range
 #DOVETAIL_MAX_DELETE_RANGE=100000
 
+# Maximum total upload size in bytes for a single Restore RPC.
+# Default 100 GiB (107374182400). 0 = unlimited. Caps how much temp
+# storage a single restore stream may consume on the host.
+# CLI flag: --max-restore-bytes
+#DOVETAIL_MAX_RESTORE_BYTES=107374182400
+
 # =============================================================================
 # CONNECTION POOL TUNING
 # =============================================================================

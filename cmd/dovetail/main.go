@@ -30,6 +30,13 @@ const (
 	// body (1.5 MiB). Matches etcd's default for compatibility.
 	defaultMaxRequestBytes = 1572864
 
+	// defaultMaxRestoreBytes is the default cap on the total size of an
+	// uploaded snapshot during a Restore RPC. 100 GiB is two orders of
+	// magnitude larger than any realistic snapshot but small enough to
+	// prevent a misbehaving or malicious client from exhausting the host's
+	// temporary storage.
+	defaultMaxRestoreBytes = 100 * 1024 * 1024 * 1024
+
 	// defaultMaxDeleteRange is the default cap on the number of keys a single
 	// DeleteRange operation may remove. Prevents accidental mass-deletion.
 	// 0 = unlimited.
@@ -88,6 +95,7 @@ var (
 	// Request limits
 	maxRequestBytes int64
 	maxDeleteRange  int64
+	maxRestoreBytes int64
 	// Connection pool tuning
 	writePoolMaxConns int32
 	writePoolMinConns int32
@@ -263,6 +271,7 @@ var envVarBindings = []envVarBinding{
 	// Request limits
 	{flag: "max-request-bytes", envVar: "DOVETAIL_MAX_REQUEST_BYTES"},
 	{flag: "max-delete-range", envVar: "DOVETAIL_MAX_DELETE_RANGE"},
+	{flag: "max-restore-bytes", envVar: "DOVETAIL_MAX_RESTORE_BYTES"},
 
 	// Connection pools
 	{flag: "write-pool-max-conns", envVar: "DOVETAIL_WRITE_POOL_MAX_CONNS"},
@@ -594,6 +603,7 @@ func main() {
 	// Request limit flags
 	rootCmd.Flags().Int64Var(&maxRequestBytes, "max-request-bytes", defaultMaxRequestBytes, "Maximum size of any request in bytes (default: 1.5 MiB)")
 	rootCmd.Flags().Int64Var(&maxDeleteRange, "max-delete-range", defaultMaxDeleteRange, "Maximum keys to delete in a single DeleteRange (0 = unlimited)")
+	rootCmd.Flags().Int64Var(&maxRestoreBytes, "max-restore-bytes", defaultMaxRestoreBytes, "Maximum total size in bytes of an uploaded snapshot during a Restore RPC (default: 100 GiB)")
 
 	// Connection pool tuning flags (defaults from postgresbackend.DefaultPoolConfig())
 	defaultPool := postgresbackend.DefaultPoolConfig()
@@ -1117,6 +1127,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// Request limits
 		MaxRequestBytes: maxRequestBytes,
 		MaxDeleteRange:  maxDeleteRange,
+		MaxRestoreBytes: maxRestoreBytes,
 		// Admin UI configuration
 		AdminEnabled:        adminEnabled,
 		AdminMetricsDir:     adminMetricsDir,

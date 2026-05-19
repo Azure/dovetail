@@ -70,6 +70,7 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 |:---|:---|:---|:---|
 | `--max-request-bytes` | `DOVETAIL_MAX_REQUEST_BYTES` | `1572864` | Maximum size of any request in bytes (1.5 MiB). |
 | `--max-delete-range` | `DOVETAIL_MAX_DELETE_RANGE` | `100000` | Maximum keys to delete in a single DeleteRange (0 = unlimited). |
+| `--max-restore-bytes` | `DOVETAIL_MAX_RESTORE_BYTES` | `107374182400` | Maximum total upload size in bytes for a single Restore RPC (100 GiB; 0 = unlimited). |
 
 ### Connection Pool Flags
 
