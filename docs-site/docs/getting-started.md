@@ -41,6 +41,8 @@ docker compose down
 
 ## Next Steps
 
+This quickstart is intended for local evaluation only; for production deployments &mdash; especially on Kubernetes &mdash; see [Kubernetes Integration](/admin-guide/kubernetes) and [Deployment](/admin-guide/deployment).
+
 - [Key-Value Model](/concepts/key-value-model) — Learn how Dovetail stores and versions data.
 - [Deployment](/admin-guide/deployment) — Deploy Dovetail for production use.
 - [Configuration](/admin-guide/configuration) — See all configuration options.

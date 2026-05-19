@@ -22,7 +22,7 @@ Dovetail replaces etcd with PostgreSQL, which is purpose-built for large dataset
 
 Every Kubernetes control plane requires an etcd instance. At fleet scale — hundreds or thousands of clusters — provisioning, monitoring, and backing up all those etcd instances becomes a significant operational burden.
 
-Dovetail allows multiple Kubernetes clusters to share managed PostgreSQL infrastructure. Each cluster gets its own namespace, which maps to a separate PostgreSQL schema and database user for strong tenant isolation. This consolidates etcd storage into a well-understood database that teams already know how to operate, backed by extensive community tooling and knowledge for PostgreSQL and PostgreSQL-compatible databases such as Citus and CockroachDB.
+Dovetail allows multiple Kubernetes clusters to share managed PostgreSQL infrastructure. Each cluster gets its own namespace, which maps to a separate PostgreSQL schema and database user for strong tenant isolation. This consolidates etcd storage into a well-understood database that teams already know how to operate, backed by extensive community tooling and knowledge for PostgreSQL and PostgreSQL-compatible databases such as Citus and CockroachDB. On Kubernetes, the [dovetail-operator](https://github.com/Azure/dovetail-operator) manages this fleet declaratively, typically backed by a managed Postgres service or a [CloudNativePG](https://cloudnative-pg.io/) cluster &mdash; see [Kubernetes Integration](/admin-guide/kubernetes) for the recommended deployment path.
 
 ## How It Works
 
