@@ -22,8 +22,12 @@ const (
 	DefaultLeaderLeaseTimeout      = 5 * time.Second
 
 	// defaultGRPCAddress is the default address where the gRPC server listens.
+	// Defaults to loopback so the revision-service listener is not reachable
+	// off-host out of the box; multi-instance deployments must override this
+	// with a reachable bind address (typically the instance's pod or container
+	// hostname).
 	// Overridden by the DOVETAIL_GRPC_ADDRESS environment variable.
-	defaultGRPCAddress = ":50051"
+	defaultGRPCAddress = "127.0.0.1:50051"
 
 	// leaderReleaseTimeout is the maximum time allowed for releasing leadership
 	// during graceful shutdown.

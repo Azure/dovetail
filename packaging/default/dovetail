@@ -192,8 +192,10 @@
 #DOVETAIL_LEADER_LEASE_TIMEOUT=5s
 
 # Address for the internal gRPC server used for leader coordination.
+# Defaults to loopback so the listener is not reachable off-host; override
+# with a routable host:port for multi-instance deployments.
 # CLI flag: --grpc-address
-#DOVETAIL_GRPC_ADDRESS=:50051
+#DOVETAIL_GRPC_ADDRESS=127.0.0.1:50051
 
 # =============================================================================
 # WORKER TUNING

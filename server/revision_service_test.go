@@ -5,12 +5,17 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"net"
+	"os"
 	"testing"
 	"time"
 
 	pb "github.com/Azure/dovetail/proto"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
@@ -101,7 +106,7 @@ func TestRevisionService_StartStop(t *testing.T) {
 		svc := NewRevisionService(seq)
 
 		// Start on random port
-		err := svc.Start(":0")
+		err := svc.Start(":0", nil)
 		if err != nil {
 			t.Fatalf("failed to start: %v", err)
 		}
@@ -123,13 +128,13 @@ func TestRevisionService_StartStop(t *testing.T) {
 		seq := newTestRevisionSequencer()
 		svc := NewRevisionService(seq)
 
-		err := svc.Start(":0")
+		err := svc.Start(":0", nil)
 		if err != nil {
 			t.Fatalf("failed to start: %v", err)
 		}
 		defer svc.Stop()
 
-		err = svc.Start(":0")
+		err = svc.Start(":0", nil)
 		if err == nil {
 			t.Error("expected error when starting twice")
 		}
@@ -147,7 +152,7 @@ func TestRevisionService_GRPCIntegration(t *testing.T) {
 		seq.upperBound.Store(200)
 		svc := NewRevisionService(seq)
 
-		err := svc.Start(":0")
+		err := svc.Start(":0", nil)
 		if err != nil {
 			t.Fatalf("failed to start: %v", err)
 		}
@@ -185,6 +190,89 @@ func TestRevisionService_GRPCIntegration(t *testing.T) {
 		}
 		if mcResp.Watermark < 100 {
 			t.Errorf("watermark after MarkComplete = %d, expected >= 100", mcResp.Watermark)
+		}
+	})
+}
+
+func TestRevisionService_TLS_RequireAndVerifyClientCert(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	caFile, caKeyFile := writeTestCA(t, dir)
+
+	sans := intraClusterSANs{
+		CommonName: "dovetail-test",
+		DNSNames:   []string{"localhost"},
+		IPs:        []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	issuer, err := newIntraClusterCertIssuer(caFile, caKeyFile, sans)
+	if err != nil {
+		t.Fatalf("issuer: %v", err)
+	}
+
+	caPEM, err := os.ReadFile(caFile)
+	if err != nil {
+		t.Fatalf("read ca: %v", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		t.Fatal("append ca")
+	}
+
+	srvTLS := &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: issuer.GetCertificate,
+		ClientAuth:     tls.RequireAndVerifyClientCert,
+		ClientCAs:      pool,
+	}
+
+	seq := newTestRevisionSequencer()
+	seq.visibleRevision.Store(7)
+	svc := NewRevisionService(seq)
+	if err := svc.Start("127.0.0.1:0", srvTLS); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer svc.Stop()
+
+	t.Run("plaintext client is rejected", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		conn, err := grpc.NewClient(svc.Address(),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+		client := pb.NewRevisionServiceClient(conn)
+		if _, err := client.GetWatermark(ctx, &pb.GetWatermarkRequest{}); err == nil {
+			t.Fatal("expected error for plaintext client against TLS listener")
+		}
+	})
+
+	t.Run("client with peer cert succeeds", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cliTLS := &tls.Config{
+			MinVersion:           tls.VersionTLS12,
+			GetClientCertificate: issuer.GetClientCertificate,
+			RootCAs:              pool,
+			ServerName:           "localhost",
+		}
+		conn, err := grpc.NewClient(svc.Address(),
+			grpc.WithTransportCredentials(credentials.NewTLS(cliTLS)),
+		)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+		client := pb.NewRevisionServiceClient(conn)
+		resp, err := client.GetWatermark(ctx, &pb.GetWatermarkRequest{})
+		if err != nil {
+			t.Fatalf("GetWatermark: %v", err)
+		}
+		if resp.Watermark != 7 {
+			t.Errorf("watermark = %d, want 7", resp.Watermark)
 		}
 	})
 }

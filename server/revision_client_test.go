@@ -180,7 +180,7 @@ func TestRemoteRevisionClient_Integration(t *testing.T) {
 		seq.upperBound.Store(600)
 		svc := NewRevisionService(seq)
 
-		err := svc.Start(":0")
+		err := svc.Start(":0", nil)
 		if err != nil {
 			t.Fatalf("failed to start service: %v", err)
 		}

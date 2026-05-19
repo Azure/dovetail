@@ -49,7 +49,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&readBatchWaitMs, "read-batch-wait-ms", 5, "")
 	cmd.Flags().StringVar(&leaderHeartbeatInterval, "leader-heartbeat-interval", "1s", "")
 	cmd.Flags().StringVar(&leaderLeaseTimeout, "leader-lease-timeout", "5s", "")
-	cmd.Flags().StringVar(&grpcAddress, "grpc-address", ":50051", "")
+	cmd.Flags().StringVar(&grpcAddress, "grpc-address", "127.0.0.1:50051", "")
 	cmd.Flags().StringVar(&pprofAddress, "pprof-address", "localhost", "")
 	cmd.Flags().BoolVar(&adminEnabled, "admin-ui", true, "")
 	cmd.Flags().StringVar(&adminMetricsDir, "admin-metrics-dir", "/tmp/dovetail-admin-metrics", "")

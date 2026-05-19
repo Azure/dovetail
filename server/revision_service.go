@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 )
 
@@ -39,8 +41,10 @@ func NewRevisionService(sequencer *RevisionSequencer) *RevisionService {
 	}
 }
 
-// Start starts the gRPC server on the given address.
-func (s *RevisionService) Start(address string) error {
+// Start starts the gRPC server on the given address. If tlsConfig is non-nil,
+// the listener requires TLS with the provided configuration (typically with
+// tls.RequireAndVerifyClientCert for intra-cluster mutual authentication).
+func (s *RevisionService) Start(address string, tlsConfig *tls.Config) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -55,12 +59,17 @@ func (s *RevisionService) Start(address string) error {
 
 	s.listener = listener
 	s.address = listener.Addr().String()
-	s.server = grpc.NewServer()
+
+	var opts []grpc.ServerOption
+	if tlsConfig != nil {
+		opts = append(opts, grpc.Creds(credentials.NewTLS(tlsConfig)))
+	}
+	s.server = grpc.NewServer(opts...)
 	pb.RegisterRevisionServiceServer(s.server, s)
 	s.started = true
 
 	go func() {
-		logger.Info("Starting revision gRPC service", "address", s.address)
+		logger.Info("Starting revision gRPC service", "address", s.address, "tls", tlsConfig != nil)
 		if err := s.server.Serve(listener); err != nil {
 			logger.Error("Revision gRPC service error", "error", err)
 		}

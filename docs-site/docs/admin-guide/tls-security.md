@@ -62,6 +62,18 @@ etcdctl \
   get /key
 ```
 
+## Intra-Cluster TLS
+
+The `--grpc-address` flag controls the internal revision-service listener that
+follower instances dial on the elected leader. To prevent off-host access to
+this listener it now defaults to `127.0.0.1:50051`; multi-instance deployments
+must override it with a routable `host:port`.
+
+When `--client-cert-auth` is enabled and a `--trusted-ca-key` is supplied,
+Dovetail enforces mutual TLS on the revision-service listener using a
+short-lived peer certificate issued in-process from the trusted CA. Operators
+do not have to pre-issue per-instance peer certs.
+
 ## Generating Certificates
 
 You can use `dovetail-ctl` to manage your Public Key Infrastructure (PKI).

@@ -277,6 +277,15 @@ type Server struct {
 	// Started when this instance becomes leader, stopped when leadership is lost.
 	revisionService *RevisionService
 
+	// intraClusterIssuer issues short-lived peer certificates for intra-cluster
+	// gRPC (RevisionService listener and remote revision client). Initialized
+	// in Open() when ClientCertAuth is enabled and a TrustedCAKeyFile is set.
+	intraClusterIssuer *intraClusterCertIssuer
+
+	// trustedCAPool is the parsed --trusted-ca-file pool, retained for reuse
+	// by intra-cluster TLS configuration after configureTLS().
+	trustedCAPool *x509.CertPool
+
 	// leaseExpirationCtx/Cancel control the lease expiration worker lifecycle.
 	// When leader election is active, the worker only runs on the leader.
 	leaseExpirationCtx    context.Context
@@ -466,9 +475,58 @@ func (s *Server) configureTLS() (*tls.Config, error) {
 
 		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
 		tlsConfig.ClientCAs = caCertPool
+		s.trustedCAPool = caCertPool
 	}
 
 	return tlsConfig, nil
+}
+
+// intraClusterServerTLSConfig returns a *tls.Config for an intra-cluster
+// gRPC listener (currently the RevisionService) when client-cert auth is
+// enabled and an intra-cluster issuer has been initialized. It requires
+// verified peer certs signed by the trusted CA. Returns nil when intra-
+// cluster mTLS is not configured, in which case the listener falls back
+// to plaintext (legacy behavior, logged as a warning at startup).
+func (s *Server) intraClusterServerTLSConfig() *tls.Config {
+	if s.intraClusterIssuer == nil || s.trustedCAPool == nil {
+		return nil
+	}
+	return &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: s.intraClusterIssuer.GetCertificate,
+		ClientAuth:     tls.RequireAndVerifyClientCert,
+		ClientCAs:      s.trustedCAPool,
+	}
+}
+
+// buildIntraClusterSANs derives the SAN entries to embed in this instance's
+// intra-cluster peer certificate from the configured gRPC address. The host
+// portion may be empty (e.g. ":50051"), in which case we still include
+// "localhost" and 127.0.0.1 so loopback handshakes succeed; otherwise the
+// host is added as either an IP SAN or a DNS SAN depending on its form.
+func buildIntraClusterSANs(le *LeaderElectionConfig) (intraClusterSANs, error) {
+	sans := intraClusterSANs{
+		CommonName: "dovetail-intracluster",
+		DNSNames:   []string{"localhost"},
+		IPs:        []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+	}
+	if le == nil || le.GRPCAddress == "" {
+		return sans, nil
+	}
+	host, _, err := net.SplitHostPort(le.GRPCAddress)
+	if err != nil {
+		// Treat the entire string as a hostname when no port is present.
+		host = le.GRPCAddress
+	}
+	if host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return sans, nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		sans.IPs = append(sans.IPs, ip)
+		return sans, nil
+	}
+	sans.DNSNames = append(sans.DNSNames, host)
+	return sans, nil
 }
 
 func (s *Server) Open(ctx context.Context) error {
@@ -482,6 +540,24 @@ func (s *Server) Open(ctx context.Context) error {
 		return fmt.Errorf("failed to configure TLS: %w", err)
 	}
 	logger.InfoContext(ctx, "Server opened", "section", "tls_config", "duration", time.Since(tlsStart))
+
+	// Initialize the intra-cluster cert issuer when client-cert auth is enabled
+	// and a CA key has been provided. This issues short-lived peer certs used
+	// by the RevisionService listener and the remote revision client so that
+	// intra-cluster gRPC can require mutual TLS without operators having to
+	// pre-issue per-node peer certs.
+	if s.opts.ClientCertAuth && s.opts.TrustedCAKeyFile != "" {
+		sans, err := buildIntraClusterSANs(s.opts.LeaderElection)
+		if err != nil {
+			return fmt.Errorf("failed to derive intra-cluster cert SANs: %w", err)
+		}
+		issuer, err := newIntraClusterCertIssuer(s.opts.TrustedCAFile, s.opts.TrustedCAKeyFile, sans)
+		if err != nil {
+			return fmt.Errorf("failed to initialize intra-cluster cert issuer: %w", err)
+		}
+		s.intraClusterIssuer = issuer
+		issuer.Start(ctx, &s.wg)
+	}
 
 	// Create listener
 	listenerStart := time.Now()
@@ -676,15 +752,16 @@ func (s *Server) Open(ctx context.Context) error {
 			s.revisionService = NewRevisionService(concreteStore.revisionSequencer)
 
 			grpcAddr := s.opts.LeaderElection.GRPCAddress
+			revisionTLS := s.intraClusterServerTLSConfig()
 
 			// On become leader: start revision service, set local revision client
 			s.leaderElection.OnBecomeLeader(func() {
-				if err := s.revisionService.Start(grpcAddr); err != nil {
+				if err := s.revisionService.Start(grpcAddr, revisionTLS); err != nil {
 					logger.Error("Failed to start revision service", "error", err)
 					return
 				}
 				concreteStore.SetRevisionClient(NewLocalRevisionClient(concreteStore.revisionSequencer))
-				logger.Info("Leader: revision service started", "address", grpcAddr)
+				logger.Info("Leader: revision service started", "address", grpcAddr, "tls", revisionTLS != nil)
 			})
 
 			// On lose leadership: stop revision service, switch to remote revision client.
