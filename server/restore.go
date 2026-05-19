@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/Azure/dovetail/pkg/logger"
 	"github.com/Azure/dovetail/pkg/snapshot"
@@ -132,10 +134,24 @@ type restoreHandler struct {
 	pb.UnimplementedRestoreServiceServer
 	store *Store
 	pool  *pgxpool.Pool
+
+	// restoreInProgress serializes Restore RPC invocations. A snapshot restore
+	// rewrites the entire database and reinitializes in-memory state; allowing
+	// two concurrent restores would race on the temp file pipeline and on the
+	// store-level restoring flag set inside (*Store).Restore. We reject the
+	// second caller fast with FailedPrecondition rather than blocking it.
+	restoreInProgress atomic.Bool
 }
 
 // Restore implements the RestoreService.Restore client-streaming RPC.
 func (h *restoreHandler) Restore(stream pb.RestoreService_RestoreServer) error {
+	// Reject concurrent restore requests before reading any stream input or
+	// allocating temp resources. Cleared on every exit path via defer.
+	if !h.restoreInProgress.CompareAndSwap(false, true) {
+		return status.Error(codes.FailedPrecondition, "another restore is already in progress")
+	}
+	defer h.restoreInProgress.Store(false)
+
 	ctx := stream.Context()
 
 	// First message must be metadata
