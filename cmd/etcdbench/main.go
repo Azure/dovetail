@@ -60,13 +60,18 @@ func main() {
 	flag.IntVar(&cfg.ChurnRatio, "churn-ratio", cfg.ChurnRatio, "Update-to-create QPS ratio during steady state")
 	flag.IntVar(&cfg.RangeQPS, "range-qps", cfg.RangeQPS, "Range/list query rate")
 
+	// Dataset shape flags
+	flag.IntVar(&cfg.KeyLength, "key-length", cfg.KeyLength, "If >0, pad keys to this byte length (default 0 = natural length)")
+	flag.StringVar(&cfg.ValueEntropy, "value-entropy", cfg.ValueEntropy, "Value content: random (default), prng (fast deterministic PRNG), or compressible (repeating block — exercises TOAST/LZ4 compression; not K8s-shaped)")
+	flag.StringVar(&cfg.Resources, "resources", cfg.Resources, "Comma-separated resource:weight mix, e.g. \"pods:60,events:15\". Empty = default K8s mix. Honored by full and load modes.")
+
 	// Duration flags
 	flag.DurationVar(&cfg.SteadyDuration, "duration", cfg.SteadyDuration, "Duration of steady-state phase")
 	flag.DurationVar(&cfg.WarmupDuration, "warmup", cfg.WarmupDuration, "Duration of warm-up phase")
 
 	// Mode
 	var mode string
-	flag.StringVar(&mode, "mode", "full", "Benchmark mode: full (default CL2 simulation) or delete (focused delete benchmark)")
+	flag.StringVar(&mode, "mode", "full", "Benchmark mode: full (default CL2 simulation), delete (focused delete benchmark), or load (write a dataset and exit)")
 
 	// Clients
 	var numClients int
@@ -104,6 +109,20 @@ func main() {
 	// Compute KeysPerNS from total keys
 	if cfg.Namespaces > 0 {
 		cfg.KeysPerNS = totalKeys / cfg.Namespaces
+	}
+
+	// Validate dataset-shape flags before opening any client connections.
+	if err := validateEntropy(cfg.ValueEntropy); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid flag: %v\n", err)
+		os.Exit(2)
+	}
+	if _, err := parseResourceMix(cfg.Resources); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --resources: %v\n", err)
+		os.Exit(2)
+	}
+	if err := validateKeyLength(cfg, resourceBatches(cfg, totalKeys)); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --key-length: %v\n", err)
+		os.Exit(2)
 	}
 
 	// Create multiple client connections to distribute load
@@ -161,8 +180,13 @@ func main() {
 			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
 			os.Exit(1)
 		}
+	case "load":
+		if err := runLoad(ctx, clients, cfg, reporter); err != nil && err != context.Canceled {
+			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
+			os.Exit(1)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: full, delete)\n", mode)
+		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: full, delete, load)\n", mode)
 		os.Exit(1)
 	}
 }

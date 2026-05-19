@@ -4,7 +4,6 @@
 package main
 
 import (
-	"crypto/rand"
 	"time"
 )
 
@@ -26,6 +25,11 @@ type Config struct {
 	ChurnRatio   int // Update-to-create ratio (default 4, meaning 4 updates per create)
 	RangeQPS     int // Range/list queries per second (default 500)
 	RangePrefixN int // Number of prefixes to list (default 10)
+
+	// Dataset shape controls (additive; defaults preserve legacy behavior).
+	KeyLength    int    // If >0, pad keys to this byte length. 0 = natural length.
+	ValueEntropy string // "random" (default), "prng", or "compressible".
+	Resources    string // CSV "pods:60,events:15,..." weights; empty = default K8s mix.
 
 	// Duration
 	WarmupDuration   time.Duration // Duration of warm-up phase
@@ -57,16 +61,12 @@ func DefaultConfig() Config {
 		ChurnRatio:       4,
 		RangeQPS:         500,
 		RangePrefixN:     10,
+		KeyLength:        0,
+		ValueEntropy:     entropyRandom,
+		Resources:        "",
 		WarmupDuration:   2 * time.Minute,
 		SteadyDuration:   10 * time.Minute,
 		CooldownDuration: 2 * time.Minute,
 		ProgressInterval: 10 * time.Second,
 	}
-}
-
-// randomValue generates a random byte slice of the given size.
-func randomValue(size int) []byte {
-	b := make([]byte, size)
-	_, _ = rand.Read(b)
-	return b
 }
