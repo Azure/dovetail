@@ -61,7 +61,7 @@ func TestRevisionService_LeaderFollowerIntegration(t *testing.T) {
 
 	// Create revision service on leader
 	revisionService := server.NewRevisionService(leaderSequencer)
-	err = revisionService.Start(":0")
+	err = revisionService.Start(":0", nil)
 	require.NoError(t, err)
 	defer revisionService.Stop()
 

@@ -613,7 +613,7 @@ func main() {
 	// Leader election flags
 	rootCmd.Flags().StringVar(&leaderHeartbeatInterval, "leader-heartbeat-interval", "1s", "Interval between leader heartbeats (default: 1s)")
 	rootCmd.Flags().StringVar(&leaderLeaseTimeout, "leader-lease-timeout", "5s", "Timeout before leader lease expires (default: 5s)")
-	rootCmd.Flags().StringVar(&grpcAddress, "grpc-address", ":50051", "Address for gRPC server (used for leader coordination)")
+	rootCmd.Flags().StringVar(&grpcAddress, "grpc-address", "127.0.0.1:50051", "Address for the internal revision-service gRPC listener (defaults to loopback; override for multi-instance deployments)")
 
 	// Admin UI flags
 	rootCmd.Flags().BoolVar(&adminEnabled, "admin-ui", true, "Enable the embedded admin dashboard on the pprof port")

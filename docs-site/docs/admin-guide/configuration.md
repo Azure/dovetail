@@ -98,7 +98,7 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 |:---|:---|:---|:---|
 | `--leader-heartbeat-interval` | `DOVETAIL_LEADER_HEARTBEAT_INTERVAL` | `1s` | Interval between leader heartbeats. |
 | `--leader-lease-timeout` | `DOVETAIL_LEADER_LEASE_TIMEOUT` | `5s` | Timeout before leader lease expires. |
-| `--grpc-address` | `DOVETAIL_GRPC_ADDRESS` | `:50051` | Address for gRPC server (leader coordination). |
+| `--grpc-address` | `DOVETAIL_GRPC_ADDRESS` | `127.0.0.1:50051` | Address for the internal revision-service gRPC listener. Defaults to loopback; override with a routable host:port for multi-instance deployments. Requires mTLS when `--client-cert-auth` is enabled. |
 
 ### Logging Flags
 

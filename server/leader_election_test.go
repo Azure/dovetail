@@ -23,8 +23,8 @@ func TestLeaderElectionConfig_Defaults(t *testing.T) {
 		t.Errorf("LeaseTimeout = %v, want %v", config.LeaseTimeout, DefaultLeaderLeaseTimeout)
 	}
 
-	if config.GRPCAddress != ":50051" {
-		t.Errorf("GRPCAddress = %q, want %q", config.GRPCAddress, ":50051")
+	if config.GRPCAddress != "127.0.0.1:50051" {
+		t.Errorf("GRPCAddress = %q, want %q", config.GRPCAddress, "127.0.0.1:50051")
 	}
 }
 
