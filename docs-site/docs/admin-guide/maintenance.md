@@ -9,7 +9,7 @@ This guide describes routine maintenance tasks to keep Dovetail running smoothly
 
 ## Compaction
 
-Compaction removes historical data from the database to reclaim storage space. You can trigger compaction manually via `etcdctl` or by sending `SIGUSR2` to the Dovetail process.
+Compaction removes historical data from the database to reclaim storage space. You can trigger compaction manually via `etcdctl`.
 
 ### How Compaction Works
 
@@ -26,12 +26,6 @@ current=$(etcdctl endpoint status --write-out=json | jq '.[0].Status.header.revi
 # Compact to current revision minus 10,000 to keep some history
 compact_to=$((current - 10000))
 etcdctl compact $compact_to
-```
-
-Or send `SIGUSR2` to trigger an immediate compaction at the current revision:
-
-```bash
-kill -USR2 $(pidof dovetail)
 ```
 
 ### Best Practices

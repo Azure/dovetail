@@ -5,10 +5,7 @@ package server
 
 import (
 	"context"
-	"os"
-	"os/signal"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/Azure/dovetail/backend/postgres"
@@ -60,11 +57,6 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 		return
 	}
 
-	// Create local signal channel for USR2 to trigger compaction
-	compactionSignal := make(chan os.Signal, 1)
-	signal.Notify(compactionSignal, syscall.SIGUSR2)
-	defer signal.Stop(compactionSignal)
-
 	interval := compactionTickerInterval
 	if s.compactionInterval > 0 {
 		interval = s.compactionInterval
@@ -79,25 +71,6 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 		case <-ctx.Done():
 			logger.InfoContext(ctx, "Background compaction worker context cancelled")
 			return
-		case <-compactionSignal:
-			// USR2 signal received, trigger compaction with current revision
-			currentRevision := s.Revision()
-			targetRev := currentRevision
-
-			// Cap at minimum active watcher cursor to avoid compacting data
-			// that watchers still need for PrevKv lookups.
-			if fn := s.minActiveRevisionFn; fn != nil {
-				if minRev := fn(); minRev > 0 && targetRev >= minRev {
-					targetRev = minRev - 1
-					logger.InfoContext(ctx, "USR2 compaction capped by active watcher",
-						"requestedRevision", currentRevision, "cappedRevision", targetRev, "minWatcherRevision", minRev)
-				}
-			}
-
-			logger.InfoContext(ctx, "USR2 signal received, triggering compaction", "revision", targetRev)
-			if err := s.SetCompactedRevision(ctx, targetRev); err != nil {
-				logger.ErrorContext(ctx, "failed to set compacted revision after USR2 signal", "error", err)
-			}
 		case <-t.C:
 			// Run row-level compaction (postgres only)
 			s.compactEventRows(ctx)
