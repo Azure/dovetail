@@ -2730,6 +2730,15 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 	const baseEtcdPort = 3379
 	const baseGRPCPort = 50051
 
+	// Optional mTLS: when DOVETAIL_TEST_MTLS=1 is set, generate a fresh
+	// in-memory CA + server/client certs and bring every instance up with
+	// --client-cert-auth so the intra-cluster TLS path is exercised too.
+	var tlsMat *testTLSMaterial
+	if testMTLSEnabled() {
+		tlsMat = generateTestTLSMaterial(t)
+		t.Log("Multi-instance harness: mTLS enabled (DOVETAIL_TEST_MTLS=1)")
+	}
+
 	var servers []*server.Server
 	var endpoints []string
 
@@ -2741,7 +2750,7 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 		be, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
 		require.NoError(t, err)
 
-		s, err := server.NewServer(&server.Options{
+		opts := &server.Options{
 			Port:                 strconv.Itoa(etcdPort),
 			Backend:              be,
 			MaxWatchBatchSize:    1,
@@ -2753,7 +2762,15 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 				LeaseTimeout:      5 * time.Second,
 				GRPCAddress:       fmt.Sprintf("127.0.0.1:%d", grpcPort),
 			},
-		})
+		}
+		if tlsMat != nil {
+			opts.CertFile = tlsMat.srvCert
+			opts.KeyFile = tlsMat.srvKey
+			opts.ClientCertAuth = true
+			opts.TrustedCAFile = tlsMat.caCertPath
+			opts.TrustedCAKeyFile = tlsMat.caKeyPath
+		}
+		s, err := server.NewServer(opts)
 		require.NoError(t, err)
 
 		// Retry opening the server (port might still be releasing)
@@ -2782,10 +2799,14 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 	time.Sleep(3 * time.Second)
 
 	// Create etcd client with all endpoints
-	cli, err := clientv3.New(clientv3.Config{
+	clientCfg := clientv3.Config{
 		Endpoints:   endpoints,
 		DialTimeout: 5 * time.Second,
-	})
+	}
+	if tlsMat != nil {
+		clientCfg.TLS = tlsMat.clientTLS
+	}
+	cli, err := clientv3.New(clientCfg)
 	require.NoError(t, err)
 
 	t.Cleanup(func() {

@@ -1,3 +1,22 @@
+# Single-instance Dovetail deployment for local development / quick testing.
+#
+# TLS:
+#   The container runs with mTLS on the etcd-compatible port and on the
+#   intra-cluster RevisionService port. Certificates must exist under
+#   ./certs before bringing the stack up:
+#
+#     mkdir -p certs
+#     ./bin/dovetail-ctl tls create-ca --output-dir ./certs
+#     ./bin/dovetail-ctl tls create-server-cert \
+#         --output-dir ./certs --ca-file ./certs/ca.crt --ca-key-file ./certs/ca.key \
+#         --hostnames localhost,dovetail-server --ips 127.0.0.1,::1
+#     ./bin/dovetail-ctl tls create-client-cert \
+#         --output-dir ./certs --ca-file ./certs/ca.crt --ca-key-file ./certs/ca.key
+#
+# Usage:
+#   docker-compose -f docker-compose.dovetail.yml up -d
+#   docker-compose -f docker-compose.dovetail.yml down -v
+
 services:
   postgres:
     image: postgres:15
@@ -36,21 +55,26 @@ services:
     ports:
       - "3379:3379"
       - "50051:50051"
-      - "6060:6060"
+      - "127.0.0.1:6060:6060"
     environment:
       - LOG_LEVEL=INFO
-      # Bind pprof/admin UI to all interfaces so it's reachable from the host
-      - DOVETAIL_PPROF_ADDRESS=0.0.0.0
       # Serialization options for debugging (0 = use defaults, 1 = serialize)
       - DOVETAIL_WRITE_EXECUTORS=0
       - DOVETAIL_READ_WORKERS=0
       - DOVETAIL_RANGE_MULTIPLEXER_WORKERS=0
+    volumes:
+      - ./certs:/etc/dovetail/certs:ro
     command:
       - --port=3379
       - --backend=postgres
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
       - --cache-memory-size=4294967296
       - --grpc-address=dovetail-server:50051
+      - --client-cert-auth
+      - --trusted-ca-file=/etc/dovetail/certs/ca.crt
+      - --trusted-ca-key=/etc/dovetail/certs/ca.key
+      - --cert-file=/etc/dovetail/certs/server.crt
+      - --key-file=/etc/dovetail/certs/server.key
     depends_on:
       postgres:
         condition: service_healthy
