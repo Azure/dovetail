@@ -73,6 +73,12 @@
 # CLI flag: --trusted-ca-file
 #DOVETAIL_TRUSTED_CA_FILE=
 
+# Path to the trusted CA private key (PEM, PKCS8). Used to issue per-instance
+# peer certificates for intra-cluster gRPC. Required when running with mTLS;
+# permissions should be 0600 root:dovetail.
+# CLI flag: --trusted-ca-key
+#DOVETAIL_TRUSTED_CA_KEY=
+
 # =============================================================================
 # CACHE
 # =============================================================================

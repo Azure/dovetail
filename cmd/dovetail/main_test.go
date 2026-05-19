@@ -27,6 +27,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&keyFile, "key-file", "", "")
 	cmd.Flags().BoolVar(&clientCertAuth, "client-cert-auth", false, "")
 	cmd.Flags().StringVar(&trustedCAFile, "trusted-ca-file", "", "")
+	cmd.Flags().StringVar(&trustedCAKeyFile, "trusted-ca-key", "", "")
 	cmd.Flags().StringVar(&backendType, "backend", "postgres", "")
 	cmd.Flags().StringVar(&postgresDSN, "postgres-dsn", "", "")
 	cmd.Flags().StringVar(&postgresDSNFile, "postgres-dsn-file", "", "")
@@ -208,6 +209,7 @@ func resetFlags() {
 	keyFile = ""
 	clientCertAuth = false
 	trustedCAFile = ""
+	trustedCAKeyFile = ""
 	backendType = ""
 	postgresDSN = ""
 	postgresDSNFile = ""
