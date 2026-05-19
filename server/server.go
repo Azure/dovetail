@@ -67,10 +67,11 @@ type Options struct {
 	MaxWatchBatchSize int
 
 	// TLS configuration
-	CertFile       string // Path to server TLS certificate
-	KeyFile        string // Path to server TLS private key
-	ClientCertAuth bool   // Enable client certificate authentication
-	TrustedCAFile  string // Path to trusted CA certificate for client cert verification
+	CertFile         string // Path to server TLS certificate
+	KeyFile          string // Path to server TLS private key
+	ClientCertAuth   bool   // Enable client certificate authentication
+	TrustedCAFile    string // Path to trusted CA certificate for client cert verification
+	TrustedCAKeyFile string // Path to trusted CA private key (used to issue intra-cluster peer certs)
 
 	// Cache configuration
 	CacheDir         string // Directory for cache storage

@@ -16,6 +16,7 @@ Use these flags to configure TLS on the Dovetail server.
 | `--cert-file` | | Path to the TLS certificate file. |
 | `--key-file` | | Path to the TLS private key file. |
 | `--trusted-ca-file` | | Path to the CA certificate for client verification. |
+| `--trusted-ca-key` | | Path to the trusted CA private key (PEM, PKCS8) used to issue intra-cluster peer certificates. |
 | `--client-cert-auth` | `false` | Enable client certificate authentication (mTLS). |
 
 ## Deployment Modes
