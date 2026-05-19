@@ -162,11 +162,12 @@ You can find a complete control plane example in `docker-compose.k8s.yml`.
 
 ## Local Verification
 
-You can test these integrations locally using the provided Docker Compose files.
+You can test these integrations locally using the provided Docker Compose files. **Pick one** Kubernetes flavor — only K3s _or_ kubeadm may run against Dovetail at a time, since both publish a control plane on the same shared `dovetail-net` network.
 
 1.  **Start Dovetail**: `docker compose -f docker-compose.dovetail.yml up -d`
-2.  **Start K3s**: `docker compose -f docker-compose.k3s.yml up -d`
-3.  **Start Kubernetes**: `docker compose -f docker-compose.k8s.yml up -d`
+2.  **Start Kubernetes (choose one)**:
+    - K3s: `docker compose -f docker-compose.k3s.yml up -d`
+    - kubeadm: `docker compose -f docker-compose.k8s.yml up -d`
 
 Once started, use the generated kubeconfig to access your cluster.
 
@@ -174,3 +175,5 @@ Once started, use the generated kubeconfig to access your cluster.
 export KUBECONFIG=$(pwd)/kubeconfig/config
 kubectl get nodes
 ```
+
+Tear down with `docker compose -f <file> down -v` (always pass `-v` to remove volumes) before switching flavors or re-running.
