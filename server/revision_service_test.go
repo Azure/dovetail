@@ -15,8 +15,10 @@ import (
 	pb "github.com/Azure/dovetail/proto"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 func TestRevisionService_AllocateRevisions(t *testing.T) {
@@ -35,6 +37,20 @@ func TestRevisionService_AllocateRevisions(t *testing.T) {
 		_, err = svc.AllocateRevisions(context.Background(), &pb.AllocateRevisionsRequest{Count: -1})
 		if err == nil {
 			t.Error("expected error for count=-1")
+		}
+	})
+
+	t.Run("count exceeding max returns error", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		svc := NewRevisionService(seq)
+
+		_, err := svc.AllocateRevisions(context.Background(), &pb.AllocateRevisionsRequest{Count: maxAllocCount + 1})
+		if err == nil {
+			t.Fatalf("expected error for count=%d", maxAllocCount+1)
+		}
+		if got, want := status.Code(err), codes.InvalidArgument; got != want {
+			t.Errorf("got code %v, want %v", got, want)
 		}
 	})
 }
