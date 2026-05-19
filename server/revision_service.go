@@ -19,6 +19,12 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// maxAllocCount caps the number of revisions a single AllocateRevisions
+// request may reserve. Observed callers request a handful at most; the cap
+// is set two orders of magnitude above that to leave headroom while
+// bounding the cost of a single RPC.
+const maxAllocCount = 1024
+
 // RevisionService implements the gRPC RevisionService for leader instances.
 // It wraps the local RevisionSequencer and exposes it over gRPC so followers
 // can allocate revisions and mark them complete through the leader.
@@ -106,6 +112,9 @@ func (s *RevisionService) Address() string {
 func (s *RevisionService) AllocateRevisions(ctx context.Context, req *pb.AllocateRevisionsRequest) (*pb.AllocateRevisionsResponse, error) {
 	if req.Count <= 0 {
 		return nil, status.Error(codes.InvalidArgument, "count must be positive")
+	}
+	if req.Count > maxAllocCount {
+		return nil, status.Errorf(codes.InvalidArgument, "count must not exceed %d", maxAllocCount)
 	}
 
 	start, _, end, err := s.sequencer.AllocateRevisions(ctx, int(req.Count))
