@@ -80,8 +80,6 @@ You can toggle the log level between INFO and DEBUG without restarting the proce
 kill -USR1 $(pidof dovetail)
 ```
 
-Sending `SIGUSR2` triggers an immediate compaction at the current revision (see [Maintenance](maintenance.md)).
-
 ## Key Metrics
 
 ### Application Metrics

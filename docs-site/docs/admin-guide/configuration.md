@@ -460,7 +460,6 @@ dovetail \
 | Signal | Effect |
 |:---|:---|
 | `SIGUSR1` | Toggle log level between INFO and DEBUG. |
-| `SIGUSR2` | Trigger an immediate compaction at the current revision. |
 | `SIGINT` | Graceful shutdown. |
 
 ```bash
