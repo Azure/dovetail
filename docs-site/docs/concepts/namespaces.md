@@ -18,9 +18,8 @@ Dovetail provides data isolation at the PostgreSQL level using schemas and datab
 
 - **Scale out** — Add more Dovetail instances to support more tenants. Since each tenant uses a separate schema, this scales naturally without contention.
 - **Scale up** — Increase Dovetail or PostgreSQL resources (CPU, memory, IOPS) to improve performance.
-- **Schema-based sharding** — Compatible with [Citus](https://www.citusdata.com/) for automatic distribution of schemas across PostgreSQL nodes.
 - **Multiple PostgreSQL databases** — Tenants can also be spread across separate PostgreSQL databases or servers for stronger resource isolation.
-- **CockroachDB** — Compatible with [CockroachDB](https://www.cockroachlabs.com/) as a PostgreSQL-compatible backend, providing built-in distributed storage, automatic replication, and geo-partitioning.
+- **Distributed SQL** — Compatible with PostgreSQL-wire-compatible distributed engines such as [Citus](https://www.citusdata.com/), [CockroachDB](https://www.cockroachlabs.com/), [YugabyteDB](https://www.yugabyte.com/), and other Postgres-compatible backends. See [PostgreSQL > Distributed PostgreSQL Compatibility](/admin-guide/postgresql#distributed-postgresql-compatibility) for backend-specific caveats and [PostgreSQL > Required Features](/admin-guide/postgresql#required-postgresql-features) for the feature set Dovetail relies on.
 - **Kubernetes operator** — The [dovetail-operator](https://github.com/Azure/dovetail-operator) automates tenant provisioning, schema creation, and lifecycle management on Kubernetes.
 
 ## Use Cases
