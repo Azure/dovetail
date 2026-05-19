@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	pb "github.com/Azure/dovetail/proto"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
@@ -81,6 +83,12 @@ func (c *LocalRevisionClient) Close() error {
 type RemoteRevisionClient struct {
 	leaderElection *LeaderElection
 
+	// tlsConfig, when non-nil, causes connectToLeader to dial with mutual
+	// TLS using these credentials. When nil, the dial falls back to
+	// plaintext (used by single-instance deployments without --client-cert-auth
+	// and by unit tests).
+	tlsConfig *tls.Config
+
 	mu     sync.RWMutex
 	conn   *grpc.ClientConn
 	client pb.RevisionServiceClient
@@ -89,9 +97,12 @@ type RemoteRevisionClient struct {
 
 // NewRemoteRevisionClient creates a new RemoteRevisionClient.
 // It uses the LeaderElection to discover and connect to the current leader.
-func NewRemoteRevisionClient(leaderElection *LeaderElection) *RemoteRevisionClient {
+// When tlsConfig is non-nil, intra-cluster dials require mutual TLS using
+// the supplied configuration; when nil, dials are plaintext.
+func NewRemoteRevisionClient(leaderElection *LeaderElection, tlsConfig *tls.Config) *RemoteRevisionClient {
 	c := &RemoteRevisionClient{
 		leaderElection: leaderElection,
+		tlsConfig:      tlsConfig,
 	}
 
 	// Register for leader changes to reconnect when leader changes
@@ -129,9 +140,16 @@ func (c *RemoteRevisionClient) connectToLeader(address string) error {
 		c.client = nil
 	}
 
-	// Connect to new leader
+	// Connect to new leader. Use mTLS when configured, otherwise fall back
+	// to plaintext (single-instance deployments without --client-cert-auth).
+	var transportCreds credentials.TransportCredentials
+	if c.tlsConfig != nil {
+		transportCreds = credentials.NewTLS(c.tlsConfig)
+	} else {
+		transportCreds = insecure.NewCredentials()
+	}
 	conn, err := grpc.NewClient(address,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(transportCreds),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to connect to leader at %s: %w", address, err)
