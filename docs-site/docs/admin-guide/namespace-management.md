@@ -41,8 +41,11 @@ CREATE USER dovetail_prod WITH PASSWORD 'secure-password';
 GRANT USAGE ON SCHEMA tenant_prod TO dovetail_prod;
 GRANT CREATE ON SCHEMA tenant_prod TO dovetail_prod;
 GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA tenant_prod TO dovetail_prod;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA tenant_prod TO dovetail_prod;
 ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_prod
   GRANT ALL PRIVILEGES ON TABLES TO dovetail_prod;
+ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_prod
+  GRANT ALL PRIVILEGES ON SEQUENCES TO dovetail_prod;
 
 -- Set the user's default search_path
 ALTER ROLE dovetail_prod SET search_path TO tenant_prod;
@@ -79,6 +82,8 @@ CREATE USER dovetail_staging WITH PASSWORD 'staging-password';
 GRANT USAGE, CREATE ON SCHEMA tenant_staging TO dovetail_staging;
 ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_staging
   GRANT ALL PRIVILEGES ON TABLES TO dovetail_staging;
+ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_staging
+  GRANT ALL PRIVILEGES ON SEQUENCES TO dovetail_staging;
 ALTER ROLE dovetail_staging SET search_path TO tenant_staging;
 
 -- Tenant: dev
@@ -87,6 +92,8 @@ CREATE USER dovetail_dev WITH PASSWORD 'dev-password';
 GRANT USAGE, CREATE ON SCHEMA tenant_dev TO dovetail_dev;
 ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_dev
   GRANT ALL PRIVILEGES ON TABLES TO dovetail_dev;
+ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_dev
+  GRANT ALL PRIVILEGES ON SEQUENCES TO dovetail_dev;
 ALTER ROLE dovetail_dev SET search_path TO tenant_dev;
 ```
 

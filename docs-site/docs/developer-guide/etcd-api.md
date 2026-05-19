@@ -83,8 +83,11 @@ Returns server information including the current revision, database size, and le
 ### Alarm
 Stub implementation for alarm management. Returns an empty alarm list.
 
+### Snapshot
+Streams an etcd-compatible bbolt snapshot to the client. This enables `etcdctl snapshot save` to work directly against Dovetail. See [Backup & Recovery](/admin-guide/backup-recovery) for the full workflow.
+
 :::note Unsupported Operations
-The following Maintenance API operations are **not implemented** in Dovetail: `Defragment`, `Hash`, `HashKV`, `Snapshot`, `MoveLeader`, and `Downgrade`. Calls to these will return an error.
+The following Maintenance API operations are **not implemented** in Dovetail: `Defragment`, `Hash`, `HashKV`, `MoveLeader`, and `Downgrade`. Calls to these will return `Unimplemented`.
 :::
 
 ## Cluster API
