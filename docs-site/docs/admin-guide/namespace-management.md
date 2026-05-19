@@ -17,12 +17,7 @@ Data isolation is enforced at the PostgreSQL level: each tenant uses a dedicated
 *   **User isolation**: Each tenant has a dedicated PostgreSQL user with access only to its schema.
 *   **DSN-based configuration**: The `--postgres-dsn` for each Dovetail instance contains the credentials for the tenant's user.
 
-This architecture supports several scaling strategies:
-
-*   **Schema-based sharding** — Compatible with [Citus](https://www.citusdata.com/), which can automatically distribute schemas across PostgreSQL nodes.
-*   **Multiple PostgreSQL databases** — Tenants can target separate PostgreSQL databases or servers for stronger resource isolation, each with its own connection pool and storage.
-*   **CockroachDB** — Compatible with [CockroachDB](https://www.cockroachlabs.com/) as a PostgreSQL-compatible backend, providing built-in distributed storage, automatic replication, and geo-partitioning.
-*   **Kubernetes operator** — The [dovetail-operator](https://github.com/Azure/dovetail-operator) automates tenant provisioning, schema creation, and lifecycle management on Kubernetes.
+Because each tenant maps to a schema and user, the same model composes with a range of scale-out options — Citus schema-based sharding, separate PostgreSQL databases per tenant, distributed Postgres-compatible engines, and the [dovetail-operator](https://github.com/Azure/dovetail-operator) for Kubernetes-managed lifecycle. See [Data Isolation > Scaling](/concepts/namespaces#scaling) for the full menu, and [PostgreSQL > Distributed PostgreSQL Compatibility](postgresql.md#distributed-postgresql-compatibility) for backend-specific caveats.
 
 ## Setting Up a Tenant
 
