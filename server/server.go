@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -636,10 +637,19 @@ func (s *Server) Open(ctx context.Context) error {
 	etcdserverpb.RegisterMaintenanceServer(grpcServer, s.maintenanceHandler)
 	etcdserverpb.RegisterClusterServer(grpcServer, s.clusterHandler)
 	if concreteStore, ok := s.store.(*Store); ok && concreteStore.pool != nil {
+		// Stage restore uploads under the cache directory rather than the
+		// world-writable /tmp. The directory is created lazily by the
+		// handler so a missing cache root surfaces as a clear error on
+		// the failing RPC rather than as a startup crash.
+		var restoreTempDir string
+		if s.opts.CacheDir != "" {
+			restoreTempDir = filepath.Join(s.opts.CacheDir, "restore-tmp")
+		}
 		pb.RegisterRestoreServiceServer(grpcServer, &restoreHandler{
 			store:    concreteStore,
 			pool:     concreteStore.pool,
 			maxBytes: s.opts.MaxRestoreBytes,
+			tempDir:  restoreTempDir,
 		})
 	}
 

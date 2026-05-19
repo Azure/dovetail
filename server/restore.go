@@ -141,6 +141,14 @@ type restoreHandler struct {
 	// committing more data to the temp file.
 	maxBytes int64
 
+	// tempDir is the directory in which incoming snapshot uploads are
+	// staged before being applied. An empty string preserves Go's default
+	// (os.TempDir, typically /tmp), which can clash with other tenants
+	// and is world-writable on most hosts. Production deployments should
+	// set this to a dedicated, mode-0700 directory under the server's
+	// cache root.
+	tempDir string
+
 	// restoreInProgress serializes Restore RPC invocations. A snapshot restore
 	// rewrites the entire database and reinitializes in-memory state; allowing
 	// two concurrent restores would race on the temp file pipeline and on the
@@ -171,8 +179,16 @@ func (h *restoreHandler) Restore(stream pb.RestoreService_RestoreServer) error {
 		return fmt.Errorf("first message must contain restore metadata")
 	}
 
-	// Create temp file for the snapshot
-	tmpFile, err := os.CreateTemp("", "dovetail-restore-*.db")
+	// Create temp file for the snapshot. We stage uploads under the
+	// configured restore tempDir (a subdirectory of --cache-dir) rather
+	// than the world-writable /tmp; this keeps the file on the same
+	// filesystem as the cache and within a 0700 directory.
+	if h.tempDir != "" {
+		if err := os.MkdirAll(h.tempDir, 0o700); err != nil {
+			return fmt.Errorf("failed to ensure restore temp dir %q: %w", h.tempDir, err)
+		}
+	}
+	tmpFile, err := os.CreateTemp(h.tempDir, "dovetail-restore-*.db")
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %w", err)
 	}
