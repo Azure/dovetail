@@ -135,6 +135,12 @@ type restoreHandler struct {
 	store *Store
 	pool  *pgxpool.Pool
 
+	// maxBytes is the maximum total upload size in bytes for a single
+	// Restore RPC. A value <= 0 means unlimited (legacy behavior). When
+	// exceeded, the handler aborts with codes.ResourceExhausted before
+	// committing more data to the temp file.
+	maxBytes int64
+
 	// restoreInProgress serializes Restore RPC invocations. A snapshot restore
 	// rewrites the entire database and reinitializes in-memory state; allowing
 	// two concurrent restores would race on the temp file pipeline and on the
@@ -191,6 +197,13 @@ func (h *restoreHandler) Restore(stream pb.RestoreService_RestoreServer) error {
 			return fmt.Errorf("expected chunk message after metadata")
 		}
 
+		// Enforce the configured upload cap before writing this chunk so that
+		// a runaway sender cannot exhaust the host's temp storage.
+		if h.maxBytes > 0 && totalBytes+int64(len(chunk)) > h.maxBytes {
+			tmpFile.Close()
+			return status.Errorf(codes.ResourceExhausted,
+				"restore upload exceeds maximum size of %d bytes", h.maxBytes)
+		}
 		n, err := tmpFile.Write(chunk)
 		if err != nil {
 			tmpFile.Close()

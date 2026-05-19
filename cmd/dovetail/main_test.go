@@ -37,6 +37,7 @@ func newTestCmd() *cobra.Command {
 	cmd.PersistentFlags().BoolVar(&jsonLogs, "json-logs", false, "")
 	cmd.Flags().Int64Var(&maxRequestBytes, "max-request-bytes", defaultMaxRequestBytes, "")
 	cmd.Flags().Int64Var(&maxDeleteRange, "max-delete-range", defaultMaxDeleteRange, "")
+	cmd.Flags().Int64Var(&maxRestoreBytes, "max-restore-bytes", defaultMaxRestoreBytes, "")
 	cmd.Flags().Int32Var(&writePoolMaxConns, "write-pool-max-conns", 30, "")
 	cmd.Flags().Int32Var(&writePoolMinConns, "write-pool-min-conns", 10, "")
 	cmd.Flags().Int32Var(&readPoolMaxConns, "read-pool-max-conns", 30, "")
@@ -219,6 +220,7 @@ func resetFlags() {
 	jsonLogs = false
 	maxRequestBytes = 0
 	maxDeleteRange = 0
+	maxRestoreBytes = 0
 	writePoolMaxConns = 0
 	writePoolMinConns = 0
 	readPoolMaxConns = 0
