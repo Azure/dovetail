@@ -6,6 +6,9 @@ package server
 import (
 	"context"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -178,4 +181,83 @@ func TestRestoreHandler_BoundaryAtCap(t *testing.T) {
 			t.Fatalf("code = %s, want ResourceExhausted", status.Code(err))
 		}
 	})
+}
+
+// TestRestoreHandler_TempDir_CreatesDirAndStagesFile verifies that when
+// tempDir is set, the handler creates the directory on first use and
+// stages the upload there (rather than under os.TempDir). We force an
+// in-handler error after the temp file has been created so we can
+// observe the directory was made; the file itself is removed by the
+// handler's deferred cleanup, but the directory persists.
+func TestRestoreHandler_TempDir_CreatesDirAndStagesFile(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	tempDir := filepath.Join(base, "restore-tmp")
+	// Sanity: the directory should not exist yet.
+	if _, err := os.Stat(tempDir); !os.IsNotExist(err) {
+		t.Fatalf("precondition: tempDir should not exist, got err=%v", err)
+	}
+
+	// Send valid metadata, then a non-chunk message to force an error
+	// after the temp file has been created. The handler returns the
+	// "expected chunk message after metadata" error and the deferred
+	// os.Remove cleans up the file, but the directory remains.
+	stream := &fakeRestoreStream{
+		msgs: []*pb.RestoreRequest{
+			{Payload: &pb.RestoreRequest_Metadata{Metadata: &pb.RestoreMetadata{Force: false}}},
+			{Payload: &pb.RestoreRequest_Metadata{Metadata: &pb.RestoreMetadata{Force: false}}},
+		},
+	}
+	h := &restoreHandler{tempDir: tempDir}
+	err := h.Restore(stream)
+	if err == nil {
+		t.Fatal("expected an error from the second-metadata path")
+	}
+	if !strings.Contains(err.Error(), "expected chunk") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	info, err := os.Stat(tempDir)
+	if err != nil {
+		t.Fatalf("tempDir was not created: %v", err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("tempDir is not a directory")
+	}
+	// Permissions are 0700 modulo umask. We assert at least no group/world bits.
+	if mode := info.Mode().Perm(); mode&0o077 != 0 {
+		t.Errorf("tempDir permissions = %o, want no group/world bits", mode)
+	}
+}
+
+// TestRestoreHandler_TempDir_MkdirFailure verifies that when the
+// configured tempDir cannot be created (e.g. a path component is an
+// existing regular file), the handler returns an error that names the
+// offending path. This is the only public signal that the staging
+// location is misconfigured.
+func TestRestoreHandler_TempDir_MkdirFailure(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	// Create a regular file where the handler expects a directory parent.
+	blocker := filepath.Join(base, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	tempDir := filepath.Join(blocker, "restore-tmp")
+
+	stream := &fakeRestoreStream{
+		msgs: []*pb.RestoreRequest{
+			{Payload: &pb.RestoreRequest_Metadata{Metadata: &pb.RestoreMetadata{Force: false}}},
+		},
+	}
+	h := &restoreHandler{tempDir: tempDir}
+	err := h.Restore(stream)
+	if err == nil {
+		t.Fatal("expected error when tempDir cannot be created")
+	}
+	if !strings.Contains(err.Error(), "restore temp dir") {
+		t.Fatalf("error should mention restore temp dir, got: %v", err)
+	}
 }
