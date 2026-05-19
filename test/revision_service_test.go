@@ -79,7 +79,7 @@ func TestRevisionService_LeaderFollowerIntegration(t *testing.T) {
 	require.False(t, followerElection.IsLeader(), "follower-instance should not be leader")
 
 	// Create remote client that connects to leader
-	remoteClient := server.NewRemoteRevisionClient(followerElection)
+	remoteClient := server.NewRemoteRevisionClient(followerElection, nil)
 	err = remoteClient.ConnectToAddress(leaderAddr)
 	require.NoError(t, err)
 	defer remoteClient.Close()

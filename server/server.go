@@ -499,6 +499,24 @@ func (s *Server) intraClusterServerTLSConfig() *tls.Config {
 	}
 }
 
+// intraClusterClientTLSConfig returns a *tls.Config for dialing an intra-
+// cluster gRPC peer (currently the leader's RevisionService) when client-
+// cert auth is enabled and an intra-cluster issuer has been initialized.
+// Returns nil when intra-cluster mTLS is not configured, in which case
+// the caller falls back to plaintext (legacy behavior). The returned
+// config presents this instance's short-lived peer cert via the issuer
+// and verifies the server's cert against the trusted CA pool.
+func (s *Server) intraClusterClientTLSConfig() *tls.Config {
+	if s.intraClusterIssuer == nil || s.trustedCAPool == nil {
+		return nil
+	}
+	return &tls.Config{
+		MinVersion:           tls.VersionTLS12,
+		GetClientCertificate: s.intraClusterIssuer.GetClientCertificate,
+		RootCAs:              s.trustedCAPool,
+	}
+}
+
 // buildIntraClusterSANs derives the SAN entries to embed in this instance's
 // intra-cluster peer certificate from the configured gRPC address. The host
 // portion may be empty (e.g. ":50051"), in which case we still include
@@ -772,7 +790,7 @@ func (s *Server) Open(ctx context.Context) error {
 				if ctx.Err() != nil {
 					return
 				}
-				remote := NewRemoteRevisionClient(s.leaderElection)
+				remote := NewRemoteRevisionClient(s.leaderElection, s.intraClusterClientTLSConfig())
 				if err := remote.Start(ctx); err != nil {
 					logger.Warn("Failed to connect remote revision client to leader", "error", err)
 				}
@@ -806,7 +824,7 @@ func (s *Server) Open(ctx context.Context) error {
 				}
 
 				// Route revision allocation to leader via gRPC
-				remote := NewRemoteRevisionClient(s.leaderElection)
+				remote := NewRemoteRevisionClient(s.leaderElection, s.intraClusterClientTLSConfig())
 				if err := remote.Start(ctx); err != nil {
 					logger.Warn("Failed to connect remote revision client to leader", "error", err)
 				}
