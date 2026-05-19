@@ -78,6 +78,9 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | `--write-pool-min-conns` | `DOVETAIL_WRITE_POOL_MIN_CONNS` | `10` | Minimum connections in write pool. |
 | `--read-pool-max-conns` | `DOVETAIL_READ_POOL_MAX_CONNS` | `50` | Maximum connections in read pool. |
 | `--read-pool-min-conns` | `DOVETAIL_READ_POOL_MIN_CONNS` | `10` | Minimum connections in read pool. |
+| `--lease-pool-max-conns` | `DOVETAIL_LEASE_POOL_MAX_CONNS` | `20` | Maximum connections in dedicated lease pool (0 = use write pool). |
+| `--lease-pool-min-conns` | `DOVETAIL_LEASE_POOL_MIN_CONNS` | `5` | Minimum connections kept warm in lease pool. |
+| `--pool-acquire-timeout` | `DOVETAIL_POOL_ACQUIRE_TIMEOUT` | `30s` | Max time to wait for a pool connection when caller has no deadline. |
 
 ### Batching Flags
 
@@ -109,7 +112,7 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 |:---|:---|:---|:---|
 | `--write-executors` | `DOVETAIL_WRITE_EXECUTORS` | `4` | Number of parallel write executors. |
 | `--read-workers` | `DOVETAIL_READ_WORKERS` | `4` | Number of read batcher worker goroutines. |
-| `--range-mux-workers` | `DOVETAIL_RANGE_MULTIPLEXER_WORKERS` | `4` | Number of range query multiplexer workers. |
+| `--range-mux-workers` | `DOVETAIL_RANGE_MULTIPLEXER_WORKERS` | `0` | Number of range query multiplexer workers (0 = auto-size from read pool). |
 | `--progress-interval` | `DOVETAIL_PROGRESS_INTERVAL` | `5s` | Interval for watch progress notifications. |
 | `--sync-commit` | `DOVETAIL_SYNC_COMMIT` | _(unset)_ | PostgreSQL `synchronous_commit` setting: `on`, `off`, or `local`. |
 
@@ -120,13 +123,13 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | `--slow-operation-threshold` | `DOVETAIL_SLOW_OPERATION_THRESHOLD` | `250ms` | Threshold for logging slow gRPC operations. |
 | `--grpc-initial-window-size` | `DOVETAIL_GRPC_INITIAL_WINDOW_SIZE` | `65536` | Per-stream flow control window in bytes (64 KB). |
 | `--grpc-initial-conn-window-size` | `DOVETAIL_GRPC_INITIAL_CONN_WINDOW_SIZE` | `524288` | Per-connection flow control window in bytes (512 KB). |
-| `--grpc-stream-workers` | `DOVETAIL_GRPC_STREAM_WORKERS` | `64` | Goroutines for processing gRPC streams. |
-| `--grpc-keepalive-max-idle` | `DOVETAIL_GRPC_KEEPALIVE_MAX_IDLE` | `15m` | Max idle time before gRPC server sends GoAway. |
-| `--grpc-keepalive-max-age` | `DOVETAIL_GRPC_KEEPALIVE_MAX_AGE` | `30m` | Max connection age before forced close. |
-| `--grpc-keepalive-max-age-grace` | `DOVETAIL_GRPC_KEEPALIVE_MAX_AGE_GRACE` | `5m` | Grace period for in-flight RPCs after max age. |
-| `--grpc-keepalive-time` | `DOVETAIL_GRPC_KEEPALIVE_TIME` | `5s` | Interval between server keepalive pings. |
-| `--grpc-keepalive-timeout` | `DOVETAIL_GRPC_KEEPALIVE_TIMEOUT` | `1s` | Timeout waiting for keepalive ping ack. |
+| `--grpc-stream-workers` | `DOVETAIL_GRPC_STREAM_WORKERS` | `0` | Goroutines for processing gRPC streams (0 = auto: `runtime.NumCPU`). |
+| `--grpc-max-concurrent-streams` | `DOVETAIL_GRPC_MAX_CONCURRENT_STREAMS` | `256` | Max concurrent gRPC streams per connection (0 = unlimited). |
+| `--grpc-keepalive-time` | `DOVETAIL_GRPC_KEEPALIVE_TIME` | `30s` | Interval between server keepalive pings. |
+| `--grpc-keepalive-timeout` | `DOVETAIL_GRPC_KEEPALIVE_TIMEOUT` | `5s` | Timeout waiting for keepalive ping ack. |
 | `--grpc-keepalive-enforcement-min-time` | `DOVETAIL_GRPC_KEEPALIVE_ENFORCEMENT_MIN_TIME` | `5s` | Minimum interval between client pings. |
+| `--grpc-max-connection-age` | `DOVETAIL_GRPC_MAX_CONNECTION_AGE` | `1h` | Max age of a gRPC connection before graceful close (0 = disabled). |
+| `--grpc-max-connection-age-grace` | `DOVETAIL_GRPC_MAX_CONNECTION_AGE_GRACE` | `5m` | Grace period after `--grpc-max-connection-age` before forceful close. |
 
 ### Command Queue Tuning Flags
 
@@ -141,14 +144,15 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--watcher-event-buffer-size` | `DOVETAIL_WATCHER_EVENT_BUFFER_SIZE` | `10240` | Capacity of each watcher's event channel. |
+| `--watcher-event-buffer-size` | `DOVETAIL_WATCHER_EVENT_BUFFER_SIZE` | `2048` | Capacity of each watcher's event channel. |
 | `--watcher-poll-interval` | `DOVETAIL_WATCHER_POLL_INTERVAL` | `100ms` | How often a watcher polls for new events. |
 | `--watcher-historical-timeout` | `DOVETAIL_WATCHER_HISTORICAL_TIMEOUT` | `5s` | Timeout for historical event snapshot acquisition. |
 | `--watcher-replay-delivery-timeout` | `DOVETAIL_WATCHER_REPLAY_DELIVERY_TIMEOUT` | `30s` | Per-event delivery timeout during historical replay. |
-| `--max-replay-concurrency` | `DOVETAIL_MAX_REPLAY_CONCURRENCY` | `10` | Max concurrent replay goroutines holding read-pool connections. |
-| `--max-live-poll-concurrency` | `DOVETAIL_MAX_LIVE_POLL_CONCURRENCY` | `10` | Max concurrent live-poll goroutines holding read-pool connections. |
+| `--max-replay-concurrency` | `DOVETAIL_MAX_REPLAY_CONCURRENCY` | `0` | Max concurrent replay goroutines holding read-pool connections (0 = auto-size from read pool). |
+| `--max-live-poll-concurrency` | `DOVETAIL_MAX_LIVE_POLL_CONCURRENCY` | `0` | Max concurrent live-poll connections in dedicated pool (0 = auto-size from read pool). |
 | `--watch-flush-interval` | `DOVETAIL_WATCH_FLUSH_INTERVAL` | `250ms` | How often watch responses flush accumulated events. |
 | `--max-watch-batch-size` | `DOVETAIL_MAX_WATCH_BATCH_SIZE` | `1000` | Maximum events per watch response message. |
+| `--watch-index-scan-limit` | `DOVETAIL_WATCH_INDEX_SCAN_LIMIT` | `0` | Max entries per watch index scan and historical replay page (0 = default 5000). |
 
 ### Watch Registry Tuning Flags
 
@@ -157,6 +161,7 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | `--registry-heartbeat-interval` | `DOVETAIL_REGISTRY_HEARTBEAT_INTERVAL` | `10s` | How often each instance heartbeats watch patterns. |
 | `--registry-cleanup-interval` | `DOVETAIL_REGISTRY_CLEANUP_INTERVAL` | `30s` | How often the registry scans for stale patterns. |
 | `--registry-ttl` | `DOVETAIL_REGISTRY_TTL` | `1h` | How long a pattern registration remains valid. |
+| `--watch-sync-timeout` | `DOVETAIL_WATCH_SYNC_TIMEOUT` | `2s` | Max time to wait for peers to ack a new watch pattern. |
 
 ### Revision Sequencer Tuning Flags
 
@@ -174,6 +179,8 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 |:---|:---|:---|:---|
 | `--compaction-interval` | `DOVETAIL_COMPACTION_INTERVAL` | `3s` | How often the background compaction worker runs. |
 | `--compaction-gap` | `DOVETAIL_COMPACTION_GAP` | `100000` | Revisions behind current at which compacted revision is auto-advanced. |
+| `--revision-block-size` | `DOVETAIL_REVISION_BLOCK_SIZE` | `10000` | Number of revisions per compaction block (minimum: 100). |
+| `--compaction-batch-size` | `DOVETAIL_COMPACTION_BATCH_SIZE` | `1000` | Maximum rows deleted per compaction batch (minimum: 100). |
 
 ### PostgreSQL Notification Mode
 
@@ -194,7 +201,7 @@ Controls how Dovetail propagates cross-instance wake-up signals (leader changes,
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
 | `--max-lease-ttl` | `DOVETAIL_MAX_LEASE_TTL` | `9000000000` | Maximum lease TTL in seconds. |
-| `--max-expired-leases-per-cycle` | `DOVETAIL_MAX_EXPIRED_LEASES_PER_CYCLE` | `1000` | Max expired leases processed per expiry cycle. |
+| `--max-expired-leases-per-cycle` | `DOVETAIL_MAX_EXPIRED_LEASES_PER_CYCLE` | `200` | Max expired leases processed per expiry cycle. |
 
 ### RPC Timeout Flags
 
@@ -207,8 +214,17 @@ Controls how Dovetail propagates cross-instance wake-up signals (leader changes,
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--profile-rate` | `DOVETAIL_PROFILE_RATE` | `100` | Sampling rate for block/mutex/CPU profiling. |
+| `--block-profile-rate` | `DOVETAIL_BLOCK_PROFILE_RATE` | `1000000` | Nanosecond threshold for block profiling; events shorter than this are not recorded. |
+| `--mutex-profile-fraction` | `DOVETAIL_MUTEX_PROFILE_FRACTION` | `100` | 1-in-N sampling rate for mutex contention profiling. |
+| `--cpu-profile-rate` | `DOVETAIL_CPU_PROFILE_RATE` | `100` | CPU profiling sample rate in Hz. |
 | `--slow-request-log-rate` | `DOVETAIL_SLOW_REQUEST_LOG_RATE` | `100` | Log every Nth slow request to reduce log volume. |
+
+### Runtime Tuning Flags
+
+| Flag | Environment Variable | Default | Description |
+|:---|:---|:---|:---|
+| `--gc-percent` | `DOVETAIL_GC_PERCENT` | `100` | Target GC percentage (`GOGC`). Higher values reduce GC frequency at the cost of more memory. |
+| `--mem-limit` | `DOVETAIL_MEM_LIMIT` | `6442450944` | Soft memory limit in bytes (`GOMEMLIMIT`); 6 GB by default, 0 = disabled. Set to ~80–90% of container memory limit for best GC performance. |
 
 ### Connection Pool Lifetime & Health Flags
 
@@ -233,10 +249,19 @@ Controls how Dovetail propagates cross-instance wake-up signals (leader changes,
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--key-lookup-workers` | `DOVETAIL_KEY_LOOKUP_WORKERS` | `8` | Number of dedicated key lookup workers. |
+| `--key-lookup-workers` | `DOVETAIL_KEY_LOOKUP_WORKERS` | `0` | Number of dedicated key lookup workers (0 = auto-size from read pool). |
 | `--key-lookup-batch-size` | `DOVETAIL_KEY_LOOKUP_BATCH_SIZE` | `500` | Max keys per key lookup batch. |
 | `--key-lookup-batch-wait` | `DOVETAIL_KEY_LOOKUP_BATCH_WAIT` | `2ms` | Max time to wait before flushing key lookup batch. |
 | `--key-lookup-input-buffer` | `DOVETAIL_KEY_LOOKUP_INPUT_BUFFER` | `10000` | Input channel buffer size per key lookup worker. |
+
+### Event Fetch Batcher Tuning Flags
+
+| Flag | Environment Variable | Default | Description |
+|:---|:---|:---|:---|
+| `--event-fetch-workers` | `DOVETAIL_EVENT_FETCH_WORKERS` | `0` | Number of dedicated event fetch workers (0 = auto-size from read pool). |
+| `--event-fetch-batch-size` | `DOVETAIL_EVENT_FETCH_BATCH_SIZE` | `2000` | Max event IDs per event fetch batch before flush. |
+| `--event-fetch-batch-wait` | `DOVETAIL_EVENT_FETCH_BATCH_WAIT` | `2ms` | Max time to wait before flushing event fetch batch. |
+| `--event-fetch-input-buffer` | `DOVETAIL_EVENT_FETCH_INPUT_BUFFER` | `10000` | Input channel buffer size per event fetch worker. |
 
 ### Sequencer Tuning Flags
 
@@ -286,13 +311,6 @@ Controls how Dovetail propagates cross-instance wake-up signals (leader changes,
 |:---|:---|:---|:---|
 | `--db-size-quota` | `DOVETAIL_DB_SIZE_QUOTA` | `8589934592` | Database size quota reported in Status RPC in bytes (8 GB). |
 | `--snapshot-chunk-size` | `DOVETAIL_SNAPSHOT_CHUNK_SIZE` | `65536` | Size of each chunk when streaming snapshots in bytes (64 KB). |
-
-### Compaction Tuning Flags
-
-| Flag | Environment Variable | Default | Description |
-|:---|:---|:---|:---|
-| `--revision-block-size` | `DOVETAIL_REVISION_BLOCK_SIZE` | `10000` | Number of revisions per compaction block (minimum: 100). |
-| `--compaction-batch-size` | `DOVETAIL_COMPACTION_BATCH_SIZE` | `1000` | Maximum rows deleted per compaction batch (minimum: 100). |
 
 ## Configuration Validation
 
