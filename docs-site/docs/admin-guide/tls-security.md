@@ -74,6 +74,12 @@ Dovetail enforces mutual TLS on the revision-service listener using a
 short-lived peer certificate issued in-process from the trusted CA. Operators
 do not have to pre-issue per-instance peer certs.
 
+The shipped `docker-compose.dovetail.yml` and `docker-compose.multi.yml`
+stacks are configured to require mTLS end-to-end. Generate the required
+material with `dovetail-ctl tls create-ca` / `create-server-cert` /
+`create-client-cert` into a local `./certs` directory before bringing them
+up; both compose files mount that directory read-only into the containers.
+
 ## Generating Certificates
 
 You can use `dovetail-ctl` to manage your Public Key Infrastructure (PKI).
