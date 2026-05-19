@@ -117,7 +117,7 @@ func (d *DeleteBench) createKeys(ctx context.Context, totalKeys int) ([]string, 
 		{"secrets", int(float64(totalKeys) * 0.02)},
 	}
 
-	value := string(randomValue(d.cfg.ValueSize))
+	value := string(makeValue(d.cfg.ValueSize, d.cfg.ValueEntropy))
 	var mu sync.Mutex
 	var allKeys []string
 	var created atomic.Int64

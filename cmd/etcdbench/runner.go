@@ -70,21 +70,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	phaseStart := time.Now()
 	writer := NewWriter(r.clients, r.cfg, r.reporter)
 
-	// Distribute keys across resource types like a real K8s cluster
-	type keyBatch struct {
-		prefix string
-		count  int
-	}
-	batches := []keyBatch{
-		{"pods", int(float64(totalKeys) * 0.60)},           // Pods are the majority
-		{"deployments", int(float64(totalKeys) * 0.05)},    // Deployments
-		{"replicasets", int(float64(totalKeys) * 0.05)},    // ReplicaSets
-		{"events", int(float64(totalKeys) * 0.15)},         // Events (high churn)
-		{"services", int(float64(totalKeys) * 0.05)},       // Services
-		{"endpointslices", int(float64(totalKeys) * 0.05)}, // EndpointSlices
-		{"configmaps", int(float64(totalKeys) * 0.03)},     // ConfigMaps
-		{"secrets", int(float64(totalKeys) * 0.02)},        // Secrets
-	}
+	// Distribute keys across resource types like a real K8s cluster. When
+	// cfg.Resources is empty, this returns the legacy K8s-shaped mix.
+	batches := resourceBatches(r.cfg, totalKeys)
 
 	var allKeys []string
 	for _, b := range batches {

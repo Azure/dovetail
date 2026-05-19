@@ -44,7 +44,7 @@ func (w *Writer) CreateKeys(ctx context.Context, count int, keyPrefix string) []
 	var wg sync.WaitGroup
 
 	sem := make(chan struct{}, w.cfg.Concurrency)
-	value := randomValue(w.cfg.ValueSize)
+	value := makeValue(w.cfg.ValueSize, w.cfg.ValueEntropy)
 
 	progressInterval := count / 10
 	if progressInterval < 1000 {
@@ -72,7 +72,14 @@ func (w *Writer) CreateKeys(ctx context.Context, count int, keyPrefix string) []
 		wg.Add(1)
 
 		ns := fmt.Sprintf("ns-%d", i%w.cfg.Namespaces)
-		key := fmt.Sprintf("/registry/%s/%s/obj-%d", keyPrefix, ns, i)
+		key, err := makeKey(keyPrefix, ns, i, w.cfg.KeyLength)
+		if err != nil {
+			// Should be unreachable: validateKeyLength is called at startup.
+			<-sem
+			wg.Done()
+			fmt.Printf("    [writer] ERROR generating key: %v\n", err)
+			break
+		}
 
 		go func(key string, clientIdx int) {
 			defer wg.Done()

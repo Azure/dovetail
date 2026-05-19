@@ -48,7 +48,7 @@ func (u *Updater) Run(ctx context.Context, keys []string, duration time.Duration
 	sem := make(chan struct{}, u.cfg.Concurrency)
 
 	deadline := time.After(duration)
-	value := randomValue(u.cfg.ValueSize)
+	value := makeValue(u.cfg.ValueSize, u.cfg.ValueEntropy)
 	startTime := time.Now()
 	logTicker := time.NewTicker(10 * time.Second)
 	defer logTicker.Stop()
@@ -128,7 +128,7 @@ func (u *Updater) RunMultiKeyTxn(ctx context.Context, keys []string, duration ti
 	sem := make(chan struct{}, u.cfg.Concurrency/4)
 
 	deadline := time.After(duration)
-	value := randomValue(u.cfg.ValueSize)
+	value := makeValue(u.cfg.ValueSize, u.cfg.ValueEntropy)
 	startTime := time.Now()
 	logTicker := time.NewTicker(10 * time.Second)
 	defer logTicker.Stop()
