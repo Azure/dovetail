@@ -5,7 +5,11 @@ title: Deployment
 
 # Deployment Guide
 
-This guide covers deployment patterns for Dovetail. Dovetail acts as a stateless API layer that translates etcd requests into PostgreSQL queries.
+This guide covers **non-Kubernetes** deployment patterns for Dovetail — Docker, Docker Compose, systemd, and bare-metal load balancers. Dovetail acts as a stateless API layer that translates etcd requests into PostgreSQL queries.
+
+:::tip Running on Kubernetes?
+For Kubernetes, the [dovetail-operator](https://github.com/Azure/dovetail-operator) with [CloudNativePG](https://cloudnative-pg.io/) is the most direct supported path. See the [Kubernetes Integration](kubernetes.md) guide.
+:::
 
 ## Single Instance Deployment
 
@@ -167,13 +171,13 @@ For Kubernetes deployments, see the [Kubernetes Integration](kubernetes.md) guid
 
 ### PostgreSQL HA
 
-Dovetail depends on PostgreSQL for data durability. Use one of these solutions for database high availability.
+Dovetail depends on PostgreSQL for data durability. For most non-Kubernetes deployments, **managed PostgreSQL** ([Azure Database for PostgreSQL Flexible Server](https://learn.microsoft.com/en-us/azure/postgresql/), AWS RDS Multi-AZ, or Google Cloud SQL HA) is the simplest path to a highly-available backend. If you self-host, use one of these patterns:
 
 *   **Streaming Replication**: Use a primary with a synchronous standby.
 *   **Patroni**: Automate failover management.
 *   **Managed Services**: Use [Azure Database for PostgreSQL](https://learn.microsoft.com/en-us/azure/postgresql/), AWS RDS Multi-AZ, or Google Cloud SQL HA.
 
-For more database details, see the [PostgreSQL guide](postgresql.md).
+For backend-specific compatibility notes (CockroachDB, YugabyteDB, Citus), see [PostgreSQL > Distributed PostgreSQL Compatibility](postgresql.md#distributed-postgresql-compatibility). For more database details, see the [PostgreSQL guide](postgresql.md).
 
 ### Dovetail HA
 
@@ -195,18 +199,6 @@ Secure your deployment with TLS. Dovetail supports both server-side TLS and mutu
 
 ## Multi-Tenancy
 
-Dovetail supports multi-tenancy through PostgreSQL schema-level isolation. Each tenant uses a separate PostgreSQL schema and database user, providing strong data isolation.
+Dovetail supports multi-tenancy through PostgreSQL schema-level isolation: each tenant gets a dedicated schema, database user, and its own set of Dovetail instances pointed at the appropriate `--postgres-dsn`. Tenants can share a PostgreSQL server or use dedicated databases for stronger isolation.
 
-Each tenant:
-*   Has its own PostgreSQL schema and dedicated database user.
-*   Needs its own set of Dovetail instances, each configured with the appropriate `--postgres-dsn`.
-*   Can share the same PostgreSQL server, or use a dedicated database for additional isolation.
-
-This architecture supports several scaling strategies:
-
-*   **Schema-based sharding** — Compatible with [Citus](https://www.citusdata.com/) for automatic distribution of schemas across PostgreSQL nodes.
-*   **Multiple PostgreSQL databases** — Tenants can be spread across separate PostgreSQL databases or servers for stronger resource isolation.
-*   **CockroachDB** — Compatible with [CockroachDB](https://www.cockroachlabs.com/) as a PostgreSQL-compatible backend, providing built-in distributed storage and automatic replication.
-*   **Kubernetes operator** — The [dovetail-operator](https://github.com/Azure/dovetail-operator) automates tenant provisioning and lifecycle management on Kubernetes.
-
-For more information, see the [Namespace Management](namespace-management.md) guide.
+For the model, see [Data Isolation](/concepts/namespaces) (including [Scaling](/concepts/namespaces#scaling) for the full menu of scale-out options). For the operational how-to, see [Namespace Management](namespace-management.md).
