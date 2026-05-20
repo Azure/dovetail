@@ -1306,6 +1306,12 @@ func runServer(cmd *cobra.Command, args []string) error {
 			logger.Info("Admin dashboard enabled", "url", fmt.Sprintf("http://%s:%s/admin/", pprofAddress, pprofPort))
 		}
 
+		// Warn if pprof/admin is bound to a non-loopback address.
+		if pprofAddress != "localhost" && pprofAddress != "127.0.0.1" && pprofAddress != "::1" {
+			logger.Warn("pprof/admin server is bound to a non-loopback address; this exposes debug endpoints to the network",
+				"address", pprofAddress)
+		}
+
 		pprofServer = &http.Server{
 			Addr:    fmt.Sprintf("%s:%s", pprofAddress, pprofPort),
 			Handler: mux,
