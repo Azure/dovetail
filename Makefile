@@ -137,10 +137,31 @@ DOVETAIL_E2E_CONTAINERS := \
 	dovetail-crdb-server dovetail-crdb dovetail-crdb-init \
 	dovetail-citus-server dovetail-citus-coordinator dovetail-citus-worker-1 dovetail-citus-init
 
+# Generate ./certs (CA + server + client) used by the e2e Dovetail compose
+# stacks and the kube-apiserver / k3s-server etcd clients. Idempotent: if
+# ./certs/ca.crt already exists the target is a no-op. Builds bin/dovetail-ctl
+# first if missing.
+.PHONY: _e2e-certs
+_e2e-certs:
+	@if [ ! -f ./certs/ca.crt ]; then \
+		echo "=== Generating ./certs (CA + server + client) ==="; \
+		if [ ! -x $(DOVETAIL_CTL_BIN) ]; then $(MAKE) dovetail-ctl; fi; \
+		mkdir -p ./certs && \
+		$(DOVETAIL_CTL_BIN) tls create-ca --output-dir=./certs >/dev/null && \
+		$(DOVETAIL_CTL_BIN) tls create-server-cert --output-dir=./certs \
+			--ca-file=./certs/ca.crt --ca-key-file=./certs/ca.key \
+			--hostnames=localhost,dovetail,dovetail-server,dovetail-1,dovetail-2 \
+			--ips=127.0.0.1,::1 >/dev/null && \
+		$(DOVETAIL_CTL_BIN) tls create-client-cert --output-dir=./certs \
+			--ca-file=./certs/ca.crt --ca-key-file=./certs/ca.key \
+			--client-name=client >/dev/null && \
+		echo "  wrote ./certs/{ca,server,client}.{crt,key}"; \
+	fi
+
 # E2E: Kubernetes via kubeadm
 # Builds Dovetail, starts it with PostgreSQL, boots a kubeadm control plane,
 # verifies the cluster is operational, then tears everything down.
-e2e-kubeadm:
+e2e-kubeadm: _e2e-certs
 	@echo "=== E2E: kubeadm (backend compose: $(DOVETAIL_COMPOSE)) ==="
 	@echo "Cleaning up previous runs..."
 	@docker rm -f dovetail-k8s-init dovetail-kube-apiserver dovetail-kube-controller-manager dovetail-kube-scheduler $(DOVETAIL_E2E_CONTAINERS) 2>/dev/null || true
@@ -155,7 +176,7 @@ e2e-kubeadm:
 	docker compose -f $(DOVETAIL_COMPOSE) up -d --build --wait && \
 	echo "Waiting for Dovetail to accept connections..."; \
 	for i in $$(seq 1 15); do \
-		if curl -sf http://localhost:3379/health >/dev/null 2>&1; then break; fi; \
+		if curl -sf --http1.1 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key https://localhost:3379/health >/dev/null 2>&1; then break; fi; \
 		if [ $$((i % 5)) -eq 0 ]; then echo "  still waiting... ($$i/15)"; fi; \
 		sleep 2; \
 	done && \
@@ -218,7 +239,7 @@ e2e-kubeadm:
 # E2E: Kubernetes via k3s
 # Builds Dovetail, starts it with PostgreSQL, boots a k3s cluster,
 # verifies the cluster is operational, then tears everything down.
-e2e-k3s:
+e2e-k3s: _e2e-certs
 	@echo "=== E2E: k3s (backend compose: $(DOVETAIL_COMPOSE)) ==="
 	@echo "Cleaning up previous runs..."
 	@docker rm -f dovetail-k3s-server dovetail-k3s-agent dovetail-kubeconfig-setup $(DOVETAIL_E2E_CONTAINERS) 2>/dev/null || true
@@ -233,7 +254,7 @@ e2e-k3s:
 	docker compose -f $(DOVETAIL_COMPOSE) up -d --build --wait && \
 	echo "Waiting for Dovetail to accept connections..."; \
 	for i in $$(seq 1 15); do \
-		if curl -sf http://localhost:3379/health >/dev/null 2>&1; then break; fi; \
+		if curl -sf --http1.1 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key https://localhost:3379/health >/dev/null 2>&1; then break; fi; \
 		if [ $$((i % 5)) -eq 0 ]; then echo "  still waiting... ($$i/15)"; fi; \
 		sleep 2; \
 	done && \
@@ -334,7 +355,7 @@ e2e-k3s-citus:
 # Boots k8s on real etcd, creates test resources, takes snapshot,
 # restores into Dovetail+PostgreSQL, reboots k8s on Dovetail,
 # verifies resources survived the migration and new writes work.
-e2e-snapshot-migrate: build
+e2e-snapshot-migrate: build _e2e-certs
 	@echo "=== E2E: Snapshot Migration (etcd → Dovetail) ==="
 	@echo "Cleaning up previous runs..."
 	@docker rm -f etcd-server etcd-k8s-init etcd-kube-apiserver etcd-kube-controller-manager etcd-kube-scheduler dovetail-server dovetail-postgres 2>/dev/null || true
@@ -408,7 +429,7 @@ e2e-snapshot-migrate: build
 	docker compose -f docker-compose.dovetail.yml up -d --build --wait && \
 	echo "Waiting for Dovetail..."; \
 	for i in $$(seq 1 15); do \
-		if curl -sf http://localhost:3379/health >/dev/null 2>&1; then break; fi; \
+		if curl -sf --http1.1 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key https://localhost:3379/health >/dev/null 2>&1; then break; fi; \
 		sleep 2; \
 	done && \
 	echo "=== Phase 7: Restore snapshot into Dovetail ===" && \
@@ -419,7 +440,7 @@ e2e-snapshot-migrate: build
 	docker compose -f docker-compose.dovetail.yml restart dovetail && \
 	sleep 5 && \
 	for i in $$(seq 1 15); do \
-		if curl -sf http://localhost:3379/health >/dev/null 2>&1; then break; fi; \
+		if curl -sf --http1.1 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key https://localhost:3379/health >/dev/null 2>&1; then break; fi; \
 		sleep 2; \
 	done && \
 	echo "=== Phase 8: Start Kubernetes on Dovetail ===" && \

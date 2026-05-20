@@ -21,7 +21,10 @@ services:
       - --write-kubeconfig-mode=644
       - --bind-address=0.0.0.0
       - --https-listen-port=6443
-      - --datastore-endpoint=http://dovetail-server:3379
+      - --datastore-endpoint=https://dovetail-server:3379
+      - --datastore-cafile=/etc/dovetail/certs/ca.crt
+      - --datastore-certfile=/etc/dovetail/certs/client.crt
+      - --datastore-keyfile=/etc/dovetail/certs/client.key
       - --cluster-cidr=10.244.0.0/16
       - --service-cidr=10.96.0.0/12
       - --cluster-dns=10.96.0.10
@@ -40,6 +43,7 @@ services:
     volumes:
       - k3s-server:/var/lib/rancher/k3s
       - ./kubeconfig:/output
+      - ./certs:/etc/dovetail/certs:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
     privileged: true
     restart: unless-stopped
