@@ -561,6 +561,10 @@ func (s *Server) Open(ctx context.Context) error {
 	}
 	logger.InfoContext(ctx, "Server opened", "section", "tls_config", "duration", time.Since(tlsStart))
 
+	if !s.opts.ClientCertAuth {
+		logger.WarnContext(ctx, "client-cert-auth is not enabled; KV API accepts unauthenticated connections — enable --client-cert-auth for production deployments")
+	}
+
 	// Initialize the intra-cluster cert issuer when client-cert auth is enabled
 	// and a CA key has been provided. This issues short-lived peer certs used
 	// by the RevisionService listener and the remote revision client so that
