@@ -611,8 +611,6 @@ func (s *Server) Open(ctx context.Context) error {
 	// Create gRPC server with error logging interceptors and keepalive options
 	grpcOpts := []grpc.ServerOption{
 		grpc.StatsHandler(s.grpcConnStats),
-		grpc.UnaryInterceptor(s.errorLoggingUnaryInterceptor),
-		grpc.StreamInterceptor(s.errorLoggingStreamInterceptor),
 		grpc.InitialWindowSize(s.opts.GRPCInitialWindowSize),
 		grpc.InitialConnWindowSize(s.opts.GRPCInitialConnWindowSize),
 		grpc.NumStreamWorkers(grpcStreamWorkerCount(s.opts.GRPCStreamWorkers)),
@@ -627,6 +625,19 @@ func (s *Server) Open(ctx context.Context) error {
 			PermitWithoutStream: true, // Allow pings even when no active streams
 		}),
 	}
+
+	// Build interceptor chains. When client-cert-auth is enabled, prepend
+	// a defense-in-depth interceptor that rejects unauthenticated peers.
+	unaryInterceptors := []grpc.UnaryServerInterceptor{s.errorLoggingUnaryInterceptor}
+	streamInterceptors := []grpc.StreamServerInterceptor{s.errorLoggingStreamInterceptor}
+	if s.opts.ClientCertAuth {
+		unaryInterceptors = append([]grpc.UnaryServerInterceptor{peerCertUnaryInterceptor}, unaryInterceptors...)
+		streamInterceptors = append([]grpc.StreamServerInterceptor{peerCertStreamInterceptor}, streamInterceptors...)
+	}
+	grpcOpts = append(grpcOpts,
+		grpc.ChainUnaryInterceptor(unaryInterceptors...),
+		grpc.ChainStreamInterceptor(streamInterceptors...),
+	)
 	if s.opts.GRPCMaxConcurrentStreams > 0 {
 		grpcOpts = append(grpcOpts, grpc.MaxConcurrentStreams(s.opts.GRPCMaxConcurrentStreams))
 	}
