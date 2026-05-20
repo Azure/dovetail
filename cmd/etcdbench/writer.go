@@ -46,11 +46,8 @@ func (w *Writer) CreateKeys(ctx context.Context, count int, keyPrefix string) []
 	sem := make(chan struct{}, w.cfg.Concurrency)
 	value := makeValue(w.cfg.ValueSize, w.cfg.ValueEntropy)
 
-	progressInterval := count / 10
-	if progressInterval < 1000 {
-		progressInterval = 1000
-	}
 	startTime := time.Now()
+	lastReport := startTime
 
 	for i := 0; i < count; i++ {
 		if ctx.Err() != nil {
@@ -62,10 +59,12 @@ func (w *Writer) CreateKeys(ctx context.Context, count int, keyPrefix string) []
 			}
 		}
 
-		if i > 0 && i%progressInterval == 0 {
+		if i > 0 && time.Since(lastReport) >= 5*time.Second {
+			lastReport = time.Now()
 			elapsed := time.Since(startTime)
-			rate := float64(i) / elapsed.Seconds()
-			fmt.Printf("    [writer] %s: %d/%d keys created (%.0f keys/s)\n", keyPrefix, i, count, rate)
+			r := float64(i) / elapsed.Seconds()
+			eta := time.Duration(float64(count-i)/r) * time.Second
+			fmt.Printf("    [writer] %s: %d/%d keys (%.0f keys/s, ETA %s)\n", keyPrefix, i, count, r, eta.Round(time.Second))
 		}
 
 		sem <- struct{}{}
@@ -125,17 +124,16 @@ func (w *Writer) DeleteKeys(ctx context.Context, keys []string) {
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, w.cfg.Concurrency)
 
-	progressInterval := len(keys) / 10
-	if progressInterval < 1000 {
-		progressInterval = 1000
-	}
 	startTime := time.Now()
+	lastReport := startTime
 
 	for i, key := range keys {
-		if i > 0 && i%progressInterval == 0 {
+		if i > 0 && time.Since(lastReport) >= 5*time.Second {
+			lastReport = time.Now()
 			elapsed := time.Since(startTime)
-			rate := float64(i) / elapsed.Seconds()
-			fmt.Printf("    [delete] %d/%d keys deleted (%.0f keys/s)\n", i, len(keys), rate)
+			r := float64(i) / elapsed.Seconds()
+			eta := time.Duration(float64(len(keys)-i)/r) * time.Second
+			fmt.Printf("    [delete] %d/%d keys (%.0f keys/s, ETA %s)\n", i, len(keys), r, eta.Round(time.Second))
 		}
 		if ctx.Err() != nil {
 			break
