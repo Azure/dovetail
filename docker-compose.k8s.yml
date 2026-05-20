@@ -47,7 +47,10 @@ services:
         etcd:
           external:
             endpoints:
-            - http://dovetail-server:3379
+            - https://dovetail-server:3379
+            caFile: /etc/dovetail/certs/ca.crt
+            certFile: /etc/dovetail/certs/client.crt
+            keyFile: /etc/dovetail/certs/client.key
         controllerManager:
           extraArgs:
           - name: bind-address
@@ -164,7 +167,10 @@ services:
       - --client-ca-file=/etc/kubernetes/pki/ca.crt
       - --enable-admission-plugins=NodeRestriction
       - --enable-bootstrap-token-auth=true
-      - --etcd-servers=http://dovetail-server:3379
+      - --etcd-servers=https://dovetail-server:3379
+      - --etcd-cafile=/etc/dovetail/certs/ca.crt
+      - --etcd-certfile=/etc/dovetail/certs/client.crt
+      - --etcd-keyfile=/etc/dovetail/certs/client.key
       - --etcd-prefix=/registry
       - --etcd-compaction-interval=300s
       - --etcd-count-metric-poll-period=60s
@@ -198,6 +204,7 @@ services:
     volumes:
       - k8s-certs:/etc/kubernetes/pki
       - k8s-config:/etc/kubernetes
+      - ./certs:/etc/dovetail/certs:ro
     restart: unless-stopped
     networks:
       - k8s-control-plane
