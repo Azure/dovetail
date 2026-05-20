@@ -195,7 +195,6 @@ show_configuration() {
     echo "  VM Size:           $VM_SIZE"
     echo "  PostgreSQL SKU:    $POSTGRES_SKU"
     echo "  SSH Key Path:      $SSH_KEY_PATH"
-    echo "  Namespace:         $NAMESPACE"
     echo ""
     echo -e "${YELLOW}Resources to be Created:${NC}"
     echo "  PostgreSQL Server: $PG_SERVER"
