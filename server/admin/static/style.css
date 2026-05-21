@@ -673,3 +673,22 @@ html, body {
   color: var(--text-secondary);
   line-height: 1.4;
 }
+
+.pg-feat-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.pg-feat {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-family: var(--font-mono, monospace);
+  border: 1px solid transparent;
+}
+
+.pg-feat.on  { background: rgba(76, 175, 80, 0.15); color: #2e7d32; border-color: rgba(76, 175, 80, 0.4); }
+.pg-feat.off { background: rgba(158, 158, 158, 0.12); color: #757575; border-color: rgba(158, 158, 158, 0.3); }

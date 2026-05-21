@@ -1981,8 +1981,43 @@
 
   function renderPGFeatures(features) {
     var f = unwrap(features) || {};
-    var version = f.server_version || (f.server_version_num ? String(f.server_version_num) : '—');
-    setText('pg-server-badge', String(version));
+    // Prefer the parsed major.minor from server_version_string (e.g.
+    // "PostgreSQL 15.15 ..."); fall back to the numeric server_version_num.
+    var version = '—';
+    if (typeof f.server_version_string === 'string' && f.server_version_string) {
+      var m = f.server_version_string.match(/PostgreSQL\s+([0-9.]+)/i);
+      version = m ? ('PostgreSQL ' + m[1]) : f.server_version_string.split(/\s+on\s+/i)[0];
+    } else if (f.server_version) {
+      version = f.server_version;
+    } else if (f.server_version_num) {
+      version = String(f.server_version_num);
+    }
+    setText('pg-server-badge', version);
+
+    var subtitle = document.getElementById('pg-server-subtitle');
+    if (subtitle) {
+      var feats = [
+        { key: 'has_pg_stat_statements', label: 'pg_stat_statements' },
+        { key: 'has_pg_stat_io',         label: 'pg_stat_io' },
+        { key: 'has_pg_stat_checkpointer', label: 'pg_stat_checkpointer' },
+        { key: 'has_pgstattuple',        label: 'pgstattuple' },
+        { key: 'has_system_stats',       label: 'system_stats' },
+        { key: 'has_read_all_stats',     label: 'pg_read_all_stats' },
+      ];
+      var parts = [];
+      for (var i = 0; i < feats.length; i++) {
+        var present = !!f[feats[i].key];
+        parts.push(
+          '<span class="pg-feat ' + (present ? 'on' : 'off') + '" title="' +
+          (present ? 'detected' : 'not detected') + '">' +
+          (present ? '✓ ' : '✕ ') + escapeHTML(feats[i].label) + '</span>'
+        );
+      }
+      subtitle.innerHTML =
+        '<div>Flavor: <b>' + escapeHTML(f.flavor || 'unknown') + '</b></div>' +
+        '<div class="pg-feat-row">' + parts.join(' ') + '</div>';
+    }
+
     var banner = document.getElementById('pg-flavor-banner');
     if (!banner) return;
     var flavor = f.flavor || 'unknown';
