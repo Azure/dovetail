@@ -1,0 +1,211 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"sync"
+	"time"
+
+	"github.com/Azure/dovetail/backend/postgres"
+	"github.com/Azure/dovetail/pkg/adminstore"
+	"github.com/Azure/dovetail/pkg/logger"
+)
+
+// Tier intervals for the PG health collector. Fast = lightweight cluster
+// activity views (pg_stat_database, pg_stat_activity, pg_locks). Slow =
+// heavier catalogs (pg_class size scans, pg_stat_statements top-N).
+const (
+	pgHealthFastInterval = 5 * time.Second
+	pgHealthSlowInterval = 30 * time.Second
+)
+
+// Admin store category names for PG health snapshots. The handler exposes
+// these directly so any new category is automatically queryable via the
+// generic /admin/api/metrics endpoint.
+const (
+	categoryPGOverview        = "pg_overview"
+	categoryPGLocks           = "pg_locks"
+	categoryPGSizes           = "pg_sizes"
+	categoryPGVacuum          = "pg_vacuum"
+	categoryPGIndexes         = "pg_indexes"
+	categoryPGSlowQueries     = "pg_slow_queries"
+	categoryPGBGWriterWAL     = "pg_bgwriter_wal"
+	categoryPGReplication     = "pg_replication"
+	categoryPGRecommendations = "pg_recommendations"
+	categoryPGFeatures        = "pg_features"
+)
+
+// PGHealthCollector runs a background goroutine that periodically polls the
+// PostgreSQL backend for cluster-health snapshots (overview, sizes, vacuum,
+// slow queries, etc.) and writes them to the adminstore for the dashboard's
+// Database tab. It mirrors the AdminCollector structure: two tickers, one
+// done channel, shutdown via Stop().
+type PGHealthCollector struct {
+	store   *adminstore.Store
+	backend *postgres.Backend
+
+	// recommender holds the rule-engine state (sustain-window counters).
+	// Nil-safe: zero value means "no recommendations have been produced yet".
+	recommender *pgRecommender
+
+	wg   sync.WaitGroup
+	done chan struct{}
+}
+
+// NewPGHealthCollector constructs a collector. The backend argument may be nil
+// (non-postgres backends), in which case Start is a no-op.
+func NewPGHealthCollector(store *adminstore.Store, backend *postgres.Backend) *PGHealthCollector {
+	return &PGHealthCollector{
+		store:       store,
+		backend:     backend,
+		recommender: newPGRecommender(),
+		done:        make(chan struct{}),
+	}
+}
+
+// Start begins the background polling goroutine. Safe to call only once.
+func (c *PGHealthCollector) Start(ctx context.Context) {
+	if c.backend == nil || c.store == nil {
+		return
+	}
+	c.wg.Add(1)
+	go c.loop(ctx)
+}
+
+// Stop signals the polling goroutine to stop and waits for it to drain.
+func (c *PGHealthCollector) Stop() {
+	if c.backend == nil || c.store == nil {
+		return
+	}
+	close(c.done)
+	c.wg.Wait()
+}
+
+func (c *PGHealthCollector) loop(ctx context.Context) {
+	defer c.wg.Done()
+
+	// Persist detected features once on startup so the UI can render a flavor
+	// banner immediately on first load without waiting for a slow tick.
+	c.writeFeatures(ctx)
+
+	// Prime both tiers so the first dashboard load has data without waiting
+	// for the first ticker fire.
+	c.collectFast(ctx)
+	c.collectSlow(ctx)
+
+	fast := time.NewTicker(pgHealthFastInterval)
+	defer fast.Stop()
+	slow := time.NewTicker(pgHealthSlowInterval)
+	defer slow.Stop()
+
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-ctx.Done():
+			return
+		case <-fast.C:
+			c.collectFast(ctx)
+		case <-slow.C:
+			c.collectSlow(ctx)
+		}
+	}
+}
+
+func (c *PGHealthCollector) writeFeatures(ctx context.Context) {
+	feats := c.backend.Features(ctx)
+	c.writeJSON(categoryPGFeatures, feats)
+}
+
+func (c *PGHealthCollector) collectFast(ctx context.Context) {
+	overview := c.backend.CollectOverview(ctx)
+	locks := c.backend.CollectLocks(ctx)
+	c.writeJSON(categoryPGOverview, withTimestamp(overview))
+	c.writeJSON(categoryPGLocks, withTimestamp(locks))
+
+	// Recommendations are recomputed on every fast tick so pool-saturation
+	// or lock-contention spikes show up promptly. The slow snapshots fall
+	// through from their last evaluation.
+	c.recompute(ctx, &overview, &locks, nil, nil, nil, nil, nil, nil)
+}
+
+func (c *PGHealthCollector) collectSlow(ctx context.Context) {
+	feats := c.backend.Features(ctx)
+	sizes := c.backend.CollectSizes(ctx)
+	vacuum := c.backend.CollectVacuum(ctx)
+	indexes := c.backend.CollectIndexes(ctx, feats)
+	slowQ := c.backend.CollectSlowQueries(ctx, feats)
+	bgw := c.backend.CollectBGWriterWAL(ctx, feats)
+	repl := c.backend.CollectReplication(ctx)
+
+	c.writeJSON(categoryPGSizes, withTimestamp(sizes))
+	c.writeJSON(categoryPGVacuum, withTimestamp(vacuum))
+	c.writeJSON(categoryPGIndexes, withTimestamp(indexes))
+	c.writeJSON(categoryPGSlowQueries, withTimestamp(slowQ))
+	c.writeJSON(categoryPGBGWriterWAL, withTimestamp(bgw))
+	c.writeJSON(categoryPGReplication, withTimestamp(repl))
+
+	c.recompute(ctx, nil, nil, &sizes, &vacuum, &indexes, &slowQ, &bgw, &repl)
+}
+
+// recompute snapshots the latest set of inputs known to the recommender and
+// writes the resulting Advisory slice to the admin store. Pointer arguments
+// allow either tier to provide only the slices it just refreshed; the
+// recommender retains the most-recent of each kind.
+func (c *PGHealthCollector) recompute(
+	ctx context.Context,
+	overview *postgres.PGOverview,
+	locks *postgres.PGLocks,
+	sizes *postgres.PGSizes,
+	vacuum *postgres.PGVacuum,
+	indexes *postgres.PGIndexes,
+	slowQ *postgres.PGSlowQueries,
+	bgw *postgres.PGBGWriterWAL,
+	repl *postgres.PGReplication,
+) {
+	feats := c.backend.Features(ctx)
+	advisories := c.recommender.Evaluate(feats, overview, locks, sizes, vacuum, indexes, slowQ, bgw, repl)
+	c.writeJSON(categoryPGRecommendations, recommendationsPayload{
+		Timestamp:  time.Now(),
+		Suppressed: !feats.IsVanilla(),
+		Flavor:     string(feats.Flavor),
+		Advisories: advisories,
+	})
+}
+
+func (c *PGHealthCollector) writeJSON(category string, payload any) {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		logger.Debug("pg_health collector: marshal failed", "category", category, "error", err)
+		return
+	}
+	if err := c.store.WriteSnapshot(category, b); err != nil {
+		logger.Debug("pg_health collector: write failed", "category", category, "error", err)
+	}
+}
+
+// recommendationsPayload is the JSON envelope written to the
+// pg_recommendations category. Suppressed=true means the recommender was
+// skipped entirely (non-vanilla flavor) and the UI should show a banner
+// instead of an empty state.
+type recommendationsPayload struct {
+	Timestamp  time.Time  `json:"ts"`
+	Suppressed bool       `json:"suppressed"`
+	Flavor     string     `json:"flavor"`
+	Advisories []Advisory `json:"advisories"`
+}
+
+// withTimestamp wraps any snapshot value with a server-side timestamp so the
+// UI can render "last updated N seconds ago" hints uniformly. We re-marshal
+// into a thin envelope rather than mutating the typed structs.
+type timestamped struct {
+	Timestamp time.Time `json:"ts"`
+	Snapshot  any       `json:"snapshot"`
+}
+
+func withTimestamp(snapshot any) timestamped {
+	return timestamped{Timestamp: time.Now(), Snapshot: snapshot}
+}

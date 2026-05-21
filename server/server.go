@@ -265,6 +265,10 @@ type Server struct {
 	// Nil when the admin UI is disabled.
 	adminCollector *AdminCollector
 
+	// pgHealthCollector gathers PostgreSQL cluster-health snapshots.
+	// Nil when the admin UI is disabled or the backend is not postgres.
+	pgHealthCollector *PGHealthCollector
+
 	// grpcConnStats tracks active gRPC connections via stats.Handler.
 	grpcConnStats *grpcConnStats
 
@@ -698,9 +702,12 @@ func (s *Server) Open(ctx context.Context) error {
 			s.adminStore = store
 			s.adminCollector = NewAdminCollector(store, s, s.metricsRecorder)
 			s.adminCollector.Start(ctx)
-			// Wire admin store to store for PG maintenance metrics
+			// Start PG health collector when the backend is postgres.
 			if concreteStore, ok := s.store.(*Store); ok {
-				concreteStore.adminStore = store
+				if pgBackend, ok := concreteStore.backend.(*postgres.Backend); ok {
+					s.pgHealthCollector = NewPGHealthCollector(store, pgBackend)
+					s.pgHealthCollector.Start(ctx)
+				}
 			}
 			logger.InfoContext(ctx, "Server opened", "section", "admin_metrics", "duration", time.Since(adminStart))
 		}
@@ -995,6 +1002,9 @@ func (s *Server) Close() error {
 	// Stop admin collector and close admin store after all goroutines are done
 	if s.adminCollector != nil {
 		s.adminCollector.Stop()
+	}
+	if s.pgHealthCollector != nil {
+		s.pgHealthCollector.Stop()
 	}
 	if s.adminStore != nil {
 		if err := s.adminStore.Close(); err != nil {

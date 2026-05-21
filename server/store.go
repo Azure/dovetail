@@ -14,7 +14,6 @@ import (
 
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/backend/postgres"
-	"github.com/Azure/dovetail/pkg/adminstore"
 	"github.com/Azure/dovetail/pkg/bitcache"
 	"github.com/Azure/dovetail/pkg/logger"
 
@@ -207,7 +206,6 @@ type Store struct {
 	// PostgreSQL maintenance worker (leader-only, optional)
 	pgMaintenance       *PGMaintenanceWorker
 	pgMaintenanceConfig PGMaintenanceConfig
-	adminStore          *adminstore.Store // set by Server after Open
 }
 
 // NewStore creates a new Store with a provided index implementation.
@@ -1005,7 +1003,7 @@ func (s *Store) startCompactionWorker() {
 
 	// Start PG maintenance worker if configured (leader-only)
 	if s.pgMaintenanceConfig.Enabled && s.pool != nil {
-		s.pgMaintenance = NewPGMaintenanceWorker(s.pool, s.pgMaintenanceConfig, s.adminStore)
+		s.pgMaintenance = NewPGMaintenanceWorker(s.pool, s.pgMaintenanceConfig)
 		s.pgMaintenance.Start(s.compactionCtx)
 	}
 

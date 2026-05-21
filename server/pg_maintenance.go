@@ -5,7 +5,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -13,14 +12,10 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/Azure/dovetail/pkg/adminstore"
 	"github.com/Azure/dovetail/pkg/logger"
 )
 
 const (
-	// categoryDatabase is the admin store category for PG maintenance metrics.
-	categoryDatabase = "database"
-
 	// Default maintenance configuration values.
 	defaultMaintenanceInterval     = 5 * time.Minute
 	defaultVacuumCooldown          = 30 * time.Minute
@@ -164,9 +159,8 @@ type CooldownEntry struct {
 // PGMaintenanceWorker runs periodic PostgreSQL maintenance tasks (VACUUM, ANALYZE, REINDEX).
 // It only runs on the leader instance to avoid duplicate maintenance across a cluster.
 type PGMaintenanceWorker struct {
-	pool       *pgxpool.Pool
-	config     PGMaintenanceConfig
-	adminStore *adminstore.Store
+	pool   *pgxpool.Pool
+	config PGMaintenanceConfig
 
 	mu            sync.RWMutex
 	lastActions   map[string]time.Time // "vacuum:table" or "analyze:table" or "reindex:index" → last action time
@@ -185,11 +179,10 @@ type PGMaintenanceWorker struct {
 }
 
 // NewPGMaintenanceWorker creates a new maintenance worker.
-func NewPGMaintenanceWorker(pool *pgxpool.Pool, config PGMaintenanceConfig, adminStore *adminstore.Store) *PGMaintenanceWorker {
+func NewPGMaintenanceWorker(pool *pgxpool.Pool, config PGMaintenanceConfig) *PGMaintenanceWorker {
 	return &PGMaintenanceWorker{
 		pool:          pool,
 		config:        config,
-		adminStore:    adminStore,
 		lastActions:   make(map[string]time.Time),
 		bloatReadings: make(map[string]int),
 		done:          make(chan struct{}),
@@ -310,8 +303,8 @@ func (w *PGMaintenanceWorker) runCycle(ctx context.Context) {
 		return
 	}
 
-	// Write table stats to admin store
-	w.writeTableMetrics(tables)
+	// Table-level metrics are written by PGHealthCollector (pg_vacuum
+	// category), not by the maintenance worker.
 
 	// Phase 1: VACUUM tables with high dead tuples
 	for _, t := range tables {
@@ -344,7 +337,6 @@ func (w *PGMaintenanceWorker) runCycle(ctx context.Context) {
 	if err != nil {
 		logger.WarnContext(ctx, "Failed to collect index stats for maintenance", "error", err)
 	} else {
-		w.writeIndexMetrics(indexes)
 		for _, idx := range indexes {
 			if budgetUsed >= w.config.TimeBudget {
 				break
@@ -708,40 +700,4 @@ func parseHHMM(s string) (int, bool) {
 		return 0, false
 	}
 	return h*60 + m, true
-}
-
-// writeTableMetrics writes collected table stats to the admin store.
-func (w *PGMaintenanceWorker) writeTableMetrics(tables []TableStats) {
-	if w.adminStore == nil {
-		return
-	}
-	data := struct {
-		Tables []TableStats      `json:"tables"`
-		Status MaintenanceStatus `json:"status"`
-	}{
-		Tables: tables,
-		Status: w.Status(),
-	}
-	b, err := json.Marshal(data)
-	if err != nil {
-		return
-	}
-	w.adminStore.WriteSnapshot(categoryDatabase, b)
-}
-
-// writeIndexMetrics writes collected index stats to the admin store.
-func (w *PGMaintenanceWorker) writeIndexMetrics(indexes []IndexStats) {
-	if w.adminStore == nil {
-		return
-	}
-	data := struct {
-		Indexes []IndexStats `json:"indexes"`
-	}{
-		Indexes: indexes,
-	}
-	b, err := json.Marshal(data)
-	if err != nil {
-		return
-	}
-	w.adminStore.WriteSnapshot(categoryDatabase+":indexes", b)
 }
