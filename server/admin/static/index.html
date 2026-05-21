@@ -350,6 +350,64 @@
         </table>
       </div>
 
+      <!-- Host metrics unavailable banner -->
+      <div id="pg-host-banner" class="pg-banner hidden">
+        Host metrics unavailable. Install the
+        <a href="https://github.com/EnterpriseDB/system_stats" target="_blank" rel="noopener">system_stats</a>
+        extension on the Postgres host to enable CPU, memory, disk, and network metrics.
+      </div>
+
+      <!-- Host Resources -->
+      <div class="card hidden" id="pg-host-card">
+        <div class="card-header">
+          <span class="card-title">Host Resources</span>
+          <span class="card-badge" id="pg-host-load">load —</span>
+        </div>
+        <div class="card-subtitle">CPU, memory, and load average reported by the Postgres host (system_stats).</div>
+        <table class="rev-table">
+          <tbody>
+            <tr>
+              <td class="rev-label">CPU usr</td><td class="rev-value primary" id="pg-host-cpu-usr">—</td>
+              <td class="rev-label">CPU sys</td><td class="rev-value" id="pg-host-cpu-sys">—</td>
+              <td class="rev-label">CPU iowait</td><td class="rev-value warning" id="pg-host-cpu-iowait">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">Memory</td><td class="rev-value" id="pg-host-mem-used">—</td>
+              <td class="rev-label">Cached</td><td class="rev-value" id="pg-host-mem-cached">—</td>
+              <td class="rev-label">Swap used</td><td class="rev-value warning" id="pg-host-swap">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">Load 1m</td><td class="rev-value" id="pg-host-load1">—</td>
+              <td class="rev-label">Load 5m</td><td class="rev-value" id="pg-host-load5">—</td>
+              <td class="rev-label">Load 15m</td><td class="rev-value" id="pg-host-load15">—</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Host I/O -->
+      <div class="card hidden" id="pg-host-io-card">
+        <div class="card-header">
+          <span class="card-title">Host I/O</span>
+          <span class="card-badge" id="pg-host-io-badge">—</span>
+        </div>
+        <div class="card-subtitle">Aggregate non-removable block-device and non-loopback network throughput from the Postgres host.</div>
+        <table class="rev-table">
+          <tbody>
+            <tr>
+              <td class="rev-label">Disk Read</td><td class="rev-value primary" id="pg-host-disk-r">—</td>
+              <td class="rev-label">Disk Write</td><td class="rev-value warning" id="pg-host-disk-w">—</td>
+              <td class="rev-label">IOPS (r/w)</td><td class="rev-value" id="pg-host-iops">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">Net RX</td><td class="rev-value primary" id="pg-host-net-rx">—</td>
+              <td class="rev-label">Net TX</td><td class="rev-value" id="pg-host-net-tx">—</td>
+              <td class="rev-label">&nbsp;</td><td class="rev-value">&nbsp;</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
       <!-- Connections & Activity -->
       <div class="card" id="pg-overview-card">
         <div class="card-header">
@@ -381,6 +439,38 @@
         </div>
         <div class="card-subtitle">Target ≥ 99%. Sustained values below 95% typically indicate the working set does not fit in shared_buffers.</div>
         <div class="chart-container" id="pg-cache-chart"></div>
+      </div>
+
+      <!-- DB I/O -->
+      <div class="card" id="pg-io-card">
+        <div class="card-header">
+          <span class="card-title">Database I/O</span>
+          <span class="card-badge" id="pg-io-badge">—</span>
+        </div>
+        <div class="card-subtitle">Cluster-wide cumulative I/O from pg_stat_database + pg_stat_wal (and pg_stat_io on PG16+).</div>
+        <table class="rev-table">
+          <tbody>
+            <tr>
+              <td class="rev-label">Blocks hit</td><td class="rev-value success" id="pg-io-hit">—</td>
+              <td class="rev-label">Blocks read</td><td class="rev-value warning" id="pg-io-read">—</td>
+              <td class="rev-label">Temp bytes</td><td class="rev-value" id="pg-io-temp">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">Commits</td><td class="rev-value success" id="pg-io-commit">—</td>
+              <td class="rev-label">Rollbacks</td><td class="rev-value warning" id="pg-io-rollback">—</td>
+              <td class="rev-label">Deadlocks</td><td class="rev-value warning" id="pg-io-deadlocks">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">WAL bytes</td><td class="rev-value primary" id="pg-io-wal">—</td>
+              <td class="rev-label">WAL buffers full</td><td class="rev-value" id="pg-io-wal-buf">—</td>
+              <td class="rev-label">WAL write/sync ms</td><td class="rev-value" id="pg-io-wal-ms">—</td>
+            </tr>
+          </tbody>
+        </table>
+        <table class="data-table hidden" id="pg-io-backend-table">
+          <thead><tr><th>Backend type</th><th>Reads</th><th>Writes</th><th>Extends</th><th>Hits</th><th>Read bytes</th><th>Write bytes</th></tr></thead>
+          <tbody></tbody>
+        </table>
       </div>
 
       <!-- Vacuum & Bloat -->

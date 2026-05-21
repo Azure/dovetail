@@ -2165,6 +2165,110 @@
     tbody.innerHTML = rows;
   }
 
+  function renderPGHost(host) {
+    var h = unwrap(host);
+    var banner = document.getElementById('pg-host-banner');
+    var card = document.getElementById('pg-host-card');
+    var ioCard = document.getElementById('pg-host-io-card');
+    if (!card || !ioCard || !banner) return;
+    if (!h || h.available !== true) {
+      card.classList.add('hidden');
+      ioCard.classList.add('hidden');
+      if (h && h.hint) {
+        banner.textContent = h.hint;
+      }
+      // Only show the banner when the backend explicitly reported unavailability
+      // (h.available === false). Treat a missing snapshot as "no data yet" rather
+      // than "extension missing".
+      if (h && h.available === false) {
+        banner.classList.remove('hidden');
+      } else {
+        banner.classList.add('hidden');
+      }
+      return;
+    }
+    banner.classList.add('hidden');
+    card.classList.remove('hidden');
+    ioCard.classList.remove('hidden');
+
+    var cpu = h.cpu || {};
+    var mem = h.memory || {};
+    var disk = h.disk || {};
+    var net = h.network || {};
+    var load1 = h.load_avg_1 || 0;
+
+    setText('pg-host-load', 'load ' + load1.toFixed(2));
+    setText('pg-host-cpu-usr', fmtPct(cpu.usr_pct || 0));
+    setText('pg-host-cpu-sys', fmtPct(cpu.sys_pct || 0));
+    setText('pg-host-cpu-iowait', fmtPct(cpu.iowait_pct || 0));
+
+    var used = mem.used_bytes || 0;
+    var total = mem.total_bytes || 0;
+    var memText = fmtBytes(used) + ' / ' + fmtBytes(total);
+    if (total > 0) memText += ' (' + fmtPct((used / total) * 100) + ')';
+    setText('pg-host-mem-used', memText);
+    setText('pg-host-mem-cached', fmtBytes(mem.cached_bytes || 0));
+    var swapUsed = mem.swap_used_bytes || 0;
+    var swapTotal = mem.swap_total_bytes || 0;
+    setText('pg-host-swap', fmtBytes(swapUsed) + ' / ' + fmtBytes(swapTotal));
+
+    setText('pg-host-load1', (h.load_avg_1 || 0).toFixed(2));
+    setText('pg-host-load5', (h.load_avg_5 || 0).toFixed(2));
+    setText('pg-host-load15', (h.load_avg_15 || 0).toFixed(2));
+
+    setText('pg-host-io-badge',
+      fmtBytes(disk.read_bytes_per_sec || 0) + '/s read');
+    setText('pg-host-disk-r', fmtBytes(disk.read_bytes_per_sec || 0) + '/s');
+    setText('pg-host-disk-w', fmtBytes(disk.write_bytes_per_sec || 0) + '/s');
+    var rIops = disk.read_iops || 0;
+    var wIops = disk.write_iops || 0;
+    setText('pg-host-iops', rIops.toFixed(0) + ' / ' + wIops.toFixed(0));
+    setText('pg-host-net-rx', fmtBytes(net.rx_bytes_per_sec || 0) + '/s');
+    setText('pg-host-net-tx', fmtBytes(net.tx_bytes_per_sec || 0) + '/s');
+  }
+
+  function renderPGIO(io) {
+    var s = unwrap(io);
+    if (!s) return;
+    var commits = s.xact_commit || 0;
+    var rollbacks = s.xact_rollback || 0;
+    setText('pg-io-badge', fmtNum(commits) + ' commits');
+    setText('pg-io-hit', fmtNum(s.database_hit || 0));
+    setText('pg-io-read', fmtNum(s.database_read || 0));
+    setText('pg-io-temp', fmtBytes(s.temp_bytes || 0));
+    setText('pg-io-commit', fmtNum(commits));
+    setText('pg-io-rollback', fmtNum(rollbacks));
+    setText('pg-io-deadlocks', fmtNum(s.deadlocks || 0));
+    setText('pg-io-wal', fmtBytes(s.wal_bytes || 0));
+    setText('pg-io-wal-buf', fmtNum(s.wal_buffers_full || 0));
+    var writeMs = s.wal_write_time_ms || 0;
+    var syncMs = s.wal_sync_time_ms || 0;
+    setText('pg-io-wal-ms', writeMs.toFixed(1) + ' / ' + syncMs.toFixed(1));
+
+    var byBackend = s.by_backend || [];
+    var tbl = document.getElementById('pg-io-backend-table');
+    if (!tbl) return;
+    if (!byBackend.length) {
+      tbl.classList.add('hidden');
+      return;
+    }
+    tbl.classList.remove('hidden');
+    var rows = '';
+    for (var i = 0; i < byBackend.length; i++) {
+      var b = byBackend[i];
+      rows += '<tr>' +
+        '<td>' + escapeHTML(b.backend_type || '—') + '</td>' +
+        '<td>' + fmtNum(b.reads || 0) + '</td>' +
+        '<td>' + fmtNum(b.writes || 0) + '</td>' +
+        '<td>' + fmtNum(b.extends || 0) + '</td>' +
+        '<td>' + fmtNum(b.hits || 0) + '</td>' +
+        '<td>' + fmtBytes(b.read_bytes || 0) + '</td>' +
+        '<td>' + fmtBytes(b.write_bytes || 0) + '</td>' +
+        '</tr>';
+    }
+    tbl.querySelector('tbody').innerHTML = rows;
+  }
+
   function fetchPGHealth() {
     fetch('api/pg/health')
       .then(function (resp) {
@@ -2176,6 +2280,8 @@
         renderPGOverview(data.pg_overview);
         renderPGLocks(data.pg_locks);
         renderPGSizes(data.pg_sizes);
+        renderPGHost(data.pg_host);
+        renderPGIO(data.pg_io);
         renderPGVacuum(data.pg_vacuum);
         renderPGSlowQueries(data.pg_slow_queries);
         renderPGBGWriter(data.pg_bgwriter_wal);
