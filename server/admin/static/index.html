@@ -498,6 +498,15 @@
           <thead><tr><th>Query</th><th>Calls</th><th>Mean (ms)</th><th>Total (ms)</th><th>Rows</th><th>Buf Hit %</th></tr></thead>
           <tbody></tbody>
         </table>
+        <div class="card-header" style="margin-top:1rem;">
+          <span class="card-title">Most Frequent Statements</span>
+          <span class="card-badge" id="pg-topcalls-count">—</span>
+        </div>
+        <div class="card-subtitle">Top 10 by call count — shows the dominant workload patterns.</div>
+        <table class="data-table hidden" id="pg-topcalls-table">
+          <thead><tr><th>Query</th><th>Calls</th><th>Mean (ms)</th><th>Total (ms)</th><th>Rows</th><th>Buf Hit %</th></tr></thead>
+          <tbody></tbody>
+        </table>
       </div>
 
       <!-- BGWriter / Checkpoints / WAL -->

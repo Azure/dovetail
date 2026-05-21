@@ -2156,6 +2156,32 @@
         '</tr>';
     }
     tbody.innerHTML = rows || '<tr><td colspan="6" class="muted">No queries recorded yet.</td></tr>';
+
+    // Most frequent statements
+    var tcTable = document.getElementById('pg-topcalls-table');
+    var tcTbody = tcTable ? tcTable.querySelector('tbody') : null;
+    var topCalls = q.top_calls || [];
+    setText('pg-topcalls-count', String(topCalls.length));
+    if (tcTbody) {
+      if (topCalls.length > 0) {
+        tcTable.classList.remove('hidden');
+        var tcRows = '';
+        for (var j = 0; j < topCalls.length; j++) {
+          var c = topCalls[j];
+          tcRows += '<tr>' +
+            '<td><code>' + escapeHTML(c.query_text || '') + '</code></td>' +
+            '<td>' + fmtCompact(c.calls || 0) + '</td>' +
+            '<td>' + fmtNum(Math.round(c.mean_exec_time_ms || 0)) + '</td>' +
+            '<td>' + fmtCompact(c.total_exec_time_ms || 0) + '</td>' +
+            '<td>' + fmtCompact(c.rows || 0) + '</td>' +
+            '<td>' + fmtPct(c.shared_hit_pct || 0) + '</td>' +
+            '</tr>';
+        }
+        tcTbody.innerHTML = tcRows;
+      } else {
+        tcTable.classList.add('hidden');
+      }
+    }
   }
 
   function renderPGBGWriter(bgw) {

@@ -169,6 +169,7 @@ type PGSlowQueries struct {
 	Available   bool          `json:"available"`
 	FeatureHint string        `json:"feature_hint,omitempty"`
 	Queries     []PGSlowQuery `json:"queries"`
+	TopCalls    []PGSlowQuery `json:"top_calls"`
 }
 
 // PGBGWriterWAL is the 30s snapshot of bgwriter/checkpointer/WAL counters.
@@ -872,6 +873,41 @@ func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSl
 		q.QueryText = truncate(q.QueryText, pgHealthQueryTextMaxLen)
 		out.Queries = append(out.Queries, q)
 	}
+
+	// Top-N by call frequency — gives workload overview.
+	crows, err := b.readPool.Query(ctx, pgHealthQueryTag+fmt.Sprintf(`
+		SELECT
+			queryid,
+			COALESCE(query, ''),
+			COALESCE(calls, 0),
+			COALESCE(total_exec_time, 0),
+			COALESCE(mean_exec_time, 0),
+			COALESCE(rows, 0),
+			CASE
+				WHEN COALESCE(shared_blks_hit, 0) + COALESCE(shared_blks_read, 0) > 0
+				THEN COALESCE(shared_blks_hit, 0)::float8 / (COALESCE(shared_blks_hit, 0) + COALESCE(shared_blks_read, 0))
+				ELSE 0
+			END AS shared_hit_pct
+		FROM pg_stat_statements
+		WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+		ORDER BY calls DESC
+		LIMIT %d`, pgHealthTopSlowQueries))
+	if err == nil {
+		defer crows.Close()
+		for crows.Next() {
+			var q PGSlowQuery
+			if err := crows.Scan(&q.QueryID, &q.QueryText, &q.Calls,
+				&q.TotalExecTimeMs, &q.MeanExecTimeMs, &q.Rows, &q.SharedHitPct); err != nil {
+				continue
+			}
+			if strings.Contains(q.QueryText, "dovetail:pg_health") {
+				continue
+			}
+			q.QueryText = truncate(q.QueryText, pgHealthQueryTextMaxLen)
+			out.TopCalls = append(out.TopCalls, q)
+		}
+	}
+
 	return out
 }
 
