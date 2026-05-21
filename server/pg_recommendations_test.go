@@ -115,19 +115,39 @@ func TestRuleWraparound_CriticalAndWarning(t *testing.T) {
 
 func TestRuleAutoVacuumLag(t *testing.T) {
 	t.Parallel()
-	r := newPGRecommender()
 	old := time.Now().Add(-48 * time.Hour)
-	vac := &postgres.PGVacuum{
-		Tables: []postgres.PGVacuumRow{{
-			TableName:      "kv_events",
-			LiveTuples:     1000,
-			DeadTuples:     500,
-			DeadTupleRatio: 0.5,
-			LastAutoVacuum: old,
-		}},
-	}
-	got := r.Evaluate(vanillaFeats(), nil, nil, nil, vac, nil, nil, nil, nil)
-	require.NotNil(t, findByID(t, got, "autovacuum_lag"))
+
+	t.Run("fires above absolute floor", func(t *testing.T) {
+		t.Parallel()
+		r := newPGRecommender()
+		vac := &postgres.PGVacuum{
+			Tables: []postgres.PGVacuumRow{{
+				TableName:      "kv_events",
+				LiveTuples:     10000,
+				DeadTuples:     5000,
+				DeadTupleRatio: 0.5,
+				LastAutoVacuum: old,
+			}},
+		}
+		got := r.Evaluate(vanillaFeats(), nil, nil, nil, vac, nil, nil, nil, nil)
+		require.NotNil(t, findByID(t, got, "autovacuum_lag"))
+	})
+
+	t.Run("ignores tiny tables below absolute floor", func(t *testing.T) {
+		t.Parallel()
+		r := newPGRecommender()
+		vac := &postgres.PGVacuum{
+			Tables: []postgres.PGVacuumRow{{
+				TableName:      "cluster_leader",
+				LiveTuples:     1,
+				DeadTuples:     39, // 3900% ratio but trivially small
+				DeadTupleRatio: 39.0,
+				LastAutoVacuum: old,
+			}},
+		}
+		got := r.Evaluate(vanillaFeats(), nil, nil, nil, vac, nil, nil, nil, nil)
+		assertNoID(t, got, "autovacuum_lag")
+	})
 }
 
 func TestRuleCheckpointPressure_SustainAndReset(t *testing.T) {

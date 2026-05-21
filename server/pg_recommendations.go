@@ -41,6 +41,7 @@ const (
 	ruleIdleInTxnSustainTicks  = 6
 	ruleAutoVacuumLagHours     = 24.0
 	ruleDeadTupleRatioMin      = 0.20
+	ruleDeadTuplesMin          = 1000 // absolute floor; ignores trivially-small tables
 	ruleWraparoundCritical     = 1_500_000_000 // out of 2^31
 	ruleWraparoundWarning      = 1_000_000_000
 	ruleCheckpointReqRatio     = 0.5 // requested / (timed + requested)
@@ -255,6 +256,9 @@ func (r *pgRecommender) ruleAutoVacuumLag() *Advisory {
 	cutoff := time.Now().Add(-time.Duration(ruleAutoVacuumLagHours * float64(time.Hour)))
 	var worst postgres.PGVacuumRow
 	for _, t := range r.lastVacuum.Tables {
+		if t.DeadTuples < ruleDeadTuplesMin {
+			continue
+		}
 		if t.DeadTupleRatio < ruleDeadTupleRatioMin {
 			continue
 		}
