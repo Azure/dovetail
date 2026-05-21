@@ -34,6 +34,8 @@ const (
 	categoryPGSlowQueries     = "pg_slow_queries"
 	categoryPGBGWriterWAL     = "pg_bgwriter_wal"
 	categoryPGReplication     = "pg_replication"
+	categoryPGIO              = "pg_io"
+	categoryPGHost            = "pg_host"
 	categoryPGRecommendations = "pg_recommendations"
 	categoryPGFeatures        = "pg_features"
 )
@@ -50,6 +52,17 @@ type PGHealthCollector struct {
 	// recommender holds the rule-engine state (sustain-window counters).
 	// Nil-safe: zero value means "no recommendations have been produced yet".
 	recommender *pgRecommender
+
+	// Previous samples for rate computation. Disk/network counters from
+	// system_stats are cumulative since boot; pg_stat_database/pg_stat_wal
+	// counters are cumulative since stats reset. We convert to per-second
+	// rates by diffing successive samples in the collector layer (rather
+	// than the backend) so backend methods remain pure SQL.
+	mu           sync.Mutex
+	prevIO       *postgres.PGIO
+	prevHostDisk *postgres.PGHostDisk
+	prevHostNet  *postgres.PGHostNetwork
+	prevHostAt   time.Time
 
 	wg   sync.WaitGroup
 	done chan struct{}
@@ -121,10 +134,15 @@ func (c *PGHealthCollector) writeFeatures(ctx context.Context) {
 }
 
 func (c *PGHealthCollector) collectFast(ctx context.Context) {
+	feats := c.backend.Features(ctx)
 	overview := c.backend.CollectOverview(ctx)
 	locks := c.backend.CollectLocks(ctx)
+	host := c.backend.CollectHost(ctx, feats)
+	host = c.computeHostRates(host)
+
 	c.writeJSON(categoryPGOverview, withTimestamp(overview))
 	c.writeJSON(categoryPGLocks, withTimestamp(locks))
+	c.writeJSON(categoryPGHost, withTimestamp(host))
 
 	// Recommendations are recomputed on every fast tick so pool-saturation
 	// or lock-contention spikes show up promptly. The slow snapshots fall
@@ -140,6 +158,8 @@ func (c *PGHealthCollector) collectSlow(ctx context.Context) {
 	slowQ := c.backend.CollectSlowQueries(ctx, feats)
 	bgw := c.backend.CollectBGWriterWAL(ctx, feats)
 	repl := c.backend.CollectReplication(ctx)
+	io := c.backend.CollectIO(ctx, feats)
+	io = c.computeIORates(io)
 
 	c.writeJSON(categoryPGSizes, withTimestamp(sizes))
 	c.writeJSON(categoryPGVacuum, withTimestamp(vacuum))
@@ -147,8 +167,101 @@ func (c *PGHealthCollector) collectSlow(ctx context.Context) {
 	c.writeJSON(categoryPGSlowQueries, withTimestamp(slowQ))
 	c.writeJSON(categoryPGBGWriterWAL, withTimestamp(bgw))
 	c.writeJSON(categoryPGReplication, withTimestamp(repl))
+	c.writeJSON(categoryPGIO, withTimestamp(io))
 
 	c.recompute(ctx, nil, nil, &sizes, &vacuum, &indexes, &slowQ, &bgw, &repl)
+}
+
+// computeHostRates fills in disk/network per-second rates by diffing against
+// the previous sample. The first call records baselines and emits zero rates.
+// Counter-reset guard: when the current cumulative value is less than the
+// previous (extension restarted, host rebooted) we rebase and emit zero.
+func (c *PGHealthCollector) computeHostRates(h postgres.PGHost) postgres.PGHost {
+	if !h.Available {
+		return h
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := h.SampledAt
+	if c.prevHostAt.IsZero() {
+		c.prevHostAt = now
+		d := h.Disk
+		n := h.Network
+		c.prevHostDisk = &d
+		c.prevHostNet = &n
+		return h
+	}
+
+	elapsed := now.Sub(c.prevHostAt).Seconds()
+	if elapsed <= 0 {
+		return h
+	}
+
+	// Linux kernels report disk activity in 512-byte sectors regardless of
+	// underlying device sector size; system_stats follows the same convention.
+	const sectorBytes = 512
+	if c.prevHostDisk != nil {
+		readSectorsΔ := h.Disk.ReadSectors - c.prevHostDisk.ReadSectors
+		writeSectorsΔ := h.Disk.WriteSectors - c.prevHostDisk.WriteSectors
+		readOpsΔ := h.Disk.ReadOps - c.prevHostDisk.ReadOps
+		writeOpsΔ := h.Disk.WriteOps - c.prevHostDisk.WriteOps
+		if readSectorsΔ < 0 || writeSectorsΔ < 0 || readOpsΔ < 0 || writeOpsΔ < 0 {
+			// counter reset: emit zero, rebase below
+			h.Disk.ReadBytesPerSec = 0
+			h.Disk.WriteBytesPerSec = 0
+			h.Disk.ReadIOPS = 0
+			h.Disk.WriteIOPS = 0
+		} else {
+			h.Disk.ReadBytesPerSec = float64(readSectorsΔ*sectorBytes) / elapsed
+			h.Disk.WriteBytesPerSec = float64(writeSectorsΔ*sectorBytes) / elapsed
+			h.Disk.ReadIOPS = float64(readOpsΔ) / elapsed
+			h.Disk.WriteIOPS = float64(writeOpsΔ) / elapsed
+		}
+	}
+	if c.prevHostNet != nil {
+		rxΔ := h.Network.RXBytes - c.prevHostNet.RXBytes
+		txΔ := h.Network.TXBytes - c.prevHostNet.TXBytes
+		if rxΔ < 0 || txΔ < 0 {
+			h.Network.RXBytesPerSec = 0
+			h.Network.TXBytesPerSec = 0
+		} else {
+			h.Network.RXBytesPerSec = float64(rxΔ) / elapsed
+			h.Network.TXBytesPerSec = float64(txΔ) / elapsed
+		}
+	}
+
+	d := h.Disk
+	n := h.Network
+	c.prevHostDisk = &d
+	c.prevHostNet = &n
+	c.prevHostAt = now
+	return h
+}
+
+// computeIORates leaves the cumulative fields untouched (the UI reuses
+// /admin/api/metrics/history to derive rates from successive samples) but
+// updates the in-memory previous-sample baseline so the recommender can read
+// a rate via its own helpers in future. Today it primarily exists for
+// counter-reset detection consistency with computeHostRates.
+func (c *PGHealthCollector) computeIORates(io postgres.PGIO) postgres.PGIO {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.prevIO == nil {
+		cp := io
+		c.prevIO = &cp
+		return io
+	}
+	// Counter reset: rebase silently. We do not mutate io fields - the UI
+	// computes rates from history samples.
+	if io.DatabaseHit < c.prevIO.DatabaseHit || io.DatabaseRead < c.prevIO.DatabaseRead {
+		cp := io
+		c.prevIO = &cp
+		return io
+	}
+	cp := io
+	c.prevIO = &cp
+	return io
 }
 
 // recompute snapshots the latest set of inputs known to the recommender and
