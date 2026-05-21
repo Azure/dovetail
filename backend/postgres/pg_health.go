@@ -40,7 +40,7 @@ const pgHealthQueryTextMaxLen = 200
 type PGFlavor string
 
 const (
-	PGFlavorVanilla   PGFlavor = "postgres"
+	PGFlavorVanilla   PGFlavor = "vanilla"
 	PGFlavorCitus     PGFlavor = "citus"
 	PGFlavorCockroach PGFlavor = "cockroach"
 	PGFlavorYugabyte  PGFlavor = "yugabyte"
