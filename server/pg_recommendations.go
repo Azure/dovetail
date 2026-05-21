@@ -4,7 +4,9 @@
 package server
 
 import (
+	"fmt"
 	"sync"
+	"time"
 
 	"github.com/Azure/dovetail/backend/postgres"
 )
@@ -27,6 +29,27 @@ type Advisory struct {
 	Detail   string   `json:"detail"`
 	Metric   string   `json:"metric,omitempty"`
 }
+
+// Rule thresholds. Conservative defaults intended to fire on sustained
+// problems, not transient spikes. All ratios are 0..1.
+const (
+	ruleCacheHitMin            = 0.95
+	ruleCacheHitSustainTicks   = 6 // ~30s at 5s fast tier
+	rulePoolSaturationRatio    = 0.85
+	rulePoolSustainTicks       = 6
+	ruleIdleInTxnMin           = 5
+	ruleIdleInTxnSustainTicks  = 6
+	ruleAutoVacuumLagHours     = 24.0
+	ruleDeadTupleRatioMin      = 0.20
+	ruleWraparoundCritical     = 1_500_000_000 // out of 2^31
+	ruleWraparoundWarning      = 1_000_000_000
+	ruleCheckpointReqRatio     = 0.5 // requested / (timed + requested)
+	ruleCheckpointSustainTicks = 4
+	ruleSlowQueryMeanMs        = 100.0
+	ruleLockWaitSeconds        = 5.0
+	ruleLockSustainTicks       = 3
+	ruleReplicationLagBytes    = 64 * 1024 * 1024 // 64 MiB
+)
 
 // pgRecommender holds the cross-tick state the rule engine needs
 // (sustain-window counters keyed by advisory ID). Methods are safe for
@@ -52,8 +75,9 @@ func newPGRecommender() *pgRecommender {
 	return &pgRecommender{sustain: make(map[string]int)}
 }
 
-// Evaluate is implemented in pg_recommendations.go (Commit 3). This stub
-// returns no advisories so the collector compiles before the rules land.
+// Evaluate merges the supplied (possibly partial) snapshots into the
+// recommender's state and returns the advisories that fire under the current
+// inputs. Non-vanilla flavors short-circuit to nil.
 func (r *pgRecommender) Evaluate(
 	feats postgres.PGFeatures,
 	overview *postgres.PGOverview,
@@ -99,7 +123,292 @@ func (r *pgRecommender) Evaluate(
 	return r.evaluateRules(feats)
 }
 
-// evaluateRules is overridden in pg_recommendations.go.
+// evaluateRules runs each rule against the most-recent inputs. Must be called
+// with r.mu held.
 func (r *pgRecommender) evaluateRules(feats postgres.PGFeatures) []Advisory {
-	return nil
+	var out []Advisory
+
+	if a := r.ruleCacheHit(); a != nil {
+		out = append(out, *a)
+	}
+	if a := r.rulePoolSaturation(); a != nil {
+		out = append(out, *a)
+	}
+	if a := r.ruleIdleInTxn(); a != nil {
+		out = append(out, *a)
+	}
+	if a := r.ruleAutoVacuumLag(); a != nil {
+		out = append(out, *a)
+	}
+	if a := r.ruleWraparound(); a != nil {
+		out = append(out, *a)
+	}
+	if a := r.ruleCheckpointPressure(); a != nil {
+		out = append(out, *a)
+	}
+	if a := r.ruleSlowQueryHotspot(); a != nil {
+		out = append(out, *a)
+	}
+	if a := r.ruleLockContention(); a != nil {
+		out = append(out, *a)
+	}
+	if a := r.ruleReplicationLag(); a != nil {
+		out = append(out, *a)
+	}
+	return out
+}
+
+// sustainHit increments the sustain counter for id and returns the current
+// count. Counters reset via sustainReset.
+func (r *pgRecommender) sustainHit(id string) int {
+	r.sustain[id]++
+	return r.sustain[id]
+}
+
+func (r *pgRecommender) sustainReset(id string) {
+	delete(r.sustain, id)
+}
+
+// ---- individual rules ----
+
+func (r *pgRecommender) ruleCacheHit() *Advisory {
+	const id = "low_cache_hit_ratio"
+	if r.lastOverview == nil {
+		return nil
+	}
+	// Ignore until enough I/O has happened to make the ratio meaningful.
+	if r.lastOverview.BlksHit+r.lastOverview.BlksRead < 10_000 {
+		r.sustainReset(id)
+		return nil
+	}
+	if r.lastOverview.CacheHitRatio >= ruleCacheHitMin {
+		r.sustainReset(id)
+		return nil
+	}
+	if r.sustainHit(id) < ruleCacheHitSustainTicks {
+		return nil
+	}
+	return &Advisory{
+		ID:       id,
+		Severity: SeverityWarning,
+		Title:    "Buffer cache hit ratio is below 95%",
+		Detail: fmt.Sprintf("Sustained cache hit ratio of %.1f%% indicates the working set does not fit in shared_buffers. "+
+			"Consider increasing shared_buffers or scaling up RAM.", r.lastOverview.CacheHitRatio*100),
+		Metric: "pg_overview.cache_hit_ratio",
+	}
+}
+
+func (r *pgRecommender) rulePoolSaturation() *Advisory {
+	const id = "pool_saturation"
+	if r.lastOverview == nil || r.lastOverview.MaxConnections == 0 {
+		return nil
+	}
+	ratio := float64(r.lastOverview.TotalConnections) / float64(r.lastOverview.MaxConnections)
+	if ratio < rulePoolSaturationRatio {
+		r.sustainReset(id)
+		return nil
+	}
+	if r.sustainHit(id) < rulePoolSustainTicks {
+		return nil
+	}
+	sev := SeverityWarning
+	if ratio >= 0.95 {
+		sev = SeverityCritical
+	}
+	return &Advisory{
+		ID:       id,
+		Severity: sev,
+		Title:    "Connection pool is saturating",
+		Detail: fmt.Sprintf("Active backends = %d / %d (%.0f%%). Increase max_connections, lower client pool sizes, "+
+			"or add a connection pooler (pgbouncer).", r.lastOverview.TotalConnections, r.lastOverview.MaxConnections, ratio*100),
+		Metric: "pg_overview.total_connections",
+	}
+}
+
+func (r *pgRecommender) ruleIdleInTxn() *Advisory {
+	const id = "idle_in_txn_pressure"
+	if r.lastOverview == nil {
+		return nil
+	}
+	if r.lastOverview.IdleInTxn < ruleIdleInTxnMin {
+		r.sustainReset(id)
+		return nil
+	}
+	if r.sustainHit(id) < ruleIdleInTxnSustainTicks {
+		return nil
+	}
+	return &Advisory{
+		ID:       id,
+		Severity: SeverityWarning,
+		Title:    "Backends are idle inside transactions",
+		Detail: fmt.Sprintf("%d backends are idle in transaction. These hold locks and pin xmin horizons, blocking vacuum. "+
+			"Set idle_in_transaction_session_timeout or fix the application's transaction boundaries.", r.lastOverview.IdleInTxn),
+		Metric: "pg_overview.idle_in_txn",
+	}
+}
+
+func (r *pgRecommender) ruleAutoVacuumLag() *Advisory {
+	const id = "autovacuum_lag"
+	if r.lastVacuum == nil {
+		return nil
+	}
+	cutoff := time.Now().Add(-time.Duration(ruleAutoVacuumLagHours * float64(time.Hour)))
+	var worst postgres.PGVacuumRow
+	for _, t := range r.lastVacuum.Tables {
+		if t.DeadTupleRatio < ruleDeadTupleRatioMin {
+			continue
+		}
+		last := t.LastAutoVacuum
+		if t.LastVacuum.After(last) {
+			last = t.LastVacuum
+		}
+		if last.After(cutoff) {
+			continue
+		}
+		if t.DeadTuples > worst.DeadTuples {
+			worst = t
+		}
+	}
+	if worst.TableName == "" {
+		return nil
+	}
+	return &Advisory{
+		ID:       id,
+		Severity: SeverityWarning,
+		Title:    "Autovacuum is falling behind",
+		Detail: fmt.Sprintf("Table %q has %d dead tuples (%.0f%% of live) and has not been vacuumed in over %.0fh. "+
+			"Tune autovacuum_vacuum_scale_factor or run VACUUM manually.",
+			worst.TableName, worst.DeadTuples, worst.DeadTupleRatio*100, ruleAutoVacuumLagHours),
+		Metric: "pg_vacuum.tables",
+	}
+}
+
+func (r *pgRecommender) ruleWraparound() *Advisory {
+	const id = "wraparound_risk"
+	if r.lastVacuum == nil {
+		return nil
+	}
+	age := r.lastVacuum.DatabaseXidAge
+	for _, t := range r.lastVacuum.Tables {
+		if t.XidAge > age {
+			age = t.XidAge
+		}
+	}
+	if age < ruleWraparoundWarning {
+		return nil
+	}
+	sev := SeverityWarning
+	if age >= ruleWraparoundCritical {
+		sev = SeverityCritical
+	}
+	return &Advisory{
+		ID:       id,
+		Severity: sev,
+		Title:    "Transaction ID wraparound risk",
+		Detail: fmt.Sprintf("Maximum relfrozenxid age is %d (limit 2^31 = 2,147,483,648). "+
+			"Run VACUUM FREEZE on the oldest tables and confirm autovacuum is running.", age),
+		Metric: "pg_vacuum.database_xid_age",
+	}
+}
+
+func (r *pgRecommender) ruleCheckpointPressure() *Advisory {
+	const id = "checkpoint_pressure"
+	if r.lastBGW == nil {
+		return nil
+	}
+	total := r.lastBGW.CheckpointsTimed + r.lastBGW.CheckpointsReq
+	if total < 10 {
+		return nil
+	}
+	ratio := float64(r.lastBGW.CheckpointsReq) / float64(total)
+	if ratio < ruleCheckpointReqRatio {
+		r.sustainReset(id)
+		return nil
+	}
+	if r.sustainHit(id) < ruleCheckpointSustainTicks {
+		return nil
+	}
+	return &Advisory{
+		ID:       id,
+		Severity: SeverityWarning,
+		Title:    "Requested checkpoints dominate timed checkpoints",
+		Detail: fmt.Sprintf("%.0f%% of checkpoints are request-driven (%d / %d). "+
+			"Increase max_wal_size or checkpoint_timeout to reduce I/O spikes.",
+			ratio*100, r.lastBGW.CheckpointsReq, total),
+		Metric: "pg_bgwriter_wal.checkpoints_req",
+	}
+}
+
+func (r *pgRecommender) ruleSlowQueryHotspot() *Advisory {
+	const id = "slow_query_hotspot"
+	if r.lastSlowQ == nil || !r.lastSlowQ.Available || len(r.lastSlowQ.Queries) == 0 {
+		return nil
+	}
+	top := r.lastSlowQ.Queries[0]
+	if top.MeanExecTimeMs < ruleSlowQueryMeanMs {
+		return nil
+	}
+	return &Advisory{
+		ID:       id,
+		Severity: SeverityInfo,
+		Title:    "A query is dominating execution time",
+		Detail: fmt.Sprintf("queryid=%d averages %.0fms over %d calls (%.0f%% buffer hit rate). "+
+			"Review the plan with EXPLAIN ANALYZE and consider an index.",
+			top.QueryID, top.MeanExecTimeMs, top.Calls, top.SharedHitPct*100),
+		Metric: "pg_slow_queries.queries[0]",
+	}
+}
+
+func (r *pgRecommender) ruleLockContention() *Advisory {
+	const id = "lock_contention"
+	if r.lastLocks == nil {
+		return nil
+	}
+	if r.lastLocks.WaitingBackends == 0 && r.lastLocks.LongestWait < time.Duration(ruleLockWaitSeconds*float64(time.Second)) {
+		r.sustainReset(id)
+		return nil
+	}
+	if r.sustainHit(id) < ruleLockSustainTicks {
+		return nil
+	}
+	sev := SeverityWarning
+	if r.lastLocks.WaitingBackends >= 5 {
+		sev = SeverityCritical
+	}
+	return &Advisory{
+		ID:       id,
+		Severity: sev,
+		Title:    "Sustained lock waits detected",
+		Detail: fmt.Sprintf("%d backends waiting on locks; longest active query age %s. "+
+			"Inspect pg_stat_activity for blocking sessions.", r.lastLocks.WaitingBackends, r.lastLocks.LongestWait),
+		Metric: "pg_locks.waiting_backends",
+	}
+}
+
+func (r *pgRecommender) ruleReplicationLag() *Advisory {
+	const id = "replication_lag"
+	if r.lastRepl == nil || len(r.lastRepl.Replicas) == 0 {
+		return nil
+	}
+	var worst postgres.PGReplica
+	for _, rep := range r.lastRepl.Replicas {
+		if rep.ReplayLagBytes > worst.ReplayLagBytes {
+			worst = rep
+		}
+	}
+	if worst.ReplayLagBytes < ruleReplicationLagBytes {
+		return nil
+	}
+	sev := SeverityWarning
+	if worst.ReplayLagBytes >= 4*ruleReplicationLagBytes {
+		sev = SeverityCritical
+	}
+	return &Advisory{
+		ID:       id,
+		Severity: sev,
+		Title:    "Replica is falling behind",
+		Detail: fmt.Sprintf("Replica %s is %d bytes behind on replay (%.1fs lag). "+
+			"Check network throughput and replica I/O.", worst.ClientAddr, worst.ReplayLagBytes, worst.ReplayLagSec),
+		Metric: "pg_replication.replicas",
+	}
 }

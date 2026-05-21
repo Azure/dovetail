@@ -1,0 +1,222 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package server
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Azure/dovetail/backend/postgres"
+)
+
+func vanillaFeats() postgres.PGFeatures {
+	return postgres.PGFeatures{Flavor: postgres.PGFlavorVanilla, ServerVersionNum: 160000}
+}
+
+// runN drives Evaluate n times with the same inputs to exercise sustain
+// windows. The last call's advisories are returned.
+func runN(t *testing.T, r *pgRecommender, n int, ov *postgres.PGOverview, locks *postgres.PGLocks) []Advisory {
+	t.Helper()
+	var out []Advisory
+	for i := 0; i < n; i++ {
+		out = r.Evaluate(vanillaFeats(), ov, locks, nil, nil, nil, nil, nil, nil)
+	}
+	return out
+}
+
+func TestRuleCacheHit_FiresAfterSustain(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	ov := &postgres.PGOverview{
+		BlksHit:       50_000,
+		BlksRead:      50_000,
+		CacheHitRatio: 0.50,
+	}
+	// Below sustain window: no advisory.
+	got := runN(t, r, ruleCacheHitSustainTicks-1, ov, nil)
+	assertNoID(t, got, "low_cache_hit_ratio")
+
+	// Cross sustain threshold.
+	got = runN(t, r, 1, ov, nil)
+	a := findByID(t, got, "low_cache_hit_ratio")
+	require.NotNil(t, a)
+	assert.Equal(t, SeverityWarning, a.Severity)
+}
+
+func TestRuleCacheHit_RecoversResetsCounter(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	bad := &postgres.PGOverview{BlksHit: 50_000, BlksRead: 50_000, CacheHitRatio: 0.5}
+	good := &postgres.PGOverview{BlksHit: 100_000, BlksRead: 1, CacheHitRatio: 0.999}
+	runN(t, r, 3, bad, nil)
+	runN(t, r, 1, good, nil)
+	// Counter should be reset; one more bad tick must NOT fire.
+	got := runN(t, r, 1, bad, nil)
+	assertNoID(t, got, "low_cache_hit_ratio")
+}
+
+func TestRuleCacheHit_IgnoredOnLowIO(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	ov := &postgres.PGOverview{BlksHit: 1, BlksRead: 1, CacheHitRatio: 0.5}
+	got := runN(t, r, ruleCacheHitSustainTicks+5, ov, nil)
+	assertNoID(t, got, "low_cache_hit_ratio")
+}
+
+func TestRulePoolSaturation_CriticalAt95(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	ov := &postgres.PGOverview{TotalConnections: 95, MaxConnections: 100}
+	got := runN(t, r, rulePoolSustainTicks, ov, nil)
+	a := findByID(t, got, "pool_saturation")
+	require.NotNil(t, a)
+	assert.Equal(t, SeverityCritical, a.Severity)
+}
+
+func TestRulePoolSaturation_WarningBelow95(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	ov := &postgres.PGOverview{TotalConnections: 90, MaxConnections: 100}
+	got := runN(t, r, rulePoolSustainTicks, ov, nil)
+	a := findByID(t, got, "pool_saturation")
+	require.NotNil(t, a)
+	assert.Equal(t, SeverityWarning, a.Severity)
+}
+
+func TestRuleIdleInTxn(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	ov := &postgres.PGOverview{IdleInTxn: 10}
+	got := runN(t, r, ruleIdleInTxnSustainTicks, ov, nil)
+	require.NotNil(t, findByID(t, got, "idle_in_txn_pressure"))
+}
+
+func TestRuleWraparound_CriticalAndWarning(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	vacWarn := &postgres.PGVacuum{DatabaseXidAge: ruleWraparoundWarning + 1}
+	vacCrit := &postgres.PGVacuum{DatabaseXidAge: ruleWraparoundCritical + 1}
+
+	r.Evaluate(vanillaFeats(), nil, nil, nil, vacWarn, nil, nil, nil, nil)
+	a := findByID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, vacWarn, nil, nil, nil, nil), "wraparound_risk")
+	require.NotNil(t, a)
+	assert.Equal(t, SeverityWarning, a.Severity)
+
+	r2 := newPGRecommender()
+	got := r2.Evaluate(vanillaFeats(), nil, nil, nil, vacCrit, nil, nil, nil, nil)
+	a2 := findByID(t, got, "wraparound_risk")
+	require.NotNil(t, a2)
+	assert.Equal(t, SeverityCritical, a2.Severity)
+}
+
+func TestRuleAutoVacuumLag(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	old := time.Now().Add(-48 * time.Hour)
+	vac := &postgres.PGVacuum{
+		Tables: []postgres.PGVacuumRow{{
+			TableName:      "kv_events",
+			LiveTuples:     1000,
+			DeadTuples:     500,
+			DeadTupleRatio: 0.5,
+			LastAutoVacuum: old,
+		}},
+	}
+	got := r.Evaluate(vanillaFeats(), nil, nil, nil, vac, nil, nil, nil, nil)
+	require.NotNil(t, findByID(t, got, "autovacuum_lag"))
+}
+
+func TestRuleCheckpointPressure_SustainAndReset(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	bgw := &postgres.PGBGWriterWAL{CheckpointsTimed: 5, CheckpointsReq: 95}
+	for i := 0; i < ruleCheckpointSustainTicks-1; i++ {
+		assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, bgw, nil), "checkpoint_pressure")
+	}
+	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, bgw, nil)
+	require.NotNil(t, findByID(t, got, "checkpoint_pressure"))
+}
+
+func TestRuleSlowQueryHotspot_UnavailableSuppresses(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	sq := &postgres.PGSlowQueries{Available: false}
+	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil)
+	assertNoID(t, got, "slow_query_hotspot")
+}
+
+func TestRuleSlowQueryHotspot_Fires(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	sq := &postgres.PGSlowQueries{
+		Available: true,
+		Queries: []postgres.PGSlowQuery{
+			{QueryID: 42, MeanExecTimeMs: 500, Calls: 1000, SharedHitPct: 0.5},
+		},
+	}
+	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil)
+	a := findByID(t, got, "slow_query_hotspot")
+	require.NotNil(t, a)
+	assert.Equal(t, SeverityInfo, a.Severity)
+}
+
+func TestRuleLockContention(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	locks := &postgres.PGLocks{WaitingBackends: 8, LongestWait: 30 * time.Second}
+	for i := 0; i < ruleLockSustainTicks; i++ {
+		_ = r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil)
+	}
+	got := r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil)
+	a := findByID(t, got, "lock_contention")
+	require.NotNil(t, a)
+	assert.Equal(t, SeverityCritical, a.Severity)
+}
+
+func TestRuleReplicationLag(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	repl := &postgres.PGReplication{Replicas: []postgres.PGReplica{
+		{ClientAddr: "10.0.0.5", ReplayLagBytes: 5 * ruleReplicationLagBytes, ReplayLagSec: 12},
+	}}
+	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, repl)
+	a := findByID(t, got, "replication_lag")
+	require.NotNil(t, a)
+	assert.Equal(t, SeverityCritical, a.Severity)
+}
+
+func TestSuppressedOnNonVanilla(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	ov := &postgres.PGOverview{TotalConnections: 100, MaxConnections: 100,
+		BlksHit: 100_000, BlksRead: 1_000_000, CacheHitRatio: 0.1, IdleInTxn: 100}
+	for _, flavor := range []postgres.PGFlavor{postgres.PGFlavorCitus, postgres.PGFlavorCockroach, postgres.PGFlavorYugabyte} {
+		got := r.Evaluate(postgres.PGFeatures{Flavor: flavor}, ov, nil, nil, nil, nil, nil, nil, nil)
+		assert.Nil(t, got, "flavor %s should suppress recommendations", flavor)
+	}
+}
+
+// ---- helpers ----
+
+func findByID(t *testing.T, advs []Advisory, id string) *Advisory {
+	t.Helper()
+	for i := range advs {
+		if advs[i].ID == id {
+			return &advs[i]
+		}
+	}
+	return nil
+}
+
+func assertNoID(t *testing.T, advs []Advisory, id string) {
+	t.Helper()
+	for _, a := range advs {
+		if a.ID == id {
+			t.Fatalf("did not expect advisory %q, got: %+v", id, a)
+		}
+	}
+}
