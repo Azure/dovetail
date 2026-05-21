@@ -837,6 +837,25 @@ func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSl
 	defer cancel()
 
 	out := PGSlowQueries{Available: true}
+
+	// Check if pg_stat_statements is actually tracking (library loaded).
+	// The extension may exist but produce no data if not in shared_preload_libraries.
+	var totalRows int64
+	_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT count(*) FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())").Scan(&totalRows)
+	if totalRows == 0 {
+		// Extension exists but no data — likely not in shared_preload_libraries.
+		var loaded bool
+		_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+
+			"SELECT EXISTS(SELECT 1 FROM pg_settings WHERE name = 'shared_preload_libraries' AND setting LIKE '%pg_stat_statements%')").Scan(&loaded)
+		if !loaded {
+			out.FeatureHint = "pg_stat_statements is installed but not loaded. Add it to shared_preload_libraries in postgresql.conf and restart PostgreSQL."
+			return out
+		}
+		// Library loaded but no statements yet — give it time.
+		return out
+	}
+
 	rows, err := b.readPool.Query(ctx, pgHealthQueryTag+fmt.Sprintf(`
 		SELECT
 			queryid,
