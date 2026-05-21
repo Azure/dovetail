@@ -617,21 +617,23 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 	pool := pgBackend.GetReadPool()
 
 	// Query kv_latest for key prefix distribution.
-	// Uses encode(key, 'escape') instead of convert_from(key, 'UTF8') to safely
-	// handle keys that may contain non-UTF8 binary data (e.g. lease keys with
-	// binary-encoded lease IDs). The escape encoding produces a text
-	// representation that preserves ASCII characters while escaping non-ASCII
-	// bytes, allowing LIKE and split_part to work on all keys without error.
+	// Uses a bytea prefix check to avoid calling encode() on every row —
+	// only rows matching /registry/ (0x2f72656769737472792f) are decoded.
+	// The CTE ensures encode()+split_part() run only on matching keys,
+	// and folds the active-key count into the same scan.
 	rows, err := pool.Query(ctx, `
-		SELECT
-			CASE
-				WHEN encode(key, 'escape') LIKE '/registry/%'
-				THEN split_part(encode(key, 'escape'), '/', 3)
-				ELSE '(other)'
-			END AS resource_type,
-			count(*) AS cnt
-		FROM kv_latest
-		WHERE event_type = 0
+		WITH classified AS (
+			SELECT
+				CASE
+					WHEN substring(key from 1 for 10) = '\x2f72656769737472792f'::bytea
+					THEN split_part(encode(key, 'escape'), '/', 3)
+					ELSE '(other)'
+				END AS resource_type
+			FROM kv_latest
+			WHERE event_type = 0
+		)
+		SELECT resource_type, count(*) AS cnt
+		FROM classified
 		GROUP BY resource_type
 		ORDER BY cnt DESC
 	`)
