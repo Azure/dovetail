@@ -64,6 +64,11 @@ type PGHealthCollector struct {
 	prevHostNet  *postgres.PGHostNetwork
 	prevHostAt   time.Time
 
+	// hostMetricsEnabled gates the Layer-2 system_stats host collection.
+	// When false, collectFast skips CollectHost entirely and pg_host is
+	// not written to the adminstore.
+	hostMetricsEnabled bool
+
 	wg   sync.WaitGroup
 	done chan struct{}
 }
@@ -72,11 +77,18 @@ type PGHealthCollector struct {
 // (non-postgres backends), in which case Start is a no-op.
 func NewPGHealthCollector(store *adminstore.Store, backend *postgres.Backend) *PGHealthCollector {
 	return &PGHealthCollector{
-		store:       store,
-		backend:     backend,
-		recommender: newPGRecommender(),
-		done:        make(chan struct{}),
+		store:              store,
+		backend:            backend,
+		recommender:        newPGRecommender(),
+		hostMetricsEnabled: true,
+		done:               make(chan struct{}),
 	}
+}
+
+// SetHostMetricsEnabled toggles Layer-2 host metric collection. Must be called
+// before Start.
+func (c *PGHealthCollector) SetHostMetricsEnabled(enabled bool) {
+	c.hostMetricsEnabled = enabled
 }
 
 // Start begins the background polling goroutine. Safe to call only once.
@@ -134,15 +146,18 @@ func (c *PGHealthCollector) writeFeatures(ctx context.Context) {
 }
 
 func (c *PGHealthCollector) collectFast(ctx context.Context) {
-	feats := c.backend.Features(ctx)
 	overview := c.backend.CollectOverview(ctx)
 	locks := c.backend.CollectLocks(ctx)
-	host := c.backend.CollectHost(ctx, feats)
-	host = c.computeHostRates(host)
 
 	c.writeJSON(categoryPGOverview, withTimestamp(overview))
 	c.writeJSON(categoryPGLocks, withTimestamp(locks))
-	c.writeJSON(categoryPGHost, withTimestamp(host))
+
+	if c.hostMetricsEnabled {
+		feats := c.backend.Features(ctx)
+		host := c.backend.CollectHost(ctx, feats)
+		host = c.computeHostRates(host)
+		c.writeJSON(categoryPGHost, withTimestamp(host))
+	}
 
 	// Recommendations are recomputed on every fast tick so pool-saturation
 	// or lock-contention spikes show up promptly. The slow snapshots fall

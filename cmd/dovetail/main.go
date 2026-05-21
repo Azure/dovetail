@@ -113,10 +113,11 @@ var (
 	leaderLeaseTimeout      string
 	grpcAddress             string
 	// Admin UI configuration
-	adminEnabled        bool
-	adminMetricsDir     string
-	adminMetricsMaxDisk int64
-	pgHealthEnabled     bool
+	adminEnabled         bool
+	adminMetricsDir      string
+	adminMetricsMaxDisk  int64
+	pgHealthEnabled      bool
+	pgHostMetricsEnabled bool
 	// Worker tuning (promoted from env-only)
 	writeExecutors   int
 	readWorkers      int
@@ -298,6 +299,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "admin-metrics-dir", envVar: "DOVETAIL_ADMIN_METRICS_DIR"},
 	{flag: "admin-metrics-max-disk", envVar: "DOVETAIL_ADMIN_METRICS_MAX_DISK"},
 	{flag: "pg-health-enabled", envVar: "DOVETAIL_PG_HEALTH_ENABLED"},
+	{flag: "pg-host-metrics-enabled", envVar: "DOVETAIL_PG_HOST_METRICS_ENABLED"},
 
 	// Worker tuning
 	{flag: "write-executors", envVar: "DOVETAIL_WRITE_EXECUTORS"},
@@ -632,6 +634,7 @@ func main() {
 	rootCmd.Flags().StringVar(&adminMetricsDir, "admin-metrics-dir", "/tmp/dovetail-admin-metrics", "Directory for admin metrics storage")
 	rootCmd.Flags().Int64Var(&adminMetricsMaxDisk, "admin-metrics-max-disk", 64*1024*1024, "Maximum disk usage for admin metrics store in bytes (default: 64MB)")
 	rootCmd.Flags().BoolVar(&pgHealthEnabled, "pg-health-enabled", true, "Enable the PostgreSQL health collector that powers the admin Database tab")
+	rootCmd.Flags().BoolVar(&pgHostMetricsEnabled, "pg-host-metrics-enabled", true, "Enable host-level metrics (CPU, memory, disk, network) via the Postgres system_stats extension; ignored when --pg-health-enabled=false")
 
 	// Worker tuning flags (promoted from env-only variables)
 	rootCmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "Number of parallel write executors (default: 4)")
@@ -1132,10 +1135,11 @@ func runServer(cmd *cobra.Command, args []string) error {
 		MaxDeleteRange:  maxDeleteRange,
 		MaxRestoreBytes: maxRestoreBytes,
 		// Admin UI configuration
-		AdminEnabled:        adminEnabled,
-		AdminMetricsDir:     adminMetricsDir,
-		AdminMetricsMaxDisk: adminMetricsMaxDisk,
-		PGHealthEnabled:     pgHealthEnabled,
+		AdminEnabled:         adminEnabled,
+		AdminMetricsDir:      adminMetricsDir,
+		AdminMetricsMaxDisk:  adminMetricsMaxDisk,
+		PGHealthEnabled:      pgHealthEnabled,
+		PGHostMetricsEnabled: pgHostMetricsEnabled,
 		// Worker tuning
 		WriteExecutors:   writeExecutors,
 		ReadWorkers:      readWorkers,

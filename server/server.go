@@ -94,10 +94,11 @@ type Options struct {
 	MaxRestoreBytes int64 // Maximum total upload size of a Restore RPC in bytes (0 = unlimited)
 
 	// Admin UI configuration
-	AdminEnabled        bool   // Enable the embedded admin dashboard (default true)
-	AdminMetricsDir     string // Directory for admin metrics PebbleDB store
-	AdminMetricsMaxDisk int64  // Max disk usage for admin metrics store in bytes (0 = default 64 MB)
-	PGHealthEnabled     bool   // Enable the PostgreSQL health collector (default true when AdminEnabled)
+	AdminEnabled         bool   // Enable the embedded admin dashboard (default true)
+	AdminMetricsDir      string // Directory for admin metrics PebbleDB store
+	AdminMetricsMaxDisk  int64  // Max disk usage for admin metrics store in bytes (0 = default 64 MB)
+	PGHealthEnabled      bool   // Enable the PostgreSQL health collector (default true when AdminEnabled)
+	PGHostMetricsEnabled bool   // Enable Layer-2 system_stats host metrics (default true when PGHealthEnabled)
 
 	// Worker tuning
 	WriteExecutors   int           // Number of parallel write executors (default 4)
@@ -722,6 +723,7 @@ func (s *Server) Open(ctx context.Context) error {
 				if concreteStore, ok := s.store.(*Store); ok {
 					if pgBackend, ok := concreteStore.backend.(*postgres.Backend); ok {
 						s.pgHealthCollector = NewPGHealthCollector(store, pgBackend)
+						s.pgHealthCollector.SetHostMetricsEnabled(s.opts.PGHostMetricsEnabled)
 						s.pgHealthCollector.Start(ctx)
 					}
 				}
