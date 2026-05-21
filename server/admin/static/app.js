@@ -2209,12 +2209,12 @@
     if (!h || h.available !== true) {
       card.classList.add('hidden');
       ioCard.classList.add('hidden');
-      if (h && h.hint) {
-        banner.textContent = h.hint;
-      }
       // Only show the banner when the backend explicitly reported unavailability
       // (h.available === false). Treat a missing snapshot as "no data yet" rather
-      // than "extension missing".
+      // than "extension missing". Do NOT overwrite banner.textContent here — the
+      // static markup in index.html already contains the install instructions and
+      // the documentation link; assigning textContent would wipe the link and
+      // (if h.hint were ever empty) leave a yellow box with no text.
       if (h && h.available === false) {
         banner.classList.remove('hidden');
       } else {
