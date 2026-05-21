@@ -268,6 +268,11 @@ func (r *pgRecommender) ruleAutoVacuumLag() *Advisory {
 		if t.LastVacuum.After(last) {
 			last = t.LastVacuum
 		}
+		// If the table has never been vacuumed at all, autovacuum simply
+		// hasn't reached it yet — not actionable on a fresh database.
+		if last.IsZero() {
+			continue
+		}
 		if last.After(cutoff) {
 			continue
 		}

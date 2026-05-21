@@ -133,16 +133,16 @@ func TestRuleAutoVacuumLag(t *testing.T) {
 		require.NotNil(t, findByID(t, got, "autovacuum_lag"))
 	})
 
-	t.Run("ignores tiny tables below absolute floor", func(t *testing.T) {
+	t.Run("ignores tables never vacuumed (fresh database)", func(t *testing.T) {
 		t.Parallel()
 		r := newPGRecommender()
 		vac := &postgres.PGVacuum{
 			Tables: []postgres.PGVacuumRow{{
-				TableName:      "cluster_leader",
-				LiveTuples:     1,
-				DeadTuples:     39, // 3900% ratio but trivially small
-				DeadTupleRatio: 39.0,
-				LastAutoVacuum: old,
+				TableName:      "kv_events",
+				LiveTuples:     1600,
+				DeadTuples:     33651,
+				DeadTupleRatio: 21.06,
+				// LastAutoVacuum and LastVacuum are zero — never vacuumed.
 			}},
 		}
 		got := r.Evaluate(vanillaFeats(), nil, nil, nil, vac, nil, nil, nil, nil)
