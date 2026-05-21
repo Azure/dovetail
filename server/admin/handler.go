@@ -83,6 +83,8 @@ var pgCategories = []string{
 	"pg_slow_queries",
 	"pg_bgwriter_wal",
 	"pg_replication",
+	"pg_io",
+	"pg_host",
 }
 
 // handleMetrics returns the latest snapshot for all categories.

@@ -280,6 +280,8 @@ func TestHandlePGHealth_WithData(t *testing.T) {
 
 	require.NoError(t, store.WriteSnapshot("pg_overview", []byte(`{"ts":"2025-01-01T00:00:00Z","snapshot":{"cache_hit_ratio":0.99}}`)))
 	require.NoError(t, store.WriteSnapshot("pg_sizes", []byte(`{"ts":"2025-01-01T00:00:00Z","snapshot":{"database_size_bytes":1024}}`)))
+	require.NoError(t, store.WriteSnapshot("pg_io", []byte(`{"ts":"2025-01-01T00:00:00Z","snapshot":{"database_hit":1}}`)))
+	require.NoError(t, store.WriteSnapshot("pg_host", []byte(`{"ts":"2025-01-01T00:00:00Z","snapshot":{"available":true}}`)))
 	// Should NOT appear in composite — not a pg_ category.
 	require.NoError(t, store.WriteSnapshot("rpc", []byte(`{"unrelated":true}`)))
 
@@ -294,6 +296,8 @@ func TestHandlePGHealth_WithData(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
 	assert.Contains(t, result, "pg_overview")
 	assert.Contains(t, result, "pg_sizes")
+	assert.Contains(t, result, "pg_io")
+	assert.Contains(t, result, "pg_host")
 	assert.NotContains(t, result, "rpc")
 }
 
