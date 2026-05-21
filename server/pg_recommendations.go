@@ -41,7 +41,7 @@ const (
 	ruleIdleInTxnSustainTicks  = 6
 	ruleAutoVacuumLagHours     = 24.0
 	ruleDeadTupleRatioMin      = 0.20
-	ruleDeadTuplesMin          = 1000 // absolute floor; ignores trivially-small tables
+	ruleDeadTuplesMin          = 1000          // absolute floor; ignores trivially-small tables
 	ruleWraparoundCritical     = 1_500_000_000 // out of 2^31
 	ruleWraparoundWarning      = 1_000_000_000
 	ruleCheckpointReqRatio     = 0.5 // requested / (timed + requested)

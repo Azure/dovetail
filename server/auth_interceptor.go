@@ -35,7 +35,21 @@ func peerCertStreamInterceptor(srv any, ss grpc.ServerStream, info *grpc.StreamS
 
 // requireVerifiedPeerCert extracts TLS peer info from the gRPC context and
 // returns codes.Unauthenticated if no verified certificate chain is present.
+//
+// dovetail terminates TLS on the listener (so cmux can match HTTP/2 vs HTTP/1
+// content-type headers on decrypted bytes), which means gRPC's standard
+// credentials.TLSInfo path is unavailable: peer.AuthInfo is nil because no
+// TransportCredentials were configured. The connection-tracking stats handler
+// captures *tls.ConnectionState at Accept time and surfaces it here via
+// context; we fall back to peer.AuthInfo for compatibility with future
+// configurations that wire TLS through gRPC directly.
 func requireVerifiedPeerCert(ctx context.Context) error {
+	if state, ok := tlsStateFromContext(ctx); ok && state != nil {
+		if len(state.VerifiedChains) == 0 || len(state.VerifiedChains[0]) == 0 {
+			return status.Error(codes.Unauthenticated, "no verified client certificate")
+		}
+		return nil
+	}
 	p, ok := peer.FromContext(ctx)
 	if !ok {
 		return status.Error(codes.Unauthenticated, "no peer information")

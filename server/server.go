@@ -612,8 +612,21 @@ func (s *Server) Open(ctx context.Context) error {
 	s.mux = mux
 	logger.InfoContext(ctx, "Server opened", "section", "listener", "duration", time.Since(listenerStart))
 
-	// Initialize gRPC connection stats handler for observability
+	// Initialize gRPC connection stats handler for observability.
 	s.grpcConnStats = &grpcConnStats{}
+
+	// When TLS is enabled we terminate TLS on `lis` (before cmux) so cmux can
+	// match HTTP/2 vs HTTP/1 on decrypted bytes. That layering means gRPC has
+	// no TransportCredentials and peer.AuthInfo is always nil, so the peer-
+	// cert interceptor cannot use credentials.TLSInfo. We instead wrap the
+	// gRPC listener so each accepted connection's *tls.ConnectionState is
+	// captured into a registry keyed by RemoteAddr, and the stats handler
+	// injects it into per-connection contexts where interceptors can read it.
+	if tlsConfig != nil {
+		registry := newTLSConnRegistry()
+		grpcL = newTLSTrackingListener(grpcL, registry)
+		s.grpcConnStats.tlsRegistry = registry
+	}
 
 	grpcStart := time.Now()
 	grpc.EnableTracing = false
