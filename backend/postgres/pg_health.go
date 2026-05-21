@@ -99,8 +99,9 @@ type PGTableSize struct {
 	TableName    string `json:"table_name"`
 	TotalBytes   int64  `json:"total_bytes"`
 	HeapBytes    int64  `json:"heap_bytes"`
-	IndexesBytes int64  `json:"indexes_bytes"`
+	IndexesBytes int64  `json:"index_bytes"`
 	ToastBytes   int64  `json:"toast_bytes"`
+	RowEstimate  int64  `json:"row_estimate"`
 }
 
 // PGIndexSize is one row in the per-index size table.
@@ -656,7 +657,8 @@ func (b *Backend) collectSizes(ctx context.Context) PGSizes {
 			pg_total_relation_size(c.oid),
 			pg_relation_size(c.oid),
 			pg_indexes_size(c.oid),
-			COALESCE(pg_total_relation_size(c.reltoastrelid), 0)
+			COALESCE(pg_total_relation_size(c.reltoastrelid), 0),
+			c.reltuples::bigint
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relkind = 'r' AND n.nspname = 'public'
@@ -665,7 +667,7 @@ func (b *Backend) collectSizes(ctx context.Context) PGSizes {
 		defer rows.Close()
 		for rows.Next() {
 			var t PGTableSize
-			if err := rows.Scan(&t.TableName, &t.TotalBytes, &t.HeapBytes, &t.IndexesBytes, &t.ToastBytes); err != nil {
+			if err := rows.Scan(&t.TableName, &t.TotalBytes, &t.HeapBytes, &t.IndexesBytes, &t.ToastBytes, &t.RowEstimate); err != nil {
 				continue
 			}
 			s.Tables = append(s.Tables, t)
