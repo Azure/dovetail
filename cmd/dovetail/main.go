@@ -116,6 +116,7 @@ var (
 	adminEnabled        bool
 	adminMetricsDir     string
 	adminMetricsMaxDisk int64
+	pgHealthEnabled     bool
 	// Worker tuning (promoted from env-only)
 	writeExecutors   int
 	readWorkers      int
@@ -296,6 +297,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "admin-ui", envVar: "DOVETAIL_ADMIN_UI"},
 	{flag: "admin-metrics-dir", envVar: "DOVETAIL_ADMIN_METRICS_DIR"},
 	{flag: "admin-metrics-max-disk", envVar: "DOVETAIL_ADMIN_METRICS_MAX_DISK"},
+	{flag: "pg-health-enabled", envVar: "DOVETAIL_PG_HEALTH_ENABLED"},
 
 	// Worker tuning
 	{flag: "write-executors", envVar: "DOVETAIL_WRITE_EXECUTORS"},
@@ -629,6 +631,7 @@ func main() {
 	rootCmd.Flags().BoolVar(&adminEnabled, "admin-ui", true, "Enable the embedded admin dashboard on the pprof port")
 	rootCmd.Flags().StringVar(&adminMetricsDir, "admin-metrics-dir", "/tmp/dovetail-admin-metrics", "Directory for admin metrics storage")
 	rootCmd.Flags().Int64Var(&adminMetricsMaxDisk, "admin-metrics-max-disk", 64*1024*1024, "Maximum disk usage for admin metrics store in bytes (default: 64MB)")
+	rootCmd.Flags().BoolVar(&pgHealthEnabled, "pg-health-enabled", true, "Enable the PostgreSQL health collector that powers the admin Database tab")
 
 	// Worker tuning flags (promoted from env-only variables)
 	rootCmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "Number of parallel write executors (default: 4)")
@@ -1132,6 +1135,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		AdminEnabled:        adminEnabled,
 		AdminMetricsDir:     adminMetricsDir,
 		AdminMetricsMaxDisk: adminMetricsMaxDisk,
+		PGHealthEnabled:     pgHealthEnabled,
 		// Worker tuning
 		WriteExecutors:   writeExecutors,
 		ReadWorkers:      readWorkers,

@@ -55,6 +55,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&adminEnabled, "admin-ui", true, "")
 	cmd.Flags().StringVar(&adminMetricsDir, "admin-metrics-dir", "/tmp/dovetail-admin-metrics", "")
 	cmd.Flags().Int64Var(&adminMetricsMaxDisk, "admin-metrics-max-disk", 64*1024*1024, "")
+	cmd.Flags().BoolVar(&pgHealthEnabled, "pg-health-enabled", true, "")
 	cmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "")
 	cmd.Flags().IntVar(&readWorkers, "read-workers", 4, "")
 	cmd.Flags().IntVar(&rangeMuxWorkers, "range-mux-workers", 4, "")

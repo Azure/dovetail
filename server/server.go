@@ -97,6 +97,7 @@ type Options struct {
 	AdminEnabled        bool   // Enable the embedded admin dashboard (default true)
 	AdminMetricsDir     string // Directory for admin metrics PebbleDB store
 	AdminMetricsMaxDisk int64  // Max disk usage for admin metrics store in bytes (0 = default 64 MB)
+	PGHealthEnabled     bool   // Enable the PostgreSQL health collector (default true when AdminEnabled)
 
 	// Worker tuning
 	WriteExecutors   int           // Number of parallel write executors (default 4)
@@ -702,11 +703,14 @@ func (s *Server) Open(ctx context.Context) error {
 			s.adminStore = store
 			s.adminCollector = NewAdminCollector(store, s, s.metricsRecorder)
 			s.adminCollector.Start(ctx)
-			// Start PG health collector when the backend is postgres.
-			if concreteStore, ok := s.store.(*Store); ok {
-				if pgBackend, ok := concreteStore.backend.(*postgres.Backend); ok {
-					s.pgHealthCollector = NewPGHealthCollector(store, pgBackend)
-					s.pgHealthCollector.Start(ctx)
+			// Start PG health collector when the backend is postgres and the
+			// operator has not explicitly disabled it.
+			if s.opts.PGHealthEnabled {
+				if concreteStore, ok := s.store.(*Store); ok {
+					if pgBackend, ok := concreteStore.backend.(*postgres.Backend); ok {
+						s.pgHealthCollector = NewPGHealthCollector(store, pgBackend)
+						s.pgHealthCollector.Start(ctx)
+					}
 				}
 			}
 			logger.InfoContext(ctx, "Server opened", "section", "admin_metrics", "duration", time.Since(adminStart))
