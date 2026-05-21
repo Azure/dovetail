@@ -48,7 +48,6 @@ const (
 	ruleCheckpointSustainTicks = 4
 	ruleCheckpointMinEvents    = 5 // checkpoints in the delta window before the rule may fire
 	ruleSlowQueryMeanMs        = 100.0
-	ruleLockWaitSeconds        = 5.0
 	ruleLockSustainTicks       = 3
 	ruleReplicationLagBytes    = 64 * 1024 * 1024 // 64 MiB
 )
@@ -386,7 +385,10 @@ func (r *pgRecommender) ruleLockContention() *Advisory {
 	if r.lastLocks == nil {
 		return nil
 	}
-	if r.lastLocks.WaitingBackends == 0 && r.lastLocks.LongestWait < time.Duration(ruleLockWaitSeconds*float64(time.Second)) {
+	// Only fire when backends are actually waiting on locks. A long-running
+	// active query with no waiters is not contention — it is a separate
+	// concern handled by idle_in_txn / slow_query_hotspot.
+	if r.lastLocks.WaitingBackends == 0 {
 		r.sustainReset(id)
 		return nil
 	}
@@ -401,8 +403,9 @@ func (r *pgRecommender) ruleLockContention() *Advisory {
 		ID:       id,
 		Severity: sev,
 		Title:    "Sustained lock waits detected",
-		Detail: fmt.Sprintf("%d backends waiting on locks; longest active query age %s. "+
-			"Inspect pg_stat_activity for blocking sessions.", r.lastLocks.WaitingBackends, r.lastLocks.LongestWait),
+		Detail: fmt.Sprintf("%d backend(s) waiting on locks (longest active query age %s). "+
+			"Inspect pg_stat_activity for blocking sessions.",
+			r.lastLocks.WaitingBackends, r.lastLocks.LongestWait),
 		Metric: "pg_locks.waiting_backends",
 	}
 }

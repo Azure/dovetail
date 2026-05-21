@@ -228,15 +228,31 @@ func TestRuleSlowQueryHotspot_Fires(t *testing.T) {
 
 func TestRuleLockContention(t *testing.T) {
 	t.Parallel()
-	r := newPGRecommender()
-	locks := &postgres.PGLocks{WaitingBackends: 8, LongestWait: 30 * time.Second}
-	for i := 0; i < ruleLockSustainTicks; i++ {
-		_ = r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil)
-	}
-	got := r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil)
-	a := findByID(t, got, "lock_contention")
-	require.NotNil(t, a)
-	assert.Equal(t, SeverityCritical, a.Severity)
+
+	t.Run("fires on sustained waiters", func(t *testing.T) {
+		t.Parallel()
+		r := newPGRecommender()
+		locks := &postgres.PGLocks{WaitingBackends: 8, LongestWait: 30 * time.Second}
+		for i := 0; i < ruleLockSustainTicks; i++ {
+			_ = r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil)
+		}
+		got := r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil)
+		a := findByID(t, got, "lock_contention")
+		require.NotNil(t, a)
+		assert.Equal(t, SeverityCritical, a.Severity)
+	})
+
+	t.Run("does not fire on long active query with zero waiters", func(t *testing.T) {
+		t.Parallel()
+		r := newPGRecommender()
+		// LongestWait is the longest active query age, not a lock wait.
+		// With zero waiters this is not contention.
+		locks := &postgres.PGLocks{WaitingBackends: 0, LongestWait: 60 * time.Second}
+		for i := 0; i < ruleLockSustainTicks+2; i++ {
+			got := r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil)
+			assertNoID(t, got, "lock_contention")
+		}
+	})
 }
 
 func TestRuleReplicationLag(t *testing.T) {
