@@ -1936,6 +1936,269 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Postgres health (Database tab)
+  // ---------------------------------------------------------------------------
+
+  var pgCacheChart = null;
+  var pgCacheHistory = []; // [{ts:Date, ratio:Number}]
+  var PG_CACHE_HISTORY_MAX = 60; // 5 minutes at 5s polling
+
+  function unwrap(env) {
+    if (!env) return null;
+    if (env.snapshot !== undefined) return env.snapshot;
+    return env;
+  }
+
+  function renderRecommendations(payload) {
+    var card = document.getElementById('pg-recs-card');
+    var list = document.getElementById('pg-recs-list');
+    if (!card || !list) return;
+    var advs = (payload && payload.advisories) || [];
+    if (!advs.length) {
+      card.classList.add('hidden');
+      list.innerHTML = '';
+      return;
+    }
+    card.classList.remove('hidden');
+    setText('pg-recs-count', String(advs.length));
+    var html = '';
+    for (var i = 0; i < advs.length; i++) {
+      var a = advs[i];
+      html += '<div class="pg-rec sev-' + (a.severity || 'info') + '">' +
+              '<div class="pg-rec-head"><span class="pg-rec-badge">' + (a.severity || 'info') + '</span>' +
+              '<span class="pg-rec-title">' + escapeHTML(a.title || a.id || '') + '</span></div>' +
+              '<div class="pg-rec-detail">' + escapeHTML(a.detail || '') + '</div>' +
+              '</div>';
+    }
+    list.innerHTML = html;
+  }
+
+  function escapeHTML(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+    });
+  }
+
+  function renderPGFeatures(features) {
+    var f = unwrap(features) || {};
+    var version = f.server_version || (f.server_version_num ? String(f.server_version_num) : '—');
+    setText('pg-server-badge', String(version));
+    var banner = document.getElementById('pg-flavor-banner');
+    if (!banner) return;
+    var flavor = f.flavor || 'unknown';
+    if (flavor && flavor !== 'vanilla') {
+      banner.textContent = 'Detected non-vanilla Postgres flavor: ' + flavor +
+        '. Recommendations are suppressed; metrics are best-effort.';
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+      banner.textContent = '';
+    }
+  }
+
+  function renderPGOverview(overview) {
+    var o = unwrap(overview);
+    if (!o) return;
+    setText('pg-active', fmtNum(o.active_connections));
+    setText('pg-idle', fmtNum(o.idle_connections));
+    setText('pg-idle-in-txn', fmtNum(o.idle_in_txn));
+    setText('pg-conn-ratio', fmtNum(o.total_connections) + ' / ' + fmtNum(o.max_connections));
+    setText('pg-commits', fmtCompact(o.commits));
+    setText('pg-rollbacks', fmtCompact(o.rollbacks));
+    setText('pg-overview-conn', fmtNum(o.total_connections) + ' conn');
+
+    var ratio = o.cache_hit_ratio || 0;
+    setText('pg-cache-ratio', fmtPct(ratio));
+    pgCacheHistory.push({ ts: new Date(), ratio: ratio });
+    if (pgCacheHistory.length > PG_CACHE_HISTORY_MAX) pgCacheHistory.shift();
+    updateCacheChart();
+  }
+
+  function updateCacheChart() {
+    var el = document.getElementById('pg-cache-chart');
+    if (!el || !window.echarts) return;
+    if (!pgCacheChart) pgCacheChart = echarts.init(el);
+    var x = [], y = [];
+    for (var i = 0; i < pgCacheHistory.length; i++) {
+      x.push(fmtTime(pgCacheHistory[i].ts));
+      y.push((pgCacheHistory[i].ratio * 100).toFixed(2));
+    }
+    pgCacheChart.setOption({
+      grid: { left: 50, right: 20, top: 20, bottom: 30 },
+      xAxis: { type: 'category', data: x, axisLabel: { fontSize: 10 } },
+      yAxis: { type: 'value', min: 90, max: 100, axisLabel: { formatter: '{value}%' } },
+      tooltip: { trigger: 'axis' },
+      series: [{
+        type: 'line', data: y, smooth: true, showSymbol: false,
+        lineStyle: { width: 2 }, areaStyle: { opacity: 0.2 },
+        markLine: { silent: true, symbol: 'none', data: [{ yAxis: 99, label: { formatter: '99% target' } }] }
+      }]
+    });
+  }
+
+  function renderPGLocks(locks) {
+    var l = unwrap(locks);
+    if (!l) return;
+    setText('pg-locks-waiters', fmtNum(l.waiting_backends));
+    setText('pg-locks-longest', l.longest_wait || '—');
+    setText('pg-locks-active', fmtNum(l.active_locks));
+    setText('pg-locks-waiting', fmtNum(l.waiting_backends) + ' waiting');
+  }
+
+  function renderPGSizes(sizes) {
+    var s = unwrap(sizes);
+    if (!s) return;
+    setText('pg-sizes-db', fmtBytes(s.database_size_bytes || 0));
+    var tbody = document.querySelector('#pg-sizes-table tbody');
+    if (!tbody) return;
+    var tables = s.tables || [];
+    var rows = '';
+    for (var i = 0; i < tables.length; i++) {
+      var t = tables[i];
+      rows += '<tr>' +
+        '<td>' + escapeHTML(t.table_name || '') + '</td>' +
+        '<td>' + fmtBytes(t.total_bytes || 0) + '</td>' +
+        '<td>' + fmtBytes(t.heap_bytes || 0) + '</td>' +
+        '<td>' + fmtBytes(t.index_bytes || 0) + '</td>' +
+        '<td>' + fmtBytes(t.toast_bytes || 0) + '</td>' +
+        '<td>' + fmtCompact(t.row_estimate || 0) + '</td>' +
+        '</tr>';
+    }
+    tbody.innerHTML = rows || '<tr><td colspan="6" class="muted">No table data.</td></tr>';
+  }
+
+  function renderPGVacuum(vacuum) {
+    var v = unwrap(vacuum);
+    if (!v) return;
+    setText('pg-vacuum-xid', 'xid age ' + fmtCompact(v.database_xid_age || 0));
+    var tbody = document.querySelector('#pg-vacuum-table tbody');
+    if (!tbody) return;
+    var rows = '';
+    var tables = v.tables || [];
+    for (var i = 0; i < tables.length; i++) {
+      var t = tables[i];
+      rows += '<tr>' +
+        '<td>' + escapeHTML(t.table_name || '') + '</td>' +
+        '<td>' + fmtCompact(t.live_tuples || 0) + '</td>' +
+        '<td>' + fmtCompact(t.dead_tuples || 0) + '</td>' +
+        '<td>' + fmtPct(t.dead_tuple_ratio || 0) + '</td>' +
+        '<td>' + (t.last_vacuum ? fmtTime(new Date(t.last_vacuum)) : '—') + '</td>' +
+        '<td>' + (t.last_auto_vacuum ? fmtTime(new Date(t.last_auto_vacuum)) : '—') + '</td>' +
+        '<td>' + fmtCompact(t.xid_age || 0) + '</td>' +
+        '</tr>';
+    }
+    tbody.innerHTML = rows || '<tr><td colspan="7" class="muted">No vacuum data.</td></tr>';
+  }
+
+  function renderPGSlowQueries(slowQ) {
+    var q = unwrap(slowQ);
+    var empty = document.getElementById('pg-slowq-empty');
+    var tbody = document.querySelector('#pg-slowq-table tbody');
+    var table = document.getElementById('pg-slowq-table');
+    if (!tbody || !empty || !table) return;
+    if (!q || q.available === false) {
+      empty.textContent = (q && q.feature_hint) ||
+        'pg_stat_statements extension is not installed.';
+      empty.classList.remove('hidden');
+      table.classList.add('hidden');
+      setText('pg-slowq-count', '0');
+      return;
+    }
+    empty.classList.add('hidden');
+    table.classList.remove('hidden');
+    var queries = q.queries || [];
+    setText('pg-slowq-count', String(queries.length));
+    var rows = '';
+    for (var i = 0; i < queries.length; i++) {
+      var r = queries[i];
+      rows += '<tr>' +
+        '<td><code>' + escapeHTML(r.query_text || '') + '</code></td>' +
+        '<td>' + fmtCompact(r.calls || 0) + '</td>' +
+        '<td>' + fmtNum(Math.round(r.mean_exec_time_ms || 0)) + '</td>' +
+        '<td>' + fmtCompact(r.total_exec_time_ms || 0) + '</td>' +
+        '<td>' + fmtCompact(r.rows || 0) + '</td>' +
+        '<td>' + fmtPct(r.shared_hit_pct || 0) + '</td>' +
+        '</tr>';
+    }
+    tbody.innerHTML = rows || '<tr><td colspan="6" class="muted">No queries recorded yet.</td></tr>';
+  }
+
+  function renderPGBGWriter(bgw) {
+    var b = unwrap(bgw);
+    if (!b) return;
+    setText('pg-cp-timed', fmtCompact(b.checkpoints_timed));
+    setText('pg-cp-req', fmtCompact(b.checkpoints_req));
+    setText('pg-cp-write-ms', fmtCompact(b.checkpoint_write_time_ms) + ' ms');
+    setText('pg-buf-cp', fmtCompact(b.buffers_checkpoint));
+    setText('pg-buf-clean', fmtCompact(b.buffers_clean));
+    setText('pg-buf-backend', fmtCompact(b.buffers_backend));
+    setText('pg-wal-records', fmtCompact(b.wal_records));
+    setText('pg-wal-bytes', fmtBytes(b.wal_bytes || 0));
+    setText('pg-wal-fpi', fmtCompact(b.wal_fpi));
+  }
+
+  function renderPGReplication(repl) {
+    var r = unwrap(repl);
+    var card = document.getElementById('pg-replication-card');
+    var tbody = document.querySelector('#pg-repl-table tbody');
+    if (!card || !tbody) return;
+    var replicas = (r && r.replicas) || [];
+    if (!replicas.length) {
+      card.classList.add('hidden');
+      return;
+    }
+    card.classList.remove('hidden');
+    setText('pg-repl-count', String(replicas.length));
+    var rows = '';
+    for (var i = 0; i < replicas.length; i++) {
+      var rep = replicas[i];
+      rows += '<tr>' +
+        '<td>' + escapeHTML(rep.client_addr || '—') + '</td>' +
+        '<td>' + escapeHTML(rep.state || '—') + '</td>' +
+        '<td>' + escapeHTML(rep.sync_state || '—') + '</td>' +
+        '<td>' + fmtMs((rep.write_lag_sec || 0) * 1000) + '</td>' +
+        '<td>' + fmtMs((rep.flush_lag_sec || 0) * 1000) + '</td>' +
+        '<td>' + fmtBytes(rep.replay_lag_bytes || 0) + '</td>' +
+        '<td>' + (rep.replay_lag_sec || 0).toFixed(1) + ' s</td>' +
+        '</tr>';
+    }
+    tbody.innerHTML = rows;
+  }
+
+  function fetchPGHealth() {
+    fetch('api/pg/health')
+      .then(function (resp) {
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return resp.json();
+      })
+      .then(function (data) {
+        renderPGFeatures(data.pg_features);
+        renderPGOverview(data.pg_overview);
+        renderPGLocks(data.pg_locks);
+        renderPGSizes(data.pg_sizes);
+        renderPGVacuum(data.pg_vacuum);
+        renderPGSlowQueries(data.pg_slow_queries);
+        renderPGBGWriter(data.pg_bgwriter_wal);
+        renderPGReplication(data.pg_replication);
+      })
+      .catch(function (err) {
+        console.warn('Failed to fetch pg health:', err);
+      });
+  }
+
+  function fetchPGRecommendations() {
+    fetch('api/pg/recommendations')
+      .then(function (resp) {
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return resp.json();
+      })
+      .then(renderRecommendations)
+      .catch(function (err) {
+        console.warn('Failed to fetch pg recommendations:', err);
+      });
+  }
+
+  // ---------------------------------------------------------------------------
   // Window resize handling for ECharts
   // ---------------------------------------------------------------------------
 
@@ -1951,7 +2214,7 @@
 
   // Map from tab id to the chart instances that need a resize when shown.
   // Populated lazily on first switch so chart instances are already created.
-  var TAB_IDS = ['overview', 'watch', 'rpc', 'infrastructure', 'storage'];
+  var TAB_IDS = ['overview', 'watch', 'rpc', 'infrastructure', 'database', 'storage'];
 
   // resizeAllCharts calls resize() on every known ECharts instance.
   // Called after the target tab panel becomes visible so charts render
@@ -1967,6 +2230,7 @@
     if (processNetChart)  processNetChart.resize();
     if (processDiskChart) processDiskChart.resize();
     if (grpcConnChart) grpcConnChart.resize();
+    if (pgCacheChart) pgCacheChart.resize();
     var ids = Object.keys(rpcCharts);
     for (var i = 0; i < ids.length; i++) {
       var pair = rpcCharts[ids[i]];
@@ -2053,9 +2317,13 @@
   initTabs();
   fetchMetrics();
   fetchRPCHistory();
+  fetchPGHealth();
+  fetchPGRecommendations();
 
   // Poll every 5 seconds
   setInterval(fetchMetrics, POLL_INTERVAL);
   setInterval(fetchRPCHistory, POLL_INTERVAL);
+  setInterval(fetchPGHealth, POLL_INTERVAL);
+  setInterval(fetchPGRecommendations, POLL_INTERVAL);
 
 })();

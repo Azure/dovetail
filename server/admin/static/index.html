@@ -19,8 +19,9 @@
   <a href="#overview"        data-tab="overview"        class="active">Overview</a>
   <a href="#watch"           data-tab="watch"                         >Watch</a>
   <a href="#rpc"             data-tab="rpc"                           >RPC Performance</a>
-  <a href="#infrastructure"  data-tab="infrastructure"               >Infrastructure</a>
-  <a href="#storage"         data-tab="storage"                       >Storage</a>
+ <a href="#infrastructure"  data-tab="infrastructure"               >Infrastructure</a>
+ <a href="#database"        data-tab="database"                      >Database</a>
+ <a href="#storage"         data-tab="storage"                       >Storage</a>
 </nav>
 
 <div class="dashboard" id="dashboard">
@@ -307,6 +308,164 @@
           <div class="stat"><div class="stat-value warning" id="pool-livepoll-acquired">—</div><div class="stat-label">LivePoll Busy</div></div>
         </div>
         <div class="chart-container" id="pool-chart"></div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- Database (Postgres health) -->
+  <section class="section tab-panel hidden" id="tab-database">
+    <div class="section-grid section-grid-1">
+
+      <!-- Server / flavor banner -->
+      <div class="card" id="pg-server-card">
+        <div class="card-header">
+          <span class="card-title">Postgres Server</span>
+          <span class="card-badge" id="pg-server-badge">—</span>
+        </div>
+        <div class="card-subtitle" id="pg-server-subtitle">Backend version and detected feature set.</div>
+        <div id="pg-flavor-banner" class="pg-banner hidden"></div>
+      </div>
+
+      <!-- Recommendations -->
+      <div class="card hidden" id="pg-recs-card">
+        <div class="card-header">
+          <span class="card-title">Recommendations</span>
+          <span class="card-badge" id="pg-recs-count">0</span>
+        </div>
+        <div class="card-subtitle">Rule-engine advisories. Suppressed on non-vanilla Postgres flavors.</div>
+        <div id="pg-recs-list"></div>
+      </div>
+
+      <!-- Sizes & Growth -->
+      <div class="card" id="pg-sizes-card">
+        <div class="card-header">
+          <span class="card-title">Sizes &amp; Growth</span>
+          <span class="card-badge" id="pg-sizes-db">—</span>
+        </div>
+        <div class="card-subtitle">Database, table, and index footprint.</div>
+        <table class="data-table" id="pg-sizes-table">
+          <thead><tr><th>Table</th><th>Total</th><th>Heap</th><th>Indexes</th><th>Toast</th><th>Rows (est.)</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+
+      <!-- Connections & Activity -->
+      <div class="card" id="pg-overview-card">
+        <div class="card-header">
+          <span class="card-title">Connections &amp; Activity</span>
+          <span class="card-badge" id="pg-overview-conn">—</span>
+        </div>
+        <div class="card-subtitle">Live backends by state, transactions, and commit/rollback rates.</div>
+        <table class="rev-table">
+          <tbody>
+            <tr>
+              <td class="rev-label">Active</td><td class="rev-value primary" id="pg-active">—</td>
+              <td class="rev-label">Idle</td><td class="rev-value" id="pg-idle">—</td>
+              <td class="rev-label">Idle in Txn</td><td class="rev-value warning" id="pg-idle-in-txn">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">Total / Max</td><td class="rev-value" id="pg-conn-ratio">—</td>
+              <td class="rev-label">Commits</td><td class="rev-value success" id="pg-commits">—</td>
+              <td class="rev-label">Rollbacks</td><td class="rev-value warning" id="pg-rollbacks">—</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Cache Hit Ratio -->
+      <div class="card" id="pg-cache-card">
+        <div class="card-header">
+          <span class="card-title">Buffer Cache Hit Ratio</span>
+          <span class="card-badge" id="pg-cache-ratio">—</span>
+        </div>
+        <div class="card-subtitle">Target ≥ 99%. Sustained values below 95% typically indicate the working set does not fit in shared_buffers.</div>
+        <div class="chart-container" id="pg-cache-chart"></div>
+      </div>
+
+      <!-- Vacuum & Bloat -->
+      <div class="card" id="pg-vacuum-card">
+        <div class="card-header">
+          <span class="card-title">Vacuum &amp; Bloat</span>
+          <span class="card-badge" id="pg-vacuum-xid">xid age —</span>
+        </div>
+        <div class="card-subtitle">Per-table dead tuples, last (auto)vacuum, and relfrozenxid age.</div>
+        <table class="data-table" id="pg-vacuum-table">
+          <thead><tr><th>Table</th><th>Live</th><th>Dead</th><th>Dead %</th><th>Last Vacuum</th><th>Last Autovacuum</th><th>xid age</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+
+      <!-- Slow Queries -->
+      <div class="card" id="pg-slowq-card">
+        <div class="card-header">
+          <span class="card-title">Top Slow Queries</span>
+          <span class="card-badge" id="pg-slowq-count">—</span>
+        </div>
+        <div class="card-subtitle">Top 10 by mean execution time, from pg_stat_statements.</div>
+        <div id="pg-slowq-empty" class="pg-empty hidden"></div>
+        <table class="data-table" id="pg-slowq-table">
+          <thead><tr><th>Query</th><th>Calls</th><th>Mean (ms)</th><th>Total (ms)</th><th>Rows</th><th>Buf Hit %</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+
+      <!-- BGWriter / Checkpoints / WAL -->
+      <div class="card" id="pg-bgw-card">
+        <div class="card-header">
+          <span class="card-title">BGWriter, Checkpoints &amp; WAL</span>
+        </div>
+        <div class="card-subtitle">Background writer activity, checkpoint mix, and WAL throughput.</div>
+        <table class="rev-table">
+          <tbody>
+            <tr>
+              <td class="rev-label">Timed CP</td><td class="rev-value success" id="pg-cp-timed">—</td>
+              <td class="rev-label">Requested CP</td><td class="rev-value warning" id="pg-cp-req">—</td>
+              <td class="rev-label">Write Time</td><td class="rev-value" id="pg-cp-write-ms">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">Buffers (CP)</td><td class="rev-value" id="pg-buf-cp">—</td>
+              <td class="rev-label">Buffers (Clean)</td><td class="rev-value" id="pg-buf-clean">—</td>
+              <td class="rev-label">Buffers (Backend)</td><td class="rev-value" id="pg-buf-backend">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label">WAL Records</td><td class="rev-value" id="pg-wal-records">—</td>
+              <td class="rev-label">WAL Bytes</td><td class="rev-value primary" id="pg-wal-bytes">—</td>
+              <td class="rev-label">WAL FPI</td><td class="rev-value" id="pg-wal-fpi">—</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Locks -->
+      <div class="card" id="pg-locks-card">
+        <div class="card-header">
+          <span class="card-title">Locks</span>
+          <span class="card-badge" id="pg-locks-waiting">0 waiting</span>
+        </div>
+        <div class="card-subtitle">Backends waiting on locks and the longest active query in flight.</div>
+        <table class="rev-table">
+          <tbody>
+            <tr>
+              <td class="rev-label">Waiting Backends</td><td class="rev-value warning" id="pg-locks-waiters">—</td>
+              <td class="rev-label">Longest Wait</td><td class="rev-value" id="pg-locks-longest">—</td>
+              <td class="rev-label">Active Locks</td><td class="rev-value" id="pg-locks-active">—</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Replication -->
+      <div class="card hidden" id="pg-replication-card">
+        <div class="card-header">
+          <span class="card-title">Replication</span>
+          <span class="card-badge" id="pg-repl-count">0</span>
+        </div>
+        <div class="card-subtitle">Streaming replicas and their replay lag.</div>
+        <table class="data-table" id="pg-repl-table">
+          <thead><tr><th>Client</th><th>State</th><th>Sync</th><th>Write Lag</th><th>Flush Lag</th><th>Replay Lag (B)</th><th>Replay Lag (s)</th></tr></thead>
+          <tbody></tbody>
+        </table>
       </div>
 
     </div>
