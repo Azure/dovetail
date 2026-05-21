@@ -119,6 +119,11 @@ html, body {
   display: none;
 }
 
+/* Generic hidden utility — used by JS to toggle cards, banners, tables */
+.hidden {
+  display: none !important;
+}
+
 /* Dashboard layout — vertical stack of sections */
 .dashboard {
   display: flex;
