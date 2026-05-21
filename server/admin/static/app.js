@@ -2043,7 +2043,7 @@
     setText('pg-overview-conn', fmtNum(o.total_connections) + ' conn');
 
     var ratio = o.cache_hit_ratio || 0;
-    setText('pg-cache-ratio', fmtPct(ratio));
+    setText('pg-cache-ratio', fmtPct(ratio * 100));
     pgCacheHistory.push({ ts: new Date(), ratio: ratio });
     if (pgCacheHistory.length > PG_CACHE_HISTORY_MAX) pgCacheHistory.shift();
     updateCacheChart();
@@ -2116,7 +2116,7 @@
         '<td>' + escapeHTML(t.table_name || '') + '</td>' +
         '<td>' + fmtCompact(t.live_tuples || 0) + '</td>' +
         '<td>' + fmtCompact(t.dead_tuples || 0) + '</td>' +
-        '<td>' + fmtPct(t.dead_tuple_ratio || 0) + '</td>' +
+        '<td>' + fmtPct((t.dead_tuple_ratio || 0) * 100) + '</td>' +
         '<td>' + (t.last_vacuum ? fmtTime(new Date(t.last_vacuum)) : '—') + '</td>' +
         '<td>' + (t.last_auto_vacuum ? fmtTime(new Date(t.last_auto_vacuum)) : '—') + '</td>' +
         '<td>' + fmtCompact(t.xid_age || 0) + '</td>' +
@@ -2152,7 +2152,7 @@
         '<td>' + fmtNum(Math.round(r.mean_exec_time_ms || 0)) + '</td>' +
         '<td>' + fmtCompact(r.total_exec_time_ms || 0) + '</td>' +
         '<td>' + fmtCompact(r.rows || 0) + '</td>' +
-        '<td>' + fmtPct(r.shared_hit_pct || 0) + '</td>' +
+        '<td>' + fmtPct((r.shared_hit_pct || 0) * 100) + '</td>' +
         '</tr>';
     }
     tbody.innerHTML = rows || '<tr><td colspan="6" class="muted">No queries recorded yet.</td></tr>';
@@ -2174,7 +2174,7 @@
             '<td>' + fmtNum(Math.round(c.mean_exec_time_ms || 0)) + '</td>' +
             '<td>' + fmtCompact(c.total_exec_time_ms || 0) + '</td>' +
             '<td>' + fmtCompact(c.rows || 0) + '</td>' +
-            '<td>' + fmtPct(c.shared_hit_pct || 0) + '</td>' +
+            '<td>' + fmtPct((c.shared_hit_pct || 0) * 100) + '</td>' +
             '</tr>';
         }
         tcTbody.innerHTML = tcRows;

@@ -618,14 +618,13 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 
 	// Query kv_latest for key prefix distribution.
 	// Uses a bytea prefix check to avoid calling encode() on every row —
-	// only rows matching /registry/ (0x2f72656769737472792f) are decoded.
-	// The CTE ensures encode()+split_part() run only on matching keys,
-	// and folds the active-key count into the same scan.
+	// only rows matching /registry/ are decoded via encode()+split_part().
+	// The CTE ensures the expensive text conversion runs only on matching keys.
 	rows, err := pool.Query(ctx, `
 		WITH classified AS (
 			SELECT
 				CASE
-					WHEN substring(key from 1 for 10) = '\x2f72656769737472792f'::bytea
+					WHEN position(decode('2f72656769737472792f', 'hex') in key) = 1
 					THEN split_part(encode(key, 'escape'), '/', 3)
 					ELSE '(other)'
 				END AS resource_type
