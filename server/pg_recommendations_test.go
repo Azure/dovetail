@@ -152,13 +152,55 @@ func TestRuleAutoVacuumLag(t *testing.T) {
 
 func TestRuleCheckpointPressure_SustainAndReset(t *testing.T) {
 	t.Parallel()
-	r := newPGRecommender()
-	bgw := &postgres.PGBGWriterWAL{CheckpointsTimed: 5, CheckpointsReq: 95}
-	for i := 0; i < ruleCheckpointSustainTicks-1; i++ {
-		assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, bgw, nil), "checkpoint_pressure")
-	}
-	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, bgw, nil)
-	require.NotNil(t, findByID(t, got, "checkpoint_pressure"))
+
+	t.Run("fires after sustain on high request-driven ratio", func(t *testing.T) {
+		t.Parallel()
+		r := newPGRecommender()
+		// First sample: no prev yet, rule cannot fire.
+		assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil,
+			&postgres.PGBGWriterWAL{CheckpointsTimed: 5, CheckpointsReq: 5}, nil), "checkpoint_pressure")
+		// Each subsequent sample adds 1 timed + 9 requested checkpoints
+		// → 90% req over the delta window, well above the 75% threshold,
+		// and 10 events satisfies ruleCheckpointMinEvents.
+		timed, req := int64(5), int64(5)
+		for i := 0; i < ruleCheckpointSustainTicks-1; i++ {
+			timed++
+			req += 9
+			bgw := &postgres.PGBGWriterWAL{CheckpointsTimed: timed, CheckpointsReq: req}
+			assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, bgw, nil), "checkpoint_pressure")
+		}
+		timed++
+		req += 9
+		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil,
+			&postgres.PGBGWriterWAL{CheckpointsTimed: timed, CheckpointsReq: req}, nil)
+		require.NotNil(t, findByID(t, got, "checkpoint_pressure"))
+	})
+
+	t.Run("sustain resets when delta-window ratio drops", func(t *testing.T) {
+		t.Parallel()
+		r := newPGRecommender()
+		// Prime baseline.
+		assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil,
+			&postgres.PGBGWriterWAL{CheckpointsTimed: 5, CheckpointsReq: 5}, nil), "checkpoint_pressure")
+		// Two ticks above threshold (not enough to fire).
+		timed, req := int64(5), int64(5)
+		for i := 0; i < 2; i++ {
+			timed++
+			req += 9
+			assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil,
+				&postgres.PGBGWriterWAL{CheckpointsTimed: timed, CheckpointsReq: req}, nil), "checkpoint_pressure")
+		}
+		// Now a healthy window: 9 timed + 1 requested → 10% req, below threshold.
+		timed += 9
+		req++
+		assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil,
+			&postgres.PGBGWriterWAL{CheckpointsTimed: timed, CheckpointsReq: req}, nil), "checkpoint_pressure")
+		// One more tick above threshold should not fire because sustain reset.
+		timed++
+		req += 9
+		assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil,
+			&postgres.PGBGWriterWAL{CheckpointsTimed: timed, CheckpointsReq: req}, nil), "checkpoint_pressure")
+	})
 }
 
 func TestRuleSlowQueryHotspot_UnavailableSuppresses(t *testing.T) {

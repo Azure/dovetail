@@ -44,8 +44,9 @@ const (
 	ruleDeadTuplesMin          = 1000          // absolute floor; ignores trivially-small tables
 	ruleWraparoundCritical     = 1_500_000_000 // out of 2^31
 	ruleWraparoundWarning      = 1_000_000_000
-	ruleCheckpointReqRatio     = 0.5 // requested / (timed + requested)
+	ruleCheckpointReqRatio     = 0.75 // requested / (timed + requested) within delta window
 	ruleCheckpointSustainTicks = 4
+	ruleCheckpointMinEvents    = 5 // checkpoints in the delta window before the rule may fire
 	ruleSlowQueryMeanMs        = 100.0
 	ruleLockWaitSeconds        = 5.0
 	ruleLockSustainTicks       = 3
@@ -69,6 +70,7 @@ type pgRecommender struct {
 	lastIndexes  *postgres.PGIndexes
 	lastSlowQ    *postgres.PGSlowQueries
 	lastBGW      *postgres.PGBGWriterWAL
+	prevBGW      *postgres.PGBGWriterWAL // previous sample, used for delta-window checkpoint pressure
 	lastRepl     *postgres.PGReplication
 }
 
@@ -112,6 +114,7 @@ func (r *pgRecommender) Evaluate(
 		r.lastSlowQ = slowQ
 	}
 	if bgw != nil {
+		r.prevBGW = r.lastBGW
 		r.lastBGW = bgw
 	}
 	if repl != nil {
@@ -317,14 +320,27 @@ func (r *pgRecommender) ruleWraparound() *Advisory {
 
 func (r *pgRecommender) ruleCheckpointPressure() *Advisory {
 	const id = "checkpoint_pressure"
-	if r.lastBGW == nil {
+	if r.lastBGW == nil || r.prevBGW == nil {
 		return nil
 	}
-	total := r.lastBGW.CheckpointsTimed + r.lastBGW.CheckpointsReq
-	if total < 10 {
+	// Compute deltas across the most recent sample window so the rule reflects
+	// current behaviour rather than the cumulative ratio since pg_stat_reset.
+	// Cumulative ratios can stay above threshold indefinitely even after the
+	// underlying write burst has passed.
+	dTimed := r.lastBGW.CheckpointsTimed - r.prevBGW.CheckpointsTimed
+	dReq := r.lastBGW.CheckpointsReq - r.prevBGW.CheckpointsReq
+	if dTimed < 0 || dReq < 0 {
+		// stats were reset between samples; rebase on next tick.
+		r.sustainReset(id)
 		return nil
 	}
-	ratio := float64(r.lastBGW.CheckpointsReq) / float64(total)
+	total := dTimed + dReq
+	if total < ruleCheckpointMinEvents {
+		// Not enough checkpoints in the window to draw a conclusion; do not
+		// reset the sustain counter so a long, slow burn still trips.
+		return nil
+	}
+	ratio := float64(dReq) / float64(total)
 	if ratio < ruleCheckpointReqRatio {
 		r.sustainReset(id)
 		return nil
@@ -336,9 +352,11 @@ func (r *pgRecommender) ruleCheckpointPressure() *Advisory {
 		ID:       id,
 		Severity: SeverityWarning,
 		Title:    "Requested checkpoints dominate timed checkpoints",
-		Detail: fmt.Sprintf("%.0f%% of checkpoints are request-driven (%d / %d). "+
-			"Increase max_wal_size or checkpoint_timeout to reduce I/O spikes.",
-			ratio*100, r.lastBGW.CheckpointsReq, total),
+		Detail: fmt.Sprintf("In the recent window, %.0f%% of checkpoints were request-driven (%d / %d), "+
+			"meaning max_wal_size is being hit before checkpoint_timeout elapses. "+
+			"Each request-driven checkpoint can cause a brief fsync I/O spike that stalls etcd writes; "+
+			"raise max_wal_size (or, less commonly, checkpoint_timeout) to spread the work over time.",
+			ratio*100, dReq, total),
 		Metric: "pg_bgwriter_wal.checkpoints_req",
 	}
 }
