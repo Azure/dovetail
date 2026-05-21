@@ -25,11 +25,13 @@ const (
 // Advisory is one rule-engine recommendation. Stable IDs allow the UI to
 // dedupe and link to documentation.
 type Advisory struct {
-	ID       string   `json:"id"`
-	Severity Severity `json:"severity"`
-	Title    string   `json:"title"`
-	Detail   string   `json:"detail"`
-	Metric   string   `json:"metric,omitempty"`
+	ID          string   `json:"id"`
+	Severity    Severity `json:"severity"`
+	Title       string   `json:"title"`
+	Detail      string   `json:"detail"`
+	Subject     string   `json:"subject,omitempty"`     // e.g. truncated query, table name, replica addr
+	Remediation string   `json:"remediation,omitempty"` // actionable imperative sentence(s)
+	Metric      string   `json:"metric,omitempty"`
 }
 
 // Rule thresholds. Conservative defaults intended to fire on sustained
@@ -238,12 +240,12 @@ func (r *pgRecommender) ruleCacheHit() *Advisory {
 		return nil
 	}
 	return &Advisory{
-		ID:       id,
-		Severity: SeverityWarning,
-		Title:    "Buffer cache hit ratio is below 95%",
-		Detail: fmt.Sprintf("Sustained cache hit ratio of %.1f%% indicates the working set does not fit in shared_buffers. "+
-			"Consider increasing shared_buffers or scaling up RAM.", r.lastOverview.CacheHitRatio*100),
-		Metric: "pg_overview.cache_hit_ratio",
+		ID:          id,
+		Severity:    SeverityWarning,
+		Title:       "Buffer cache hit ratio is below 95%",
+		Detail:      fmt.Sprintf("Sustained cache hit ratio of %.1f%% — the working set does not fit in shared_buffers.", r.lastOverview.CacheHitRatio*100),
+		Remediation: "Increase shared_buffers or scale up RAM.",
+		Metric:      "pg_overview.cache_hit_ratio",
 	}
 }
 
@@ -265,12 +267,12 @@ func (r *pgRecommender) rulePoolSaturation() *Advisory {
 		sev = SeverityCritical
 	}
 	return &Advisory{
-		ID:       id,
-		Severity: sev,
-		Title:    "Connection pool is saturating",
-		Detail: fmt.Sprintf("Active backends = %d / %d (%.0f%%). Increase max_connections, lower client pool sizes, "+
-			"or add a connection pooler (pgbouncer).", r.lastOverview.TotalConnections, r.lastOverview.MaxConnections, ratio*100),
-		Metric: "pg_overview.total_connections",
+		ID:          id,
+		Severity:    sev,
+		Title:       "Connection pool is saturating",
+		Detail:      fmt.Sprintf("Active backends = %d / %d (%.0f%%).", r.lastOverview.TotalConnections, r.lastOverview.MaxConnections, ratio*100),
+		Remediation: "Increase max_connections, lower client pool sizes, or add a connection pooler (pgbouncer).",
+		Metric:      "pg_overview.total_connections",
 	}
 }
 
@@ -287,12 +289,12 @@ func (r *pgRecommender) ruleIdleInTxn() *Advisory {
 		return nil
 	}
 	return &Advisory{
-		ID:       id,
-		Severity: SeverityWarning,
-		Title:    "Backends are idle inside transactions",
-		Detail: fmt.Sprintf("%d backends are idle in transaction. These hold locks and pin xmin horizons, blocking vacuum. "+
-			"Set idle_in_transaction_session_timeout or fix the application's transaction boundaries.", r.lastOverview.IdleInTxn),
-		Metric: "pg_overview.idle_in_txn",
+		ID:          id,
+		Severity:    SeverityWarning,
+		Title:       "Backends are idle inside transactions",
+		Detail:      fmt.Sprintf("%d backends are idle in transaction — these hold locks and pin xmin horizons, blocking vacuum.", r.lastOverview.IdleInTxn),
+		Remediation: "Set idle_in_transaction_session_timeout or fix the application's transaction boundaries.",
+		Metric:      "pg_overview.idle_in_txn",
 	}
 }
 
@@ -330,13 +332,13 @@ func (r *pgRecommender) ruleAutoVacuumLag() *Advisory {
 		return nil
 	}
 	return &Advisory{
-		ID:       id,
-		Severity: SeverityWarning,
-		Title:    "Autovacuum is falling behind",
-		Detail: fmt.Sprintf("Table %q has %d dead tuples (%.0f%% of live) and has not been vacuumed in over %.0fh. "+
-			"Tune autovacuum_vacuum_scale_factor or run VACUUM manually.",
-			worst.TableName, worst.DeadTuples, worst.DeadTupleRatio*100, ruleAutoVacuumLagHours),
-		Metric: "pg_vacuum.tables",
+		ID:          id,
+		Severity:    SeverityWarning,
+		Title:       "Autovacuum is falling behind",
+		Subject:     worst.TableName,
+		Detail:      fmt.Sprintf("%d dead tuples (%.0f%% of live), not vacuumed in over %.0fh.", worst.DeadTuples, worst.DeadTupleRatio*100, ruleAutoVacuumLagHours),
+		Remediation: "Tune autovacuum_vacuum_scale_factor or run VACUUM manually.",
+		Metric:      "pg_vacuum.tables",
 	}
 }
 
@@ -359,12 +361,12 @@ func (r *pgRecommender) ruleWraparound() *Advisory {
 		sev = SeverityCritical
 	}
 	return &Advisory{
-		ID:       id,
-		Severity: sev,
-		Title:    "Transaction ID wraparound risk",
-		Detail: fmt.Sprintf("Maximum relfrozenxid age is %d (limit 2^31 = 2,147,483,648). "+
-			"Run VACUUM FREEZE on the oldest tables and confirm autovacuum is running.", age),
-		Metric: "pg_vacuum.database_xid_age",
+		ID:          id,
+		Severity:    sev,
+		Title:       "Transaction ID wraparound risk",
+		Detail:      fmt.Sprintf("Maximum relfrozenxid age is %d (limit 2^31 = 2,147,483,648).", age),
+		Remediation: "Run VACUUM FREEZE on the oldest tables and confirm autovacuum is running.",
+		Metric:      "pg_vacuum.database_xid_age",
 	}
 }
 
@@ -402,11 +404,10 @@ func (r *pgRecommender) ruleCheckpointPressure() *Advisory {
 		ID:       id,
 		Severity: SeverityWarning,
 		Title:    "Requested checkpoints dominate timed checkpoints",
-		Detail: fmt.Sprintf("In the recent window, %.0f%% of checkpoints were request-driven (%d / %d), "+
-			"meaning max_wal_size is being hit before checkpoint_timeout elapses. "+
-			"Each request-driven checkpoint can cause a brief fsync I/O spike that stalls etcd writes; "+
-			"raise max_wal_size (or, less commonly, checkpoint_timeout) to spread the work over time.",
+		Detail: fmt.Sprintf("%.0f%% of checkpoints were request-driven (%d / %d) — max_wal_size is being hit before checkpoint_timeout elapses.",
 			ratio*100, dReq, total),
+		Remediation: "Each request-driven checkpoint causes a brief fsync I/O spike that stalls etcd writes. " +
+			"Raise max_wal_size (or, less commonly, checkpoint_timeout) to spread the work over time.",
 		Metric: "pg_bgwriter_wal.checkpoints_req",
 	}
 }
@@ -424,26 +425,27 @@ func (r *pgRecommender) ruleSlowQueryHotspot() *Advisory {
 	snippet := truncateQuery(top.QueryText, 80)
 	hitPct := top.SharedHitPct * 100
 
-	var suggestion string
+	var remediation string
 	switch {
 	case top.SharedHitPct >= 0.95:
-		suggestion = "The data is fully cached, so this is CPU-bound — likely a sort, hash, or " +
+		remediation = "The data is fully cached, so this is CPU-bound — likely a sort, hash, or " +
 			"aggregation. Inspect the plan with EXPLAIN (ANALYZE, BUFFERS) and look for expensive " +
 			"Sort/HashAggregate nodes; an index alone is unlikely to help."
 	case top.SharedHitPct < 0.50:
-		suggestion = "Most reads are missing the buffer cache. Consider adding an index, increasing " +
+		remediation = "Most reads are missing the buffer cache. Consider adding an index, increasing " +
 			"shared_buffers, or revisiting the query shape."
 	default:
-		suggestion = "Review the plan with EXPLAIN (ANALYZE, BUFFERS) and consider an appropriate index."
+		remediation = "Review the plan with EXPLAIN (ANALYZE, BUFFERS) and consider an appropriate index."
 	}
 
 	return &Advisory{
-		ID:       id,
-		Severity: SeverityInfo,
-		Title:    "A query is dominating execution time",
-		Detail: fmt.Sprintf("%q (queryid %d) averages %.0fms over %d calls (%.0f%% buffer hit rate). %s",
-			snippet, top.QueryID, top.MeanExecTimeMs, top.Calls, hitPct, suggestion),
-		Metric: "pg_slow_queries.queries[0]",
+		ID:          id,
+		Severity:    SeverityInfo,
+		Title:       fmt.Sprintf("A query is dominating execution time (queryid %d)", top.QueryID),
+		Subject:     snippet,
+		Detail:      fmt.Sprintf("Mean %.0fms over %d calls (%.0f%% buffer hit rate).", top.MeanExecTimeMs, top.Calls, hitPct),
+		Remediation: remediation,
+		Metric:      "pg_slow_queries.queries[0]",
 	}
 }
 
@@ -467,13 +469,12 @@ func (r *pgRecommender) ruleLockContention() *Advisory {
 		sev = SeverityCritical
 	}
 	return &Advisory{
-		ID:       id,
-		Severity: sev,
-		Title:    "Sustained lock waits detected",
-		Detail: fmt.Sprintf("%d backend(s) waiting on locks (longest active query age %s). "+
-			"Inspect pg_stat_activity for blocking sessions.",
-			r.lastLocks.WaitingBackends, r.lastLocks.LongestWait),
-		Metric: "pg_locks.waiting_backends",
+		ID:          id,
+		Severity:    sev,
+		Title:       "Sustained lock waits detected",
+		Detail:      fmt.Sprintf("%d backend(s) waiting on locks (longest active query age %s).", r.lastLocks.WaitingBackends, r.lastLocks.LongestWait),
+		Remediation: "Inspect pg_stat_activity for blocking sessions.",
+		Metric:      "pg_locks.waiting_backends",
 	}
 }
 
@@ -496,12 +497,13 @@ func (r *pgRecommender) ruleReplicationLag() *Advisory {
 		sev = SeverityCritical
 	}
 	return &Advisory{
-		ID:       id,
-		Severity: sev,
-		Title:    "Replica is falling behind",
-		Detail: fmt.Sprintf("Replica %s is %d bytes behind on replay (%.1fs lag). "+
-			"Check network throughput and replica I/O.", worst.ClientAddr, worst.ReplayLagBytes, worst.ReplayLagSec),
-		Metric: "pg_replication.replicas",
+		ID:          id,
+		Severity:    sev,
+		Title:       "Replica is falling behind",
+		Subject:     worst.ClientAddr,
+		Detail:      fmt.Sprintf("%d bytes behind on replay (%.1fs lag).", worst.ReplayLagBytes, worst.ReplayLagSec),
+		Remediation: "Check network throughput and replica I/O.",
+		Metric:      "pg_replication.replicas",
 	}
 }
 

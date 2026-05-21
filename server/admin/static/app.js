@@ -1966,9 +1966,15 @@
       var a = advs[i];
       html += '<div class="pg-rec sev-' + (a.severity || 'info') + '">' +
               '<div class="pg-rec-head"><span class="pg-rec-badge">' + (a.severity || 'info') + '</span>' +
-              '<span class="pg-rec-title">' + escapeHTML(a.title || a.id || '') + '</span></div>' +
-              '<div class="pg-rec-detail">' + escapeHTML(a.detail || '') + '</div>' +
-              '</div>';
+              '<span class="pg-rec-title">' + escapeHTML(a.title || a.id || '') + '</span></div>';
+      if (a.subject) {
+        html += '<div class="advisory-query">' + escapeHTML(a.subject) + '</div>';
+      }
+      html += '<div class="pg-rec-detail">' + escapeHTML(a.detail || '') + '</div>';
+      if (a.remediation) {
+        html += '<div class="advisory-remediation">' + escapeHTML(a.remediation) + '</div>';
+      }
+      html += '</div>';
     }
     list.innerHTML = html;
   }

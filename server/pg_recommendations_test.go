@@ -228,9 +228,9 @@ func TestRuleSlowQueryHotspot_Fires(t *testing.T) {
 		a := findByID(t, got, "slow_query_hotspot")
 		require.NotNil(t, a)
 		assert.Equal(t, SeverityInfo, a.Severity)
-		assert.Contains(t, a.Detail, "consider an appropriate index")
-		assert.Contains(t, a.Detail, "SELECT * FROM kv_events")
-		assert.Contains(t, a.Detail, "queryid 42")
+		assert.Contains(t, a.Title, "queryid 42")
+		assert.Contains(t, a.Subject, "SELECT * FROM kv_events")
+		assert.Contains(t, a.Remediation, "consider an appropriate index")
 	})
 
 	t.Run("high hit rate suggests CPU-bound", func(t *testing.T) {
@@ -245,8 +245,8 @@ func TestRuleSlowQueryHotspot_Fires(t *testing.T) {
 		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil)
 		a := findByID(t, got, "slow_query_hotspot")
 		require.NotNil(t, a)
-		assert.Contains(t, a.Detail, "CPU-bound")
-		assert.Contains(t, a.Detail, "an index alone is unlikely to help")
+		assert.Contains(t, a.Remediation, "CPU-bound")
+		assert.Contains(t, a.Remediation, "an index alone is unlikely to help")
 	})
 
 	t.Run("low hit rate suggests shared_buffers", func(t *testing.T) {
@@ -261,7 +261,7 @@ func TestRuleSlowQueryHotspot_Fires(t *testing.T) {
 		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil)
 		a := findByID(t, got, "slow_query_hotspot")
 		require.NotNil(t, a)
-		assert.Contains(t, a.Detail, "missing the buffer cache")
+		assert.Contains(t, a.Remediation, "missing the buffer cache")
 	})
 }
 
