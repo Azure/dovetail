@@ -57,6 +57,7 @@ type PGFeatures struct {
 	HasPgStatIO         bool     `json:"has_pg_stat_io"`           // PG16+
 	HasPgStatCheckpoint bool     `json:"has_pg_stat_checkpointer"` // PG17+
 	HasPgstattuple      bool     `json:"has_pgstattuple"`
+	HasSystemStats      bool     `json:"has_system_stats"`
 	HasReadAllStats     bool     `json:"has_read_all_stats"`
 }
 
@@ -217,6 +218,93 @@ type PGReplication struct {
 	Replicas []PGReplica `json:"replicas"`
 }
 
+// PGIOByBackend is a per-backend-type slice of pg_stat_io. Only emitted when
+// HasPgStatIO is true.
+type PGIOByBackend struct {
+	BackendType string `json:"backend_type"`
+	Reads       int64  `json:"reads"`
+	Writes      int64  `json:"writes"`
+	Extends     int64  `json:"extends"`
+	Hits        int64  `json:"hits"`
+	ReadBytes   int64  `json:"read_bytes"`
+	WriteBytes  int64  `json:"write_bytes"`
+}
+
+// PGIO is the database-side I/O snapshot. Cumulative counters; the collector
+// converts them into per-second rates.
+type PGIO struct {
+	SampledAt      time.Time       `json:"sampled_at"`
+	DatabaseHit    int64           `json:"database_hit"`
+	DatabaseRead   int64           `json:"database_read"`
+	TempBytes      int64           `json:"temp_bytes"`
+	Deadlocks      int64           `json:"deadlocks"`
+	XactCommit     int64           `json:"xact_commit"`
+	XactRollback   int64           `json:"xact_rollback"`
+	WALBytes       int64           `json:"wal_bytes"`
+	WALBuffersFull int64           `json:"wal_buffers_full"`
+	WALWriteTimeMs float64         `json:"wal_write_time_ms"`
+	WALSyncTimeMs  float64         `json:"wal_sync_time_ms"`
+	ByBackend      []PGIOByBackend `json:"by_backend,omitempty"`
+}
+
+// PGHostCPU is the host-side CPU breakdown as percentages summing to ~100.
+type PGHostCPU struct {
+	UsrPct    float64 `json:"usr_pct"`
+	SysPct    float64 `json:"sys_pct"`
+	IdlePct   float64 `json:"idle_pct"`
+	IOWaitPct float64 `json:"iowait_pct"`
+}
+
+// PGHostMemory is the host-side memory breakdown.
+type PGHostMemory struct {
+	TotalBytes     int64 `json:"total_bytes"`
+	UsedBytes      int64 `json:"used_bytes"`
+	FreeBytes      int64 `json:"free_bytes"`
+	BuffersBytes   int64 `json:"buffers_bytes"`
+	CachedBytes    int64 `json:"cached_bytes"`
+	SwapTotalBytes int64 `json:"swap_total_bytes"`
+	SwapUsedBytes  int64 `json:"swap_used_bytes"`
+}
+
+// PGHostDisk holds aggregate disk activity for non-removable block devices.
+// Cumulative byte/op counters are preserved so the collector can compute rates.
+type PGHostDisk struct {
+	ReadBytesPerSec  float64 `json:"read_bytes_per_sec"`
+	WriteBytesPerSec float64 `json:"write_bytes_per_sec"`
+	ReadIOPS         float64 `json:"read_iops"`
+	WriteIOPS        float64 `json:"write_iops"`
+	ReadSectors      int64   `json:"read_sectors"`
+	WriteSectors     int64   `json:"write_sectors"`
+	ReadOps          int64   `json:"read_ops"`
+	WriteOps         int64   `json:"write_ops"`
+}
+
+// PGHostNetwork holds aggregate non-loopback NIC counters.
+type PGHostNetwork struct {
+	RXBytesPerSec float64 `json:"rx_bytes_per_sec"`
+	TXBytesPerSec float64 `json:"tx_bytes_per_sec"`
+	RXBytes       int64   `json:"rx_bytes"`
+	TXBytes       int64   `json:"tx_bytes"`
+	RXPackets     int64   `json:"rx_packets"`
+	TXPackets     int64   `json:"tx_packets"`
+}
+
+// PGHost is the host-side snapshot driven by the system_stats extension. When
+// the extension is unavailable Available is false and Hint contains operator
+// guidance; all other fields are zero.
+type PGHost struct {
+	SampledAt time.Time     `json:"sampled_at"`
+	Available bool          `json:"available"`
+	Hint      string        `json:"hint,omitempty"`
+	CPU       PGHostCPU     `json:"cpu"`
+	Memory    PGHostMemory  `json:"memory"`
+	Disk      PGHostDisk    `json:"disk"`
+	Network   PGHostNetwork `json:"network"`
+	LoadAvg1  float64       `json:"load_avg_1"`
+	LoadAvg5  float64       `json:"load_avg_5"`
+	LoadAvg15 float64       `json:"load_avg_15"`
+}
+
 // PGHealthSnapshot is the composite returned by the high-level PGHealth method.
 // Callers may also use the per-section helpers when they only need part of the
 // data (the collector does this to apply different timeouts).
@@ -230,6 +318,8 @@ type PGHealthSnapshot struct {
 	SlowQueries PGSlowQueries `json:"slow_queries"`
 	BGWriterWAL PGBGWriterWAL `json:"bgwriter_wal"`
 	Replication PGReplication `json:"replication"`
+	IO          PGIO          `json:"io"`
+	Host        PGHost        `json:"host"`
 }
 
 // pgHealthFeatureCache holds the one-shot feature detection result.
@@ -263,6 +353,7 @@ func (b *Backend) Features(ctx context.Context) PGFeatures {
 			"pg_stat_io", cache.features.HasPgStatIO,
 			"pg_stat_checkpointer", cache.features.HasPgStatCheckpoint,
 			"pgstattuple", cache.features.HasPgstattuple,
+			"system_stats", cache.features.HasSystemStats,
 			"read_all_stats", cache.features.HasReadAllStats,
 		)
 	})
@@ -329,6 +420,8 @@ func detectFeatures(ctx context.Context, pool *pgxpool.Pool) PGFeatures {
 		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements')").Scan(&f.HasPgStatStatements)
 	_ = pool.QueryRow(ctx, pgHealthQueryTag+
 		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pgstattuple')").Scan(&f.HasPgstattuple)
+	_ = pool.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'system_stats')").Scan(&f.HasSystemStats)
 
 	// pg_stat_io is PG16+ — check by class catalog rather than version so we
 	// also handle backports.
@@ -358,6 +451,8 @@ func (b *Backend) PGHealth(ctx context.Context) PGHealthSnapshot {
 	snap.SlowQueries = b.collectSlowQueries(ctx, feats)
 	snap.BGWriterWAL = b.collectBGWriterWAL(ctx, feats)
 	snap.Replication = b.collectReplication(ctx)
+	snap.IO = b.collectIO(ctx, feats)
+	snap.Host = b.collectHost(ctx, feats)
 	return snap
 }
 
@@ -399,6 +494,16 @@ func (b *Backend) CollectBGWriterWAL(ctx context.Context, feats PGFeatures) PGBG
 // CollectReplication is exported for the AdminCollector slow-tick path.
 func (b *Backend) CollectReplication(ctx context.Context) PGReplication {
 	return b.collectReplication(ctx)
+}
+
+// CollectIO is exported for the AdminCollector slow-tick path.
+func (b *Backend) CollectIO(ctx context.Context, feats PGFeatures) PGIO {
+	return b.collectIO(ctx, feats)
+}
+
+// CollectHost is exported for the AdminCollector fast-tick path.
+func (b *Backend) CollectHost(ctx context.Context, feats PGFeatures) PGHost {
+	return b.collectHost(ctx, feats)
 }
 
 // ---- collectors ----
@@ -846,7 +951,185 @@ func (b *Backend) collectReplication(ctx context.Context) PGReplication {
 	return r
 }
 
+// collectIO returns the database-side I/O snapshot.
+//
+// pg_stat_database supplies blocks-hit, blocks-read, temp_bytes, deadlocks, and
+// transaction counters across every release we support. pg_stat_wal (PG14+)
+// supplies WAL byte/time counters. pg_stat_io (PG16+) supplies per-backend-type
+// I/O, which we expose only when present so callers can render a breakdown.
+//
+// All counters are cumulative; the collector layer turns them into rates.
+func (b *Backend) collectIO(ctx context.Context, feats PGFeatures) PGIO {
+	ctx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
+	defer cancel()
+
+	io := PGIO{SampledAt: time.Now()}
+
+	// Sum across all databases so the chart reflects the whole cluster's I/O
+	// pressure (not just the current DB).
+	if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT
+			COALESCE(SUM(blks_hit), 0),
+			COALESCE(SUM(blks_read), 0),
+			COALESCE(SUM(temp_bytes), 0),
+			COALESCE(SUM(deadlocks), 0),
+			COALESCE(SUM(xact_commit), 0),
+			COALESCE(SUM(xact_rollback), 0)
+		FROM pg_stat_database`).Scan(
+		&io.DatabaseHit, &io.DatabaseRead, &io.TempBytes,
+		&io.Deadlocks, &io.XactCommit, &io.XactRollback,
+	); err != nil {
+		logger.DebugContext(ctx, "pg_health: pg_stat_database (io) query failed", "error", err)
+	}
+
+	if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT
+			COALESCE(wal_bytes::bigint, 0),
+			COALESCE(wal_buffers_full, 0),
+			COALESCE(wal_write_time, 0),
+			COALESCE(wal_sync_time, 0)
+		FROM pg_stat_wal`).Scan(
+		&io.WALBytes, &io.WALBuffersFull, &io.WALWriteTimeMs, &io.WALSyncTimeMs,
+	); err != nil {
+		logger.DebugContext(ctx, "pg_health: pg_stat_wal (io) query failed", "error", err)
+	}
+
+	if feats.HasPgStatIO {
+		// Column subset shared by PG16 and PG17. Multiply ops by the cluster
+		// block size so the UI can show byte rates.
+		rows, err := b.readPool.Query(ctx, pgHealthQueryTag+`
+			SELECT
+				backend_type,
+				COALESCE(SUM(reads), 0),
+				COALESCE(SUM(writes), 0),
+				COALESCE(SUM(extends), 0),
+				COALESCE(SUM(hits), 0),
+				COALESCE(SUM(reads), 0) * current_setting('block_size')::bigint AS read_bytes,
+				COALESCE(SUM(writes), 0) * current_setting('block_size')::bigint AS write_bytes
+			FROM pg_stat_io
+			GROUP BY backend_type
+			ORDER BY backend_type`)
+		if err != nil {
+			logger.DebugContext(ctx, "pg_health: pg_stat_io query failed", "error", err)
+		} else {
+			defer rows.Close()
+			for rows.Next() {
+				var r PGIOByBackend
+				if err := rows.Scan(&r.BackendType, &r.Reads, &r.Writes, &r.Extends,
+					&r.Hits, &r.ReadBytes, &r.WriteBytes); err != nil {
+					continue
+				}
+				io.ByBackend = append(io.ByBackend, r)
+			}
+		}
+	}
+
+	return io
+}
+
+// collectHost returns host-level CPU/memory/disk/network metrics via the
+// system_stats extension. When the extension is missing Available is false and
+// Hint instructs the operator how to install it.
+//
+// Device-filter policy: pg_sys_io_analysis_info already aggregates across all
+// block devices on Linux; we exclude removable media on the SQL side by
+// filtering rows where the device name does not start with 'sr', 'loop' or
+// 'ram'. pg_sys_network_info similarly filters loopback ("lo") and "docker0".
+//
+// Disk byte/IOPS rates here are zero; the collector computes them from the
+// cumulative ops/sectors fields between successive samples.
+func (b *Backend) collectHost(ctx context.Context, feats PGFeatures) PGHost {
+	h := PGHost{SampledAt: time.Now()}
+	if !feats.HasSystemStats {
+		h.Available = false
+		h.Hint = "Install the system_stats extension on the Postgres host to expose CPU/memory/disk/network metrics."
+		return h
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, pgHealthFastQueryTimeout)
+	defer cancel()
+
+	h.Available = true
+
+	if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT
+			COALESCE(usermode_normal_process_percent, 0)
+				+ COALESCE(usermode_niced_process_percent, 0),
+			COALESCE(kernelmode_process_percent, 0),
+			COALESCE(idle_mode_percent, 0),
+			COALESCE(io_completion_percent, 0)
+		FROM pg_sys_cpu_usage_info()`).Scan(
+		&h.CPU.UsrPct, &h.CPU.SysPct, &h.CPU.IdlePct, &h.CPU.IOWaitPct,
+	); err != nil {
+		logger.DebugContext(ctx, "pg_health: pg_sys_cpu_usage_info failed", "error", err)
+	}
+
+	if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT
+			COALESCE(total_memory, 0),
+			COALESCE(used_memory, 0),
+			COALESCE(free_memory, 0),
+			COALESCE(buffers_memory, 0),
+			COALESCE(cached_memory, 0),
+			COALESCE(total_swap, 0),
+			COALESCE(used_swap, 0)
+		FROM pg_sys_memory_info()`).Scan(
+		&h.Memory.TotalBytes, &h.Memory.UsedBytes, &h.Memory.FreeBytes,
+		&h.Memory.BuffersBytes, &h.Memory.CachedBytes,
+		&h.Memory.SwapTotalBytes, &h.Memory.SwapUsedBytes,
+	); err != nil {
+		logger.DebugContext(ctx, "pg_health: pg_sys_memory_info failed", "error", err)
+	}
+
+	// Disk: aggregate across all non-removable block devices. The view exposes
+	// per-device rows with cumulative sector/operation counters.
+	if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT
+			COALESCE(SUM(sectors_read), 0),
+			COALESCE(SUM(sectors_written), 0),
+			COALESCE(SUM(read_operations_count), 0),
+			COALESCE(SUM(write_operations_count), 0)
+		FROM pg_sys_io_analysis_info()
+		WHERE device_name NOT LIKE 'sr%'
+		  AND device_name NOT LIKE 'loop%'
+		  AND device_name NOT LIKE 'ram%'`).Scan(
+		&h.Disk.ReadSectors, &h.Disk.WriteSectors,
+		&h.Disk.ReadOps, &h.Disk.WriteOps,
+	); err != nil {
+		logger.DebugContext(ctx, "pg_health: pg_sys_io_analysis_info failed", "error", err)
+	}
+
+	// Network: sum across non-loopback NICs.
+	if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT
+			COALESCE(SUM(total_bytes_received), 0),
+			COALESCE(SUM(total_bytes_sent), 0),
+			COALESCE(SUM(total_packets_received), 0),
+			COALESCE(SUM(total_packets_sent), 0)
+		FROM pg_sys_network_info()
+		WHERE interface_name <> 'lo'`).Scan(
+		&h.Network.RXBytes, &h.Network.TXBytes,
+		&h.Network.RXPackets, &h.Network.TXPackets,
+	); err != nil {
+		logger.DebugContext(ctx, "pg_health: pg_sys_network_info failed", "error", err)
+	}
+
+	if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT
+			COALESCE(load_avg_one_minute, 0),
+			COALESCE(load_avg_five_minutes, 0),
+			COALESCE(load_avg_fifteen_minutes, 0)
+		FROM pg_sys_load_avg_info()`).Scan(
+		&h.LoadAvg1, &h.LoadAvg5, &h.LoadAvg15,
+	); err != nil {
+		logger.DebugContext(ctx, "pg_health: pg_sys_load_avg_info failed", "error", err)
+	}
+
+	return h
+}
+
 // truncate shortens s to at most n runes, appending "…" when truncated. Newlines
+// are collapsed to single spaces to keep the slow-query panel readable.
 // are collapsed to single spaces to keep the slow-query panel readable.
 func truncate(s string, n int) string {
 	s = strings.Join(strings.Fields(s), " ")

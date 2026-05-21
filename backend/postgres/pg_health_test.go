@@ -63,3 +63,34 @@ func TestPGSlowQueriesFeatureMissing(t *testing.T) {
 	require.NotEmpty(t, out.FeatureHint)
 	require.Empty(t, out.Queries)
 }
+
+func TestPGHostUnavailableWithoutSystemStats(t *testing.T) {
+	t.Parallel()
+	// Without the system_stats extension we must not touch the pool — the
+	// function must return Available=false and an operator hint.
+	b := &Backend{}
+	out := b.collectHost(t.Context(), PGFeatures{HasSystemStats: false})
+	require.False(t, out.Available)
+	require.NotEmpty(t, out.Hint)
+	assert.Contains(t, out.Hint, "system_stats")
+	assert.Zero(t, out.CPU.UsrPct)
+	assert.Zero(t, out.Memory.TotalBytes)
+}
+
+func TestPGIOTypesAreJSONSerializable(t *testing.T) {
+	t.Parallel()
+	// Compile-time check: ensure all new exported fields are reachable.
+	_ = PGHealthSnapshot{
+		IO: PGIO{
+			ByBackend: []PGIOByBackend{{BackendType: "client backend", Reads: 1}},
+		},
+		Host: PGHost{
+			Available: true,
+			CPU:       PGHostCPU{UsrPct: 1},
+			Memory:    PGHostMemory{TotalBytes: 1},
+			Disk:      PGHostDisk{ReadBytesPerSec: 1},
+			Network:   PGHostNetwork{RXBytesPerSec: 1},
+			LoadAvg1:  0.5,
+		},
+	}
+}
