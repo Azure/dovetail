@@ -842,7 +842,7 @@ func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSl
 	// The extension may exist but produce no data if not in shared_preload_libraries.
 	var totalRows int64
 	_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+
-		"SELECT count(*) FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())").Scan(&totalRows)
+		"SELECT count(*) FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND query NOT LIKE '%dovetail:pg_health%'").Scan(&totalRows)
 	if totalRows == 0 {
 		// Extension exists but no data — likely not in shared_preload_libraries.
 		var loaded bool
@@ -871,6 +871,7 @@ func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSl
 			END AS shared_hit_pct
 		FROM pg_stat_statements
 		WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+		  AND query NOT LIKE '%%dovetail:pg_health%%'
 		ORDER BY mean_exec_time DESC
 		LIMIT %d`, pgHealthTopSlowQueries))
 	if err != nil {
@@ -885,7 +886,9 @@ func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSl
 			&q.TotalExecTimeMs, &q.MeanExecTimeMs, &q.Rows, &q.SharedHitPct); err != nil {
 			continue
 		}
-		// Skip our own probes.
+		// Skip our own probes — look for the tag in the raw text, and also
+		// for the normalized form which drops the comment but retains the
+		// query structure (pg_stat_statements, pg_sys_*, etc.).
 		if strings.Contains(q.QueryText, "dovetail:pg_health") {
 			continue
 		}
@@ -909,6 +912,7 @@ func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSl
 			END AS shared_hit_pct
 		FROM pg_stat_statements
 		WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+		  AND query NOT LIKE '%%dovetail:pg_health%%'
 		ORDER BY calls DESC
 		LIMIT %d`, pgHealthTopSlowQueries))
 	if err == nil {
