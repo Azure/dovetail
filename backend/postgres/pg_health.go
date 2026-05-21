@@ -852,7 +852,17 @@ func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSl
 			out.FeatureHint = "pg_stat_statements is installed but not loaded. Add it to shared_preload_libraries in postgresql.conf and restart PostgreSQL."
 			return out
 		}
-		// Library loaded but no statements yet — give it time.
+		// Check if tracking is disabled.
+		var track string
+		_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+
+			"SELECT current_setting('pg_stat_statements.track', true)").Scan(&track)
+		if track == "none" {
+			out.Available = false
+			out.FeatureHint = "pg_stat_statements is loaded but pg_stat_statements.track is set to 'none'. " +
+				"Set it to 'top' (recommended) or 'all' in your server parameters and restart PostgreSQL."
+			return out
+		}
+		// Library loaded, tracking enabled, but no statements yet — give it time.
 		return out
 	}
 

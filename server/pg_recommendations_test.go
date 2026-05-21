@@ -4,6 +4,7 @@
 package server
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -213,17 +214,55 @@ func TestRuleSlowQueryHotspot_UnavailableSuppresses(t *testing.T) {
 
 func TestRuleSlowQueryHotspot_Fires(t *testing.T) {
 	t.Parallel()
-	r := newPGRecommender()
-	sq := &postgres.PGSlowQueries{
-		Available: true,
-		Queries: []postgres.PGSlowQuery{
-			{QueryID: 42, MeanExecTimeMs: 500, Calls: 1000, SharedHitPct: 0.5},
-		},
-	}
-	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil)
-	a := findByID(t, got, "slow_query_hotspot")
-	require.NotNil(t, a)
-	assert.Equal(t, SeverityInfo, a.Severity)
+
+	t.Run("mid-band hit rate suggests index", func(t *testing.T) {
+		t.Parallel()
+		r := newPGRecommender()
+		sq := &postgres.PGSlowQueries{
+			Available: true,
+			Queries: []postgres.PGSlowQuery{
+				{QueryID: 42, QueryText: "SELECT * FROM kv_events WHERE key = $1", MeanExecTimeMs: 500, Calls: 1000, SharedHitPct: 0.7},
+			},
+		}
+		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil)
+		a := findByID(t, got, "slow_query_hotspot")
+		require.NotNil(t, a)
+		assert.Equal(t, SeverityInfo, a.Severity)
+		assert.Contains(t, a.Detail, "consider an appropriate index")
+		assert.Contains(t, a.Detail, "SELECT * FROM kv_events")
+		assert.Contains(t, a.Detail, "queryid 42")
+	})
+
+	t.Run("high hit rate suggests CPU-bound", func(t *testing.T) {
+		t.Parallel()
+		r := newPGRecommender()
+		sq := &postgres.PGSlowQueries{
+			Available: true,
+			Queries: []postgres.PGSlowQuery{
+				{QueryID: 99, QueryText: "SELECT count(*) FROM big_table", MeanExecTimeMs: 1500, Calls: 8, SharedHitPct: 0.99},
+			},
+		}
+		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil)
+		a := findByID(t, got, "slow_query_hotspot")
+		require.NotNil(t, a)
+		assert.Contains(t, a.Detail, "CPU-bound")
+		assert.Contains(t, a.Detail, "an index alone is unlikely to help")
+	})
+
+	t.Run("low hit rate suggests shared_buffers", func(t *testing.T) {
+		t.Parallel()
+		r := newPGRecommender()
+		sq := &postgres.PGSlowQueries{
+			Available: true,
+			Queries: []postgres.PGSlowQuery{
+				{QueryID: 7, QueryText: "SELECT * FROM huge", MeanExecTimeMs: 2000, Calls: 50, SharedHitPct: 0.2},
+			},
+		}
+		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil)
+		a := findByID(t, got, "slow_query_hotspot")
+		require.NotNil(t, a)
+		assert.Contains(t, a.Detail, "missing the buffer cache")
+	})
 }
 
 func TestRuleLockContention(t *testing.T) {
@@ -297,4 +336,31 @@ func assertNoID(t *testing.T, advs []Advisory, id string) {
 			t.Fatalf("did not expect advisory %q, got: %+v", id, a)
 		}
 	}
+}
+
+func TestCooldown_PersistsAfterConditionResolves(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+
+	// Fire the cache-hit rule by supplying low ratio for enough sustain ticks.
+	low := &postgres.PGOverview{CacheHitRatio: 0.80, TotalConnections: 10, BlksHit: 5000, BlksRead: 5000}
+	for i := 0; i < 10; i++ {
+		_ = r.Evaluate(vanillaFeats(), low, nil, nil, nil, nil, nil, nil, nil)
+	}
+	got := r.Evaluate(vanillaFeats(), low, nil, nil, nil, nil, nil, nil, nil)
+	require.NotNil(t, findByID(t, got, "low_cache_hit_ratio"))
+
+	// Now resolve the condition — advisory should persist due to cooldown.
+	high := &postgres.PGOverview{CacheHitRatio: 0.999, TotalConnections: 10, BlksHit: 10000, BlksRead: 1}
+	got = r.Evaluate(vanillaFeats(), high, nil, nil, nil, nil, nil, nil, nil)
+	require.NotNil(t, findByID(t, got, "low_cache_hit_ratio"),
+		"advisory should persist within cooldown window")
+}
+
+func TestTruncateQuery(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, "hello", truncateQuery("  hello  ", 80))
+	assert.Equal(t, "SELECT a FROM b WHERE c", truncateQuery("SELECT  a  FROM  b  WHERE  c", 80))
+	long := strings.Repeat("x", 100)
+	assert.Equal(t, strings.Repeat("x", 80)+"…", truncateQuery(long, 80))
 }

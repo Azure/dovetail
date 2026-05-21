@@ -5,6 +5,8 @@ package server
 
 import (
 	"fmt"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -50,7 +52,17 @@ const (
 	ruleSlowQueryMeanMs        = 100.0
 	ruleLockSustainTicks       = 3
 	ruleReplicationLagBytes    = 64 * 1024 * 1024 // 64 MiB
+
+	// Once an advisory fires, it stays visible for at least this long even if
+	// the underlying condition briefly resolves. Prevents UI flapping.
+	ruleCooldownDuration = 5 * time.Minute
 )
+
+// firedEntry records a recently-fired advisory for cooldown persistence.
+type firedEntry struct {
+	advisory Advisory
+	firedAt  time.Time
+}
 
 // pgRecommender holds the cross-tick state the rule engine needs
 // (sustain-window counters keyed by advisory ID). Methods are safe for
@@ -59,6 +71,10 @@ const (
 type pgRecommender struct {
 	mu      sync.Mutex
 	sustain map[string]int
+
+	// fired tracks advisories that have been emitted, keeping them visible
+	// for ruleCooldownDuration even if the condition momentarily resolves.
+	fired map[string]firedEntry
 
 	// Most-recent input snapshots so a fast-tick recompute can still emit
 	// advisories that depend on slow-tick data and vice versa.
@@ -74,7 +90,10 @@ type pgRecommender struct {
 }
 
 func newPGRecommender() *pgRecommender {
-	return &pgRecommender{sustain: make(map[string]int)}
+	return &pgRecommender{
+		sustain: make(map[string]int),
+		fired:   make(map[string]firedEntry),
+	}
 }
 
 // Evaluate merges the supplied (possibly partial) snapshots into the
@@ -127,8 +146,35 @@ func (r *pgRecommender) Evaluate(
 }
 
 // evaluateRules runs each rule against the most-recent inputs. Must be called
-// with r.mu held.
+// with r.mu held. After collecting fresh advisories it merges them with the
+// cooldown window: rules that recently fired remain visible for
+// ruleCooldownDuration even if the underlying condition briefly resolves.
 func (r *pgRecommender) evaluateRules(feats postgres.PGFeatures) []Advisory {
+	fresh := r.collectRules(feats)
+
+	now := time.Now()
+
+	// Build a set of currently-firing rule IDs and refresh their fired time.
+	activeIDs := make(map[string]struct{}, len(fresh))
+	for i := range fresh {
+		activeIDs[fresh[i].ID] = struct{}{}
+		r.fired[fresh[i].ID] = firedEntry{advisory: fresh[i], firedAt: now}
+	}
+
+	// Merge in recently-fired advisories still within cooldown.
+	var out []Advisory
+	for id, entry := range r.fired {
+		if now.Sub(entry.firedAt) > ruleCooldownDuration {
+			delete(r.fired, id)
+			continue
+		}
+		out = append(out, entry.advisory)
+	}
+	return out
+}
+
+// collectRules evaluates every rule and returns the set that fires right now.
+func (r *pgRecommender) collectRules(feats postgres.PGFeatures) []Advisory {
 	var out []Advisory
 
 	if a := r.ruleCacheHit(); a != nil {
@@ -374,13 +420,29 @@ func (r *pgRecommender) ruleSlowQueryHotspot() *Advisory {
 	if top.MeanExecTimeMs < ruleSlowQueryMeanMs {
 		return nil
 	}
+
+	snippet := truncateQuery(top.QueryText, 80)
+	hitPct := top.SharedHitPct * 100
+
+	var suggestion string
+	switch {
+	case top.SharedHitPct >= 0.95:
+		suggestion = "The data is fully cached, so this is CPU-bound — likely a sort, hash, or " +
+			"aggregation. Inspect the plan with EXPLAIN (ANALYZE, BUFFERS) and look for expensive " +
+			"Sort/HashAggregate nodes; an index alone is unlikely to help."
+	case top.SharedHitPct < 0.50:
+		suggestion = "Most reads are missing the buffer cache. Consider adding an index, increasing " +
+			"shared_buffers, or revisiting the query shape."
+	default:
+		suggestion = "Review the plan with EXPLAIN (ANALYZE, BUFFERS) and consider an appropriate index."
+	}
+
 	return &Advisory{
 		ID:       id,
 		Severity: SeverityInfo,
 		Title:    "A query is dominating execution time",
-		Detail: fmt.Sprintf("queryid=%d averages %.0fms over %d calls (%.0f%% buffer hit rate). "+
-			"Review the plan with EXPLAIN ANALYZE and consider an index.",
-			top.QueryID, top.MeanExecTimeMs, top.Calls, top.SharedHitPct*100),
+		Detail: fmt.Sprintf("%q (queryid %d) averages %.0fms over %d calls (%.0f%% buffer hit rate). %s",
+			snippet, top.QueryID, top.MeanExecTimeMs, top.Calls, hitPct, suggestion),
 		Metric: "pg_slow_queries.queries[0]",
 	}
 }
@@ -441,4 +503,16 @@ func (r *pgRecommender) ruleReplicationLag() *Advisory {
 			"Check network throughput and replica I/O.", worst.ClientAddr, worst.ReplayLagBytes, worst.ReplayLagSec),
 		Metric: "pg_replication.replicas",
 	}
+}
+
+var wsCollapser = regexp.MustCompile(`\s+`)
+
+// truncateQuery collapses internal whitespace and clips to n characters,
+// appending "…" when truncation occurs.
+func truncateQuery(s string, n int) string {
+	s = strings.TrimSpace(wsCollapser.ReplaceAllString(s, " "))
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
 }
