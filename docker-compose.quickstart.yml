@@ -15,8 +15,10 @@ services:
     image: ghcr.io/azure/dovetail:latest
     ports:
       - "3379:3379"
+      - "6060:6060"
     command:
       - --port=3379
+      - --pprof-address=0.0.0.0
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
     depends_on:
       postgres:

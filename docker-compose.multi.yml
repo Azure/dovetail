@@ -73,6 +73,7 @@ services:
       - ./certs:/etc/dovetail/certs:ro
     command:
       - --port=3379
+      - --pprof-address=0.0.0.0
       - --backend=postgres
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
       - --cache-memory-size=4294967296
@@ -102,6 +103,7 @@ services:
       - ./certs:/etc/dovetail/certs:ro
     command:
       - --port=3379
+      - --pprof-address=0.0.0.0
       - --backend=postgres
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
       - --cache-memory-size=4294967296
