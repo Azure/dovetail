@@ -1,0 +1,860 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Azure/dovetail/pkg/logger"
+)
+
+// Query tag prefixed to every PG health query so operators can identify and
+// exclude these queries in pg_stat_statements output.
+const pgHealthQueryTag = "/* dovetail:pg_health */ "
+
+// Per-query timeouts. Fast queries hit small in-memory views; slow queries can
+// scan moderately sized statistics catalogs.
+const (
+	pgHealthFastQueryTimeout = 2 * time.Second
+	pgHealthSlowQueryTimeout = 5 * time.Second
+)
+
+// Default top-N slow queries returned.
+const pgHealthTopSlowQueries = 10
+
+// Truncation length for normalized query text returned to the admin UI.
+const pgHealthQueryTextMaxLen = 200
+
+// PGFlavor identifies the variety of Postgres-compatible database in use.
+// Most rule-based recommendations apply only to vanilla Postgres because
+// thresholds and view semantics differ on distributed forks.
+type PGFlavor string
+
+const (
+	PGFlavorVanilla   PGFlavor = "postgres"
+	PGFlavorCitus     PGFlavor = "citus"
+	PGFlavorCockroach PGFlavor = "cockroach"
+	PGFlavorYugabyte  PGFlavor = "yugabyte"
+	PGFlavorUnknown   PGFlavor = "unknown"
+)
+
+// PGFeatures captures one-shot probes of server version, extensions, and
+// flavor. The values are cached for the lifetime of the Backend.
+type PGFeatures struct {
+	ServerVersionNum    int      `json:"server_version_num"`
+	ServerVersionString string   `json:"server_version_string"`
+	Flavor              PGFlavor `json:"flavor"`
+	HasPgStatStatements bool     `json:"has_pg_stat_statements"`
+	HasPgStatIO         bool     `json:"has_pg_stat_io"`           // PG16+
+	HasPgStatCheckpoint bool     `json:"has_pg_stat_checkpointer"` // PG17+
+	HasPgstattuple      bool     `json:"has_pgstattuple"`
+	HasReadAllStats     bool     `json:"has_read_all_stats"`
+}
+
+// IsVanilla reports whether the engine is plain Postgres (not Citus/CRDB/YB).
+func (f PGFeatures) IsVanilla() bool {
+	return f.Flavor == PGFlavorVanilla
+}
+
+// PGOverview is the lightweight 5s snapshot of cluster-wide activity.
+type PGOverview struct {
+	DatabaseSizeBytes int64   `json:"database_size_bytes"`
+	TotalConnections  int64   `json:"total_connections"`
+	ActiveConnections int64   `json:"active_connections"`
+	IdleConnections   int64   `json:"idle_connections"`
+	IdleInTxn         int64   `json:"idle_in_txn"`
+	Waiting           int64   `json:"waiting"`
+	MaxConnections    int64   `json:"max_connections"`
+	CacheHitRatio     float64 `json:"cache_hit_ratio"` // 0..1
+	BlksHit           int64   `json:"blks_hit"`
+	BlksRead          int64   `json:"blks_read"`
+	XactCommit        int64   `json:"xact_commit"`
+	XactRollback      int64   `json:"xact_rollback"`
+	Deadlocks         int64   `json:"deadlocks"`
+	TempFiles         int64   `json:"temp_files"`
+	TempBytes         int64   `json:"temp_bytes"`
+	NumBackends       int64   `json:"num_backends"`
+}
+
+// PGLocks is the 5s snapshot of lock waits.
+type PGLocks struct {
+	WaitingBackends    int64         `json:"waiting_backends"`
+	LongestWait        time.Duration `json:"longest_wait_ns"`
+	Deadlocks          int64         `json:"deadlocks"`
+	BlockedQuerySample string        `json:"blocked_query_sample,omitempty"`
+}
+
+// PGTableSize is one row in the per-table size table.
+type PGTableSize struct {
+	TableName    string `json:"table_name"`
+	TotalBytes   int64  `json:"total_bytes"`
+	HeapBytes    int64  `json:"heap_bytes"`
+	IndexesBytes int64  `json:"indexes_bytes"`
+	ToastBytes   int64  `json:"toast_bytes"`
+}
+
+// PGIndexSize is one row in the per-index size table.
+type PGIndexSize struct {
+	IndexName string `json:"index_name"`
+	TableName string `json:"table_name"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+// PGSizes is the 30s snapshot of per-relation sizes.
+type PGSizes struct {
+	DatabaseSizeBytes int64         `json:"database_size_bytes"`
+	Tables            []PGTableSize `json:"tables"`
+	Indexes           []PGIndexSize `json:"indexes"`
+}
+
+// PGVacuumRow is one row in the per-table vacuum/analyze table.
+type PGVacuumRow struct {
+	TableName       string    `json:"table_name"`
+	LiveTuples      int64     `json:"live_tuples"`
+	DeadTuples      int64     `json:"dead_tuples"`
+	DeadTupleRatio  float64   `json:"dead_tuple_ratio"`
+	LastVacuum      time.Time `json:"last_vacuum,omitempty"`
+	LastAutoVacuum  time.Time `json:"last_autovacuum,omitempty"`
+	LastAnalyze     time.Time `json:"last_analyze,omitempty"`
+	LastAutoAnalyze time.Time `json:"last_autoanalyze,omitempty"`
+	XidAge          int64     `json:"xid_age"`
+}
+
+// PGVacuum is the 30s snapshot of vacuum/analyze state.
+type PGVacuum struct {
+	Tables          []PGVacuumRow `json:"tables"`
+	DatabaseXidAge  int64         `json:"database_xid_age"`
+	WraparoundLimit int64         `json:"wraparound_limit"` // 2^31 by default
+}
+
+// PGIndexHealth is one row in the index health table.
+type PGIndexHealth struct {
+	IndexName     string  `json:"index_name"`
+	TableName     string  `json:"table_name"`
+	SizeBytes     int64   `json:"size_bytes"`
+	IndexScans    int64   `json:"index_scans"`
+	BloatEstimate float64 `json:"bloat_estimate"` // 0..1
+	IsValid       bool    `json:"is_valid"`
+}
+
+// PGIndexes is the 30s snapshot of index health.
+type PGIndexes struct {
+	Indexes []PGIndexHealth `json:"indexes"`
+}
+
+// PGSlowQuery is one row from pg_stat_statements top-N.
+type PGSlowQuery struct {
+	QueryID         int64   `json:"query_id"`
+	QueryText       string  `json:"query_text"`
+	Calls           int64   `json:"calls"`
+	TotalExecTimeMs float64 `json:"total_exec_time_ms"`
+	MeanExecTimeMs  float64 `json:"mean_exec_time_ms"`
+	Rows            int64   `json:"rows"`
+	SharedHitPct    float64 `json:"shared_hit_pct"`
+}
+
+// PGSlowQueries is the 30s snapshot of slow query data.
+type PGSlowQueries struct {
+	Available   bool          `json:"available"`
+	FeatureHint string        `json:"feature_hint,omitempty"`
+	Queries     []PGSlowQuery `json:"queries"`
+}
+
+// PGBGWriterWAL is the 30s snapshot of bgwriter/checkpointer/WAL counters.
+// Schema differences between PG14-17 are normalized here; missing fields are
+// left at zero.
+type PGBGWriterWAL struct {
+	// Checkpoint counters
+	CheckpointsTimed      int64   `json:"checkpoints_timed"`
+	CheckpointsReq        int64   `json:"checkpoints_req"`
+	CheckpointWriteTimeMs float64 `json:"checkpoint_write_time_ms"`
+	CheckpointSyncTimeMs  float64 `json:"checkpoint_sync_time_ms"`
+	BuffersCheckpoint     int64   `json:"buffers_checkpoint"`
+
+	// BGWriter
+	BuffersClean        int64 `json:"buffers_clean"`
+	MaxwrittenClean     int64 `json:"maxwritten_clean"`
+	BuffersBackend      int64 `json:"buffers_backend"`
+	BuffersBackendFsync int64 `json:"buffers_backend_fsync"`
+	BuffersAlloc        int64 `json:"buffers_alloc"`
+
+	// WAL (pg_stat_wal)
+	WalRecords     int64   `json:"wal_records"`
+	WalFpi         int64   `json:"wal_fpi"`
+	WalBytes       int64   `json:"wal_bytes"`
+	WalBuffersFull int64   `json:"wal_buffers_full"`
+	WalWrite       int64   `json:"wal_write"`
+	WalSync        int64   `json:"wal_sync"`
+	WalWriteTimeMs float64 `json:"wal_write_time_ms"`
+	WalSyncTimeMs  float64 `json:"wal_sync_time_ms"`
+}
+
+// PGReplica is one row in the replication snapshot.
+type PGReplica struct {
+	ClientAddr     string  `json:"client_addr"`
+	State          string  `json:"state"`
+	SyncState      string  `json:"sync_state"`
+	WriteLagBytes  int64   `json:"write_lag_bytes"`
+	FlushLagBytes  int64   `json:"flush_lag_bytes"`
+	ReplayLagBytes int64   `json:"replay_lag_bytes"`
+	WriteLagSec    float64 `json:"write_lag_seconds"`
+	FlushLagSec    float64 `json:"flush_lag_seconds"`
+	ReplayLagSec   float64 `json:"replay_lag_seconds"`
+}
+
+// PGReplication is the 30s snapshot of replication state. Empty Replicas slice
+// means no standbys are connected.
+type PGReplication struct {
+	Replicas []PGReplica `json:"replicas"`
+}
+
+// PGHealthSnapshot is the composite returned by the high-level PGHealth method.
+// Callers may also use the per-section helpers when they only need part of the
+// data (the collector does this to apply different timeouts).
+type PGHealthSnapshot struct {
+	Features    PGFeatures    `json:"features"`
+	Overview    PGOverview    `json:"overview"`
+	Locks       PGLocks       `json:"locks"`
+	Sizes       PGSizes       `json:"sizes"`
+	Vacuum      PGVacuum      `json:"vacuum"`
+	Indexes     PGIndexes     `json:"indexes"`
+	SlowQueries PGSlowQueries `json:"slow_queries"`
+	BGWriterWAL PGBGWriterWAL `json:"bgwriter_wal"`
+	Replication PGReplication `json:"replication"`
+}
+
+// pgHealthFeatureCache holds the one-shot feature detection result.
+type pgHealthFeatureCache struct {
+	once     sync.Once
+	features PGFeatures
+}
+
+// Package-level cache keyed by pool pointer is unnecessary; the Backend struct
+// already provides a stable lifetime. We attach the cache via a struct field
+// in backend.go would be ideal, but to avoid touching unrelated state we use a
+// module-private map keyed by pool pointer.
+//
+// (Note: in practice every process has exactly one Backend, so contention here
+// is trivial. The mutex still serializes the one-time probe.)
+var (
+	pgFeatureCacheMu sync.Mutex
+	pgFeatureCaches  = make(map[*pgxpool.Pool]*pgHealthFeatureCache)
+)
+
+// Features returns cached, one-shot feature detection results. Safe for
+// concurrent use.
+func (b *Backend) Features(ctx context.Context) PGFeatures {
+	cache := getFeatureCache(b.readPool)
+	cache.once.Do(func() {
+		cache.features = detectFeatures(ctx, b.readPool)
+		logger.InfoContext(ctx, "PG health: detected features",
+			"flavor", cache.features.Flavor,
+			"version", cache.features.ServerVersionString,
+			"pg_stat_statements", cache.features.HasPgStatStatements,
+			"pg_stat_io", cache.features.HasPgStatIO,
+			"pg_stat_checkpointer", cache.features.HasPgStatCheckpoint,
+			"pgstattuple", cache.features.HasPgstattuple,
+			"read_all_stats", cache.features.HasReadAllStats,
+		)
+	})
+	return cache.features
+}
+
+func getFeatureCache(pool *pgxpool.Pool) *pgHealthFeatureCache {
+	pgFeatureCacheMu.Lock()
+	defer pgFeatureCacheMu.Unlock()
+	if c, ok := pgFeatureCaches[pool]; ok {
+		return c
+	}
+	c := &pgHealthFeatureCache{}
+	pgFeatureCaches[pool] = c
+	return c
+}
+
+// ResetFeatureCache clears the cached feature detection for the given pool.
+// Test-only helper.
+func ResetFeatureCache(pool *pgxpool.Pool) {
+	pgFeatureCacheMu.Lock()
+	defer pgFeatureCacheMu.Unlock()
+	delete(pgFeatureCaches, pool)
+}
+
+func detectFeatures(ctx context.Context, pool *pgxpool.Pool) PGFeatures {
+	ctx, cancel := context.WithTimeout(ctx, pgHealthFastQueryTimeout)
+	defer cancel()
+
+	var f PGFeatures
+	f.Flavor = PGFlavorUnknown
+
+	// server_version_num and version() — also use the version() string to sniff
+	// non-vanilla flavors.
+	var versionStr string
+	if err := pool.QueryRow(ctx, pgHealthQueryTag+"SHOW server_version_num").Scan(&versionStr); err == nil {
+		fmt.Sscanf(versionStr, "%d", &f.ServerVersionNum)
+	}
+	_ = pool.QueryRow(ctx, pgHealthQueryTag+"SELECT version()").Scan(&f.ServerVersionString)
+
+	v := strings.ToLower(f.ServerVersionString)
+	switch {
+	case strings.Contains(v, "cockroach"):
+		f.Flavor = PGFlavorCockroach
+	case strings.Contains(v, "yugabyte") || strings.Contains(v, "yb-"):
+		f.Flavor = PGFlavorYugabyte
+	case strings.Contains(v, "citus"):
+		f.Flavor = PGFlavorCitus
+	default:
+		// Probe for Citus extension specifically (Citus version() string does
+		// not always mention it).
+		var citus bool
+		_ = pool.QueryRow(ctx, pgHealthQueryTag+
+			"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'citus')").Scan(&citus)
+		if citus {
+			f.Flavor = PGFlavorCitus
+		} else if f.ServerVersionNum > 0 {
+			f.Flavor = PGFlavorVanilla
+		}
+	}
+
+	// Extension presence — fail silently on each probe.
+	_ = pool.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements')").Scan(&f.HasPgStatStatements)
+	_ = pool.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pgstattuple')").Scan(&f.HasPgstattuple)
+
+	// pg_stat_io is PG16+ — check by class catalog rather than version so we
+	// also handle backports.
+	_ = pool.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT EXISTS(SELECT 1 FROM pg_class WHERE relname = 'pg_stat_io')").Scan(&f.HasPgStatIO)
+	_ = pool.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT EXISTS(SELECT 1 FROM pg_class WHERE relname = 'pg_stat_checkpointer')").Scan(&f.HasPgStatCheckpoint)
+
+	// pg_read_all_stats role-membership check — a missing membership only
+	// affects pg_stat_activity visibility, not correctness.
+	_ = pool.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')").Scan(&f.HasReadAllStats)
+
+	return f
+}
+
+// PGHealth gathers a full snapshot. Callers that only need a section may use
+// the per-section helpers directly.
+func (b *Backend) PGHealth(ctx context.Context) PGHealthSnapshot {
+	feats := b.Features(ctx)
+	snap := PGHealthSnapshot{Features: feats}
+	snap.Overview = b.collectOverview(ctx)
+	snap.Locks = b.collectLocks(ctx)
+	snap.Sizes = b.collectSizes(ctx)
+	snap.Vacuum = b.collectVacuum(ctx)
+	snap.Indexes = b.collectIndexes(ctx, feats)
+	snap.SlowQueries = b.collectSlowQueries(ctx, feats)
+	snap.BGWriterWAL = b.collectBGWriterWAL(ctx, feats)
+	snap.Replication = b.collectReplication(ctx)
+	return snap
+}
+
+// CollectOverview is exported for the AdminCollector fast-tick path.
+func (b *Backend) CollectOverview(ctx context.Context) PGOverview {
+	return b.collectOverview(ctx)
+}
+
+// CollectLocks is exported for the AdminCollector fast-tick path.
+func (b *Backend) CollectLocks(ctx context.Context) PGLocks {
+	return b.collectLocks(ctx)
+}
+
+// CollectSizes is exported for the AdminCollector slow-tick path.
+func (b *Backend) CollectSizes(ctx context.Context) PGSizes {
+	return b.collectSizes(ctx)
+}
+
+// CollectVacuum is exported for the AdminCollector slow-tick path.
+func (b *Backend) CollectVacuum(ctx context.Context) PGVacuum {
+	return b.collectVacuum(ctx)
+}
+
+// CollectIndexes is exported for the AdminCollector slow-tick path.
+func (b *Backend) CollectIndexes(ctx context.Context, feats PGFeatures) PGIndexes {
+	return b.collectIndexes(ctx, feats)
+}
+
+// CollectSlowQueries is exported for the AdminCollector slow-tick path.
+func (b *Backend) CollectSlowQueries(ctx context.Context, feats PGFeatures) PGSlowQueries {
+	return b.collectSlowQueries(ctx, feats)
+}
+
+// CollectBGWriterWAL is exported for the AdminCollector slow-tick path.
+func (b *Backend) CollectBGWriterWAL(ctx context.Context, feats PGFeatures) PGBGWriterWAL {
+	return b.collectBGWriterWAL(ctx, feats)
+}
+
+// CollectReplication is exported for the AdminCollector slow-tick path.
+func (b *Backend) CollectReplication(ctx context.Context) PGReplication {
+	return b.collectReplication(ctx)
+}
+
+// ---- collectors ----
+
+func (b *Backend) collectOverview(ctx context.Context) PGOverview {
+	ctx, cancel := context.WithTimeout(ctx, pgHealthFastQueryTimeout)
+	defer cancel()
+
+	var o PGOverview
+
+	// pg_stat_database row for current DB (also gives blks_hit/read, deadlocks,
+	// temp_files, temp_bytes, xact_commit/rollback, numbackends).
+	err := b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT
+			COALESCE(numbackends, 0),
+			COALESCE(xact_commit, 0),
+			COALESCE(xact_rollback, 0),
+			COALESCE(blks_read, 0),
+			COALESCE(blks_hit, 0),
+			COALESCE(deadlocks, 0),
+			COALESCE(temp_files, 0),
+			COALESCE(temp_bytes, 0)
+		FROM pg_stat_database
+		WHERE datname = current_database()`).Scan(
+		&o.NumBackends, &o.XactCommit, &o.XactRollback,
+		&o.BlksRead, &o.BlksHit, &o.Deadlocks, &o.TempFiles, &o.TempBytes,
+	)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		logger.DebugContext(ctx, "pg_health: pg_stat_database query failed", "error", err)
+	}
+	if total := o.BlksHit + o.BlksRead; total > 0 {
+		o.CacheHitRatio = float64(o.BlksHit) / float64(total)
+	}
+
+	// pg_database_size
+	_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT pg_database_size(current_database())").Scan(&o.DatabaseSizeBytes)
+
+	// max_connections
+	var maxConnStr string
+	if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+"SHOW max_connections").Scan(&maxConnStr); err == nil {
+		fmt.Sscanf(maxConnStr, "%d", &o.MaxConnections)
+	}
+
+	// Activity breakdown
+	rows, err := b.readPool.Query(ctx, pgHealthQueryTag+`
+		SELECT COALESCE(state, 'unknown'), COUNT(*)
+		FROM pg_stat_activity
+		WHERE datname = current_database()
+		GROUP BY state`)
+	if err != nil {
+		logger.DebugContext(ctx, "pg_health: pg_stat_activity query failed", "error", err)
+		return o
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var state string
+		var count int64
+		if err := rows.Scan(&state, &count); err != nil {
+			continue
+		}
+		o.TotalConnections += count
+		switch state {
+		case "active":
+			o.ActiveConnections += count
+		case "idle":
+			o.IdleConnections += count
+		case "idle in transaction", "idle in transaction (aborted)":
+			o.IdleInTxn += count
+		}
+	}
+
+	// Waiting backends (wait_event_type IS NOT NULL means blocked on something).
+	_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT COUNT(*) FROM pg_stat_activity
+		WHERE datname = current_database()
+		  AND wait_event_type IS NOT NULL
+		  AND state = 'active'`).Scan(&o.Waiting)
+
+	return o
+}
+
+func (b *Backend) collectLocks(ctx context.Context) PGLocks {
+	ctx, cancel := context.WithTimeout(ctx, pgHealthFastQueryTimeout)
+	defer cancel()
+
+	var l PGLocks
+	_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT COUNT(*) FROM pg_locks WHERE NOT granted`).Scan(&l.WaitingBackends)
+
+	// Longest active query age — heuristic for "stuck" sessions.
+	var longestSec float64
+	_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(query_start))), 0)
+		FROM pg_stat_activity
+		WHERE state = 'active'
+		  AND datname = current_database()`).Scan(&longestSec)
+	if longestSec > 0 {
+		l.LongestWait = time.Duration(longestSec * float64(time.Second))
+	}
+
+	// Deadlocks (cumulative)
+	_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT COALESCE(deadlocks, 0) FROM pg_stat_database
+		WHERE datname = current_database()`).Scan(&l.Deadlocks)
+
+	// A representative blocked query (best effort).
+	var sample string
+	err := b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT COALESCE(query, '')
+		FROM pg_stat_activity
+		WHERE wait_event_type IS NOT NULL
+		  AND state = 'active'
+		  AND datname = current_database()
+		ORDER BY query_start ASC
+		LIMIT 1`).Scan(&sample)
+	if err == nil {
+		l.BlockedQuerySample = truncate(sample, pgHealthQueryTextMaxLen)
+	}
+
+	return l
+}
+
+func (b *Backend) collectSizes(ctx context.Context) PGSizes {
+	ctx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
+	defer cancel()
+
+	var s PGSizes
+
+	_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT pg_database_size(current_database())").Scan(&s.DatabaseSizeBytes)
+
+	rows, err := b.readPool.Query(ctx, pgHealthQueryTag+`
+		SELECT
+			c.relname,
+			pg_total_relation_size(c.oid),
+			pg_relation_size(c.oid),
+			pg_indexes_size(c.oid),
+			COALESCE(pg_total_relation_size(c.reltoastrelid), 0)
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind = 'r' AND n.nspname = 'public'
+		ORDER BY pg_total_relation_size(c.oid) DESC`)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var t PGTableSize
+			if err := rows.Scan(&t.TableName, &t.TotalBytes, &t.HeapBytes, &t.IndexesBytes, &t.ToastBytes); err != nil {
+				continue
+			}
+			s.Tables = append(s.Tables, t)
+		}
+	}
+
+	irows, err := b.readPool.Query(ctx, pgHealthQueryTag+`
+		SELECT
+			c.relname AS index_name,
+			t.relname AS table_name,
+			pg_relation_size(c.oid)
+		FROM pg_class c
+		JOIN pg_index i ON c.oid = i.indexrelid
+		JOIN pg_class t ON t.oid = i.indrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relkind = 'i'
+		ORDER BY pg_relation_size(c.oid) DESC`)
+	if err == nil {
+		defer irows.Close()
+		for irows.Next() {
+			var ix PGIndexSize
+			if err := irows.Scan(&ix.IndexName, &ix.TableName, &ix.SizeBytes); err != nil {
+				continue
+			}
+			s.Indexes = append(s.Indexes, ix)
+		}
+	}
+
+	return s
+}
+
+func (b *Backend) collectVacuum(ctx context.Context) PGVacuum {
+	ctx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
+	defer cancel()
+
+	var v PGVacuum
+	v.WraparoundLimit = 2_147_483_648 // 2^31
+
+	rows, err := b.readPool.Query(ctx, pgHealthQueryTag+`
+		SELECT
+			s.relname,
+			COALESCE(s.n_live_tup, 0),
+			COALESCE(s.n_dead_tup, 0),
+			s.last_vacuum,
+			s.last_autovacuum,
+			s.last_analyze,
+			s.last_autoanalyze,
+			COALESCE(age(c.relfrozenxid), 0)
+		FROM pg_stat_user_tables s
+		JOIN pg_class c ON c.oid = s.relid
+		ORDER BY s.relname`)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var r PGVacuumRow
+			var lastVac, lastAutoVac, lastAna, lastAutoAna *time.Time
+			if err := rows.Scan(&r.TableName, &r.LiveTuples, &r.DeadTuples,
+				&lastVac, &lastAutoVac, &lastAna, &lastAutoAna, &r.XidAge); err != nil {
+				continue
+			}
+			if lastVac != nil {
+				r.LastVacuum = *lastVac
+			}
+			if lastAutoVac != nil {
+				r.LastAutoVacuum = *lastAutoVac
+			}
+			if lastAna != nil {
+				r.LastAnalyze = *lastAna
+			}
+			if lastAutoAna != nil {
+				r.LastAutoAnalyze = *lastAutoAna
+			}
+			if r.LiveTuples > 0 {
+				r.DeadTupleRatio = float64(r.DeadTuples) / float64(r.LiveTuples)
+			}
+			v.Tables = append(v.Tables, r)
+		}
+	}
+
+	_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT COALESCE(age(datfrozenxid), 0)
+		FROM pg_database WHERE datname = current_database()`).Scan(&v.DatabaseXidAge)
+
+	return v
+}
+
+func (b *Backend) collectIndexes(ctx context.Context, feats PGFeatures) PGIndexes {
+	ctx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
+	defer cancel()
+
+	var out PGIndexes
+	rows, err := b.readPool.Query(ctx, pgHealthQueryTag+`
+		SELECT
+			c.relname,
+			t.relname,
+			pg_relation_size(c.oid),
+			COALESCE(s.idx_scan, 0),
+			i.indisvalid
+		FROM pg_class c
+		JOIN pg_index i ON c.oid = i.indexrelid
+		JOIN pg_class t ON t.oid = i.indrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		LEFT JOIN pg_stat_user_indexes s ON s.indexrelid = c.oid
+		WHERE n.nspname = 'public' AND c.relkind = 'i'
+		ORDER BY pg_relation_size(c.oid) DESC`)
+	if err != nil {
+		logger.DebugContext(ctx, "pg_health: index query failed", "error", err)
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ih PGIndexHealth
+		if err := rows.Scan(&ih.IndexName, &ih.TableName, &ih.SizeBytes, &ih.IndexScans, &ih.IsValid); err != nil {
+			continue
+		}
+		if feats.HasPgstattuple {
+			ih.BloatEstimate = pgstattupleIndexBloat(ctx, b.readPool, ih.IndexName)
+		} else {
+			ih.BloatEstimate = heuristicIndexBloat(ctx, b.readPool, ih.IndexName)
+		}
+		out.Indexes = append(out.Indexes, ih)
+	}
+	return out
+}
+
+func pgstattupleIndexBloat(ctx context.Context, pool *pgxpool.Pool, indexName string) float64 {
+	var leafFrag float64
+	// Argument must be a regclass; use quote_ident to be safe.
+	err := pool.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT leaf_fragmentation FROM pgstatindex(quote_ident($1)::regclass)", indexName).Scan(&leafFrag)
+	if err != nil {
+		return 0
+	}
+	return leafFrag / 100.0
+}
+
+func heuristicIndexBloat(ctx context.Context, pool *pgxpool.Pool, indexName string) float64 {
+	var actualSize int64
+	var reltuples float64
+	err := pool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT pg_relation_size(c.oid), c.reltuples
+		FROM pg_class c WHERE c.relname = $1`, indexName).Scan(&actualSize, &reltuples)
+	if err != nil || actualSize == 0 || reltuples <= 0 {
+		return 0
+	}
+	estMin := int64(reltuples * 8)
+	bloat := 1.0 - float64(estMin)/float64(actualSize)
+	if bloat < 0 {
+		return 0
+	}
+	if bloat > 1 {
+		return 1
+	}
+	return bloat
+}
+
+func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSlowQueries {
+	if !feats.HasPgStatStatements {
+		return PGSlowQueries{
+			Available:   false,
+			FeatureHint: "pg_stat_statements extension is not installed; add it to shared_preload_libraries and run CREATE EXTENSION pg_stat_statements",
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
+	defer cancel()
+
+	out := PGSlowQueries{Available: true}
+	rows, err := b.readPool.Query(ctx, pgHealthQueryTag+fmt.Sprintf(`
+		SELECT
+			queryid,
+			COALESCE(query, ''),
+			COALESCE(calls, 0),
+			COALESCE(total_exec_time, 0),
+			COALESCE(mean_exec_time, 0),
+			COALESCE(rows, 0),
+			CASE
+				WHEN COALESCE(shared_blks_hit, 0) + COALESCE(shared_blks_read, 0) > 0
+				THEN COALESCE(shared_blks_hit, 0)::float8 / (COALESCE(shared_blks_hit, 0) + COALESCE(shared_blks_read, 0))
+				ELSE 0
+			END AS shared_hit_pct
+		FROM pg_stat_statements
+		WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+		ORDER BY mean_exec_time DESC
+		LIMIT %d`, pgHealthTopSlowQueries))
+	if err != nil {
+		out.Available = false
+		out.FeatureHint = "pg_stat_statements query failed: " + err.Error()
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var q PGSlowQuery
+		if err := rows.Scan(&q.QueryID, &q.QueryText, &q.Calls,
+			&q.TotalExecTimeMs, &q.MeanExecTimeMs, &q.Rows, &q.SharedHitPct); err != nil {
+			continue
+		}
+		// Skip our own probes.
+		if strings.Contains(q.QueryText, "dovetail:pg_health") {
+			continue
+		}
+		q.QueryText = truncate(q.QueryText, pgHealthQueryTextMaxLen)
+		out.Queries = append(out.Queries, q)
+	}
+	return out
+}
+
+func (b *Backend) collectBGWriterWAL(ctx context.Context, feats PGFeatures) PGBGWriterWAL {
+	ctx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
+	defer cancel()
+
+	var w PGBGWriterWAL
+
+	// pg_stat_bgwriter: pre-PG17 includes checkpoint and buffer-write columns.
+	// PG17 splits checkpoint fields into pg_stat_checkpointer; we read both
+	// when available and overlay.
+	_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT
+			COALESCE(buffers_clean, 0),
+			COALESCE(maxwritten_clean, 0),
+			COALESCE(buffers_alloc, 0)
+		FROM pg_stat_bgwriter`).Scan(&w.BuffersClean, &w.MaxwrittenClean, &w.BuffersAlloc)
+
+	if feats.HasPgStatCheckpoint {
+		// PG17+
+		_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+			SELECT
+				COALESCE(num_timed, 0),
+				COALESCE(num_requested, 0),
+				COALESCE(write_time, 0),
+				COALESCE(sync_time, 0),
+				COALESCE(buffers_written, 0)
+			FROM pg_stat_checkpointer`).Scan(&w.CheckpointsTimed, &w.CheckpointsReq,
+			&w.CheckpointWriteTimeMs, &w.CheckpointSyncTimeMs, &w.BuffersCheckpoint)
+	} else {
+		_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+			SELECT
+				COALESCE(checkpoints_timed, 0),
+				COALESCE(checkpoints_req, 0),
+				COALESCE(checkpoint_write_time, 0),
+				COALESCE(checkpoint_sync_time, 0),
+				COALESCE(buffers_checkpoint, 0),
+				COALESCE(buffers_backend, 0),
+				COALESCE(buffers_backend_fsync, 0)
+			FROM pg_stat_bgwriter`).Scan(&w.CheckpointsTimed, &w.CheckpointsReq,
+			&w.CheckpointWriteTimeMs, &w.CheckpointSyncTimeMs, &w.BuffersCheckpoint,
+			&w.BuffersBackend, &w.BuffersBackendFsync)
+	}
+
+	// pg_stat_wal (PG14+)
+	_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT
+			COALESCE(wal_records, 0),
+			COALESCE(wal_fpi, 0),
+			COALESCE(wal_bytes::bigint, 0),
+			COALESCE(wal_buffers_full, 0),
+			COALESCE(wal_write, 0),
+			COALESCE(wal_sync, 0),
+			COALESCE(wal_write_time, 0),
+			COALESCE(wal_sync_time, 0)
+		FROM pg_stat_wal`).Scan(&w.WalRecords, &w.WalFpi, &w.WalBytes,
+		&w.WalBuffersFull, &w.WalWrite, &w.WalSync, &w.WalWriteTimeMs, &w.WalSyncTimeMs)
+
+	return w
+}
+
+func (b *Backend) collectReplication(ctx context.Context) PGReplication {
+	ctx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
+	defer cancel()
+
+	var r PGReplication
+	rows, err := b.readPool.Query(ctx, pgHealthQueryTag+`
+		SELECT
+			COALESCE(client_addr::text, ''),
+			COALESCE(state, ''),
+			COALESCE(sync_state, ''),
+			COALESCE(pg_wal_lsn_diff(sent_lsn, write_lsn), 0),
+			COALESCE(pg_wal_lsn_diff(sent_lsn, flush_lsn), 0),
+			COALESCE(pg_wal_lsn_diff(sent_lsn, replay_lsn), 0),
+			COALESCE(EXTRACT(EPOCH FROM write_lag), 0),
+			COALESCE(EXTRACT(EPOCH FROM flush_lag), 0),
+			COALESCE(EXTRACT(EPOCH FROM replay_lag), 0)
+		FROM pg_stat_replication`)
+	if err != nil {
+		return r
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rep PGReplica
+		if err := rows.Scan(&rep.ClientAddr, &rep.State, &rep.SyncState,
+			&rep.WriteLagBytes, &rep.FlushLagBytes, &rep.ReplayLagBytes,
+			&rep.WriteLagSec, &rep.FlushLagSec, &rep.ReplayLagSec); err != nil {
+			continue
+		}
+		r.Replicas = append(r.Replicas, rep)
+	}
+	return r
+}
+
+// truncate shortens s to at most n runes, appending "…" when truncated. Newlines
+// are collapsed to single spaces to keep the slow-query panel readable.
+func truncate(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= n {
+		return s
+	}
+	if n <= 1 {
+		return "…"
+	}
+	return s[:n-1] + "…"
+}
