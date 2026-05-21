@@ -34,6 +34,8 @@ func NewHandler(store *adminstore.Store) *Handler {
 	h.mux.HandleFunc("/admin/api/metrics", h.handleMetrics)
 	h.mux.HandleFunc("/admin/api/metrics/history", h.handleHistory)
 	h.mux.HandleFunc("/admin/api/maintenance/status", h.handleMaintenanceStatus)
+	h.mux.HandleFunc("/admin/api/pg/health", h.handlePGHealth)
+	h.mux.HandleFunc("/admin/api/pg/recommendations", h.handlePGRecommendations)
 
 	// Static files (strip /admin/ prefix so static/index.html serves at /admin/index.html)
 	staticSub, _ := fs.Sub(staticFS, "static")
@@ -65,7 +67,22 @@ var categories = []string{
 	"process",
 	"readpipeline",
 	"grpcconn",
-	"database",
+}
+
+// pgCategories is the list of Postgres health categories exposed via
+// /admin/api/pg/health. The composite handler returns the latest snapshot
+// for each in one response so the UI can refresh the Database tab in a
+// single round trip.
+var pgCategories = []string{
+	"pg_features",
+	"pg_overview",
+	"pg_locks",
+	"pg_sizes",
+	"pg_vacuum",
+	"pg_indexes",
+	"pg_slow_queries",
+	"pg_bgwriter_wal",
+	"pg_replication",
 }
 
 // handleMetrics returns the latest snapshot for all categories.
@@ -169,4 +186,47 @@ func (h *Handler) handleMaintenanceStatus(w http.ResponseWriter, r *http.Request
 		}
 	}
 	w.Write([]byte(`{"enabled":false}`))
+}
+
+// handlePGHealth returns the latest snapshot for every pg_* category in a
+// single JSON object so the UI can refresh the Database tab in one round
+// trip instead of nine.
+// GET /admin/api/pg/health
+func (h *Handler) handlePGHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	result := make(map[string]json.RawMessage, len(pgCategories))
+	if h.store != nil {
+		for _, cat := range pgCategories {
+			data, err := h.store.ReadLatest(cat)
+			if err != nil || data == nil {
+				continue
+			}
+			result[cat] = json.RawMessage(data)
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(result)
+}
+
+// handlePGRecommendations returns the latest rule-engine advisories.
+// GET /admin/api/pg/recommendations
+func (h *Handler) handlePGRecommendations(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if h.store != nil {
+		if data, err := h.store.ReadLatest("pg_recommendations"); err == nil && data != nil {
+			w.Write(data)
+			return
+		}
+	}
+	w.Write([]byte(`{"advisories":[]}`))
 }
