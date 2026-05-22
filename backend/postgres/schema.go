@@ -304,11 +304,15 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_latest_version_idx`)
 	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_latest_prev_event_id_idx`)
 
-	// Tune autovacuum for kv_events: highest churn from bulk DELETEs during compaction
+	// Tune autovacuum for kv_events: highest churn from bulk DELETEs during compaction.
+	// toast_tuple_target = 8160 prevents PG from moving columns out-of-line unless the
+	// row physically cannot fit on a page (>8 KB). Combined with SET STORAGE MAIN below,
+	// this eliminates TOAST overhead for the vast majority of etcd values (≤8 KB).
 	_, _ = pool.Exec(ddlCtx, `
 		ALTER TABLE kv_events SET (
 			autovacuum_vacuum_scale_factor = 0.01,
-			autovacuum_analyze_scale_factor = 0.01
+			autovacuum_analyze_scale_factor = 0.01,
+			toast_tuple_target = 8160
 		)
 	`)
 
