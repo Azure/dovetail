@@ -63,7 +63,7 @@ const (
 	ruleHostMemorySustainTicks = 6
 	ruleDiskSpaceWarnDays      = 30
 	ruleDiskSpaceCritDays      = 7
-	ruleDiskSpaceMinDBBytes    = 10 * (1 << 30) // 10 GB - below this the absolute number is not actionable
+	ruleDiskSpaceMinDBBytes    = 20 * (1 << 30) // 20 GB - below this the absolute number is not actionable
 
 	// Postgres-config and dovetail-pool tuning thresholds.
 	ruleSharedBuffersTargetRatio = 0.25
