@@ -63,6 +63,7 @@ const (
 	ruleHostMemorySustainTicks = 6
 	ruleDiskSpaceWarnDays      = 30
 	ruleDiskSpaceCritDays      = 7
+	ruleDiskSpaceMinDBBytes    = 10 * (1 << 30) // 10 GB - below this the absolute number is not actionable
 
 	// Postgres-config and dovetail-pool tuning thresholds.
 	ruleSharedBuffersTargetRatio = 0.25
@@ -645,9 +646,14 @@ func (r *pgRecommender) ruleHostDiskSpace() *Advisory {
 		r.sustainReset(id)
 		return nil
 	}
-	// We don't have host disk total from pg_host reliably, so estimate
-	// days-to-double (a conservative proxy: operator should be watching).
 	currentBytes := r.dbSizeRing[(r.dbSizeRingIdx+len(r.dbSizeRing)-1)%len(r.dbSizeRing)]
+	// Suppress on small databases: a fresh dovetail backfilling its first
+	// few GB will trivially "double" within hours, but that's startup
+	// transient, not a disk-pressure event the operator needs to act on.
+	if currentBytes < ruleDiskSpaceMinDBBytes {
+		r.sustainReset(id)
+		return nil
+	}
 	growthPerHour := slope * 3600
 	daysToDouble := float64(currentBytes) / (growthPerHour * 24)
 
@@ -659,11 +665,22 @@ func (r *pgRecommender) ruleHostDiskSpace() *Advisory {
 	if daysToDouble < float64(ruleDiskSpaceCritDays) {
 		sev = SeverityCritical
 	}
+	// Format the time-to-double in the largest sensible unit so a value
+	// under one day doesn't render as "0 days".
+	var ttd string
+	switch {
+	case daysToDouble >= 1:
+		ttd = fmt.Sprintf("%.0f days", daysToDouble)
+	case daysToDouble*24 >= 1:
+		ttd = fmt.Sprintf("%.1f hours", daysToDouble*24)
+	default:
+		ttd = fmt.Sprintf("%.0f minutes", daysToDouble*24*60)
+	}
 	return &Advisory{
 		ID:          id,
 		Severity:    sev,
 		Title:       "Database is growing rapidly",
-		Detail:      fmt.Sprintf("DB size %.1f GB, growing at %.1f GB/h — estimated to double in %.0f days.", float64(currentBytes)/(1024*1024*1024), growthPerHour/(1024*1024*1024), daysToDouble),
+		Detail:      fmt.Sprintf("DB size %.1f GB, growing at %.2f GB/h — estimated to double in %s.", float64(currentBytes)/(1024*1024*1024), growthPerHour/(1024*1024*1024), ttd),
 		Remediation: "Expand the Postgres disk volume. If growth is driven by event retention, revisit dovetail's compaction settings.",
 		Metric:      "pg_sizes.database_size_bytes",
 	}

@@ -297,10 +297,12 @@ func TestRuleHostMemoryPressure(t *testing.T) {
 func TestRuleHostDiskSpace(t *testing.T) {
 	t.Parallel()
 	r := newPGRecommender()
-	// Fill ring buffer with linearly growing values: 1 GB → 2 GB over 60 samples (30 min).
+	// Fill ring buffer with linearly growing values: 50 GB → 100 GB over
+	// 60 samples (30 min). We deliberately stay above ruleDiskSpaceMinDBBytes
+	// (10 GB) so the small-database suppression doesn't fire.
 	feats := vanillaFeats()
-	baseSize := int64(1024 * 1024 * 1024)
-	step := int64(1024 * 1024 * 1024 / 60) // ~17 MB/sample
+	baseSize := int64(50) * (1 << 30)  // 50 GB
+	step := int64(50) * (1 << 30) / 60 // ~853 MB/sample
 	for i := 0; i < 60; i++ {
 		sizes := &postgres.PGSizes{DatabaseSizeBytes: baseSize + int64(i)*step}
 		r.Evaluate(feats, nil, nil, sizes, nil, nil, nil, nil, nil, nil, nil, nil, nil)
@@ -316,6 +318,30 @@ func TestRuleHostDiskSpace(t *testing.T) {
 	a := findByID(t, got, "host_disk_space")
 	require.NotNil(t, a)
 	assert.Contains(t, a.Remediation, "Expand the Postgres disk volume")
+}
+
+func TestRuleHostDiskSpace_SuppressedForSmallDB(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	// Fresh dovetail backfilling: 1 GB → 2 GB over 30 minutes. This is the
+	// false-positive scenario the size floor exists to suppress.
+	feats := vanillaFeats()
+	baseSize := int64(1024 * 1024 * 1024)
+	step := int64(1024 * 1024 * 1024 / 60)
+	for i := 0; i < 60; i++ {
+		sizes := &postgres.PGSizes{DatabaseSizeBytes: baseSize + int64(i)*step}
+		r.Evaluate(feats, nil, nil, sizes, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	}
+	oldest := r.dbSizeRingIdx % len(r.dbSizeRing)
+	now := time.Now()
+	for i := 0; i < 60; i++ {
+		idx := (oldest + i) % len(r.dbSizeRing)
+		r.dbSizeAtRing[idx] = now.Add(time.Duration(i-60) * 30 * time.Second)
+	}
+	got := r.Evaluate(feats, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	for _, a := range got {
+		assert.NotEqual(t, "host_disk_space", a.ID, "small DB should not trigger disk-growth advisory")
+	}
 }
 
 func TestDbSizeSlope(t *testing.T) {
