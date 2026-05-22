@@ -374,22 +374,40 @@ func (w *PGMaintenanceWorker) runCycle(ctx context.Context) {
 
 	// Phase 4: Repack bloated tables (online, via pg_repack extension)
 	var repackCount int
-	if w.backend != nil {
+	if w.backend == nil {
+		logger.InfoContext(ctx, "repack phase skipped: backend not configured")
+	} else {
 		feats := w.backend.Features(ctx)
+		logger.InfoContext(ctx, "repack phase: feature probe",
+			"has_pgstattuple", feats.HasPgstattuple, "has_pg_repack", feats.HasPgRepack)
 		if feats.HasPgstattuple && feats.HasPgRepack {
 			bloat := w.backend.CollectTableBloat(ctx, feats, maintenanceTables[:3])
 			w.mu.Lock()
 			w.lastBloat = bloat
 			w.mu.Unlock()
+			logger.InfoContext(ctx, "repack phase: bloat measurement complete",
+				"tables_measured", len(bloat))
 
 			var repackBudgetUsed time.Duration
 			for _, tb := range bloat {
 				if repackBudgetUsed >= w.config.RepackTimeBudget {
+					logger.InfoContext(ctx, "repack phase: time budget exhausted",
+						"budget", w.config.RepackTimeBudget, "used", repackBudgetUsed)
 					break
 				}
-				if tb.ReclaimableBytes >= repackBloatMinBytes &&
-					tb.BloatRatio >= repackBloatMinRatio &&
-					w.cooldownExpired("repack:"+tb.TableName, w.config.RepackCooldown) {
+				meetsBytes := tb.ReclaimableBytes >= repackBloatMinBytes
+				meetsRatio := tb.BloatRatio >= repackBloatMinRatio
+				cooldownOK := w.cooldownExpired("repack:"+tb.TableName, w.config.RepackCooldown)
+				logger.InfoContext(ctx, "repack phase: candidate evaluated",
+					"table", tb.TableName,
+					"reclaimable_bytes", tb.ReclaimableBytes,
+					"bloat_ratio", tb.BloatRatio,
+					"meets_bytes_threshold", meetsBytes,
+					"meets_ratio_threshold", meetsRatio,
+					"cooldown_expired", cooldownOK,
+					"will_repack", meetsBytes && meetsRatio && cooldownOK,
+				)
+				if meetsBytes && meetsRatio && cooldownOK {
 					dur, rErr := w.executeRepack(ctx, tb.TableName)
 					repackBudgetUsed += dur
 					repackCount++
@@ -398,6 +416,7 @@ func (w *PGMaintenanceWorker) runCycle(ctx context.Context) {
 			}
 		} else if feats.HasPgstattuple {
 			// Measure bloat for recommendations even without pg_repack.
+			logger.InfoContext(ctx, "repack phase: pg_repack extension missing; measuring bloat only")
 			bloat := w.backend.CollectTableBloat(ctx, feats, maintenanceTables[:3])
 			w.mu.Lock()
 			w.lastBloat = bloat
@@ -667,12 +686,16 @@ func (w *PGMaintenanceWorker) executeReindex(ctx context.Context, index string) 
 // executeRepack runs pg_repack on a table (online, minimal locking).
 func (w *PGMaintenanceWorker) executeRepack(ctx context.Context, table string) (time.Duration, error) {
 	start := time.Now()
-	_, err := w.pool.Exec(ctx, "SELECT repack.repack_table($1)", table)
+	// Schema-qualify and cast to regclass so resolution is independent of
+	// search_path and any naming ambiguity surfaces immediately.
+	qualified := "public." + table
+	logger.InfoContext(ctx, "Maintenance REPACK starting", "table", qualified)
+	_, err := w.pool.Exec(ctx, "SELECT repack.repack_table($1::regclass)", qualified)
 	dur := time.Since(start)
 	if err != nil {
-		logger.Warn("Maintenance REPACK failed", "table", table, "duration", dur, "error", err)
+		logger.Warn("Maintenance REPACK failed", "table", qualified, "duration", dur, "error", err)
 	} else {
-		logger.Info("Maintenance REPACK completed", "table", table, "duration", dur)
+		logger.Info("Maintenance REPACK completed", "table", qualified, "duration", dur)
 	}
 	return dur, err
 }

@@ -765,7 +765,7 @@ func main() {
 	rootCmd.Flags().IntVar(&snapshotChunkSize, "snapshot-chunk-size", 65536, "Size of each chunk when streaming snapshots in bytes (default: 64 KB)")
 
 	// PostgreSQL maintenance flags (C20)
-	rootCmd.Flags().BoolVar(&pgMaintenanceEnabled, "pg-maintenance-enabled", false, "Enable automatic PostgreSQL maintenance (VACUUM, ANALYZE, REINDEX)")
+	rootCmd.Flags().BoolVar(&pgMaintenanceEnabled, "pg-maintenance-enabled", true, "Enable automatic PostgreSQL maintenance (VACUUM, ANALYZE, REINDEX, pg_repack)")
 	rootCmd.Flags().StringVar(&pgMaintenanceInterval, "pg-maintenance-interval", "5m", "How often to evaluate maintenance actions")
 	rootCmd.Flags().StringVar(&pgVacuumCooldown, "pg-vacuum-cooldown", "30m", "Minimum time between VACUUM on the same table")
 	rootCmd.Flags().StringVar(&pgAnalyzeCooldown, "pg-analyze-cooldown", "1h", "Minimum time between ANALYZE on the same table")

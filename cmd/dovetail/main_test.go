@@ -184,7 +184,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&snapshotChunkSize, "snapshot-chunk-size", 65536, "")
 
 	// PostgreSQL maintenance (C20)
-	cmd.Flags().BoolVar(&pgMaintenanceEnabled, "pg-maintenance-enabled", false, "")
+	cmd.Flags().BoolVar(&pgMaintenanceEnabled, "pg-maintenance-enabled", true, "")
 	cmd.Flags().StringVar(&pgMaintenanceInterval, "pg-maintenance-interval", "5m", "")
 	cmd.Flags().StringVar(&pgVacuumCooldown, "pg-vacuum-cooldown", "30m", "")
 	cmd.Flags().StringVar(&pgAnalyzeCooldown, "pg-analyze-cooldown", "1h", "")
