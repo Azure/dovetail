@@ -58,6 +58,7 @@ type PGFeatures struct {
 	HasPgStatCheckpoint bool     `json:"has_pg_stat_checkpointer"` // PG17+
 	HasPgstattuple      bool     `json:"has_pgstattuple"`
 	HasSystemStats      bool     `json:"has_system_stats"`
+	HasPgRepack         bool     `json:"has_pg_repack"`
 	HasReadAllStats     bool     `json:"has_read_all_stats"`
 }
 
@@ -151,6 +152,14 @@ type PGIndexHealth struct {
 // PGIndexes is the 30s snapshot of index health.
 type PGIndexes struct {
 	Indexes []PGIndexHealth `json:"indexes"`
+}
+
+// PGTableBloat represents measured bloat for a single table (requires pgstattuple).
+type PGTableBloat struct {
+	TableName        string  `json:"table_name"`
+	TotalBytes       int64   `json:"total_bytes"`
+	ReclaimableBytes int64   `json:"reclaimable_bytes"`
+	BloatRatio       float64 `json:"bloat_ratio"` // 0..1
 }
 
 // PGSlowQuery is one row from pg_stat_statements top-N.
@@ -366,6 +375,7 @@ func (b *Backend) Features(ctx context.Context) PGFeatures {
 			"pg_stat_io", cache.features.HasPgStatIO,
 			"pg_stat_checkpointer", cache.features.HasPgStatCheckpoint,
 			"pgstattuple", cache.features.HasPgstattuple,
+			"pg_repack", cache.features.HasPgRepack,
 			"system_stats", cache.features.HasSystemStats,
 			"read_all_stats", cache.features.HasReadAllStats,
 		)
@@ -433,7 +443,7 @@ func detectFeatures(ctx context.Context, pool *pgxpool.Pool) PGFeatures {
 	// shared_preload_libraries or as loadable modules) but not yet created.
 	// This is best-effort: if the role lacks CREATE privileges or the extension
 	// is not in shared_preload_libraries, the CREATE will fail silently.
-	for _, ext := range []string{"pg_stat_statements", "pgstattuple", "system_stats"} {
+	for _, ext := range []string{"pg_stat_statements", "pgstattuple", "system_stats", "pg_repack"} {
 		var available bool
 		_ = pool.QueryRow(ctx, pgHealthQueryTag+
 			"SELECT EXISTS(SELECT 1 FROM pg_available_extensions WHERE name = $1) "+
@@ -449,6 +459,8 @@ func detectFeatures(ctx context.Context, pool *pgxpool.Pool) PGFeatures {
 		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pgstattuple')").Scan(&f.HasPgstattuple)
 	_ = pool.QueryRow(ctx, pgHealthQueryTag+
 		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'system_stats')").Scan(&f.HasSystemStats)
+	_ = pool.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pg_repack')").Scan(&f.HasPgRepack)
 
 	// pg_stat_io is PG16+ — check by class catalog rather than version so we
 	// also handle backports.
@@ -1306,4 +1318,53 @@ func truncate(s string, n int) string {
 		return "…"
 	}
 	return s[:n-1] + "…"
+}
+
+// CollectTableBloat measures heap + TOAST bloat for the given tables using
+// pgstattuple. Returns nil if pgstattuple is not available. Each table is
+// probed individually with a 5s timeout.
+func (b *Backend) CollectTableBloat(ctx context.Context, feats PGFeatures, tables []string) []PGTableBloat {
+	if !feats.HasPgstattuple {
+		return nil
+	}
+
+	var results []PGTableBloat
+	for _, table := range tables {
+		tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		var tb PGTableBloat
+		tb.TableName = table
+
+		// Get total relation size.
+		err := b.readPool.QueryRow(tCtx, pgHealthQueryTag+
+			"SELECT pg_total_relation_size($1::regclass)", table).Scan(&tb.TotalBytes)
+		if err != nil {
+			cancel()
+			continue
+		}
+
+		// Measure heap bloat via pgstattuple.
+		var heapDead, heapFree int64
+		err = b.readPool.QueryRow(tCtx, pgHealthQueryTag+
+			"SELECT dead_tuple_len, free_space FROM pgstattuple($1)", table).Scan(&heapDead, &heapFree)
+		if err != nil {
+			cancel()
+			continue
+		}
+
+		// Measure TOAST bloat if the table has a TOAST relation.
+		var toastDead, toastFree int64
+		_ = b.readPool.QueryRow(tCtx, pgHealthQueryTag+
+			"SELECT COALESCE((SELECT dead_tuple_len FROM pgstattuple(c.reltoastrelid)), 0), "+
+				"COALESCE((SELECT free_space FROM pgstattuple(c.reltoastrelid)), 0) "+
+				"FROM pg_class c WHERE c.oid = $1::regclass AND c.reltoastrelid <> 0", table).Scan(&toastDead, &toastFree)
+
+		cancel()
+
+		tb.ReclaimableBytes = heapDead + heapFree + toastDead + toastFree
+		if tb.TotalBytes > 0 {
+			tb.BloatRatio = float64(tb.ReclaimableBytes) / float64(tb.TotalBytes)
+		}
+		results = append(results, tb)
+	}
+	return results
 }
