@@ -1322,7 +1322,8 @@ func truncate(s string, n int) string {
 
 // CollectTableBloat measures heap + TOAST bloat for the given tables using
 // pgstattuple. Returns nil if pgstattuple is not available. Each table is
-// probed individually with a 5s timeout.
+// probed individually with a 5s timeout for the heap and 90s for TOAST
+// (large TOAST tables can be 10+ GB and require a full sequential scan).
 func (b *Backend) CollectTableBloat(ctx context.Context, feats PGFeatures, tables []string) []PGTableBloat {
 	if !feats.HasPgstattuple {
 		return nil
@@ -1330,35 +1331,49 @@ func (b *Backend) CollectTableBloat(ctx context.Context, feats PGFeatures, table
 
 	var results []PGTableBloat
 	for _, table := range tables {
-		tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		var tb PGTableBloat
 		tb.TableName = table
 
-		// Get total relation size.
-		err := b.readPool.QueryRow(tCtx, pgHealthQueryTag+
+		// Get total relation size (fast).
+		sCtx, sCancel := context.WithTimeout(ctx, 5*time.Second)
+		err := b.readPool.QueryRow(sCtx, pgHealthQueryTag+
 			"SELECT pg_total_relation_size($1::regclass)", table).Scan(&tb.TotalBytes)
+		sCancel()
 		if err != nil {
-			cancel()
 			continue
 		}
 
-		// Measure heap bloat via pgstattuple.
+		// Measure heap bloat via pgstattuple (5s timeout).
 		var heapDead, heapFree int64
-		err = b.readPool.QueryRow(tCtx, pgHealthQueryTag+
+		hCtx, hCancel := context.WithTimeout(ctx, 5*time.Second)
+		err = b.readPool.QueryRow(hCtx, pgHealthQueryTag+
 			"SELECT dead_tuple_len, free_space FROM pgstattuple($1)", table).Scan(&heapDead, &heapFree)
+		hCancel()
 		if err != nil {
-			cancel()
 			continue
 		}
 
-		// Measure TOAST bloat if the table has a TOAST relation.
-		var toastDead, toastFree int64
+		// Get TOAST relation OID (fast).
+		var toastOID int64
+		tCtx, tCancel := context.WithTimeout(ctx, 5*time.Second)
 		_ = b.readPool.QueryRow(tCtx, pgHealthQueryTag+
-			"SELECT COALESCE((SELECT dead_tuple_len FROM pgstattuple(c.reltoastrelid)), 0), "+
-				"COALESCE((SELECT free_space FROM pgstattuple(c.reltoastrelid)), 0) "+
-				"FROM pg_class c WHERE c.oid = $1::regclass AND c.reltoastrelid <> 0", table).Scan(&toastDead, &toastFree)
+			"SELECT COALESCE(c.reltoastrelid, 0) FROM pg_class c WHERE c.oid = $1::regclass", table).Scan(&toastOID)
+		tCancel()
 
-		cancel()
+		// Measure TOAST bloat with a generous timeout — pgstattuple on a
+		// multi-GB TOAST table requires a full sequential scan of every page.
+		// At typical cloud disk throughput (100-200 MB/s) an 11 GB TOAST table
+		// can take 60-120s. Use 5 minutes to avoid false timeouts.
+		var toastDead, toastFree int64
+		if toastOID != 0 {
+			toastCtx, toastCancel := context.WithTimeout(ctx, 5*time.Minute)
+			err = b.readPool.QueryRow(toastCtx, pgHealthQueryTag+
+				"SELECT dead_tuple_len, free_space FROM pgstattuple($1::oid)", toastOID).Scan(&toastDead, &toastFree)
+			toastCancel()
+			if err != nil {
+				logger.Debug("pgstattuple TOAST scan failed", "table", table, "toast_oid", toastOID, "error", err)
+			}
+		}
 
 		tb.ReclaimableBytes = heapDead + heapFree + toastDead + toastFree
 		if tb.TotalBytes > 0 {
