@@ -2265,7 +2265,7 @@
         '<td>' + fmtCompact(t.dead_tuples || 0) + '</td>' +
         '<td>' + fmtPct((t.dead_tuple_ratio || 0) * 100) + '</td>' +
         '<td>' + (t.last_vacuum ? fmtTime(new Date(t.last_vacuum)) : '—') + '</td>' +
-        '<td>' + (t.last_auto_vacuum ? fmtTime(new Date(t.last_auto_vacuum)) : '—') + '</td>' +
+        '<td>' + (t.last_autovacuum ? fmtTime(new Date(t.last_autovacuum)) : '—') + '</td>' +
         '<td>' + fmtCompact(t.xid_age || 0) + '</td>' +
         '</tr>';
     }
