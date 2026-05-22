@@ -337,3 +337,85 @@ func TestDbSizeSlope(t *testing.T) {
 	// 10 bytes per 30 seconds = 0.333 bytes/sec
 	assert.InDelta(t, 10.0/30.0, slope, 0.01)
 }
+
+func TestRuleSharedBuffersTooSmall(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	r.UpdateHost(&postgres.PGHost{Available: true, Memory: postgres.PGHostMemory{TotalBytes: 16 * 1024 * 1024 * 1024}})
+	settings := &postgres.PGSettings{SharedBuffersBytes: 128 * 1024 * 1024} // 128 MB on 16 GB → 0.8%
+	overview := &postgres.PGOverview{CacheHitRatio: 0.90, BlksHit: 9000, BlksRead: 1000}
+	got := r.Evaluate(vanillaFeats(), overview, nil, nil, nil, nil, nil, nil, nil, nil, settings, nil)
+	a := findByID(t, got, "shared_buffers_too_small")
+	require.NotNil(t, a)
+	assert.Contains(t, a.Remediation, "4096 MB")
+}
+
+func TestRuleSharedBuffers_NoFireWhenCacheHigh(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	r.UpdateHost(&postgres.PGHost{Available: true, Memory: postgres.PGHostMemory{TotalBytes: 16 * 1024 * 1024 * 1024}})
+	settings := &postgres.PGSettings{SharedBuffersBytes: 128 * 1024 * 1024}
+	overview := &postgres.PGOverview{CacheHitRatio: 0.99, BlksHit: 9900, BlksRead: 100}
+	got := r.Evaluate(vanillaFeats(), overview, nil, nil, nil, nil, nil, nil, nil, nil, settings, nil)
+	assertNoID(t, got, "shared_buffers_too_small")
+}
+
+func TestRuleWorkMemTooSmall(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	settings := &postgres.PGSettings{WorkMemBytes: 4 * 1024 * 1024, MaxConnections: 200}
+	// Two successive IO samples with temp-bytes growing 50 MB over 30s (~1.7 MB/s).
+	io1 := &postgres.PGIO{TempBytes: 100 * 1024 * 1024}
+	io2 := &postgres.PGIO{TempBytes: 150 * 1024 * 1024}
+	r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, io1, settings, nil)
+	for i := 0; i < ruleWorkMemSustainTicks; i++ {
+		r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, io2, settings, nil)
+		io2 = &postgres.PGIO{TempBytes: io2.TempBytes + 50*1024*1024}
+	}
+	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, io2, settings, nil)
+	a := findByID(t, got, "work_mem_too_small")
+	require.NotNil(t, a)
+	assert.Contains(t, a.Remediation, "max_connections = 200")
+}
+
+func TestRuleDovetailPoolSaturating(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	pools := &pgPoolStats{Pools: []pgPoolStat{
+		{Name: "write", TotalConns: 30, MaxConns: 30, AcquiredConns: 28},
+	}}
+	for i := 0; i < ruleDovetailPoolSustainTicks; i++ {
+		r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, pools)
+	}
+	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, pools)
+	a := findByID(t, got, "dovetail_pool_saturating:write")
+	require.NotNil(t, a)
+	assert.Contains(t, a.Remediation, "--write-pool-max-conns")
+}
+
+func TestRulePoolAcquireWait(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	// First sample (baseline).
+	pools1 := &pgPoolStats{Pools: []pgPoolStat{
+		{Name: "read", MaxConns: 150, AcquireCount: 1000, AcquireDuration: 500 * time.Millisecond},
+	}}
+	r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, pools1)
+	// Subsequent samples: +100 acquires with 1 second total wait → 10ms mean.
+	for i := 0; i < rulePoolAcquireSustainTicks; i++ {
+		pools2 := &pgPoolStats{Pools: []pgPoolStat{
+			{Name: "read", MaxConns: 150, AcquireCount: pools1.Pools[0].AcquireCount + int64(100*(i+1)),
+				AcquireDuration: pools1.Pools[0].AcquireDuration + time.Duration(i+1)*time.Second},
+		}}
+		r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, pools2)
+	}
+	// One more to trigger.
+	pools3 := &pgPoolStats{Pools: []pgPoolStat{
+		{Name: "read", MaxConns: 150, AcquireCount: pools1.Pools[0].AcquireCount + int64(100*(rulePoolAcquireSustainTicks+1)),
+			AcquireDuration: pools1.Pools[0].AcquireDuration + time.Duration(rulePoolAcquireSustainTicks+1)*time.Second},
+	}}
+	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, pools3)
+	a := findByID(t, got, "pool_acquire_wait:read")
+	require.NotNil(t, a)
+	assert.Contains(t, a.Remediation, "--read-pool-max-conns")
+}

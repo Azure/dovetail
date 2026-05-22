@@ -64,6 +64,16 @@ const (
 	ruleDiskSpaceWarnDays      = 30
 	ruleDiskSpaceCritDays      = 7
 
+	// Postgres-config and dovetail-pool tuning thresholds.
+	ruleSharedBuffersTargetRatio = 0.25
+	ruleWorkMemTempBytesPerSec   = 1 << 20 // 1 MB/s
+	ruleWorkMemSustainTicks      = 6       // 3 min on slow tier
+	ruleDovetailPoolWarnRatio    = 0.85
+	ruleDovetailPoolCritRatio    = 0.95
+	ruleDovetailPoolSustainTicks = 6
+	rulePoolAcquireWaitMs        = 5.0
+	rulePoolAcquireSustainTicks  = 6
+
 	// Once an advisory fires, it stays visible for at least this long even if
 	// the underlying condition briefly resolves. Prevents UI flapping.
 	ruleCooldownDuration = 5 * time.Minute
@@ -265,6 +275,16 @@ func (r *pgRecommender) collectRules(feats postgres.PGFeatures) []Advisory {
 	if a := r.ruleHostDiskSpace(); a != nil {
 		out = append(out, *a)
 	}
+	// Postgres-config tuning rules.
+	if a := r.ruleSharedBuffersTooSmall(); a != nil {
+		out = append(out, *a)
+	}
+	if a := r.ruleWorkMemTooSmall(); a != nil {
+		out = append(out, *a)
+	}
+	// Dovetail pool rules (one advisory per saturating pool).
+	out = append(out, r.ruleDovetailPoolSaturating()...)
+	out = append(out, r.rulePoolAcquireWait()...)
 	return out
 }
 
@@ -669,4 +689,164 @@ func (r *pgRecommender) dbSizeSlope() (float64, bool) {
 	}
 	slope := (nf*sumXY - sumX*sumY) / denom
 	return slope, true
+}
+
+// ---- Postgres-config and dovetail-pool tuning rules ----
+
+func (r *pgRecommender) ruleSharedBuffersTooSmall() *Advisory {
+	const id = "shared_buffers_too_small"
+	if r.lastOverview == nil || r.lastSettings == nil || r.lastHost == nil || !r.lastHost.Available {
+		return nil
+	}
+	if r.lastHost.Memory.TotalBytes == 0 || r.lastSettings.SharedBuffersBytes == 0 {
+		return nil
+	}
+	// Only fire when cache hit is also low — avoids false positive when shared_buffers
+	// is technically small but the working set fits anyway.
+	if r.lastOverview.CacheHitRatio >= 0.95 {
+		return nil
+	}
+	targetBytes := int64(float64(r.lastHost.Memory.TotalBytes) * ruleSharedBuffersTargetRatio)
+	if r.lastSettings.SharedBuffersBytes >= targetBytes {
+		return nil
+	}
+	currentMB := r.lastSettings.SharedBuffersBytes / (1024 * 1024)
+	targetMB := targetBytes / (1024 * 1024)
+	ramMB := r.lastHost.Memory.TotalBytes / (1024 * 1024)
+	pct := float64(r.lastSettings.SharedBuffersBytes) * 100 / float64(r.lastHost.Memory.TotalBytes)
+	return &Advisory{
+		ID:          id,
+		Severity:    SeverityWarning,
+		Title:       "shared_buffers is undersized",
+		Detail:      fmt.Sprintf("shared_buffers = %d MB (%.0f%% of %d MB RAM), recommended ≥ 25%%.", currentMB, pct, ramMB),
+		Remediation: fmt.Sprintf("Raise shared_buffers to %d MB and restart Postgres.", targetMB),
+		Metric:      "pg_settings.shared_buffers_bytes",
+	}
+}
+
+func (r *pgRecommender) ruleWorkMemTooSmall() *Advisory {
+	const id = "work_mem_too_small"
+	if r.lastIO == nil || r.prevIO == nil || r.lastSettings == nil {
+		return nil
+	}
+	tempDelta := r.lastIO.TempBytes - r.prevIO.TempBytes
+	if tempDelta < 0 {
+		// Counter reset.
+		r.sustainReset(id)
+		return nil
+	}
+	// Approximate 30s between slow-tier samples.
+	ratePerSec := float64(tempDelta) / 30.0
+	if ratePerSec < float64(ruleWorkMemTempBytesPerSec) {
+		r.sustainReset(id)
+		return nil
+	}
+	if r.sustainHit(id) < ruleWorkMemSustainTicks {
+		return nil
+	}
+	workMemMB := r.lastSettings.WorkMemBytes / (1024 * 1024)
+	maxConns := r.lastSettings.MaxConnections
+	return &Advisory{
+		ID:          id,
+		Severity:    SeverityWarning,
+		Title:       "work_mem is too small — spilling to temp files",
+		Detail:      fmt.Sprintf("Spilling %.1f MB/s to temp files. work_mem = %d MB.", ratePerSec/(1024*1024), workMemMB),
+		Remediation: fmt.Sprintf("Raise work_mem cautiously — total budget is work_mem × max_connections × hash_mem_multiplier. With max_connections = %d, doubling work_mem doubles worst-case query memory.", maxConns),
+		Metric:      "pg_io.temp_bytes",
+	}
+}
+
+func (r *pgRecommender) ruleDovetailPoolSaturating() []Advisory {
+	if r.lastPool == nil {
+		return nil
+	}
+	var out []Advisory
+	for _, p := range r.lastPool.Pools {
+		if p.MaxConns == 0 {
+			continue
+		}
+		ratio := float64(p.AcquiredConns) / float64(p.MaxConns)
+		id := "dovetail_pool_saturating:" + p.Name
+		if ratio < ruleDovetailPoolWarnRatio {
+			r.sustainReset(id)
+			continue
+		}
+		if r.sustainHit(id) < ruleDovetailPoolSustainTicks {
+			continue
+		}
+		sev := SeverityWarning
+		if ratio >= ruleDovetailPoolCritRatio {
+			sev = SeverityCritical
+		}
+		out = append(out, Advisory{
+			ID:          id,
+			Severity:    sev,
+			Title:       fmt.Sprintf("Dovetail %s pool is saturating", p.Name),
+			Subject:     p.Name,
+			Detail:      fmt.Sprintf("%s pool %d/%d (%.0f%%).", p.Name, p.AcquiredConns, p.MaxConns, ratio*100),
+			Remediation: fmt.Sprintf("Raise %s.", poolFlag(p.Name)),
+			Metric:      "pg_pool." + p.Name,
+		})
+	}
+	return out
+}
+
+func (r *pgRecommender) rulePoolAcquireWait() []Advisory {
+	if r.lastPool == nil || r.prevPool == nil {
+		return nil
+	}
+	var out []Advisory
+	prevByName := make(map[string]pgPoolStat, len(r.prevPool.Pools))
+	for _, p := range r.prevPool.Pools {
+		prevByName[p.Name] = p
+	}
+	for _, p := range r.lastPool.Pools {
+		prev, ok := prevByName[p.Name]
+		if !ok {
+			continue
+		}
+		countDelta := p.AcquireCount - prev.AcquireCount
+		if countDelta <= 0 {
+			continue
+		}
+		durDelta := p.AcquireDuration - prev.AcquireDuration
+		if durDelta < 0 {
+			continue
+		}
+		meanMs := float64(durDelta.Milliseconds()) / float64(countDelta)
+		id := "pool_acquire_wait:" + p.Name
+		if meanMs < rulePoolAcquireWaitMs {
+			r.sustainReset(id)
+			continue
+		}
+		if r.sustainHit(id) < rulePoolAcquireSustainTicks {
+			continue
+		}
+		out = append(out, Advisory{
+			ID:          id,
+			Severity:    SeverityWarning,
+			Title:       fmt.Sprintf("Dovetail %s pool acquire latency is high", p.Name),
+			Subject:     p.Name,
+			Detail:      fmt.Sprintf("%s pool mean acquire wait %.1fms over %d acquires.", p.Name, meanMs, countDelta),
+			Remediation: fmt.Sprintf("Raise %s. Consider raising --pool-max-conn-lifetime and --pool-max-conn-idle-time so connections aren't churning.", poolFlag(p.Name)),
+			Metric:      "pg_pool." + p.Name + ".acquire_duration",
+		})
+	}
+	return out
+}
+
+// poolFlag returns the dovetail CLI flag name for a given pool.
+func poolFlag(name string) string {
+	switch name {
+	case "write":
+		return "--write-pool-max-conns"
+	case "read":
+		return "--read-pool-max-conns"
+	case "live_poll":
+		return "--read-pool-max-conns (live_poll is sized from the read pool budget)"
+	case "lease":
+		return "--lease-pool-max-conns"
+	default:
+		return "--<pool>-pool-max-conns"
+	}
 }
