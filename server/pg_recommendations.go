@@ -114,6 +114,7 @@ type pgRecommender struct {
 	lastSettings *postgres.PGSettings
 	lastPool     *pgPoolStats
 	prevPool     *pgPoolStats
+	lastBloat    []postgres.PGTableBloat
 
 	// Ring buffer for database-size trend (host_disk_space rule).
 	dbSizeRing    [60]int64
@@ -153,6 +154,7 @@ func (r *pgRecommender) Evaluate(
 	io *postgres.PGIO,
 	settings *postgres.PGSettings,
 	pools *pgPoolStats,
+	bloat []postgres.PGTableBloat,
 ) []Advisory {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -192,6 +194,9 @@ func (r *pgRecommender) Evaluate(
 	if pools != nil {
 		r.prevPool = r.lastPool
 		r.lastPool = pools
+	}
+	if bloat != nil {
+		r.lastBloat = bloat
 	}
 	// Push database size onto the ring buffer for trend analysis.
 	if sizes != nil && sizes.DatabaseSizeBytes > 0 {
@@ -285,6 +290,8 @@ func (r *pgRecommender) collectRules(feats postgres.PGFeatures) []Advisory {
 	// Dovetail pool rules (one advisory per saturating pool).
 	out = append(out, r.ruleDovetailPoolSaturating()...)
 	out = append(out, r.rulePoolAcquireWait()...)
+	// Table bloat rule.
+	out = append(out, r.ruleTableBloat(feats)...)
 	return out
 }
 
@@ -849,4 +856,59 @@ func poolFlag(name string) string {
 	default:
 		return "--<pool>-pool-max-conns"
 	}
+}
+
+// ruleTableBloat fires per-table when reclaimable space exceeds thresholds.
+func (r *pgRecommender) ruleTableBloat(feats postgres.PGFeatures) []Advisory {
+	if r.lastBloat == nil {
+		// No pgstattuple — emit a hint.
+		if !feats.HasPgstattuple {
+			id := "install_pgstattuple"
+			if r.sustainHit(id) >= 2 {
+				return []Advisory{{
+					ID:          id,
+					Severity:    SeverityInfo,
+					Title:       "Install pgstattuple for accurate bloat detection",
+					Detail:      "Without pgstattuple, dovetail cannot measure table and TOAST bloat.",
+					Remediation: "Run: CREATE EXTENSION pgstattuple",
+				}}
+			}
+		}
+		return nil
+	}
+
+	var out []Advisory
+	for _, tb := range r.lastBloat {
+		if tb.ReclaimableBytes < repackBloatMinBytes || tb.BloatRatio < repackBloatMinRatio {
+			r.sustainReset("table_bloat:" + tb.TableName)
+			continue
+		}
+		id := "table_bloat:" + tb.TableName
+		if r.sustainHit(id) < 2 {
+			continue
+		}
+		reclaimGB := float64(tb.ReclaimableBytes) / (1 << 30)
+		pct := tb.BloatRatio * 100
+
+		if feats.HasPgRepack {
+			out = append(out, Advisory{
+				ID:          id,
+				Severity:    SeverityInfo,
+				Title:       fmt.Sprintf("Table %s has %.1f GB reclaimable (%.0f%% bloat) — auto-repack scheduled", tb.TableName, reclaimGB, pct),
+				Subject:     tb.TableName,
+				Detail:      fmt.Sprintf("Total size: %d MB, reclaimable: %.1f GB (%.0f%%).", tb.TotalBytes/(1<<20), reclaimGB, pct),
+				Remediation: "pg_repack will repack this table automatically during the next maintenance cycle (online, minimal locking).",
+			})
+		} else {
+			out = append(out, Advisory{
+				ID:          id,
+				Severity:    SeverityWarning,
+				Title:       fmt.Sprintf("Table %s has %.1f GB reclaimable (%.0f%% bloat)", tb.TableName, reclaimGB, pct),
+				Subject:     tb.TableName,
+				Detail:      fmt.Sprintf("Total size: %d MB, reclaimable: %.1f GB (%.0f%%). Regular VACUUM cannot reclaim this space.", tb.TotalBytes/(1<<20), reclaimGB, pct),
+				Remediation: "Run `VACUUM FULL " + tb.TableName + "` during a maintenance window (exclusive lock, blocks all queries), or install pg_repack for online repacking: `CREATE EXTENSION pg_repack`",
+			})
+		}
+	}
+	return out
 }

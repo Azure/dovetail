@@ -354,7 +354,7 @@ func (c *PGHealthCollector) recompute(
 	pools *pgPoolStats,
 ) {
 	feats := c.backend.Features(ctx)
-	advisories := c.recommender.Evaluate(feats, overview, locks, sizes, vacuum, indexes, slowQ, bgw, repl, io, settings, pools)
+	advisories := c.recommender.Evaluate(feats, overview, locks, sizes, vacuum, indexes, slowQ, bgw, repl, io, settings, pools, nil)
 	c.writeJSON(categoryPGRecommendations, recommendationsPayload{
 		Timestamp:  time.Now(),
 		Suppressed: !feats.IsVanilla(),
