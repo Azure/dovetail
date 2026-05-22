@@ -159,6 +159,11 @@ html, body {
   grid-template-columns: repeat(3, 1fr);
 }
 
+/* Full-width card spanning all grid columns */
+.card-full {
+  grid-column: 1 / -1;
+}
+
 /* Cards */
 .card {
   background: var(--bg-surface);

@@ -315,7 +315,7 @@
 
   <!-- Database (Postgres health) -->
   <section class="section tab-panel hidden" id="tab-database">
-    <div class="section-grid section-grid-1">
+    <div class="section-grid section-grid-2">
 
       <!-- Server / flavor banner -->
       <div class="card" id="pg-server-card">
@@ -328,7 +328,7 @@
       </div>
 
       <!-- Recommendations -->
-      <div class="card hidden" id="pg-recs-card">
+      <div class="card card-full hidden" id="pg-recs-card">
         <div class="card-header">
           <span class="card-title">Recommendations</span>
           <span class="card-badge" id="pg-recs-count">0</span>
@@ -338,7 +338,7 @@
       </div>
 
       <!-- Sizes & Growth -->
-      <div class="card" id="pg-sizes-card">
+      <div class="card card-full" id="pg-sizes-card">
         <div class="card-header">
           <span class="card-title">Sizes &amp; Growth</span>
           <span class="card-badge" id="pg-sizes-db">—</span>
@@ -351,7 +351,7 @@
       </div>
 
       <!-- Host metrics unavailable banner -->
-      <div id="pg-host-banner" class="pg-banner hidden">
+      <div id="pg-host-banner" class="pg-banner card-full hidden">
         Host metrics unavailable. Install the
         <a href="https://github.com/EnterpriseDB/system_stats" target="_blank" rel="noopener">system_stats</a>
         extension on the Postgres host to enable CPU, memory, disk, and network metrics.
@@ -474,7 +474,7 @@
       </div>
 
       <!-- Vacuum & Bloat -->
-      <div class="card" id="pg-vacuum-card">
+      <div class="card card-full" id="pg-vacuum-card">
         <div class="card-header">
           <span class="card-title">Vacuum &amp; Bloat</span>
           <span class="card-badge" id="pg-vacuum-xid">xid age —</span>
@@ -487,7 +487,7 @@
       </div>
 
       <!-- Slow Queries -->
-      <div class="card" id="pg-slowq-card">
+      <div class="card card-full" id="pg-slowq-card">
         <div class="card-header">
           <span class="card-title">Top Slow Queries</span>
           <span class="card-badge" id="pg-slowq-count">—</span>
@@ -555,7 +555,7 @@
       </div>
 
       <!-- Replication -->
-      <div class="card hidden" id="pg-replication-card">
+      <div class="card card-full hidden" id="pg-replication-card">
         <div class="card-header">
           <span class="card-title">Replication</span>
           <span class="card-badge" id="pg-repl-count">0</span>
