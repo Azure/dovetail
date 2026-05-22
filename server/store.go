@@ -1007,7 +1007,11 @@ func (s *Store) startCompactionWorker() {
 
 	// Start PG maintenance worker if configured (leader-only)
 	if s.pgMaintenanceConfig.Enabled && s.pool != nil {
-		s.pgMaintenance = NewPGMaintenanceWorker(s.pool, s.pgMaintenanceConfig)
+		var pgBackend *postgres.Backend
+		if be, ok := s.backend.(*postgres.Backend); ok {
+			pgBackend = be
+		}
+		s.pgMaintenance = NewPGMaintenanceWorker(s.pool, pgBackend, s.pgMaintenanceConfig)
 		s.pgMaintenance.Start(s.compactionCtx)
 	}
 

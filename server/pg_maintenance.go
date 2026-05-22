@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
 )
 
@@ -25,7 +26,13 @@ const (
 	defaultDeadTupleRatio          = 0.05
 	defaultIndexBloatThreshold     = 0.3
 	defaultTimeBudget              = 60 * time.Second
+	defaultRepackCooldown          = 1 * time.Hour
+	defaultRepackTimeBudget        = 10 * time.Minute
 	defaultMaintenanceLogRetention = 24 * time.Hour
+
+	// Bloat thresholds for auto-repack.
+	repackBloatMinBytes = 1 << 30  // 1 GB
+	repackBloatMinRatio = 0.50     // 50%
 )
 
 // PGMaintenanceConfig holds configuration for the PostgreSQL maintenance worker.
@@ -60,6 +67,12 @@ type PGMaintenanceConfig struct {
 	// TimeBudget is the maximum time per maintenance cycle for executing actions.
 	TimeBudget time.Duration
 
+	// RepackCooldown is the minimum time between pg_repack operations on the same table.
+	RepackCooldown time.Duration
+
+	// RepackTimeBudget is the separate time budget for repack operations per cycle.
+	RepackTimeBudget time.Duration
+
 	// MaintenanceWindow constrains when maintenance actions run (optional).
 	// Format: "HH:MM-HH:MM" in UTC. Empty means always allowed.
 	MaintenanceWindow string
@@ -81,6 +94,8 @@ func DefaultPGMaintenanceConfig() PGMaintenanceConfig {
 		IndexBloatThreshold:   defaultIndexBloatThreshold,
 		VacuumParallelWorkers: 0,
 		TimeBudget:            defaultTimeBudget,
+		RepackCooldown:        defaultRepackCooldown,
+		RepackTimeBudget:      defaultRepackTimeBudget,
 		LogRetention:          defaultMaintenanceLogRetention,
 	}
 }
@@ -159,8 +174,9 @@ type CooldownEntry struct {
 // PGMaintenanceWorker runs periodic PostgreSQL maintenance tasks (VACUUM, ANALYZE, REINDEX).
 // It only runs on the leader instance to avoid duplicate maintenance across a cluster.
 type PGMaintenanceWorker struct {
-	pool   *pgxpool.Pool
-	config PGMaintenanceConfig
+	pool    *pgxpool.Pool
+	backend *postgres.Backend
+	config  PGMaintenanceConfig
 
 	mu            sync.RWMutex
 	lastActions   map[string]time.Time // "vacuum:table" or "analyze:table" or "reindex:index" → last action time
@@ -174,14 +190,18 @@ type PGMaintenanceWorker struct {
 	hasPgstattupleOnce sync.Once
 	hasPgstattuple     bool
 
+	// Latest bloat measurements (exposed for recommendations).
+	lastBloat []postgres.PGTableBloat
+
 	wg   sync.WaitGroup
 	done chan struct{}
 }
 
 // NewPGMaintenanceWorker creates a new maintenance worker.
-func NewPGMaintenanceWorker(pool *pgxpool.Pool, config PGMaintenanceConfig) *PGMaintenanceWorker {
+func NewPGMaintenanceWorker(pool *pgxpool.Pool, backend *postgres.Backend, config PGMaintenanceConfig) *PGMaintenanceWorker {
 	return &PGMaintenanceWorker{
 		pool:          pool,
+		backend:       backend,
 		config:        config,
 		lastActions:   make(map[string]time.Time),
 		bloatReadings: make(map[string]int),
@@ -350,18 +370,52 @@ func (w *PGMaintenanceWorker) runCycle(ctx context.Context) {
 		}
 	}
 
+	// Phase 4: Repack bloated tables (online, via pg_repack extension)
+	var repackCount int
+	if w.backend != nil {
+		feats := w.backend.Features(ctx)
+		if feats.HasPgstattuple && feats.HasPgRepack {
+			bloat := w.backend.CollectTableBloat(ctx, feats, maintenanceTables[:3])
+			w.mu.Lock()
+			w.lastBloat = bloat
+			w.mu.Unlock()
+
+			var repackBudgetUsed time.Duration
+			for _, tb := range bloat {
+				if repackBudgetUsed >= w.config.RepackTimeBudget {
+					break
+				}
+				if tb.ReclaimableBytes >= repackBloatMinBytes &&
+					tb.BloatRatio >= repackBloatMinRatio &&
+					w.cooldownExpired("repack:"+tb.TableName, w.config.RepackCooldown) {
+					dur, rErr := w.executeRepack(ctx, tb.TableName)
+					repackBudgetUsed += dur
+					repackCount++
+					w.recordAction("REPACK", tb.TableName, dur, rErr)
+				}
+			}
+		} else if feats.HasPgstattuple {
+			// Measure bloat for recommendations even without pg_repack.
+			bloat := w.backend.CollectTableBloat(ctx, feats, maintenanceTables[:3])
+			w.mu.Lock()
+			w.lastBloat = bloat
+			w.mu.Unlock()
+		}
+	}
+
 	elapsed := time.Since(start)
 	w.mu.Lock()
 	w.lastCycle = start
 	w.lastCycleDur = elapsed
 	w.mu.Unlock()
 
-	totalActions := vacuumCount + analyzeCount + reindexCount + cleanupCount
+	totalActions := vacuumCount + analyzeCount + reindexCount + repackCount + cleanupCount
 	logger.Info("maintenance cycle completed",
 		"actions", totalActions,
 		"vacuum", vacuumCount,
 		"analyze", analyzeCount,
 		"reindex", reindexCount,
+		"repack", repackCount,
 		"cleanup", cleanupCount,
 		"duration", elapsed,
 		"skipped_budget", budgetUsed >= w.config.TimeBudget,
@@ -606,6 +660,26 @@ func (w *PGMaintenanceWorker) executeReindex(ctx context.Context, index string) 
 		w.mu.Unlock()
 	}
 	return dur, err
+}
+
+// executeRepack runs pg_repack on a table (online, minimal locking).
+func (w *PGMaintenanceWorker) executeRepack(ctx context.Context, table string) (time.Duration, error) {
+	start := time.Now()
+	_, err := w.pool.Exec(ctx, "SELECT repack.repack_table($1)", table)
+	dur := time.Since(start)
+	if err != nil {
+		logger.Warn("Maintenance REPACK failed", "table", table, "duration", dur, "error", err)
+	} else {
+		logger.Info("Maintenance REPACK completed", "table", table, "duration", dur)
+	}
+	return dur, err
+}
+
+// LastBloat returns the most recent bloat measurements (thread-safe).
+func (w *PGMaintenanceWorker) LastBloat() []postgres.PGTableBloat {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.lastBloat
 }
 
 // recordAction records a maintenance action and updates cooldowns.
