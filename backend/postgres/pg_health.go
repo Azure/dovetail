@@ -758,8 +758,8 @@ func (b *Backend) collectVacuum(ctx context.Context) PGVacuum {
 			if lastAutoAna != nil {
 				r.LastAutoAnalyze = *lastAutoAna
 			}
-			if r.LiveTuples > 0 {
-				r.DeadTupleRatio = float64(r.DeadTuples) / float64(r.LiveTuples)
+			if r.LiveTuples+r.DeadTuples > 0 {
+				r.DeadTupleRatio = float64(r.DeadTuples) / float64(r.LiveTuples+r.DeadTuples)
 			}
 			v.Tables = append(v.Tables, r)
 		}
