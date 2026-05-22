@@ -71,7 +71,7 @@ type PGMaintenanceConfig struct {
 // DefaultPGMaintenanceConfig returns the default configuration.
 func DefaultPGMaintenanceConfig() PGMaintenanceConfig {
 	return PGMaintenanceConfig{
-		Enabled:               false,
+		Enabled:               true,
 		Interval:              defaultMaintenanceInterval,
 		VacuumCooldown:        defaultVacuumCooldown,
 		AnalyzeCooldown:       defaultAnalyzeCooldown,
