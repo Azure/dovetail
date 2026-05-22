@@ -4,7 +4,6 @@
 package server
 
 import (
-	"strings"
 	"testing"
 	"time"
 
@@ -204,96 +203,6 @@ func TestRuleCheckpointPressure_SustainAndReset(t *testing.T) {
 	})
 }
 
-func TestRuleSlowQueryHotspot_UnavailableSuppresses(t *testing.T) {
-	t.Parallel()
-	r := newPGRecommender()
-	sq := &postgres.PGSlowQueries{Available: false}
-	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil, nil, nil, nil)
-	assertNoID(t, got, "slow_query_hotspot")
-}
-
-func TestRuleSlowQueryHotspot_Fires(t *testing.T) {
-	t.Parallel()
-
-	t.Run("mid-band hit rate suggests index", func(t *testing.T) {
-		t.Parallel()
-		r := newPGRecommender()
-		sq := &postgres.PGSlowQueries{
-			Available: true,
-			Queries: []postgres.PGSlowQuery{
-				{QueryID: 42, QueryText: "SELECT * FROM kv_events WHERE key = $1", MeanExecTimeMs: 500, Calls: 1000, SharedHitPct: 0.7},
-			},
-		}
-		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil, nil, nil, nil)
-		a := findByID(t, got, "slow_query_hotspot")
-		require.NotNil(t, a)
-		assert.Equal(t, SeverityInfo, a.Severity)
-		assert.Contains(t, a.Title, "queryid 42")
-		assert.Contains(t, a.Subject, "SELECT * FROM kv_events")
-		assert.Contains(t, a.Remediation, "consider an appropriate index")
-	})
-
-	t.Run("high hit rate suggests CPU-bound", func(t *testing.T) {
-		t.Parallel()
-		r := newPGRecommender()
-		sq := &postgres.PGSlowQueries{
-			Available: true,
-			Queries: []postgres.PGSlowQuery{
-				{QueryID: 99, QueryText: "SELECT count(*) FROM big_table", MeanExecTimeMs: 1500, Calls: 8, SharedHitPct: 0.99},
-			},
-		}
-		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil, nil, nil, nil)
-		a := findByID(t, got, "slow_query_hotspot")
-		require.NotNil(t, a)
-		assert.Contains(t, a.Remediation, "CPU-bound")
-		assert.Contains(t, a.Remediation, "an index alone is unlikely to help")
-	})
-
-	t.Run("low hit rate suggests shared_buffers", func(t *testing.T) {
-		t.Parallel()
-		r := newPGRecommender()
-		sq := &postgres.PGSlowQueries{
-			Available: true,
-			Queries: []postgres.PGSlowQuery{
-				{QueryID: 7, QueryText: "SELECT * FROM huge", MeanExecTimeMs: 2000, Calls: 50, SharedHitPct: 0.2},
-			},
-		}
-		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil, nil, nil, nil)
-		a := findByID(t, got, "slow_query_hotspot")
-		require.NotNil(t, a)
-		assert.Contains(t, a.Remediation, "missing the buffer cache")
-	})
-}
-
-func TestRuleLockContention(t *testing.T) {
-	t.Parallel()
-
-	t.Run("fires on sustained waiters", func(t *testing.T) {
-		t.Parallel()
-		r := newPGRecommender()
-		locks := &postgres.PGLocks{WaitingBackends: 8, LongestWait: 30 * time.Second}
-		for i := 0; i < ruleLockSustainTicks; i++ {
-			_ = r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-		}
-		got := r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-		a := findByID(t, got, "lock_contention")
-		require.NotNil(t, a)
-		assert.Equal(t, SeverityCritical, a.Severity)
-	})
-
-	t.Run("does not fire on long active query with zero waiters", func(t *testing.T) {
-		t.Parallel()
-		r := newPGRecommender()
-		// LongestWait is the longest active query age, not a lock wait.
-		// With zero waiters this is not contention.
-		locks := &postgres.PGLocks{WaitingBackends: 0, LongestWait: 60 * time.Second}
-		for i := 0; i < ruleLockSustainTicks+2; i++ {
-			got := r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-			assertNoID(t, got, "lock_contention")
-		}
-	})
-}
-
 func TestRuleReplicationLag(t *testing.T) {
 	t.Parallel()
 	r := newPGRecommender()
@@ -355,12 +264,4 @@ func TestCooldown_PersistsAfterConditionResolves(t *testing.T) {
 	got = r.Evaluate(vanillaFeats(), high, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	require.NotNil(t, findByID(t, got, "low_cache_hit_ratio"),
 		"advisory should persist within cooldown window")
-}
-
-func TestTruncateQuery(t *testing.T) {
-	t.Parallel()
-	assert.Equal(t, "hello", truncateQuery("  hello  ", 80))
-	assert.Equal(t, "SELECT a FROM b WHERE c", truncateQuery("SELECT  a  FROM  b  WHERE  c", 80))
-	long := strings.Repeat("x", 100)
-	assert.Equal(t, strings.Repeat("x", 80)+"…", truncateQuery(long, 80))
 }

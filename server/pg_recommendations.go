@@ -5,8 +5,6 @@ package server
 
 import (
 	"fmt"
-	"regexp"
-	"strings"
 	"sync"
 	"time"
 
@@ -51,8 +49,6 @@ const (
 	ruleCheckpointReqRatio     = 0.75 // requested / (timed + requested) within delta window
 	ruleCheckpointSustainTicks = 4
 	ruleCheckpointMinEvents    = 5 // checkpoints in the delta window before the rule may fire
-	ruleSlowQueryMeanMs        = 100.0
-	ruleLockSustainTicks       = 3
 	ruleReplicationLagBytes    = 64 * 1024 * 1024 // 64 MiB
 
 	// Once an advisory fires, it stays visible for at least this long even if
@@ -231,12 +227,6 @@ func (r *pgRecommender) collectRules(feats postgres.PGFeatures) []Advisory {
 	if a := r.ruleCheckpointPressure(); a != nil {
 		out = append(out, *a)
 	}
-	if a := r.ruleSlowQueryHotspot(); a != nil {
-		out = append(out, *a)
-	}
-	if a := r.ruleLockContention(); a != nil {
-		out = append(out, *a)
-	}
 	if a := r.ruleReplicationLag(); a != nil {
 		out = append(out, *a)
 	}
@@ -278,7 +268,7 @@ func (r *pgRecommender) ruleCacheHit() *Advisory {
 		Severity:    SeverityWarning,
 		Title:       "Buffer cache hit ratio is below 95%",
 		Detail:      fmt.Sprintf("Sustained cache hit ratio of %.1f%% — the working set does not fit in shared_buffers.", r.lastOverview.CacheHitRatio*100),
-		Remediation: "Increase shared_buffers or scale up RAM.",
+		Remediation: "Raise shared_buffers (currently serving from disk too often) or scale the VM to more RAM so a larger shared_buffers is practical.",
 		Metric:      "pg_overview.cache_hit_ratio",
 	}
 }
@@ -303,9 +293,9 @@ func (r *pgRecommender) rulePoolSaturation() *Advisory {
 	return &Advisory{
 		ID:          id,
 		Severity:    sev,
-		Title:       "Connection pool is saturating",
+		Title:       "Postgres max_connections is saturating",
 		Detail:      fmt.Sprintf("Active backends = %d / %d (%.0f%%).", r.lastOverview.TotalConnections, r.lastOverview.MaxConnections, ratio*100),
-		Remediation: "Increase max_connections, lower client pool sizes, or add a connection pooler (pgbouncer).",
+		Remediation: "Raise Postgres max_connections and restart, or reduce dovetail pool budgets via --write-pool-max-conns / --read-pool-max-conns / --lease-pool-max-conns.",
 		Metric:      "pg_overview.total_connections",
 	}
 }
@@ -327,7 +317,7 @@ func (r *pgRecommender) ruleIdleInTxn() *Advisory {
 		Severity:    SeverityWarning,
 		Title:       "Backends are idle inside transactions",
 		Detail:      fmt.Sprintf("%d backends are idle in transaction — these hold locks and pin xmin horizons, blocking vacuum.", r.lastOverview.IdleInTxn),
-		Remediation: "Set idle_in_transaction_session_timeout or fix the application's transaction boundaries.",
+		Remediation: "Set idle_in_transaction_session_timeout on Postgres. Dovetail does not leave idle-in-txn under normal operation, so this points to a non-dovetail client.",
 		Metric:      "pg_overview.idle_in_txn",
 	}
 }
@@ -371,7 +361,7 @@ func (r *pgRecommender) ruleAutoVacuumLag() *Advisory {
 		Title:       "Autovacuum is falling behind",
 		Subject:     worst.TableName,
 		Detail:      fmt.Sprintf("%d dead tuples (%.0f%% of live), not vacuumed in over %.0fh.", worst.DeadTuples, worst.DeadTupleRatio*100, ruleAutoVacuumLagHours),
-		Remediation: "Tune autovacuum_vacuum_scale_factor or run VACUUM manually.",
+		Remediation: "Lower autovacuum_vacuum_scale_factor (default 0.2 → try 0.05) and/or raise autovacuum_max_workers. Increase maintenance_work_mem to speed individual vacuum runs.",
 		Metric:      "pg_vacuum.tables",
 	}
 }
@@ -434,81 +424,31 @@ func (r *pgRecommender) ruleCheckpointPressure() *Advisory {
 	if r.sustainHit(id) < ruleCheckpointSustainTicks {
 		return nil
 	}
-	return &Advisory{
-		ID:       id,
-		Severity: SeverityWarning,
-		Title:    "Requested checkpoints dominate timed checkpoints",
-		Detail: fmt.Sprintf("%.0f%% of checkpoints were request-driven (%d / %d) — max_wal_size is being hit before checkpoint_timeout elapses.",
-			ratio*100, dReq, total),
-		Remediation: "Each request-driven checkpoint causes a brief fsync I/O spike that stalls etcd writes. " +
-			"Raise max_wal_size (or, less commonly, checkpoint_timeout) to spread the work over time.",
-		Metric: "pg_bgwriter_wal.checkpoints_req",
+	detail := fmt.Sprintf("%.0f%% of checkpoints were request-driven (%d / %d) — max_wal_size is being hit before checkpoint_timeout elapses.",
+		ratio*100, dReq, total)
+	if r.lastSettings != nil && r.lastSettings.MaxWALSizeBytes > 0 {
+		currentMB := r.lastSettings.MaxWALSizeBytes / (1024 * 1024)
+		suggestedMB := currentMB * 2
+		if suggestedMB > 16384 {
+			suggestedMB = 16384
+		}
+		detail += fmt.Sprintf(" max_wal_size is currently %d MB; try %d MB.", currentMB, suggestedMB)
 	}
-}
-
-func (r *pgRecommender) ruleSlowQueryHotspot() *Advisory {
-	const id = "slow_query_hotspot"
-	if r.lastSlowQ == nil || !r.lastSlowQ.Available || len(r.lastSlowQ.Queries) == 0 {
-		return nil
+	remediation := "Each request-driven checkpoint causes a brief fsync I/O spike that stalls etcd writes. " +
+		"Raise max_wal_size (or, less commonly, checkpoint_timeout) to spread the work over time."
+	if r.lastIO != nil && r.prevIO != nil && r.lastIO.WALBytes > r.prevIO.WALBytes {
+		walDelta := r.lastIO.WALBytes - r.prevIO.WALBytes
+		if walDelta > 100*1024*1024 { // > 100 MB in the sample window
+			remediation += " WAL throughput is high — also consider raising wal_buffers."
+		}
 	}
-	top := r.lastSlowQ.Queries[0]
-	if top.MeanExecTimeMs < ruleSlowQueryMeanMs {
-		return nil
-	}
-
-	snippet := truncateQuery(top.QueryText, 80)
-	hitPct := top.SharedHitPct * 100
-
-	var remediation string
-	switch {
-	case top.SharedHitPct >= 0.95:
-		remediation = "The data is fully cached, so this is CPU-bound — likely a sort, hash, or " +
-			"aggregation. Inspect the plan with EXPLAIN (ANALYZE, BUFFERS) and look for expensive " +
-			"Sort/HashAggregate nodes; an index alone is unlikely to help."
-	case top.SharedHitPct < 0.50:
-		remediation = "Most reads are missing the buffer cache. Consider adding an index, increasing " +
-			"shared_buffers, or revisiting the query shape."
-	default:
-		remediation = "Review the plan with EXPLAIN (ANALYZE, BUFFERS) and consider an appropriate index."
-	}
-
 	return &Advisory{
 		ID:          id,
-		Severity:    SeverityInfo,
-		Title:       fmt.Sprintf("A query is dominating execution time (queryid %d)", top.QueryID),
-		Subject:     snippet,
-		Detail:      fmt.Sprintf("Mean %.0fms over %d calls (%.0f%% buffer hit rate).", top.MeanExecTimeMs, top.Calls, hitPct),
+		Severity:    SeverityWarning,
+		Title:       "Requested checkpoints dominate timed checkpoints",
+		Detail:      detail,
 		Remediation: remediation,
-		Metric:      "pg_slow_queries.queries[0]",
-	}
-}
-
-func (r *pgRecommender) ruleLockContention() *Advisory {
-	const id = "lock_contention"
-	if r.lastLocks == nil {
-		return nil
-	}
-	// Only fire when backends are actually waiting on locks. A long-running
-	// active query with no waiters is not contention — it is a separate
-	// concern handled by idle_in_txn / slow_query_hotspot.
-	if r.lastLocks.WaitingBackends == 0 {
-		r.sustainReset(id)
-		return nil
-	}
-	if r.sustainHit(id) < ruleLockSustainTicks {
-		return nil
-	}
-	sev := SeverityWarning
-	if r.lastLocks.WaitingBackends >= 5 {
-		sev = SeverityCritical
-	}
-	return &Advisory{
-		ID:          id,
-		Severity:    sev,
-		Title:       "Sustained lock waits detected",
-		Detail:      fmt.Sprintf("%d backend(s) waiting on locks (longest active query age %s).", r.lastLocks.WaitingBackends, r.lastLocks.LongestWait),
-		Remediation: "Inspect pg_stat_activity for blocking sessions.",
-		Metric:      "pg_locks.waiting_backends",
+		Metric:      "pg_bgwriter_wal.checkpoints_req",
 	}
 }
 
@@ -536,19 +476,7 @@ func (r *pgRecommender) ruleReplicationLag() *Advisory {
 		Title:       "Replica is falling behind",
 		Subject:     worst.ClientAddr,
 		Detail:      fmt.Sprintf("%d bytes behind on replay (%.1fs lag).", worst.ReplayLagBytes, worst.ReplayLagSec),
-		Remediation: "Check network throughput and replica I/O.",
+		Remediation: "Check replica network throughput and storage IOPS. If chronic, scale the replica VM up.",
 		Metric:      "pg_replication.replicas",
 	}
-}
-
-var wsCollapser = regexp.MustCompile(`\s+`)
-
-// truncateQuery collapses internal whitespace and clips to n characters,
-// appending "…" when truncation occurs.
-func truncateQuery(s string, n int) string {
-	s = strings.TrimSpace(wsCollapser.ReplaceAllString(s, " "))
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
 }
