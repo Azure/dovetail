@@ -254,8 +254,7 @@
       },
       yAxis: [
         {
-          type: 'value', name: 'Keys', min: 0,
-          nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
+          type: 'value', min: 0,
           splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
           axisLabel: {
             color: COLORS.textMuted, fontSize: 10,
@@ -263,8 +262,7 @@
           },
         },
         {
-          type: 'value', name: 'Size', min: 0,
-          nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
+          type: 'value', min: 0,
           splitLine: { show: false },
           axisLabel: {
             color: COLORS.textMuted, fontSize: 10,
@@ -2571,6 +2569,7 @@
   function resizeAllCharts() {
     if (cmdqChart) cmdqChart.resize();
     if (poolChart) poolChart.resize();
+    if (storageChart) storageChart.resize();
     if (keyspaceChart) keyspaceChart.resize();
     if (watchDeliveryChart) watchDeliveryChart.resize();
     if (readPipelineChart) readPipelineChart.resize();
