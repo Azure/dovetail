@@ -1365,11 +1365,17 @@ func (b *Backend) collectTableBloatExact(ctx context.Context, tables []string) [
 		// Get TOAST relation OID.
 		var toastOID int64
 		tCtx, tCancel := context.WithTimeout(ctx, 5*time.Second)
-		toastOIDSQL := fmt.Sprintf("%sSELECT COALESCE(c.reltoastrelid, 0) FROM pg_class c WHERE c.oid = '%s'::regclass", pgHealthQueryTag, qualified)
-		_ = b.readPool.QueryRow(tCtx, toastOIDSQL).Scan(&toastOID)
+		toastOIDSQL := fmt.Sprintf("%sSELECT COALESCE(c.reltoastrelid::bigint, 0) FROM pg_class c WHERE c.oid = '%s'::regclass", pgHealthQueryTag, qualified)
+		if err := b.readPool.QueryRow(tCtx, toastOIDSQL).Scan(&toastOID); err != nil {
+			logger.Warn("toast oid lookup failed", "table", qualified, "error", err)
+		}
 		tCancel()
+		logger.Info("toast oid lookup", "table", qualified, "toast_oid", toastOID)
 
-		// Measure TOAST bloat via pgstattuple_approx on the TOAST OID.
+		// Measure TOAST bloat. pgstattuple_approx requires a visibility map;
+		// TOAST tables have one since PG 9.6 but some managed services
+		// disable it. If pgstattuple_approx fails, fall back to the exact
+		// pgstattuple() with a generous timeout.
 		var toastDead, toastFree float64
 		if toastOID != 0 {
 			logger.Info("pgstattuple_approx TOAST scan starting", "table", qualified, "toast_oid", toastOID)
@@ -1378,8 +1384,28 @@ func (b *Backend) collectTableBloatExact(ctx context.Context, tables []string) [
 			err = b.readPool.QueryRow(toastCtx, toastSQL).Scan(&toastDead, &toastFree)
 			toastCancel()
 			if err != nil {
-				logger.Warn("pgstattuple_approx TOAST scan failed", "table", qualified, "toast_oid", toastOID, "error", err)
+				logger.Warn("pgstattuple_approx TOAST failed, falling back to exact pgstattuple",
+					"table", qualified, "toast_oid", toastOID, "error", err)
+
+				// Fall back to exact pgstattuple with a long timeout.
+				logger.Info("pgstattuple (exact) TOAST scan starting", "table", qualified, "toast_oid", toastOID)
+				toastCtx2, toastCancel2 := context.WithTimeout(ctx, 5*time.Minute)
+				toastSQL2 := fmt.Sprintf("%sSELECT dead_tuple_len, free_space FROM pgstattuple(%d::oid)", pgHealthQueryTag, toastOID)
+				var tdInt, tfInt int64
+				if err := b.readPool.QueryRow(toastCtx2, toastSQL2).Scan(&tdInt, &tfInt); err != nil {
+					logger.Warn("pgstattuple TOAST exact scan failed",
+						"table", qualified, "toast_oid", toastOID, "error", err)
+				} else {
+					toastDead = float64(tdInt)
+					toastFree = float64(tfInt)
+				}
+				toastCancel2()
 			}
+			logger.Info("TOAST bloat result",
+				"table", qualified,
+				"toast_oid", toastOID,
+				"toast_dead", int64(toastDead),
+				"toast_free", int64(toastFree))
 		}
 
 		tb.ReclaimableBytes = int64(heapDead + heapFree + toastDead + toastFree)
