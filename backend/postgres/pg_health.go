@@ -1343,13 +1343,15 @@ func (b *Backend) CollectTableBloat(ctx context.Context, feats PGFeatures, table
 			continue
 		}
 
-		// Measure heap bloat via pgstattuple (5s timeout).
+		// Measure heap bloat via pgstattuple. On large heaps (1+ GB) the
+		// sequential scan can take 5-30s depending on disk throughput.
 		var heapDead, heapFree int64
-		hCtx, hCancel := context.WithTimeout(ctx, 5*time.Second)
+		hCtx, hCancel := context.WithTimeout(ctx, 2*time.Minute)
 		err = b.readPool.QueryRow(hCtx, pgHealthQueryTag+
 			"SELECT dead_tuple_len, free_space FROM pgstattuple($1)", table).Scan(&heapDead, &heapFree)
 		hCancel()
 		if err != nil {
+			logger.Warn("pgstattuple heap scan failed", "table", table, "error", err)
 			continue
 		}
 
@@ -1364,14 +1366,17 @@ func (b *Backend) CollectTableBloat(ctx context.Context, feats PGFeatures, table
 		// multi-GB TOAST table requires a full sequential scan of every page.
 		// At typical cloud disk throughput (100-200 MB/s) an 11 GB TOAST table
 		// can take 60-120s. Use 5 minutes to avoid false timeouts.
+		// Note: we inline the OID to avoid prepared-statement parameter issues
+		// with pgstattuple's regclass argument in cached-plan mode.
 		var toastDead, toastFree int64
 		if toastOID != 0 {
+			logger.Info("pgstattuple TOAST scan starting", "table", table, "toast_oid", toastOID)
 			toastCtx, toastCancel := context.WithTimeout(ctx, 5*time.Minute)
-			err = b.readPool.QueryRow(toastCtx, pgHealthQueryTag+
-				"SELECT dead_tuple_len, free_space FROM pgstattuple($1::oid)", toastOID).Scan(&toastDead, &toastFree)
+			toastSQL := fmt.Sprintf("%sSELECT dead_tuple_len, free_space FROM pgstattuple(%d::oid)", pgHealthQueryTag, toastOID)
+			err = b.readPool.QueryRow(toastCtx, toastSQL).Scan(&toastDead, &toastFree)
 			toastCancel()
 			if err != nil {
-				logger.Debug("pgstattuple TOAST scan failed", "table", table, "toast_oid", toastOID, "error", err)
+				logger.Warn("pgstattuple TOAST scan failed", "table", table, "toast_oid", toastOID, "error", err)
 			}
 		}
 

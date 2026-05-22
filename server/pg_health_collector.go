@@ -201,10 +201,13 @@ func (c *PGHealthCollector) collectSlow(ctx context.Context) {
 	settings := c.backend.CollectSettings(ctx)
 	pools := c.collectPoolStats()
 
-	// Collect bloat every 10th slow tick (~5 min) since pgstattuple is expensive.
+	// Collect bloat every 4th slow tick (~2 min) since pgstattuple is expensive.
+	// Skip on the first tick (startup priming) to avoid blocking the collector
+	// goroutine before the ticker loop begins.
 	c.slowTickCount++
 	var bloat []postgres.PGTableBloat
-	if c.slowTickCount%10 == 1 {
+	if c.slowTickCount > 1 && c.slowTickCount%4 == 1 {
+		logger.Info("collecting table bloat via pgstattuple", "has_pgstattuple", feats.HasPgstattuple)
 		bloat = c.backend.CollectTableBloat(ctx, feats, []string{"kv_events", "kv_latest", "kv_watch_index"})
 		if bloat != nil {
 			c.writeJSON(categoryPGBloat, withTimestamp(bloat))
