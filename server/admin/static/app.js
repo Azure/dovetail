@@ -70,6 +70,7 @@
   var prevWatch = null;
   var prevReadPipeline = null;
   var prevProcess = null;
+  var processNumCPU = 1;
   var prevGRPCConn = null;
 
   // ---------------------------------------------------------------------------
@@ -657,15 +658,11 @@
   // updateProcess updates the Process card stats and inline charts.
   function updateProcess(data) {
     if (!data) return;
+    processNumCPU = data.num_cpu || 1;
 
     setText('proc-num-gc',     fmtNum(data.num_gc));
     setText('proc-gc-pause',   fmtNs(data.gc_pause_ns));
     setText('proc-gc-cpu-frac', fmtPct(data.gc_cpu_frac * 100));
-
-    // Go Heap stats
-    setText('proc-heap-alloc', fmtBytes(data.heap_alloc_bytes));
-    setText('proc-heap-inuse', fmtBytes(data.heap_in_use_bytes));
-    setText('proc-heap-sys',   fmtBytes(data.heap_sys_bytes));
 
     var goroutinesBadge = document.getElementById('process-goroutines-badge');
     if (goroutinesBadge) goroutinesBadge.textContent = fmtNum(data.goroutines) + ' goroutines';
@@ -687,11 +684,13 @@
     };
 
     processHistory.push({
-      time: new Date(),
-      cpuPercent:    data.cpu_percent,
+      time: data.ts ? new Date(data.ts) : new Date(),
+      cpuCores:      data.cpu_percent / 100,
       rssBytes:      data.rss_bytes,
       heapAllocBytes: data.heap_alloc_bytes,
       heapInUseBytes: data.heap_in_use_bytes,
+      heapSysBytes:  data.heap_sys_bytes,
+      gcEvents:      data.gc_events || [],
       diskReadSec:  diskReadSec,
       diskWriteSec: diskWriteSec,
       netRecvSec:   netRecvSec,
@@ -1221,7 +1220,7 @@
     var times = [], cpu = [];
     for (var i = 0; i < processHistory.length; i++) {
       times.push(fmtTime(processHistory[i].time));
-      cpu.push(processHistory[i].cpuPercent);
+      cpu.push(processHistory[i].cpuCores);
     }
 
     processCpuChart.setOption({
@@ -1235,7 +1234,7 @@
         textStyle: { color: COLORS.text, fontSize: 12 },
         formatter: function (params) {
           return '<b>' + params[0].axisValue + '</b><br/>' +
-            params[0].marker + ' CPU: ' + fmtPct(params[0].value);
+            params[0].marker + ' CPU: ' + params[0].value.toFixed(2) + ' / ' + processNumCPU + ' cores';
         },
       },
       legend: {
@@ -1250,14 +1249,14 @@
         axisTick: { show: false },
       },
       yAxis: {
-        type: 'value', name: 'CPU %',
+        type: 'value', name: 'Cores', min: 0, max: processNumCPU,
         nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
         splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
         axisLabel: { color: COLORS.textMuted, fontSize: 10 },
       },
       series: [
         {
-          name: 'CPU %', type: 'line', data: cpu,
+          name: 'Cores', type: 'line', data: cpu,
           lineStyle: { color: COLORS.warning, width: 2 },
           itemStyle: { color: COLORS.warning }, symbol: 'none',
           areaStyle: { color: COLORS.warning, opacity: 0.08 },
@@ -1266,8 +1265,8 @@
     });
   }
 
-  // renderProcessMemChart renders memory as a 3-series time-series chart:
-  // RSS (OS), Heap Alloc (live objects), Heap In Use (mapped pages).
+  // renderProcessMemChart renders Go heap memory as a time-series chart:
+  // Heap Alloc (live objects), Heap In Use (mapped pages), Heap Sys (dashed ceiling).
   function renderProcessMemChart() {
     if (processHistory.length < 2) return;
     if (!processMemChart) {
@@ -1275,12 +1274,19 @@
       if (!processMemChart) return;
     }
 
-    var times = [], rss = [], heapAlloc = [], heapInUse = [];
+    var heapAlloc = [], heapInUse = [], heapSys = [];
+    // Collect GC event timestamps (ms epoch) for scatter markers.
+    var gcScatter = [];
     for (var i = 0; i < processHistory.length; i++) {
-      times.push(fmtTime(processHistory[i].time));
-      rss.push(processHistory[i].rssBytes);
-      heapAlloc.push(processHistory[i].heapAllocBytes);
-      heapInUse.push(processHistory[i].heapInUseBytes);
+      var entry = processHistory[i];
+      var t = entry.time.getTime();
+      heapAlloc.push([t, entry.heapAllocBytes]);
+      heapInUse.push([t, entry.heapInUseBytes]);
+      heapSys.push([t, entry.heapSysBytes]);
+      var evts = entry.gcEvents;
+      for (var j = 0; j < evts.length; j++) {
+        gcScatter.push([evts[j], 0]);
+      }
     }
 
     processMemChart.setOption({
@@ -1293,9 +1299,14 @@
         borderColor: COLORS.border,
         textStyle: { color: COLORS.text, fontSize: 12 },
         formatter: function (params) {
-          var html = '<b>' + params[0].axisValue + '</b>';
+          var d = new Date(params[0].value[0]);
+          var html = '<b>' + fmtTime(d) + '</b>';
           for (var i = 0; i < params.length; i++) {
-            html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value);
+            if (params[i].seriesName === 'GC') {
+              html += '<br/>' + params[i].marker + ' GC';
+            } else {
+              html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value[1]);
+            }
           }
           return html;
         },
@@ -1306,13 +1317,14 @@
         itemWidth: 12, itemHeight: 8,
       },
       xAxis: {
-        type: 'category', data: times, boundaryGap: false,
+        type: 'time',
         axisLine: { lineStyle: { color: COLORS.border } },
-        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
+        axisLabel: { color: COLORS.textMuted, fontSize: 10 },
         axisTick: { show: false },
+        splitLine: { show: false },
       },
       yAxis: {
-        type: 'value', name: 'bytes',
+        type: 'value', name: 'bytes', min: 0,
         nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
         splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
         axisLabel: {
@@ -1322,21 +1334,26 @@
       },
       series: [
         {
-          name: 'RSS', type: 'line', data: rss,
-          lineStyle: { color: COLORS.primary, width: 2 },
-          itemStyle: { color: COLORS.primary }, symbol: 'none',
-          areaStyle: { color: COLORS.primary, opacity: 0.08 },
-        },
-        {
           name: 'Heap Alloc', type: 'line', data: heapAlloc,
           lineStyle: { color: COLORS.success, width: 2 },
           itemStyle: { color: COLORS.success }, symbol: 'none',
-          areaStyle: { color: COLORS.success, opacity: 0.06 },
+          areaStyle: { color: COLORS.success, opacity: 0.10 },
         },
         {
           name: 'Heap In Use', type: 'line', data: heapInUse,
-          lineStyle: { color: COLORS.warning, width: 1, type: 'dashed' },
-          itemStyle: { color: COLORS.warning }, symbol: 'none',
+          lineStyle: { color: COLORS.primary, width: 2 },
+          itemStyle: { color: COLORS.primary }, symbol: 'none',
+          areaStyle: { color: COLORS.primary, opacity: 0.06 },
+        },
+        {
+          name: 'Heap Sys', type: 'line', data: heapSys,
+          lineStyle: { color: COLORS.textMuted, width: 1, type: 'dashed' },
+          itemStyle: { color: COLORS.textMuted }, symbol: 'none',
+        },
+        {
+          name: 'GC', type: 'scatter', data: gcScatter,
+          symbol: 'path://M0,0 L10,0 L5,8 Z', symbolSize: 8,
+          itemStyle: { color: COLORS.warning, opacity: 0.8 },
         },
       ],
     });

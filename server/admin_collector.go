@@ -51,6 +51,9 @@ type AdminCollector struct {
 	// proc is a gopsutil handle for RSS/CPU/disk stats; nil = graceful no-op.
 	proc *process.Process
 
+	// prevNumGC tracks the last-seen NumGC to extract new GC timestamps.
+	prevNumGC uint32
+
 	// storageMu guards the storage fields below, which are written by
 	// collectKeySpace (30s ticker) and read by collectRevisionStats (5s ticker).
 	storageMu         sync.RWMutex
