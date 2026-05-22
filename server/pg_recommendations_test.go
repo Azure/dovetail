@@ -24,7 +24,7 @@ func runN(t *testing.T, r *pgRecommender, n int, ov *postgres.PGOverview, locks 
 	t.Helper()
 	var out []Advisory
 	for i := 0; i < n; i++ {
-		out = r.Evaluate(vanillaFeats(), ov, locks, nil, nil, nil, nil, nil, nil)
+		out = r.Evaluate(vanillaFeats(), ov, locks, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	}
 	return out
 }
@@ -102,13 +102,13 @@ func TestRuleWraparound_CriticalAndWarning(t *testing.T) {
 	vacWarn := &postgres.PGVacuum{DatabaseXidAge: ruleWraparoundWarning + 1}
 	vacCrit := &postgres.PGVacuum{DatabaseXidAge: ruleWraparoundCritical + 1}
 
-	r.Evaluate(vanillaFeats(), nil, nil, nil, vacWarn, nil, nil, nil, nil)
-	a := findByID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, vacWarn, nil, nil, nil, nil), "wraparound_risk")
+	r.Evaluate(vanillaFeats(), nil, nil, nil, vacWarn, nil, nil, nil, nil, nil, nil, nil)
+	a := findByID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, vacWarn, nil, nil, nil, nil, nil, nil, nil), "wraparound_risk")
 	require.NotNil(t, a)
 	assert.Equal(t, SeverityWarning, a.Severity)
 
 	r2 := newPGRecommender()
-	got := r2.Evaluate(vanillaFeats(), nil, nil, nil, vacCrit, nil, nil, nil, nil)
+	got := r2.Evaluate(vanillaFeats(), nil, nil, nil, vacCrit, nil, nil, nil, nil, nil, nil, nil)
 	a2 := findByID(t, got, "wraparound_risk")
 	require.NotNil(t, a2)
 	assert.Equal(t, SeverityCritical, a2.Severity)
@@ -130,7 +130,7 @@ func TestRuleAutoVacuumLag(t *testing.T) {
 				LastAutoVacuum: old,
 			}},
 		}
-		got := r.Evaluate(vanillaFeats(), nil, nil, nil, vac, nil, nil, nil, nil)
+		got := r.Evaluate(vanillaFeats(), nil, nil, nil, vac, nil, nil, nil, nil, nil, nil, nil)
 		require.NotNil(t, findByID(t, got, "autovacuum_lag"))
 	})
 
@@ -146,7 +146,7 @@ func TestRuleAutoVacuumLag(t *testing.T) {
 				// LastAutoVacuum and LastVacuum are zero — never vacuumed.
 			}},
 		}
-		got := r.Evaluate(vanillaFeats(), nil, nil, nil, vac, nil, nil, nil, nil)
+		got := r.Evaluate(vanillaFeats(), nil, nil, nil, vac, nil, nil, nil, nil, nil, nil, nil)
 		assertNoID(t, got, "autovacuum_lag")
 	})
 }
@@ -159,7 +159,7 @@ func TestRuleCheckpointPressure_SustainAndReset(t *testing.T) {
 		r := newPGRecommender()
 		// First sample: no prev yet, rule cannot fire.
 		assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil,
-			&postgres.PGBGWriterWAL{CheckpointsTimed: 5, CheckpointsReq: 5}, nil), "checkpoint_pressure")
+			&postgres.PGBGWriterWAL{CheckpointsTimed: 5, CheckpointsReq: 5}, nil, nil, nil, nil), "checkpoint_pressure")
 		// Each subsequent sample adds 1 timed + 9 requested checkpoints
 		// → 90% req over the delta window, well above the 75% threshold,
 		// and 10 events satisfies ruleCheckpointMinEvents.
@@ -168,12 +168,12 @@ func TestRuleCheckpointPressure_SustainAndReset(t *testing.T) {
 			timed++
 			req += 9
 			bgw := &postgres.PGBGWriterWAL{CheckpointsTimed: timed, CheckpointsReq: req}
-			assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, bgw, nil), "checkpoint_pressure")
+			assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, bgw, nil, nil, nil, nil), "checkpoint_pressure")
 		}
 		timed++
 		req += 9
 		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil,
-			&postgres.PGBGWriterWAL{CheckpointsTimed: timed, CheckpointsReq: req}, nil)
+			&postgres.PGBGWriterWAL{CheckpointsTimed: timed, CheckpointsReq: req}, nil, nil, nil, nil)
 		require.NotNil(t, findByID(t, got, "checkpoint_pressure"))
 	})
 
@@ -182,25 +182,25 @@ func TestRuleCheckpointPressure_SustainAndReset(t *testing.T) {
 		r := newPGRecommender()
 		// Prime baseline.
 		assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil,
-			&postgres.PGBGWriterWAL{CheckpointsTimed: 5, CheckpointsReq: 5}, nil), "checkpoint_pressure")
+			&postgres.PGBGWriterWAL{CheckpointsTimed: 5, CheckpointsReq: 5}, nil, nil, nil, nil), "checkpoint_pressure")
 		// Two ticks above threshold (not enough to fire).
 		timed, req := int64(5), int64(5)
 		for i := 0; i < 2; i++ {
 			timed++
 			req += 9
 			assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil,
-				&postgres.PGBGWriterWAL{CheckpointsTimed: timed, CheckpointsReq: req}, nil), "checkpoint_pressure")
+				&postgres.PGBGWriterWAL{CheckpointsTimed: timed, CheckpointsReq: req}, nil, nil, nil, nil), "checkpoint_pressure")
 		}
 		// Now a healthy window: 9 timed + 1 requested → 10% req, below threshold.
 		timed += 9
 		req++
 		assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil,
-			&postgres.PGBGWriterWAL{CheckpointsTimed: timed, CheckpointsReq: req}, nil), "checkpoint_pressure")
+			&postgres.PGBGWriterWAL{CheckpointsTimed: timed, CheckpointsReq: req}, nil, nil, nil, nil), "checkpoint_pressure")
 		// One more tick above threshold should not fire because sustain reset.
 		timed++
 		req += 9
 		assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil,
-			&postgres.PGBGWriterWAL{CheckpointsTimed: timed, CheckpointsReq: req}, nil), "checkpoint_pressure")
+			&postgres.PGBGWriterWAL{CheckpointsTimed: timed, CheckpointsReq: req}, nil, nil, nil, nil), "checkpoint_pressure")
 	})
 }
 
@@ -208,7 +208,7 @@ func TestRuleSlowQueryHotspot_UnavailableSuppresses(t *testing.T) {
 	t.Parallel()
 	r := newPGRecommender()
 	sq := &postgres.PGSlowQueries{Available: false}
-	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil)
+	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil, nil, nil, nil)
 	assertNoID(t, got, "slow_query_hotspot")
 }
 
@@ -224,7 +224,7 @@ func TestRuleSlowQueryHotspot_Fires(t *testing.T) {
 				{QueryID: 42, QueryText: "SELECT * FROM kv_events WHERE key = $1", MeanExecTimeMs: 500, Calls: 1000, SharedHitPct: 0.7},
 			},
 		}
-		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil)
+		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil, nil, nil, nil)
 		a := findByID(t, got, "slow_query_hotspot")
 		require.NotNil(t, a)
 		assert.Equal(t, SeverityInfo, a.Severity)
@@ -242,7 +242,7 @@ func TestRuleSlowQueryHotspot_Fires(t *testing.T) {
 				{QueryID: 99, QueryText: "SELECT count(*) FROM big_table", MeanExecTimeMs: 1500, Calls: 8, SharedHitPct: 0.99},
 			},
 		}
-		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil)
+		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil, nil, nil, nil)
 		a := findByID(t, got, "slow_query_hotspot")
 		require.NotNil(t, a)
 		assert.Contains(t, a.Remediation, "CPU-bound")
@@ -258,7 +258,7 @@ func TestRuleSlowQueryHotspot_Fires(t *testing.T) {
 				{QueryID: 7, QueryText: "SELECT * FROM huge", MeanExecTimeMs: 2000, Calls: 50, SharedHitPct: 0.2},
 			},
 		}
-		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil)
+		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, sq, nil, nil, nil, nil, nil)
 		a := findByID(t, got, "slow_query_hotspot")
 		require.NotNil(t, a)
 		assert.Contains(t, a.Remediation, "missing the buffer cache")
@@ -273,9 +273,9 @@ func TestRuleLockContention(t *testing.T) {
 		r := newPGRecommender()
 		locks := &postgres.PGLocks{WaitingBackends: 8, LongestWait: 30 * time.Second}
 		for i := 0; i < ruleLockSustainTicks; i++ {
-			_ = r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil)
+			_ = r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 		}
-		got := r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil)
+		got := r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 		a := findByID(t, got, "lock_contention")
 		require.NotNil(t, a)
 		assert.Equal(t, SeverityCritical, a.Severity)
@@ -288,7 +288,7 @@ func TestRuleLockContention(t *testing.T) {
 		// With zero waiters this is not contention.
 		locks := &postgres.PGLocks{WaitingBackends: 0, LongestWait: 60 * time.Second}
 		for i := 0; i < ruleLockSustainTicks+2; i++ {
-			got := r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil)
+			got := r.Evaluate(vanillaFeats(), nil, locks, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 			assertNoID(t, got, "lock_contention")
 		}
 	})
@@ -300,7 +300,7 @@ func TestRuleReplicationLag(t *testing.T) {
 	repl := &postgres.PGReplication{Replicas: []postgres.PGReplica{
 		{ClientAddr: "10.0.0.5", ReplayLagBytes: 5 * ruleReplicationLagBytes, ReplayLagSec: 12},
 	}}
-	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, repl)
+	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, repl, nil, nil, nil)
 	a := findByID(t, got, "replication_lag")
 	require.NotNil(t, a)
 	assert.Equal(t, SeverityCritical, a.Severity)
@@ -312,7 +312,7 @@ func TestSuppressedOnNonVanilla(t *testing.T) {
 	ov := &postgres.PGOverview{TotalConnections: 100, MaxConnections: 100,
 		BlksHit: 100_000, BlksRead: 1_000_000, CacheHitRatio: 0.1, IdleInTxn: 100}
 	for _, flavor := range []postgres.PGFlavor{postgres.PGFlavorCitus, postgres.PGFlavorCockroach, postgres.PGFlavorYugabyte} {
-		got := r.Evaluate(postgres.PGFeatures{Flavor: flavor}, ov, nil, nil, nil, nil, nil, nil, nil)
+		got := r.Evaluate(postgres.PGFeatures{Flavor: flavor}, ov, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 		assert.Nil(t, got, "flavor %s should suppress recommendations", flavor)
 	}
 }
@@ -345,14 +345,14 @@ func TestCooldown_PersistsAfterConditionResolves(t *testing.T) {
 	// Fire the cache-hit rule by supplying low ratio for enough sustain ticks.
 	low := &postgres.PGOverview{CacheHitRatio: 0.80, TotalConnections: 10, BlksHit: 5000, BlksRead: 5000}
 	for i := 0; i < 10; i++ {
-		_ = r.Evaluate(vanillaFeats(), low, nil, nil, nil, nil, nil, nil, nil)
+		_ = r.Evaluate(vanillaFeats(), low, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	}
-	got := r.Evaluate(vanillaFeats(), low, nil, nil, nil, nil, nil, nil, nil)
+	got := r.Evaluate(vanillaFeats(), low, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	require.NotNil(t, findByID(t, got, "low_cache_hit_ratio"))
 
 	// Now resolve the condition — advisory should persist due to cooldown.
 	high := &postgres.PGOverview{CacheHitRatio: 0.999, TotalConnections: 10, BlksHit: 10000, BlksRead: 1}
-	got = r.Evaluate(vanillaFeats(), high, nil, nil, nil, nil, nil, nil, nil)
+	got = r.Evaluate(vanillaFeats(), high, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	require.NotNil(t, findByID(t, got, "low_cache_hit_ratio"),
 		"advisory should persist within cooldown window")
 }

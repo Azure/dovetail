@@ -36,9 +36,26 @@ const (
 	categoryPGReplication     = "pg_replication"
 	categoryPGIO              = "pg_io"
 	categoryPGHost            = "pg_host"
+	categoryPGSettings        = "pg_settings"
 	categoryPGRecommendations = "pg_recommendations"
 	categoryPGFeatures        = "pg_features"
 )
+
+// pgPoolStat captures a point-in-time snapshot of one dovetail connection pool.
+// Used by the recommender to detect pool saturation and acquire-wait latency.
+type pgPoolStat struct {
+	Name            string        `json:"name"`
+	TotalConns      int32         `json:"total_conns"`
+	MaxConns        int32         `json:"max_conns"`
+	AcquiredConns   int32         `json:"acquired_conns"`
+	AcquireCount    int64         `json:"acquire_count"`
+	AcquireDuration time.Duration `json:"acquire_duration"`
+}
+
+// pgPoolStats is the set of all dovetail pools.
+type pgPoolStats struct {
+	Pools []pgPoolStat `json:"pools"`
+}
 
 // PGHealthCollector runs a background goroutine that periodically polls the
 // PostgreSQL backend for cluster-health snapshots (overview, sizes, vacuum,
@@ -162,7 +179,7 @@ func (c *PGHealthCollector) collectFast(ctx context.Context) {
 	// Recommendations are recomputed on every fast tick so pool-saturation
 	// or lock-contention spikes show up promptly. The slow snapshots fall
 	// through from their last evaluation.
-	c.recompute(ctx, &overview, &locks, nil, nil, nil, nil, nil, nil)
+	c.recompute(ctx, &overview, &locks, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
 func (c *PGHealthCollector) collectSlow(ctx context.Context) {
@@ -175,6 +192,8 @@ func (c *PGHealthCollector) collectSlow(ctx context.Context) {
 	repl := c.backend.CollectReplication(ctx)
 	io := c.backend.CollectIO(ctx, feats)
 	io = c.computeIORates(io)
+	settings := c.backend.CollectSettings(ctx)
+	pools := c.collectPoolStats()
 
 	c.writeJSON(categoryPGSizes, withTimestamp(sizes))
 	c.writeJSON(categoryPGVacuum, withTimestamp(vacuum))
@@ -183,8 +202,9 @@ func (c *PGHealthCollector) collectSlow(ctx context.Context) {
 	c.writeJSON(categoryPGBGWriterWAL, withTimestamp(bgw))
 	c.writeJSON(categoryPGReplication, withTimestamp(repl))
 	c.writeJSON(categoryPGIO, withTimestamp(io))
+	c.writeJSON(categoryPGSettings, withTimestamp(settings))
 
-	c.recompute(ctx, nil, nil, &sizes, &vacuum, &indexes, &slowQ, &bgw, &repl)
+	c.recompute(ctx, nil, nil, &sizes, &vacuum, &indexes, &slowQ, &bgw, &repl, &io, &settings, &pools)
 }
 
 // computeHostRates fills in disk/network per-second rates by diffing against
@@ -279,6 +299,41 @@ func (c *PGHealthCollector) computeIORates(io postgres.PGIO) postgres.PGIO {
 	return io
 }
 
+// collectPoolStats snapshots all dovetail connection pools.
+func (c *PGHealthCollector) collectPoolStats() pgPoolStats {
+	var ps pgPoolStats
+	write, read := c.backend.PoolStats()
+	if write != nil {
+		ps.Pools = append(ps.Pools, pgPoolStat{
+			Name: "write", TotalConns: write.TotalConns(), MaxConns: write.MaxConns(),
+			AcquiredConns: write.AcquiredConns(), AcquireCount: write.AcquireCount(),
+			AcquireDuration: write.AcquireDuration(),
+		})
+	}
+	if read != nil {
+		ps.Pools = append(ps.Pools, pgPoolStat{
+			Name: "read", TotalConns: read.TotalConns(), MaxConns: read.MaxConns(),
+			AcquiredConns: read.AcquiredConns(), AcquireCount: read.AcquireCount(),
+			AcquireDuration: read.AcquireDuration(),
+		})
+	}
+	if lp := c.backend.LivePollPoolStats(); lp != nil {
+		ps.Pools = append(ps.Pools, pgPoolStat{
+			Name: "live_poll", TotalConns: lp.TotalConns(), MaxConns: lp.MaxConns(),
+			AcquiredConns: lp.AcquiredConns(), AcquireCount: lp.AcquireCount(),
+			AcquireDuration: lp.AcquireDuration(),
+		})
+	}
+	if ls := c.backend.LeasePoolStats(); ls != nil {
+		ps.Pools = append(ps.Pools, pgPoolStat{
+			Name: "lease", TotalConns: ls.TotalConns(), MaxConns: ls.MaxConns(),
+			AcquiredConns: ls.AcquiredConns(), AcquireCount: ls.AcquireCount(),
+			AcquireDuration: ls.AcquireDuration(),
+		})
+	}
+	return ps
+}
+
 // recompute snapshots the latest set of inputs known to the recommender and
 // writes the resulting Advisory slice to the admin store. Pointer arguments
 // allow either tier to provide only the slices it just refreshed; the
@@ -293,9 +348,12 @@ func (c *PGHealthCollector) recompute(
 	slowQ *postgres.PGSlowQueries,
 	bgw *postgres.PGBGWriterWAL,
 	repl *postgres.PGReplication,
+	io *postgres.PGIO,
+	settings *postgres.PGSettings,
+	pools *pgPoolStats,
 ) {
 	feats := c.backend.Features(ctx)
-	advisories := c.recommender.Evaluate(feats, overview, locks, sizes, vacuum, indexes, slowQ, bgw, repl)
+	advisories := c.recommender.Evaluate(feats, overview, locks, sizes, vacuum, indexes, slowQ, bgw, repl, io, settings, pools)
 	c.writeJSON(categoryPGRecommendations, recommendationsPayload{
 		Timestamp:  time.Now(),
 		Suppressed: !feats.IsVanilla(),

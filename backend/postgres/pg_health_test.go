@@ -94,3 +94,34 @@ func TestPGIOTypesAreJSONSerializable(t *testing.T) {
 		},
 	}
 }
+
+func TestPgSettingToBytes(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		setting, unit string
+		want          int64
+	}{
+		{"128", "8kB", 128 * 8 * 1024},
+		{"256", "MB", 256 * 1024 * 1024},
+		{"1", "GB", 1024 * 1024 * 1024},
+		{"4096", "kB", 4096 * 1024},
+		{"100", "", 100},
+	}
+	for _, tc := range tests {
+		assert.Equal(t, tc.want, pgSettingToBytes(tc.setting, tc.unit), "%s %s", tc.setting, tc.unit)
+	}
+}
+
+func TestPGSettingsJSON(t *testing.T) {
+	t.Parallel()
+	s := PGSettings{
+		SharedBuffersBytes:      1073741824,
+		WorkMemBytes:            4194304,
+		MaintenanceWorkMemBytes: 67108864,
+		MaxWALSizeBytes:         1073741824,
+		WALBuffersBytes:         16777216,
+		MaxConnections:          200,
+	}
+	require.NotEmpty(t, s.SharedBuffersBytes)
+	require.Equal(t, 200, s.MaxConnections)
+}

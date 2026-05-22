@@ -89,6 +89,17 @@ type pgRecommender struct {
 	lastBGW      *postgres.PGBGWriterWAL
 	prevBGW      *postgres.PGBGWriterWAL // previous sample, used for delta-window checkpoint pressure
 	lastRepl     *postgres.PGReplication
+	lastIO       *postgres.PGIO
+	prevIO       *postgres.PGIO
+	lastSettings *postgres.PGSettings
+	lastPool     *pgPoolStats
+	prevPool     *pgPoolStats
+
+	// Ring buffer for database-size trend (host_disk_space rule).
+	dbSizeRing    [60]int64
+	dbSizeAtRing  [60]time.Time
+	dbSizeRingLen int
+	dbSizeRingIdx int
 }
 
 func newPGRecommender() *pgRecommender {
@@ -111,6 +122,9 @@ func (r *pgRecommender) Evaluate(
 	slowQ *postgres.PGSlowQueries,
 	bgw *postgres.PGBGWriterWAL,
 	repl *postgres.PGReplication,
+	io *postgres.PGIO,
+	settings *postgres.PGSettings,
+	pools *pgPoolStats,
 ) []Advisory {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -139,6 +153,26 @@ func (r *pgRecommender) Evaluate(
 	}
 	if repl != nil {
 		r.lastRepl = repl
+	}
+	if io != nil {
+		r.prevIO = r.lastIO
+		r.lastIO = io
+	}
+	if settings != nil {
+		r.lastSettings = settings
+	}
+	if pools != nil {
+		r.prevPool = r.lastPool
+		r.lastPool = pools
+	}
+	// Push database size onto the ring buffer for trend analysis.
+	if sizes != nil && sizes.DatabaseSizeBytes > 0 {
+		r.dbSizeRing[r.dbSizeRingIdx] = sizes.DatabaseSizeBytes
+		r.dbSizeAtRing[r.dbSizeRingIdx] = time.Now()
+		r.dbSizeRingIdx = (r.dbSizeRingIdx + 1) % len(r.dbSizeRing)
+		if r.dbSizeRingLen < len(r.dbSizeRing) {
+			r.dbSizeRingLen++
+		}
 	}
 
 	if !feats.IsVanilla() {

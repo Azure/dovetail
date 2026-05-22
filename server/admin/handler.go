@@ -85,6 +85,7 @@ var pgCategories = []string{
 	"pg_replication",
 	"pg_io",
 	"pg_host",
+	"pg_settings",
 }
 
 // handleMetrics returns the latest snapshot for all categories.

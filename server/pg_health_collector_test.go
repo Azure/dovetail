@@ -71,7 +71,7 @@ func TestPGRecommender_SuppressedOnNonVanilla(t *testing.T) {
 	t.Parallel()
 	r := newPGRecommender()
 	out := r.Evaluate(postgres.PGFeatures{Flavor: postgres.PGFlavorCockroach},
-		&postgres.PGOverview{}, nil, nil, nil, nil, nil, nil, nil)
+		&postgres.PGOverview{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	assert.Nil(t, out)
 }
 
@@ -81,7 +81,7 @@ func TestPGRecommender_VanillaEmptyByDefault(t *testing.T) {
 	// expand this test once real rules land.
 	r := newPGRecommender()
 	out := r.Evaluate(postgres.PGFeatures{Flavor: postgres.PGFlavorVanilla},
-		&postgres.PGOverview{}, &postgres.PGLocks{}, nil, nil, nil, nil, nil, nil)
+		&postgres.PGOverview{}, &postgres.PGLocks{}, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	assert.Empty(t, out)
 }
 
