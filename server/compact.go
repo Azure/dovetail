@@ -146,6 +146,7 @@ func (s *Store) compactEventRows(ctx context.Context) {
 
 	// Phase 1: Delete tombstones from kv_latest
 	// Tombstones (event_type=1) below compacted revision can be safely removed.
+	atomic.StoreInt64(&s.compactionPhase, 1)
 	for {
 		select {
 		case <-ctx.Done():
@@ -167,12 +168,14 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		if result.RowsAffected() < int64(batchSize) {
 			break // Done with this phase
 		}
+		atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
 		time.Sleep(compactionBatchSleep)
 	}
 
 	// Phase 2: Delete old watch index entries (BEFORE kv_events deletion)
 	// Must run before Phase 3 so that surviving watch index entries are bounded
 	// and the Phase 3 anti-join against kv_watch_index.prev_event_id is efficient.
+	atomic.StoreInt64(&s.compactionPhase, 2)
 	for {
 		select {
 		case <-ctx.Done():
@@ -194,6 +197,7 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		if result.RowsAffected() < int64(batchSize) {
 			break // Done with this phase
 		}
+		atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
 		time.Sleep(compactionBatchSleep)
 	}
 
@@ -206,6 +210,7 @@ func (s *Store) compactEventRows(ctx context.Context) {
 	//   NOT EXISTS (SELECT 1 FROM kv_latest l
 	//               WHERE l.key = e.key
 	//                 AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id))
+	atomic.StoreInt64(&s.compactionPhase, 3)
 	//
 	// Invariant: prev_event_id in kv_latest always references the same key's prior
 	// event (set by the UPSERT: prev_event_id = kv_latest.event_id ON CONFLICT).
@@ -244,9 +249,11 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		if result.RowsAffected() < int64(batchSize) {
 			break // Done with this phase
 		}
+		atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
 		time.Sleep(compactionBatchSleep)
 	}
 
 	// All phases complete — update last cleaned revision
+	atomic.StoreInt64(&s.compactionPhase, 0)
 	atomic.StoreInt64(&s.lastCleanedRevision, compactedRev)
 }

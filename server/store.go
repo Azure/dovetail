@@ -189,6 +189,10 @@ type Store struct {
 	// fully cleaned up by compactEventRows. Memory-only; re-scans from zero on restart.
 	lastCleanedRevision int64
 
+	// Compaction progress counters (atomic, memory-only). Reset each cycle.
+	compactionPhase        int64 // 0=idle, 1=tombstones, 2=watch_index, 3=events
+	compactionDeletedTotal int64 // cumulative rows deleted across all phases since startup
+
 	// Configurable revision sequencer parameters (set from Server.opts before Open)
 	sequenceBumpSize        int64         // Sequence bump increment (0 = use package default)
 	sequenceBumpThreshold   int64         // How close to upperBound before bumping (0 = use package default)

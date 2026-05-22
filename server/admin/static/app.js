@@ -155,6 +155,15 @@
     setText('rev-pending-heap', fmtNum(data.pending_heap_size));
     setText('rev-gap', fmtNum(data.watermark_gap));
 
+    // Compaction fields
+    setText('rev-last-cleaned', fmtNum(data.last_cleaned_revision));
+    setText('rev-compact-pending', fmtNum(data.compaction_pending));
+    setText('rev-compact-pending-rows', fmtCompact(data.compaction_pending_rows || 0));
+    setText('rev-watcher-cap', data.watcher_cap_revision > 0 ? fmtNum(data.watcher_cap_revision) : 'None');
+    var phaseNames = ['Idle', 'Tombstones', 'Watch Index', 'Events'];
+    setText('rev-compact-phase', phaseNames[data.compaction_phase] || 'Unknown');
+    setText('rev-compact-deleted', fmtCompact(data.compaction_deleted || 0));
+
     // Storage — accumulate history for time-series chart
     var prevTotal = storageHistory.length > 0 ? storageHistory[storageHistory.length - 1].totalEvents : 0;
     storageHistory.push({

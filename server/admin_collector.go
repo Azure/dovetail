@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -55,10 +56,10 @@ type AdminCollector struct {
 	prevNumGC uint32
 
 	// storageMu guards the storage fields below, which are written by
-	// collectKeySpace (30s ticker) and read by collectRevisionStats (5s ticker).
-	storageMu         sync.RWMutex
-	storageActiveKeys int64
-	storageDataSize   int64
+	storageMu             sync.RWMutex
+	storageActiveKeys     int64
+	storageDataSize       int64
+	compactionPendingRows int64
 
 	wg   sync.WaitGroup
 	done chan struct{}
@@ -555,6 +556,13 @@ type RevisionSnapshot struct {
 	// Storage fields (populated by collectKeySpace on 30s ticker)
 	ActiveKeys int64 `json:"active_keys"`
 	DataSize   int64 `json:"data_size"`
+	// Compaction fields
+	LastCleanedRevision   int64 `json:"last_cleaned_revision"`
+	WatcherCapRevision    int64 `json:"watcher_cap_revision"`
+	CompactionPending     int64 `json:"compaction_pending"`
+	CompactionPendingRows int64 `json:"compaction_pending_rows"`
+	CompactionPhase       int64 `json:"compaction_phase"`
+	CompactionDeleted     int64 `json:"compaction_deleted"`
 }
 
 func (c *AdminCollector) collectRevisionStats(_ context.Context) {
@@ -579,7 +587,25 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 	c.storageMu.RLock()
 	snap.ActiveKeys = c.storageActiveKeys
 	snap.DataSize = c.storageDataSize
+	snap.CompactionPendingRows = c.compactionPendingRows
 	c.storageMu.RUnlock()
+
+	// Populate compaction fields from concrete Store.
+	if concreteStore, ok := c.server.store.(*Store); ok {
+		lastCleaned := atomic.LoadInt64(&concreteStore.lastCleanedRevision)
+		snap.LastCleanedRevision = lastCleaned
+		snap.CompactionPending = snap.CompactedRevision - lastCleaned
+		if snap.CompactionPending < 0 {
+			snap.CompactionPending = 0
+		}
+		snap.CompactionPhase = atomic.LoadInt64(&concreteStore.compactionPhase)
+		snap.CompactionDeleted = atomic.LoadInt64(&concreteStore.compactionDeletedTotal)
+		if concreteStore.minActiveRevisionFn != nil {
+			if minRev := concreteStore.minActiveRevisionFn(); minRev > 0 {
+				snap.WatcherCapRevision = minRev
+			}
+		}
+	}
 
 	data, err := json.Marshal(snap)
 	if err != nil {
@@ -682,10 +708,18 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 		logger.Debug("admin collector: failed to query database size", "error", err)
 	}
 
+	// Query rows pending compaction deletion.
+	var pendingRows int64
+	compactedRev := c.server.store.CompactedRevision()
+	if compactedRev > 0 {
+		_ = pool.QueryRow(ctx, `/* dovetail:pg_health */ SELECT count(*) FROM kv_events WHERE revision < $1`, compactedRev).Scan(&pendingRows)
+	}
+
 	// Persist storage fields so collectRevisionStats can embed them.
 	c.storageMu.Lock()
 	c.storageActiveKeys = activeKeys
 	c.storageDataSize = dataSize
+	c.compactionPendingRows = pendingRows
 	c.storageMu.Unlock()
 
 	snap := KeySpaceSnapshot{
