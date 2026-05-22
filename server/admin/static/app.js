@@ -2327,7 +2327,7 @@
     for (var i = 0; i < queries.length; i++) {
       var r = queries[i];
       rows += '<tr>' +
-        '<td><code>' + escapeHTML(r.query_text || '') + '</code></td>' +
+        '<td class="query-cell"><code>' + escapeHTML(r.query_text || '') + '</code></td>' +
         '<td>' + fmtCompact(r.calls || 0) + '</td>' +
         '<td>' + fmtNum(Math.round(r.mean_exec_time_ms || 0)) + '</td>' +
         '<td>' + fmtCompact(r.total_exec_time_ms || 0) + '</td>' +
@@ -2349,7 +2349,7 @@
         for (var j = 0; j < topCalls.length; j++) {
           var c = topCalls[j];
           tcRows += '<tr>' +
-            '<td><code>' + escapeHTML(c.query_text || '') + '</code></td>' +
+            '<td class="query-cell"><code>' + escapeHTML(c.query_text || '') + '</code></td>' +
             '<td>' + fmtCompact(c.calls || 0) + '</td>' +
             '<td>' + fmtNum(Math.round(c.mean_exec_time_ms || 0)) + '</td>' +
             '<td>' + fmtCompact(c.total_exec_time_ms || 0) + '</td>' +

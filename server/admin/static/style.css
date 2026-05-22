@@ -254,6 +254,7 @@ html, body {
   border-collapse: collapse;
   font-size: 13px;
   font-family: var(--font-mono);
+  table-layout: fixed;
 }
 
 .data-table th {
@@ -280,6 +281,14 @@ html, body {
 
 .data-table tr:hover td {
   background: var(--bg-elevated);
+}
+
+.data-table td.query-cell {
+  white-space: normal;
+  word-break: break-all;
+  max-width: 480px;
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 /* Method name formatting */
