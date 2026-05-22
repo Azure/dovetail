@@ -311,6 +311,15 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 			autovacuum_analyze_scale_factor = 0.01
 		)
 	`)
+
+	// Migration: store key and value inline in the heap row to avoid TOAST overhead.
+	// kv_events values are ≤2 KB (protobuf-encoded K8s objects) and keys are ~32-42 bytes;
+	// TOAST adds a separate table write+read per row for negligible compression benefit.
+	// MAIN tells PG to keep data inline unless the row truly cannot fit on a page (>8 KB).
+	// Only affects new rows; existing TOASTed values remain until rewritten (VACUUM FULL).
+	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_events ALTER COLUMN value SET STORAGE MAIN`)
+	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_events ALTER COLUMN key SET STORAGE MAIN`)
+
 	logger.Debug("Schema: created kv_events", "duration", time.Since(start))
 
 	// ============================================================
