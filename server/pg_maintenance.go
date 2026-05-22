@@ -305,6 +305,8 @@ func (w *PGMaintenanceWorker) runCycle(ctx context.Context) {
 		return
 	}
 
+	logger.InfoContext(ctx, "maintenance cycle starting")
+
 	// Prune old log entries
 	w.pruneOldActions()
 
