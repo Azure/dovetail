@@ -2272,6 +2272,39 @@
     tbody.innerHTML = rows || '<tr><td colspan="7" class="muted">No vacuum data.</td></tr>';
   }
 
+  function renderPGBloat(bloatRaw, featuresRaw) {
+    var empty = document.getElementById('pg-bloat-empty');
+    var table = document.getElementById('pg-bloat-table');
+    var tbody = table ? table.querySelector('tbody') : null;
+    if (!empty || !table || !tbody) return;
+
+    var bloat = unwrap(bloatRaw);
+    if (!bloat || !Array.isArray(bloat) || bloat.length === 0) {
+      empty.classList.remove('hidden');
+      table.classList.add('hidden');
+      return;
+    }
+    empty.classList.add('hidden');
+    table.classList.remove('hidden');
+
+    var feats = featuresRaw || {};
+    var hasRepack = feats.has_pg_repack || false;
+
+    var rows = '';
+    for (var i = 0; i < bloat.length; i++) {
+      var b = bloat[i];
+      var repackStatus = hasRepack ? '<span class="pg-feat on">Auto</span>' : '<span class="pg-feat off">No</span>';
+      rows += '<tr>' +
+        '<td>' + escapeHTML(b.table_name || '') + '</td>' +
+        '<td>' + fmtBytes(b.total_bytes || 0) + '</td>' +
+        '<td>' + fmtBytes(b.reclaimable_bytes || 0) + '</td>' +
+        '<td>' + fmtPct((b.bloat_ratio || 0) * 100) + '</td>' +
+        '<td>' + repackStatus + '</td>' +
+        '</tr>';
+    }
+    tbody.innerHTML = rows;
+  }
+
   function renderPGSlowQueries(slowQ) {
     var q = unwrap(slowQ);
     var empty = document.getElementById('pg-slowq-empty');
@@ -2491,6 +2524,7 @@
         renderPGHost(data.pg_host);
         renderPGIO(data.pg_io);
         renderPGVacuum(data.pg_vacuum);
+        renderPGBloat(data.pg_bloat, data.pg_features);
         renderPGSlowQueries(data.pg_slow_queries);
         renderPGBGWriter(data.pg_bgwriter_wal);
         renderPGReplication(data.pg_replication);

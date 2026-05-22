@@ -490,6 +490,12 @@
           <thead><tr><th>Table</th><th>Live</th><th>Dead</th><th>Dead %</th><th>Last Vacuum</th><th>Last Autovacuum</th><th>xid age</th></tr></thead>
           <tbody></tbody>
         </table>
+        <div class="card-subtitle" style="margin-top:16px">Table Bloat (via pgstattuple)</div>
+        <div id="pg-bloat-empty" class="pg-empty hidden">pgstattuple extension not installed — bloat detection unavailable.</div>
+        <table class="data-table hidden" id="pg-bloat-table">
+          <thead><tr><th>Table</th><th>Total Size</th><th>Reclaimable</th><th>Bloat %</th><th>Auto-Repack</th></tr></thead>
+          <tbody></tbody>
+        </table>
       </div>
 
       <!-- Slow Queries -->

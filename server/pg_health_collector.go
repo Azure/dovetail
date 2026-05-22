@@ -37,6 +37,7 @@ const (
 	categoryPGIO              = "pg_io"
 	categoryPGHost            = "pg_host"
 	categoryPGSettings        = "pg_settings"
+	categoryPGBloat           = "pg_bloat"
 	categoryPGRecommendations = "pg_recommendations"
 	categoryPGFeatures        = "pg_features"
 )
@@ -85,6 +86,10 @@ type PGHealthCollector struct {
 	// When false, collectFast skips CollectHost entirely and pg_host is
 	// not written to the adminstore.
 	hostMetricsEnabled bool
+
+	// slowTickCount tracks slow-tier invocations so expensive probes
+	// (e.g. pgstattuple bloat) run only every Nth tick.
+	slowTickCount int
 
 	wg   sync.WaitGroup
 	done chan struct{}
@@ -180,7 +185,7 @@ func (c *PGHealthCollector) collectFast(ctx context.Context) {
 	// Recommendations are recomputed on every fast tick so pool-saturation
 	// or lock-contention spikes show up promptly. The slow snapshots fall
 	// through from their last evaluation.
-	c.recompute(ctx, &overview, &locks, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	c.recompute(ctx, &overview, &locks, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
 func (c *PGHealthCollector) collectSlow(ctx context.Context) {
@@ -196,6 +201,16 @@ func (c *PGHealthCollector) collectSlow(ctx context.Context) {
 	settings := c.backend.CollectSettings(ctx)
 	pools := c.collectPoolStats()
 
+	// Collect bloat every 10th slow tick (~5 min) since pgstattuple is expensive.
+	c.slowTickCount++
+	var bloat []postgres.PGTableBloat
+	if c.slowTickCount%10 == 1 {
+		bloat = c.backend.CollectTableBloat(ctx, feats, []string{"kv_events", "kv_latest", "kv_watch_index"})
+		if bloat != nil {
+			c.writeJSON(categoryPGBloat, withTimestamp(bloat))
+		}
+	}
+
 	c.writeJSON(categoryPGSizes, withTimestamp(sizes))
 	c.writeJSON(categoryPGVacuum, withTimestamp(vacuum))
 	c.writeJSON(categoryPGIndexes, withTimestamp(indexes))
@@ -205,7 +220,7 @@ func (c *PGHealthCollector) collectSlow(ctx context.Context) {
 	c.writeJSON(categoryPGIO, withTimestamp(io))
 	c.writeJSON(categoryPGSettings, withTimestamp(settings))
 
-	c.recompute(ctx, nil, nil, &sizes, &vacuum, &indexes, &slowQ, &bgw, &repl, &io, &settings, &pools)
+	c.recompute(ctx, nil, nil, &sizes, &vacuum, &indexes, &slowQ, &bgw, &repl, &io, &settings, &pools, bloat)
 }
 
 // computeHostRates fills in disk/network per-second rates by diffing against
@@ -352,9 +367,10 @@ func (c *PGHealthCollector) recompute(
 	io *postgres.PGIO,
 	settings *postgres.PGSettings,
 	pools *pgPoolStats,
+	bloat []postgres.PGTableBloat,
 ) {
 	feats := c.backend.Features(ctx)
-	advisories := c.recommender.Evaluate(feats, overview, locks, sizes, vacuum, indexes, slowQ, bgw, repl, io, settings, pools, nil)
+	advisories := c.recommender.Evaluate(feats, overview, locks, sizes, vacuum, indexes, slowQ, bgw, repl, io, settings, pools, bloat)
 	c.writeJSON(categoryPGRecommendations, recommendationsPayload{
 		Timestamp:  time.Now(),
 		Suppressed: !feats.IsVanilla(),
