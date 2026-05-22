@@ -174,6 +174,7 @@ func (c *PGHealthCollector) collectFast(ctx context.Context) {
 		host := c.backend.CollectHost(ctx, feats)
 		host = c.computeHostRates(host)
 		c.writeJSON(categoryPGHost, withTimestamp(host))
+		c.recommender.UpdateHost(&host)
 	}
 
 	// Recommendations are recomputed on every fast tick so pool-saturation

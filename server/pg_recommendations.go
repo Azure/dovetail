@@ -48,8 +48,21 @@ const (
 	ruleWraparoundWarning      = 1_000_000_000
 	ruleCheckpointReqRatio     = 0.75 // requested / (timed + requested) within delta window
 	ruleCheckpointSustainTicks = 4
-	ruleCheckpointMinEvents    = 5 // checkpoints in the delta window before the rule may fire
+	ruleCheckpointMinEvents    = 5                // checkpoints in the delta window before the rule may fire
 	ruleReplicationLagBytes    = 64 * 1024 * 1024 // 64 MiB
+
+	// Host scale-up rule thresholds (system_stats-dependent).
+	ruleHostCPUIdleMaxPct      = 10.0
+	ruleHostCPUIOWaitMaxPct    = 30.0
+	ruleHostCPUSustainTicks    = 6
+	ruleHostIOWaitWarnPct      = 30.0
+	ruleHostIOWaitCritPct      = 50.0
+	ruleHostIOWaitSustainTicks = 6
+	ruleHostMemoryWarnRatio    = 0.92
+	ruleHostMemoryCritRatio    = 0.96
+	ruleHostMemorySustainTicks = 6
+	ruleDiskSpaceWarnDays      = 30
+	ruleDiskSpaceCritDays      = 7
 
 	// Once an advisory fires, it stays visible for at least this long even if
 	// the underlying condition briefly resolves. Prevents UI flapping.
@@ -85,6 +98,7 @@ type pgRecommender struct {
 	lastBGW      *postgres.PGBGWriterWAL
 	prevBGW      *postgres.PGBGWriterWAL // previous sample, used for delta-window checkpoint pressure
 	lastRepl     *postgres.PGReplication
+	lastHost     *postgres.PGHost
 	lastIO       *postgres.PGIO
 	prevIO       *postgres.PGIO
 	lastSettings *postgres.PGSettings
@@ -103,6 +117,14 @@ func newPGRecommender() *pgRecommender {
 		sustain: make(map[string]int),
 		fired:   make(map[string]firedEntry),
 	}
+}
+
+// UpdateHost stores the latest host snapshot for use by host-dependent rules.
+// Called from the fast-tick path after rate computation.
+func (r *pgRecommender) UpdateHost(h *postgres.PGHost) {
+	r.mu.Lock()
+	r.lastHost = h
+	r.mu.Unlock()
 }
 
 // Evaluate merges the supplied (possibly partial) snapshots into the
@@ -228,6 +250,19 @@ func (r *pgRecommender) collectRules(feats postgres.PGFeatures) []Advisory {
 		out = append(out, *a)
 	}
 	if a := r.ruleReplicationLag(); a != nil {
+		out = append(out, *a)
+	}
+	// Host scale-up rules (system_stats-dependent).
+	if a := r.ruleHostCPUSaturated(); a != nil {
+		out = append(out, *a)
+	}
+	if a := r.ruleHostDiskIOWait(); a != nil {
+		out = append(out, *a)
+	}
+	if a := r.ruleHostMemoryPressure(); a != nil {
+		out = append(out, *a)
+	}
+	if a := r.ruleHostDiskSpace(); a != nil {
 		out = append(out, *a)
 	}
 	return out
@@ -479,4 +514,159 @@ func (r *pgRecommender) ruleReplicationLag() *Advisory {
 		Remediation: "Check replica network throughput and storage IOPS. If chronic, scale the replica VM up.",
 		Metric:      "pg_replication.replicas",
 	}
+}
+
+// ---- host scale-up rules (system_stats-dependent) ----
+
+func (r *pgRecommender) ruleHostCPUSaturated() *Advisory {
+	const id = "host_cpu_saturated"
+	if r.lastHost == nil || !r.lastHost.Available {
+		return nil
+	}
+	if r.lastHost.CPU.IdlePct >= ruleHostCPUIdleMaxPct || r.lastHost.CPU.IOWaitPct >= ruleHostCPUIOWaitMaxPct {
+		r.sustainReset(id)
+		return nil
+	}
+	if r.sustainHit(id) < ruleHostCPUSustainTicks {
+		return nil
+	}
+	return &Advisory{
+		ID:          id,
+		Severity:    SeverityWarning,
+		Title:       "Host CPU is saturated",
+		Detail:      fmt.Sprintf("CPU idle %.1f%%, iowait %.1f%% — sustained CPU saturation.", r.lastHost.CPU.IdlePct, r.lastHost.CPU.IOWaitPct),
+		Remediation: "Scale the Postgres VM to more vCPUs.",
+		Metric:      "pg_host.cpu",
+	}
+}
+
+func (r *pgRecommender) ruleHostDiskIOWait() *Advisory {
+	const id = "host_disk_iowait"
+	if r.lastHost == nil || !r.lastHost.Available {
+		return nil
+	}
+	if r.lastHost.CPU.IOWaitPct < ruleHostIOWaitWarnPct {
+		r.sustainReset(id)
+		return nil
+	}
+	if r.sustainHit(id) < ruleHostIOWaitSustainTicks {
+		return nil
+	}
+	sev := SeverityWarning
+	if r.lastHost.CPU.IOWaitPct >= ruleHostIOWaitCritPct {
+		sev = SeverityCritical
+	}
+	return &Advisory{
+		ID:          id,
+		Severity:    sev,
+		Title:       "Host disk I/O wait is high",
+		Detail:      fmt.Sprintf("CPU iowait %.1f%% — processes are stalled waiting on disk.", r.lastHost.CPU.IOWaitPct),
+		Remediation: "Move Postgres to faster storage (higher IOPS / NVMe / premium SSD). If memory pressure is also firing, scale RAM first — high iowait often reflects buffer-cache thrashing.",
+		Metric:      "pg_host.cpu.iowait_pct",
+	}
+}
+
+func (r *pgRecommender) ruleHostMemoryPressure() *Advisory {
+	const id = "host_memory_pressure"
+	if r.lastHost == nil || !r.lastHost.Available || r.lastHost.Memory.TotalBytes == 0 {
+		return nil
+	}
+	ratio := float64(r.lastHost.Memory.UsedBytes) / float64(r.lastHost.Memory.TotalBytes)
+	hasSwap := r.lastHost.Memory.SwapUsedBytes > 0
+	if ratio < ruleHostMemoryWarnRatio && !hasSwap {
+		r.sustainReset(id)
+		return nil
+	}
+	if r.sustainHit(id) < ruleHostMemorySustainTicks {
+		return nil
+	}
+	sev := SeverityWarning
+	if ratio >= ruleHostMemoryCritRatio || hasSwap {
+		sev = SeverityCritical
+	}
+	return &Advisory{
+		ID:          id,
+		Severity:    sev,
+		Title:       "Host memory pressure",
+		Detail:      fmt.Sprintf("Memory used %.0f%% (%d MB / %d MB), swap used %d MB.", ratio*100, r.lastHost.Memory.UsedBytes/(1024*1024), r.lastHost.Memory.TotalBytes/(1024*1024), r.lastHost.Memory.SwapUsedBytes/(1024*1024)),
+		Remediation: "Increase host RAM. Cross-check with low_cache_hit_ratio — both indicate shared_buffers is undersized relative to working set.",
+		Metric:      "pg_host.memory",
+	}
+}
+
+func (r *pgRecommender) ruleHostDiskSpace() *Advisory {
+	const id = "host_disk_space"
+	if r.dbSizeRingLen < len(r.dbSizeRing) {
+		// Ring not fully populated yet (need 30 min of data).
+		return nil
+	}
+	// Check monotonic-positive growth (no decreases).
+	oldest := (r.dbSizeRingIdx) % len(r.dbSizeRing) // oldest slot
+	prev := r.dbSizeRing[oldest]
+	for i := 1; i < len(r.dbSizeRing); i++ {
+		idx := (oldest + i) % len(r.dbSizeRing)
+		if r.dbSizeRing[idx] < prev {
+			// Non-monotonic: compaction or vacuum reclaimed space; not trending.
+			r.sustainReset(id)
+			return nil
+		}
+		prev = r.dbSizeRing[idx]
+	}
+	// Linear regression for slope (bytes/sec).
+	slope, ok := r.dbSizeSlope()
+	if !ok || slope <= 0 {
+		r.sustainReset(id)
+		return nil
+	}
+	// We don't have host disk total from pg_host reliably, so estimate
+	// days-to-double (a conservative proxy: operator should be watching).
+	currentBytes := r.dbSizeRing[(r.dbSizeRingIdx+len(r.dbSizeRing)-1)%len(r.dbSizeRing)]
+	growthPerHour := slope * 3600
+	daysToDouble := float64(currentBytes) / (growthPerHour * 24)
+
+	if daysToDouble > float64(ruleDiskSpaceWarnDays) {
+		r.sustainReset(id)
+		return nil
+	}
+	sev := SeverityWarning
+	if daysToDouble < float64(ruleDiskSpaceCritDays) {
+		sev = SeverityCritical
+	}
+	return &Advisory{
+		ID:          id,
+		Severity:    sev,
+		Title:       "Database is growing rapidly",
+		Detail:      fmt.Sprintf("DB size %.1f GB, growing at %.1f GB/h — estimated to double in %.0f days.", float64(currentBytes)/(1024*1024*1024), growthPerHour/(1024*1024*1024), daysToDouble),
+		Remediation: "Expand the Postgres disk volume. If growth is driven by event retention, revisit dovetail's compaction settings.",
+		Metric:      "pg_sizes.database_size_bytes",
+	}
+}
+
+// dbSizeSlope computes the least-squares slope of the database-size ring buffer
+// in bytes/second. Returns (slope, true) when computable, (0, false) otherwise.
+func (r *pgRecommender) dbSizeSlope() (float64, bool) {
+	if r.dbSizeRingLen < 2 {
+		return 0, false
+	}
+	n := r.dbSizeRingLen
+	oldest := r.dbSizeRingIdx % len(r.dbSizeRing)
+	t0 := r.dbSizeAtRing[oldest]
+
+	var sumX, sumY, sumXY, sumXX float64
+	for i := 0; i < n; i++ {
+		idx := (oldest + i) % len(r.dbSizeRing)
+		x := r.dbSizeAtRing[idx].Sub(t0).Seconds()
+		y := float64(r.dbSizeRing[idx])
+		sumX += x
+		sumY += y
+		sumXY += x * y
+		sumXX += x * x
+	}
+	nf := float64(n)
+	denom := nf*sumXX - sumX*sumX
+	if denom == 0 {
+		return 0, false
+	}
+	slope := (nf*sumXY - sumX*sumY) / denom
+	return slope, true
 }

@@ -265,3 +265,75 @@ func TestCooldown_PersistsAfterConditionResolves(t *testing.T) {
 	require.NotNil(t, findByID(t, got, "low_cache_hit_ratio"),
 		"advisory should persist within cooldown window")
 }
+
+func TestRuleHostCPUSaturated(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	host := &postgres.PGHost{Available: true, CPU: postgres.PGHostCPU{IdlePct: 5, IOWaitPct: 2}}
+	for i := 0; i < ruleHostCPUSustainTicks-1; i++ {
+		r.UpdateHost(host)
+		assertNoID(t, r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil), "host_cpu_saturated")
+	}
+	r.UpdateHost(host)
+	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	require.NotNil(t, findByID(t, got, "host_cpu_saturated"))
+}
+
+func TestRuleHostMemoryPressure(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	host := &postgres.PGHost{Available: true, Memory: postgres.PGHostMemory{TotalBytes: 8 * 1024 * 1024 * 1024, UsedBytes: 7600 * 1024 * 1024, SwapUsedBytes: 100 * 1024 * 1024}}
+	for i := 0; i < ruleHostMemorySustainTicks+1; i++ {
+		r.UpdateHost(host)
+		r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	}
+	r.UpdateHost(host)
+	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	a := findByID(t, got, "host_memory_pressure")
+	require.NotNil(t, a)
+	assert.Equal(t, SeverityCritical, a.Severity) // swap > 0 → critical
+}
+
+func TestRuleHostDiskSpace(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	// Fill ring buffer with linearly growing values: 1 GB → 2 GB over 60 samples (30 min).
+	feats := vanillaFeats()
+	baseSize := int64(1024 * 1024 * 1024)
+	step := int64(1024 * 1024 * 1024 / 60) // ~17 MB/sample
+	for i := 0; i < 60; i++ {
+		sizes := &postgres.PGSizes{DatabaseSizeBytes: baseSize + int64(i)*step}
+		r.Evaluate(feats, nil, nil, sizes, nil, nil, nil, nil, nil, nil, nil, nil)
+	}
+	// Manually set ring timestamps to span 30 minutes.
+	oldest := r.dbSizeRingIdx % len(r.dbSizeRing)
+	now := time.Now()
+	for i := 0; i < 60; i++ {
+		idx := (oldest + i) % len(r.dbSizeRing)
+		r.dbSizeAtRing[idx] = now.Add(time.Duration(i-60) * 30 * time.Second)
+	}
+	got := r.Evaluate(feats, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	a := findByID(t, got, "host_disk_space")
+	require.NotNil(t, a)
+	assert.Contains(t, a.Remediation, "Expand the Postgres disk volume")
+}
+
+func TestDbSizeSlope(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	// Empty ring.
+	_, ok := r.dbSizeSlope()
+	assert.False(t, ok)
+	// Linear growth.
+	now := time.Now()
+	for i := 0; i < 60; i++ {
+		r.dbSizeRing[i] = int64(1000 + i*10)
+		r.dbSizeAtRing[i] = now.Add(time.Duration(i) * 30 * time.Second)
+	}
+	r.dbSizeRingLen = 60
+	r.dbSizeRingIdx = 0
+	slope, ok := r.dbSizeSlope()
+	require.True(t, ok)
+	// 10 bytes per 30 seconds = 0.333 bytes/sec
+	assert.InDelta(t, 10.0/30.0, slope, 0.01)
+}
