@@ -408,7 +408,7 @@ func TestRuleDovetailPoolSaturating(t *testing.T) {
 	t.Parallel()
 	r := newPGRecommender()
 	pools := &pgPoolStats{Pools: []pgPoolStat{
-		{Name: "write", TotalConns: 30, MaxConns: 30, AcquiredConns: 28},
+		{Name: "write", TotalConns: 30, MaxConns: 30, AcquiredConns: 29},
 	}}
 	for i := 0; i < ruleDovetailPoolSustainTicks; i++ {
 		r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, pools, nil)
@@ -422,26 +422,50 @@ func TestRuleDovetailPoolSaturating(t *testing.T) {
 func TestRulePoolAcquireWait(t *testing.T) {
 	t.Parallel()
 	r := newPGRecommender()
-	// First sample (baseline).
+	// First sample (baseline). Pool is currently under pressure (140/150 ≈ 93%).
 	pools1 := &pgPoolStats{Pools: []pgPoolStat{
-		{Name: "read", MaxConns: 150, AcquireCount: 1000, AcquireDuration: 500 * time.Millisecond},
+		{Name: "read", MaxConns: 150, AcquiredConns: 140, AcquireCount: 1000, AcquireDuration: 500 * time.Millisecond},
 	}}
 	r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, pools1, nil)
-	// Subsequent samples: +100 acquires with 1 second total wait → 10ms mean.
+	// Subsequent samples: +100 acquires with 10 seconds total wait → 100ms mean (above 50ms threshold).
 	for i := 0; i < rulePoolAcquireSustainTicks; i++ {
 		pools2 := &pgPoolStats{Pools: []pgPoolStat{
-			{Name: "read", MaxConns: 150, AcquireCount: pools1.Pools[0].AcquireCount + int64(100*(i+1)),
-				AcquireDuration: pools1.Pools[0].AcquireDuration + time.Duration(i+1)*time.Second},
+			{Name: "read", MaxConns: 150, AcquiredConns: 140,
+				AcquireCount:    pools1.Pools[0].AcquireCount + int64(100*(i+1)),
+				AcquireDuration: pools1.Pools[0].AcquireDuration + time.Duration(10*(i+1))*time.Second},
 		}}
 		r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, pools2, nil)
 	}
 	// One more to trigger.
 	pools3 := &pgPoolStats{Pools: []pgPoolStat{
-		{Name: "read", MaxConns: 150, AcquireCount: pools1.Pools[0].AcquireCount + int64(100*(rulePoolAcquireSustainTicks+1)),
-			AcquireDuration: pools1.Pools[0].AcquireDuration + time.Duration(rulePoolAcquireSustainTicks+1)*time.Second},
+		{Name: "read", MaxConns: 150, AcquiredConns: 140,
+			AcquireCount:    pools1.Pools[0].AcquireCount + int64(100*(rulePoolAcquireSustainTicks+1)),
+			AcquireDuration: pools1.Pools[0].AcquireDuration + time.Duration(10*(rulePoolAcquireSustainTicks+1))*time.Second},
 	}}
 	got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, pools3, nil)
 	a := findByID(t, got, "pool_acquire_wait:read")
 	require.NotNil(t, a)
 	assert.Contains(t, a.Remediation, "--read-pool-max-conns")
+}
+
+func TestRulePoolAcquireWait_SuppressedWhenPoolIdle(t *testing.T) {
+	t.Parallel()
+	r := newPGRecommender()
+	// High mean acquire wait but pool is essentially idle right now (5/150 = 3%).
+	// This is historical noise, not an actionable condition.
+	pools1 := &pgPoolStats{Pools: []pgPoolStat{
+		{Name: "lease", MaxConns: 20, AcquiredConns: 1, AcquireCount: 7000, AcquireDuration: 700 * time.Second},
+	}}
+	r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, pools1, nil)
+	for i := 0; i < rulePoolAcquireSustainTicks+1; i++ {
+		pools2 := &pgPoolStats{Pools: []pgPoolStat{
+			{Name: "lease", MaxConns: 20, AcquiredConns: 1,
+				AcquireCount:    pools1.Pools[0].AcquireCount + int64(50*(i+1)),
+				AcquireDuration: pools1.Pools[0].AcquireDuration + time.Duration(10*(i+1))*time.Second},
+		}}
+		got := r.Evaluate(vanillaFeats(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, pools2, nil)
+		for _, a := range got {
+			require.NotEqual(t, "pool_acquire_wait:lease", a.ID, "should not fire when pool is idle")
+		}
+	}
 }

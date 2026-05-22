@@ -69,11 +69,11 @@ const (
 	ruleSharedBuffersTargetRatio = 0.25
 	ruleWorkMemTempBytesPerSec   = 1 << 20 // 1 MB/s
 	ruleWorkMemSustainTicks      = 6       // 3 min on slow tier
-	ruleDovetailPoolWarnRatio    = 0.85
-	ruleDovetailPoolCritRatio    = 0.95
-	ruleDovetailPoolSustainTicks = 6
-	rulePoolAcquireWaitMs        = 5.0
-	rulePoolAcquireSustainTicks  = 6
+	ruleDovetailPoolWarnRatio    = 0.95
+	ruleDovetailPoolCritRatio    = 0.98
+	ruleDovetailPoolSustainTicks = 12
+	rulePoolAcquireWaitMs        = 50.0
+	rulePoolAcquireSustainTicks  = 12
 
 	// Once an advisory fires, it stays visible for at least this long even if
 	// the underlying condition briefly resolves. Prevents UI flapping.
@@ -840,6 +840,12 @@ func (r *pgRecommender) rulePoolAcquireWait() []Advisory {
 		meanMs := float64(durDelta.Milliseconds()) / float64(countDelta)
 		id := "pool_acquire_wait:" + p.Name
 		if meanMs < rulePoolAcquireWaitMs {
+			r.sustainReset(id)
+			continue
+		}
+		// Only flag latency when the pool is also currently under pressure.
+		// A high mean wait with low current utilization is historical noise.
+		if p.MaxConns == 0 || float64(p.AcquiredConns)/float64(p.MaxConns) < 0.85 {
 			r.sustainReset(id)
 			continue
 		}
