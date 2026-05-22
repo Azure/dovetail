@@ -893,11 +893,11 @@ func (r *pgRecommender) ruleTableBloat(feats postgres.PGFeatures) []Advisory {
 		if feats.HasPgRepack {
 			out = append(out, Advisory{
 				ID:          id,
-				Severity:    SeverityInfo,
-				Title:       fmt.Sprintf("Table %s has %.1f GB reclaimable (%.0f%% bloat) — auto-repack scheduled", tb.TableName, reclaimGB, pct),
+				Severity:    SeverityWarning,
+				Title:       fmt.Sprintf("Table %s has %.1f GB reclaimable (%.0f%% bloat)", tb.TableName, reclaimGB, pct),
 				Subject:     tb.TableName,
-				Detail:      fmt.Sprintf("Total size: %d MB, reclaimable: %.1f GB (%.0f%%).", tb.TotalBytes/(1<<20), reclaimGB, pct),
-				Remediation: "pg_repack will repack this table automatically during the next maintenance cycle (online, minimal locking).",
+				Detail:      fmt.Sprintf("Total size: %d MB, reclaimable: %.1f GB (%.0f%%). pg_repack is installed.", tb.TotalBytes/(1<<20), reclaimGB, pct),
+				Remediation: fmt.Sprintf("Preferred (online, no etcd downtime): run pg_repack out of band from the dovetail host or another machine that can reach this Postgres: `pg_repack -h <host> -d <db> -t public.%s`. The rebuild creates a shadow copy, so reserve ~%.0f GB of free disk space and expect minutes-to-hours of elevated I/O on the database host.\n\nFallback (offline): `VACUUM FULL %s` reclaims the space without pg_repack, but takes an ACCESS EXCLUSIVE lock for the duration. Every etcd read and write against dovetail will block until it finishes — minutes-to-tens-of-minutes for a multi-GB table. Only acceptable during a planned maintenance window.", tb.TableName, float64(tb.TotalBytes)/(1<<30), tb.TableName),
 			})
 		} else {
 			out = append(out, Advisory{
@@ -906,7 +906,7 @@ func (r *pgRecommender) ruleTableBloat(feats postgres.PGFeatures) []Advisory {
 				Title:       fmt.Sprintf("Table %s has %.1f GB reclaimable (%.0f%% bloat)", tb.TableName, reclaimGB, pct),
 				Subject:     tb.TableName,
 				Detail:      fmt.Sprintf("Total size: %d MB, reclaimable: %.1f GB (%.0f%%). Regular VACUUM cannot reclaim this space.", tb.TotalBytes/(1<<20), reclaimGB, pct),
-				Remediation: "Run `VACUUM FULL " + tb.TableName + "` during a maintenance window (exclusive lock, blocks all queries), or install pg_repack for online repacking: `CREATE EXTENSION pg_repack`",
+				Remediation: fmt.Sprintf("Preferred (online): install pg_repack (`CREATE EXTENSION pg_repack`) and rebuild out of band: `pg_repack -h <host> -d <db> -t public.%s`. No exclusive lock; reserve ~%.0f GB of free disk space for the shadow copy.\n\nFallback (offline): `VACUUM FULL %s` works without any extension, but takes an ACCESS EXCLUSIVE lock that blocks every etcd read and write for the duration — minutes-to-tens-of-minutes on a multi-GB table. Only acceptable during a planned maintenance window.", tb.TableName, float64(tb.TotalBytes)/(1<<30), tb.TableName),
 			})
 		}
 	}
