@@ -53,6 +53,7 @@
   var processNetChart  = null;
   var processDiskChart = null;
   var grpcConnChart = null;
+  var storageChart = null;
 
   // RPC per-method charts: Map<method, { line: ECharts, heat: ECharts }>
   var rpcCharts = {};
@@ -64,6 +65,7 @@
   var readPipelineHistory = [];
   var processHistory = [];
   var grpcConnHistory = [];
+  var storageHistory = [];
 
   // Previous snapshots for delta calculations (cumulative counters)
   var prevCmdq = null;
@@ -153,9 +155,16 @@
     setText('rev-pending-heap', fmtNum(data.pending_heap_size));
     setText('rev-gap', fmtNum(data.watermark_gap));
 
-    // Storage
-    setText('rev-active-keys', fmtCompact(data.active_keys));
-    setText('rev-db-size', fmtBytes(data.data_size));
+    // Storage — accumulate history for time-series chart
+    var prevTotal = storageHistory.length > 0 ? storageHistory[storageHistory.length - 1].totalEvents : 0;
+    storageHistory.push({
+      time: data.ts ? new Date(data.ts) : new Date(),
+      activeKeys: data.active_keys || 0,
+      totalEvents: prevTotal, // carried forward until fetchPGHealth patches it
+      dataSize: data.data_size || 0,
+    });
+    if (storageHistory.length > 60) storageHistory.shift();
+    renderStorageChart();
 
     // Leader badge
     var badge = document.getElementById('rev-leader-badge');
@@ -167,6 +176,112 @@
         badge.style.display = 'none';
       }
     }
+  }
+
+  // updateStorageTotalEvents extracts kv_events row_estimate from pg_sizes
+  // and patches the latest storageHistory entry.
+  function updateStorageTotalEvents(pgSizes) {
+    if (!pgSizes || !pgSizes.snapshot || !pgSizes.snapshot.tables) return;
+    if (storageHistory.length === 0) return;
+    var tables = pgSizes.snapshot.tables;
+    for (var i = 0; i < tables.length; i++) {
+      if (tables[i].table_name === 'kv_events') {
+        storageHistory[storageHistory.length - 1].totalEvents = tables[i].row_estimate || 0;
+        renderStorageChart();
+        return;
+      }
+    }
+  }
+
+  // renderStorageChart renders a dual-Y-axis time-series: keys (left) + DB size (right).
+  function renderStorageChart() {
+    if (storageHistory.length < 2) return;
+    if (!storageChart) {
+      storageChart = initChart('storage-chart');
+      if (!storageChart) return;
+    }
+
+    var activeKeys = [], allKeys = [], dbSize = [];
+    for (var i = 0; i < storageHistory.length; i++) {
+      var entry = storageHistory[i];
+      var t = entry.time.getTime();
+      activeKeys.push([t, entry.activeKeys]);
+      allKeys.push([t, entry.totalEvents]);
+      dbSize.push([t, entry.dataSize]);
+    }
+
+    storageChart.setOption({
+      backgroundColor: CHART_DEFAULTS.backgroundColor,
+      textStyle: CHART_DEFAULTS.textStyle,
+      grid: { top: 14, right: 50, bottom: 36, left: 8, containLabel: true },
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'line', axis: 'x' },
+        backgroundColor: COLORS.surface,
+        borderColor: COLORS.border,
+        textStyle: { color: COLORS.text, fontSize: 12 },
+        formatter: function (params) {
+          var d = new Date(params[0].value[0]);
+          var html = '<b>' + fmtTime(d) + '</b>';
+          for (var i = 0; i < params.length; i++) {
+            var v = params[i].value[1];
+            var formatted = params[i].seriesName === 'DB Size' ? fmtBytes(v) : fmtCompact(v);
+            html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + formatted;
+          }
+          return html;
+        },
+      },
+      legend: {
+        show: true, bottom: 0, left: 'center',
+        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
+        itemWidth: 12, itemHeight: 8,
+      },
+      xAxis: {
+        type: 'time',
+        axisLine: { lineStyle: { color: COLORS.border } },
+        axisLabel: { color: COLORS.textMuted, fontSize: 10 },
+        axisTick: { show: false },
+        splitLine: { show: false },
+      },
+      yAxis: [
+        {
+          type: 'value', name: 'Keys', min: 0,
+          nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
+          splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
+          axisLabel: {
+            color: COLORS.textMuted, fontSize: 10,
+            formatter: function (v) { return fmtCompact(v); },
+          },
+        },
+        {
+          type: 'value', name: 'Size', min: 0,
+          nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
+          splitLine: { show: false },
+          axisLabel: {
+            color: COLORS.textMuted, fontSize: 10,
+            formatter: function (v) { return fmtBytes(v); },
+          },
+        },
+      ],
+      series: [
+        {
+          name: 'Active Keys', type: 'line', data: activeKeys, yAxisIndex: 0,
+          lineStyle: { color: COLORS.success, width: 2 },
+          itemStyle: { color: COLORS.success }, symbol: 'none',
+        },
+        {
+          name: 'All Keys', type: 'line', data: allKeys, yAxisIndex: 0,
+          lineStyle: { color: COLORS.primary, width: 2 },
+          itemStyle: { color: COLORS.primary }, symbol: 'none',
+        },
+        {
+          name: 'DB Size', type: 'line', data: dbSize, yAxisIndex: 1,
+          lineStyle: { color: COLORS.warning, width: 2 },
+          itemStyle: { color: COLORS.warning }, symbol: 'none',
+          areaStyle: { color: COLORS.warning, opacity: 0.06 },
+        },
+      ],
+    });
   }
 
   function updateWatch(data) {
@@ -2370,6 +2485,7 @@
         renderPGSlowQueries(data.pg_slow_queries);
         renderPGBGWriter(data.pg_bgwriter_wal);
         renderPGReplication(data.pg_replication);
+        updateStorageTotalEvents(data.pg_sizes);
       })
       .catch(function (err) {
         console.warn('Failed to fetch pg health:', err);
