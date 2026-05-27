@@ -222,6 +222,8 @@ type PoolStatEntry struct {
 	TotalConns      int32         `json:"total_conns"`
 	AcquiredConns   int32         `json:"acquired_conns"`
 	IdleConns       int32         `json:"idle_conns"`
+	MaxConns        int32         `json:"max_conns"`
+	MinConns        int32         `json:"min_conns"`
 	AcquireCount    int64         `json:"acquire_count"`
 	AcquireDuration time.Duration `json:"acquire_duration_ns"`
 }
@@ -231,6 +233,7 @@ func poolStatToEntry(s *pgxpool.Stat) PoolStatEntry {
 		TotalConns:      s.TotalConns(),
 		AcquiredConns:   s.AcquiredConns(),
 		IdleConns:       s.IdleConns(),
+		MaxConns:        s.MaxConns(),
 		AcquireCount:    s.AcquireCount(),
 		AcquireDuration: s.AcquireDuration(),
 	}
@@ -248,20 +251,25 @@ func (c *AdminCollector) collectPoolStats() {
 	}
 
 	writeStats, readStats := pgBackend.PoolStats()
+	writeMin, readMin, livePollMin, leaseMin := pgBackend.PoolMinConns()
 
 	snap := PoolSnapshot{
 		Timestamp: time.Now(),
 		Write:     poolStatToEntry(writeStats),
 		Read:      poolStatToEntry(readStats),
 	}
+	snap.Write.MinConns = writeMin
+	snap.Read.MinConns = readMin
 
 	if lpStats := pgBackend.LivePollPoolStats(); lpStats != nil {
 		entry := poolStatToEntry(lpStats)
+		entry.MinConns = livePollMin
 		snap.LivePoll = &entry
 	}
 
 	if leaseStats := pgBackend.LeasePoolStats(); leaseStats != nil {
 		entry := poolStatToEntry(leaseStats)
+		entry.MinConns = leaseMin
 		snap.Lease = &entry
 	}
 

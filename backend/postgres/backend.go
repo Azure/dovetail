@@ -1100,6 +1100,20 @@ func (b *Backend) LeasePoolStats() *pgxpool.Stat {
 	return b.leasePool.Stat()
 }
 
+// PoolMinConns returns the configured minimum connections for each pool.
+// Pools that are not configured return 0.
+func (b *Backend) PoolMinConns() (write, read, livePoll, lease int32) {
+	write = b.pool.Config().MinConns
+	read = b.readPool.Config().MinConns
+	if b.livePollPool != nil {
+		livePoll = b.livePollPool.Config().MinConns
+	}
+	if b.leasePool != nil {
+		lease = b.leasePool.Config().MinConns
+	}
+	return
+}
+
 // GetRangeMultiplexer returns the range query multiplexer for efficient batched reads
 func (b *Backend) GetRangeMultiplexer() *RangeQueryMultiplexer {
 	return b.rangeMultiplexer

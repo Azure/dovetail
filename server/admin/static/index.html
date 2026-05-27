@@ -133,6 +133,32 @@
   <section class="section tab-panel hidden" id="tab-infrastructure">
     <div class="section-grid section-grid-1">
 
+      <!-- Connection Pools card (full-width, top) -->
+      <div class="card" id="pool-card">
+        <div class="card-header">
+          <span class="card-title">Connection Pools</span>
+        </div>
+        <div class="card-subtitle">PostgreSQL connection pools. Dashed lines show configured min/max bounds.</div>
+        <div class="pool-charts-grid">
+          <div class="pool-chart-cell">
+            <div class="pool-chart-label">Write Pool</div>
+            <div class="chart-container-small" id="pool-write-chart"></div>
+          </div>
+          <div class="pool-chart-cell">
+            <div class="pool-chart-label">Read Pool</div>
+            <div class="chart-container-small" id="pool-read-chart"></div>
+          </div>
+          <div class="pool-chart-cell">
+            <div class="pool-chart-label">LivePoll Pool</div>
+            <div class="chart-container-small" id="pool-livepoll-chart"></div>
+          </div>
+          <div class="pool-chart-cell">
+            <div class="pool-chart-label">Lease Pool</div>
+            <div class="chart-container-small" id="pool-lease-chart"></div>
+          </div>
+        </div>
+      </div>
+
       <!-- Write + Read Pipeline side-by-side -->
       <div class="section-grid section-grid-2">
 
@@ -235,23 +261,6 @@
           <div class="stat"><div class="stat-value warning" id="grpcconn-closes-sec">—</div><div class="stat-label" data-tip="Connections closed per second. Spikes indicate MaxConnectionAge rollovers or client disconnects.">Closes/sec</div></div>
         </div>
         <div class="chart-container" id="grpcconn-chart"></div>
-      </div>
-
-      <!-- Connection Pools card (full-width) -->
-      <div class="card" id="pool-card">
-        <div class="card-header">
-          <span class="card-title">Connection Pools</span>
-        </div>
-        <div class="card-subtitle">PostgreSQL connections. Busy ≈ Total signals pool exhaustion risk.</div>
-        <div class="stat-grid" id="pool-stats">
-           <div class="stat"><div class="stat-value primary" id="pool-write-total">—</div><div class="stat-label" data-tip="Total connections in the write pool (--write-pool-max-conns, default 30).">Write Total</div></div>
-          <div class="stat"><div class="stat-value warning" id="pool-write-acquired">—</div><div class="stat-label" data-tip="Write pool connections currently in use. Close to Total = pool exhaustion risk.">Write Busy</div></div>
-          <div class="stat"><div class="stat-value primary" id="pool-read-total">—</div><div class="stat-label" data-tip="Total connections in the read pool (--read-pool-max-conns, default 150).">Read Total</div></div>
-          <div class="stat"><div class="stat-value warning" id="pool-read-acquired">—</div><div class="stat-label" data-tip="Read pool connections currently in use.">Read Busy</div></div>
-          <div class="stat"><div class="stat-value primary" id="pool-livepoll-total">—</div><div class="stat-label" data-tip="Total connections in the live-poll pool (used for LISTEN/NOTIFY).">LivePoll Total</div></div>
-          <div class="stat"><div class="stat-value warning" id="pool-livepoll-acquired">—</div><div class="stat-label" data-tip="Live-poll pool connections currently in use.">LivePoll Busy</div></div>
-        </div>
-        <div class="chart-container" id="pool-chart"></div>
       </div>
 
     </div>

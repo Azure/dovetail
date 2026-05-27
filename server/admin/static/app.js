@@ -52,7 +52,10 @@
   // ---------------------------------------------------------------------------
 
   var cmdqChart = null;
-  var poolChart = null;
+  var poolWriteChart = null;
+  var poolReadChart = null;
+  var poolLivePollChart = null;
+  var poolLeaseChart = null;
   var keyspaceChart = null;
   var watchDeliveryChart = null;
   var readPipelineChart = null;
@@ -594,28 +597,26 @@
 
   function updatePool(data) {
     if (!data) return;
-    setText('pool-write-total', fmtNum(data.write.total_conns));
-    setText('pool-write-acquired', fmtNum(data.write.acquired_conns));
-    setText('pool-read-total', fmtNum(data.read.total_conns));
-    setText('pool-read-acquired', fmtNum(data.read.acquired_conns));
-    if (data.live_poll) {
-      setText('pool-livepoll-total', fmtNum(data.live_poll.total_conns));
-      setText('pool-livepoll-acquired', fmtNum(data.live_poll.acquired_conns));
-    }
 
     // Track pool history
     poolHistory.push({
       time: new Date(),
-      writeTotal: data.write.total_conns,
       writeBusy: data.write.acquired_conns,
-      readTotal: data.read.total_conns,
+      writeMax: data.write.max_conns,
+      writeMin: data.write.min_conns,
       readBusy: data.read.acquired_conns,
-      livePollTotal: data.live_poll ? data.live_poll.total_conns : 0,
+      readMax: data.read.max_conns,
+      readMin: data.read.min_conns,
       livePollBusy: data.live_poll ? data.live_poll.acquired_conns : 0,
+      livePollMax: data.live_poll ? data.live_poll.max_conns : 0,
+      livePollMin: data.live_poll ? data.live_poll.min_conns : 0,
+      leaseBusy: data.lease ? data.lease.acquired_conns : 0,
+      leaseMax: data.lease ? data.lease.max_conns : 0,
+      leaseMin: data.lease ? data.lease.min_conns : 0,
     });
     if (poolHistory.length > MAX_HISTORY_POINTS) poolHistory.shift();
 
-    renderPoolChart();
+    renderPoolCharts();
   }
 
   function updateGRPCConn(data) {
@@ -965,110 +966,82 @@
     });
   }
 
-  function renderPoolChart() {
+  function renderPoolCharts() {
     if (poolHistory.length < 2) return;
-    if (!poolChart) {
-      poolChart = initChart('pool-chart');
-      if (!poolChart) return;
-    }
 
     var times = [];
-    var writeBusy = [];
-    var readBusy = [];
-    var writeTotal = [];
-    var readTotal = [];
-    var livePollBusy = [];
-    var livePollTotal = [];
-
+    var writeBusy = [], readBusy = [], livePollBusy = [], leaseBusy = [];
     for (var i = 0; i < poolHistory.length; i++) {
       times.push(fmtTime(poolHistory[i].time));
       writeBusy.push(poolHistory[i].writeBusy);
       readBusy.push(poolHistory[i].readBusy);
-      writeTotal.push(poolHistory[i].writeTotal);
-      readTotal.push(poolHistory[i].readTotal);
       livePollBusy.push(poolHistory[i].livePollBusy);
-      livePollTotal.push(poolHistory[i].livePollTotal);
+      leaseBusy.push(poolHistory[i].leaseBusy);
     }
 
-    poolChart.setOption({
-      backgroundColor: CHART_DEFAULTS.backgroundColor,
-      textStyle: CHART_DEFAULTS.textStyle,
-      grid: CHART_DEFAULTS.grid,
-      tooltip: CHART_DEFAULTS.tooltip,
-      legend: {
-        show: true,
-        top: 0,
-        right: 0,
-        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
-        itemWidth: 12,
-        itemHeight: 8,
-      },
-      xAxis: {
-        type: 'category',
-        data: times,
-        axisLine: { lineStyle: { color: COLORS.border } },
-        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
-        axisTick: { show: false },
-      },
-      yAxis: {
-        type: 'value',
-        splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
-        axisLabel: { color: COLORS.textMuted, fontSize: 10 },
-      },
-      series: [
-        {
-          name: 'Write Busy',
-          type: 'line',
-          data: writeBusy,
-          lineStyle: { color: COLORS.warning, width: 2 },
-          itemStyle: { color: COLORS.warning },
-          symbol: 'none',
-          areaStyle: { color: COLORS.warning, opacity: 0.08 },
+    var last = poolHistory[poolHistory.length - 1];
+
+    function renderOnePool(chartRef, chartId, busyData, maxConns, minConns, color) {
+      if (!chartRef) {
+        chartRef = initChart(chartId);
+        if (!chartRef) return null;
+      }
+      var yMax = Math.max(maxConns || 1, Math.max.apply(null, busyData) + 1);
+      chartRef.setOption({
+        animation: false,
+        backgroundColor: CHART_DEFAULTS.backgroundColor,
+        textStyle: CHART_DEFAULTS.textStyle,
+        grid: { top: 10, right: 8, bottom: 24, left: 36 },
+        tooltip: { trigger: 'axis', backgroundColor: '#1e1e2e', borderColor: '#333', textStyle: { color: '#ccc', fontSize: 11 } },
+        xAxis: {
+          type: 'category',
+          data: times,
+          axisLine: { lineStyle: { color: COLORS.border } },
+          axisLabel: { color: COLORS.textMuted, fontSize: 9, interval: 'auto' },
+          axisTick: { show: false },
         },
-        {
-          name: 'Read Busy',
-          type: 'line',
-          data: readBusy,
-          lineStyle: { color: COLORS.primary, width: 2 },
-          itemStyle: { color: COLORS.primary },
-          symbol: 'none',
-          areaStyle: { color: COLORS.primary, opacity: 0.08 },
+        yAxis: {
+          type: 'value',
+          min: 0,
+          max: yMax,
+          splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
+          axisLabel: { color: COLORS.textMuted, fontSize: 9 },
         },
-        {
-          name: 'Write Total',
-          type: 'line',
-          data: writeTotal,
-          lineStyle: { color: COLORS.warning, width: 1, type: 'dashed' },
-          itemStyle: { color: COLORS.warning },
-          symbol: 'none',
-        },
-        {
-          name: 'Read Total',
-          type: 'line',
-          data: readTotal,
-          lineStyle: { color: COLORS.primary, width: 1, type: 'dashed' },
-          itemStyle: { color: COLORS.primary },
-          symbol: 'none',
-        },
-        {
-          name: 'LivePoll Busy',
-          type: 'line',
-          data: livePollBusy,
-          lineStyle: { color: COLORS.success, width: 2 },
-          itemStyle: { color: COLORS.success },
-          symbol: 'none',
-          areaStyle: { color: COLORS.success, opacity: 0.08 },
-        },
-        {
-          name: 'LivePoll Total',
-          type: 'line',
-          data: livePollTotal,
-          lineStyle: { color: COLORS.success, width: 1, type: 'dashed' },
-          itemStyle: { color: COLORS.success },
-          symbol: 'none',
-        },
-      ],
-    });
+        series: [
+          {
+            name: 'Busy',
+            type: 'line',
+            data: busyData,
+            lineStyle: { color: color, width: 2 },
+            itemStyle: { color: color },
+            symbol: 'none',
+            areaStyle: { color: color, opacity: 0.1 },
+          },
+          {
+            name: 'Max',
+            type: 'line',
+            data: busyData.map(function() { return maxConns; }),
+            lineStyle: { color: COLORS.danger, width: 1, type: 'dashed' },
+            itemStyle: { color: COLORS.danger },
+            symbol: 'none',
+          },
+          {
+            name: 'Min',
+            type: 'line',
+            data: busyData.map(function() { return minConns; }),
+            lineStyle: { color: COLORS.textMuted, width: 1, type: 'dashed' },
+            itemStyle: { color: COLORS.textMuted },
+            symbol: 'none',
+          },
+        ],
+      });
+      return chartRef;
+    }
+
+    poolWriteChart = renderOnePool(poolWriteChart, 'pool-write-chart', writeBusy, last.writeMax, last.writeMin, COLORS.warning);
+    poolReadChart = renderOnePool(poolReadChart, 'pool-read-chart', readBusy, last.readMax, last.readMin, COLORS.primary);
+    poolLivePollChart = renderOnePool(poolLivePollChart, 'pool-livepoll-chart', livePollBusy, last.livePollMax, last.livePollMin, COLORS.success);
+    poolLeaseChart = renderOnePool(poolLeaseChart, 'pool-lease-chart', leaseBusy, last.leaseMax, last.leaseMin, '#a78bfa');
   }
 
   function renderGRPCConnChart() {
@@ -2615,7 +2588,10 @@
   // at the correct size (they may have received data while display:none).
   function resizeAllCharts() {
     if (cmdqChart) cmdqChart.resize();
-    if (poolChart) poolChart.resize();
+    if (poolWriteChart) poolWriteChart.resize();
+    if (poolReadChart) poolReadChart.resize();
+    if (poolLivePollChart) poolLivePollChart.resize();
+    if (poolLeaseChart) poolLeaseChart.resize();
     if (storageChart) storageChart.resize();
     if (keyspaceChart) keyspaceChart.resize();
     if (watchDeliveryChart) watchDeliveryChart.resize();
@@ -2842,16 +2818,22 @@
         if (!d || !d.write || !d.read) continue;
         preloaded.push({
           time: ts,
-          writeTotal: d.write.total_conns,
           writeBusy: d.write.acquired_conns,
-          readTotal: d.read.total_conns,
+          writeMax: d.write.max_conns || 0,
+          writeMin: d.write.min_conns || 0,
           readBusy: d.read.acquired_conns,
-          livePollTotal: d.live_poll ? d.live_poll.total_conns : 0,
+          readMax: d.read.max_conns || 0,
+          readMin: d.read.min_conns || 0,
           livePollBusy: d.live_poll ? d.live_poll.acquired_conns : 0,
+          livePollMax: d.live_poll ? (d.live_poll.max_conns || 0) : 0,
+          livePollMin: d.live_poll ? (d.live_poll.min_conns || 0) : 0,
+          leaseBusy: d.lease ? d.lease.acquired_conns : 0,
+          leaseMax: d.lease ? (d.lease.max_conns || 0) : 0,
+          leaseMin: d.lease ? (d.lease.min_conns || 0) : 0,
         });
       }
       mergePreload(poolHistory, preloaded, MAX_HISTORY_POINTS);
-      renderPoolChart();
+      renderPoolCharts();
     }).catch(function (err) { console.warn('preload pool:', err); });
   }
 
