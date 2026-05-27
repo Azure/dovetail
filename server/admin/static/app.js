@@ -2255,7 +2255,7 @@
     pgCacheChart.setOption({
       grid: { left: 50, right: 20, top: 20, bottom: 30 },
       xAxis: { type: 'category', data: x, axisLabel: { fontSize: 10 } },
-      yAxis: { type: 'value', min: 90, max: 100, axisLabel: { formatter: '{value}%' } },
+      yAxis: { type: 'value', min: 0, max: 100, axisLabel: { formatter: '{value}%' } },
       tooltip: { trigger: 'axis' },
       series: [{
         type: 'line', data: y, smooth: true, showSymbol: false,
