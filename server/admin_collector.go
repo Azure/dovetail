@@ -213,7 +213,7 @@ type PoolSnapshot struct {
 	Timestamp time.Time      `json:"ts"`
 	Write     PoolStatEntry  `json:"write"`
 	Read      PoolStatEntry  `json:"read"`
-	LivePoll  *PoolStatEntry `json:"live_poll,omitempty"`
+	Watch  *PoolStatEntry `json:"watch,omitempty"`
 	Lease     *PoolStatEntry `json:"lease,omitempty"`
 }
 
@@ -251,7 +251,7 @@ func (c *AdminCollector) collectPoolStats() {
 	}
 
 	writeStats, readStats := pgBackend.PoolStats()
-	writeMin, readMin, livePollMin, leaseMin := pgBackend.PoolMinConns()
+	writeMin, readMin, watchMin, leaseMin := pgBackend.PoolMinConns()
 
 	snap := PoolSnapshot{
 		Timestamp: time.Now(),
@@ -261,10 +261,10 @@ func (c *AdminCollector) collectPoolStats() {
 	snap.Write.MinConns = writeMin
 	snap.Read.MinConns = readMin
 
-	if lpStats := pgBackend.LivePollPoolStats(); lpStats != nil {
-		entry := poolStatToEntry(lpStats)
-		entry.MinConns = livePollMin
-		snap.LivePoll = &entry
+	if watchStats := pgBackend.WatchPoolStats(); watchStats != nil {
+		entry := poolStatToEntry(watchStats)
+		entry.MinConns = watchMin
+		snap.Watch = &entry
 	}
 
 	if leaseStats := pgBackend.LeasePoolStats(); leaseStats != nil {

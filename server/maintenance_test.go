@@ -63,7 +63,7 @@ func (m *mockMaintenanceStorer) BeginLease(ctx context.Context) (*Transaction, e
 func (m *mockMaintenanceStorer) Snapshot(ctx context.Context) (*Snapshot, error) {
 	panic("not implemented")
 }
-func (m *mockMaintenanceStorer) LivePollSnapshot(ctx context.Context) (*Snapshot, error) {
+func (m *mockMaintenanceStorer) WatchSnapshot(ctx context.Context) (*Snapshot, error) {
 	panic("not implemented")
 }
 func (m *mockMaintenanceStorer) CompactEvents(ctx context.Context, rev int64) error {

@@ -90,7 +90,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&watchFlushInterval, "watch-flush-interval", "250ms", "")
 	cmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "")
 	cmd.Flags().IntVar(&maxReplayConcurrency, "max-replay-concurrency", 10, "")
-	cmd.Flags().IntVar(&maxLivePollConcurrency, "max-live-poll-concurrency", 10, "")
+	cmd.Flags().IntVar(&watchPoolMaxConns, "watch-pool-max-conns", 10, "")
 	cmd.Flags().IntVar(&watchIndexScanLimit, "watch-index-scan-limit", 0, "")
 
 	// Watch registry tuning (C4)
@@ -268,7 +268,7 @@ func resetFlags() {
 	watchFlushInterval = ""
 	maxWatchBatchSize = 0
 	maxReplayConcurrency = 0
-	maxLivePollConcurrency = 0
+	watchPoolMaxConns = 0
 	// Watch registry tuning (C4)
 	registryHeartbeatInterval = ""
 	registryCleanupInterval = ""

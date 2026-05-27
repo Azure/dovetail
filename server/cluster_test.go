@@ -33,7 +33,7 @@ func (m *mockStorer) BeginLease(_ context.Context) (*Transaction, error) {
 	return nil, nil
 }
 func (m *mockStorer) Snapshot(_ context.Context) (*Snapshot, error) { return nil, nil }
-func (m *mockStorer) LivePollSnapshot(_ context.Context) (*Snapshot, error) {
+func (m *mockStorer) WatchSnapshot(_ context.Context) (*Snapshot, error) {
 	return nil, nil
 }
 func (m *mockStorer) GetBackendSnapshot(_ context.Context) (backend.Snapshot, error) {

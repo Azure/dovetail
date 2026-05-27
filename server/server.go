@@ -132,7 +132,7 @@ type Options struct {
 	WatchFlushInterval           time.Duration // How often watch responses flush accumulated events (default 250ms)
 	WatcherReplayDeliveryTimeout time.Duration // Per-event delivery timeout during historical replay (default 30s)
 	MaxReplayConcurrency         int           // Max concurrent replay goroutines holding read-pool connections (default 10)
-	MaxLivePollConcurrency       int           // Max concurrent live-poll connections in dedicated pool (0 = auto-size from read pool)
+	WatchPoolMaxConns       int           // Max connections in dedicated watch pool (0 = auto-size from read pool)
 	WatchIndexScanLimit          int           // Max entries per watch index scan / historical replay page (default 5000)
 
 	// Watch registry tuning (C4)

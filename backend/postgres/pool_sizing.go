@@ -17,7 +17,7 @@ import "fmt"
 //
 // 2. Transient semaphore-gated consumers — goroutines that acquire a
 //    connection for the duration of a single operation, gated by a semaphore:
-//      - Live-poll snapshot readers (dedicated livePollPool)
+//      - Watch snapshot readers (dedicated watchPool)
 //      - Historical replay snapshot readers (replaySem)
 //
 // 3. Dynamic / ungated consumers — cleanup workers, compaction, ad-hoc Range
@@ -54,12 +54,12 @@ const (
 	// minKLBWorkers is the minimum KeyLookupBatcher workers when auto-sizing.
 	minKLBWorkers = 8
 
-	// livePollPoolRatio is the fraction of the total pool allocated to the
-	// live-poll semaphore when auto-sizing. Produces 37 at pool=150.
-	livePollPoolRatio = 0.25
+	// watchPoolRatio is the fraction of the total pool allocated to the
+	// watch semaphore when auto-sizing. Produces 37 at pool=150.
+	watchPoolRatio = 0.25
 
-	// minLivePollConcurrency is the minimum live-poll semaphore capacity.
-	minLivePollConcurrency = 4
+	// minWatchConcurrency is the minimum watch semaphore capacity.
+	minWatchConcurrency = 4
 
 	// replayPoolRatio is the fraction of the total pool allocated to the
 	// replay semaphore when auto-sizing. Produces 10 at pool=100.
@@ -76,7 +76,7 @@ type PoolBudgetOverrides struct {
 	RangeMuxWorkers     int
 	KeyLookupWorkers    int
 	EventFetchWorkers   int
-	LivePollConcurrency int
+	WatchConcurrency int
 	ReplayConcurrency   int
 }
 
@@ -90,12 +90,12 @@ type PoolBudget struct {
 	EventFetchWorkers int
 
 	// Transient semaphore-gated consumers
-	LivePollConcurrency int
+	WatchConcurrency int
 	ReplayConcurrency   int
 
-	// LivePollPoolSize is the number of connections carved into a dedicated
-	// pgx pool for live-poll snapshot reads. Equal to LivePollConcurrency.
-	LivePollPoolSize int
+	// WatchPoolSize is the number of connections carved into a dedicated
+	// pgx pool for watch snapshot reads. Equal to WatchConcurrency.
+	WatchPoolSize int
 
 	// Remaining connections for dynamic/ungated consumers
 	Headroom int
@@ -105,16 +105,16 @@ type PoolBudget struct {
 }
 
 // ReadPoolEffectiveSize returns the number of connections that remain in the
-// shared read pool after carving out the dedicated live-poll pool.
+// shared read pool after carving out the dedicated watch pool.
 func (b PoolBudget) ReadPoolEffectiveSize() int {
-	return b.PoolSize - b.LivePollPoolSize
+	return b.PoolSize - b.WatchPoolSize
 }
 
 // allocated returns the total number of connections allocated to permanent
-// workers, semaphore-gated consumers, and the live-poll pool (i.e. everything except headroom).
+// workers, semaphore-gated consumers, and the watch pool (i.e. everything except headroom).
 func (b PoolBudget) allocated() int {
 	return b.RangeMuxWorkers + b.KeyLookupWorkers + b.EventFetchWorkers +
-		b.LivePollPoolSize + b.ReplayConcurrency
+		b.WatchPoolSize + b.ReplayConcurrency
 }
 
 // ComputePoolBudget derives read pool connection allocations from the total
@@ -122,9 +122,9 @@ func (b PoolBudget) allocated() int {
 // the auto-computed values. Returns an error if the budget exceeds the pool
 // or headroom falls below MinReadPoolHeadroom.
 //
-// The live-poll budget is carved into a dedicated pgx pool so its connections
+// The watch budget is carved into a dedicated pgx pool so its connections
 // cannot starve permanent workers or replay queries. KLB and Replay are
-// sized against the effective read pool (PoolSize − LivePollPoolSize).
+// sized against the effective read pool (PoolSize − WatchPoolSize).
 func ComputePoolBudget(readMaxConns int, overrides PoolBudgetOverrides) (PoolBudget, error) {
 	budget := PoolBudget{PoolSize: readMaxConns}
 
@@ -144,23 +144,23 @@ func ComputePoolBudget(readMaxConns int, overrides PoolBudgetOverrides) (PoolBud
 		budget.EventFetchWorkers = defaultEFBBudget
 	}
 
-	// --- Live-poll pool (carved out first, before KLB/Replay sizing) ---
+	// --- Watch pool (carved out first, before KLB/Replay sizing) ---
 
-	// Live-poll concurrency: proportional to total pool
-	if overrides.LivePollConcurrency > 0 {
-		budget.LivePollConcurrency = overrides.LivePollConcurrency
+	// Watch concurrency: proportional to total pool
+	if overrides.WatchConcurrency > 0 {
+		budget.WatchConcurrency = overrides.WatchConcurrency
 	} else {
-		lp := int(float64(readMaxConns) * livePollPoolRatio)
-		if lp < minLivePollConcurrency {
-			lp = minLivePollConcurrency
+		lp := int(float64(readMaxConns) * watchPoolRatio)
+		if lp < minWatchConcurrency {
+			lp = minWatchConcurrency
 		}
-		budget.LivePollConcurrency = lp
+		budget.WatchConcurrency = lp
 	}
-	budget.LivePollPoolSize = budget.LivePollConcurrency
+	budget.WatchPoolSize = budget.WatchConcurrency
 
-	// Effective read pool: what remains after carving out the live-poll pool.
+	// Effective read pool: what remains after carving out the watch pool.
 	// KLB and Replay are sized against this to avoid over-subscribing.
-	effectivePool := readMaxConns - budget.LivePollPoolSize
+	effectivePool := readMaxConns - budget.WatchPoolSize
 
 	// --- Proportional workers (sized against effective pool) ---
 
@@ -193,11 +193,11 @@ func ComputePoolBudget(readMaxConns int, overrides PoolBudgetOverrides) (PoolBud
 	if budget.Headroom < MinReadPoolHeadroom {
 		return PoolBudget{}, fmt.Errorf(
 			"read pool budget exceeds capacity: pool=%d, allocated=%d, headroom=%d (min %d)\n"+
-				"  breakdown: range_mux=%d, klb=%d, efb=%d, live_poll_pool=%d, replay=%d\n"+
+				"  breakdown: range_mux=%d, klb=%d, efb=%d, watch_pool=%d, replay=%d\n"+
 				"  Increase --read-pool-max-conns or reduce worker/concurrency settings",
 			readMaxConns, budget.allocated(), budget.Headroom, MinReadPoolHeadroom,
 			budget.RangeMuxWorkers, budget.KeyLookupWorkers, budget.EventFetchWorkers,
-			budget.LivePollPoolSize, budget.ReplayConcurrency,
+			budget.WatchPoolSize, budget.ReplayConcurrency,
 		)
 	}
 

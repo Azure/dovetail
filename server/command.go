@@ -2059,13 +2059,13 @@ func (cq *CommandQueue) logPoolStats() {
 		"acquireDuration", fmt.Sprintf("%.2fms", float64(readStats.AcquireDuration().Nanoseconds())/1e6),
 	)
 
-	if lpStats := backend.LivePollPoolStats(); lpStats != nil {
-		logger.Info("LivePollPool",
-			"total", lpStats.TotalConns(),
-			"inUse", lpStats.AcquiredConns(),
-			"idle", lpStats.IdleConns(),
-			"acquireCount", lpStats.AcquireCount(),
-			"acquireDuration", fmt.Sprintf("%.2fms", float64(lpStats.AcquireDuration().Nanoseconds())/1e6),
+	if watchStats := backend.WatchPoolStats(); watchStats != nil {
+		logger.Info("WatchPool",
+			"total", watchStats.TotalConns(),
+			"inUse", watchStats.AcquiredConns(),
+			"idle", watchStats.IdleConns(),
+			"acquireCount", watchStats.AcquireCount(),
+			"acquireDuration", fmt.Sprintf("%.2fms", float64(watchStats.AcquireDuration().Nanoseconds())/1e6),
 		)
 	}
 

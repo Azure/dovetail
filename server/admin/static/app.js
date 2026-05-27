@@ -54,7 +54,7 @@
   var cmdqChart = null;
   var poolWriteChart = null;
   var poolReadChart = null;
-  var poolLivePollChart = null;
+  var poolWatchChart = null;
   var poolLeaseChart = null;
   var keyspaceChart = null;
   var watchDeliveryChart = null;
@@ -609,10 +609,10 @@
       readTotal: data.read.total_conns,
       readMax: data.read.max_conns,
       readMin: data.read.min_conns,
-      livePollBusy: data.live_poll ? data.live_poll.acquired_conns : 0,
-      livePollTotal: data.live_poll ? data.live_poll.total_conns : 0,
-      livePollMax: data.live_poll ? data.live_poll.max_conns : 0,
-      livePollMin: data.live_poll ? data.live_poll.min_conns : 0,
+      watchBusy: data.watch ? data.watch.acquired_conns : 0,
+      watchTotal: data.watch ? data.watch.total_conns : 0,
+      watchMax: data.watch ? data.watch.max_conns : 0,
+      watchMin: data.watch ? data.watch.min_conns : 0,
       leaseBusy: data.lease ? data.lease.acquired_conns : 0,
       leaseTotal: data.lease ? data.lease.total_conns : 0,
       leaseMax: data.lease ? data.lease.max_conns : 0,
@@ -974,16 +974,16 @@
     if (poolHistory.length < 2) return;
 
     var times = [];
-    var writeBusy = [], readBusy = [], livePollBusy = [], leaseBusy = [];
-    var writeTotal = [], readTotal = [], livePollTotal = [], leaseTotal = [];
+    var writeBusy = [], readBusy = [], watchBusy = [], leaseBusy = [];
+    var writeTotal = [], readTotal = [], watchTotal = [], leaseTotal = [];
     for (var i = 0; i < poolHistory.length; i++) {
       times.push(fmtTime(poolHistory[i].time));
       writeBusy.push(poolHistory[i].writeBusy);
       writeTotal.push(poolHistory[i].writeTotal || 0);
       readBusy.push(poolHistory[i].readBusy);
       readTotal.push(poolHistory[i].readTotal || 0);
-      livePollBusy.push(poolHistory[i].livePollBusy);
-      livePollTotal.push(poolHistory[i].livePollTotal || 0);
+      watchBusy.push(poolHistory[i].watchBusy);
+      watchTotal.push(poolHistory[i].watchTotal || 0);
       leaseBusy.push(poolHistory[i].leaseBusy);
       leaseTotal.push(poolHistory[i].leaseTotal || 0);
     }
@@ -1057,7 +1057,7 @@
 
     poolWriteChart = renderOnePool(poolWriteChart, 'pool-write-chart', writeBusy, writeTotal, last.writeMax, last.writeMin, COLORS.warning);
     poolReadChart = renderOnePool(poolReadChart, 'pool-read-chart', readBusy, readTotal, last.readMax, last.readMin, COLORS.primary);
-    poolLivePollChart = renderOnePool(poolLivePollChart, 'pool-livepoll-chart', livePollBusy, livePollTotal, last.livePollMax, last.livePollMin, COLORS.success);
+    poolWatchChart = renderOnePool(poolWatchChart, 'pool-watch-chart', watchBusy, watchTotal, last.watchMax, last.watchMin, COLORS.success);
     poolLeaseChart = renderOnePool(poolLeaseChart, 'pool-lease-chart', leaseBusy, leaseTotal, last.leaseMax, last.leaseMin, '#a78bfa');
   }
 
@@ -2607,7 +2607,7 @@
     if (cmdqChart) cmdqChart.resize();
     if (poolWriteChart) poolWriteChart.resize();
     if (poolReadChart) poolReadChart.resize();
-    if (poolLivePollChart) poolLivePollChart.resize();
+    if (poolWatchChart) poolWatchChart.resize();
     if (poolLeaseChart) poolLeaseChart.resize();
     if (storageChart) storageChart.resize();
     if (keyspaceChart) keyspaceChart.resize();
@@ -2843,10 +2843,10 @@
           readTotal: d.read.total_conns || 0,
           readMax: d.read.max_conns || 0,
           readMin: d.read.min_conns || 0,
-          livePollBusy: d.live_poll ? d.live_poll.acquired_conns : 0,
-          livePollTotal: d.live_poll ? (d.live_poll.total_conns || 0) : 0,
-          livePollMax: d.live_poll ? (d.live_poll.max_conns || 0) : 0,
-          livePollMin: d.live_poll ? (d.live_poll.min_conns || 0) : 0,
+          watchBusy: d.watch ? d.watch.acquired_conns : 0,
+          watchTotal: d.watch ? (d.watch.total_conns || 0) : 0,
+          watchMax: d.watch ? (d.watch.max_conns || 0) : 0,
+          watchMin: d.watch ? (d.watch.min_conns || 0) : 0,
           leaseBusy: d.lease ? d.lease.acquired_conns : 0,
           leaseTotal: d.lease ? (d.lease.total_conns || 0) : 0,
           leaseMax: d.lease ? (d.lease.max_conns || 0) : 0,

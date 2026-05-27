@@ -67,7 +67,7 @@ type Storer interface {
 	Begin(ctx context.Context) (*Transaction, error)
 	BeginLease(ctx context.Context) (*Transaction, error)
 	Snapshot(ctx context.Context) (*Snapshot, error)
-	LivePollSnapshot(ctx context.Context) (*Snapshot, error)
+	WatchSnapshot(ctx context.Context) (*Snapshot, error)
 	GetBackendSnapshot(ctx context.Context) (backend.Snapshot, error)
 
 	// Compaction
@@ -641,14 +641,14 @@ func (s *Store) StatelessSnapshot(ctx context.Context) (backend.StatelessSnapsho
 	return statelessBackend.GetStatelessSnapshot(ctx)
 }
 
-// LivePollSnapshot returns a snapshot from the dedicated live-poll pool.
-// This eliminates contention between live-poll consumers and other read operations.
-// Falls back to a regular snapshot if the backend doesn't support live-poll pools.
-func (s *Store) LivePollSnapshot(ctx context.Context) (*Snapshot, error) {
-	if lpBackend, ok := s.backend.(backend.LivePollSnapshotBackend); ok {
-		snapshot, err := lpBackend.GetLivePollSnapshot(ctx)
+// WatchSnapshot returns a snapshot from the dedicated watch pool.
+// This eliminates contention between watch consumers and other read operations.
+// Falls back to a regular snapshot if the backend doesn't support watch pools.
+func (s *Store) WatchSnapshot(ctx context.Context) (*Snapshot, error) {
+	if watchBackend, ok := s.backend.(backend.WatchSnapshotBackend); ok {
+		snapshot, err := watchBackend.GetWatchSnapshot(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("failed to get live-poll snapshot: %w", err)
+			return nil, fmt.Errorf("failed to get watch snapshot: %w", err)
 		}
 		return NewSnapshot(snapshot, s), nil
 	}

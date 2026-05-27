@@ -149,7 +149,7 @@ var (
 	watchFlushInterval           string
 	maxWatchBatchSize            int
 	maxReplayConcurrency         int
-	maxLivePollConcurrency       int
+	watchPoolMaxConns       int
 	watchIndexScanLimit          int
 	// Watch registry tuning (C4)
 	registryHeartbeatInterval string
@@ -335,7 +335,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "watch-flush-interval", envVar: "DOVETAIL_WATCH_FLUSH_INTERVAL"},
 	{flag: "max-watch-batch-size", envVar: "DOVETAIL_MAX_WATCH_BATCH_SIZE"},
 	{flag: "max-replay-concurrency", envVar: "DOVETAIL_MAX_REPLAY_CONCURRENCY"},
-	{flag: "max-live-poll-concurrency", envVar: "DOVETAIL_MAX_LIVE_POLL_CONCURRENCY"},
+	{flag: "watch-pool-max-conns", envVar: "DOVETAIL_WATCH_POOL_MAX_CONNS"},
 	{flag: "watch-index-scan-limit", envVar: "DOVETAIL_WATCH_INDEX_SCAN_LIMIT"},
 
 	// Watch registry tuning (C4)
@@ -670,7 +670,7 @@ func main() {
 	rootCmd.Flags().StringVar(&watchFlushInterval, "watch-flush-interval", "250ms", "How often watch responses flush accumulated events (default: 250ms)")
 	rootCmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "Maximum events per watch response message (default: 1000)")
 	rootCmd.Flags().IntVar(&maxReplayConcurrency, "max-replay-concurrency", 0, "Max concurrent replay goroutines holding read-pool connections (0 = auto-size from read pool)")
-	rootCmd.Flags().IntVar(&maxLivePollConcurrency, "max-live-poll-concurrency", 0, "Max concurrent live-poll connections in dedicated pool (0 = auto-size from read pool)")
+	rootCmd.Flags().IntVar(&watchPoolMaxConns, "watch-pool-max-conns", 0, "Max connections in dedicated watch pool (0 = auto-size from read pool)")
 	rootCmd.Flags().IntVar(&watchIndexScanLimit, "watch-index-scan-limit", 0, "Max entries per watch index scan and historical replay page (0 = default 5000)")
 
 	// Watch registry tuning flags (C4)
@@ -1032,7 +1032,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 			RangeMuxWorkers:     rangeMuxWorkers,
 			KeyLookupWorkers:    keyLookupWorkers,
 			EventFetchWorkers:   eventFetchWorkers,
-			LivePollConcurrency: maxLivePollConcurrency,
+			WatchConcurrency: watchPoolMaxConns,
 			ReplayConcurrency:   maxReplayConcurrency,
 		})
 		if budgetErr != nil {
@@ -1044,17 +1044,17 @@ func runServer(cmd *cobra.Command, args []string) error {
 		rangeMuxWorkers = poolBudget.RangeMuxWorkers
 		keyLookupWorkers = poolBudget.KeyLookupWorkers
 		eventFetchWorkers = poolBudget.EventFetchWorkers
-		maxLivePollConcurrency = poolBudget.LivePollConcurrency
+		watchPoolMaxConns = poolBudget.WatchConcurrency
 		maxReplayConcurrency = poolBudget.ReplayConcurrency
 
 		logger.Info("Read pool budget",
 			"pool_size", poolBudget.PoolSize,
 			"read_pool_effective", poolBudget.ReadPoolEffectiveSize(),
-			"live_poll_pool", poolBudget.LivePollPoolSize,
+			"watch_pool", poolBudget.WatchPoolSize,
 			"range_mux", poolBudget.RangeMuxWorkers,
 			"klb", poolBudget.KeyLookupWorkers,
 			"efb", poolBudget.EventFetchWorkers,
-			"live_poll", poolBudget.LivePollConcurrency,
+			"watch", poolBudget.WatchConcurrency,
 			"replay", poolBudget.ReplayConcurrency,
 			"headroom", poolBudget.Headroom,
 		)
@@ -1064,8 +1064,8 @@ func runServer(cmd *cobra.Command, args []string) error {
 			WriteMinConns:           writePoolMinConns,
 			ReadMaxConns:            int32(poolBudget.ReadPoolEffectiveSize()),
 			ReadMinConns:            readPoolMinConns,
-			LivePollMaxConns:        int32(poolBudget.LivePollPoolSize),
-			LivePollMinConns:        int32(poolBudget.LivePollPoolSize / 2),
+			WatchPoolMaxConns:        int32(poolBudget.WatchPoolSize),
+			WatchPoolMinConns:        int32(poolBudget.WatchPoolSize / 2),
 			LeasePoolMaxConns:       leasePoolMaxConns,
 			LeasePoolMinConns:       leasePoolMinConns,
 			SyncCommit:              syncCommit,
@@ -1102,8 +1102,8 @@ func runServer(cmd *cobra.Command, args []string) error {
 			"writePoolMinConns", poolCfg.WriteMinConns,
 			"readPoolMaxConns", poolCfg.ReadMaxConns,
 			"readPoolMinConns", poolCfg.ReadMinConns,
-			"livePollPoolMaxConns", poolCfg.LivePollMaxConns,
-			"livePollPoolMinConns", poolCfg.LivePollMinConns,
+			"watchPoolMaxConns", poolCfg.WatchPoolMaxConns,
+			"watchPoolMinConns", poolCfg.WatchPoolMinConns,
 			"leasePoolMaxConns", poolCfg.LeasePoolMaxConns,
 			"leasePoolMinConns", poolCfg.LeasePoolMinConns)
 
@@ -1168,7 +1168,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		WatcherHistoricalTimeout:     watcherHistTimeoutDuration,
 		WatcherReplayDeliveryTimeout: replayDeliveryTimeoutDuration,
 		MaxReplayConcurrency:         maxReplayConcurrency,
-		MaxLivePollConcurrency:       maxLivePollConcurrency,
+		WatchPoolMaxConns:       watchPoolMaxConns,
 		WatchIndexScanLimit:          watchIndexScanLimit,
 		WatchFlushInterval:           watchFlushDuration,
 		// Watch registry tuning (C4)
