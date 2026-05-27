@@ -2583,8 +2583,26 @@
       }
     }
 
-    // Resize charts after the panel is visible
-    setTimeout(resizeAllCharts, 0);
+    // Resize charts after the panel is visible. requestAnimationFrame
+    // (rather than setTimeout 0) waits for the browser to lay out the
+    // now-visible panel, so ECharts measures the real container size
+    // instead of the stale 0x0 from when the panel was display:none.
+    var afterLayout = function () {
+      resizeAllCharts();
+      // If switching to the RPC tab, re-fetch history so charts repaint
+      // at the now-correct size. ECharts charts initialized while their
+      // container was display:none retain a 0x0 canvas backing store
+      // that resize() alone doesn't always recover from; a fresh
+      // setOption call after resize forces a clean redraw.
+      if (tabId === 'rpc') {
+        fetchRPCHistory();
+      }
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(afterLayout);
+    } else {
+      setTimeout(afterLayout, 0);
+    }
   }
 
   // tabIdFromHash extracts the tab id from location.hash (e.g. "#watch" -> "watch").
