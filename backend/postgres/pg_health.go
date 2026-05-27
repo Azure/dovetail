@@ -173,12 +173,25 @@ type PGSlowQuery struct {
 	SharedHitPct    float64 `json:"shared_hit_pct"`
 }
 
+// PGTempSpiller is one row from pg_stat_statements ordered by temp_blks_written.
+type PGTempSpiller struct {
+	QueryID          int64  `json:"query_id"`
+	QueryText        string `json:"query_text"`
+	Calls            int64  `json:"calls"`
+	TempBytesWritten int64  `json:"temp_bytes_written"`
+	TempBytesPerCall int64  `json:"temp_bytes_per_call"`
+}
+
 // PGSlowQueries is the 30s snapshot of slow query data.
 type PGSlowQueries struct {
-	Available   bool          `json:"available"`
-	FeatureHint string        `json:"feature_hint,omitempty"`
-	Queries     []PGSlowQuery `json:"queries"`
-	TopCalls    []PGSlowQuery `json:"top_calls"`
+	Available            bool            `json:"available"`
+	FeatureHint          string          `json:"feature_hint,omitempty"`
+	Queries              []PGSlowQuery   `json:"queries"`
+	TopCalls             []PGSlowQuery   `json:"top_calls"`
+	TempSpillers         []PGTempSpiller `json:"temp_spillers"`
+	WorkMemBytes         int64           `json:"work_mem_bytes"`
+	SharedBuffersBytes   int64           `json:"shared_buffers_bytes"`
+	SuggestedWorkMemBytes int64          `json:"suggested_work_mem_bytes"`
 }
 
 // PGBGWriterWAL is the 30s snapshot of bgwriter/checkpointer/WAL counters.
@@ -838,17 +851,35 @@ func heuristicIndexBloat(ctx context.Context, pool *pgxpool.Pool, indexName stri
 }
 
 func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSlowQueries {
-	if !feats.HasPgStatStatements {
-		return PGSlowQueries{
-			Available:   false,
-			FeatureHint: "pg_stat_statements extension is not installed; add it to shared_preload_libraries and run CREATE EXTENSION pg_stat_statements",
-		}
-	}
-
 	ctx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
 	defer cancel()
 
-	out := PGSlowQueries{Available: true}
+	out := PGSlowQueries{}
+
+	// Always collect work_mem and shared_buffers — independent of pg_stat_statements.
+	var workMemSetting string
+	if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT current_setting('work_mem')").Scan(&workMemSetting); err == nil {
+		out.WorkMemBytes = parsePGMemSetting(workMemSetting)
+	}
+
+	var sharedBufPages int64
+	var blockSize int64
+	if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT setting::bigint FROM pg_settings WHERE name = 'shared_buffers'").Scan(&sharedBufPages); err == nil {
+		if err2 := b.readPool.QueryRow(ctx, pgHealthQueryTag+
+			"SELECT setting::bigint FROM pg_settings WHERE name = 'block_size'").Scan(&blockSize); err2 == nil {
+			out.SharedBuffersBytes = sharedBufPages * blockSize
+		}
+	}
+
+	if !feats.HasPgStatStatements {
+		out.Available = false
+		out.FeatureHint = "pg_stat_statements extension is not installed; add it to shared_preload_libraries and run CREATE EXTENSION pg_stat_statements"
+		return out
+	}
+
+	out.Available = true
 
 	// Check if pg_stat_statements is actually tracking (library loaded).
 	// The extension may exist but produce no data if not in shared_preload_libraries.
@@ -951,6 +982,51 @@ func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSl
 			q.QueryText = truncate(q.QueryText, pgHealthQueryTextMaxLen)
 			out.TopCalls = append(out.TopCalls, q)
 		}
+	}
+
+	// Top 5 temp-spilling queries.
+	trows, terr := b.readPool.Query(ctx, pgHealthQueryTag+`
+		SELECT
+			queryid,
+			COALESCE(query, ''),
+			COALESCE(calls, 0),
+			temp_blks_written * 8192,
+			CASE WHEN calls > 0 THEN (temp_blks_written * 8192) / calls ELSE 0 END
+		FROM pg_stat_statements
+		WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+		  AND temp_blks_written > 0
+		  AND query NOT LIKE '%dovetail:pg_health%'
+		ORDER BY temp_blks_written DESC
+		LIMIT 5`)
+	if terr == nil {
+		defer trows.Close()
+		var maxPerCall int64
+		for trows.Next() {
+			var t PGTempSpiller
+			if err := trows.Scan(&t.QueryID, &t.QueryText, &t.Calls,
+				&t.TempBytesWritten, &t.TempBytesPerCall); err != nil {
+				continue
+			}
+			if strings.Contains(t.QueryText, "dovetail:pg_health") {
+				continue
+			}
+			t.QueryText = truncate(t.QueryText, pgHealthQueryTextMaxLen)
+			if t.TempBytesPerCall > maxPerCall {
+				maxPerCall = t.TempBytesPerCall
+			}
+			out.TempSpillers = append(out.TempSpillers, t)
+		}
+		// Suggest work_mem: round max per-call spill up to next power-of-2 MB, capped at 256 MB.
+		if maxPerCall > 0 {
+			suggested := nextPow2MB(maxPerCall)
+			if suggested > 256*1024*1024 {
+				suggested = 256 * 1024 * 1024
+			}
+			out.SuggestedWorkMemBytes = suggested
+		}
+	}
+	if out.SuggestedWorkMemBytes == 0 {
+		out.SuggestedWorkMemBytes = out.WorkMemBytes
 	}
 
 	return out
@@ -1236,6 +1312,60 @@ func truncate(s string, n int) string {
 		return "…"
 	}
 	return s[:n-1] + "…"
+}
+
+// parsePGMemSetting parses a PostgreSQL memory setting string like "4MB", "512kB", "1GB"
+// into bytes. Falls back to 0 on unrecognized format.
+func parsePGMemSetting(s string) int64 {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	var numStr string
+	var unit string
+	for i, c := range s {
+		if (c >= '0' && c <= '9') || c == '.' {
+			continue
+		}
+		numStr = s[:i]
+		unit = strings.ToLower(strings.TrimSpace(s[i:]))
+		break
+	}
+	if numStr == "" {
+		numStr = s
+	}
+	val := 0.0
+	if _, err := fmt.Sscanf(numStr, "%f", &val); err != nil {
+		return 0
+	}
+	switch unit {
+	case "kb":
+		return int64(val * 1024)
+	case "mb":
+		return int64(val * 1024 * 1024)
+	case "gb":
+		return int64(val * 1024 * 1024 * 1024)
+	case "tb":
+		return int64(val * 1024 * 1024 * 1024 * 1024)
+	case "b", "bytes", "":
+		return int64(val)
+	default:
+		return int64(val)
+	}
+}
+
+// nextPow2MB rounds up bytes to the next power-of-2 in megabytes.
+func nextPow2MB(bytes int64) int64 {
+	mb := (bytes + 1024*1024 - 1) / (1024 * 1024) // ceil to MB
+	if mb <= 0 {
+		mb = 1
+	}
+	// Round up to next power of 2.
+	p := int64(1)
+	for p < mb {
+		p *= 2
+	}
+	return p * 1024 * 1024
 }
 
 // CollectTableBloat measures heap + TOAST bloat for the given tables. When

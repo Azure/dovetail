@@ -2411,6 +2411,35 @@
     }
   }
 
+  function renderPGMemoryTuning(slowQ) {
+    var q = unwrap(slowQ);
+    if (!q) return;
+    setText('pg-mem-workmem', q.work_mem_bytes ? fmtBytes(q.work_mem_bytes) : '—');
+    setText('pg-mem-shared', q.shared_buffers_bytes ? fmtBytes(q.shared_buffers_bytes) : '—');
+    setText('pg-mem-suggested', q.suggested_work_mem_bytes ? fmtBytes(q.suggested_work_mem_bytes) : '—');
+    var table = document.getElementById('pg-tempspill-table');
+    var tbody = table ? table.querySelector('tbody') : null;
+    if (!tbody) return;
+    var spillers = q.temp_spillers || [];
+    if (spillers.length > 0) {
+      table.classList.remove('hidden');
+      var rows = '';
+      for (var i = 0; i < spillers.length; i++) {
+        var s = spillers[i];
+        rows += '<tr>' +
+          '<td class="query-cell"><code>' + escapeHTML(s.query_text || '') + '</code></td>' +
+          '<td>' + fmtCompact(s.calls || 0) + '</td>' +
+          '<td>' + fmtBytes(s.temp_bytes_written || 0) + '</td>' +
+          '<td>' + fmtBytes(s.temp_bytes_per_call || 0) + '</td>' +
+          '</tr>';
+      }
+      tbody.innerHTML = rows;
+    } else {
+      table.classList.add('hidden');
+      tbody.innerHTML = '';
+    }
+  }
+
   function renderPGBGWriter(bgw) {
     var b = unwrap(bgw);
     if (!b) return;
@@ -2573,6 +2602,7 @@
         renderPGVacuum(data.pg_vacuum);
         renderPGBloat(data.pg_bloat, data.pg_features);
         renderPGSlowQueries(data.pg_slow_queries);
+        renderPGMemoryTuning(data.pg_slow_queries);
         renderPGBGWriter(data.pg_bgwriter_wal);
         renderPGReplication(data.pg_replication);
       })

@@ -94,3 +94,38 @@ func TestPGIOTypesAreJSONSerializable(t *testing.T) {
 		},
 	}
 }
+
+func TestParsePGMemSetting(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		input string
+		want  int64
+	}{
+		{"4MB", 4 * 1024 * 1024},
+		{"512kB", 512 * 1024},
+		{"1GB", 1024 * 1024 * 1024},
+		{"8192", 8192},
+		{"", 0},
+		{"64kB", 64 * 1024},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, parsePGMemSetting(tt.input), "input: %q", tt.input)
+	}
+}
+
+func TestNextPow2MB(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		input int64
+		want  int64
+	}{
+		{500 * 1024, 1 * 1024 * 1024},
+		{1*1024*1024 + 1, 2 * 1024 * 1024},
+		{5 * 1024 * 1024, 8 * 1024 * 1024},
+		{16 * 1024 * 1024, 16 * 1024 * 1024},
+		{100 * 1024 * 1024, 128 * 1024 * 1024},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, nextPow2MB(tt.input), "input: %d", tt.input)
+	}
+}
