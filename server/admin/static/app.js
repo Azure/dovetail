@@ -172,6 +172,41 @@
     setText('rev-compact-phase', phaseNames[data.compaction_phase] || 'Unknown');
     setText('rev-compact-deleted', fmtCompact(data.compaction_deleted || 0));
 
+    // Compaction health badge
+    var pending = data.compaction_pending || 0;
+    var pendingRows = data.compaction_pending_rows || 0;
+    var phase = data.compaction_phase || 0;
+    var badge = document.getElementById('compact-badge');
+    if (badge) {
+      if (pending === 0 && pendingRows === 0) {
+        badge.textContent = 'Caught Up';
+        badge.className = 'card-badge badge-ok';
+      } else if (pending === 0 && pendingRows > 0) {
+        badge.textContent = 'Pinned';
+        badge.className = 'card-badge badge-warn';
+      } else if (phase !== 0) {
+        badge.textContent = 'Active';
+        badge.className = 'card-badge badge-ok';
+      } else {
+        badge.textContent = 'Stalled';
+        badge.className = 'card-badge badge-danger';
+      }
+    }
+    // Compaction summary
+    var summary = document.getElementById('compact-summary');
+    if (summary) {
+      if (pending === 0 && pendingRows === 0) {
+        summary.textContent = 'Fully caught up. No revisions or rows pending deletion.';
+      } else if (pending === 0 && pendingRows > 0) {
+        summary.textContent = 'Revisions fully scanned. ' + fmtCompact(pendingRows) +
+          ' rows remain pinned by active key references and will be released as keys are updated or deleted.';
+      } else {
+        summary.textContent = fmtCompact(pending) + ' revisions behind · Phase: ' +
+          (phaseNames[phase] || 'Unknown') + ' · ' +
+          fmtCompact(data.compaction_deleted || 0) + ' rows deleted since startup';
+      }
+    }
+
     // Storage — accumulate history for time-series chart
     var prevTotal = storageHistory.length > 0 ? storageHistory[storageHistory.length - 1].totalEvents : 0;
     storageHistory.push({
@@ -184,13 +219,13 @@
     renderStorageChart();
 
     // Leader badge
-    var badge = document.getElementById('rev-leader-badge');
-    if (badge) {
+    var leaderBadge = document.getElementById('rev-leader-badge');
+    if (leaderBadge) {
       if (data.is_leader) {
-        badge.style.display = '';
-        badge.textContent = data.instance_id ? 'Leader · ' + data.instance_id : 'Leader';
+        leaderBadge.style.display = '';
+        leaderBadge.textContent = data.instance_id ? 'Leader · ' + data.instance_id : 'Leader';
       } else {
-        badge.style.display = 'none';
+        leaderBadge.style.display = 'none';
       }
     }
   }
@@ -220,14 +255,19 @@
       grid: { top: 14, right: 50, bottom: 36, left: 8, containLabel: true },
       tooltip: {
         trigger: 'axis',
-        axisPointer: { type: 'line', axis: 'x' },
+        axisPointer: { type: 'line', axis: 'x', snap: true },
+        confine: true,
         backgroundColor: COLORS.surface,
         borderColor: COLORS.border,
         textStyle: { color: COLORS.text, fontSize: 12 },
         formatter: function (params) {
+          if (!params || !params.length) return '';
           var d = new Date(params[0].value[0]);
           var html = '<b>' + fmtTime(d) + '</b>';
+          var seen = {};
           for (var i = 0; i < params.length; i++) {
+            if (seen[params[i].seriesName]) continue;
+            seen[params[i].seriesName] = true;
             var v = params[i].value[1];
             var formatted = params[i].seriesName === 'DB Size' ? fmtBytes(v) : fmtCompact(v);
             html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + formatted;
@@ -2059,9 +2099,13 @@
       dtDisk += (data.cache.data_size || 0) + (data.cache.adminstore_disk_size || 0);
     }
     setText('hero-dt-disk', dtDisk > 0 ? fmtBytes(dtDisk) : '—');
-    // Total keys
+    // Active keys
     if (data.revision && data.revision.active_keys != null) {
       setText('hero-keys', fmtCompact(data.revision.active_keys));
+    }
+    // Total revisions (kv_events row count)
+    if (data.revision && data.revision.total_revisions != null) {
+      setText('hero-revisions', fmtCompact(data.revision.total_revisions));
     }
     // Watchers
     if (data.watch && data.watch.active_streams != null) {
@@ -2982,7 +3026,52 @@
       preloadReadPipelineHistory(),
       preloadProcessHistory(),
       preloadPGCacheHistory(),
-    ]);
+    ]).then(function () {
+      seedHeroStats();
+    });
+  }
+
+  // Seed hero stats from the last preloaded history entries so they render
+  // immediately without waiting for the first live poll round-trip.
+  function seedHeroStats() {
+    // PG disk + keys from revision history
+    if (storageHistory.length > 0) {
+      var last = storageHistory[storageHistory.length - 1];
+      if (last.dataSize) setText('hero-pg-disk', fmtBytes(last.dataSize));
+      if (last.activeKeys) setText('hero-keys', fmtCompact(last.activeKeys));
+    }
+    // Dovetail disk from cache history (latest fetchMetrics will overwrite)
+    // — not preloaded, skip
+
+    // Watchers from watch history
+    if (watchDeliveryHistory.length > 0) {
+      var lastW = watchDeliveryHistory[watchDeliveryHistory.length - 1];
+      if (lastW.activeWatchers != null) setText('hero-watchers', String(lastW.activeWatchers));
+    }
+
+    // RPS: use last two RPC history entries if available
+    fetchHistory('rpc').then(function (entries) {
+      if (entries.length < 2) return;
+      var prev = entries[entries.length - 2];
+      var curr = entries[entries.length - 1];
+      var prevCount = 0, currCount = 0;
+      if (prev.data && prev.data.methods) {
+        for (var i = 0; i < prev.data.methods.length; i++) prevCount += (prev.data.methods[i].count || 0);
+      }
+      if (curr.data && curr.data.methods) {
+        for (var i = 0; i < curr.data.methods.length; i++) currCount += (curr.data.methods[i].count || 0);
+      }
+      var elapsed = (new Date(curr.ts) - new Date(prev.ts)) / 1000;
+      if (elapsed > 0 && currCount >= prevCount) {
+        var rps = (currCount - prevCount) / elapsed;
+        setText('hero-rps', rps < 10 ? rps.toFixed(1) : Math.round(rps).toLocaleString());
+      }
+      // Seed prevTotalRPCCount so next live poll can compute delta immediately
+      if (currCount > 0) {
+        prevTotalRPCCount = currCount;
+        prevRPCTimestamp = new Date(curr.ts).getTime();
+      }
+    }).catch(function () {});
   }
 
   // ---------------------------------------------------------------------------

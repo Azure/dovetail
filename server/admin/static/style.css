@@ -195,6 +195,9 @@ html, body {
   background: var(--bg-elevated);
   color: var(--text-muted);
 }
+.badge-ok { background: #d4edda; color: #155724; }
+.badge-warn { background: #fff3cd; color: #856404; }
+.badge-danger { background: #f8d7da; color: #721c24; }
 
 /* Card subtitle / description */
 .card-subtitle {
@@ -698,4 +701,52 @@ html, body {
   margin-top: 4px;
   text-transform: uppercase;
   letter-spacing: 0.5px;
+}
+
+/* CSS Tooltips — instant on hover, no JS needed */
+[data-tip] {
+  position: relative;
+  cursor: help;
+}
+[data-tip]::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 0.75rem;
+  font-family: var(--font-sans);
+  font-weight: 400;
+  line-height: 1.4;
+  white-space: normal;
+  width: max-content;
+  max-width: 280px;
+  z-index: 9999;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+  text-transform: none;
+  letter-spacing: normal;
+}
+[data-tip]:hover::after {
+  opacity: 1;
+}
+/* For elements near the left edge, shift tooltip right */
+.stat:first-child [data-tip]::after,
+td:first-child[data-tip]::after {
+  left: 0;
+  transform: translateX(0);
+}
+/* For elements near right edge */
+.stat:last-child [data-tip]::after,
+td:last-child[data-tip]::after {
+  left: auto;
+  right: 0;
+  transform: translateX(0);
 }

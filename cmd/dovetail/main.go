@@ -687,7 +687,7 @@ func main() {
 	rootCmd.Flags().StringVar(&stuckWatermarkTimeout, "stuck-watermark-timeout", "5s", "How long the watermark must be stuck before recovery (default: 5s)")
 
 	// Compaction tuning flags (C6)
-	rootCmd.Flags().StringVar(&compactionInterval, "compaction-interval", "3s", "How often the background compaction worker runs (default: 3s)")
+	rootCmd.Flags().StringVar(&compactionInterval, "compaction-interval", "1s", "How often the background compaction worker runs (default: 1s)")
 	rootCmd.Flags().Int64Var(&compactionGap, "compaction-gap", 100000, "Revisions behind current at which compacted revision is auto-advanced (default: 100000)")
 	// Postgres notification mode
 	rootCmd.Flags().StringVar(&notifyMode, "notify-mode", "auto", "How cross-instance wake-up signals are propagated: 'auto' (probe at startup), 'notify' (force LISTEN/NOTIFY), or 'poll' (force polling for backends like CockroachDB/YugabyteDB).")
@@ -780,7 +780,7 @@ func main() {
 
 	// Compaction tuning flags (C15)
 	rootCmd.Flags().Int64Var(&revisionBlockSize, "revision-block-size", 10000, "Number of revisions allocated per sequence block (default: 10000, minimum: 100)")
-	rootCmd.Flags().IntVar(&compactionBatchSize, "compaction-batch-size", 1000, "Rows deleted per batch during background compaction (default: 1000, minimum: 100)")
+	rootCmd.Flags().IntVar(&compactionBatchSize, "compaction-batch-size", 10000, "Rows deleted per batch during background compaction (default: 10000, minimum: 100)")
 
 	if err := rootCmd.Execute(); err != nil {
 		logger.Error("command execution failed", "error", err)

@@ -29,11 +29,12 @@
    <!-- Overview -->
   <section class="section tab-panel" id="tab-overview">
     <div class="hero-stats">
-      <div class="hero-stat"><div class="hero-value" id="hero-pg-disk">—</div><div class="hero-label">Postgres Disk</div></div>
-      <div class="hero-stat"><div class="hero-value" id="hero-dt-disk">—</div><div class="hero-label">Dovetail Disk</div></div>
-      <div class="hero-stat"><div class="hero-value" id="hero-keys">—</div><div class="hero-label">Total Keys</div></div>
-      <div class="hero-stat"><div class="hero-value" id="hero-watchers">—</div><div class="hero-label">Watchers</div></div>
-      <div class="hero-stat"><div class="hero-value" id="hero-rps">—</div><div class="hero-label">Requests/sec</div></div>
+      <div class="hero-stat"><div class="hero-value" id="hero-pg-disk">—</div><div class="hero-label" data-tip="Total on-disk size of the PostgreSQL database (all tables, indexes, WAL, and TOAST).">Postgres Disk</div></div>
+      <div class="hero-stat"><div class="hero-value" id="hero-dt-disk">—</div><div class="hero-label" data-tip="Disk used by dovetail's local cache and metrics storage.">Dovetail Disk</div></div>
+      <div class="hero-stat"><div class="hero-value" id="hero-keys">—</div><div class="hero-label" data-tip="Live keys in the database (excludes tombstones/deleted keys).">Active Keys</div></div>
+      <div class="hero-stat"><div class="hero-value" id="hero-revisions">—</div><div class="hero-label" data-tip="Total event rows in kv_events (all revisions, including historical).">Total Revisions</div></div>
+      <div class="hero-stat"><div class="hero-value" id="hero-watchers">—</div><div class="hero-label" data-tip="Active etcd watch subscriptions. Each watcher receives a stream of key change events.">Watchers</div></div>
+      <div class="hero-stat"><div class="hero-value" id="hero-rps">—</div><div class="hero-label" data-tip="Total gRPC requests per second across all methods (Put, Range, Txn, etc.).">Requests/sec</div></div>
     </div>
     <div class="section-grid section-grid-1">
 
@@ -52,80 +53,10 @@
         </div>
         <div class="stat-group-label">GC</div>
         <div class="stat-grid">
-          <div class="stat"><div class="stat-value" id="proc-num-gc">—</div><div class="stat-label">GC Runs</div></div>
-          <div class="stat"><div class="stat-value warning" id="proc-gc-pause">—</div><div class="stat-label">Last Pause</div></div>
-          <div class="stat"><div class="stat-value" id="proc-gc-cpu-frac">—</div><div class="stat-label">GC CPU %</div></div>
+           <div class="stat"><div class="stat-value" id="proc-num-gc">—</div><div class="stat-label" data-tip="Total number of Go garbage collection cycles since process start.">GC Runs</div></div>
+           <div class="stat"><div class="stat-value warning" id="proc-gc-pause">—</div><div class="stat-label" data-tip="Duration of the most recent GC stop-the-world pause. Healthy: < 1ms. Concerning: > 5ms.">Last Pause</div></div>
+           <div class="stat"><div class="stat-value" id="proc-gc-cpu-frac">—</div><div class="stat-label" data-tip="Fraction of CPU time spent in GC. Healthy: < 5%. High values indicate memory allocation pressure.">GC CPU %</div></div>
         </div>
-      </div>
-
-      <!-- Revision card -->
-      <div class="card" id="revision-card">
-        <div class="card-header">
-          <span class="card-title">Revision</span>
-          <span class="card-badge leader-badge" id="rev-leader-badge" style="display:none">Leader</span>
-        </div>
-        <div class="card-subtitle">Current write position in the event log. Sequencer watermark, allocation headroom, and storage summary.</div>
-        <table class="rev-table">
-          <thead>
-            <tr><th class="rev-section" colspan="6">Position</th></tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td class="rev-label">Current</td>
-              <td class="rev-value primary" id="rev-current">—</td>
-              <td class="rev-label">Compacted</td>
-              <td class="rev-value" id="rev-compacted">—</td>
-              <td class="rev-label">Committed</td>
-              <td class="rev-value" id="rev-committed">—</td>
-            </tr>
-          </tbody>
-          <thead>
-            <tr><th class="rev-section" colspan="6">Sequencer</th></tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td class="rev-label">Visible</td>
-              <td class="rev-value" id="rev-visible">—</td>
-              <td class="rev-label">Next</td>
-              <td class="rev-value" id="rev-next">—</td>
-              <td class="rev-label">Headroom</td>
-              <td class="rev-value success" id="rev-headroom">—</td>
-            </tr>
-            <tr>
-              <td class="rev-label">In-Flight</td>
-              <td class="rev-value warning" id="rev-inflight">—</td>
-              <td class="rev-label">Pending Heap</td>
-              <td class="rev-value" id="rev-pending-heap">—</td>
-              <td class="rev-label">Gap</td>
-              <td class="rev-value" id="rev-gap">—</td>
-            </tr>
-          </tbody>
-          <thead>
-            <tr><th class="rev-section" colspan="6">Compaction</th></tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td class="rev-label">Last Cleaned</td>
-              <td class="rev-value" id="rev-last-cleaned">—</td>
-              <td class="rev-label">Pending Revs</td>
-              <td class="rev-value" id="rev-compact-pending">—</td>
-              <td class="rev-label">Pending Rows</td>
-              <td class="rev-value" id="rev-compact-pending-rows">—</td>
-            </tr>
-            <tr>
-              <td class="rev-label">Watcher Cap</td>
-              <td class="rev-value" id="rev-watcher-cap">—</td>
-              <td class="rev-label">Phase</td>
-              <td class="rev-value" id="rev-compact-phase">—</td>
-              <td class="rev-label">Deleted</td>
-              <td class="rev-value" id="rev-compact-deleted">—</td>
-            </tr>
-          </tbody>
-          <thead>
-            <tr><th class="rev-section" colspan="6">Storage</th></tr>
-          </thead>
-        </table>
-        <div class="chart-container" id="storage-chart"></div>
       </div>
 
     </div>
@@ -143,12 +74,12 @@
         </div>
         <div class="card-subtitle">Active watch streams and event delivery metrics. Errors or drops indicate backpressure or slow consumers.</div>
         <div class="stat-grid">
-          <div class="stat"><div class="stat-value primary" id="watch-active-streams">—</div><div class="stat-label">Streams</div></div>
-          <div class="stat"><div class="stat-value primary" id="watch-active-watchers">—</div><div class="stat-label">Watchers</div></div>
-          <div class="stat"><div class="stat-value success" id="watch-events-delivered">—</div><div class="stat-label">Delivered</div></div>
-          <div class="stat"><div class="stat-value error" id="watch-delivery-errors">—</div><div class="stat-label">Errors</div></div>
-          <div class="stat"><div class="stat-value warning" id="watch-replay-errors">—</div><div class="stat-label">Replay Errs</div></div>
-          <div class="stat"><div class="stat-value warning" id="watch-events-dropped">—</div><div class="stat-label">Dropped</div></div>
+           <div class="stat"><div class="stat-value primary" id="watch-active-streams">—</div><div class="stat-label" data-tip="Open gRPC watch streams. One client connection may host multiple watchers on a single stream.">Streams</div></div>
+           <div class="stat"><div class="stat-value primary" id="watch-active-watchers">—</div><div class="stat-label" data-tip="Individual key/prefix watch subscriptions across all streams.">Watchers</div></div>
+           <div class="stat"><div class="stat-value success" id="watch-events-delivered">—</div><div class="stat-label" data-tip="Events/sec successfully delivered to watch clients.">Delivered</div></div>
+           <div class="stat"><div class="stat-value error" id="watch-delivery-errors">—</div><div class="stat-label" data-tip="Events that failed to send (broken connection, context cancelled). Non-zero indicates client disconnects.">Errors</div></div>
+           <div class="stat"><div class="stat-value warning" id="watch-replay-errors">—</div><div class="stat-label" data-tip="Failures replaying historical events for a new watcher catching up from a past revision.">Replay Errs</div></div>
+           <div class="stat"><div class="stat-value warning" id="watch-events-dropped">—</div><div class="stat-label" data-tip="Events dropped due to buffer overflow (slow consumer). Client will receive a compaction error and must re-watch.">Dropped</div></div>
         </div>
         <div class="chart-container" id="watch-delivery-chart"></div>
         <div id="watcher-detail"></div>
@@ -172,13 +103,13 @@
           <table class="data-table" id="rpc-table">
             <thead>
               <tr>
-                <th>Method</th>
-                <th>Count</th>
-                <th>Errors</th>
-                <th>p50</th>
-                <th>p95</th>
-                <th>p99</th>
-                <th>Avg</th>
+                <th data-tip="gRPC method name (e.g., Range, Put, Txn, LeaseGrant)">Method</th>
+                <th data-tip="Total invocations since dovetail started">Count</th>
+                <th data-tip="Requests that returned a non-OK gRPC status code">Errors</th>
+                <th data-tip="50th percentile latency (median). Half of requests complete within this time.">p50</th>
+                <th data-tip="95th percentile latency. 1 in 20 requests is slower than this.">p95</th>
+                <th data-tip="99th percentile latency. Tail latency experienced by 1 in 100 requests.">p99</th>
+                <th data-tip="Mean (average) latency across all requests for this method.">Avg</th>
               </tr>
             </thead>
             <tbody id="rpc-tbody"></tbody>
@@ -212,10 +143,10 @@
           </div>
           <div class="card-subtitle">Write throughput and batching efficiency. High contention indicates hot-key pressure.</div>
           <div class="stat-grid" id="cmdq-stats">
-            <div class="stat"><div class="stat-value primary" id="cmdq-writes-sec">—</div><div class="stat-label">Writes/sec</div></div>
-            <div class="stat"><div class="stat-value" id="cmdq-avg-batch">—</div><div class="stat-label">Avg Batch</div></div>
-            <div class="stat"><div class="stat-value" id="cmdq-avg-latency">—</div><div class="stat-label">Avg Latency</div></div>
-            <div class="stat"><div class="stat-value warning" id="cmdq-contention">—</div><div class="stat-label">Contention</div></div>
+             <div class="stat"><div class="stat-value primary" id="cmdq-writes-sec">—</div><div class="stat-label" data-tip="Committed writes per second (each write may contain multiple keys in a transaction).">Writes/sec</div></div>
+            <div class="stat"><div class="stat-value" id="cmdq-avg-batch">—</div><div class="stat-label" data-tip="Average number of write operations coalesced into a single database transaction. Higher = more efficient.">Avg Batch</div></div>
+            <div class="stat"><div class="stat-value" id="cmdq-avg-latency">—</div><div class="stat-label" data-tip="Average time from write enqueue to commit acknowledgement. Includes queue wait + DB round-trip.">Avg Latency</div></div>
+            <div class="stat"><div class="stat-value warning" id="cmdq-contention">—</div><div class="stat-label" data-tip="Transactions that failed due to serialization conflict and were retried. High values indicate hot-key contention.">Contention</div></div>
           </div>
           <div class="chart-container" id="cmdq-chart"></div>
         </div>
@@ -232,16 +163,16 @@
               <tr><th class="rev-section" colspan="6">Key Lookups</th></tr>
             </thead>
             <tbody>
-              <tr>
-                <td class="rev-label">Batches/sec</td>
+               <tr>
+                <td class="rev-label" data-tip="Read batches completed per second for single-key lookups.">Batches/sec</td>
                 <td class="rev-value primary" id="rp-klb-batches-sec">—</td>
-                <td class="rev-label">Avg Batch</td>
+                <td class="rev-label" data-tip="Average keys per batch. Higher = more efficient (requests are coalesced).">Avg Batch</td>
                 <td class="rev-value" id="rp-klb-avg-batch">—</td>
-                <td class="rev-label">Avg Latency</td>
+                <td class="rev-label" data-tip="Average time per key-lookup batch (queue wait + DB query).">Avg Latency</td>
                 <td class="rev-value" id="rp-klb-avg-latency">—</td>
               </tr>
               <tr>
-                <td class="rev-label">Errors</td>
+                <td class="rev-label" data-tip="Key-lookup batches that returned a database error.">Errors</td>
                 <td class="rev-value error" id="rp-klb-errors">—</td>
                 <td class="rev-label"></td><td class="rev-value"></td>
                 <td class="rev-label"></td><td class="rev-value"></td>
@@ -251,16 +182,16 @@
               <tr><th class="rev-section" colspan="6">Range Reads</th></tr>
             </thead>
             <tbody>
-              <tr>
-                <td class="rev-label">Batches/sec</td>
+               <tr>
+                <td class="rev-label" data-tip="Read batches completed per second for range queries (list operations).">Batches/sec</td>
                 <td class="rev-value primary" id="rp-rb-batches-sec">—</td>
-                <td class="rev-label">Avg Batch</td>
+                <td class="rev-label" data-tip="Average keys returned per range-read batch.">Avg Batch</td>
                 <td class="rev-value" id="rp-rb-avg-batch">—</td>
-                <td class="rev-label">Avg Latency</td>
+                <td class="rev-label" data-tip="Average time per range-read batch (queue wait + DB query).">Avg Latency</td>
                 <td class="rev-value" id="rp-rb-avg-latency">—</td>
               </tr>
               <tr>
-                <td class="rev-label">Errors</td>
+                <td class="rev-label" data-tip="Range-read batches that returned a database error.">Errors</td>
                 <td class="rev-value error" id="rp-rb-errors">—</td>
                 <td class="rev-label"></td><td class="rev-value"></td>
                 <td class="rev-label"></td><td class="rev-value"></td>
@@ -270,18 +201,18 @@
               <tr><th class="rev-section" colspan="6">Multiplexer</th></tr>
             </thead>
             <tbody>
-              <tr>
-                <td class="rev-label">Batches/sec</td>
+               <tr>
+                <td class="rev-label" data-tip="Batches per second through the range-query multiplexer (deduplicates concurrent identical ranges).">Batches/sec</td>
                 <td class="rev-value primary" id="rp-rm-batches-sec">—</td>
-                <td class="rev-label">Avg Batch</td>
+                <td class="rev-label" data-tip="Average keys per multiplexed batch.">Avg Batch</td>
                 <td class="rev-value" id="rp-rm-avg-batch">—</td>
-                <td class="rev-label">Avg Latency</td>
+                <td class="rev-label" data-tip="Average multiplexer batch latency.">Avg Latency</td>
                 <td class="rev-value" id="rp-rm-avg-latency">—</td>
               </tr>
               <tr>
-                <td class="rev-label">Errors</td>
+                <td class="rev-label" data-tip="Multiplexer batches that returned an error.">Errors</td>
                 <td class="rev-value error" id="rp-rm-errors">—</td>
-                <td class="rev-label">Reconnects</td>
+                <td class="rev-label" data-tip="Number of times the multiplexer reconnected its internal read connection.">Reconnects</td>
                 <td class="rev-value warning" id="rp-rm-reconnects">—</td>
                 <td class="rev-label"></td><td class="rev-value"></td>
               </tr>
@@ -298,10 +229,10 @@
         </div>
         <div class="card-subtitle">Active TCP connections and watch streams. Sudden drops signal MaxConnectionAge rollovers or network issues.</div>
         <div class="stat-grid" id="grpcconn-stats">
-          <div class="stat"><div class="stat-value primary" id="grpcconn-active">—</div><div class="stat-label">Active Conns</div></div>
-          <div class="stat"><div class="stat-value" id="grpcconn-watch-streams">—</div><div class="stat-label">Watch Streams</div></div>
-          <div class="stat"><div class="stat-value" id="grpcconn-accepts-sec">—</div><div class="stat-label">Accepts/sec</div></div>
-          <div class="stat"><div class="stat-value warning" id="grpcconn-closes-sec">—</div><div class="stat-label">Closes/sec</div></div>
+           <div class="stat"><div class="stat-value primary" id="grpcconn-active">—</div><div class="stat-label" data-tip="Currently open TCP connections from etcd/gRPC clients.">Active Conns</div></div>
+          <div class="stat"><div class="stat-value" id="grpcconn-watch-streams">—</div><div class="stat-label" data-tip="Open bidirectional watch streams (subset of active conns).">Watch Streams</div></div>
+          <div class="stat"><div class="stat-value" id="grpcconn-accepts-sec">—</div><div class="stat-label" data-tip="New connections accepted per second.">Accepts/sec</div></div>
+          <div class="stat"><div class="stat-value warning" id="grpcconn-closes-sec">—</div><div class="stat-label" data-tip="Connections closed per second. Spikes indicate MaxConnectionAge rollovers or client disconnects.">Closes/sec</div></div>
         </div>
         <div class="chart-container" id="grpcconn-chart"></div>
       </div>
@@ -313,12 +244,12 @@
         </div>
         <div class="card-subtitle">PostgreSQL connections. Busy ≈ Total signals pool exhaustion risk.</div>
         <div class="stat-grid" id="pool-stats">
-          <div class="stat"><div class="stat-value primary" id="pool-write-total">—</div><div class="stat-label">Write Total</div></div>
-          <div class="stat"><div class="stat-value warning" id="pool-write-acquired">—</div><div class="stat-label">Write Busy</div></div>
-          <div class="stat"><div class="stat-value primary" id="pool-read-total">—</div><div class="stat-label">Read Total</div></div>
-          <div class="stat"><div class="stat-value warning" id="pool-read-acquired">—</div><div class="stat-label">Read Busy</div></div>
-          <div class="stat"><div class="stat-value primary" id="pool-livepoll-total">—</div><div class="stat-label">LivePoll Total</div></div>
-          <div class="stat"><div class="stat-value warning" id="pool-livepoll-acquired">—</div><div class="stat-label">LivePoll Busy</div></div>
+           <div class="stat"><div class="stat-value primary" id="pool-write-total">—</div><div class="stat-label" data-tip="Total connections in the write pool (--write-pool-max-conns, default 30).">Write Total</div></div>
+          <div class="stat"><div class="stat-value warning" id="pool-write-acquired">—</div><div class="stat-label" data-tip="Write pool connections currently in use. Close to Total = pool exhaustion risk.">Write Busy</div></div>
+          <div class="stat"><div class="stat-value primary" id="pool-read-total">—</div><div class="stat-label" data-tip="Total connections in the read pool (--read-pool-max-conns, default 150).">Read Total</div></div>
+          <div class="stat"><div class="stat-value warning" id="pool-read-acquired">—</div><div class="stat-label" data-tip="Read pool connections currently in use.">Read Busy</div></div>
+          <div class="stat"><div class="stat-value primary" id="pool-livepoll-total">—</div><div class="stat-label" data-tip="Total connections in the live-poll pool (used for LISTEN/NOTIFY).">LivePoll Total</div></div>
+          <div class="stat"><div class="stat-value warning" id="pool-livepoll-acquired">—</div><div class="stat-label" data-tip="Live-poll pool connections currently in use.">LivePoll Busy</div></div>
         </div>
         <div class="chart-container" id="pool-chart"></div>
       </div>
@@ -348,7 +279,7 @@
         </div>
         <div class="card-subtitle">Database, table, and index footprint.</div>
         <table class="data-table" id="pg-sizes-table">
-          <thead><tr><th>Table</th><th>Total</th><th>Heap</th><th>Indexes</th><th>Toast</th><th>Rows (est.)</th></tr></thead>
+           <thead><tr><th>Table</th><th data-tip="Total on-disk size (heap + indexes + TOAST + free-space map).">Total</th><th data-tip="Heap (main data fork) size.">Heap</th><th data-tip="Sum of all indexes on this table.">Indexes</th><th data-tip="TOAST storage for oversized values. SET STORAGE MAIN avoids TOAST for values < 8KB.">Toast</th><th data-tip="Estimated row count from pg_class.reltuples (updated by ANALYZE).">Rows (est.)</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
@@ -369,20 +300,20 @@
         <div class="card-subtitle">CPU, memory, and load average reported by the Postgres host (system_stats).</div>
         <table class="rev-table">
           <tbody>
-            <tr>
-              <td class="rev-label">CPU usr</td><td class="rev-value primary" id="pg-host-cpu-usr">—</td>
-              <td class="rev-label">CPU sys</td><td class="rev-value" id="pg-host-cpu-sys">—</td>
-              <td class="rev-label">CPU iowait</td><td class="rev-value warning" id="pg-host-cpu-iowait">—</td>
+             <tr>
+              <td class="rev-label" data-tip="CPU time spent in user-space processes. High values (>80%) indicate CPU-bound workload.">CPU usr</td><td class="rev-value primary" id="pg-host-cpu-usr">—</td>
+              <td class="rev-label" data-tip="CPU time spent in kernel (system calls, I/O handling).">CPU sys</td><td class="rev-value" id="pg-host-cpu-sys">—</td>
+              <td class="rev-label" data-tip="CPU time waiting for disk I/O. High values (>20%) indicate storage bottleneck — scale up IOPS or disk.">CPU iowait</td><td class="rev-value warning" id="pg-host-cpu-iowait">—</td>
             </tr>
             <tr>
-              <td class="rev-label">Memory</td><td class="rev-value" id="pg-host-mem-used">—</td>
-              <td class="rev-label">Cached</td><td class="rev-value" id="pg-host-mem-cached">—</td>
-              <td class="rev-label">Swap used</td><td class="rev-value warning" id="pg-host-swap">—</td>
+              <td class="rev-label" data-tip="Physical RAM in use (excluding buffers/cache). Healthy: < 90% of total.">Memory</td><td class="rev-value" id="pg-host-mem-used">—</td>
+              <td class="rev-label" data-tip="OS page cache for frequently-accessed files. Larger = fewer disk reads.">Cached</td><td class="rev-value" id="pg-host-mem-cached">—</td>
+              <td class="rev-label" data-tip="Swap space in use. Any swap usage indicates memory pressure — scale up RAM.">Swap used</td><td class="rev-value warning" id="pg-host-swap">—</td>
             </tr>
             <tr>
-              <td class="rev-label">Load 1m</td><td class="rev-value" id="pg-host-load1">—</td>
-              <td class="rev-label">Load 5m</td><td class="rev-value" id="pg-host-load5">—</td>
-              <td class="rev-label">Load 15m</td><td class="rev-value" id="pg-host-load15">—</td>
+              <td class="rev-label" data-tip="1-minute load average. Compare to CPU count: > CPU count means processes are queuing.">Load 1m</td><td class="rev-value" id="pg-host-load1">—</td>
+              <td class="rev-label" data-tip="5-minute load average. Smoothed view of system load.">Load 5m</td><td class="rev-value" id="pg-host-load5">—</td>
+              <td class="rev-label" data-tip="15-minute load average. Long-term trend.">Load 15m</td><td class="rev-value" id="pg-host-load15">—</td>
             </tr>
           </tbody>
         </table>
@@ -397,14 +328,14 @@
         <div class="card-subtitle">Aggregate non-removable block-device and non-loopback network throughput from the Postgres host.</div>
         <table class="rev-table">
           <tbody>
-            <tr>
-              <td class="rev-label">Disk Read</td><td class="rev-value primary" id="pg-host-disk-r">—</td>
-              <td class="rev-label">Disk Write</td><td class="rev-value warning" id="pg-host-disk-w">—</td>
-              <td class="rev-label">IOPS (r/w)</td><td class="rev-value" id="pg-host-iops">—</td>
+             <tr>
+              <td class="rev-label" data-tip="Aggregate read throughput across all block devices (bytes/sec).">Disk Read</td><td class="rev-value primary" id="pg-host-disk-r">—</td>
+              <td class="rev-label" data-tip="Aggregate write throughput across all block devices (bytes/sec).">Disk Write</td><td class="rev-value warning" id="pg-host-disk-w">—</td>
+              <td class="rev-label" data-tip="Disk I/O operations per second (reads / writes).">IOPS (r/w)</td><td class="rev-value" id="pg-host-iops">—</td>
             </tr>
             <tr>
-              <td class="rev-label">Net RX</td><td class="rev-value primary" id="pg-host-net-rx">—</td>
-              <td class="rev-label">Net TX</td><td class="rev-value" id="pg-host-net-tx">—</td>
+              <td class="rev-label" data-tip="Network receive throughput (bytes/sec, all non-loopback interfaces).">Net RX</td><td class="rev-value primary" id="pg-host-net-rx">—</td>
+              <td class="rev-label" data-tip="Network transmit throughput (bytes/sec, all non-loopback interfaces).">Net TX</td><td class="rev-value" id="pg-host-net-tx">—</td>
               <td class="rev-label">&nbsp;</td><td class="rev-value">&nbsp;</td>
             </tr>
           </tbody>
@@ -420,15 +351,15 @@
         <div class="card-subtitle">Live backends by state, transactions, and commit/rollback rates.</div>
         <table class="rev-table">
           <tbody>
-            <tr>
-              <td class="rev-label">Active</td><td class="rev-value primary" id="pg-active">—</td>
-              <td class="rev-label">Idle</td><td class="rev-value" id="pg-idle">—</td>
-              <td class="rev-label">Idle in Txn</td><td class="rev-value warning" id="pg-idle-in-txn">—</td>
+             <tr>
+              <td class="rev-label" data-tip="Backends actively executing a query right now.">Active</td><td class="rev-value primary" id="pg-active">—</td>
+              <td class="rev-label" data-tip="Backends connected but not running a query (waiting for work).">Idle</td><td class="rev-value" id="pg-idle">—</td>
+              <td class="rev-label" data-tip="Backends inside an open transaction but not executing. These hold locks and block autovacuum. Healthy: 0.">Idle in Txn</td><td class="rev-value warning" id="pg-idle-in-txn">—</td>
             </tr>
             <tr>
-              <td class="rev-label">Total / Max</td><td class="rev-value" id="pg-conn-ratio">—</td>
-              <td class="rev-label">Commits</td><td class="rev-value success" id="pg-commits">—</td>
-              <td class="rev-label">Rollbacks</td><td class="rev-value warning" id="pg-rollbacks">—</td>
+              <td class="rev-label" data-tip="Current total connections / max_connections. Above 80% risks connection exhaustion.">Total / Max</td><td class="rev-value" id="pg-conn-ratio">—</td>
+              <td class="rev-label" data-tip="Transactions committed (cumulative since pg_stat_reset).">Commits</td><td class="rev-value success" id="pg-commits">—</td>
+              <td class="rev-label" data-tip="Transactions rolled back (cumulative). High ratio to commits may indicate contention.">Rollbacks</td><td class="rev-value warning" id="pg-rollbacks">—</td>
             </tr>
           </tbody>
         </table>
@@ -453,20 +384,20 @@
         <div class="card-subtitle">Cluster-wide cumulative I/O from pg_stat_database + pg_stat_wal (and pg_stat_io on PG16+).</div>
         <table class="rev-table">
           <tbody>
-            <tr>
-              <td class="rev-label">Blocks hit</td><td class="rev-value success" id="pg-io-hit">—</td>
-              <td class="rev-label">Blocks read</td><td class="rev-value warning" id="pg-io-read">—</td>
-              <td class="rev-label">Temp bytes</td><td class="rev-value" id="pg-io-temp">—</td>
+             <tr>
+              <td class="rev-label" data-tip="Blocks found in shared_buffers (cache). Higher = less disk I/O.">Blocks hit</td><td class="rev-value success" id="pg-io-hit">—</td>
+              <td class="rev-label" data-tip="Blocks read from disk (cache miss). Sustained high values indicate shared_buffers is too small.">Blocks read</td><td class="rev-value warning" id="pg-io-read">—</td>
+              <td class="rev-label" data-tip="Bytes written to temporary files for sorts/hashes exceeding work_mem. Non-zero = consider raising work_mem.">Temp bytes</td><td class="rev-value" id="pg-io-temp">—</td>
             </tr>
             <tr>
-              <td class="rev-label">Commits</td><td class="rev-value success" id="pg-io-commit">—</td>
-              <td class="rev-label">Rollbacks</td><td class="rev-value warning" id="pg-io-rollback">—</td>
-              <td class="rev-label">Deadlocks</td><td class="rev-value warning" id="pg-io-deadlocks">—</td>
+              <td class="rev-label" data-tip="Transactions committed (cumulative).">Commits</td><td class="rev-value success" id="pg-io-commit">—</td>
+              <td class="rev-label" data-tip="Transactions rolled back (cumulative).">Rollbacks</td><td class="rev-value warning" id="pg-io-rollback">—</td>
+              <td class="rev-label" data-tip="Deadlocks detected (cumulative). Non-zero may indicate application concurrency issues.">Deadlocks</td><td class="rev-value warning" id="pg-io-deadlocks">—</td>
             </tr>
             <tr>
-              <td class="rev-label">WAL bytes</td><td class="rev-value primary" id="pg-io-wal">—</td>
-              <td class="rev-label">WAL buffers full</td><td class="rev-value" id="pg-io-wal-buf">—</td>
-              <td class="rev-label">WAL write/sync ms</td><td class="rev-value" id="pg-io-wal-ms">—</td>
+              <td class="rev-label" data-tip="Total WAL (write-ahead log) bytes generated. Drives replication bandwidth and checkpoint frequency.">WAL bytes</td><td class="rev-value primary" id="pg-io-wal">—</td>
+              <td class="rev-label" data-tip="Times WAL buffers were full and required an immediate flush. Non-zero = raise wal_buffers.">WAL buffers full</td><td class="rev-value" id="pg-io-wal-buf">—</td>
+              <td class="rev-label" data-tip="Time spent writing and syncing WAL to disk. High values indicate I/O bottleneck on WAL device.">WAL write/sync ms</td><td class="rev-value" id="pg-io-wal-ms">—</td>
             </tr>
           </tbody>
         </table>
@@ -483,14 +414,14 @@
           <span class="card-badge" id="pg-vacuum-xid">xid age —</span>
         </div>
         <div class="card-subtitle">Per-table dead tuples, last (auto)vacuum, and relfrozenxid age.</div>
-        <table class="data-table" id="pg-vacuum-table">
-          <thead><tr><th>Table</th><th>Live</th><th>Dead</th><th>Dead %</th><th>Last Vacuum</th><th>Last Autovacuum</th><th>xid age</th></tr></thead>
+         <table class="data-table" id="pg-vacuum-table">
+          <thead><tr><th>Table</th><th data-tip="Estimated live (visible) tuples.">Live</th><th data-tip="Dead tuples not yet reclaimed by VACUUM.">Dead</th><th data-tip="Dead / (Live + Dead). Above 10% suggests autovacuum is falling behind.">Dead %</th><th data-tip="Last time a manual VACUUM was run on this table.">Last Vacuum</th><th data-tip="Last time autovacuum processed this table.">Last Autovacuum</th><th data-tip="Age of the oldest unfrozen transaction ID. At 2 billion, Postgres forces a shutdown. Healthy: < 500M.">xid age</th></tr></thead>
           <tbody></tbody>
         </table>
         <div class="card-subtitle" style="margin-top:16px">Table Bloat (via pgstattuple)</div>
         <div id="pg-bloat-empty" class="pg-empty hidden">pgstattuple extension not installed — bloat detection unavailable.</div>
-        <table class="data-table hidden" id="pg-bloat-table">
-          <thead><tr><th>Table</th><th>Total Size</th><th>Reclaimable</th><th>Bloat %</th><th>Auto-Repack</th></tr></thead>
+         <table class="data-table hidden" id="pg-bloat-table">
+          <thead><tr><th>Table</th><th data-tip="Current total on-disk size of the table.">Total Size</th><th data-tip="Bytes that could be recovered by VACUUM FULL or pg_repack. Measured via pgstattuple_approx.">Reclaimable</th><th data-tip="Reclaimable / Total. Above 50% on tables > 1GB warrants action.">Bloat %</th><th data-tip="Whether dovetail's maintenance worker will auto-repack this table (requires pg_repack extension).">Auto-Repack</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
@@ -504,8 +435,8 @@
         <div class="card-subtitle">Top 10 by mean execution time, from pg_stat_statements.</div>
         <div id="pg-slowq-empty" class="pg-empty hidden"></div>
         <table class="data-table" id="pg-slowq-table">
-          <colgroup><col style="width:50%"><col style="width:10%"><col style="width:10%"><col style="width:12%"><col style="width:8%"><col style="width:10%"></colgroup>
-          <thead><tr><th>Query</th><th>Calls</th><th>Mean (ms)</th><th>Total (ms)</th><th>Rows</th><th>Buf Hit %</th></tr></thead>
+           <colgroup><col style="width:50%"><col style="width:10%"><col style="width:10%"><col style="width:12%"><col style="width:8%"><col style="width:10%"></colgroup>
+          <thead><tr><th data-tip="Normalized query text (first ~200 chars). Internal dovetail queries are filtered out.">Query</th><th data-tip="Total invocations of this query since pg_stat_statements reset.">Calls</th><th data-tip="Average execution time per call.">Mean (ms)</th><th data-tip="Cumulative execution time across all calls.">Total (ms)</th><th data-tip="Total rows returned or affected.">Rows</th><th data-tip="Percentage of buffer accesses served from shared_buffers. 100% = fully cached (CPU-bound). Low% = I/O-bound.">Buf Hit %</th></tr></thead>
           <tbody></tbody>
         </table>
         <div class="card-header" style="margin-top:1rem;">
@@ -515,7 +446,7 @@
         <div class="card-subtitle">Top 10 by call count — shows the dominant workload patterns.</div>
         <table class="data-table hidden" id="pg-topcalls-table">
           <colgroup><col style="width:50%"><col style="width:10%"><col style="width:10%"><col style="width:12%"><col style="width:8%"><col style="width:10%"></colgroup>
-          <thead><tr><th>Query</th><th>Calls</th><th>Mean (ms)</th><th>Total (ms)</th><th>Rows</th><th>Buf Hit %</th></tr></thead>
+          <thead><tr><th data-tip="Normalized query text.">Query</th><th data-tip="Total invocations.">Calls</th><th data-tip="Average execution time per call.">Mean (ms)</th><th data-tip="Cumulative execution time.">Total (ms)</th><th data-tip="Total rows returned or affected.">Rows</th><th data-tip="Buffer cache hit percentage.">Buf Hit %</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
@@ -528,20 +459,20 @@
         <div class="card-subtitle">Background writer activity, checkpoint mix, and WAL throughput.</div>
         <table class="rev-table">
           <tbody>
-            <tr>
-              <td class="rev-label">Timed CP</td><td class="rev-value success" id="pg-cp-timed">—</td>
-              <td class="rev-label">Requested CP</td><td class="rev-value warning" id="pg-cp-req">—</td>
-              <td class="rev-label">Write Time</td><td class="rev-value" id="pg-cp-write-ms">—</td>
+             <tr>
+              <td class="rev-label" data-tip="Checkpoints triggered by checkpoint_timeout (scheduled). These are healthy.">Timed CP</td><td class="rev-value success" id="pg-cp-timed">—</td>
+              <td class="rev-label" data-tip="Checkpoints triggered by max_wal_size being reached (forced). High ratio to Timed = raise max_wal_size.">Requested CP</td><td class="rev-value warning" id="pg-cp-req">—</td>
+              <td class="rev-label" data-tip="Total time spent writing dirty buffers during checkpoints.">Write Time</td><td class="rev-value" id="pg-cp-write-ms">—</td>
             </tr>
             <tr>
-              <td class="rev-label">Buffers (CP)</td><td class="rev-value" id="pg-buf-cp">—</td>
-              <td class="rev-label">Buffers (Clean)</td><td class="rev-value" id="pg-buf-clean">—</td>
-              <td class="rev-label">Buffers (Backend)</td><td class="rev-value" id="pg-buf-backend">—</td>
+              <td class="rev-label" data-tip="Buffers written during checkpoints.">Buffers (CP)</td><td class="rev-value" id="pg-buf-cp">—</td>
+              <td class="rev-label" data-tip="Buffers written by the background writer between checkpoints.">Buffers (Clean)</td><td class="rev-value" id="pg-buf-clean">—</td>
+              <td class="rev-label" data-tip="Buffers written directly by backends (bad — causes latency spikes). Healthy: 0.">Buffers (Backend)</td><td class="rev-value" id="pg-buf-backend">—</td>
             </tr>
             <tr>
-              <td class="rev-label">WAL Records</td><td class="rev-value" id="pg-wal-records">—</td>
-              <td class="rev-label">WAL Bytes</td><td class="rev-value primary" id="pg-wal-bytes">—</td>
-              <td class="rev-label">WAL FPI</td><td class="rev-value" id="pg-wal-fpi">—</td>
+              <td class="rev-label" data-tip="Total WAL records generated.">WAL Records</td><td class="rev-value" id="pg-wal-records">—</td>
+              <td class="rev-label" data-tip="Total WAL bytes written.">WAL Bytes</td><td class="rev-value primary" id="pg-wal-bytes">—</td>
+              <td class="rev-label" data-tip="Full-page images written to WAL (first modification after checkpoint). High count is normal after checkpoints.">WAL FPI</td><td class="rev-value" id="pg-wal-fpi">—</td>
             </tr>
           </tbody>
         </table>
@@ -557,9 +488,9 @@
         <table class="rev-table">
           <tbody>
             <tr>
-              <td class="rev-label">Waiting Backends</td><td class="rev-value warning" id="pg-locks-waiters">—</td>
-              <td class="rev-label">Longest Wait</td><td class="rev-value" id="pg-locks-longest">—</td>
-              <td class="rev-label">Active Locks</td><td class="rev-value" id="pg-locks-active">—</td>
+               <td class="rev-label" data-tip="Backends currently blocked waiting to acquire a lock. Non-zero indicates contention.">Waiting Backends</td><td class="rev-value warning" id="pg-locks-waiters">—</td>
+              <td class="rev-label" data-tip="Duration of the longest currently-running query (not necessarily waiting on a lock).">Longest Wait</td><td class="rev-value" id="pg-locks-longest">—</td>
+              <td class="rev-label" data-tip="Total lock objects held across all backends (includes shared locks — not all cause contention).">Active Locks</td><td class="rev-value" id="pg-locks-active">—</td>
             </tr>
           </tbody>
         </table>
@@ -572,8 +503,8 @@
           <span class="card-badge" id="pg-repl-count">0</span>
         </div>
         <div class="card-subtitle">Streaming replicas and their replay lag.</div>
-        <table class="data-table" id="pg-repl-table">
-          <thead><tr><th>Client</th><th>State</th><th>Sync</th><th>Write Lag</th><th>Flush Lag</th><th>Replay Lag (B)</th><th>Replay Lag (s)</th></tr></thead>
+         <table class="data-table" id="pg-repl-table">
+          <thead><tr><th data-tip="Client address or application_name of the replica.">Client</th><th data-tip="Replication state (streaming, startup, catchup, backup).">State</th><th data-tip="Synchronous replication mode (sync, async, potential, quorum).">Sync</th><th data-tip="Time since last WAL write acknowledged by the replica.">Write Lag</th><th data-tip="Time since last WAL flush to disk on the replica.">Flush Lag</th><th data-tip="Bytes of WAL not yet replayed on the replica.">Replay Lag (B)</th><th data-tip="Estimated time for the replica to catch up to the primary.">Replay Lag (s)</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
@@ -596,6 +527,89 @@
         <div class="chart-container-tall" id="keyspace-chart"></div>
       </div>
 
+      <!-- Storage chart card -->
+      <div class="card" id="storage-chart-card">
+        <div class="card-header">
+          <span class="card-title">Storage</span>
+        </div>
+        <div class="card-subtitle">Key counts and database size over time.</div>
+        <div class="chart-container" id="storage-chart"></div>
+      </div>
+
+      <!-- Compaction card -->
+      <div class="card" id="compaction-card">
+        <div class="card-header">
+          <span class="card-title">Compaction</span>
+          <span class="card-badge" id="compact-badge">—</span>
+        </div>
+        <div class="card-subtitle" id="compact-summary">Removes old event revisions that are no longer needed by watchers or the current key state.</div>
+        <table class="rev-table">
+          <tbody>
+             <tr>
+              <td class="rev-label" data-tip="Highest revision fully scanned by compaction. Should be close to or equal to Compacted.">Last Cleaned</td>
+              <td class="rev-value" id="rev-last-cleaned">—</td>
+              <td class="rev-label" data-tip="Revisions between Last Cleaned and Compacted that have not yet been scanned. 0 = fully caught up.">Pending Revs</td>
+              <td class="rev-value" id="rev-compact-pending">—</td>
+              <td class="rev-label" data-tip="Rows in kv_events below the compacted revision. These exist but are pinned by kv_latest (current key state) or kv_watch_index references and cannot be deleted until those references are released.">Pending Rows</td>
+              <td class="rev-value" id="rev-compact-pending-rows">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label" data-tip="Lowest revision held by an active watcher. Compaction cannot advance past this point. 'None' = no watchers are blocking.">Watcher Cap</td>
+              <td class="rev-value" id="rev-watcher-cap">—</td>
+              <td class="rev-label" data-tip="Current compaction phase. Idle = caught up. Tombstones = deleting kv_latest tombstones. Watch Index = cleaning kv_watch_index. Events = deleting unreferenced kv_events rows.">Phase</td>
+              <td class="rev-value" id="rev-compact-phase">—</td>
+              <td class="rev-label" data-tip="Total rows deleted by compaction since dovetail started.">Deleted</td>
+              <td class="rev-value" id="rev-compact-deleted">—</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Revision & Sequencer card -->
+      <div class="card" id="revision-card">
+        <div class="card-header">
+          <span class="card-title">Revision & Sequencer</span>
+          <span class="card-badge leader-badge" id="rev-leader-badge" style="display:none">Leader</span>
+        </div>
+        <div class="card-subtitle">Current write position and sequencer watermark.</div>
+        <table class="rev-table">
+          <thead>
+            <tr><th class="rev-section" colspan="6">Position</th></tr>
+          </thead>
+          <tbody>
+             <tr>
+              <td class="rev-label" data-tip="Latest revision written to the database. Increments with every write transaction.">Current</td>
+              <td class="rev-value primary" id="rev-current">—</td>
+              <td class="rev-label" data-tip="Oldest revision that must be retained. Revisions below this are eligible for compaction deletion.">Compacted</td>
+              <td class="rev-value" id="rev-compacted">—</td>
+              <td class="rev-label" data-tip="Latest revision durably committed and visible to all readers.">Committed</td>
+              <td class="rev-value" id="rev-committed">—</td>
+            </tr>
+          </tbody>
+          <thead>
+            <tr><th class="rev-section" colspan="6">Sequencer</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="rev-label" data-tip="Highest revision that all readers can safely observe (sequencer watermark). Lags behind Current when writes are in-flight.">Visible</td>
+              <td class="rev-value" id="rev-visible">—</td>
+              <td class="rev-label" data-tip="Next revision that will be assigned to the next write.">Next</td>
+              <td class="rev-value" id="rev-next">—</td>
+              <td class="rev-label" data-tip="Gap between Visible and Next. Large headroom indicates many in-flight writes.">Headroom</td>
+              <td class="rev-value success" id="rev-headroom">—</td>
+            </tr>
+            <tr>
+              <td class="rev-label" data-tip="Revisions currently being written (assigned but not yet committed). Healthy: < 100.">In-Flight</td>
+              <td class="rev-value warning" id="rev-inflight">—</td>
+              <td class="rev-label" data-tip="Number of revisions waiting in the sequencer's priority queue to be marked visible.">Pending Heap</td>
+              <td class="rev-value" id="rev-pending-heap">—</td>
+              <td class="rev-label" data-tip="Difference between Current and Visible. A persistent gap indicates a stuck in-flight write.">Gap</td>
+              <td class="rev-value" id="rev-gap">—</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
       <!-- Cache card -->
       <div class="card" id="cache-card">
         <div class="card-header">
@@ -608,12 +622,12 @@
             <tr><th class="rev-section" colspan="6">Performance</th></tr>
           </thead>
           <tbody>
-            <tr>
-              <td class="rev-label">Hits</td>
+             <tr>
+              <td class="rev-label" data-tip="Cache lookups served from memory or disk without going to Postgres.">Hits</td>
               <td class="rev-value success" id="cache-hits">—</td>
-              <td class="rev-label">Misses</td>
+              <td class="rev-label" data-tip="Cache lookups that required a Postgres query (cache miss).">Misses</td>
               <td class="rev-value warning" id="cache-misses">—</td>
-              <td class="rev-label">Hit Rate</td>
+              <td class="rev-label" data-tip="Hits / (Hits + Misses). Only range and snapshot reads use the cache; single-key lookups bypass it.">Hit Rate</td>
               <td class="rev-value primary" id="cache-hit-rate">—</td>
             </tr>
           </tbody>
@@ -622,15 +636,15 @@
           </thead>
           <tbody>
             <tr>
-              <td class="rev-label">Entries</td>
+              <td class="rev-label" data-tip="Number of event entries held in the in-memory cache tier.">Entries</td>
               <td class="rev-value" id="cache-entries">—</td>
-              <td class="rev-label">Used</td>
+              <td class="rev-label" data-tip="RAM consumed by cached entries.">Used</td>
               <td class="rev-value" id="cache-memory-used">—</td>
-              <td class="rev-label">Limit</td>
+              <td class="rev-label" data-tip="Maximum RAM allowed for the memory cache tier (--cache-max-memory).">Limit</td>
               <td class="rev-value" id="cache-memory-limit">—</td>
             </tr>
             <tr>
-              <td class="rev-label">Utilization</td>
+              <td class="rev-label" data-tip="Used / Limit as a percentage. Near 100% = cache is full and evicting.">Utilization</td>
               <td class="rev-value" id="cache-utilization">—</td>
               <td class="rev-label"></td><td class="rev-value"></td>
               <td class="rev-label"></td><td class="rev-value"></td>
@@ -640,16 +654,16 @@
             <tr><th class="rev-section" colspan="6">Disk</th></tr>
           </thead>
           <tbody>
-            <tr>
-              <td class="rev-label">Keys</td>
+             <tr>
+              <td class="rev-label" data-tip="Number of keys stored in the on-disk cache tier (PebbleDB).">Keys</td>
               <td class="rev-value primary" id="cache-keys">—</td>
-              <td class="rev-label">Data Size</td>
+              <td class="rev-label" data-tip="Bytes used by the disk cache (--cache-dir).">Data Size</td>
               <td class="rev-value" id="cache-data-size">—</td>
-              <td class="rev-label">Reads</td>
+              <td class="rev-label" data-tip="Successful reads served from disk cache.">Reads</td>
               <td class="rev-value success" id="cache-reads">—</td>
             </tr>
             <tr>
-              <td class="rev-label">Writes</td>
+              <td class="rev-label" data-tip="Entries written to disk cache (evicted from memory tier or pre-warmed).">Writes</td>
               <td class="rev-value" id="cache-writes">—</td>
               <td class="rev-label"></td><td class="rev-value"></td>
               <td class="rev-label"></td><td class="rev-value"></td>
@@ -659,18 +673,18 @@
             <tr><th class="rev-section" colspan="6">Write-Behind</th></tr>
           </thead>
           <tbody>
-            <tr>
-              <td class="rev-label">Evictions</td>
+             <tr>
+              <td class="rev-label" data-tip="Entries evicted from memory to make room for newer data.">Evictions</td>
               <td class="rev-value" id="cache-evictions">—</td>
-              <td class="rev-label">Skipped</td>
+              <td class="rev-label" data-tip="Disk writes skipped (entry already on disk or too small to justify I/O).">Skipped</td>
               <td class="rev-value" id="cache-skipped-writes">—</td>
-              <td class="rev-label">Flushed</td>
+              <td class="rev-label" data-tip="Entries successfully flushed from memory to disk.">Flushed</td>
               <td class="rev-value" id="cache-flushed">—</td>
             </tr>
             <tr>
-              <td class="rev-label">Flush Errors</td>
+              <td class="rev-label" data-tip="Failed attempts to write an entry to disk (I/O error). Non-zero needs investigation.">Flush Errors</td>
               <td class="rev-value" id="cache-flush-errors">—</td>
-              <td class="rev-label">Pending</td>
+              <td class="rev-label" data-tip="Entries queued for disk write but not yet flushed.">Pending</td>
               <td class="rev-value" id="cache-pending-flushes">—</td>
               <td class="rev-label"></td><td class="rev-value"></td>
             </tr>

@@ -19,7 +19,7 @@ const (
 
 	// compactionTickerInterval is how often the background compaction worker
 	// runs row-level compaction and auto-compaction checks.
-	compactionTickerInterval = 3 * time.Second
+	compactionTickerInterval = 1 * time.Second
 
 	// autoAdvanceCompactedGap is the number of revisions behind the current
 	// revision at which the compacted revision is automatically advanced.
@@ -166,6 +166,7 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		}
 
 		if result.RowsAffected() < int64(batchSize) {
+			atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
 			break // Done with this phase
 		}
 		atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
@@ -195,6 +196,7 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		}
 
 		if result.RowsAffected() < int64(batchSize) {
+			atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
 			break // Done with this phase
 		}
 		atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
@@ -247,6 +249,7 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		}
 
 		if result.RowsAffected() < int64(batchSize) {
+			atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
 			break // Done with this phase
 		}
 		atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())

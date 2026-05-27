@@ -59,6 +59,7 @@ type AdminCollector struct {
 	storageMu             sync.RWMutex
 	storageActiveKeys     int64
 	storageDataSize       int64
+	storageTotalRevisions int64
 	compactionPendingRows int64
 
 	wg   sync.WaitGroup
@@ -567,8 +568,9 @@ type RevisionSnapshot struct {
 	InFlightEstimate   int64 `json:"in_flight_estimate"`
 	WatermarkGap       int64 `json:"watermark_gap"`
 	// Storage fields (populated by collectKeySpace on 30s ticker)
-	ActiveKeys int64 `json:"active_keys"`
-	DataSize   int64 `json:"data_size"`
+	ActiveKeys     int64 `json:"active_keys"`
+	TotalRevisions int64 `json:"total_revisions"`
+	DataSize       int64 `json:"data_size"`
 	// Compaction fields
 	LastCleanedRevision   int64 `json:"last_cleaned_revision"`
 	WatcherCapRevision    int64 `json:"watcher_cap_revision"`
@@ -599,6 +601,7 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 	// Carry forward storage fields written by collectKeySpace (30s ticker).
 	c.storageMu.RLock()
 	snap.ActiveKeys = c.storageActiveKeys
+	snap.TotalRevisions = c.storageTotalRevisions
 	snap.DataSize = c.storageDataSize
 	snap.CompactionPendingRows = c.compactionPendingRows
 	c.storageMu.RUnlock()
@@ -728,10 +731,15 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 		_ = pool.QueryRow(ctx, `/* dovetail:pg_health */ SELECT count(*) FROM kv_events WHERE revision < $1`, compactedRev).Scan(&pendingRows)
 	}
 
+	// Query total kv_events rows.
+	var totalRevisions int64
+	_ = pool.QueryRow(ctx, `/* dovetail:pg_health */ SELECT count(*) FROM kv_events`).Scan(&totalRevisions)
+
 	// Persist storage fields so collectRevisionStats can embed them.
 	c.storageMu.Lock()
 	c.storageActiveKeys = activeKeys
 	c.storageDataSize = dataSize
+	c.storageTotalRevisions = totalRevisions
 	c.compactionPendingRows = pendingRows
 	c.storageMu.Unlock()
 
