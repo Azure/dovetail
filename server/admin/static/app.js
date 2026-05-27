@@ -2091,36 +2091,6 @@
     return env;
   }
 
-  function renderRecommendations(payload) {
-    var card = document.getElementById('pg-recs-card');
-    var list = document.getElementById('pg-recs-list');
-    if (!card || !list) return;
-    var advs = (payload && payload.advisories) || [];
-    if (!advs.length) {
-      card.classList.add('hidden');
-      list.innerHTML = '';
-      return;
-    }
-    card.classList.remove('hidden');
-    setText('pg-recs-count', String(advs.length));
-    var html = '';
-    for (var i = 0; i < advs.length; i++) {
-      var a = advs[i];
-      html += '<div class="pg-rec sev-' + (a.severity || 'info') + '">' +
-              '<div class="pg-rec-head"><span class="pg-rec-badge">' + (a.severity || 'info') + '</span>' +
-              '<span class="pg-rec-title">' + escapeHTML(a.title || a.id || '') + '</span></div>';
-      if (a.subject) {
-        html += '<div class="advisory-query">' + escapeHTML(a.subject) + '</div>';
-      }
-      html += '<div class="pg-rec-detail">' + escapeHTML(a.detail || '') + '</div>';
-      if (a.remediation) {
-        html += '<div class="advisory-remediation">' + escapeHTML(a.remediation) + '</div>';
-      }
-      html += '</div>';
-    }
-    list.innerHTML = html;
-  }
-
   function escapeHTML(s) {
     return String(s).replace(/[&<>"']/g, function (c) {
       return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
@@ -2171,7 +2141,7 @@
     var flavor = f.flavor || 'unknown';
     if (flavor && flavor !== 'vanilla') {
       banner.textContent = 'Detected non-vanilla Postgres flavor: ' + flavor +
-        '. Recommendations are suppressed; metrics are best-effort.';
+        '. Metrics are best-effort.';
       banner.classList.remove('hidden');
     } else {
       banner.classList.add('hidden');
@@ -2536,17 +2506,6 @@
       });
   }
 
-  function fetchPGRecommendations() {
-    fetch('api/pg/recommendations')
-      .then(function (resp) {
-        if (!resp.ok) throw new Error('HTTP ' + resp.status);
-        return resp.json();
-      })
-      .then(renderRecommendations)
-      .catch(function (err) {
-        console.warn('Failed to fetch pg recommendations:', err);
-      });
-  }
 
   // ---------------------------------------------------------------------------
   // Window resize handling for ECharts
@@ -2961,12 +2920,10 @@
   fetchMetrics();
   fetchRPCHistory();
   fetchPGHealth();
-  fetchPGRecommendations();
 
   // Poll every 5 seconds
   setInterval(fetchMetrics, POLL_INTERVAL);
   setInterval(fetchRPCHistory, POLL_INTERVAL);
   setInterval(fetchPGHealth, POLL_INTERVAL);
-  setInterval(fetchPGRecommendations, POLL_INTERVAL);
 
 })();

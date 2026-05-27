@@ -35,7 +35,6 @@ func NewHandler(store *adminstore.Store) *Handler {
 	h.mux.HandleFunc("/admin/api/metrics/history", h.handleHistory)
 	h.mux.HandleFunc("/admin/api/maintenance/status", h.handleMaintenanceStatus)
 	h.mux.HandleFunc("/admin/api/pg/health", h.handlePGHealth)
-	h.mux.HandleFunc("/admin/api/pg/recommendations", h.handlePGRecommendations)
 
 	// Static files (strip /admin/ prefix so static/index.html serves at /admin/index.html)
 	staticSub, _ := fs.Sub(staticFS, "static")
@@ -85,7 +84,6 @@ var pgCategories = []string{
 	"pg_replication",
 	"pg_io",
 	"pg_host",
-	"pg_settings",
 	"pg_bloat",
 }
 
@@ -215,22 +213,4 @@ func (h *Handler) handlePGHealth(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(result)
-}
-
-// handlePGRecommendations returns the latest rule-engine advisories.
-// GET /admin/api/pg/recommendations
-func (h *Handler) handlePGRecommendations(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	if h.store != nil {
-		if data, err := h.store.ReadLatest("pg_recommendations"); err == nil && data != nil {
-			w.Write(data)
-			return
-		}
-	}
-	w.Write([]byte(`{"advisories":[]}`))
 }

@@ -651,48 +651,6 @@ html, body {
   font-size: 12px;
 }
 
-.pg-rec {
-  border-left: 3px solid var(--border, #ccc);
-  padding: 8px 12px;
-  margin: 6px 0;
-  background: var(--bg-secondary, #fafafa);
-}
-.pg-rec.sev-info     { border-left-color: #2196f3; }
-.pg-rec.sev-warning  { border-left-color: #ff9800; }
-.pg-rec.sev-critical { border-left-color: #f44336; }
-
-.pg-rec-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 4px;
-}
-
-.pg-rec-badge {
-  display: inline-block;
-  padding: 2px 6px;
-  border-radius: 3px;
-  font-size: 10px;
-  font-weight: bold;
-  text-transform: uppercase;
-  background: var(--border, #ddd);
-  color: var(--text-primary, #333);
-}
-.pg-rec.sev-info     .pg-rec-badge { background: #2196f3; color: #fff; }
-.pg-rec.sev-warning  .pg-rec-badge { background: #ff9800; color: #fff; }
-.pg-rec.sev-critical .pg-rec-badge { background: #f44336; color: #fff; }
-
-.pg-rec-title {
-  font-weight: 600;
-  font-size: 13px;
-}
-
-.pg-rec-detail {
-  font-size: 12px;
-  color: #212121;
-  line-height: 1.4;
-}
-
 .pg-feat-row {
   display: flex;
   flex-wrap: wrap;
@@ -711,25 +669,3 @@ html, body {
 
 .pg-feat.on  { background: rgba(76, 175, 80, 0.15); color: #2e7d32; border-color: rgba(76, 175, 80, 0.4); }
 .pg-feat.off { background: rgba(158, 158, 158, 0.12); color: #757575; border-color: rgba(158, 158, 158, 0.3); }
-
-/* Advisory structured fields */
-.advisory-query {
-  font-family: 'JetBrains Mono', 'Fira Code', monospace;
-  font-size: 12px;
-  background: rgba(0, 0, 0, 0.06);
-  border: 1px solid rgba(0, 0, 0, 0.15);
-  border-radius: 4px;
-  padding: 6px 10px;
-  margin: 6px 0;
-  overflow-x: auto;
-  white-space: pre;
-  max-width: 100%;
-  color: #1a1a1a;
-}
-.advisory-remediation {
-  font-size: 12px;
-  color: #111;
-  font-weight: 500;
-  margin-top: 4px;
-  padding-left: 2px;
-}

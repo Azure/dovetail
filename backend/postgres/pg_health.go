@@ -316,16 +316,6 @@ type PGHost struct {
 	LoadAvg15 float64       `json:"load_avg_15"`
 }
 
-// PGSettings captures key Postgres GUC values relevant to tuning advisories.
-type PGSettings struct {
-	SharedBuffersBytes      int64 `json:"shared_buffers_bytes"`
-	WorkMemBytes            int64 `json:"work_mem_bytes"`
-	MaintenanceWorkMemBytes int64 `json:"maintenance_work_mem_bytes"`
-	MaxWALSizeBytes         int64 `json:"max_wal_size_bytes"`
-	WALBuffersBytes         int64 `json:"wal_buffers_bytes"`
-	MaxConnections          int   `json:"max_connections"`
-}
-
 // PGHealthSnapshot is the composite returned by the high-level PGHealth method.
 // Callers may also use the per-section helpers when they only need part of the
 // data (the collector does this to apply different timeouts).
@@ -341,7 +331,6 @@ type PGHealthSnapshot struct {
 	Replication PGReplication `json:"replication"`
 	IO          PGIO          `json:"io"`
 	Host        PGHost        `json:"host"`
-	Settings    PGSettings    `json:"settings"`
 }
 
 // pgHealthFeatureCache holds the one-shot feature detection result.
@@ -492,7 +481,6 @@ func (b *Backend) PGHealth(ctx context.Context) PGHealthSnapshot {
 	snap.Replication = b.collectReplication(ctx)
 	snap.IO = b.collectIO(ctx, feats)
 	snap.Host = b.collectHost(ctx, feats)
-	snap.Settings = b.collectSettings(ctx)
 	return snap
 }
 
@@ -544,11 +532,6 @@ func (b *Backend) CollectIO(ctx context.Context, feats PGFeatures) PGIO {
 // CollectHost is exported for the AdminCollector fast-tick path.
 func (b *Backend) CollectHost(ctx context.Context, feats PGFeatures) PGHost {
 	return b.collectHost(ctx, feats)
-}
-
-// CollectSettings reads key GUC values from pg_settings.
-func (b *Backend) CollectSettings(ctx context.Context) PGSettings {
-	return b.collectSettings(ctx)
 }
 
 // ---- collectors ----
@@ -1240,71 +1223,6 @@ func (b *Backend) collectHost(ctx context.Context, feats PGFeatures) PGHost {
 	}
 
 	return h
-}
-
-func (b *Backend) collectSettings(ctx context.Context) PGSettings {
-	ctx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
-	defer cancel()
-
-	var s PGSettings
-	rows, err := b.readPool.Query(ctx, pgHealthQueryTag+`
-		SELECT name, setting, COALESCE(unit, '')
-		FROM pg_settings
-		WHERE name IN ('shared_buffers','work_mem','maintenance_work_mem',
-		               'max_wal_size','wal_buffers','max_connections')`)
-	if err != nil {
-		logger.DebugContext(ctx, "pg_health: pg_settings query failed", "error", err)
-		return s
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var name, setting, unit string
-		if err := rows.Scan(&name, &setting, &unit); err != nil {
-			continue
-		}
-		val := pgSettingToBytes(setting, unit)
-		switch name {
-		case "shared_buffers":
-			s.SharedBuffersBytes = val
-		case "work_mem":
-			s.WorkMemBytes = val
-		case "maintenance_work_mem":
-			s.MaintenanceWorkMemBytes = val
-		case "max_wal_size":
-			s.MaxWALSizeBytes = val
-		case "wal_buffers":
-			s.WALBuffersBytes = val
-		case "max_connections":
-			// unitless integer
-			var v int
-			fmt.Sscanf(setting, "%d", &v)
-			s.MaxConnections = v
-		}
-	}
-	return s
-}
-
-// pgSettingToBytes converts a pg_settings (setting, unit) pair to bytes.
-// Known units from pg_settings: 'kB', '8kB', 'MB', 'GB', 'TB', 'ms', 's', 'min'.
-// Memory units are converted to bytes; others return 0.
-func pgSettingToBytes(setting, unit string) int64 {
-	var val int64
-	fmt.Sscanf(setting, "%d", &val)
-	switch unit {
-	case "kB":
-		return val * 1024
-	case "8kB":
-		return val * 8 * 1024
-	case "MB":
-		return val * 1024 * 1024
-	case "GB":
-		return val * 1024 * 1024 * 1024
-	case "TB":
-		return val * 1024 * 1024 * 1024 * 1024
-	default:
-		// Unitless or non-memory unit — return raw value.
-		return val
-	}
 }
 
 // truncate shortens s to at most n runes, appending "…" when truncated. Newlines

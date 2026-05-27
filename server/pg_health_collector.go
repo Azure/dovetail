@@ -26,37 +26,19 @@ const (
 // these directly so any new category is automatically queryable via the
 // generic /admin/api/metrics endpoint.
 const (
-	categoryPGOverview        = "pg_overview"
-	categoryPGLocks           = "pg_locks"
-	categoryPGSizes           = "pg_sizes"
-	categoryPGVacuum          = "pg_vacuum"
-	categoryPGIndexes         = "pg_indexes"
-	categoryPGSlowQueries     = "pg_slow_queries"
-	categoryPGBGWriterWAL     = "pg_bgwriter_wal"
-	categoryPGReplication     = "pg_replication"
-	categoryPGIO              = "pg_io"
-	categoryPGHost            = "pg_host"
-	categoryPGSettings        = "pg_settings"
-	categoryPGBloat           = "pg_bloat"
-	categoryPGRecommendations = "pg_recommendations"
-	categoryPGFeatures        = "pg_features"
+	categoryPGOverview    = "pg_overview"
+	categoryPGLocks       = "pg_locks"
+	categoryPGSizes       = "pg_sizes"
+	categoryPGVacuum      = "pg_vacuum"
+	categoryPGIndexes     = "pg_indexes"
+	categoryPGSlowQueries = "pg_slow_queries"
+	categoryPGBGWriterWAL = "pg_bgwriter_wal"
+	categoryPGReplication = "pg_replication"
+	categoryPGIO          = "pg_io"
+	categoryPGHost        = "pg_host"
+	categoryPGBloat       = "pg_bloat"
+	categoryPGFeatures    = "pg_features"
 )
-
-// pgPoolStat captures a point-in-time snapshot of one dovetail connection pool.
-// Used by the recommender to detect pool saturation and acquire-wait latency.
-type pgPoolStat struct {
-	Name            string        `json:"name"`
-	TotalConns      int32         `json:"total_conns"`
-	MaxConns        int32         `json:"max_conns"`
-	AcquiredConns   int32         `json:"acquired_conns"`
-	AcquireCount    int64         `json:"acquire_count"`
-	AcquireDuration time.Duration `json:"acquire_duration"`
-}
-
-// pgPoolStats is the set of all dovetail pools.
-type pgPoolStats struct {
-	Pools []pgPoolStat `json:"pools"`
-}
 
 // PGHealthCollector runs a background goroutine that periodically polls the
 // PostgreSQL backend for cluster-health snapshots (overview, sizes, vacuum,
@@ -66,10 +48,6 @@ type pgPoolStats struct {
 type PGHealthCollector struct {
 	store   *adminstore.Store
 	backend *postgres.Backend
-
-	// recommender holds the rule-engine state (sustain-window counters).
-	// Nil-safe: zero value means "no recommendations have been produced yet".
-	recommender *pgRecommender
 
 	// Previous samples for rate computation. Disk/network counters from
 	// system_stats are cumulative since boot; pg_stat_database/pg_stat_wal
@@ -101,7 +79,6 @@ func NewPGHealthCollector(store *adminstore.Store, backend *postgres.Backend) *P
 	return &PGHealthCollector{
 		store:              store,
 		backend:            backend,
-		recommender:        newPGRecommender(),
 		hostMetricsEnabled: true,
 		done:               make(chan struct{}),
 	}
@@ -179,13 +156,7 @@ func (c *PGHealthCollector) collectFast(ctx context.Context) {
 		host := c.backend.CollectHost(ctx, feats)
 		host = c.computeHostRates(host)
 		c.writeJSON(categoryPGHost, withTimestamp(host))
-		c.recommender.UpdateHost(&host)
 	}
-
-	// Recommendations are recomputed on every fast tick so pool-saturation
-	// or lock-contention spikes show up promptly. The slow snapshots fall
-	// through from their last evaluation.
-	c.recompute(ctx, &overview, &locks, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
 func (c *PGHealthCollector) collectSlow(ctx context.Context) {
@@ -198,17 +169,14 @@ func (c *PGHealthCollector) collectSlow(ctx context.Context) {
 	repl := c.backend.CollectReplication(ctx)
 	io := c.backend.CollectIO(ctx, feats)
 	io = c.computeIORates(io)
-	settings := c.backend.CollectSettings(ctx)
-	pools := c.collectPoolStats()
 
 	// Collect bloat every 4th slow tick (~2 min) since pgstattuple is expensive.
 	// Skip on the first tick (startup priming) to avoid blocking the collector
 	// goroutine before the ticker loop begins.
 	c.slowTickCount++
-	var bloat []postgres.PGTableBloat
 	if c.slowTickCount > 1 && c.slowTickCount%4 == 1 {
 		logger.Info("collecting table bloat via pgstattuple", "has_pgstattuple", feats.HasPgstattuple)
-		bloat = c.backend.CollectTableBloat(ctx, feats, []string{"kv_events", "kv_latest", "kv_watch_index"})
+		bloat := c.backend.CollectTableBloat(ctx, feats, []string{"kv_events", "kv_latest", "kv_watch_index"})
 		if bloat != nil {
 			c.writeJSON(categoryPGBloat, withTimestamp(bloat))
 		}
@@ -221,9 +189,6 @@ func (c *PGHealthCollector) collectSlow(ctx context.Context) {
 	c.writeJSON(categoryPGBGWriterWAL, withTimestamp(bgw))
 	c.writeJSON(categoryPGReplication, withTimestamp(repl))
 	c.writeJSON(categoryPGIO, withTimestamp(io))
-	c.writeJSON(categoryPGSettings, withTimestamp(settings))
-
-	c.recompute(ctx, nil, nil, &sizes, &vacuum, &indexes, &slowQ, &bgw, &repl, &io, &settings, &pools, bloat)
 }
 
 // computeHostRates fills in disk/network per-second rates by diffing against
@@ -294,10 +259,9 @@ func (c *PGHealthCollector) computeHostRates(h postgres.PGHost) postgres.PGHost 
 }
 
 // computeIORates leaves the cumulative fields untouched (the UI reuses
-// /admin/api/metrics/history to derive rates from successive samples) but
-// updates the in-memory previous-sample baseline so the recommender can read
-// a rate via its own helpers in future. Today it primarily exists for
-// counter-reset detection consistency with computeHostRates.
+// /admin/api/metrics/history to derive rates from successive samples) and
+// only updates the in-memory baseline for counter-reset detection
+// consistency with computeHostRates.
 func (c *PGHealthCollector) computeIORates(io postgres.PGIO) postgres.PGIO {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -318,70 +282,6 @@ func (c *PGHealthCollector) computeIORates(io postgres.PGIO) postgres.PGIO {
 	return io
 }
 
-// collectPoolStats snapshots all dovetail connection pools.
-func (c *PGHealthCollector) collectPoolStats() pgPoolStats {
-	var ps pgPoolStats
-	write, read := c.backend.PoolStats()
-	if write != nil {
-		ps.Pools = append(ps.Pools, pgPoolStat{
-			Name: "write", TotalConns: write.TotalConns(), MaxConns: write.MaxConns(),
-			AcquiredConns: write.AcquiredConns(), AcquireCount: write.AcquireCount(),
-			AcquireDuration: write.AcquireDuration(),
-		})
-	}
-	if read != nil {
-		ps.Pools = append(ps.Pools, pgPoolStat{
-			Name: "read", TotalConns: read.TotalConns(), MaxConns: read.MaxConns(),
-			AcquiredConns: read.AcquiredConns(), AcquireCount: read.AcquireCount(),
-			AcquireDuration: read.AcquireDuration(),
-		})
-	}
-	if lp := c.backend.LivePollPoolStats(); lp != nil {
-		ps.Pools = append(ps.Pools, pgPoolStat{
-			Name: "live_poll", TotalConns: lp.TotalConns(), MaxConns: lp.MaxConns(),
-			AcquiredConns: lp.AcquiredConns(), AcquireCount: lp.AcquireCount(),
-			AcquireDuration: lp.AcquireDuration(),
-		})
-	}
-	if ls := c.backend.LeasePoolStats(); ls != nil {
-		ps.Pools = append(ps.Pools, pgPoolStat{
-			Name: "lease", TotalConns: ls.TotalConns(), MaxConns: ls.MaxConns(),
-			AcquiredConns: ls.AcquiredConns(), AcquireCount: ls.AcquireCount(),
-			AcquireDuration: ls.AcquireDuration(),
-		})
-	}
-	return ps
-}
-
-// recompute snapshots the latest set of inputs known to the recommender and
-// writes the resulting Advisory slice to the admin store. Pointer arguments
-// allow either tier to provide only the slices it just refreshed; the
-// recommender retains the most-recent of each kind.
-func (c *PGHealthCollector) recompute(
-	ctx context.Context,
-	overview *postgres.PGOverview,
-	locks *postgres.PGLocks,
-	sizes *postgres.PGSizes,
-	vacuum *postgres.PGVacuum,
-	indexes *postgres.PGIndexes,
-	slowQ *postgres.PGSlowQueries,
-	bgw *postgres.PGBGWriterWAL,
-	repl *postgres.PGReplication,
-	io *postgres.PGIO,
-	settings *postgres.PGSettings,
-	pools *pgPoolStats,
-	bloat []postgres.PGTableBloat,
-) {
-	feats := c.backend.Features(ctx)
-	advisories := c.recommender.Evaluate(feats, overview, locks, sizes, vacuum, indexes, slowQ, bgw, repl, io, settings, pools, bloat)
-	c.writeJSON(categoryPGRecommendations, recommendationsPayload{
-		Timestamp:  time.Now(),
-		Suppressed: !feats.IsVanilla(),
-		Flavor:     string(feats.Flavor),
-		Advisories: advisories,
-	})
-}
-
 func (c *PGHealthCollector) writeJSON(category string, payload any) {
 	b, err := json.Marshal(payload)
 	if err != nil {
@@ -391,17 +291,6 @@ func (c *PGHealthCollector) writeJSON(category string, payload any) {
 	if err := c.store.WriteSnapshot(category, b); err != nil {
 		logger.Debug("pg_health collector: write failed", "category", category, "error", err)
 	}
-}
-
-// recommendationsPayload is the JSON envelope written to the
-// pg_recommendations category. Suppressed=true means the recommender was
-// skipped entirely (non-vanilla flavor) and the UI should show a banner
-// instead of an empty state.
-type recommendationsPayload struct {
-	Timestamp  time.Time  `json:"ts"`
-	Suppressed bool       `json:"suppressed"`
-	Flavor     string     `json:"flavor"`
-	Advisories []Advisory `json:"advisories"`
 }
 
 // withTimestamp wraps any snapshot value with a server-side timestamp so the
