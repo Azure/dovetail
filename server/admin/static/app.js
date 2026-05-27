@@ -10,6 +10,10 @@
 
   var POLL_INTERVAL = 5000; // ms
   var HISTORY_DURATION = '1h';
+  // Per-array cap for time-series histories. Sized for the 1h window at 5s
+  // polling (720 samples) plus a small headroom for live samples that arrive
+  // between preload completion and the next ring-rollover.
+  var MAX_HISTORY_POINTS = 750;
 
   // ECharts theme colors matching style.css
   var COLORS = {
@@ -172,7 +176,7 @@
       totalEvents: prevTotal, // carried forward until fetchPGHealth patches it
       dataSize: data.data_size || 0,
     });
-    if (storageHistory.length > 60) storageHistory.shift();
+    if (storageHistory.length > MAX_HISTORY_POINTS) storageHistory.shift();
     renderStorageChart();
 
     // Leader badge
@@ -322,7 +326,7 @@
       eventsSec: eventsSec,
       activeWatchers: data.active_watchers || 0,
     });
-    if (watchDeliveryHistory.length > 60) watchDeliveryHistory.shift();
+    if (watchDeliveryHistory.length > MAX_HISTORY_POINTS) watchDeliveryHistory.shift();
 
     renderWatchDeliveryChart();
 
@@ -536,8 +540,7 @@
         writesSec: writesSec,
         avgLatencyMs: avgLatencyMs,
       });
-      // Keep last 60 data points (5 minutes at 5s intervals)
-      if (cmdqHistory.length > 60) cmdqHistory.shift();
+      if (cmdqHistory.length > MAX_HISTORY_POINTS) cmdqHistory.shift();
     } else {
       setText('cmdq-writes-sec', '—');
       setText('cmdq-avg-batch', '—');
@@ -576,7 +579,7 @@
       livePollTotal: data.live_poll ? data.live_poll.total_conns : 0,
       livePollBusy: data.live_poll ? data.live_poll.acquired_conns : 0,
     });
-    if (poolHistory.length > 60) poolHistory.shift();
+    if (poolHistory.length > MAX_HISTORY_POINTS) poolHistory.shift();
 
     renderPoolChart();
   }
@@ -607,7 +610,7 @@
       acceptsSec: acceptsSec,
       closesSec: closesSec,
     });
-    if (grpcConnHistory.length > 60) grpcConnHistory.shift();
+    if (grpcConnHistory.length > MAX_HISTORY_POINTS) grpcConnHistory.shift();
 
     renderGRPCConnChart();
   }
@@ -772,7 +775,7 @@
       rbBatchesSec:  rbBatchesSec,
       rmBatchesSec:  rmBatchesSec,
     });
-    if (readPipelineHistory.length > 60) readPipelineHistory.shift();
+    if (readPipelineHistory.length > MAX_HISTORY_POINTS) readPipelineHistory.shift();
 
     renderReadPipelineChart();
   }
@@ -818,7 +821,7 @@
       netRecvSec:   netRecvSec,
       netSentSec:   netSentSec,
     });
-    if (processHistory.length > 60) processHistory.shift();
+    if (processHistory.length > MAX_HISTORY_POINTS) processHistory.shift();
 
     renderProcessCpuChart();
     renderProcessMemChart();
@@ -2080,7 +2083,7 @@
 
   var pgCacheChart = null;
   var pgCacheHistory = []; // [{ts:Date, ratio:Number}]
-  var PG_CACHE_HISTORY_MAX = 60; // 5 minutes at 5s polling
+  var PG_CACHE_HISTORY_MAX = 750; // 1h at 5s polling (matches MAX_HISTORY_POINTS)
 
   function unwrap(env) {
     if (!env) return null;
@@ -2658,11 +2661,303 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Bootstrap
+  // History preloads — hydrate *History arrays from adminstore on page load.
+  //
+  // Each preload fetches /admin/api/metrics/history for a single category over
+  // HISTORY_DURATION, replays the same per-snapshot push logic as the live
+  // updateXxx() functions (threading a local prev state chronologically), and
+  // re-renders the chart once.
+  //
+  // To avoid races with live polls that fire concurrently, preloaded samples
+  // are merged via mergePreload() which only prepends samples older than the
+  // current oldest live sample. Module-level prev* state is deliberately NOT
+  // seeded from preloads — the first live tick produces its usual zero-delta
+  // first sample, and subsequent live deltas are computed against live state.
+  //
+  // The /admin/api/metrics/history endpoint returns [{ts, data}] in time order.
+  // ---------------------------------------------------------------------------
+
+  function fetchHistory(category) {
+    return fetch('api/metrics/history?category=' + category + '&duration=' + HISTORY_DURATION)
+      .then(function (resp) {
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return resp.json();
+      })
+      .then(function (entries) { return entries || []; });
+  }
+
+  // mergePreload prepends preloaded samples that are older than any existing
+  // live sample, preserving chronological order. arr items must have a .time
+  // Date field; preloaded items must use the same field name.
+  function mergePreload(arr, preloaded, cap) {
+    if (preloaded.length === 0) return;
+    var cutoff = arr.length > 0 ? arr[0].time.getTime() : Infinity;
+    var prefix = [];
+    for (var i = 0; i < preloaded.length; i++) {
+      if (preloaded[i].time.getTime() < cutoff) prefix.push(preloaded[i]);
+    }
+    if (prefix.length > 0) {
+      Array.prototype.unshift.apply(arr, prefix);
+    }
+    while (arr.length > cap) arr.shift();
+  }
+
+  function preloadRevisionHistory() {
+    return fetchHistory('revision').then(function (entries) {
+      if (entries.length === 0) return;
+      var preloaded = [];
+      for (var i = 0; i < entries.length; i++) {
+        var d = entries[i].data;
+        var ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
+        var prevTotal = preloaded.length > 0 ? preloaded[preloaded.length - 1].totalEvents : 0;
+        preloaded.push({
+          time: ts,
+          activeKeys: d.active_keys || 0,
+          totalEvents: prevTotal,
+          dataSize: d.data_size || 0,
+        });
+      }
+      mergePreload(storageHistory, preloaded, MAX_HISTORY_POINTS);
+      renderStorageChart();
+    }).catch(function (err) { console.warn('preload revision:', err); });
+  }
+
+  function preloadCmdqHistory() {
+    return fetchHistory('cmdq').then(function (entries) {
+      if (entries.length === 0) return;
+      var preloaded = [];
+      var prev = null;
+      var intervalSec = POLL_INTERVAL / 1000;
+      for (var i = 0; i < entries.length; i++) {
+        var d = entries[i].data;
+        var ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
+        if (prev) {
+          var dBatches = Math.max(0, d.batches_executed - prev.batches_executed);
+          var dCommands = Math.max(0, d.commands_processed - prev.commands_processed);
+          var dExecNs = Math.max(0, d.total_exec_time_ns - prev.total_exec_time_ns);
+          var writesSec = dCommands / intervalSec;
+          var avgLatencyMs = dBatches > 0 ? (dExecNs / dBatches / 1e6) : 0;
+          preloaded.push({ time: ts, writesSec: writesSec, avgLatencyMs: avgLatencyMs });
+        }
+        prev = {
+          batches_executed: d.batches_executed,
+          commands_processed: d.commands_processed,
+          total_exec_time_ns: d.total_exec_time_ns,
+          key_overlap_waits: d.key_overlap_waits,
+        };
+      }
+      mergePreload(cmdqHistory, preloaded, MAX_HISTORY_POINTS);
+      renderCmdqChart();
+    }).catch(function (err) { console.warn('preload cmdq:', err); });
+  }
+
+  function preloadPoolHistory() {
+    return fetchHistory('pool').then(function (entries) {
+      if (entries.length === 0) return;
+      var preloaded = [];
+      for (var i = 0; i < entries.length; i++) {
+        var d = entries[i].data;
+        var ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
+        if (!d || !d.write || !d.read) continue;
+        preloaded.push({
+          time: ts,
+          writeTotal: d.write.total_conns,
+          writeBusy: d.write.acquired_conns,
+          readTotal: d.read.total_conns,
+          readBusy: d.read.acquired_conns,
+          livePollTotal: d.live_poll ? d.live_poll.total_conns : 0,
+          livePollBusy: d.live_poll ? d.live_poll.acquired_conns : 0,
+        });
+      }
+      mergePreload(poolHistory, preloaded, MAX_HISTORY_POINTS);
+      renderPoolChart();
+    }).catch(function (err) { console.warn('preload pool:', err); });
+  }
+
+  function preloadGRPCConnHistory() {
+    return fetchHistory('grpcconn').then(function (entries) {
+      if (entries.length === 0) return;
+      var preloaded = [];
+      var prev = null;
+      var intervalSec = POLL_INTERVAL / 1000;
+      for (var i = 0; i < entries.length; i++) {
+        var d = entries[i].data;
+        var ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
+        var acceptsSec = 0, closesSec = 0;
+        if (prev) {
+          var da = d.total_accepts - prev.total_accepts;
+          var dc = d.total_closes - prev.total_closes;
+          if (da >= 0) acceptsSec = da / intervalSec;
+          if (dc >= 0) closesSec = dc / intervalSec;
+        }
+        preloaded.push({
+          time: ts,
+          active: d.active_conns || 0,
+          watchStreams: d.watch_streams || 0,
+          acceptsSec: acceptsSec,
+          closesSec: closesSec,
+        });
+        prev = { total_accepts: d.total_accepts, total_closes: d.total_closes };
+      }
+      mergePreload(grpcConnHistory, preloaded, MAX_HISTORY_POINTS);
+      renderGRPCConnChart();
+    }).catch(function (err) { console.warn('preload grpcconn:', err); });
+  }
+
+  function preloadWatchHistory() {
+    return fetchHistory('watch').then(function (entries) {
+      if (entries.length === 0) return;
+      var preloaded = [];
+      var prev = null;
+      var intervalSec = POLL_INTERVAL / 1000;
+      for (var i = 0; i < entries.length; i++) {
+        var d = entries[i].data;
+        var ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
+        var eventsSec = 0;
+        if (prev && d.events_delivered >= prev.events_delivered) {
+          eventsSec = (d.events_delivered - prev.events_delivered) / intervalSec;
+        }
+        preloaded.push({
+          time: ts,
+          eventsSec: eventsSec,
+          activeWatchers: d.active_watchers || 0,
+        });
+        prev = { events_delivered: d.events_delivered };
+      }
+      mergePreload(watchDeliveryHistory, preloaded, MAX_HISTORY_POINTS);
+      renderWatchDeliveryChart();
+    }).catch(function (err) { console.warn('preload watch:', err); });
+  }
+
+  function preloadReadPipelineHistory() {
+    return fetchHistory('readpipeline').then(function (entries) {
+      if (entries.length === 0) return;
+      var preloaded = [];
+      var prev = null;
+      var intervalSec = POLL_INTERVAL / 1000;
+      for (var i = 0; i < entries.length; i++) {
+        var d = entries[i].data;
+        var ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
+        var klbBatchesSec = 0, rbBatchesSec = 0, rmBatchesSec = 0;
+        if (prev) {
+          klbBatchesSec = Math.max(0, d.klb_batches_executed - prev.klb_batches_executed) / intervalSec;
+          rbBatchesSec  = Math.max(0, d.rb_batches_executed  - prev.rb_batches_executed)  / intervalSec;
+          rmBatchesSec  = Math.max(0, d.rm_batches_executed  - prev.rm_batches_executed)  / intervalSec;
+        }
+        preloaded.push({
+          time: ts,
+          klbBatchesSec: klbBatchesSec,
+          rbBatchesSec: rbBatchesSec,
+          rmBatchesSec: rmBatchesSec,
+        });
+        prev = {
+          klb_batches_executed: d.klb_batches_executed,
+          rb_batches_executed:  d.rb_batches_executed,
+          rm_batches_executed:  d.rm_batches_executed,
+        };
+      }
+      mergePreload(readPipelineHistory, preloaded, MAX_HISTORY_POINTS);
+      renderReadPipelineChart();
+    }).catch(function (err) { console.warn('preload readpipeline:', err); });
+  }
+
+  function preloadProcessHistory() {
+    return fetchHistory('process').then(function (entries) {
+      if (entries.length === 0) return;
+      var preloaded = [];
+      var prev = null;
+      var intervalSec = POLL_INTERVAL / 1000;
+      for (var i = 0; i < entries.length; i++) {
+        var d = entries[i].data;
+        var ts = d.ts ? new Date(d.ts) : (entries[i].ts ? new Date(entries[i].ts) : new Date());
+        var diskReadSec = 0, diskWriteSec = 0, netRecvSec = 0, netSentSec = 0;
+        if (prev) {
+          diskReadSec  = Math.max(0, d.disk_read_bytes  - prev.disk_read_bytes)  / intervalSec;
+          diskWriteSec = Math.max(0, d.disk_write_bytes - prev.disk_write_bytes) / intervalSec;
+          netRecvSec   = Math.max(0, d.net_recv_bytes   - prev.net_recv_bytes)   / intervalSec;
+          netSentSec   = Math.max(0, d.net_sent_bytes   - prev.net_sent_bytes)   / intervalSec;
+        }
+        if (d.num_cpu) processNumCPU = d.num_cpu;
+        preloaded.push({
+          time: ts,
+          cpuCores:       (d.cpu_percent || 0) / 100,
+          rssBytes:       d.rss_bytes || 0,
+          heapAllocBytes: d.heap_alloc_bytes || 0,
+          heapInUseBytes: d.heap_in_use_bytes || 0,
+          heapSysBytes:   d.heap_sys_bytes || 0,
+          gcEvents:       d.gc_events || [],
+          diskReadSec:    diskReadSec,
+          diskWriteSec:   diskWriteSec,
+          netRecvSec:     netRecvSec,
+          netSentSec:     netSentSec,
+        });
+        prev = {
+          disk_read_bytes:  d.disk_read_bytes,
+          disk_write_bytes: d.disk_write_bytes,
+          net_recv_bytes:   d.net_recv_bytes,
+          net_sent_bytes:   d.net_sent_bytes,
+        };
+      }
+      mergePreload(processHistory, preloaded, MAX_HISTORY_POINTS);
+      renderProcessCpuChart();
+      renderProcessMemChart();
+      renderProcessNetChart();
+      renderProcessDiskChart();
+    }).catch(function (err) { console.warn('preload process:', err); });
+  }
+
+  // preloadPGCacheHistory hydrates pgCacheHistory from pg_overview snapshots.
+  // pg_overview entries are wrapped: entry.data = {ts, snapshot: {cache_hit_ratio, ...}}.
+  function preloadPGCacheHistory() {
+    return fetchHistory('pg_overview').then(function (entries) {
+      if (entries.length === 0) return;
+      // pgCacheHistory uses field name `ts` (not `time`), so merge manually.
+      var preloaded = [];
+      for (var i = 0; i < entries.length; i++) {
+        var wrapper = entries[i].data;
+        if (!wrapper) continue;
+        var snap = wrapper.snapshot || wrapper;
+        if (!snap) continue;
+        var ts = wrapper.ts ? new Date(wrapper.ts) : (entries[i].ts ? new Date(entries[i].ts) : new Date());
+        preloaded.push({ ts: ts, ratio: snap.cache_hit_ratio || 0 });
+      }
+      if (preloaded.length === 0) return;
+      var cutoff = pgCacheHistory.length > 0 ? pgCacheHistory[0].ts.getTime() : Infinity;
+      var prefix = [];
+      for (var j = 0; j < preloaded.length; j++) {
+        if (preloaded[j].ts.getTime() < cutoff) prefix.push(preloaded[j]);
+      }
+      if (prefix.length > 0) Array.prototype.unshift.apply(pgCacheHistory, prefix);
+      while (pgCacheHistory.length > PG_CACHE_HISTORY_MAX) pgCacheHistory.shift();
+      updateCacheChart();
+    }).catch(function (err) { console.warn('preload pg_cache:', err); });
+  }
+
+  function preloadAllHistories() {
+    // Fire all preloads in parallel; failures of any one are isolated by
+    // their own .catch handlers.
+    return Promise.all([
+      preloadRevisionHistory(),
+      preloadCmdqHistory(),
+      preloadPoolHistory(),
+      preloadGRPCConnHistory(),
+      preloadWatchHistory(),
+      preloadReadPipelineHistory(),
+      preloadProcessHistory(),
+      preloadPGCacheHistory(),
+    ]);
+  }
+
   // ---------------------------------------------------------------------------
 
   // Initialise tabs before first fetch so the correct panel is visible
   initTabs();
+
+  // Preload historical data from adminstore, then start live polling. Live
+  // polls fire concurrently with preloads (so the page is responsive
+  // immediately); the preload completions seed prev* state with the most
+  // recent historical sample so deltas remain correct.
+  preloadAllHistories();
   fetchMetrics();
   fetchRPCHistory();
   fetchPGHealth();
