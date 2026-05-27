@@ -721,17 +721,22 @@ func (s *Server) Open(ctx context.Context) error {
 			// a large negative spike at the restart boundary. Must run before
 			// AdminCollector.Start so the first collected snapshot already
 			// reflects the seeded values.
-			if data, rerr := store.ReadLatest("rpc"); rerr == nil && len(data) > 0 {
+			if data, rerr := store.ReadLatest("rpc"); rerr != nil {
+				logger.WarnContext(ctx, "Failed to read stored RPC snapshot for seeding", "error", rerr)
+			} else if len(data) == 0 {
+				logger.InfoContext(ctx, "No prior RPC snapshot found in adminstore; recorder starts empty")
+			} else {
 				var wrapper struct {
 					Methods []MethodSnapshot `json:"methods"`
 				}
-				if uerr := json.Unmarshal(data, &wrapper); uerr == nil && len(wrapper.Methods) > 0 {
+				if uerr := json.Unmarshal(data, &wrapper); uerr != nil {
+					logger.WarnContext(ctx, "Failed to parse stored RPC snapshot", "error", uerr)
+				} else if len(wrapper.Methods) == 0 {
+					logger.InfoContext(ctx, "Stored RPC snapshot has no methods; recorder starts empty")
+				} else {
 					s.metricsRecorder.Seed(wrapper.Methods)
 					logger.InfoContext(ctx, "Restored RPC metrics from adminstore",
 						"methods", len(wrapper.Methods))
-				} else if uerr != nil {
-					logger.WarnContext(ctx, "Failed to parse stored RPC snapshot",
-						"error", uerr)
 				}
 			}
 			s.adminCollector = NewAdminCollector(store, s, s.metricsRecorder)

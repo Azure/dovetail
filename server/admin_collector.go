@@ -139,9 +139,18 @@ func (c *AdminCollector) collectRPCMetrics() {
 		return
 	}
 
+	methods := c.recorder.Snapshot()
+	// Skip writes when the recorder has no methods registered yet. Otherwise we
+	// would overwrite a meaningful pre-restart snapshot in the same time bucket
+	// with an empty one, breaking Seed on the next restart (which reads the most
+	// recent entry and skips when methods is empty).
+	if len(methods) == 0 {
+		return
+	}
+
 	snap := RPCSnapshot{
 		Timestamp:        time.Now(),
-		Methods:          c.recorder.Snapshot(),
+		Methods:          methods,
 		HistogramBuckets: HistogramBucketsMs(),
 	}
 

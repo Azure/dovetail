@@ -97,7 +97,7 @@ func Open(dir string, maxDiskUsage int64) (*Store, error) {
 		L0CompactionThreshold:       l0CompactionThreshold,
 		L0StopWritesThreshold:       l0CompactionThreshold * l0StopWritesMultiplier,
 		LBaseMaxBytes:               64 << 20,
-		DisableWAL:                  true,
+		DisableWAL:                  false,
 		Cache:                       cache,
 		MaxConcurrentCompactions:    func() int { return 1 },
 		FormatMajorVersion:          pebble.FormatNewest,
