@@ -211,6 +211,7 @@
   }
 
   // renderStorageChart renders a dual-Y-axis time-series: keys (left) + DB size (right).
+  var storageChartInited = false;
   function renderStorageChart() {
     if (storageHistory.length < 2) return;
     if (!storageChart) {
@@ -227,76 +228,91 @@
       dbSize.push([t, entry.dataSize]);
     }
 
-    storageChart.setOption({
-      backgroundColor: CHART_DEFAULTS.backgroundColor,
-      textStyle: CHART_DEFAULTS.textStyle,
-      grid: { top: 14, right: 50, bottom: 36, left: 8, containLabel: true },
-      tooltip: {
-        trigger: 'axis',
-        axisPointer: { type: 'line', axis: 'x' },
-        backgroundColor: COLORS.surface,
-        borderColor: COLORS.border,
-        textStyle: { color: COLORS.text, fontSize: 12 },
-        formatter: function (params) {
-          var d = new Date(params[0].value[0]);
-          var html = '<b>' + fmtTime(d) + '</b>';
-          for (var i = 0; i < params.length; i++) {
-            var v = params[i].value[1];
-            var formatted = params[i].seriesName === 'DB Size' ? fmtBytes(v) : fmtCompact(v);
-            html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + formatted;
-          }
-          return html;
-        },
-      },
-      legend: {
-        show: true, bottom: 0, left: 'center',
-        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
-        itemWidth: 12, itemHeight: 8,
-      },
-      xAxis: {
-        type: 'time',
-        axisLine: { lineStyle: { color: COLORS.border } },
-        axisLabel: { color: COLORS.textMuted, fontSize: 10 },
-        axisTick: { show: false },
-        splitLine: { show: false },
-      },
-      yAxis: [
-        {
-          type: 'value', min: 0,
-          splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
-          axisLabel: {
-            color: COLORS.textMuted, fontSize: 10,
-            formatter: function (v) { return fmtCompact(v); },
+    if (!storageChartInited) {
+      storageChartInited = true;
+      storageChart.setOption({
+        backgroundColor: CHART_DEFAULTS.backgroundColor,
+        textStyle: CHART_DEFAULTS.textStyle,
+        animation: false,
+        grid: { top: 14, right: 50, bottom: 36, left: 8, containLabel: true },
+        tooltip: {
+          trigger: 'axis',
+          axisPointer: { type: 'line', axis: 'x' },
+          backgroundColor: COLORS.surface,
+          borderColor: COLORS.border,
+          textStyle: { color: COLORS.text, fontSize: 12 },
+          formatter: function (params) {
+            var d = new Date(params[0].value[0]);
+            var html = '<b>' + fmtTime(d) + '</b>';
+            for (var i = 0; i < params.length; i++) {
+              var v = params[i].value[1];
+              var formatted = params[i].seriesName === 'DB Size' ? fmtBytes(v) : fmtCompact(v);
+              html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + formatted;
+            }
+            return html;
           },
         },
-        {
-          type: 'value', min: 0,
+        legend: {
+          show: true, bottom: 0, left: 'center',
+          textStyle: { color: COLORS.textSecondary, fontSize: 11 },
+          itemWidth: 12, itemHeight: 8,
+        },
+        xAxis: {
+          type: 'time',
+          axisLine: { lineStyle: { color: COLORS.border } },
+          axisLabel: {
+            color: COLORS.textMuted, fontSize: 10,
+            formatter: function (value) { return fmtTime(new Date(value)); },
+          },
+          axisTick: { show: false },
           splitLine: { show: false },
-          axisLabel: {
-            color: COLORS.textMuted, fontSize: 10,
-            formatter: function (v) { return fmtBytes(v); },
+        },
+        yAxis: [
+          {
+            type: 'value', min: 0,
+            splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
+            axisLabel: {
+              color: COLORS.textMuted, fontSize: 10,
+              formatter: function (v) { return fmtCompact(v); },
+            },
           },
-        },
-      ],
-      series: [
-        {
-          name: 'Active Keys', type: 'line', data: activeKeys, yAxisIndex: 0,
-          lineStyle: { color: COLORS.success, width: 2 },
-          itemStyle: { color: COLORS.success }, symbol: 'none',
-        },
-        {
-          name: 'All Keys', type: 'line', data: allKeys, yAxisIndex: 0,
-          lineStyle: { color: COLORS.primary, width: 2 },
-          itemStyle: { color: COLORS.primary }, symbol: 'none',
-        },
-        {
-          name: 'DB Size', type: 'line', data: dbSize, yAxisIndex: 1,
-          lineStyle: { color: COLORS.warning, width: 2 },
-          itemStyle: { color: COLORS.warning }, symbol: 'none',
-          areaStyle: { color: COLORS.warning, opacity: 0.06 },
-        },
-      ],
-    });
+          {
+            type: 'value', min: 0,
+            splitLine: { show: false },
+            axisLabel: {
+              color: COLORS.textMuted, fontSize: 10,
+              formatter: function (v) { return fmtBytes(v); },
+            },
+          },
+        ],
+        series: [
+          {
+            name: 'Active Keys', type: 'line', data: activeKeys, yAxisIndex: 0,
+            lineStyle: { color: COLORS.success, width: 2 },
+            itemStyle: { color: COLORS.success }, symbol: 'none',
+          },
+          {
+            name: 'All Keys', type: 'line', data: allKeys, yAxisIndex: 0,
+            lineStyle: { color: COLORS.primary, width: 2 },
+            itemStyle: { color: COLORS.primary }, symbol: 'none',
+          },
+          {
+            name: 'DB Size', type: 'line', data: dbSize, yAxisIndex: 1,
+            lineStyle: { color: COLORS.warning, width: 2 },
+            itemStyle: { color: COLORS.warning }, symbol: 'none',
+            areaStyle: { color: COLORS.warning, opacity: 0.06 },
+          },
+        ],
+      });
+    } else {
+      storageChart.setOption({
+        series: [
+          { data: activeKeys },
+          { data: allKeys },
+          { data: dbSize },
+        ],
+      });
+    }
   }
 
   function updateWatch(data) {
