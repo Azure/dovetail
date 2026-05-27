@@ -15,6 +15,10 @@
   // between preload completion and the next ring-rollover.
   var MAX_HISTORY_POINTS = 750;
 
+  // Hero stats — aggregate RPC request/s tracking
+  var prevTotalRPCCount = null;
+  var prevRPCTimestamp = null;
+
   // ECharts theme colors matching style.css
   var COLORS = {
     primary: '#3385ff',
@@ -2051,6 +2055,48 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Hero stats (top of Overview)
+  // ---------------------------------------------------------------------------
+
+  function updateHeroStats(data) {
+    // Postgres disk
+    if (data.revision && data.revision.data_size) {
+      setText('hero-pg-disk', fmtBytes(data.revision.data_size));
+    }
+    // Dovetail disk (bitcache + adminstore)
+    var dtDisk = 0;
+    if (data.cache) {
+      dtDisk += (data.cache.data_size || 0) + (data.cache.adminstore_disk_size || 0);
+    }
+    setText('hero-dt-disk', dtDisk > 0 ? fmtBytes(dtDisk) : '—');
+    // Total keys
+    if (data.revision && data.revision.active_keys != null) {
+      setText('hero-keys', fmtCompact(data.revision.active_keys));
+    }
+    // Watchers
+    if (data.watch && data.watch.active_streams != null) {
+      setText('hero-watchers', String(data.watch.active_streams));
+    }
+    // Requests/sec (delta of total RPC count / elapsed seconds)
+    if (data.rpc && data.rpc.methods && data.rpc.methods.length > 0) {
+      var totalCount = 0;
+      for (var i = 0; i < data.rpc.methods.length; i++) {
+        totalCount += (data.rpc.methods[i].count || 0);
+      }
+      var now = Date.now();
+      if (prevTotalRPCCount !== null && prevRPCTimestamp !== null) {
+        var elapsed = (now - prevRPCTimestamp) / 1000;
+        if (elapsed > 0) {
+          var rps = (totalCount - prevTotalRPCCount) / elapsed;
+          setText('hero-rps', rps < 10 ? rps.toFixed(1) : Math.round(rps).toLocaleString());
+        }
+      }
+      prevTotalRPCCount = totalCount;
+      prevRPCTimestamp = now;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Data fetching
   // ---------------------------------------------------------------------------
 
@@ -2061,6 +2107,7 @@
         return resp.json();
       })
       .then(function (data) {
+        updateHeroStats(data);
         updateRevision(data.revision);
         updateWatch(data.watch);
         updateRPC(data.rpc);

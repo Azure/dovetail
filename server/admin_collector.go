@@ -420,6 +420,8 @@ type CacheSnapshot struct {
 	FlushedEntries  int64   `json:"flushed_entries"`
 	FlushErrors     int64   `json:"flush_errors"`
 	PendingFlushes  int64   `json:"pending_flushes"`
+	// AdminStore disk usage
+	AdminStoreDiskSize int64 `json:"adminstore_disk_size"`
 }
 
 func (c *AdminCollector) collectCacheStats() {
@@ -457,6 +459,8 @@ func (c *AdminCollector) collectCacheStats() {
 		snap.FlushErrors = ms.FlushErrors
 		snap.PendingFlushes = ms.PendingFlushes
 	}
+
+	snap.AdminStoreDiskSize = c.store.DiskUsage()
 
 	data, err := json.Marshal(snap)
 	if err != nil {
