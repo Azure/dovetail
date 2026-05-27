@@ -150,8 +150,14 @@ func (r *MetricsRecorder) Snapshot() []MethodSnapshot {
 		// latencies for an idle method.
 		newSamples := count - prevCount
 		if newSamples > 0 {
-			// Determine how many samples to read from the ring buffer
-			sampleCount := count
+			// Read exactly newSamples-many entries from the tail of the
+			// ring buffer (capped to ringBufferSize for very busy
+			// methods). Reading only what arrived since the previous
+			// snapshot keeps stats fresh and also makes Seed() correct:
+			// seeded counters bump count without writing ring entries,
+			// so the next Snapshot legitimately sees newSamples equal to
+			// the number of real Record() calls since seeding.
+			sampleCount := newSamples
 			if sampleCount > ringBufferSize {
 				sampleCount = ringBufferSize
 			}
@@ -207,6 +213,66 @@ func (r *MetricsRecorder) Snapshot() []MethodSnapshot {
 	})
 
 	return snapshots
+}
+
+// grpcCodeByName maps gRPC status code names (as produced by codes.Code.String())
+// back to their codes.Code value. Used by Seed to round-trip ErrorsByCode entries
+// from a persisted MethodSnapshot. Unknown names are silently dropped so that
+// future additions to grpc-go's code set do not cause restore failures.
+var grpcCodeByName = map[string]codes.Code{
+	"OK":                 codes.OK,
+	"Canceled":           codes.Canceled,
+	"Unknown":            codes.Unknown,
+	"InvalidArgument":    codes.InvalidArgument,
+	"DeadlineExceeded":   codes.DeadlineExceeded,
+	"NotFound":           codes.NotFound,
+	"AlreadyExists":      codes.AlreadyExists,
+	"PermissionDenied":   codes.PermissionDenied,
+	"ResourceExhausted":  codes.ResourceExhausted,
+	"FailedPrecondition": codes.FailedPrecondition,
+	"Aborted":            codes.Aborted,
+	"OutOfRange":         codes.OutOfRange,
+	"Unimplemented":      codes.Unimplemented,
+	"Internal":           codes.Internal,
+	"Unavailable":        codes.Unavailable,
+	"DataLoss":           codes.DataLoss,
+	"Unauthenticated":    codes.Unauthenticated,
+}
+
+// Seed initializes per-method cumulative counters from a previously persisted
+// snapshot, typically the most recent "rpc" entry in adminstore. This restores
+// continuity of the Count / ErrorCount / ErrorsByCode totals across a dovetail
+// restart so the admin dashboard's per-second throughput chart (which computes
+// delta(count) between adjacent history samples) does not produce a large
+// negative spike at the restart boundary.
+//
+// Latency percentiles, histogram, and the ring buffer are NOT restored — they
+// regenerate within a few seconds of new traffic. lastSnapshotCount is set
+// equal to Count so the first post-restart Snapshot() correctly reports zero
+// new samples and does not attempt to read from the empty ring buffer.
+//
+// Seed must be called before the first Record() call. It is not safe to call
+// concurrently with Record or Snapshot.
+func (r *MetricsRecorder) Seed(snapshots []MethodSnapshot) {
+	for i := range snapshots {
+		snap := snapshots[i]
+		if snap.Method == "" {
+			continue
+		}
+		mm := r.getOrCreateMethod(snap.Method)
+		mm.count.Store(snap.Count)
+		mm.errorCount.Store(snap.ErrorCount)
+		mm.lastSnapshotCount.Store(snap.Count)
+		for name, n := range snap.ErrorsByCode {
+			code, ok := grpcCodeByName[name]
+			if !ok {
+				continue
+			}
+			counter := &atomic.Int64{}
+			counter.Store(n)
+			mm.errorsByCode.Store(code, counter)
+		}
+	}
 }
 
 // getOrCreateMethod returns the methodMetrics for the given method, creating

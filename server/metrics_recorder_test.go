@@ -279,3 +279,94 @@ func TestMetricsRecorderIdleMethodReportsZero(t *testing.T) {
 	assert.Greater(t, snap3[0].P50Ms, 0.0, "resumed snapshot should have non-zero p50")
 	assert.NotNil(t, snap3[0].Histogram, "resumed snapshot should have histogram")
 }
+
+func TestSeed_RestoresCounters(t *testing.T) {
+	t.Parallel()
+
+	r := NewMetricsRecorder()
+	r.Seed([]MethodSnapshot{{
+		Method:     "/etcdserverpb.KV/Range",
+		Count:      1000,
+		ErrorCount: 5,
+	}})
+
+	snap := r.Snapshot()
+	require.Len(t, snap, 1)
+	assert.Equal(t, "/etcdserverpb.KV/Range", snap[0].Method)
+	assert.Equal(t, int64(1000), snap[0].Count)
+	assert.Equal(t, int64(5), snap[0].ErrorCount)
+	// Latency stats must be zero because no ring data was restored and
+	// lastSnapshotCount == Count means Snapshot sees zero new samples.
+	assert.Equal(t, 0.0, snap[0].P50Ms)
+	assert.Equal(t, 0.0, snap[0].P95Ms)
+	assert.Equal(t, 0.0, snap[0].P99Ms)
+	assert.Empty(t, snap[0].Histogram)
+
+	// A second Snapshot() with no new traffic must not double-report counts.
+	snap2 := r.Snapshot()
+	require.Len(t, snap2, 1)
+	assert.Equal(t, int64(1000), snap2[0].Count)
+	assert.Equal(t, int64(5), snap2[0].ErrorCount)
+}
+
+func TestSeed_DoesNotPopulateRingBuffer(t *testing.T) {
+	t.Parallel()
+
+	r := NewMetricsRecorder()
+	r.Seed([]MethodSnapshot{{
+		Method: "/m",
+		Count:  500,
+		// Histogram value in the seed input must be ignored — we only
+		// restore counters, not the ring buffer.
+		Histogram: []int64{1, 2, 3, 4, 5, 6, 7, 8},
+	}})
+
+	snap := r.Snapshot()
+	require.Len(t, snap, 1)
+	assert.Empty(t, snap[0].Histogram, "ring buffer should be empty after Seed")
+	assert.Equal(t, 0.0, snap[0].P50Ms)
+}
+
+func TestSeed_RoundtripsErrorsByCode(t *testing.T) {
+	t.Parallel()
+
+	r := NewMetricsRecorder()
+	r.Seed([]MethodSnapshot{{
+		Method: "/m",
+		Count:  10,
+		ErrorsByCode: map[string]int64{
+			"NotFound":    7,
+			"Unavailable": 3,
+			"MadeUpCode":  99, // unknown name must be silently dropped
+		},
+	}})
+
+	snap := r.Snapshot()
+	require.Len(t, snap, 1)
+	require.NotNil(t, snap[0].ErrorsByCode)
+	assert.Equal(t, int64(7), snap[0].ErrorsByCode["NotFound"])
+	assert.Equal(t, int64(3), snap[0].ErrorsByCode["Unavailable"])
+	_, hasUnknown := snap[0].ErrorsByCode["MadeUpCode"]
+	assert.False(t, hasUnknown, "unknown code names must be dropped")
+}
+
+func TestSeed_RecordAfterSeedIncrementsFromSeedValue(t *testing.T) {
+	t.Parallel()
+
+	r := NewMetricsRecorder()
+	r.Seed([]MethodSnapshot{{
+		Method: "/m",
+		Count:  100,
+	}})
+
+	// One fresh RPC after restart.
+	r.Record("/m", 5*time.Millisecond, nil)
+
+	snap := r.Snapshot()
+	require.Len(t, snap, 1)
+	// Critical: counts continue from the seed value, not from zero.
+	assert.Equal(t, int64(101), snap[0].Count)
+	// And the single new sample populates the ring so percentiles are non-zero.
+	assert.Greater(t, snap[0].P50Ms, 0.0)
+	assert.NotEmpty(t, snap[0].Histogram)
+}

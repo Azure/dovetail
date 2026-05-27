@@ -715,6 +715,25 @@ func (s *Server) Open(ctx context.Context) error {
 			logger.WarnContext(ctx, "Failed to open admin metrics store, admin UI metrics disabled", "error", err)
 		} else {
 			s.adminStore = store
+			// Seed RPC counters from the most recent persisted snapshot so
+			// per-method Count / ErrorCount / ErrorsByCode survive a dovetail
+			// restart. Without this, the chart's delta(count) math produces
+			// a large negative spike at the restart boundary. Must run before
+			// AdminCollector.Start so the first collected snapshot already
+			// reflects the seeded values.
+			if data, rerr := store.ReadLatest("rpc"); rerr == nil && len(data) > 0 {
+				var wrapper struct {
+					Methods []MethodSnapshot `json:"methods"`
+				}
+				if uerr := json.Unmarshal(data, &wrapper); uerr == nil && len(wrapper.Methods) > 0 {
+					s.metricsRecorder.Seed(wrapper.Methods)
+					logger.InfoContext(ctx, "Restored RPC metrics from adminstore",
+						"methods", len(wrapper.Methods))
+				} else if uerr != nil {
+					logger.WarnContext(ctx, "Failed to parse stored RPC snapshot",
+						"error", uerr)
+				}
+			}
 			s.adminCollector = NewAdminCollector(store, s, s.metricsRecorder)
 			s.adminCollector.Start(ctx)
 			// Start PG health collector when the backend is postgres and the
