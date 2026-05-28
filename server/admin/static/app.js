@@ -3240,7 +3240,7 @@
     }
 
     // Update active link
-    var links = document.querySelectorAll('.tab-bar a');
+    var links = document.querySelectorAll('.sidebar-nav a');
     for (var i = 0; i < links.length; i++) {
       var link = links[i];
       if (link.getAttribute('data-tab') === tabId) {
@@ -3283,7 +3283,7 @@
 
   // initTabs wires up click handlers and activates the initial tab from the hash.
   function initTabs() {
-    var links = document.querySelectorAll('.tab-bar a');
+    var links = document.querySelectorAll('.sidebar-nav a');
     for (var i = 0; i < links.length; i++) {
       (function (link) {
         link.addEventListener('click', function (e) {

@@ -34,34 +34,19 @@ html, body {
   height: 100%;
 }
 
-/* Header */
-.header {
+/* App shell */
+.app-layout {
+  min-height: 100vh;
   display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 16px 24px;
-  background: var(--bg-surface);
-  border-bottom: 1px solid var(--border-color);
 }
 
-.header img {
-  height: 28px;
-  width: auto;
+.main-content {
+  flex: 1;
+  min-width: 0;
+  margin-left: 56px;
 }
 
-.header h1 {
-  font-size: 18px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.header .subtitle {
-  font-size: 12px;
-  color: var(--text-secondary);
-  margin-left: auto;
-}
-
-.header .status-dot {
+.status-dot {
   display: inline-block;
   width: 8px;
   height: 8px;
@@ -71,7 +56,7 @@ html, body {
   animation: pulse 2s ease-in-out infinite;
 }
 
-.header .status-dot.stale {
+.status-dot.stale {
   background: var(--color-warning);
 }
 
@@ -93,42 +78,146 @@ html, body {
   50% { opacity: 0.5; }
 }
 
-/* ── Tab Navigation Bar ───────────────────────────────────────────────── */
-.tab-bar {
+/* ── Hover-expand sidebar navigation ─────────────────────────────────── */
+.sidebar {
+  position: fixed;
+  inset: 0 auto 0 0;
+  z-index: 50;
+  width: 56px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border-color);
+  overflow: hidden;
+  transition: width 0.18s ease;
+}
+
+.sidebar:hover,
+.sidebar:focus-within {
+  width: 200px;
+  box-shadow: 8px 0 24px rgba(0,0,0,0.22);
+}
+
+.sidebar-brand {
+  height: 58px;
   display: flex;
   align-items: center;
-  gap: 0;
-  padding: 0 24px;
-  background: var(--bg-surface);
+  gap: 12px;
+  padding: 0 14px;
   border-bottom: 1px solid var(--border-color);
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
+  white-space: nowrap;
 }
 
-.tab-bar::-webkit-scrollbar {
-  height: 0;
+.sidebar-brand img {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
 }
 
-.tab-bar a {
-  display: inline-block;
-  padding: 12px 18px;
-  font-size: 13px;
-  font-weight: 500;
+.sidebar-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.sidebar:hover .sidebar-title,
+.sidebar:focus-within .sidebar-title,
+.sidebar:hover .sidebar-footer .nav-label,
+.sidebar:focus-within .sidebar-footer .nav-label {
+  opacity: 1;
+}
+
+.sidebar .health-dot {
+  margin-left: auto;
+  flex: 0 0 auto;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.sidebar:hover .health-dot,
+.sidebar:focus-within .health-dot {
+  opacity: 1;
+}
+
+.sidebar-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 8px;
+}
+
+.sidebar-nav a {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 184px;
+  height: 40px;
+  padding: 0 12px;
   color: var(--text-muted);
   text-decoration: none;
-  white-space: nowrap;
-  border-bottom: 2px solid transparent;
-  margin-bottom: -1px;
-  transition: color 0.15s, border-color 0.15s;
+  border-radius: 8px;
+  transition: color 0.15s, background 0.15s;
 }
 
-.tab-bar a:hover {
+.sidebar-nav a::before {
+  content: '';
+  position: absolute;
+  left: -8px;
+  top: 9px;
+  width: 3px;
+  height: 22px;
+  border-radius: 0 2px 2px 0;
+  background: transparent;
+}
+
+.sidebar-nav a:hover {
   color: var(--text-secondary);
+  background: rgba(255,255,255,0.04);
 }
 
-.tab-bar a.active {
+.sidebar-nav a.active {
   color: var(--color-primary-light);
-  border-bottom-color: var(--color-primary-light);
+  background: rgba(0, 102, 255, 0.12);
+}
+
+.sidebar-nav a.active::before {
+  background: var(--color-primary-light);
+}
+
+.nav-icon {
+  width: 20px;
+  flex: 0 0 20px;
+  text-align: center;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.nav-label {
+  font-size: 13px;
+  font-weight: 600;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.sidebar:hover .nav-label,
+.sidebar:focus-within .nav-label {
+  opacity: 1;
+}
+
+.sidebar-footer {
+  margin-top: auto;
+  height: 46px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 16px;
+  border-top: 1px solid var(--border-color);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  font-size: 12px;
 }
 
 /* ── Tab Panel visibility ─────────────────────────────────────────────── */
