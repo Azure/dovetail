@@ -41,7 +41,7 @@ func (m *mockBroadcasterStorer) CompactedRevision() int64       { return m.compa
 func (m *mockBroadcasterStorer) RefreshCompactedRevision(_ context.Context) int64 {
 	return m.compactedRevision
 }
-func (m *mockBroadcasterStorer) MaxCommittedRevision() int64    { panic("not implemented") }
+func (m *mockBroadcasterStorer) MaxCommittedRevision() int64 { panic("not implemented") }
 func (m *mockBroadcasterStorer) Begin(ctx context.Context) (*Transaction, error) {
 	panic("not implemented")
 }
