@@ -2300,8 +2300,8 @@
       var tip = 'Total: ' + fmtBytes(total) + ' | Heap: ' + fmtBytes(heap) + ' | Indexes: ' + fmtBytes(idx) + ' | Toast: ' + fmtBytes(toast) + (other > 0 ? ' | Other: ' + fmtBytes(other) : '');
       rows += '<tr>' +
         '<td>' + escapeHTML(t.table_name || '') + '</td>' +
-        '<td class="size-bar-cell">' +
-          '<div class="size-bar-track" title="' + tip + '" data-tip="' + tip + '">' +
+        '<td class="size-bar-cell" data-tip="' + tip + '">' +
+          '<div class="size-bar-track">' +
             '<div class="size-bar-fill" style="width:' + barW + '%">' +
               (heapPct  > 0 ? '<div class="size-bar-segment seg-heap"  style="width:' + heapPct  + '%"></div>' : '') +
               (idxPct   > 0 ? '<div class="size-bar-segment seg-index" style="width:' + idxPct   + '%"></div>' : '') +

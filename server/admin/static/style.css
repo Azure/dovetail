@@ -811,6 +811,8 @@ td:last-child[data-tip]::after {
 .size-bar-table td:last-child  { width: 72px; text-align: right; }
 .size-bar-cell {
   padding: 6px 8px !important;
+  position: relative;
+  overflow: visible;
 }
 .size-bar-track {
   width: 100%;
