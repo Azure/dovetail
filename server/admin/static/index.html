@@ -168,8 +168,9 @@
         </div>
       </div>
 
-      <!-- Write + Read Pipeline side-by-side -->
-      <div class="section-grid section-grid-2">
+      <details class="card-group" open>
+        <summary>Write and Read Pipelines</summary>
+        <div class="card-group-content">
 
         <!-- Write Pipeline card -->
         <div class="card" id="throughput-card">
@@ -255,10 +256,11 @@
           </table>
         </div>
 
-      </div><!-- end pipeline row -->
+        </div>
+      </details>
 
-      <!-- gRPC Connections card (full-width) -->
-      <div class="card" id="grpcconn-card">
+      <!-- gRPC Connections card -->
+      <div class="card card-full" id="grpcconn-card">
         <div class="card-header">
           <span class="card-title">gRPC Connections</span>
         </div>
@@ -351,6 +353,10 @@
         </div><!-- /.pg-sizes-right -->
       </div><!-- /.pg-sizes-group -->
 
+      <details class="card-group" open>
+        <summary>Host Metrics</summary>
+        <div class="card-group-content">
+
       <!-- Host metrics unavailable banner -->
       <div id="pg-host-banner" class="pg-banner card-full hidden">
         Host metrics unavailable. Install the
@@ -409,6 +415,9 @@
         </table>
       </div>
 
+        </div>
+      </details>
+
       <!-- DB I/O -->
       <div class="card card-full" id="pg-io-card">
         <div class="card-header">
@@ -445,6 +454,10 @@
           <tbody></tbody>
         </table>
       </div>
+
+      <details class="card-group" open>
+        <summary>Vacuum and Queries</summary>
+        <div class="card-group-content">
 
       <!-- Vacuum & Bloat -->
       <div class="card card-full" id="pg-vacuum-card">
@@ -489,6 +502,9 @@
           <tbody></tbody>
         </table>
       </div>
+
+        </div>
+      </details>
 
 
 
@@ -578,6 +594,10 @@
         <div class="chart-container" id="storage-chart"></div>
       </div>
 
+      <details class="card-group" open>
+        <summary>Compaction and Revision Internals</summary>
+        <div class="card-group-content">
+
       <!-- Compaction card -->
       <div class="card" id="compaction-card">
         <div class="card-header">
@@ -651,6 +671,9 @@
           </tbody>
         </table>
       </div>
+
+        </div>
+      </details>
 
       <!-- Cache card -->
       <div class="card" id="cache-card">

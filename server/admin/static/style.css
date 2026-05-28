@@ -273,7 +273,7 @@ html, body {
 }
 
 .section-grid-1 {
-  grid-template-columns: 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .section-grid-2 {
@@ -287,6 +287,47 @@ html, body {
 /* Full-width card spanning all grid columns */
 .card-full {
   grid-column: 1 / -1;
+}
+
+.card-group {
+  grid-column: 1 / -1;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  background: rgba(255,255,255,0.015);
+  padding: 0 12px 12px;
+}
+
+.card-group summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 10px 2px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.card-group summary::-webkit-details-marker {
+  display: none;
+}
+
+.card-group summary::before {
+  content: '▾';
+  display: inline-block;
+  margin-right: 7px;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+}
+
+.card-group:not([open]) summary::before {
+  transform: rotate(-90deg);
+}
+
+.card-group-content {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
 }
 
 /* Cards */
@@ -424,7 +465,7 @@ html, body {
 
 .chart-container-tall {
   width: 100%;
-  height: 320px;
+  height: 220px;
   margin-top: 8px;
 }
 
@@ -577,8 +618,10 @@ html, body {
 }
 
 @media (max-width: 900px) {
+  .section-grid-1,
   .section-grid-2,
-  .section-grid-3 {
+  .section-grid-3,
+  .card-group-content {
     grid-template-columns: 1fr;
   }
 }
@@ -717,7 +760,7 @@ html, body {
 /* Smaller inline chart for Process card */
 .chart-container-small {
   width: 100%;
-  height: 160px;
+  height: 220px;
   margin-top: 8px;
   margin-bottom: 4px;
 }
@@ -1014,7 +1057,7 @@ td:last-child[data-tip]::after {
 }
 .chart-container-small {
   width: 100%;
-  height: 160px;
+  height: 220px;
 }
 .muted-annotation {
   display: block;
