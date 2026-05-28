@@ -153,6 +153,16 @@
     return days + 'd ago';
   }
 
+  // fmtVacuumTime renders a vacuum timestamp as relative time with absolute tooltip.
+  // Returns '—' for falsy values or zero-value timestamps (before year 2000).
+  var EPOCH_2000 = new Date('2000-01-01T00:00:00Z').getTime();
+  function fmtVacuumTime(raw) {
+    if (!raw) return '—';
+    var d = new Date(raw);
+    if (isNaN(d.getTime()) || d.getTime() < EPOCH_2000) return '—';
+    return '<span data-tip="' + fmtAbsTime(d) + '">' + timeAgo(d) + '</span>';
+  }
+
   function setText(id, text) {
     var el = document.getElementById(id);
     if (el) el.textContent = text;
@@ -2344,8 +2354,8 @@
         '<td>' + fmtCompact(t.live_tuples || 0) + '</td>' +
         '<td>' + fmtCompact(t.dead_tuples || 0) + '</td>' +
         '<td>' + fmtPct((t.dead_tuple_ratio || 0) * 100) + '</td>' +
-        '<td>' + (t.last_vacuum ? '<span data-tip="' + fmtAbsTime(new Date(t.last_vacuum)) + '">' + timeAgo(new Date(t.last_vacuum)) + '</span>' : '—') + '</td>' +
-        '<td>' + (t.last_autovacuum ? '<span data-tip="' + fmtAbsTime(new Date(t.last_autovacuum)) + '">' + timeAgo(new Date(t.last_autovacuum)) + '</span>' : '—') + '</td>' +
+        '<td>' + fmtVacuumTime(t.last_vacuum) + '</td>' +
+        '<td>' + fmtVacuumTime(t.last_autovacuum) + '</td>' +
         '<td>' + fmtCompact(t.xid_age || 0) + '</td>' +
         '</tr>';
     }
