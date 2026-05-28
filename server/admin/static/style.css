@@ -290,6 +290,21 @@ html, body {
 .stat-value.primary { color: var(--color-primary-light); }
 .stat-value.error   { color: var(--color-error); }
 
+.metric-delta {
+  display: block;
+  margin-top: 2px;
+  font-size: 10px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  opacity: 1;
+  transition: opacity 0.4s ease;
+}
+
+.metric-delta.delta-up { color: var(--color-success); }
+.metric-delta.delta-down { color: var(--color-error); }
+.metric-delta.delta-flat { color: var(--text-muted); }
+.metric-delta.fade { opacity: 0; }
+
 .stat-label {
   font-size: 11px;
   color: var(--text-muted);

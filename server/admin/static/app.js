@@ -20,6 +20,7 @@
   var prevTotalRPCCount = null;
   var prevRPCTimestamp = null;
   var lastSuccessfulFetchAt = 0;
+  var deltaValues = {};
 
   // ECharts theme colors matching style.css
   var COLORS = {
@@ -170,6 +171,30 @@
     if (el) el.textContent = text;
   }
 
+  function setDelta(id, value, formatter) {
+    if (value == null || isNaN(value)) return;
+    var el = document.getElementById(id);
+    if (!el) return;
+    var prev = deltaValues[id];
+    deltaValues[id] = value;
+    if (prev == null || prev === value) return;
+    var diff = value - prev;
+    var parent = el.parentElement || el;
+    var delta = parent.querySelector('.metric-delta[data-for="' + id + '"]');
+    if (!delta) {
+      delta = document.createElement('span');
+      delta.className = 'metric-delta';
+      delta.setAttribute('data-for', id);
+      parent.appendChild(delta);
+    }
+    var cls = diff > 0 ? 'delta-up' : 'delta-down';
+    var arrow = diff > 0 ? '↑' : '↓';
+    var fmt = formatter || fmtCompact;
+    delta.className = 'metric-delta ' + cls;
+    delta.textContent = arrow + ' ' + fmt(Math.abs(diff));
+    setTimeout(function () { delta.classList.add('fade'); }, 5000);
+  }
+
   function markCardUpdated(cardId) {
     var card = document.getElementById(cardId);
     if (!card) return;
@@ -221,6 +246,7 @@
   function updateRevision(data) {
     if (!data) return;
     setText('rev-current', fmtNum(data.revision));
+    setDelta('rev-current', data.revision, fmtCompact);
     setText('rev-compacted', fmtNum(data.compacted_revision));
     setText('rev-committed', fmtNum(data.max_committed_revision));
 
@@ -406,7 +432,9 @@
 
     // Delivery metrics
     setText('watch-active-streams', fmtNum(data.active_streams));
+    setDelta('watch-active-streams', data.active_streams, fmtCompact);
     setText('watch-active-watchers', fmtNum(data.active_watchers));
+    setDelta('watch-active-watchers', data.active_watchers, fmtCompact);
 
     // Streams badge
     var streamBadge = document.getElementById('watch-streams-badge');
@@ -639,6 +667,7 @@
 
       // Update stat cards
       setText('cmdq-writes-sec', writesSec < 0.1 ? '0' : writesSec.toFixed(1));
+      setDelta('cmdq-writes-sec', writesSec, function (v) { return v.toFixed(1) + '/s'; });
       setText('cmdq-avg-batch', avgBatch < 0.1 ? '—' : avgBatch.toFixed(1));
       setText('cmdq-avg-latency', deltaBatches > 0 ? fmtMs(avgLatencyMs) : '—');
       setText('cmdq-contention', fmtNum(deltaOverlaps));
@@ -699,6 +728,7 @@
   function updateGRPCConn(data) {
     if (!data) return;
     setText('grpcconn-active', fmtNum(data.active_conns));
+    setDelta('grpcconn-active', data.active_conns, fmtCompact);
     setText('grpcconn-watch-streams', fmtNum(data.watch_streams));
 
     var intervalSec = POLL_INTERVAL / 1000;
@@ -738,7 +768,9 @@
 
     // Performance
     setText('cache-hits', fmtCompact(data.hits));
+    setDelta('cache-hits', data.hits, fmtCompact);
     setText('cache-misses', fmtCompact(data.misses));
+    setDelta('cache-misses', data.misses, fmtCompact);
     var hitRateEl = document.getElementById('cache-hit-rate');
     if (hitRateEl) {
       var hr = data.hit_rate != null ? (data.hit_rate * 100).toFixed(1) + '%' : '—';
@@ -902,6 +934,7 @@
     processNumCPU = data.num_cpu || 1;
 
     setText('proc-num-gc',     fmtNum(data.num_gc));
+    setDelta('proc-num-gc', data.num_gc, fmtCompact);
     setText('proc-gc-pause',   fmtNs(data.gc_pause_ns));
     setText('proc-gc-cpu-frac', fmtPct(data.gc_cpu_frac * 100));
 
@@ -2160,6 +2193,7 @@
     // Postgres disk
     if (data.revision && data.revision.data_size) {
       setText('hero-pg-disk', fmtBytes(data.revision.data_size));
+      setDelta('hero-pg-disk', data.revision.data_size, fmtBytes);
     }
     // Dovetail disk (bitcache + adminstore)
     var dtDisk = 0;
@@ -2167,17 +2201,21 @@
       dtDisk += (data.cache.data_size || 0) + (data.cache.adminstore_disk_size || 0);
     }
     setText('hero-dt-disk', dtDisk > 0 ? fmtBytes(dtDisk) : '—');
+    if (dtDisk > 0) setDelta('hero-dt-disk', dtDisk, fmtBytes);
     // Active keys
     if (data.revision && data.revision.active_keys != null) {
       setText('hero-keys', fmtCompact(data.revision.active_keys));
+      setDelta('hero-keys', data.revision.active_keys, fmtCompact);
     }
     // Total revisions (kv_events row count)
     if (data.revision && data.revision.total_revisions != null) {
       setText('hero-revisions', fmtCompact(data.revision.total_revisions));
+      setDelta('hero-revisions', data.revision.total_revisions, fmtCompact);
     }
     // Watchers
     if (data.watch && data.watch.active_streams != null) {
       setText('hero-watchers', String(data.watch.active_streams));
+      setDelta('hero-watchers', data.watch.active_streams, fmtCompact);
     }
     // Requests/sec (delta of total RPC count / elapsed seconds)
     if (data.rpc && data.rpc.methods && data.rpc.methods.length > 0) {
@@ -2191,6 +2229,7 @@
         if (elapsed > 0) {
           var rps = (totalCount - prevTotalRPCCount) / elapsed;
           setText('hero-rps', rps < 10 ? rps.toFixed(1) : Math.round(rps).toLocaleString());
+          setDelta('hero-rps', rps, function (v) { return v.toFixed(1) + '/s'; });
         }
       }
       prevTotalRPCCount = totalCount;
