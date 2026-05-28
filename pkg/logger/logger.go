@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -17,6 +18,10 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/diode"
 )
+
+// timeFormatOnce guards the write to zerolog.TimeFieldFormat so that
+// concurrent calls to New() don't race on the package-level global.
+var timeFormatOnce sync.Once
 
 // Level represents log levels (compatible values with slog)
 type Level int
@@ -136,9 +141,11 @@ func New(config *Config) *Logger {
 	levelPtr := new(int64)
 	atomic.StoreInt64(levelPtr, int64(config.Level))
 
-	// Configure zerolog time format
+	// Configure zerolog time format (once — it's a package-level global)
 	if config.TimeFormat != "" {
-		zerolog.TimeFieldFormat = config.TimeFormat
+		timeFormatOnce.Do(func() {
+			zerolog.TimeFieldFormat = config.TimeFormat
+		})
 	}
 
 	// Determine the base writer based on format preference
