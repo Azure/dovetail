@@ -1230,7 +1230,19 @@
   function initChart(containerId) {
     var el = document.getElementById(containerId);
     if (!el) return null;
-    return echarts.init(el, null, { renderer: 'canvas' });
+    var chart = echarts.init(el, null, { renderer: 'canvas' });
+    var panel = el.closest('.tab-panel');
+    if (panel && chart.group == null) {
+      chart.group = panel.id;
+    }
+    return chart;
+  }
+
+  function connectChartGroups() {
+    if (!window.echarts || !echarts.connect) return;
+    for (var i = 0; i < TAB_IDS.length; i++) {
+      echarts.connect('tab-' + TAB_IDS[i]);
+    }
   }
 
   function renderCmdqChart() {
@@ -2176,7 +2188,9 @@
       }
       var el = document.getElementById(elId);
       if (!el) return null;
-      rpcCharts[id][type] = echarts.init(el, null, { renderer: 'canvas' });
+      var chart = echarts.init(el, null, { renderer: 'canvas' });
+      chart.group = 'tab-rpc';
+      rpcCharts[id][type] = chart;
     }
     return rpcCharts[id][type];
   }
@@ -2673,7 +2687,8 @@
   function updateCacheChart() {
     var el = document.getElementById('pg-cache-chart');
     if (!el || !window.echarts) return;
-    if (!pgCacheChart) pgCacheChart = echarts.init(el);
+    if (!pgCacheChart) pgCacheChart = initChart('pg-cache-chart');
+    if (!pgCacheChart) return;
     var x = [], y = [];
     for (var i = 0; i < pgCacheHistory.length; i++) {
       x.push(fmtTime(pgCacheHistory[i].ts));
@@ -3672,6 +3687,7 @@
   initTabs();
   initializeSkeletons();
   wireHeroClickThrough();
+  connectChartGroups();
 
   // Preload historical data from adminstore, then start live polling. Live
   // polls fire concurrently with preloads (so the page is responsive
