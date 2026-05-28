@@ -71,6 +71,7 @@
   var grpcConnChart = null;
   var storageChart = null;
   var storageWaterfallChart = null;
+  var rpcTreemapChart = null;
 
   // RPC per-method charts: Map<method, { line: ECharts, heat: ECharts }>
   var rpcCharts = {};
@@ -803,6 +804,7 @@
 
     var methods = data.methods;
     if (badge) badge.textContent = methods.length + (methods.length === 1 ? ' method' : ' methods');
+    renderRPCTreemap(methods);
     var cols = [
       { label: 'Method', cmp: function (a, b) { return shortMethod(a.method).localeCompare(shortMethod(b.method)); } },
       { label: 'Count', cmp: function (a, b) { return (a.count || 0) - (b.count || 0); }, defaultDir: -1 },
@@ -825,6 +827,64 @@
         '</tr>';
     }, 'No RPC data yet', 1, -1);
     markCardUpdated('rpc-card');
+  }
+
+  function renderRPCTreemap(methods) {
+    if (!window.echarts) return;
+    if (!rpcTreemapChart) rpcTreemapChart = initChart('rpc-treemap-chart');
+    if (!rpcTreemapChart) return;
+    var data = [];
+    for (var i = 0; i < (methods || []).length; i++) {
+      var m = methods[i];
+      var count = m.count || 0;
+      var errRate = count > 0 ? (m.errors || 0) / count : 0;
+      data.push({
+        name: shortMethod(m.method),
+        value: Math.max(1, count),
+        method: m.method,
+        count: count,
+        errors: m.errors || 0,
+        errRate: errRate,
+        itemStyle: { color: errRate > 0.05 ? COLORS.error : (errRate > 0 ? COLORS.warning : COLORS.primary) },
+      });
+    }
+    rpcTreemapChart.setOption({
+      animation: false,
+      backgroundColor: CHART_DEFAULTS.backgroundColor,
+      tooltip: {
+        backgroundColor: COLORS.surface,
+        borderColor: COLORS.border,
+        textStyle: { color: COLORS.text, fontSize: 12 },
+        formatter: function (info) {
+          var d = info.data || {};
+          return '<b>' + escapeHTML(d.name || '') + '</b><br/>Calls: ' + fmtCompact(d.count || 0) +
+            '<br/>Errors: ' + fmtCompact(d.errors || 0) + '<br/>Error rate: ' + fmtPct((d.errRate || 0) * 100);
+        },
+      },
+      series: [{
+        type: 'treemap',
+        roam: false,
+        nodeClick: false,
+        breadcrumb: { show: false },
+        label: { color: COLORS.text, fontSize: 12, formatter: '{b}' },
+        upperLabel: { show: false },
+        itemStyle: { borderColor: COLORS.surface, borderWidth: 2, gapWidth: 2 },
+        data: data,
+      }],
+    });
+    rpcTreemapChart.off('click');
+    rpcTreemapChart.on('click', function (params) {
+      if (!params || !params.data) return;
+      var id = methodDomId(params.data.method || '');
+      var section = document.getElementById('rpc-section-' + id);
+      if (section) {
+        section.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        section.classList.remove('glow-highlight');
+        void section.offsetWidth;
+        section.classList.add('glow-highlight');
+        setTimeout(function () { section.classList.remove('glow-highlight'); }, 1100);
+      }
+    });
   }
 
   function updateCommandQueue(data) {
@@ -3129,6 +3189,7 @@
     if (poolLeaseChart) poolLeaseChart.resize();
     if (storageChart) storageChart.resize();
     if (storageWaterfallChart) storageWaterfallChart.resize();
+    if (rpcTreemapChart) rpcTreemapChart.resize();
     if (keyspaceChart) keyspaceChart.resize();
     if (watchDeliveryChart) watchDeliveryChart.resize();
     if (readPipelineChart) readPipelineChart.resize();
