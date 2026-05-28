@@ -599,6 +599,10 @@ html, body {
   overflow-y: auto;
 }
 
+.table-scroll-tall {
+  max-height: 420px;
+}
+
 /* Watcher table — no height cap; let the page scroll naturally */
 .watcher-table-scroll {
   max-height: none;
