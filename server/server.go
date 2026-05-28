@@ -638,6 +638,13 @@ func (s *Server) Open(ctx context.Context) error {
 		unaryInterceptors = append([]grpc.UnaryServerInterceptor{peerCertUnaryInterceptor}, unaryInterceptors...)
 		streamInterceptors = append([]grpc.StreamServerInterceptor{peerCertStreamInterceptor}, streamInterceptors...)
 	}
+
+	// When TLS is terminated at the listener level (tls.NewListener + cmux),
+	// gRPC doesn't know about the TLS state. Add passthrough credentials so
+	// peer.AuthInfo is populated with TLS info for the auth interceptors.
+	if tlsConfig != nil {
+		grpcOpts = append(grpcOpts, grpc.Creds(newTLSPassthroughCreds()))
+	}
 	grpcOpts = append(grpcOpts,
 		grpc.ChainUnaryInterceptor(unaryInterceptors...),
 		grpc.ChainStreamInterceptor(streamInterceptors...),

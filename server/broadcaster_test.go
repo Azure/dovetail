@@ -3411,11 +3411,16 @@ func TestWatcherLoop_TickerFallback(t *testing.T) {
 	w := b.Get(watchID)
 	w.SetLastDeliveredRevision(50)
 
-	// Wait for ticker to fire at least once (per-watcher loop uses 100ms ticker)
-	time.Sleep(250 * time.Millisecond)
-
-	if atomic.LoadInt32(&pollCount) == 0 {
-		t.Error("ticker should have triggered at least one poll")
+	// Wait for ticker to fire at least once (per-watcher loop uses 100ms ticker).
+	// Use a polling loop with generous deadline to avoid flakiness under race detector.
+	deadline := time.After(2 * time.Second)
+	for atomic.LoadInt32(&pollCount) == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("ticker should have triggered at least one poll within 2s")
+		default:
+			time.Sleep(25 * time.Millisecond)
+		}
 	}
 }
 

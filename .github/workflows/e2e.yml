@@ -65,14 +65,20 @@ jobs:
             echo "Waiting... ($i/30)"
             sleep 2
           done
-          # Verify dovetail is accepting connections on port 3379
-          for i in $(seq 1 30); do
-            if curl -sf http://localhost:3379/ >/dev/null 2>&1 || \
-               (echo > /dev/tcp/localhost/3379) 2>/dev/null; then
-              echo "Dovetail is ready and accepting connections"
+          # Verify dovetail is accepting TLS connections on port 3379
+          for i in $(seq 1 60); do
+            if echo | openssl s_client -connect localhost:3379 \
+                 -cert ./certs/client.crt -key ./certs/client.key \
+                 -CAfile ./certs/ca.crt 2>&1 | grep -q "Verify return code: 0"; then
+              echo "Dovetail is ready and accepting TLS connections"
               break
             fi
-            echo "Waiting for dovetail to accept connections... ($i/30)"
+            if [ "$i" -eq 60 ]; then
+              echo "ERROR: Dovetail did not become ready within 60 attempts"
+              docker logs dovetail-server --tail=50
+              exit 1
+            fi
+            echo "Waiting for dovetail TLS to be ready... ($i/60)"
             sleep 2
           done
 
@@ -192,14 +198,20 @@ jobs:
             echo "Waiting... ($i/30)"
             sleep 2
           done
-          # Verify dovetail is accepting connections on port 3379
-          for i in $(seq 1 30); do
-            if curl -sf http://localhost:3379/ >/dev/null 2>&1 || \
-               (echo > /dev/tcp/localhost/3379) 2>/dev/null; then
-              echo "Dovetail is ready and accepting connections"
+          # Verify dovetail is accepting TLS connections on port 3379
+          for i in $(seq 1 60); do
+            if echo | openssl s_client -connect localhost:3379 \
+                 -cert ./certs/client.crt -key ./certs/client.key \
+                 -CAfile ./certs/ca.crt 2>&1 | grep -q "Verify return code: 0"; then
+              echo "Dovetail is ready and accepting TLS connections"
               break
             fi
-            echo "Waiting for dovetail to accept connections... ($i/30)"
+            if [ "$i" -eq 60 ]; then
+              echo "ERROR: Dovetail did not become ready within 60 attempts"
+              docker logs dovetail-server --tail=50
+              exit 1
+            fi
+            echo "Waiting for dovetail TLS to be ready... ($i/60)"
             sleep 2
           done
 
