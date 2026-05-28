@@ -278,27 +278,69 @@
 
     <div class="section-grid section-grid-2">
 
-      <!-- Sizes & Growth -->
-      <div class="card" id="pg-sizes-card">
-        <div class="card-header">
-          <span class="card-title">Sizes &amp; Growth</span>
-          <span class="card-badge" id="pg-sizes-db">—</span>
+      <!-- Sizes & Growth + stacked Connections/Cache to its right -->
+      <div class="card-full pg-sizes-group">
+
+        <!-- Sizes & Growth -->
+        <div class="card" id="pg-sizes-card">
+          <div class="card-header">
+            <span class="card-title">Sizes &amp; Growth</span>
+            <span class="card-badge" id="pg-sizes-db">—</span>
+          </div>
+          <div class="card-subtitle">Database, table, and index footprint.</div>
+          <div class="size-bars-legend">
+            <span class="size-legend-item"><span class="size-legend-dot seg-heap"></span>Heap</span>
+            <span class="size-legend-item"><span class="size-legend-dot seg-index"></span>Indexes</span>
+            <span class="size-legend-item"><span class="size-legend-dot seg-toast"></span>Toast</span>
+          </div>
+          <table class="data-table size-bar-table" id="pg-sizes-table">
+            <thead><tr>
+              <th>Table</th>
+              <th>Size</th>
+              <th data-tip="Estimated row count from pg_class.reltuples (updated by ANALYZE).">Rows</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
         </div>
-        <div class="card-subtitle">Database, table, and index footprint.</div>
-        <div class="size-bars-legend">
-          <span class="size-legend-item"><span class="size-legend-dot seg-heap"></span>Heap</span>
-          <span class="size-legend-item"><span class="size-legend-dot seg-index"></span>Indexes</span>
-          <span class="size-legend-item"><span class="size-legend-dot seg-toast"></span>Toast</span>
-        </div>
-        <table class="data-table size-bar-table" id="pg-sizes-table">
-          <thead><tr>
-            <th>Table</th>
-            <th>Size</th>
-            <th data-tip="Estimated row count from pg_class.reltuples (updated by ANALYZE).">Rows</th>
-          </tr></thead>
-          <tbody></tbody>
-        </table>
-      </div>
+
+        <!-- Right column: Connections & Activity stacked above Cache Hit Ratio -->
+        <div class="pg-sizes-right">
+
+          <!-- Connections & Activity -->
+          <div class="card" id="pg-overview-card">
+            <div class="card-header">
+              <span class="card-title">Connections &amp; Activity</span>
+              <span class="card-badge" id="pg-overview-conn">—</span>
+            </div>
+            <div class="card-subtitle">Live backends by state, transactions, and commit/rollback rates.</div>
+            <table class="rev-table">
+              <tbody>
+                 <tr>
+                  <td class="rev-label" data-tip="Backends actively executing a query right now.">Active</td><td class="rev-value primary" id="pg-active">—</td>
+                  <td class="rev-label" data-tip="Backends connected but not running a query (waiting for work).">Idle</td><td class="rev-value" id="pg-idle">—</td>
+                  <td class="rev-label" data-tip="Backends inside an open transaction but not executing. These hold locks and block autovacuum. Healthy: 0.">Idle in Txn</td><td class="rev-value warning" id="pg-idle-in-txn">—</td>
+                </tr>
+                <tr>
+                  <td class="rev-label" data-tip="Current total connections / max_connections. Above 80% risks connection exhaustion.">Total / Max</td><td class="rev-value" id="pg-conn-ratio">—</td>
+                  <td class="rev-label" data-tip="Transactions committed (cumulative since pg_stat_reset).">Commits</td><td class="rev-value success" id="pg-commits">—</td>
+                  <td class="rev-label" data-tip="Transactions rolled back (cumulative). High ratio to commits may indicate contention.">Rollbacks</td><td class="rev-value warning" id="pg-rollbacks">—</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Cache Hit Ratio -->
+          <div class="card" id="pg-cache-card">
+            <div class="card-header">
+              <span class="card-title">Buffer Cache Hit Ratio</span>
+              <span class="card-badge" id="pg-cache-ratio">—</span>
+            </div>
+            <div class="card-subtitle">Target ≥ 99%. Sustained values below 95% typically indicate the working set does not fit in shared_buffers.</div>
+            <div class="chart-container" id="pg-cache-chart"></div>
+          </div>
+
+        </div><!-- /.pg-sizes-right -->
+      </div><!-- /.pg-sizes-group -->
 
       <!-- Host metrics unavailable banner -->
       <div id="pg-host-banner" class="pg-banner card-full hidden">
@@ -356,39 +398,6 @@
             </tr>
           </tbody>
         </table>
-      </div>
-
-      <!-- Connections & Activity -->
-      <div class="card" id="pg-overview-card">
-        <div class="card-header">
-          <span class="card-title">Connections &amp; Activity</span>
-          <span class="card-badge" id="pg-overview-conn">—</span>
-        </div>
-        <div class="card-subtitle">Live backends by state, transactions, and commit/rollback rates.</div>
-        <table class="rev-table">
-          <tbody>
-             <tr>
-              <td class="rev-label" data-tip="Backends actively executing a query right now.">Active</td><td class="rev-value primary" id="pg-active">—</td>
-              <td class="rev-label" data-tip="Backends connected but not running a query (waiting for work).">Idle</td><td class="rev-value" id="pg-idle">—</td>
-              <td class="rev-label" data-tip="Backends inside an open transaction but not executing. These hold locks and block autovacuum. Healthy: 0.">Idle in Txn</td><td class="rev-value warning" id="pg-idle-in-txn">—</td>
-            </tr>
-            <tr>
-              <td class="rev-label" data-tip="Current total connections / max_connections. Above 80% risks connection exhaustion.">Total / Max</td><td class="rev-value" id="pg-conn-ratio">—</td>
-              <td class="rev-label" data-tip="Transactions committed (cumulative since pg_stat_reset).">Commits</td><td class="rev-value success" id="pg-commits">—</td>
-              <td class="rev-label" data-tip="Transactions rolled back (cumulative). High ratio to commits may indicate contention.">Rollbacks</td><td class="rev-value warning" id="pg-rollbacks">—</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-      <!-- Cache Hit Ratio -->
-      <div class="card" id="pg-cache-card">
-        <div class="card-header">
-          <span class="card-title">Buffer Cache Hit Ratio</span>
-          <span class="card-badge" id="pg-cache-ratio">—</span>
-        </div>
-        <div class="card-subtitle">Target ≥ 99%. Sustained values below 95% typically indicate the working set does not fit in shared_buffers.</div>
-        <div class="chart-container" id="pg-cache-chart"></div>
       </div>
 
       <!-- DB I/O -->

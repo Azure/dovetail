@@ -821,6 +821,31 @@ td:last-child[data-tip]::after {
 }
 
 /* Sizes & Growth stacked bar chart (inside table cell) */
+
+/* Wrapper: sizes card on left, connections+cache stacked on right */
+.pg-sizes-group {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.pg-sizes-group > .card {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.pg-sizes-right {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.pg-sizes-right > .card {
+  flex: 0 0 auto;
+}
+
 .size-bars-legend {
   display: flex;
   gap: 16px;
