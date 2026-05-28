@@ -704,12 +704,18 @@
 
     var methods = data.methods;
     if (badge) badge.textContent = methods.length + (methods.length === 1 ? ' method' : ' methods');
-
-    var html = '';
-    for (var i = 0; i < methods.length; i++) {
-      var m = methods[i];
+    var cols = [
+      { label: 'Method', cmp: function (a, b) { return shortMethod(a.method).localeCompare(shortMethod(b.method)); } },
+      { label: 'Count', cmp: function (a, b) { return (a.count || 0) - (b.count || 0); }, defaultDir: -1 },
+      { label: 'Errors', cmp: function (a, b) { return (a.errors || 0) - (b.errors || 0); }, defaultDir: -1 },
+      { label: 'p50', cmp: function (a, b) { return (a.p50_ms || 0) - (b.p50_ms || 0); }, defaultDir: -1 },
+      { label: 'p95', cmp: function (a, b) { return (a.p95_ms || 0) - (b.p95_ms || 0); }, defaultDir: -1 },
+      { label: 'p99', cmp: function (a, b) { return (a.p99_ms || 0) - (b.p99_ms || 0); }, defaultDir: -1 },
+      { label: 'Avg', cmp: function (a, b) { return (a.avg_ms || 0) - (b.avg_ms || 0); }, defaultDir: -1 },
+    ];
+    makeSortable('rpc-table', cols, methods, function (m) {
       var errorClass = m.errors > 0 ? ' class="error"' : '';
-      html += '<tr>' +
+      return '<tr>' +
         '<td class="method-name">' + escapeHtml(shortMethod(m.method)) + '</td>' +
         '<td>' + fmtNum(m.count) + '</td>' +
         '<td' + errorClass + '>' + fmtNum(m.errors) + '</td>' +
@@ -718,8 +724,7 @@
         '<td>' + fmtMs(m.p99_ms) + '</td>' +
         '<td>' + fmtMs(m.avg_ms) + '</td>' +
         '</tr>';
-    }
-    tbody.innerHTML = html;
+    }, 'No RPC data yet', 1, -1);
     markCardUpdated('rpc-card');
   }
 
@@ -2378,6 +2383,54 @@
     });
   }
 
+  var sortableState = {};
+
+  function makeSortable(tableId, cols, rows, renderRow, emptyText, defaultCol, defaultDir) {
+    var table = document.getElementById(tableId);
+    if (!table) return;
+    var theadRow = table.querySelector('thead tr');
+    var tbody = table.querySelector('tbody');
+    if (!theadRow || !tbody) return;
+
+    var state = sortableState[tableId];
+    if (!state) {
+      state = sortableState[tableId] = { col: defaultCol || 0, dir: defaultDir || 1 };
+    }
+
+    var header = '';
+    for (var i = 0; i < cols.length; i++) {
+      var tip = cols[i].tip ? ' data-tip="' + escapeHTML(cols[i].tip) + '"' : '';
+      var arrow = i === state.col ? (state.dir === 1 ? ' ▲' : ' ▼') : '';
+      header += '<th class="sortable-th" data-sort-col="' + i + '"' + tip + '>' +
+        escapeHTML(cols[i].label) + '<span class="sort-arrow">' + arrow + '</span></th>';
+    }
+    theadRow.innerHTML = header;
+
+    var data = (rows || []).slice();
+    if (cols[state.col] && cols[state.col].cmp) {
+      data.sort(function (a, b) { return state.dir * cols[state.col].cmp(a, b); });
+    }
+    if (!data.length) {
+      tbody.innerHTML = '<tr><td colspan="' + cols.length + '" class="muted">' + escapeHTML(emptyText || 'No data.') + '</td></tr>';
+    } else {
+      var body = '';
+      for (var j = 0; j < data.length; j++) body += renderRow(data[j]);
+      tbody.innerHTML = body;
+    }
+
+    var ths = theadRow.querySelectorAll('.sortable-th');
+    for (var k = 0; k < ths.length; k++) {
+      (function (th) {
+        th.addEventListener('click', function () {
+          var col = parseInt(th.getAttribute('data-sort-col'), 10);
+          if (state.col === col) state.dir = -state.dir;
+          else { state.col = col; state.dir = cols[col].defaultDir || 1; }
+          makeSortable(tableId, cols, rows, renderRow, emptyText, defaultCol, defaultDir);
+        });
+      })(ths[k]);
+    }
+  }
+
   function renderPGFeatures(features) {
     var f = unwrap(features) || {};
     // Parse version string: prefer "PostgreSQL X.Y" from server_version_string.
@@ -2488,9 +2541,12 @@
     if (!tables.length) { tbody.innerHTML = '<tr><td colspan="3" class="muted">No table data.</td></tr>'; return; }
     var maxTotal = 0;
     for (var i = 0; i < tables.length; i++) { if ((tables[i].total_bytes || 0) > maxTotal) maxTotal = tables[i].total_bytes; }
-    var rows = '';
-    for (var i = 0; i < tables.length; i++) {
-      var t = tables[i];
+    var cols = [
+      { label: 'Table', cmp: function (a, b) { return (a.table_name || '').localeCompare(b.table_name || ''); } },
+      { label: 'Size', cmp: function (a, b) { return (a.total_bytes || 0) - (b.total_bytes || 0); }, defaultDir: -1 },
+      { label: 'Rows', tip: 'Estimated row count from pg_class.reltuples (updated by ANALYZE).', cmp: function (a, b) { return (a.row_estimate || 0) - (b.row_estimate || 0); }, defaultDir: -1 },
+    ];
+    makeSortable('pg-sizes-table', cols, tables, function (t) {
       var total = t.total_bytes || 0;
       var heap  = t.heap_bytes  || 0;
       var idx   = t.index_bytes || 0;
@@ -2502,7 +2558,7 @@
       var toastPct = total > 0 ? (toast / total * 100).toFixed(1) : 0;
       var otherPct = total > 0 ? (other / total * 100).toFixed(1) : 0;
       var tip = 'Total: ' + fmtBytes(total) + ' | Heap: ' + fmtBytes(heap) + ' | Indexes: ' + fmtBytes(idx) + ' | Toast: ' + fmtBytes(toast) + (other > 0 ? ' | Other: ' + fmtBytes(other) : '');
-      rows += '<tr>' +
+      return '<tr>' +
         '<td>' + escapeHTML(t.table_name || '') + '</td>' +
         '<td class="size-bar-cell" data-tip="' + tip + '">' +
           '<div class="size-bar-track">' +
@@ -2517,8 +2573,7 @@
         '</td>' +
         '<td class="num">' + fmtCompact(t.row_estimate || 0) + '</td>' +
         '</tr>';
-    }
-    tbody.innerHTML = rows;
+    }, 'No table data.', 1, -1);
     markCardUpdated('pg-sizes-card');
   }
 
@@ -2528,11 +2583,18 @@
     setText('pg-vacuum-xid', 'xid age ' + fmtCompact(v.database_xid_age || 0));
     var tbody = document.querySelector('#pg-vacuum-table tbody');
     if (!tbody) return;
-    var rows = '';
     var tables = v.tables || [];
-    for (var i = 0; i < tables.length; i++) {
-      var t = tables[i];
-      rows += '<tr>' +
+    var cols = [
+      { label: 'Table', cmp: function (a, b) { return (a.table_name || '').localeCompare(b.table_name || ''); } },
+      { label: 'Live', cmp: function (a, b) { return (a.live_tuples || 0) - (b.live_tuples || 0); }, defaultDir: -1 },
+      { label: 'Dead', cmp: function (a, b) { return (a.dead_tuples || 0) - (b.dead_tuples || 0); }, defaultDir: -1 },
+      { label: 'Dead %', cmp: function (a, b) { return (a.dead_tuple_ratio || 0) - (b.dead_tuple_ratio || 0); }, defaultDir: -1 },
+      { label: 'Last Vacuum', cmp: function (a, b) { return new Date(a.last_vacuum || 0) - new Date(b.last_vacuum || 0); }, defaultDir: -1 },
+      { label: 'Last Autovacuum', cmp: function (a, b) { return new Date(a.last_autovacuum || 0) - new Date(b.last_autovacuum || 0); }, defaultDir: -1 },
+      { label: 'xid age', cmp: function (a, b) { return (a.xid_age || 0) - (b.xid_age || 0); }, defaultDir: -1 },
+    ];
+    makeSortable('pg-vacuum-table', cols, tables, function (t) {
+      return '<tr>' +
         '<td>' + escapeHTML(t.table_name || '') + '</td>' +
         '<td>' + fmtCompact(t.live_tuples || 0) + '</td>' +
         '<td>' + fmtCompact(t.dead_tuples || 0) + '</td>' +
@@ -2541,8 +2603,7 @@
         '<td>' + fmtVacuumTime(t.last_autovacuum) + '</td>' +
         '<td>' + fmtCompact(t.xid_age || 0) + '</td>' +
         '</tr>';
-    }
-    tbody.innerHTML = rows || '<tr><td colspan="7" class="muted">No vacuum data.</td></tr>';
+    }, 'No vacuum data.', 3, -1);
     markCardUpdated('pg-vacuum-card');
   }
 
@@ -2564,19 +2625,23 @@
     var feats = featuresRaw || {};
     var hasRepack = feats.has_pg_repack || false;
 
-    var rows = '';
-    for (var i = 0; i < bloat.length; i++) {
-      var b = bloat[i];
+    var cols = [
+      { label: 'Table', cmp: function (a, b) { return (a.table_name || '').localeCompare(b.table_name || ''); } },
+      { label: 'Total Size', cmp: function (a, b) { return (a.total_bytes || 0) - (b.total_bytes || 0); }, defaultDir: -1 },
+      { label: 'Reclaimable', cmp: function (a, b) { return (a.reclaimable_bytes || 0) - (b.reclaimable_bytes || 0); }, defaultDir: -1 },
+      { label: 'Bloat %', cmp: function (a, b) { return (a.bloat_ratio || 0) - (b.bloat_ratio || 0); }, defaultDir: -1 },
+      { label: 'Auto-Repack', cmp: function () { return 0; } },
+    ];
+    makeSortable('pg-bloat-table', cols, bloat, function (b) {
       var repackStatus = hasRepack ? '<span class="pg-feat on">Auto</span>' : '<span class="pg-feat off">No</span>';
-      rows += '<tr>' +
+      return '<tr>' +
         '<td>' + escapeHTML(b.table_name || '') + '</td>' +
         '<td>' + fmtBytes(b.total_bytes || 0) + '</td>' +
         '<td>' + fmtBytes(b.reclaimable_bytes || 0) + '</td>' +
         '<td>' + fmtPct((b.bloat_ratio || 0) * 100) + '</td>' +
         '<td>' + repackStatus + '</td>' +
         '</tr>';
-    }
-    tbody.innerHTML = rows;
+    }, 'No bloat data.', 2, -1);
     markCardUpdated('pg-vacuum-card');
   }
 
@@ -2598,10 +2663,16 @@
     table.classList.remove('hidden');
     var queries = q.queries || [];
     setText('pg-slowq-count', String(queries.length));
-    var rows = '';
-    for (var i = 0; i < queries.length; i++) {
-      var r = queries[i];
-      rows += '<tr>' +
+    var slowCols = [
+      { label: 'Query', cmp: function (a, b) { return (a.query_text || '').localeCompare(b.query_text || ''); } },
+      { label: 'Calls', cmp: function (a, b) { return (a.calls || 0) - (b.calls || 0); }, defaultDir: -1 },
+      { label: 'Mean (ms)', cmp: function (a, b) { return (a.mean_exec_time_ms || 0) - (b.mean_exec_time_ms || 0); }, defaultDir: -1 },
+      { label: 'Total (ms)', cmp: function (a, b) { return (a.total_exec_time_ms || 0) - (b.total_exec_time_ms || 0); }, defaultDir: -1 },
+      { label: 'Rows', cmp: function (a, b) { return (a.rows || 0) - (b.rows || 0); }, defaultDir: -1 },
+      { label: 'Buf Hit %', cmp: function (a, b) { return (a.shared_hit_pct || 0) - (b.shared_hit_pct || 0); }, defaultDir: -1 },
+    ];
+    makeSortable('pg-slowq-table', slowCols, queries, function (r) {
+      return '<tr>' +
         '<td class="query-cell"><code>' + escapeHTML(r.query_text || '') + '</code></td>' +
         '<td>' + fmtCompact(r.calls || 0) + '</td>' +
         '<td>' + fmtNum(Math.round(r.mean_exec_time_ms || 0)) + '</td>' +
@@ -2609,8 +2680,7 @@
         '<td>' + fmtCompact(r.rows || 0) + '</td>' +
         '<td>' + fmtPct((r.shared_hit_pct || 0) * 100) + '</td>' +
         '</tr>';
-    }
-    tbody.innerHTML = rows || '<tr><td colspan="6" class="muted">No queries recorded yet.</td></tr>';
+    }, 'No queries recorded yet.', 2, -1);
 
     // Most frequent statements
     var tcTable = document.getElementById('pg-topcalls-table');
@@ -2620,10 +2690,8 @@
     if (tcTbody) {
       if (topCalls.length > 0) {
         tcTable.classList.remove('hidden');
-        var tcRows = '';
-        for (var j = 0; j < topCalls.length; j++) {
-          var c = topCalls[j];
-          tcRows += '<tr>' +
+        makeSortable('pg-topcalls-table', slowCols, topCalls, function (c) {
+          return '<tr>' +
             '<td class="query-cell"><code>' + escapeHTML(c.query_text || '') + '</code></td>' +
             '<td>' + fmtCompact(c.calls || 0) + '</td>' +
             '<td>' + fmtNum(Math.round(c.mean_exec_time_ms || 0)) + '</td>' +
@@ -2631,8 +2699,7 @@
             '<td>' + fmtCompact(c.rows || 0) + '</td>' +
             '<td>' + fmtPct((c.shared_hit_pct || 0) * 100) + '</td>' +
             '</tr>';
-        }
-        tcTbody.innerHTML = tcRows;
+        }, 'No frequent statements recorded yet.', 1, -1);
       } else {
         tcTable.classList.add('hidden');
       }
@@ -2712,10 +2779,17 @@
     }
     card.classList.remove('hidden');
     setText('pg-repl-count', String(replicas.length));
-    var rows = '';
-    for (var i = 0; i < replicas.length; i++) {
-      var rep = replicas[i];
-      rows += '<tr>' +
+    var cols = [
+      { label: 'Client', cmp: function (a, b) { return (a.client_addr || '').localeCompare(b.client_addr || ''); } },
+      { label: 'State', cmp: function (a, b) { return (a.state || '').localeCompare(b.state || ''); } },
+      { label: 'Sync', cmp: function (a, b) { return (a.sync_state || '').localeCompare(b.sync_state || ''); } },
+      { label: 'Write Lag', cmp: function (a, b) { return (a.write_lag_sec || 0) - (b.write_lag_sec || 0); }, defaultDir: -1 },
+      { label: 'Flush Lag', cmp: function (a, b) { return (a.flush_lag_sec || 0) - (b.flush_lag_sec || 0); }, defaultDir: -1 },
+      { label: 'Replay Lag (B)', cmp: function (a, b) { return (a.replay_lag_bytes || 0) - (b.replay_lag_bytes || 0); }, defaultDir: -1 },
+      { label: 'Replay Lag (s)', cmp: function (a, b) { return (a.replay_lag_sec || 0) - (b.replay_lag_sec || 0); }, defaultDir: -1 },
+    ];
+    makeSortable('pg-repl-table', cols, replicas, function (rep) {
+      return '<tr>' +
         '<td>' + escapeHTML(rep.client_addr || '—') + '</td>' +
         '<td>' + escapeHTML(rep.state || '—') + '</td>' +
         '<td>' + escapeHTML(rep.sync_state || '—') + '</td>' +
@@ -2724,8 +2798,7 @@
         '<td>' + fmtBytes(rep.replay_lag_bytes || 0) + '</td>' +
         '<td>' + (rep.replay_lag_sec || 0).toFixed(1) + ' s</td>' +
         '</tr>';
-    }
-    tbody.innerHTML = rows;
+    }, 'No replicas.', 5, -1);
     markCardUpdated('pg-replication-card');
   }
 
