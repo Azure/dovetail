@@ -137,6 +137,22 @@
     return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
 
+  function fmtAbsTime(d) {
+    return d.toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  function timeAgo(d) {
+    var secs = Math.floor((Date.now() - d.getTime()) / 1000);
+    if (secs < 5)  return 'just now';
+    if (secs < 60) return secs + 's ago';
+    var mins = Math.floor(secs / 60);
+    if (mins < 60) return mins + 'm ago';
+    var hrs = Math.floor(mins / 60);
+    if (hrs < 24)  return hrs + 'h ago';
+    var days = Math.floor(hrs / 24);
+    return days + 'd ago';
+  }
+
   function setText(id, text) {
     var el = document.getElementById(id);
     if (el) el.textContent = text;
@@ -2332,8 +2348,8 @@
         '<td>' + fmtCompact(t.live_tuples || 0) + '</td>' +
         '<td>' + fmtCompact(t.dead_tuples || 0) + '</td>' +
         '<td>' + fmtPct((t.dead_tuple_ratio || 0) * 100) + '</td>' +
-        '<td>' + (t.last_vacuum ? fmtTime(new Date(t.last_vacuum)) : '—') + '</td>' +
-        '<td>' + (t.last_autovacuum ? fmtTime(new Date(t.last_autovacuum)) : '—') + '</td>' +
+        '<td>' + (t.last_vacuum ? '<span data-tip="' + fmtAbsTime(new Date(t.last_vacuum)) + '">' + timeAgo(new Date(t.last_vacuum)) + '</span>' : '—') + '</td>' +
+        '<td>' + (t.last_autovacuum ? '<span data-tip="' + fmtAbsTime(new Date(t.last_autovacuum)) + '">' + timeAgo(new Date(t.last_autovacuum)) + '</span>' : '—') + '</td>' +
         '<td>' + fmtCompact(t.xid_age || 0) + '</td>' +
         '</tr>';
     }
