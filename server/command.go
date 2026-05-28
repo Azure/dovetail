@@ -2112,15 +2112,6 @@ type PutCommand struct {
 	keys    [][]byte // Cached keys slice to avoid allocation on each Keys() call
 }
 
-// NewPutCommand creates a new Put command
-func NewPutCommand(server *Server, request *etcdserverpb.PutRequest) *PutCommand {
-	return &PutCommand{
-		server:  server,
-		request: request,
-		keys:    [][]byte{request.Key}, // Allocate once at creation
-	}
-}
-
 func (c *PutCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (interface{}, error) {
 	return c.server.putWithLock(ctx, txn, c.request, revision)
 }
