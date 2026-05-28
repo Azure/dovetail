@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"reflect"
 
 	"google.golang.org/grpc/credentials"
 )
@@ -28,13 +29,58 @@ func newTLSPassthroughCreds() credentials.TransportCredentials {
 }
 
 func (c *tlsPassthroughCreds) ServerHandshake(rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
-	tlsConn, ok := rawConn.(*tls.Conn)
-	if !ok {
+	tlsConn := extractTLSConn(rawConn)
+	if tlsConn == nil {
 		// Not a TLS connection — return without auth info.
 		// The interceptor will reject if client-cert-auth is required.
 		return rawConn, nil, nil
 	}
-	return tlsConn, credentials.TLSInfo{State: tlsConn.ConnectionState()}, nil
+	return rawConn, credentials.TLSInfo{State: tlsConn.ConnectionState()}, nil
+}
+
+// extractTLSConn unwraps a net.Conn (which may be wrapped by cmux or other
+// middleware) to find the underlying *tls.Conn. cmux.MuxConn embeds net.Conn
+// as a promoted field, so we use reflect to access it when interface methods
+// are not available.
+func extractTLSConn(conn net.Conn) *tls.Conn {
+	// Direct type assertion
+	if tc, ok := conn.(*tls.Conn); ok {
+		return tc
+	}
+	// cmux.MuxConn and similar wrappers often embed the net.Conn directly.
+	// Try interface-based unwrapping patterns.
+	type netConner interface {
+		NetConn() net.Conn
+	}
+	if nc, ok := conn.(netConner); ok {
+		return extractTLSConn(nc.NetConn())
+	}
+	// Some wrappers expose the underlying conn via a field implementing Conn.
+	type unwrapper interface {
+		Unwrap() net.Conn
+	}
+	if u, ok := conn.(unwrapper); ok {
+		return extractTLSConn(u.Unwrap())
+	}
+	// Use reflect to find an embedded net.Conn field (e.g. cmux.MuxConn).
+	v := reflect.ValueOf(conn)
+	if v.Kind() == reflect.Ptr {
+		v = v.Elem()
+	}
+	if v.Kind() == reflect.Struct {
+		for i := 0; i < v.NumField(); i++ {
+			f := v.Field(i)
+			if !f.CanInterface() {
+				continue
+			}
+			if inner, ok := f.Interface().(net.Conn); ok {
+				if tc := extractTLSConn(inner); tc != nil {
+					return tc
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (c *tlsPassthroughCreds) ClientHandshake(_ context.Context, _ string, rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
