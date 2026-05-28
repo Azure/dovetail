@@ -38,6 +38,10 @@
     surface: '#16181d',
     border: '#2a2d35',
   };
+  var RPC_TREEMAP_COLORS = [
+    '#3385ff', '#22c55e', '#8b5cf6', '#06b6d4', '#f97316',
+    '#14b8a6', '#a78bfa', '#eab308', '#ec4899', '#60a5fa',
+  ];
 
   // Shared ECharts base options
   var CHART_DEFAULTS = {
@@ -378,6 +382,20 @@
     // "/etcdserverpb.KV/Range" -> "Range"
     var parts = method.split('/');
     return parts[parts.length - 1] || method;
+  }
+
+  function hashString(s) {
+    var h = 0;
+    for (var i = 0; i < (s || '').length; i++) {
+      h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+    }
+    return Math.abs(h);
+  }
+
+  function rpcTreemapColor(method, errRate) {
+    if (errRate > 0.05) return COLORS.error;
+    if (errRate > 0) return COLORS.warning;
+    return RPC_TREEMAP_COLORS[hashString(method) % RPC_TREEMAP_COLORS.length];
   }
 
   // ---------------------------------------------------------------------------
@@ -861,7 +879,7 @@
         count: count,
         errors: m.errors || 0,
         errRate: errRate,
-        itemStyle: { color: errRate > 0.05 ? COLORS.error : (errRate > 0 ? COLORS.warning : COLORS.primary) },
+        itemStyle: { color: rpcTreemapColor(m.method, errRate) },
       });
     }
     rpcTreemapChart.setOption({
