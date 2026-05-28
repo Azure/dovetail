@@ -806,13 +806,13 @@
     if (badge) badge.textContent = methods.length + (methods.length === 1 ? ' method' : ' methods');
     renderRPCTreemap(methods);
     var cols = [
-      { label: 'Method', cmp: function (a, b) { return shortMethod(a.method).localeCompare(shortMethod(b.method)); } },
-      { label: 'Count', cmp: function (a, b) { return (a.count || 0) - (b.count || 0); }, defaultDir: -1 },
-      { label: 'Errors', cmp: function (a, b) { return (a.errors || 0) - (b.errors || 0); }, defaultDir: -1 },
-      { label: 'p50', cmp: function (a, b) { return (a.p50_ms || 0) - (b.p50_ms || 0); }, defaultDir: -1 },
-      { label: 'p95', cmp: function (a, b) { return (a.p95_ms || 0) - (b.p95_ms || 0); }, defaultDir: -1 },
-      { label: 'p99', cmp: function (a, b) { return (a.p99_ms || 0) - (b.p99_ms || 0); }, defaultDir: -1 },
-      { label: 'Avg', cmp: function (a, b) { return (a.avg_ms || 0) - (b.avg_ms || 0); }, defaultDir: -1 },
+      { label: 'Method', tip: 'gRPC method name (e.g., Range, Put, Txn, LeaseGrant).', cmp: function (a, b) { return shortMethod(a.method).localeCompare(shortMethod(b.method)); } },
+      { label: 'Count', tip: 'Total invocations since dovetail started.', cmp: function (a, b) { return (a.count || 0) - (b.count || 0); }, defaultDir: -1 },
+      { label: 'Errors', tip: 'Requests that returned a non-OK gRPC status code.', cmp: function (a, b) { return (a.errors || 0) - (b.errors || 0); }, defaultDir: -1 },
+      { label: 'p50', tip: '50th percentile latency (median). Half of requests complete within this time.', cmp: function (a, b) { return (a.p50_ms || 0) - (b.p50_ms || 0); }, defaultDir: -1 },
+      { label: 'p95', tip: '95th percentile latency. 1 in 20 requests is slower than this.', cmp: function (a, b) { return (a.p95_ms || 0) - (b.p95_ms || 0); }, defaultDir: -1 },
+      { label: 'p99', tip: '99th percentile latency. Tail latency experienced by 1 in 100 requests.', cmp: function (a, b) { return (a.p99_ms || 0) - (b.p99_ms || 0); }, defaultDir: -1 },
+      { label: 'Avg', tip: 'Mean (average) latency across all requests for this method.', cmp: function (a, b) { return (a.avg_ms || 0) - (b.avg_ms || 0); }, defaultDir: -1 },
     ];
     makeSortable('rpc-table', cols, methods, function (m) {
       var errorClass = m.errors > 0 ? ' class="error"' : '';
@@ -2719,8 +2719,8 @@
     var maxTotal = 0;
     for (var i = 0; i < tables.length; i++) { if ((tables[i].total_bytes || 0) > maxTotal) maxTotal = tables[i].total_bytes; }
     var cols = [
-      { label: 'Table', cmp: function (a, b) { return (a.table_name || '').localeCompare(b.table_name || ''); } },
-      { label: 'Size', cmp: function (a, b) { return (a.total_bytes || 0) - (b.total_bytes || 0); }, defaultDir: -1 },
+      { label: 'Table', tip: 'Postgres table name.', cmp: function (a, b) { return (a.table_name || '').localeCompare(b.table_name || ''); } },
+      { label: 'Size', tip: 'Total on-disk table footprint, shown as heap + indexes + TOAST + other.', cmp: function (a, b) { return (a.total_bytes || 0) - (b.total_bytes || 0); }, defaultDir: -1 },
       { label: 'Rows', tip: 'Estimated row count from pg_class.reltuples (updated by ANALYZE).', cmp: function (a, b) { return (a.row_estimate || 0) - (b.row_estimate || 0); }, defaultDir: -1 },
     ];
     makeSortable('pg-sizes-table', cols, tables, function (t) {
@@ -2777,13 +2777,13 @@
     if (!tbody) return;
     var tables = v.tables || [];
     var cols = [
-      { label: 'Table', cmp: function (a, b) { return (a.table_name || '').localeCompare(b.table_name || ''); } },
-      { label: 'Live', cmp: function (a, b) { return (a.live_tuples || 0) - (b.live_tuples || 0); }, defaultDir: -1 },
-      { label: 'Dead', cmp: function (a, b) { return (a.dead_tuples || 0) - (b.dead_tuples || 0); }, defaultDir: -1 },
-      { label: 'Dead %', cmp: function (a, b) { return (a.dead_tuple_ratio || 0) - (b.dead_tuple_ratio || 0); }, defaultDir: -1 },
-      { label: 'Last Vacuum', cmp: function (a, b) { return new Date(a.last_vacuum || 0) - new Date(b.last_vacuum || 0); }, defaultDir: -1 },
-      { label: 'Last Autovacuum', cmp: function (a, b) { return new Date(a.last_autovacuum || 0) - new Date(b.last_autovacuum || 0); }, defaultDir: -1 },
-      { label: 'xid age', cmp: function (a, b) { return (a.xid_age || 0) - (b.xid_age || 0); }, defaultDir: -1 },
+      { label: 'Table', tip: 'Postgres table name.', cmp: function (a, b) { return (a.table_name || '').localeCompare(b.table_name || ''); } },
+      { label: 'Live', tip: 'Estimated live (visible) tuples.', cmp: function (a, b) { return (a.live_tuples || 0) - (b.live_tuples || 0); }, defaultDir: -1 },
+      { label: 'Dead', tip: 'Dead tuples not yet reclaimed by VACUUM.', cmp: function (a, b) { return (a.dead_tuples || 0) - (b.dead_tuples || 0); }, defaultDir: -1 },
+      { label: 'Dead %', tip: 'Dead / (Live + Dead). Above 10% suggests autovacuum is falling behind.', cmp: function (a, b) { return (a.dead_tuple_ratio || 0) - (b.dead_tuple_ratio || 0); }, defaultDir: -1 },
+      { label: 'Last Vacuum', tip: 'Last time a manual VACUUM was run on this table.', cmp: function (a, b) { return new Date(a.last_vacuum || 0) - new Date(b.last_vacuum || 0); }, defaultDir: -1 },
+      { label: 'Last Autovacuum', tip: 'Last time autovacuum processed this table.', cmp: function (a, b) { return new Date(a.last_autovacuum || 0) - new Date(b.last_autovacuum || 0); }, defaultDir: -1 },
+      { label: 'xid age', tip: 'Age of the oldest unfrozen transaction ID. At 2 billion, Postgres forces a shutdown. Healthy: < 500M.', cmp: function (a, b) { return (a.xid_age || 0) - (b.xid_age || 0); }, defaultDir: -1 },
     ];
     makeSortable('pg-vacuum-table', cols, tables, function (t) {
       var deadRatio = t.dead_tuple_ratio || 0;
@@ -2826,11 +2826,11 @@
     var hasRepack = feats.has_pg_repack || false;
 
     var cols = [
-      { label: 'Table', cmp: function (a, b) { return (a.table_name || '').localeCompare(b.table_name || ''); } },
-      { label: 'Total Size', cmp: function (a, b) { return (a.total_bytes || 0) - (b.total_bytes || 0); }, defaultDir: -1 },
-      { label: 'Reclaimable', cmp: function (a, b) { return (a.reclaimable_bytes || 0) - (b.reclaimable_bytes || 0); }, defaultDir: -1 },
-      { label: 'Bloat %', cmp: function (a, b) { return (a.bloat_ratio || 0) - (b.bloat_ratio || 0); }, defaultDir: -1 },
-      { label: 'Auto-Repack', cmp: function () { return 0; } },
+      { label: 'Table', tip: 'Postgres table name.', cmp: function (a, b) { return (a.table_name || '').localeCompare(b.table_name || ''); } },
+      { label: 'Total Size', tip: 'Current total on-disk size of the table.', cmp: function (a, b) { return (a.total_bytes || 0) - (b.total_bytes || 0); }, defaultDir: -1 },
+      { label: 'Reclaimable', tip: 'Bytes that could be recovered by VACUUM FULL or pg_repack. Measured via pgstattuple_approx.', cmp: function (a, b) { return (a.reclaimable_bytes || 0) - (b.reclaimable_bytes || 0); }, defaultDir: -1 },
+      { label: 'Bloat %', tip: 'Reclaimable / Total. Above 50% on large tables warrants action.', cmp: function (a, b) { return (a.bloat_ratio || 0) - (b.bloat_ratio || 0); }, defaultDir: -1 },
+      { label: 'Auto-Repack', tip: 'pg_repack rebuilds the table online without an ACCESS EXCLUSIVE lock. VACUUM FULL reclaims space but blocks all access.', cmp: function () { return 0; } },
     ];
     makeSortable('pg-bloat-table', cols, bloat, function (b) {
       var repackStatus = hasRepack ? '<span class="pg-feat on">Auto</span>' : '<span class="pg-feat off">No</span>';
@@ -2864,12 +2864,12 @@
     var queries = q.queries || [];
     setText('pg-slowq-count', String(queries.length));
     var slowCols = [
-      { label: 'Query', cmp: function (a, b) { return (a.query_text || '').localeCompare(b.query_text || ''); } },
-      { label: 'Calls', cmp: function (a, b) { return (a.calls || 0) - (b.calls || 0); }, defaultDir: -1 },
-      { label: 'Mean (ms)', cmp: function (a, b) { return (a.mean_exec_time_ms || 0) - (b.mean_exec_time_ms || 0); }, defaultDir: -1 },
-      { label: 'Total (ms)', cmp: function (a, b) { return (a.total_exec_time_ms || 0) - (b.total_exec_time_ms || 0); }, defaultDir: -1 },
-      { label: 'Rows', cmp: function (a, b) { return (a.rows || 0) - (b.rows || 0); }, defaultDir: -1 },
-      { label: 'Buf Hit %', cmp: function (a, b) { return (a.shared_hit_pct || 0) - (b.shared_hit_pct || 0); }, defaultDir: -1 },
+      { label: 'Query', tip: 'Normalized query text. Internal dovetail health probes are filtered out.', cmp: function (a, b) { return (a.query_text || '').localeCompare(b.query_text || ''); } },
+      { label: 'Calls', tip: 'Total invocations since pg_stat_statements reset.', cmp: function (a, b) { return (a.calls || 0) - (b.calls || 0); }, defaultDir: -1 },
+      { label: 'Mean (ms)', tip: 'Average execution time per call.', cmp: function (a, b) { return (a.mean_exec_time_ms || 0) - (b.mean_exec_time_ms || 0); }, defaultDir: -1 },
+      { label: 'Total (ms)', tip: 'Cumulative execution time across all calls.', cmp: function (a, b) { return (a.total_exec_time_ms || 0) - (b.total_exec_time_ms || 0); }, defaultDir: -1 },
+      { label: 'Rows', tip: 'Total rows returned or affected.', cmp: function (a, b) { return (a.rows || 0) - (b.rows || 0); }, defaultDir: -1 },
+      { label: 'Buf Hit %', tip: 'Percentage of buffer accesses served from shared_buffers. 100% = fully cached (CPU-bound). Low% = I/O-bound.', cmp: function (a, b) { return (a.shared_hit_pct || 0) - (b.shared_hit_pct || 0); }, defaultDir: -1 },
     ];
     makeSortable('pg-slowq-table', slowCols, queries, function (r) {
       return '<tr>' +
@@ -2980,13 +2980,13 @@
     card.classList.remove('hidden');
     setText('pg-repl-count', String(replicas.length));
     var cols = [
-      { label: 'Client', cmp: function (a, b) { return (a.client_addr || '').localeCompare(b.client_addr || ''); } },
-      { label: 'State', cmp: function (a, b) { return (a.state || '').localeCompare(b.state || ''); } },
-      { label: 'Sync', cmp: function (a, b) { return (a.sync_state || '').localeCompare(b.sync_state || ''); } },
-      { label: 'Write Lag', cmp: function (a, b) { return (a.write_lag_sec || 0) - (b.write_lag_sec || 0); }, defaultDir: -1 },
-      { label: 'Flush Lag', cmp: function (a, b) { return (a.flush_lag_sec || 0) - (b.flush_lag_sec || 0); }, defaultDir: -1 },
-      { label: 'Replay Lag (B)', cmp: function (a, b) { return (a.replay_lag_bytes || 0) - (b.replay_lag_bytes || 0); }, defaultDir: -1 },
-      { label: 'Replay Lag (s)', cmp: function (a, b) { return (a.replay_lag_sec || 0) - (b.replay_lag_sec || 0); }, defaultDir: -1 },
+      { label: 'Client', tip: 'Client address or application_name of the replica.', cmp: function (a, b) { return (a.client_addr || '').localeCompare(b.client_addr || ''); } },
+      { label: 'State', tip: 'Replication state (streaming, startup, catchup, backup).', cmp: function (a, b) { return (a.state || '').localeCompare(b.state || ''); } },
+      { label: 'Sync', tip: 'Synchronous replication mode (sync, async, potential, quorum).', cmp: function (a, b) { return (a.sync_state || '').localeCompare(b.sync_state || ''); } },
+      { label: 'Write Lag', tip: 'Time since last WAL write acknowledged by the replica.', cmp: function (a, b) { return (a.write_lag_sec || 0) - (b.write_lag_sec || 0); }, defaultDir: -1 },
+      { label: 'Flush Lag', tip: 'Time since last WAL flush to disk on the replica.', cmp: function (a, b) { return (a.flush_lag_sec || 0) - (b.flush_lag_sec || 0); }, defaultDir: -1 },
+      { label: 'Replay Lag (B)', tip: 'Bytes of WAL not yet replayed on the replica.', cmp: function (a, b) { return (a.replay_lag_bytes || 0) - (b.replay_lag_bytes || 0); }, defaultDir: -1 },
+      { label: 'Replay Lag (s)', tip: 'Estimated time for the replica to catch up to the primary.', cmp: function (a, b) { return (a.replay_lag_sec || 0) - (b.replay_lag_sec || 0); }, defaultDir: -1 },
     ];
     makeSortable('pg-repl-table', cols, replicas, function (rep) {
       return '<tr>' +
