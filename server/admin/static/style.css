@@ -806,7 +806,7 @@ td:last-child[data-tip]::after {
   width: 100%;
 }
 .size-bar-table th:first-child,
-.size-bar-table td:first-child { width: 140px; }
+.size-bar-table td:first-child { width: 200px; white-space: nowrap; }
 .size-bar-table th:last-child,
 .size-bar-table td:last-child  { width: 72px; text-align: right; }
 .size-bar-cell {
