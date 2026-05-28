@@ -71,6 +71,10 @@ html, body {
   animation: pulse 2s ease-in-out infinite;
 }
 
+.header .status-dot.stale {
+  background: var(--color-warning);
+}
+
 @keyframes pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.5; }
@@ -119,6 +123,15 @@ html, body {
   display: none;
 }
 
+.tab-panel:not(.hidden) {
+  animation: tabFadeIn 0.16s ease-out;
+}
+
+@keyframes tabFadeIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
 /* Generic hidden utility — used by JS to toggle cards, banners, tables */
 .hidden {
   display: none !important;
@@ -132,6 +145,16 @@ html, body {
   padding: 20px 24px;
   max-width: 1800px;
   margin: 0 auto;
+}
+
+.stale-banner {
+  margin: 12px 24px 0;
+  padding: 10px 14px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: var(--radius);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fbbf24;
+  font-size: 12px;
 }
 
 /* Sections */
@@ -173,11 +196,48 @@ html, body {
   box-shadow: var(--shadow);
 }
 
+.card.loading .stat-value,
+.card.loading .rev-value,
+.card.loading .card-badge,
+.card.loading .chart-container,
+.card.loading .chart-container-small {
+  position: relative;
+  overflow: hidden;
+}
+
+.card.loading .stat-value::after,
+.card.loading .rev-value::after,
+.card.loading .card-badge::after,
+.card.loading .chart-container::after,
+.card.loading .chart-container-small::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,0.06), transparent);
+  animation: skeletonSweep 1.2s ease-in-out infinite;
+}
+
+@keyframes skeletonSweep {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+
 .card-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   margin-bottom: 12px;
+}
+
+.card-updated {
+  margin-left: auto;
+  margin-right: 8px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-family: var(--font-mono);
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
 }
 
 .card-title {

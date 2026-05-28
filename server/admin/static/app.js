@@ -14,10 +14,12 @@
   // polling (720 samples) plus a small headroom for live samples that arrive
   // between preload completion and the next ring-rollover.
   var MAX_HISTORY_POINTS = 750;
+  var STALE_AFTER_MS = POLL_INTERVAL * 3;
 
   // Hero stats — aggregate RPC request/s tracking
   var prevTotalRPCCount = null;
   var prevRPCTimestamp = null;
+  var lastSuccessfulFetchAt = 0;
 
   // ECharts theme colors matching style.css
   var COLORS = {
@@ -168,6 +170,44 @@
     if (el) el.textContent = text;
   }
 
+  function markCardUpdated(cardId) {
+    var card = document.getElementById(cardId);
+    if (!card) return;
+    card.classList.remove('loading');
+    var header = card.querySelector('.card-header');
+    if (!header) return;
+    var stamp = header.querySelector('.card-updated');
+    if (!stamp) {
+      stamp = document.createElement('span');
+      stamp.className = 'card-updated';
+      var badge = header.querySelector('.card-badge');
+      header.insertBefore(stamp, badge || null);
+    }
+    stamp.textContent = 'updated ' + fmtTime(new Date());
+  }
+
+  function initializeSkeletons() {
+    var cards = document.querySelectorAll('.card');
+    for (var i = 0; i < cards.length; i++) cards[i].classList.add('loading');
+  }
+
+  function setDataFresh() {
+    lastSuccessfulFetchAt = Date.now();
+    var banner = document.getElementById('stale-banner');
+    if (banner) banner.classList.add('hidden');
+    var dot = document.querySelector('.header .status-dot');
+    if (dot) dot.classList.remove('stale');
+  }
+
+  function checkStaleData() {
+    if (!lastSuccessfulFetchAt) return;
+    var stale = Date.now() - lastSuccessfulFetchAt > STALE_AFTER_MS;
+    var banner = document.getElementById('stale-banner');
+    if (banner) banner.classList.toggle('hidden', !stale);
+    var dot = document.querySelector('.header .status-dot');
+    if (dot) dot.classList.toggle('stale', stale);
+  }
+
   function shortMethod(method) {
     // "/etcdserverpb.KV/Range" -> "Range"
     var parts = method.split('/');
@@ -257,6 +297,9 @@
         leaderBadge.style.display = 'none';
       }
     }
+    markCardUpdated('compact-card');
+    markCardUpdated('revision-card');
+    markCardUpdated('storage-card');
   }
 
 
@@ -397,6 +440,7 @@
     if (data.watchers) {
       updateWatcherDetail(data.watchers);
     }
+    markCardUpdated('watch-delivery-card');
   }
 
   // ---------------------------------------------------------------------------
@@ -568,6 +612,7 @@
         '</tr>';
     }
     tbody.innerHTML = html;
+    markCardUpdated('rpc-card');
   }
 
   function updateCommandQueue(data) {
@@ -619,6 +664,7 @@
     };
 
     renderCmdqChart();
+    markCardUpdated('throughput-card');
   }
 
   function updatePool(data) {
@@ -647,6 +693,7 @@
     if (poolHistory.length > MAX_HISTORY_POINTS) poolHistory.shift();
 
     renderPoolCharts();
+    markCardUpdated('pool-card');
   }
 
   function updateGRPCConn(data) {
@@ -678,6 +725,7 @@
     if (grpcConnHistory.length > MAX_HISTORY_POINTS) grpcConnHistory.shift();
 
     renderGRPCConnChart();
+    markCardUpdated('grpcconn-card');
   }
 
   function updateCache(data) {
@@ -724,6 +772,7 @@
       flushErrEl.className = 'rev-value' + (data.flush_errors > 0 ? ' error' : '');
     }
     setText('cache-pending-flushes', fmtCompact(data.pending_flushes));
+    markCardUpdated('cache-card');
   }
 
   function updateKeySpace(data) {
@@ -762,6 +811,7 @@
 
     // Render treemap chart
     renderKeySpaceChart(types);
+    markCardUpdated('keyspace-card');
   }
 
   // updateReadPipeline computes per-interval derived metrics and updates the
@@ -843,6 +893,7 @@
     if (readPipelineHistory.length > MAX_HISTORY_POINTS) readPipelineHistory.shift();
 
     renderReadPipelineChart();
+    markCardUpdated('readpipeline-card');
   }
 
   // updateProcess updates the Process card stats and inline charts.
@@ -892,6 +943,7 @@
     renderProcessMemChart();
     renderProcessNetChart();
     renderProcessDiskChart();
+    markCardUpdated('process-card');
   }
 
   // ---------------------------------------------------------------------------
@@ -2157,6 +2209,7 @@
         return resp.json();
       })
       .then(function (data) {
+        setDataFresh();
         updateHeroStats(data);
         updateRevision(data.revision);
         updateWatch(data.watch);
@@ -2176,6 +2229,7 @@
       })
       .catch(function (err) {
         console.warn('Failed to fetch metrics:', err);
+        checkStaleData();
       });
   }
 
@@ -2263,6 +2317,8 @@
     pgCacheHistory.push({ ts: new Date(), ratio: ratio });
     if (pgCacheHistory.length > PG_CACHE_HISTORY_MAX) pgCacheHistory.shift();
     updateCacheChart();
+    markCardUpdated('pg-overview-card');
+    markCardUpdated('pg-cache-card');
   }
 
   function updateCacheChart() {
@@ -2294,6 +2350,7 @@
     setText('pg-locks-longest', l.longest_wait || '—');
     setText('pg-locks-active', fmtNum(l.active_locks));
     setText('pg-locks-waiting', fmtNum(l.waiting_backends) + ' waiting');
+    markCardUpdated('pg-locks-card');
   }
 
   function renderPGSizes(sizes) {
@@ -2337,6 +2394,7 @@
         '</tr>';
     }
     tbody.innerHTML = rows;
+    markCardUpdated('pg-sizes-card');
   }
 
   function renderPGVacuum(vacuum) {
@@ -2360,6 +2418,7 @@
         '</tr>';
     }
     tbody.innerHTML = rows || '<tr><td colspan="7" class="muted">No vacuum data.</td></tr>';
+    markCardUpdated('pg-vacuum-card');
   }
 
   function renderPGBloat(bloatRaw, featuresRaw) {
@@ -2393,6 +2452,7 @@
         '</tr>';
     }
     tbody.innerHTML = rows;
+    markCardUpdated('pg-vacuum-card');
   }
 
   function renderPGSlowQueries(slowQ) {
@@ -2452,6 +2512,7 @@
         tcTable.classList.add('hidden');
       }
     }
+    markCardUpdated('pg-slowq-card');
   }
 
   function renderPGMemoryTuning(slowQ) {
@@ -2511,6 +2572,7 @@
     setText('pg-wal-records', fmtCompact(b.wal_records));
     setText('pg-wal-bytes', fmtBytes(b.wal_bytes || 0));
     setText('pg-wal-fpi', fmtCompact(b.wal_fpi));
+    markCardUpdated('pg-bgw-card');
   }
 
   function renderPGReplication(repl) {
@@ -2539,6 +2601,7 @@
         '</tr>';
     }
     tbody.innerHTML = rows;
+    markCardUpdated('pg-replication-card');
   }
 
   function renderPGHost(host) {
@@ -2601,6 +2664,8 @@
     setText('pg-host-iops', rIops.toFixed(0) + ' / ' + wIops.toFixed(0));
     setText('pg-host-net-rx', fmtBytes(net.rx_bytes_per_sec || 0) + '/s');
     setText('pg-host-net-tx', fmtBytes(net.tx_bytes_per_sec || 0) + '/s');
+    markCardUpdated('pg-host-card');
+    markCardUpdated('pg-host-io-card');
   }
 
   function renderPGIO(io) {
@@ -2663,6 +2728,7 @@
         '</tr>';
     }
     tbl.querySelector('tbody').innerHTML = rows;
+    markCardUpdated('pg-io-card');
   }
 
   function fetchPGHealth() {
@@ -2672,6 +2738,7 @@
         return resp.json();
       })
       .then(function (data) {
+        setDataFresh();
         renderPGFeatures(data.pg_features);
         renderPGOverview(data.pg_overview);
         renderPGLocks(data.pg_locks);
@@ -2687,6 +2754,7 @@
       })
       .catch(function (err) {
         console.warn('Failed to fetch pg health:', err);
+        checkStaleData();
       });
   }
 
@@ -3190,6 +3258,7 @@
 
   // Initialise tabs before first fetch so the correct panel is visible
   initTabs();
+  initializeSkeletons();
 
   // Preload historical data from adminstore, then start live polling. Live
   // polls fire concurrently with preloads (so the page is responsive
@@ -3204,5 +3273,6 @@
   setInterval(fetchMetrics, POLL_INTERVAL);
   setInterval(fetchRPCHistory, POLL_INTERVAL);
   setInterval(fetchPGHealth, POLL_INTERVAL);
+  setInterval(checkStaleData, 1000);
 
 })();
