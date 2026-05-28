@@ -2587,10 +2587,30 @@
     }
     tbl.classList.remove('hidden');
     var rows = '';
+    var backendTips = {
+      'autovacuum launcher': 'Coordinates autovacuum workers; decides which tables need vacuuming. Minimal direct I/O.',
+      'autovacuum worker': 'Performs VACUUM and ANALYZE on tables with stale statistics or dead tuples.',
+      'background worker': 'Generic slot used by extensions and logical replication apply workers.',
+      'background writer': 'Proactively writes dirty shared buffers to disk to smooth out checkpoint I/O spikes.',
+      'checkpointer': 'Flushes all dirty shared buffers to disk at checkpoint intervals. Drives the largest write bursts.',
+      'client backend': 'A regular connected client — dovetail\'s read, write, and watch queries appear here.',
+      'logical replication launcher': 'Manages logical replication apply workers; does not perform table I/O directly.',
+      'logical replication worker': 'Applies changes streamed from a logical replication slot to a target table.',
+      'parallel worker': 'A worker process spawned by a parallel query plan to share execution load.',
+      'standalone backend': 'Single-user maintenance mode backend; only present during crash recovery or pg_upgrade.',
+      'startup': 'Reads and replays the WAL during crash recovery or standby startup.',
+      'walsender': 'Streams WAL to a physical replica or logical replication consumer.',
+      'walwriter': 'Writes WAL buffers to the WAL files on disk; active on every transaction commit.'
+    };
     for (var i = 0; i < byBackend.length; i++) {
       var b = byBackend[i];
+      var btype = b.backend_type || '—';
+      var tip = backendTips[btype];
+      var btypeCell = tip
+        ? '<span data-tip="' + escapeHTML(tip) + '">' + escapeHTML(btype) + '</span>'
+        : escapeHTML(btype);
       rows += '<tr>' +
-        '<td>' + escapeHTML(b.backend_type || '—') + '</td>' +
+        '<td>' + btypeCell + '</td>' +
         '<td>' + fmtNum(b.reads || 0) + '</td>' +
         '<td>' + fmtNum(b.writes || 0) + '</td>' +
         '<td>' + fmtNum(b.extends || 0) + '</td>' +
