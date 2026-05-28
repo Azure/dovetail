@@ -464,9 +464,9 @@
         leaderBadge.style.display = 'none';
       }
     }
-    markCardUpdated('compact-card');
+    markCardUpdated('compaction-card');
     markCardUpdated('revision-card');
-    markCardUpdated('storage-card');
+    markCardUpdated('storage-chart-card');
   }
 
 
@@ -2935,17 +2935,20 @@
     var spillers = q.temp_spillers || [];
     if (spillers.length > 0) {
       table.classList.remove('hidden');
-      var rows = '';
-      for (var i = 0; i < spillers.length; i++) {
-        var s = spillers[i];
-        rows += '<tr>' +
+      var spillCols = [
+        { label: 'Top Temp Spillers', tip: 'Normalized query text that spilled to temp files.', cmp: function (a, b) { return (a.query_text || '').localeCompare(b.query_text || ''); } },
+        { label: 'Calls', tip: 'Total invocations.', cmp: function (a, b) { return (a.calls || 0) - (b.calls || 0); }, defaultDir: -1 },
+        { label: 'Total Temp', tip: 'Cumulative bytes written to temp files across all calls.', cmp: function (a, b) { return (a.temp_bytes_written || 0) - (b.temp_bytes_written || 0); }, defaultDir: -1 },
+        { label: 'Per Call', tip: 'Average bytes spilled per call — this helps size work_mem.', cmp: function (a, b) { return (a.temp_bytes_per_call || 0) - (b.temp_bytes_per_call || 0); }, defaultDir: -1 },
+      ];
+      makeSortable('pg-tempspill-table', spillCols, spillers, function (s) {
+        return '<tr>' +
           '<td class="query-cell"><code>' + escapeHTML(s.query_text || '') + '</code></td>' +
           '<td>' + fmtCompact(s.calls || 0) + '</td>' +
           '<td>' + fmtBytes(s.temp_bytes_written || 0) + '</td>' +
           '<td>' + fmtBytes(s.temp_bytes_per_call || 0) + '</td>' +
           '</tr>';
-      }
-      tbody.innerHTML = rows;
+      }, 'No temp spillers recorded yet.', 2, -1);
     } else {
       table.classList.add('hidden');
       tbody.innerHTML = '';
@@ -3092,7 +3095,6 @@
       return;
     }
     tbl.classList.remove('hidden');
-    var rows = '';
     var backendTips = {
       'autovacuum launcher': 'Coordinates autovacuum workers; decides which tables need vacuuming. Minimal direct I/O.',
       'autovacuum worker': 'Performs VACUUM and ANALYZE on tables with stale statistics or dead tuples.',
@@ -3108,14 +3110,22 @@
       'walsender': 'Streams WAL to a physical replica or logical replication consumer.',
       'walwriter': 'Writes WAL buffers to the WAL files on disk; active on every transaction commit.'
     };
-    for (var i = 0; i < byBackend.length; i++) {
-      var b = byBackend[i];
+    var backendCols = [
+      { label: 'Backend type', tip: 'Postgres backend process category from pg_stat_io.', cmp: function (a, b) { return (a.backend_type || '').localeCompare(b.backend_type || ''); } },
+      { label: 'Reads', tip: 'Number of shared/local blocks read from disk by this backend type.', cmp: function (a, b) { return (a.reads || 0) - (b.reads || 0); }, defaultDir: -1 },
+      { label: 'Writes', tip: 'Number of shared/local blocks written by this backend type.', cmp: function (a, b) { return (a.writes || 0) - (b.writes || 0); }, defaultDir: -1 },
+      { label: 'Extends', tip: 'Number of relation extension operations (new blocks allocated).', cmp: function (a, b) { return (a.extends || 0) - (b.extends || 0); }, defaultDir: -1 },
+      { label: 'Hits', tip: 'Number of block accesses served from memory/cache by this backend type.', cmp: function (a, b) { return (a.hits || 0) - (b.hits || 0); }, defaultDir: -1 },
+      { label: 'Read bytes', tip: 'Approximate bytes read from disk by this backend type.', cmp: function (a, b) { return (a.read_bytes || 0) - (b.read_bytes || 0); }, defaultDir: -1 },
+      { label: 'Write bytes', tip: 'Approximate bytes written to disk by this backend type.', cmp: function (a, b) { return (a.write_bytes || 0) - (b.write_bytes || 0); }, defaultDir: -1 },
+    ];
+    makeSortable('pg-io-backend-table', backendCols, byBackend, function (b) {
       var btype = b.backend_type || '—';
       var tip = backendTips[btype];
       var btypeCell = tip
         ? '<span class="tip-right" data-tip="' + escapeHTML(tip) + '">' + escapeHTML(btype) + '</span>'
         : escapeHTML(btype);
-      rows += '<tr>' +
+      return '<tr>' +
         '<td>' + btypeCell + '</td>' +
         '<td>' + fmtNum(b.reads || 0) + '</td>' +
         '<td>' + fmtNum(b.writes || 0) + '</td>' +
@@ -3124,8 +3134,7 @@
         '<td>' + fmtBytes(b.read_bytes || 0) + '</td>' +
         '<td>' + fmtBytes(b.write_bytes || 0) + '</td>' +
         '</tr>';
-    }
-    tbl.querySelector('tbody').innerHTML = rows;
+    }, 'No pg_stat_io backend data.', 5, -1);
     markCardUpdated('pg-io-card');
   }
 
