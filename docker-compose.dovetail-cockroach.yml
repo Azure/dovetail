@@ -82,6 +82,12 @@ services:
       - --postgres-dsn=postgres://root@cockroach:26257/dovetail?sslmode=disable
       - --cache-memory-size=4294967296
       - --grpc-address=dovetail-crdb-server:50051
+      - --cert-file=/etc/dovetail/certs/server.crt
+      - --key-file=/etc/dovetail/certs/server.key
+      - --trusted-ca-file=/etc/dovetail/certs/ca.crt
+      - --client-cert-auth
+    volumes:
+      - ./certs:/etc/dovetail/certs:ro
     depends_on:
       cockroach-init:
         condition: service_completed_successfully
