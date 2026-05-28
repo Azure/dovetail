@@ -52,9 +52,6 @@ func (m *mockMaintenanceStorer) Revision() int64 { return m.revision }
 func (m *mockMaintenanceStorer) Open(ctx context.Context) error { panic("not implemented") }
 func (m *mockMaintenanceStorer) Close() error                   { panic("not implemented") }
 func (m *mockMaintenanceStorer) CompactedRevision() int64       { panic("not implemented") }
-func (m *mockMaintenanceStorer) RefreshCompactedRevision(_ context.Context) int64 {
-	panic("not implemented")
-}
 func (m *mockMaintenanceStorer) MaxCommittedRevision() int64 { panic("not implemented") }
 func (m *mockMaintenanceStorer) SafeRevision() int64         { panic("not implemented") }
 func (m *mockMaintenanceStorer) Begin(ctx context.Context) (*Transaction, error) {

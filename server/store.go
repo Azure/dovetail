@@ -61,7 +61,6 @@ type Storer interface {
 	// Revision management
 	Revision() int64
 	CompactedRevision() int64
-	RefreshCompactedRevision(ctx context.Context) int64
 	MaxCommittedRevision() int64
 	SafeRevision() int64
 
@@ -687,28 +686,6 @@ func (s *Store) loadCompactedRevision(ctx context.Context) int64 {
 	atomic.StoreInt64(&s.compactedRevision, revision)
 
 	return revision
-}
-
-// RefreshCompactedRevision reads the authoritative compacted revision from
-// the database and updates the in-memory cache. Returns the refreshed value.
-// This is used in multi-instance scenarios where the in-memory value may lag
-// behind what another instance has written.
-func (s *Store) RefreshCompactedRevision(ctx context.Context) int64 {
-	if s.pool == nil {
-		return s.CompactedRevision()
-	}
-	var dbRev int64
-	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	err := s.pool.QueryRow(readCtx, `SELECT COALESCE(compacted_revision, 0) FROM kv_compaction WHERE id = 1`).Scan(&dbRev)
-	cancel()
-	if err != nil {
-		return s.CompactedRevision()
-	}
-	current := atomic.LoadInt64(&s.compactedRevision)
-	if dbRev > current {
-		atomic.StoreInt64(&s.compactedRevision, dbRev)
-	}
-	return dbRev
 }
 
 func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error {

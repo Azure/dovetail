@@ -34,13 +34,6 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 		return nil, err
 	}
 
-	// In multi-instance mode the in-memory compacted revision may lag behind the
-	// database. For historical reads, refresh from the authoritative source.
-	if request.Revision != 0 && request.Revision < s.store.RefreshCompactedRevision(ctx) {
-		err = rpctypes.ErrGRPCCompacted
-		return nil, err
-	}
-
 	// For latest queries (Revision==0), choose the response header revision:
 	//
 	// Leader / single-instance: use SafeRevision — a contiguous watermark
