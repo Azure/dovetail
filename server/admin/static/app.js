@@ -2419,13 +2419,13 @@
     if (sharedHint) {
       sharedHint.textContent = q.shared_buffers_bytes ? 'shared_buffers: ' + fmtBytes(q.shared_buffers_bytes) : '';
     }
-    // Muted annotation: work_mem (+ suggested) under Temp bytes
+    // Muted annotation: work_mem (+ hint) under Temp bytes
     var wmHint = document.getElementById('pg-io-workmem-hint');
     if (wmHint) {
       if (q.work_mem_bytes) {
         var txt = 'work_mem: ' + fmtBytes(q.work_mem_bytes);
-        if (q.suggested_work_mem_bytes && q.suggested_work_mem_bytes > 0) {
-          txt += ' → ' + fmtBytes(q.suggested_work_mem_bytes) + ' suggested';
+        if ((q.temp_spillers || []).length > 0) {
+          txt += ' — may need to be increased';
         }
         wmHint.textContent = txt;
       } else {

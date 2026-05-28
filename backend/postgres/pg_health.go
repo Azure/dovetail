@@ -857,19 +857,21 @@ func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSl
 	out := PGSlowQueries{}
 
 	// Always collect work_mem and shared_buffers — independent of pg_stat_statements.
-	var workMemSetting string
-	if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+
-		"SELECT current_setting('work_mem')").Scan(&workMemSetting); err == nil {
-		out.WorkMemBytes = parsePGMemSetting(workMemSetting)
-	}
+	if b.readPool != nil {
+		var workMemSetting string
+		if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+
+			"SELECT current_setting('work_mem')").Scan(&workMemSetting); err == nil {
+			out.WorkMemBytes = parsePGMemSetting(workMemSetting)
+		}
 
-	var sharedBufPages int64
-	var blockSize int64
-	if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+
-		"SELECT setting::bigint FROM pg_settings WHERE name = 'shared_buffers'").Scan(&sharedBufPages); err == nil {
-		if err2 := b.readPool.QueryRow(ctx, pgHealthQueryTag+
-			"SELECT setting::bigint FROM pg_settings WHERE name = 'block_size'").Scan(&blockSize); err2 == nil {
-			out.SharedBuffersBytes = sharedBufPages * blockSize
+		var sharedBufPages int64
+		var blockSize int64
+		if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+
+			"SELECT setting::bigint FROM pg_settings WHERE name = 'shared_buffers'").Scan(&sharedBufPages); err == nil {
+			if err2 := b.readPool.QueryRow(ctx, pgHealthQueryTag+
+				"SELECT setting::bigint FROM pg_settings WHERE name = 'block_size'").Scan(&blockSize); err2 == nil {
+				out.SharedBuffersBytes = sharedBufPages * blockSize
+			}
 		}
 	}
 
@@ -1000,7 +1002,6 @@ func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSl
 		LIMIT 5`)
 	if terr == nil {
 		defer trows.Close()
-		var maxPerCall int64
 		for trows.Next() {
 			var t PGTempSpiller
 			if err := trows.Scan(&t.QueryID, &t.QueryText, &t.Calls,
@@ -1011,21 +1012,9 @@ func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSl
 				continue
 			}
 			t.QueryText = truncate(t.QueryText, pgHealthQueryTextMaxLen)
-			if t.TempBytesPerCall > maxPerCall {
-				maxPerCall = t.TempBytesPerCall
-			}
 			out.TempSpillers = append(out.TempSpillers, t)
 		}
-		// Suggest work_mem: round max per-call spill up to next power-of-2 MB, capped at 256 MB.
-		if maxPerCall > 0 {
-			suggested := nextPow2MB(maxPerCall)
-			if suggested > 256*1024*1024 {
-				suggested = 256 * 1024 * 1024
-			}
-			out.SuggestedWorkMemBytes = suggested
-		}
 	}
-	// Leave SuggestedWorkMemBytes as 0 when no spillers — UI interprets 0 as "no suggestion".
 
 	return out
 }
