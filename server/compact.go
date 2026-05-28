@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"time"
 
@@ -97,7 +98,7 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 			}
 
 			if newCompactRev > s.CompactedRevision() {
-				if err := s.SetCompactedRevision(ctx, newCompactRev); err != nil {
+				if err := s.SetCompactedRevision(ctx, newCompactRev); err != nil && !errors.Is(err, errAlreadyCompacted) {
 					logger.WarnContext(ctx, "Background compaction failed for revision", "revision", newCompactRev, "error", err.Error())
 				}
 			}

@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -19,6 +20,13 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// errAlreadyCompacted is returned by SetCompactedRevision when the requested
+// revision is at or below the already-compacted revision in the database.
+// This distinguishes "nothing to do" from a real error so callers can surface
+// it as ErrGRPCCompacted in multi-instance scenarios where the in-memory cache
+// is stale.
+var errAlreadyCompacted = errors.New("revision already compacted")
 
 const (
 	// nextRevisionTimeout is the context timeout when allocating the next revision
@@ -53,6 +61,7 @@ type Storer interface {
 	// Revision management
 	Revision() int64
 	CompactedRevision() int64
+	RefreshCompactedRevision(ctx context.Context) int64
 	MaxCommittedRevision() int64
 	SafeRevision() int64
 
@@ -680,9 +689,31 @@ func (s *Store) loadCompactedRevision(ctx context.Context) int64 {
 	return revision
 }
 
+// RefreshCompactedRevision reads the authoritative compacted revision from
+// the database and updates the in-memory cache. Returns the refreshed value.
+// This is used in multi-instance scenarios where the in-memory value may lag
+// behind what another instance has written.
+func (s *Store) RefreshCompactedRevision(ctx context.Context) int64 {
+	if s.pool == nil {
+		return s.CompactedRevision()
+	}
+	var dbRev int64
+	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	err := s.pool.QueryRow(readCtx, `SELECT COALESCE(compacted_revision, 0) FROM kv_compaction WHERE id = 1`).Scan(&dbRev)
+	cancel()
+	if err != nil {
+		return s.CompactedRevision()
+	}
+	current := atomic.LoadInt64(&s.compactedRevision)
+	if dbRev > current {
+		atomic.StoreInt64(&s.compactedRevision, dbRev)
+	}
+	return dbRev
+}
+
 func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error {
 	if revision < s.CompactedRevision() {
-		return nil
+		return errAlreadyCompacted
 	}
 
 	// Allow tests to override persistence layer
@@ -710,7 +741,9 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 
 	// Only update if the new revision is greater
 	if revision <= currentRevision {
-		return nil
+		// Update the local cache so future checks don't hit the DB again
+		atomic.StoreInt64(&s.compactedRevision, currentRevision)
+		return errAlreadyCompacted
 	}
 
 	// Set the new compacted revision using the dedicated backend method

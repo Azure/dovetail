@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/Azure/dovetail/pkg/logger"
@@ -29,6 +30,13 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 
 	// Check if the requested revision has been compacted
 	if request.Revision != 0 && request.Revision < s.store.CompactedRevision() {
+		err = rpctypes.ErrGRPCCompacted
+		return nil, err
+	}
+
+	// In multi-instance mode the in-memory compacted revision may lag behind the
+	// database. For historical reads, refresh from the authoritative source.
+	if request.Revision != 0 && request.Revision < s.store.RefreshCompactedRevision(ctx) {
 		err = rpctypes.ErrGRPCCompacted
 		return nil, err
 	}
@@ -313,6 +321,9 @@ func (s *Server) Compact(ctx context.Context, request *etcdserverpb.CompactionRe
 	// Internal paths (auto-advance, USR2) in backgroundCompactionWorker apply
 	// their own capping via minActiveRevisionFn to protect active watchers.
 	if err := s.store.CompactEvents(ctx, compactRevision); err != nil {
+		if errors.Is(err, errAlreadyCompacted) {
+			return nil, rpctypes.ErrGRPCCompacted
+		}
 		return nil, err
 	}
 
