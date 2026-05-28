@@ -1187,11 +1187,12 @@
     var last = poolHistory[poolHistory.length - 1];
 
     function renderOnePool(chartRef, chartId, busyData, totalData, maxConns, minConns, color) {
-      if (!chartRef) {
+    if (!chartRef) {
         chartRef = initChart(chartId);
         if (!chartRef) return null;
       }
       var yMax = Math.max(maxConns || 1, Math.max.apply(null, busyData) + 1);
+      var warnLine = (maxConns || 0) * 0.85;
       chartRef.setOption({
         animation: false,
         backgroundColor: CHART_DEFAULTS.backgroundColor,
@@ -1228,6 +1229,14 @@
             data: totalData,
             lineStyle: { color: color, width: 1.5, opacity: 0.5 },
             itemStyle: { color: color, opacity: 0.5 },
+            symbol: 'none',
+          },
+          {
+            name: '85% warn',
+            type: 'line',
+            data: busyData.map(function() { return warnLine; }),
+            lineStyle: { color: COLORS.warning, width: 1, type: 'dotted', opacity: 0.85 },
+            itemStyle: { color: COLORS.warning },
             symbol: 'none',
           },
           {
@@ -1605,6 +1614,7 @@
           lineStyle: { color: COLORS.warning, width: 2 },
           itemStyle: { color: COLORS.warning }, symbol: 'none',
           areaStyle: { color: COLORS.warning, opacity: 0.08 },
+          markLine: { silent: true, symbol: 'none', data: [{ yAxis: processNumCPU, label: { formatter: processNumCPU + ' cores' } }] },
         },
       ],
     });
@@ -2509,14 +2519,20 @@
       y.push((pgCacheHistory[i].ratio * 100).toFixed(2));
     }
     pgCacheChart.setOption({
-      grid: { left: 50, right: 20, top: 20, bottom: 30 },
+      grid: { left: 50, right: 20, top: 26, bottom: 30 },
       xAxis: { type: 'category', data: x, axisLabel: { fontSize: 10 } },
       yAxis: { type: 'value', min: 0, max: 100, axisLabel: { formatter: '{value}%' } },
       tooltip: { trigger: 'axis' },
       series: [{
         type: 'line', data: y, smooth: true, showSymbol: false,
         lineStyle: { width: 2 }, areaStyle: { opacity: 0.2 },
-        markLine: { silent: true, symbol: 'none', data: [{ yAxis: 99, label: { formatter: '99% target' } }] }
+        markLine: {
+          silent: true,
+          symbol: 'none',
+          lineStyle: { color: COLORS.success, width: 2, type: 'dashed' },
+          label: { color: COLORS.success, fontWeight: 600 },
+          data: [{ yAxis: 99, label: { formatter: '99% target' } }]
+        }
       }]
     });
   }
