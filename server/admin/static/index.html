@@ -435,7 +435,7 @@
         <div class="card-subtitle" style="margin-top:16px">Table Bloat (via pgstattuple)</div>
         <div id="pg-bloat-empty" class="pg-empty hidden">pgstattuple extension not installed — bloat detection unavailable.</div>
          <table class="data-table hidden" id="pg-bloat-table">
-          <thead><tr><th>Table</th><th data-tip="Current total on-disk size of the table.">Total Size</th><th data-tip="Bytes that could be recovered by VACUUM FULL or pg_repack. Measured via pgstattuple_approx.">Reclaimable</th><th data-tip="Reclaimable / Total. Above 50% on tables > 1GB warrants action.">Bloat %</th><th data-tip="Whether dovetail's maintenance worker will auto-repack this table (requires pg_repack extension).">Auto-Repack</th></tr></thead>
+          <thead><tr><th>Table</th><th data-tip="Current total on-disk size of the table.">Total Size</th><th data-tip="Bytes that could be recovered by VACUUM FULL or pg_repack. Measured via pgstattuple_approx.">Reclaimable</th><th data-tip="Reclaimable / Total. Above 50% on tables > 1GB warrants action.">Bloat %</th><th data-tip="pg_repack rebuilds the table online without an ACCESS EXCLUSIVE lock, reclaiming bloat space while reads and writes continue. VACUUM FULL also reclaims space but holds an exclusive lock for its entire duration, blocking all access. Install the pg_repack extension to enable automatic online repacking.">Auto-Repack</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
