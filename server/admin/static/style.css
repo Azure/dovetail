@@ -781,3 +781,64 @@ td:last-child[data-tip]::after {
   margin-top: 2px;
   font-weight: normal;
 }
+
+/* Sizes & Growth stacked bar chart */
+.size-bars-legend {
+  display: flex;
+  gap: 16px;
+  margin-bottom: 10px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.size-legend-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.size-legend-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+.size-bar-row {
+  margin-bottom: 8px;
+}
+.size-bar-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 3px;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.size-bar-meta {
+  font-size: 10px;
+  font-weight: normal;
+  color: var(--text-secondary);
+}
+.size-bar-track {
+  width: 100%;
+  background: var(--border);
+  border-radius: 4px;
+  height: 18px;
+  overflow: hidden;
+  cursor: default;
+  position: relative;
+}
+.size-bar-fill {
+  height: 100%;
+  display: flex;
+  border-radius: 4px;
+  overflow: hidden;
+  min-width: 2px;
+}
+.size-bar-segment {
+  height: 100%;
+  min-width: 2px;
+}
+.seg-heap  { background: #3b82f6; }
+.seg-index { background: #8b5cf6; }
+.seg-toast { background: #f97316; }
+.seg-other { background: #6b7280; }

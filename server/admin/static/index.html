@@ -287,10 +287,12 @@
           <span class="card-badge" id="pg-sizes-db">—</span>
         </div>
         <div class="card-subtitle">Database, table, and index footprint.</div>
-        <table class="data-table" id="pg-sizes-table">
-           <thead><tr><th>Table</th><th data-tip="Total on-disk size (heap + indexes + TOAST + free-space map).">Total</th><th data-tip="Heap (main data fork) size.">Heap</th><th data-tip="Sum of all indexes on this table.">Indexes</th><th data-tip="TOAST storage for oversized values. SET STORAGE MAIN avoids TOAST for values < 8KB.">Toast</th><th data-tip="Estimated row count from pg_class.reltuples (updated by ANALYZE).">Rows (est.)</th></tr></thead>
-          <tbody></tbody>
-        </table>
+        <div class="size-bars-legend">
+          <span class="size-legend-item"><span class="size-legend-dot seg-heap"></span>Heap</span>
+          <span class="size-legend-item"><span class="size-legend-dot seg-index"></span>Indexes</span>
+          <span class="size-legend-item"><span class="size-legend-dot seg-toast"></span>Toast</span>
+        </div>
+        <div id="pg-sizes-bars"></div>
       </div>
 
       <!-- Host metrics unavailable banner -->
