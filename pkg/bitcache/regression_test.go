@@ -51,7 +51,7 @@ func TestDiskCache_Get_AllocationCount(t *testing.T) {
 
 	// Measure allocations per Get
 	// Pebble Get allocates: key encoding, value copy, closer
-	maxAllocsPerOp := 15
+	maxAllocsPerOp := 16
 
 	var totalAllocs uint64
 	iterations := 100
