@@ -390,6 +390,9 @@
     setDelta('rev-current', data.revision, fmtCompact);
     setText('rev-compacted', fmtNum(data.compacted_revision));
     setText('rev-committed', fmtNum(data.max_committed_revision));
+    setText('kpi-storage-active', fmtCompact(data.active_keys || 0));
+    setText('kpi-storage-compacted', fmtCompact(data.compacted_revision || 0));
+    setText('kpi-storage-pending', fmtCompact(data.compaction_pending_rows || 0));
 
     // Sequencer fields
     setText('rev-visible', fmtNum(data.visible_revision));
@@ -615,6 +618,8 @@
     setDelta('watch-active-streams', data.active_streams, fmtCompact);
     setText('watch-active-watchers', fmtNum(data.active_watchers));
     setDelta('watch-active-watchers', data.active_watchers, fmtCompact);
+    setText('kpi-watch-streams', fmtCompact(data.active_streams || 0));
+    setText('kpi-watch-watchers', fmtCompact(data.active_watchers || 0));
 
     // Streams badge
     var streamBadge = document.getElementById('watch-streams-badge');
@@ -625,6 +630,7 @@
     setText('watch-delivery-errors', fmtCompact(data.delivery_errors));
     setText('watch-replay-errors', fmtCompact(data.replay_errors));
     setText('watch-events-dropped', fmtCompact(data.events_dropped));
+    setText('kpi-watch-errors', fmtCompact((data.delivery_errors || 0) + (data.replay_errors || 0) + (data.events_dropped || 0)));
 
     // Compute events/sec delta for the chart
     var now = new Date();
@@ -641,6 +647,7 @@
       activeWatchers: data.active_watchers || 0,
     });
     if (watchDeliveryHistory.length > MAX_HISTORY_POINTS) watchDeliveryHistory.shift();
+    setText('kpi-watch-delivered', eventsSec < 10 ? eventsSec.toFixed(1) : fmtCompact(Math.round(eventsSec)));
 
     renderWatchDeliveryChart();
 
@@ -804,6 +811,15 @@
 
     var methods = data.methods;
     if (badge) badge.textContent = methods.length + (methods.length === 1 ? ' method' : ' methods');
+    setText('kpi-rpc-methods', fmtCompact(methods.length));
+    var rpcTotal = 0, rpcErrors = 0, worstP99 = 0;
+    for (var ri = 0; ri < methods.length; ri++) {
+      rpcTotal += methods[ri].count || 0;
+      rpcErrors += methods[ri].errors || 0;
+      worstP99 = Math.max(worstP99, methods[ri].p99_ms || 0);
+    }
+    setText('kpi-rpc-error-rate', rpcTotal > 0 ? fmtPct((rpcErrors / rpcTotal) * 100) : '0.0%');
+    setText('kpi-rpc-p99', fmtMs(worstP99));
     renderRPCTreemap(methods);
     var cols = [
       { label: 'Method', tip: 'gRPC method name (e.g., Range, Put, Txn, LeaseGrant).', cmp: function (a, b) { return shortMethod(a.method).localeCompare(shortMethod(b.method)); } },
@@ -911,6 +927,7 @@
 
       // Update stat cards
       setText('cmdq-writes-sec', writesSec < 0.1 ? '0' : writesSec.toFixed(1));
+      setText('kpi-infra-write', writesSec < 10 ? writesSec.toFixed(1) : fmtCompact(Math.round(writesSec)));
       setDelta('cmdq-writes-sec', writesSec, function (v) { return v.toFixed(1) + '/s'; });
       setText('cmdq-avg-batch', avgBatch < 0.1 ? '—' : avgBatch.toFixed(1));
       setText('cmdq-avg-latency', deltaBatches > 0 ? fmtMs(avgLatencyMs) : '—');
@@ -966,6 +983,13 @@
     if (poolHistory.length > MAX_HISTORY_POINTS) poolHistory.shift();
 
     renderPoolCharts();
+    var peakUtil = 0;
+    var poolList = [data.write, data.read, data.watch, data.lease];
+    for (var pi = 0; pi < poolList.length; pi++) {
+      var p = poolList[pi];
+      if (p && p.max_conns > 0) peakUtil = Math.max(peakUtil, (p.acquired_conns || 0) / p.max_conns);
+    }
+    setText('kpi-infra-pool', fmtPct(peakUtil * 100));
     markCardUpdated('pool-card');
   }
 
@@ -974,6 +998,7 @@
     setText('grpcconn-active', fmtNum(data.active_conns));
     setDelta('grpcconn-active', data.active_conns, fmtCompact);
     setText('grpcconn-watch-streams', fmtNum(data.watch_streams));
+    setText('kpi-infra-conns', fmtCompact(data.active_conns || 0));
 
     var intervalSec = POLL_INTERVAL / 1000;
     var acceptsSec = 0;
@@ -1029,6 +1054,7 @@
     if (utilEl) {
       var util = data.utilization != null ? (data.utilization * 100).toFixed(1) + '%' : '—';
       utilEl.textContent = util;
+      setText('kpi-storage-cache', util);
     }
 
     // Disk
@@ -1159,6 +1185,7 @@
     setText('rp-rm-avg-latency',  rmAvgLatencyMs > 0 ? fmtMs(rmAvgLatencyMs) : '—');
     setText('rp-rm-errors',       fmtCompact(data.rm_errors));
     setText('rp-rm-reconnects',   fmtCompact(data.rm_reconnects));
+    setText('kpi-infra-read', fmtCompact(Math.round(klbBatchesSec + rbBatchesSec + rmBatchesSec)));
 
     readPipelineHistory.push({
       time: now,
@@ -2502,6 +2529,7 @@
         if (elapsed > 0) {
           var rps = (totalCount - prevTotalRPCCount) / elapsed;
           setText('hero-rps', rps < 10 ? rps.toFixed(1) : Math.round(rps).toLocaleString());
+          setText('kpi-rpc-rps', rps < 10 ? rps.toFixed(1) : fmtCompact(Math.round(rps)));
           setDelta('hero-rps', rps, function (v) { return v.toFixed(1) + '/s'; });
           pushHeroSpark('hero-rps', rps);
         }
@@ -2677,6 +2705,7 @@
 
     var ratio = o.cache_hit_ratio || 0;
     setText('pg-cache-ratio', fmtPct(ratio * 100));
+    setText('kpi-db-cache', fmtPct(ratio * 100));
     pgCacheHistory.push({ ts: new Date(), ratio: ratio });
     if (pgCacheHistory.length > PG_CACHE_HISTORY_MAX) pgCacheHistory.shift();
     updateCacheChart();
@@ -2717,6 +2746,7 @@
     var l = unwrap(locks);
     if (!l) return;
     setText('pg-locks-waiters', fmtNum(l.waiting_backends));
+    setText('kpi-db-locks', fmtCompact(l.waiting_backends || 0));
     setText('pg-locks-longest', l.longest_wait || '—');
     setText('pg-locks-active', fmtNum(l.active_locks));
     setText('pg-locks-waiting', fmtNum(l.waiting_backends) + ' waiting');
@@ -2727,6 +2757,7 @@
     var s = unwrap(sizes);
     if (!s) return;
     setText('pg-sizes-db', fmtBytes(s.database_size_bytes || 0));
+    setText('kpi-db-size', fmtBytes(s.database_size_bytes || 0));
     var tbody = document.querySelector('#pg-sizes-table tbody');
     if (!tbody) return;
     var tables = s.tables || [];
@@ -2788,6 +2819,10 @@
     var v = unwrap(vacuum);
     if (!v) return;
     setText('pg-vacuum-xid', 'xid age ' + fmtCompact(v.database_xid_age || 0));
+    var totalDead = 0;
+    var tablesForKPI = v.tables || [];
+    for (var di = 0; di < tablesForKPI.length; di++) totalDead += tablesForKPI[di].dead_tuples || 0;
+    setText('kpi-db-dead', fmtCompact(totalDead));
     var tbody = document.querySelector('#pg-vacuum-table tbody');
     if (!tbody) return;
     var tables = v.tables || [];

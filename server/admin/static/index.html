@@ -72,6 +72,12 @@
 
   <!-- Watch -->
   <section class="section tab-panel hidden" id="tab-watch">
+    <div class="tab-kpis">
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-watch-streams">—</div><div class="tab-kpi-label">Streams</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-watch-watchers">—</div><div class="tab-kpi-label">Watchers</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-watch-delivered">—</div><div class="tab-kpi-label">Delivered/s</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-watch-errors">—</div><div class="tab-kpi-label">Errors</div></div>
+    </div>
     <div class="section-grid section-grid-1">
 
       <!-- Watch Delivery card -->
@@ -98,6 +104,12 @@
 
   <!-- RPC Performance -->
   <section class="section tab-panel hidden" id="tab-rpc">
+    <div class="tab-kpis">
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-rpc-methods">—</div><div class="tab-kpi-label">Methods</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-rpc-rps">—</div><div class="tab-kpi-label">Requests/sec</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-rpc-error-rate">—</div><div class="tab-kpi-label">Error Rate</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-rpc-p99">—</div><div class="tab-kpi-label">Worst p99</div></div>
+    </div>
     <div class="section-grid section-grid-1">
 
       <!-- RPC Latencies card -->
@@ -140,6 +152,12 @@
 
   <!-- Infrastructure -->
   <section class="section tab-panel hidden" id="tab-infrastructure">
+    <div class="tab-kpis">
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-infra-write">—</div><div class="tab-kpi-label">Writes/sec</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-infra-read">—</div><div class="tab-kpi-label">Reads/sec</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-infra-conns">—</div><div class="tab-kpi-label">Active Conns</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-infra-pool">—</div><div class="tab-kpi-label">Peak Pool Util</div></div>
+    </div>
     <div class="section-grid section-grid-1">
 
       <!-- Connection Pools card (full-width, top) -->
@@ -279,6 +297,12 @@
 
   <!-- Database (Postgres health) -->
   <section class="section tab-panel hidden" id="tab-database">
+    <div class="tab-kpis">
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-db-size">—</div><div class="tab-kpi-label">DB Size</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-db-cache">—</div><div class="tab-kpi-label">Cache Hit</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-db-dead">—</div><div class="tab-kpi-label">Dead Tuples</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-db-locks">—</div><div class="tab-kpi-label">Lock Waiters</div></div>
+    </div>
 
     <!-- Thin server info strip (replaces full card) -->
     <div class="pg-server-strip" id="pg-server-strip">
@@ -571,6 +595,12 @@
 
   <!-- Storage -->
   <section class="section tab-panel hidden" id="tab-storage">
+    <div class="tab-kpis">
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-storage-active">—</div><div class="tab-kpi-label">Active Keys</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-storage-compacted">—</div><div class="tab-kpi-label">Compacted Rev</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-storage-pending">—</div><div class="tab-kpi-label">Pending Rows</div></div>
+      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-storage-cache">—</div><div class="tab-kpi-label">Cache Util</div></div>
+    </div>
     <div class="section-grid section-grid-1">
 
       <!-- Key space card -->
