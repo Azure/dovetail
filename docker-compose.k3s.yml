@@ -12,7 +12,6 @@ services:
     command:
       - server
       - --v=0
-      - --cluster-init
       - --disable=traefik
       - --disable=servicelb
       - --disable=metrics-server
