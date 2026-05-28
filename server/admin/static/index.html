@@ -395,8 +395,8 @@
           <tbody>
              <tr>
               <td class="rev-label" data-tip="Blocks found in shared_buffers (cache). Higher = less disk I/O.">Blocks hit</td><td class="rev-value success" id="pg-io-hit">—</td>
-              <td class="rev-label" data-tip="Blocks read from disk (cache miss). Sustained high values indicate shared_buffers is too small.">Blocks read</td><td class="rev-value warning" id="pg-io-read">—<span class="muted-annotation" id="pg-io-shared-hint"></span></td>
-              <td class="rev-label" data-tip="Bytes written to temporary files for sorts/hashes exceeding work_mem. Non-zero = consider raising work_mem.">Temp bytes</td><td class="rev-value" id="pg-io-temp">—<span class="muted-annotation" id="pg-io-workmem-hint"></span></td>
+              <td class="rev-label" data-tip="Blocks read from disk (cache miss). Sustained high values indicate shared_buffers is too small.">Blocks read</td><td class="rev-value warning"><span id="pg-io-read">—</span><span class="muted-annotation" id="pg-io-shared-hint"></span></td>
+              <td class="rev-label" data-tip="Bytes written to temporary files for sorts/hashes exceeding work_mem. Non-zero = consider raising work_mem.">Temp bytes</td><td class="rev-value"><span id="pg-io-temp">—</span><span class="muted-annotation" id="pg-io-workmem-hint"></span></td>
             </tr>
             <tr>
               <td class="rev-label" data-tip="Transactions committed (cumulative).">Commits</td><td class="rev-value success" id="pg-io-commit">—</td>
