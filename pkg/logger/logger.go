@@ -588,13 +588,19 @@ func SetLevel(level Level) {
 	defaultLogger.SetLevel(level)
 }
 
-// SetupSignalHandler sets up a signal handler for runtime log level changes
-// This allows toggling between INFO and DEBUG levels using SIGUSR1
-func SetupSignalHandler() {
+// SetupSignalHandler sets up a signal handler for runtime log level changes.
+// This allows toggling between INFO and DEBUG levels using SIGUSR1.
+// The returned cancel function stops the handler goroutine and releases resources.
+func SetupSignalHandler() (cancel func()) {
+	c := make(chan os.Signal, 1)
+	done := make(chan struct{})
+	signal.Notify(c, syscall.SIGUSR1)
 	go func() {
-		c := make(chan os.Signal, 1)
-		signal.Notify(c, syscall.SIGUSR1)
-		for range c {
+		defer close(done)
+		for sig := range c {
+			if sig == nil {
+				return
+			}
 			currentLevel := GetLevel()
 			if currentLevel == LevelInfo {
 				SetLevel(LevelDebug)
@@ -605,4 +611,9 @@ func SetupSignalHandler() {
 			}
 		}
 	}()
+	return func() {
+		signal.Stop(c)
+		close(c)
+		<-done
+	}
 }

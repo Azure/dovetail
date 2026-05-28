@@ -55,7 +55,8 @@ func TestSignalHandler(t *testing.T) {
 	SetDefault(logger)
 
 	// Setup signal handler
-	SetupSignalHandler()
+	cancel := SetupSignalHandler()
+	t.Cleanup(cancel)
 
 	// Give signal handler time to initialize
 	time.Sleep(50 * time.Millisecond)

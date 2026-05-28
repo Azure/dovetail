@@ -18,6 +18,9 @@ import (
 
 // TestDiskCache_Get_AllocationCount verifies Get allocations stay within bounds
 func TestDiskCache_Get_AllocationCount(t *testing.T) {
+	if raceEnabled {
+		t.Skip("allocation counts are unreliable under the race detector")
+	}
 	tmpDir := t.TempDir()
 
 	cache, err := NewDiskCache(tmpDir, ByteSliceMarshaler{})
@@ -82,6 +85,9 @@ func TestDiskCache_Get_AllocationCount(t *testing.T) {
 
 // TestDiskCache_Set_AllocationCount verifies Set allocations stay within bounds
 func TestDiskCache_Set_AllocationCount(t *testing.T) {
+	if raceEnabled {
+		t.Skip("allocation counts are unreliable under the race detector")
+	}
 	tmpDir := t.TempDir()
 
 	cache, err := NewDiskCache(tmpDir, ByteSliceMarshaler{})
@@ -123,6 +129,9 @@ func TestDiskCache_Set_AllocationCount(t *testing.T) {
 
 // TestMemCache_Get_AllocationCount verifies MemCache Get allocations (cache hit path)
 func TestMemCache_Get_AllocationCount(t *testing.T) {
+	if raceEnabled {
+		t.Skip("allocation counts are unreliable under the race detector")
+	}
 	tmpDir := t.TempDir()
 
 	diskCache, err := NewDiskCache(tmpDir, ByteSliceMarshaler{})
@@ -183,6 +192,9 @@ func TestMemCache_Get_AllocationCount(t *testing.T) {
 
 // TestMemCache_Set_AllocationCount verifies MemCache Set allocations
 func TestMemCache_Set_AllocationCount(t *testing.T) {
+	if raceEnabled {
+		t.Skip("allocation counts are unreliable under the race detector")
+	}
 	tmpDir := t.TempDir()
 
 	diskCache, err := NewDiskCache(tmpDir, ByteSliceMarshaler{})
