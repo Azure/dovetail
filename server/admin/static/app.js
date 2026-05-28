@@ -2607,7 +2607,7 @@
       var btype = b.backend_type || '—';
       var tip = backendTips[btype];
       var btypeCell = tip
-        ? '<span data-tip="' + escapeHTML(tip) + '">' + escapeHTML(btype) + '</span>'
+        ? '<span class="tip-right" data-tip="' + escapeHTML(tip) + '">' + escapeHTML(btype) + '</span>'
         : escapeHTML(btype);
       rows += '<tr>' +
         '<td>' + btypeCell + '</td>' +

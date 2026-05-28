@@ -737,13 +737,13 @@ html, body {
 [data-tip]:hover::after {
   opacity: 1;
 }
-/* For elements near the left edge, shift tooltip right */
-.stat:first-child [data-tip]::after,
-td:first-child[data-tip]::after,
-td:first-child [data-tip]::after {
+/* Tooltip anchored to left edge — use on elements near the left side of the screen */
+.tip-right[data-tip]::after {
   left: 0;
+  right: auto;
   transform: translateX(0);
 }
+
 /* For elements near right edge */
 .stat:last-child [data-tip]::after,
 td:last-child[data-tip]::after {
