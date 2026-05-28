@@ -395,8 +395,8 @@
           <tbody>
              <tr>
               <td class="rev-label" data-tip="Blocks found in shared_buffers (cache). Higher = less disk I/O.">Blocks hit</td><td class="rev-value success" id="pg-io-hit">—</td>
-              <td class="rev-label" data-tip="Blocks read from disk (cache miss). Sustained high values indicate shared_buffers is too small.">Blocks read</td><td class="rev-value warning" id="pg-io-read">—</td>
-              <td class="rev-label" data-tip="Bytes written to temporary files for sorts/hashes exceeding work_mem. Non-zero = consider raising work_mem.">Temp bytes</td><td class="rev-value" id="pg-io-temp">—</td>
+              <td class="rev-label" data-tip="Blocks read from disk (cache miss). Sustained high values indicate shared_buffers is too small.">Blocks read</td><td class="rev-value warning" id="pg-io-read">—<span class="muted-annotation" id="pg-io-shared-hint"></span></td>
+              <td class="rev-label" data-tip="Bytes written to temporary files for sorts/hashes exceeding work_mem. Non-zero = consider raising work_mem.">Temp bytes</td><td class="rev-value" id="pg-io-temp">—<span class="muted-annotation" id="pg-io-workmem-hint"></span></td>
             </tr>
             <tr>
               <td class="rev-label" data-tip="Transactions committed (cumulative).">Commits</td><td class="rev-value success" id="pg-io-commit">—</td>
@@ -412,6 +412,11 @@
         </table>
         <table class="data-table hidden" id="pg-io-backend-table">
           <thead><tr><th>Backend type</th><th>Reads</th><th>Writes</th><th>Extends</th><th>Hits</th><th>Read bytes</th><th>Write bytes</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <table class="data-table hidden" id="pg-tempspill-table">
+          <colgroup><col style="width:50%"><col style="width:10%"><col style="width:15%"><col style="width:15%"></colgroup>
+          <thead><tr><th data-tip="Normalized query text that spilled to temp files.">Top Temp Spillers</th><th data-tip="Total invocations.">Calls</th><th data-tip="Cumulative bytes written to temp files across all calls.">Total Temp</th><th data-tip="Average bytes spilled per call — this drives the suggested work_mem.">Per Call</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
@@ -460,23 +465,7 @@
         </table>
       </div>
 
-      <!-- Memory Tuning -->
-      <div class="card card-full" id="pg-memtune-card">
-        <div class="card-header">
-          <span class="card-title">Memory Tuning</span>
-        </div>
-        <div class="card-subtitle">Current memory settings and top queries spilling to temp files. Suggested work_mem eliminates the largest per-call spill.</div>
-        <div class="stat-group" style="margin-bottom:1rem;">
-          <div class="stat"><div class="stat-value" id="pg-mem-workmem">—</div><div class="stat-label" data-tip="Per-operation memory budget for sorts, hashes, and CTEs. When exceeded, Postgres spills to temp files on disk.">work_mem</div></div>
-          <div class="stat"><div class="stat-value" id="pg-mem-shared">—</div><div class="stat-label" data-tip="Total memory allocated for the shared buffer cache. Larger values reduce disk reads.">shared_buffers</div></div>
-          <div class="stat"><div class="stat-value" id="pg-mem-suggested">—</div><div class="stat-label" data-tip="Estimated work_mem needed to eliminate the largest per-call temp spill. Rounded to next power-of-2 MB, capped at 256 MB.">suggested work_mem</div></div>
-        </div>
-        <table class="data-table hidden" id="pg-tempspill-table">
-          <colgroup><col style="width:50%"><col style="width:10%"><col style="width:15%"><col style="width:15%"></colgroup>
-          <thead><tr><th data-tip="Normalized query text that spilled to temp files.">Query</th><th data-tip="Total invocations.">Calls</th><th data-tip="Cumulative bytes written to temp files across all calls.">Total Temp</th><th data-tip="Average bytes spilled per call — this drives the suggested work_mem.">Per Call</th></tr></thead>
-          <tbody></tbody>
-        </table>
-      </div>
+
 
       <!-- BGWriter / Checkpoints / WAL -->
       <div class="card" id="pg-bgw-card">

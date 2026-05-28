@@ -2414,9 +2414,25 @@
   function renderPGMemoryTuning(slowQ) {
     var q = unwrap(slowQ);
     if (!q) return;
-    setText('pg-mem-workmem', q.work_mem_bytes ? fmtBytes(q.work_mem_bytes) : '—');
-    setText('pg-mem-shared', q.shared_buffers_bytes ? fmtBytes(q.shared_buffers_bytes) : '—');
-    setText('pg-mem-suggested', q.suggested_work_mem_bytes ? fmtBytes(q.suggested_work_mem_bytes) : '—');
+    // Muted annotation: shared_buffers under Blocks read
+    var sharedHint = document.getElementById('pg-io-shared-hint');
+    if (sharedHint) {
+      sharedHint.textContent = q.shared_buffers_bytes ? 'shared_buffers: ' + fmtBytes(q.shared_buffers_bytes) : '';
+    }
+    // Muted annotation: work_mem (+ suggested) under Temp bytes
+    var wmHint = document.getElementById('pg-io-workmem-hint');
+    if (wmHint) {
+      if (q.work_mem_bytes) {
+        var txt = 'work_mem: ' + fmtBytes(q.work_mem_bytes);
+        if (q.suggested_work_mem_bytes && q.suggested_work_mem_bytes !== q.work_mem_bytes) {
+          txt += ' → ' + fmtBytes(q.suggested_work_mem_bytes) + ' suggested';
+        }
+        wmHint.textContent = txt;
+      } else {
+        wmHint.textContent = '';
+      }
+    }
+    // Temp spillers table
     var table = document.getElementById('pg-tempspill-table');
     var tbody = table ? table.querySelector('tbody') : null;
     if (!tbody) return;
