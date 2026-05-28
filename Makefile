@@ -19,7 +19,7 @@ GO_BUILD := CGO_ENABLED=$(CGO_ENABLED) go build
 # Platforms for cross-compilation
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-int test-etcd test-multi test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s e2e-kubeadm-yugabyte e2e-kubeadm-cockroach e2e-kubeadm-citus e2e-k3s-yugabyte e2e-k3s-cockroach e2e-k3s-citus docs-site
+.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-race test-int test-etcd test-multi test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s e2e-kubeadm-yugabyte e2e-kubeadm-cockroach e2e-kubeadm-citus e2e-k3s-yugabyte e2e-k3s-cockroach e2e-k3s-citus docs-site
 
 # Default target
 all: build
@@ -81,6 +81,10 @@ packages:
 # Run unit tests (short mode)
 test:
 	go test ./... -v -short -count=1
+
+# Run unit tests with race detector (requires CGO_ENABLED=1)
+test-race:
+	CGO_ENABLED=1 go test ./... -short -race -count=1
 
 # Run integration tests (no etcd)
 test-int:
