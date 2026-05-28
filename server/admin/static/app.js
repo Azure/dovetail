@@ -70,6 +70,7 @@
   var processDiskChart = null;
   var grpcConnChart = null;
   var storageChart = null;
+  var storageWaterfallChart = null;
 
   // RPC per-method charts: Map<method, { line: ECharts, heat: ECharts }>
   var rpcCharts = {};
@@ -82,6 +83,7 @@
   var processHistory = [];
   var grpcConnHistory = [];
   var storageHistory = [];
+  var pgSizeHistory = [];
 
   // Previous snapshots for delta calculations (cumulative counters)
   var prevCmdq = null;
@@ -166,6 +168,20 @@
     var d = new Date(raw);
     if (isNaN(d.getTime()) || d.getTime() < EPOCH_2000) return '—';
     return '<span data-tip="' + fmtAbsTime(d) + '">' + timeAgo(d) + '</span>';
+  }
+
+  function fmtVacuumText(raw) {
+    if (!raw) return '—';
+    var d = new Date(raw);
+    if (isNaN(d.getTime()) || d.getTime() < EPOCH_2000) return '—';
+    return timeAgo(d) + ' (' + fmtAbsTime(d) + ')';
+  }
+
+  function heatColor(score) {
+    var s = Math.max(0, Math.min(1, score || 0));
+    if (s < 0.33) return 'rgba(34, 197, 94, ' + (0.12 + s * 0.35).toFixed(2) + ')';
+    if (s < 0.66) return 'rgba(245, 158, 11, ' + (0.16 + s * 0.35).toFixed(2) + ')';
+    return 'rgba(239, 68, 68, ' + (0.18 + s * 0.42).toFixed(2) + ')';
   }
 
   function setText(id, text) {
@@ -547,6 +563,45 @@
           itemStyle: { color: COLORS.warning }, symbol: 'none',
           areaStyle: { color: COLORS.warning, opacity: 0.06 },
         },
+      ],
+    });
+  }
+
+  function renderStorageWaterfallChart() {
+    if (pgSizeHistory.length < 2) return;
+    if (!storageWaterfallChart) {
+      storageWaterfallChart = initChart('storage-waterfall-chart');
+      if (!storageWaterfallChart) return;
+    }
+    var times = [], events = [], latest = [], watch = [];
+    for (var i = 0; i < pgSizeHistory.length; i++) {
+      var e = pgSizeHistory[i];
+      times.push(fmtTime(e.time));
+      events.push(e.kvEvents || 0);
+      latest.push(e.kvLatest || 0);
+      watch.push(e.kvWatchIndex || 0);
+    }
+    storageWaterfallChart.setOption({
+      animation: false,
+      backgroundColor: CHART_DEFAULTS.backgroundColor,
+      textStyle: CHART_DEFAULTS.textStyle,
+      grid: { top: 26, right: 16, bottom: 28, left: 8, containLabel: true },
+      tooltip: {
+        trigger: 'axis', backgroundColor: COLORS.surface, borderColor: COLORS.border,
+        textStyle: { color: COLORS.text, fontSize: 12 },
+        formatter: function (params) {
+          var html = '<b>' + params[0].axisValue + '</b>';
+          for (var i = 0; i < params.length; i++) html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value);
+          return html;
+        },
+      },
+      legend: { show: true, top: 0, right: 0, textStyle: { color: COLORS.textSecondary, fontSize: 11 }, itemWidth: 12, itemHeight: 8 },
+      xAxis: { type: 'category', data: times, boundaryGap: false, axisLine: { lineStyle: { color: COLORS.border } }, axisLabel: { color: COLORS.textMuted, fontSize: 10 }, axisTick: { show: false } },
+      yAxis: { type: 'value', min: 0, splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } }, axisLabel: { color: COLORS.textMuted, fontSize: 10, formatter: function (v) { return fmtBytes(v); } } },
+      series: [
+        { name: 'kv_events', type: 'line', stack: 'storage', data: events, symbol: 'none', areaStyle: { opacity: 0.45 }, lineStyle: { width: 1 }, itemStyle: { color: COLORS.warning } },
+        { name: 'kv_latest', type: 'line', stack: 'storage', data: latest, symbol: 'none', areaStyle: { opacity: 0.45 }, lineStyle: { width: 1 }, itemStyle: { color: COLORS.primary } },
+        { name: 'kv_watch_index', type: 'line', stack: 'storage', data: watch, symbol: 'none', areaStyle: { opacity: 0.45 }, lineStyle: { width: 1 }, itemStyle: { color: COLORS.success } },
       ],
     });
   }
@@ -2639,6 +2694,21 @@
     markCardUpdated('pg-sizes-card');
   }
 
+  function recordPGSizeHistory(sizes) {
+    var s = unwrap(sizes);
+    if (!s || !Array.isArray(s.tables)) return;
+    var sample = { time: new Date(), kvEvents: 0, kvLatest: 0, kvWatchIndex: 0 };
+    for (var i = 0; i < s.tables.length; i++) {
+      var t = s.tables[i];
+      if (t.table_name === 'kv_events') sample.kvEvents = t.total_bytes || 0;
+      else if (t.table_name === 'kv_latest') sample.kvLatest = t.total_bytes || 0;
+      else if (t.table_name === 'kv_watch_index') sample.kvWatchIndex = t.total_bytes || 0;
+    }
+    pgSizeHistory.push(sample);
+    if (pgSizeHistory.length > MAX_HISTORY_POINTS) pgSizeHistory.shift();
+    renderStorageWaterfallChart();
+  }
+
   function renderPGVacuum(vacuum) {
     var v = unwrap(vacuum);
     if (!v) return;
@@ -2656,14 +2726,22 @@
       { label: 'xid age', cmp: function (a, b) { return (a.xid_age || 0) - (b.xid_age || 0); }, defaultDir: -1 },
     ];
     makeSortable('pg-vacuum-table', cols, tables, function (t) {
+      var deadRatio = t.dead_tuple_ratio || 0;
+      var recencyScore = 0;
+      var lastVac = t.last_autovacuum || t.last_vacuum;
+      if (lastVac) {
+        var ageHours = (Date.now() - new Date(lastVac).getTime()) / 3600000;
+        recencyScore = isNaN(ageHours) ? 0 : Math.min(1, ageHours / (24 * 7));
+      }
+      var xidScore = Math.min(1, (t.xid_age || 0) / 1000000000);
       return '<tr>' +
         '<td>' + escapeHTML(t.table_name || '') + '</td>' +
         '<td>' + fmtCompact(t.live_tuples || 0) + '</td>' +
         '<td>' + fmtCompact(t.dead_tuples || 0) + '</td>' +
-        '<td>' + fmtPct((t.dead_tuple_ratio || 0) * 100) + '</td>' +
-        '<td>' + fmtVacuumTime(t.last_vacuum) + '</td>' +
+        '<td class="heat-cell" style="background:' + heatColor(deadRatio) + '" data-tip="Dead tuples: ' + fmtCompact(t.dead_tuples || 0) + ' / Live: ' + fmtCompact(t.live_tuples || 0) + '">' + fmtPct(deadRatio * 100) + '</td>' +
+        '<td class="heat-cell" style="background:' + heatColor(recencyScore) + '" data-tip="Manual: ' + escapeHTML(fmtVacuumText(t.last_vacuum)) + ' | Auto: ' + escapeHTML(fmtVacuumText(t.last_autovacuum)) + '">' + fmtVacuumTime(t.last_vacuum) + '</td>' +
         '<td>' + fmtVacuumTime(t.last_autovacuum) + '</td>' +
-        '<td>' + fmtCompact(t.xid_age || 0) + '</td>' +
+        '<td class="heat-cell" style="background:' + heatColor(xidScore) + '" data-tip="XID age: ' + fmtCompact(t.xid_age || 0) + ' (critical near 2B)">' + fmtCompact(t.xid_age || 0) + '</td>' +
         '</tr>';
     }, 'No vacuum data.', 3, -1);
     markCardUpdated('pg-vacuum-card');
@@ -3004,6 +3082,7 @@
         renderPGOverview(data.pg_overview);
         renderPGLocks(data.pg_locks);
         renderPGSizes(data.pg_sizes);
+        recordPGSizeHistory(data.pg_sizes);
         renderPGHost(data.pg_host);
         renderPGIO(data.pg_io);
         renderPGVacuum(data.pg_vacuum);
@@ -3049,6 +3128,7 @@
     if (poolWatchChart) poolWatchChart.resize();
     if (poolLeaseChart) poolLeaseChart.resize();
     if (storageChart) storageChart.resize();
+    if (storageWaterfallChart) storageWaterfallChart.resize();
     if (keyspaceChart) keyspaceChart.resize();
     if (watchDeliveryChart) watchDeliveryChart.resize();
     if (readPipelineChart) readPipelineChart.resize();

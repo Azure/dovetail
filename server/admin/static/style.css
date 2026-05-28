@@ -382,6 +382,11 @@ html, body {
   line-height: 1.4;
 }
 
+.data-table td.heat-cell {
+  border-radius: 4px;
+  font-weight: 600;
+}
+
 /* Method name formatting */
 .method-name {
   color: var(--color-primary-light);
