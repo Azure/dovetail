@@ -75,9 +75,9 @@ type methodMetrics struct {
 	ringIdx    atomic.Uint64
 
 	// ring stores latency samples in nanoseconds. Written by interceptors,
-	// read by the collector. Slight races (reading a partially-written sample)
-	// are acceptable since we compute approximate percentiles.
-	ring [ringBufferSize]int64
+	// read by the collector. Uses atomic.Int64 to avoid data races under the
+	// Go race detector while maintaining lock-free performance.
+	ring [ringBufferSize]atomic.Int64
 
 	// lastSnapshotCount stores the value of count at the last Snapshot() call.
 	// When count == lastSnapshotCount, no new RPCs have arrived and the
@@ -111,7 +111,7 @@ func (r *MetricsRecorder) Record(method string, duration time.Duration, err erro
 
 	// Record latency
 	idx := mm.ringIdx.Add(1) - 1
-	mm.ring[idx&ringBufferMask] = duration.Nanoseconds()
+	mm.ring[idx&ringBufferMask].Store(duration.Nanoseconds())
 	mm.count.Add(1)
 
 	// Record error
@@ -161,7 +161,7 @@ func (r *MetricsRecorder) Snapshot() []MethodSnapshot {
 			startIdx := mm.ringIdx.Load()
 			for i := int64(0); i < sampleCount; i++ {
 				idx := (startIdx - uint64(sampleCount) + uint64(i)) & ringBufferMask
-				samples[i] = mm.ring[idx]
+				samples[i] = mm.ring[idx].Load()
 			}
 
 			sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
