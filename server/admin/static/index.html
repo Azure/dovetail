@@ -268,17 +268,15 @@
 
   <!-- Database (Postgres health) -->
   <section class="section tab-panel hidden" id="tab-database">
-    <div class="section-grid section-grid-2">
 
-      <!-- Server / flavor banner -->
-      <div class="card" id="pg-server-card">
-        <div class="card-header">
-          <span class="card-title">Postgres Server</span>
-          <span class="card-badge" id="pg-server-badge">—</span>
-        </div>
-        <div class="card-subtitle" id="pg-server-subtitle">Backend version and detected feature set.</div>
-        <div id="pg-flavor-banner" class="pg-banner hidden"></div>
-      </div>
+    <!-- Thin server info strip (replaces full card) -->
+    <div class="pg-server-strip" id="pg-server-strip">
+      <span id="pg-server-badge">—</span>
+      <span id="pg-server-subtitle"></span>
+      <span id="pg-flavor-banner" class="hidden"></span>
+    </div>
+
+    <div class="section-grid section-grid-2">
 
       <!-- Sizes & Growth -->
       <div class="card" id="pg-sizes-card">

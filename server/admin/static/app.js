@@ -2191,8 +2191,7 @@
 
   function renderPGFeatures(features) {
     var f = unwrap(features) || {};
-    // Prefer the parsed major.minor from server_version_string (e.g.
-    // "PostgreSQL 15.15 ..."); fall back to the numeric server_version_num.
+    // Parse version string: prefer "PostgreSQL X.Y" from server_version_string.
     var version = '—';
     if (typeof f.server_version_string === 'string' && f.server_version_string) {
       var m = f.server_version_string.match(/PostgreSQL\s+([0-9.]+)/i);
@@ -2202,42 +2201,39 @@
     } else if (f.server_version_num) {
       version = String(f.server_version_num);
     }
-    setText('pg-server-badge', version);
 
-    var subtitle = document.getElementById('pg-server-subtitle');
-    if (subtitle) {
-      var feats = [
-        { key: 'has_pg_stat_statements', label: 'pg_stat_statements' },
-        { key: 'has_pg_stat_io',         label: 'pg_stat_io' },
-        { key: 'has_pg_stat_checkpointer', label: 'pg_stat_checkpointer' },
-        { key: 'has_pgstattuple',        label: 'pgstattuple' },
-        { key: 'has_system_stats',       label: 'system_stats' },
-        { key: 'has_read_all_stats',     label: 'pg_read_all_stats' },
-      ];
-      var parts = [];
-      for (var i = 0; i < feats.length; i++) {
-        var present = !!f[feats[i].key];
-        parts.push(
-          '<span class="pg-feat ' + (present ? 'on' : 'off') + '" title="' +
-          (present ? 'detected' : 'not detected') + '">' +
-          (present ? '✓ ' : '✕ ') + escapeHTML(feats[i].label) + '</span>'
-        );
-      }
-      subtitle.innerHTML =
-        '<div>Flavor: <b>' + escapeHTML(f.flavor || 'unknown') + '</b></div>' +
-        '<div class="pg-feat-row">' + parts.join(' ') + '</div>';
+    var flavor = f.flavor || 'unknown';
+
+    var feats = [
+      { key: 'has_pg_stat_statements', label: 'pg_stat_statements' },
+      { key: 'has_pg_stat_io',         label: 'pg_stat_io' },
+      { key: 'has_pg_stat_checkpointer', label: 'pg_stat_checkpointer' },
+      { key: 'has_pgstattuple',        label: 'pgstattuple' },
+      { key: 'has_system_stats',       label: 'system_stats' },
+      { key: 'has_read_all_stats',     label: 'pg_read_all_stats' },
+    ];
+    var pillsHtml = '';
+    for (var i = 0; i < feats.length; i++) {
+      var present = !!f[feats[i].key];
+      pillsHtml +=
+        '<span class="pg-feat ' + (present ? 'on' : 'off') + '" title="' +
+        (present ? 'detected' : 'not detected') + '">' +
+        (present ? '✓ ' : '✕ ') + escapeHTML(feats[i].label) + '</span>';
     }
 
-    var banner = document.getElementById('pg-flavor-banner');
-    if (!banner) return;
-    var flavor = f.flavor || 'unknown';
-    if (flavor && flavor !== 'vanilla') {
-      banner.textContent = 'Detected non-vanilla Postgres flavor: ' + flavor +
-        '. Metrics are best-effort.';
-      banner.classList.remove('hidden');
-    } else {
-      banner.classList.add('hidden');
-      banner.textContent = '';
+    // Build the strip: version · flavor · feature pills [ · non-vanilla warning ]
+    var strip = document.getElementById('pg-server-strip');
+    if (strip) {
+      var nonVanilla = flavor && flavor !== 'vanilla'
+        ? ' <span class="pg-strip-warn">⚠ ' + escapeHTML(flavor) + ' — metrics are best-effort</span>'
+        : '';
+      strip.innerHTML =
+        '<span class="pg-strip-version">' + escapeHTML(version) + '</span>' +
+        '<span class="pg-strip-sep">·</span>' +
+        '<span class="pg-strip-flavor">' + escapeHTML(flavor) + '</span>' +
+        '<span class="pg-strip-sep">·</span>' +
+        '<span class="pg-feat-row">' + pillsHtml + '</span>' +
+        nonVanilla;
     }
   }
 
