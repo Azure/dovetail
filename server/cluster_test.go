@@ -26,7 +26,6 @@ func (m *mockStorer) Open(_ context.Context) error                     { return 
 func (m *mockStorer) Close() error                                     { return nil }
 func (m *mockStorer) Revision() int64                                  { return m.revision }
 func (m *mockStorer) CompactedRevision() int64                         { return m.compactedRevision }
-func (m *mockStorer) RefreshCompactedRevision(_ context.Context) int64 { return m.compactedRevision }
 func (m *mockStorer) MaxCommittedRevision() int64                      { return m.maxCommitted }
 func (m *mockStorer) SafeRevision() int64                              { return m.safeRevision }
 func (m *mockStorer) Begin(_ context.Context) (*Transaction, error)    { return nil, nil }
