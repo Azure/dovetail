@@ -797,10 +797,16 @@ html, body {
   flex: 1 1 0;
   min-width: 120px;
   background: var(--bg-surface);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-color);
   border-radius: 8px;
   padding: 16px 20px;
   text-align: center;
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+.hero-stat:hover {
+  border-color: var(--color-primary-light);
+  transform: translateY(-1px);
 }
 .hero-value {
   font-size: 1.6rem;
@@ -814,6 +820,22 @@ html, body {
   margin-top: 4px;
   text-transform: uppercase;
   letter-spacing: 0.5px;
+}
+
+.hero-sparkline {
+  width: 60px;
+  height: 20px;
+  margin-top: 4px;
+  opacity: 0.85;
+}
+
+.card.glow-highlight {
+  animation: glowHighlight 1s ease-out;
+}
+
+@keyframes glowHighlight {
+  0% { box-shadow: 0 0 0 0 rgba(51, 133, 255, 0.75); border-color: var(--color-primary-light); }
+  100% { box-shadow: var(--shadow); border-color: var(--border-color); }
 }
 
 /* CSS Tooltips — instant on hover, no JS needed */

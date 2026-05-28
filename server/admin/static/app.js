@@ -21,6 +21,7 @@
   var prevRPCTimestamp = null;
   var lastSuccessfulFetchAt = 0;
   var deltaValues = {};
+  var heroSparkData = {};
 
   // ECharts theme colors matching style.css
   var COLORS = {
@@ -193,6 +194,85 @@
     delta.className = 'metric-delta ' + cls;
     delta.textContent = arrow + ' ' + fmt(Math.abs(diff));
     setTimeout(function () { delta.classList.add('fade'); }, 5000);
+  }
+
+  function pushHeroSpark(id, value) {
+    if (value == null || isNaN(value)) return;
+    if (!heroSparkData[id]) heroSparkData[id] = [];
+    heroSparkData[id].push(value);
+    if (heroSparkData[id].length > 30) heroSparkData[id].shift();
+    renderHeroSpark(id);
+  }
+
+  function renderHeroSpark(id) {
+    var el = document.getElementById(id);
+    if (!el || !el.parentElement) return;
+    var values = heroSparkData[id] || [];
+    var spark = el.parentElement.querySelector('.hero-sparkline');
+    if (!spark) {
+      spark = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      spark.setAttribute('class', 'hero-sparkline');
+      spark.setAttribute('viewBox', '0 0 60 20');
+      spark.setAttribute('aria-hidden', 'true');
+      el.parentElement.appendChild(spark);
+    }
+    if (values.length < 2) {
+      spark.innerHTML = '';
+      return;
+    }
+    var min = Math.min.apply(null, values);
+    var max = Math.max.apply(null, values);
+    var span = max - min || 1;
+    var pts = [];
+    for (var i = 0; i < values.length; i++) {
+      var x = values.length === 1 ? 0 : (i / (values.length - 1)) * 60;
+      var y = 18 - ((values[i] - min) / span) * 16;
+      pts.push(x.toFixed(1) + ',' + y.toFixed(1));
+    }
+    spark.innerHTML = '<polyline points="' + pts.join(' ') + '" fill="none" stroke="' + COLORS.primary + '" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />';
+  }
+
+  function wireHeroClickThrough() {
+    var targets = {
+      'hero-pg-disk': ['storage', 'storage-chart-card'],
+      'hero-dt-disk': ['storage', 'cache-card'],
+      'hero-keys': ['storage', 'keyspace-card'],
+      'hero-revisions': ['storage', 'revision-card'],
+      'hero-watchers': ['watch', 'watch-delivery-card'],
+      'hero-rps': ['rpc', 'rpc-card'],
+    };
+    var ids = Object.keys(targets);
+    for (var i = 0; i < ids.length; i++) {
+      (function (id) {
+        var value = document.getElementById(id);
+        var stat = value ? value.parentElement : null;
+        if (!stat) return;
+        stat.setAttribute('role', 'button');
+        stat.setAttribute('tabindex', '0');
+        stat.addEventListener('click', function () { jumpToHeroTarget(targets[id]); });
+        stat.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            jumpToHeroTarget(targets[id]);
+          }
+        });
+      })(ids[i]);
+    }
+  }
+
+  function jumpToHeroTarget(target) {
+    if (!target) return;
+    switchTab(target[0]);
+    window.location.hash = target[0];
+    setTimeout(function () {
+      var card = document.getElementById(target[1]);
+      if (!card) return;
+      card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      card.classList.remove('glow-highlight');
+      void card.offsetWidth;
+      card.classList.add('glow-highlight');
+      setTimeout(function () { card.classList.remove('glow-highlight'); }, 1100);
+    }, 80);
   }
 
   function markCardUpdated(cardId) {
@@ -2194,6 +2274,7 @@
     if (data.revision && data.revision.data_size) {
       setText('hero-pg-disk', fmtBytes(data.revision.data_size));
       setDelta('hero-pg-disk', data.revision.data_size, fmtBytes);
+      pushHeroSpark('hero-pg-disk', data.revision.data_size);
     }
     // Dovetail disk (bitcache + adminstore)
     var dtDisk = 0;
@@ -2202,20 +2283,24 @@
     }
     setText('hero-dt-disk', dtDisk > 0 ? fmtBytes(dtDisk) : '—');
     if (dtDisk > 0) setDelta('hero-dt-disk', dtDisk, fmtBytes);
+    if (dtDisk > 0) pushHeroSpark('hero-dt-disk', dtDisk);
     // Active keys
     if (data.revision && data.revision.active_keys != null) {
       setText('hero-keys', fmtCompact(data.revision.active_keys));
       setDelta('hero-keys', data.revision.active_keys, fmtCompact);
+      pushHeroSpark('hero-keys', data.revision.active_keys);
     }
     // Total revisions (kv_events row count)
     if (data.revision && data.revision.total_revisions != null) {
       setText('hero-revisions', fmtCompact(data.revision.total_revisions));
       setDelta('hero-revisions', data.revision.total_revisions, fmtCompact);
+      pushHeroSpark('hero-revisions', data.revision.total_revisions);
     }
     // Watchers
     if (data.watch && data.watch.active_streams != null) {
       setText('hero-watchers', String(data.watch.active_streams));
       setDelta('hero-watchers', data.watch.active_streams, fmtCompact);
+      pushHeroSpark('hero-watchers', data.watch.active_streams);
     }
     // Requests/sec (delta of total RPC count / elapsed seconds)
     if (data.rpc && data.rpc.methods && data.rpc.methods.length > 0) {
@@ -2230,6 +2315,7 @@
           var rps = (totalCount - prevTotalRPCCount) / elapsed;
           setText('hero-rps', rps < 10 ? rps.toFixed(1) : Math.round(rps).toLocaleString());
           setDelta('hero-rps', rps, function (v) { return v.toFixed(1) + '/s'; });
+          pushHeroSpark('hero-rps', rps);
         }
       }
       prevTotalRPCCount = totalCount;
@@ -3298,6 +3384,7 @@
   // Initialise tabs before first fetch so the correct panel is visible
   initTabs();
   initializeSkeletons();
+  wireHeroClickThrough();
 
   // Preload historical data from adminstore, then start live polling. Live
   // polls fire concurrently with preloads (so the page is responsive
