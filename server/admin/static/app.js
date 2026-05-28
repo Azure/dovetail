@@ -3320,6 +3320,24 @@
     } else {
       setTimeout(afterLayout, 0);
     }
+
+    if (window.location.hash === '#' + tabId) {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }
+
+  function initKeyboardNav() {
+    window.addEventListener('keydown', function (e) {
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      var tag = document.activeElement && document.activeElement.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      var n = parseInt(e.key, 10);
+      if (!n || n < 1 || n > TAB_IDS.length) return;
+      e.preventDefault();
+      var tabId = TAB_IDS[n - 1];
+      window.location.hash = tabId;
+      switchTab(tabId);
+    });
   }
 
   // tabIdFromHash extracts the tab id from location.hash (e.g. "#watch" -> "watch").
@@ -3720,6 +3738,7 @@
 
   // Initialise tabs before first fetch so the correct panel is visible
   initTabs();
+  initKeyboardNav();
   initializeSkeletons();
   wireHeroClickThrough();
   connectChartGroups();
