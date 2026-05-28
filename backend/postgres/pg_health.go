@@ -184,14 +184,14 @@ type PGTempSpiller struct {
 
 // PGSlowQueries is the 30s snapshot of slow query data.
 type PGSlowQueries struct {
-	Available            bool            `json:"available"`
-	FeatureHint          string          `json:"feature_hint,omitempty"`
-	Queries              []PGSlowQuery   `json:"queries"`
-	TopCalls             []PGSlowQuery   `json:"top_calls"`
-	TempSpillers         []PGTempSpiller `json:"temp_spillers"`
-	WorkMemBytes         int64           `json:"work_mem_bytes"`
-	SharedBuffersBytes   int64           `json:"shared_buffers_bytes"`
-	SuggestedWorkMemBytes int64          `json:"suggested_work_mem_bytes"`
+	Available             bool            `json:"available"`
+	FeatureHint           string          `json:"feature_hint,omitempty"`
+	Queries               []PGSlowQuery   `json:"queries"`
+	TopCalls              []PGSlowQuery   `json:"top_calls"`
+	TempSpillers          []PGTempSpiller `json:"temp_spillers"`
+	WorkMemBytes          int64           `json:"work_mem_bytes"`
+	SharedBuffersBytes    int64           `json:"shared_buffers_bytes"`
+	SuggestedWorkMemBytes int64           `json:"suggested_work_mem_bytes"`
 }
 
 // PGBGWriterWAL is the 30s snapshot of bgwriter/checkpointer/WAL counters.
@@ -1025,9 +1025,7 @@ func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSl
 			out.SuggestedWorkMemBytes = suggested
 		}
 	}
-	if out.SuggestedWorkMemBytes == 0 {
-		out.SuggestedWorkMemBytes = out.WorkMemBytes
-	}
+	// Leave SuggestedWorkMemBytes as 0 when no spillers — UI interprets 0 as "no suggestion".
 
 	return out
 }

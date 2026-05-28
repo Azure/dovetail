@@ -2424,7 +2424,7 @@
     if (wmHint) {
       if (q.work_mem_bytes) {
         var txt = 'work_mem: ' + fmtBytes(q.work_mem_bytes);
-        if (q.suggested_work_mem_bytes && q.suggested_work_mem_bytes !== q.work_mem_bytes) {
+        if (q.suggested_work_mem_bytes && q.suggested_work_mem_bytes > 0 && q.suggested_work_mem_bytes !== q.work_mem_bytes) {
           txt += ' → ' + fmtBytes(q.suggested_work_mem_bytes) + ' suggested';
         }
         wmHint.textContent = txt;
