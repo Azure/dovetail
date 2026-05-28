@@ -75,6 +75,19 @@ html, body {
   background: var(--color-warning);
 }
 
+.health-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  display: inline-block;
+  box-shadow: 0 0 0 3px rgba(255,255,255,0.04);
+}
+
+.health-ok { background: var(--color-success); }
+.health-warn { background: var(--color-warning); }
+.health-error { background: var(--color-error); }
+.health-unknown { background: var(--text-muted); }
+
 @keyframes pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.5; }

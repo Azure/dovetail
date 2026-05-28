@@ -22,6 +22,7 @@
   var lastSuccessfulFetchAt = 0;
   var deltaValues = {};
   var heroSparkData = {};
+  var latestHealthInputs = { metrics: null, pg: null };
 
   // ECharts theme colors matching style.css
   var COLORS = {
@@ -311,6 +312,49 @@
     if (banner) banner.classList.toggle('hidden', !stale);
     var dot = document.querySelector('.header .status-dot');
     if (dot) dot.classList.toggle('stale', stale);
+    updateSystemHealth();
+  }
+
+  function setFavicon(color) {
+    var link = document.querySelector('link[rel="icon"]');
+    if (!link) return;
+    var svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="' + color + '"/></svg>';
+    link.href = 'data:image/svg+xml,' + encodeURIComponent(svg);
+  }
+
+  function updateSystemHealth() {
+    var reasons = [];
+    var severity = 0;
+    if (lastSuccessfulFetchAt && Date.now() - lastSuccessfulFetchAt > STALE_AFTER_MS) {
+      severity = Math.max(severity, 2);
+      reasons.push('metrics stale');
+    }
+    var m = latestHealthInputs.metrics || {};
+    if (m.watch && ((m.watch.delivery_errors || 0) > 0 || (m.watch.events_dropped || 0) > 0)) {
+      severity = Math.max(severity, 1);
+      reasons.push('watch delivery issues');
+    }
+    if (m.revision && (m.revision.compaction_phase || 0) === 0 && (m.revision.compaction_pending || 0) > 0) {
+      severity = Math.max(severity, 2);
+      reasons.push('compaction stalled');
+    }
+    var pg = latestHealthInputs.pg || {};
+    var overview = unwrap(pg.pg_overview);
+    if (overview && overview.max_connections > 0 && overview.total_connections / overview.max_connections >= 0.85) {
+      severity = Math.max(severity, 1);
+      reasons.push('Postgres connections high');
+    }
+    var locks = unwrap(pg.pg_locks);
+    if (locks && (locks.waiting_backends || 0) > 0) {
+      severity = Math.max(severity, 1);
+      reasons.push('lock waiters present');
+    }
+
+    var dot = document.getElementById('health-dot');
+    if (!dot) return;
+    dot.className = 'health-dot ' + (severity === 0 ? 'health-ok' : (severity === 1 ? 'health-warn' : 'health-error'));
+    dot.setAttribute('data-tip', reasons.length ? reasons.join(' · ') : 'All monitored signals healthy');
+    setFavicon(severity === 0 ? '#22c55e' : (severity === 1 ? '#f59e0b' : '#ef4444'));
   }
 
   function shortMethod(method) {
@@ -2350,6 +2394,7 @@
       })
       .then(function (data) {
         setDataFresh();
+        latestHealthInputs.metrics = data;
         updateHeroStats(data);
         updateRevision(data.revision);
         updateWatch(data.watch);
@@ -2366,6 +2411,7 @@
         updateReadPipeline(data.readpipeline);
         updateProcess(data.process);
         updateGRPCConn(data.grpcconn);
+        updateSystemHealth();
       })
       .catch(function (err) {
         console.warn('Failed to fetch metrics:', err);
@@ -2953,6 +2999,7 @@
       })
       .then(function (data) {
         setDataFresh();
+        latestHealthInputs.pg = data;
         renderPGFeatures(data.pg_features);
         renderPGOverview(data.pg_overview);
         renderPGLocks(data.pg_locks);
@@ -2965,6 +3012,7 @@
         renderPGMemoryTuning(data.pg_slow_queries);
         renderPGBGWriter(data.pg_bgwriter_wal);
         renderPGReplication(data.pg_replication);
+        updateSystemHealth();
       })
       .catch(function (err) {
         console.warn('Failed to fetch pg health:', err);
