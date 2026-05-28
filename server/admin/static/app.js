@@ -2278,13 +2278,13 @@
     var s = unwrap(sizes);
     if (!s) return;
     setText('pg-sizes-db', fmtBytes(s.database_size_bytes || 0));
-    var container = document.getElementById('pg-sizes-bars');
-    if (!container) return;
+    var tbody = document.querySelector('#pg-sizes-table tbody');
+    if (!tbody) return;
     var tables = s.tables || [];
-    if (!tables.length) { container.innerHTML = '<p class="muted">No table data.</p>'; return; }
+    if (!tables.length) { tbody.innerHTML = '<tr><td colspan="3" class="muted">No table data.</td></tr>'; return; }
     var maxTotal = 0;
     for (var i = 0; i < tables.length; i++) { if ((tables[i].total_bytes || 0) > maxTotal) maxTotal = tables[i].total_bytes; }
-    var html = '';
+    var rows = '';
     for (var i = 0; i < tables.length; i++) {
       var t = tables[i];
       var total = t.total_bytes || 0;
@@ -2298,20 +2298,23 @@
       var toastPct = total > 0 ? (toast / total * 100).toFixed(1) : 0;
       var otherPct = total > 0 ? (other / total * 100).toFixed(1) : 0;
       var tip = 'Total: ' + fmtBytes(total) + ' | Heap: ' + fmtBytes(heap) + ' | Indexes: ' + fmtBytes(idx) + ' | Toast: ' + fmtBytes(toast) + (other > 0 ? ' | Other: ' + fmtBytes(other) : '');
-      var rows = t.row_estimate || 0;
-      html += '<div class="size-bar-row">' +
-        '<div class="size-bar-label">' + escapeHTML(t.table_name || '') + '<span class="size-bar-meta">' + fmtCompact(rows) + ' rows · ' + fmtBytes(total) + '</span></div>' +
-        '<div class="size-bar-track" title="' + tip + '" data-tip="' + tip + '">' +
-          '<div class="size-bar-fill" style="width:' + barW + '%">' +
-            (heapPct > 0  ? '<div class="size-bar-segment seg-heap"  style="width:' + heapPct  + '%"></div>' : '') +
-            (idxPct  > 0  ? '<div class="size-bar-segment seg-index" style="width:' + idxPct   + '%"></div>' : '') +
-            (toastPct > 0 ? '<div class="size-bar-segment seg-toast" style="width:' + toastPct + '%"></div>' : '') +
-            (otherPct > 0 ? '<div class="size-bar-segment seg-other" style="width:' + otherPct + '%"></div>' : '') +
+      rows += '<tr>' +
+        '<td>' + escapeHTML(t.table_name || '') + '</td>' +
+        '<td class="size-bar-cell">' +
+          '<div class="size-bar-track" title="' + tip + '" data-tip="' + tip + '">' +
+            '<div class="size-bar-fill" style="width:' + barW + '%">' +
+              (heapPct  > 0 ? '<div class="size-bar-segment seg-heap"  style="width:' + heapPct  + '%"></div>' : '') +
+              (idxPct   > 0 ? '<div class="size-bar-segment seg-index" style="width:' + idxPct   + '%"></div>' : '') +
+              (toastPct > 0 ? '<div class="size-bar-segment seg-toast" style="width:' + toastPct + '%"></div>' : '') +
+              (otherPct > 0 ? '<div class="size-bar-segment seg-other" style="width:' + otherPct + '%"></div>' : '') +
+            '</div>' +
           '</div>' +
-        '</div>' +
-      '</div>';
+          '<span class="size-bar-total">' + fmtBytes(total) + '</span>' +
+        '</td>' +
+        '<td class="num">' + fmtCompact(t.row_estimate || 0) + '</td>' +
+        '</tr>';
     }
-    container.innerHTML = html;
+    tbody.innerHTML = rows;
   }
 
   function renderPGVacuum(vacuum) {

@@ -782,11 +782,11 @@ td:last-child[data-tip]::after {
   font-weight: normal;
 }
 
-/* Sizes & Growth stacked bar chart */
+/* Sizes & Growth stacked bar chart (inside table cell) */
 .size-bars-legend {
   display: flex;
   gap: 16px;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
   font-size: 11px;
   color: var(--text-secondary);
 }
@@ -801,28 +801,22 @@ td:last-child[data-tip]::after {
   height: 10px;
   border-radius: 2px;
 }
-.size-bar-row {
-  margin-bottom: 8px;
+.size-bar-table {
+  table-layout: fixed;
+  width: 100%;
 }
-.size-bar-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-primary);
-  margin-bottom: 3px;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-}
-.size-bar-meta {
-  font-size: 10px;
-  font-weight: normal;
-  color: var(--text-secondary);
+.size-bar-table th:first-child,
+.size-bar-table td:first-child { width: 140px; }
+.size-bar-table th:last-child,
+.size-bar-table td:last-child  { width: 72px; text-align: right; }
+.size-bar-cell {
+  padding: 6px 8px !important;
 }
 .size-bar-track {
   width: 100%;
   background: var(--border);
   border-radius: 4px;
-  height: 18px;
+  height: 16px;
   overflow: hidden;
   cursor: default;
   position: relative;
@@ -837,6 +831,12 @@ td:last-child[data-tip]::after {
 .size-bar-segment {
   height: 100%;
   min-width: 2px;
+}
+.size-bar-total {
+  display: block;
+  font-size: 10px;
+  color: var(--text-secondary);
+  margin-top: 2px;
 }
 .seg-heap  { background: #3b82f6; }
 .seg-index { background: #8b5cf6; }

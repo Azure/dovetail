@@ -292,7 +292,14 @@
           <span class="size-legend-item"><span class="size-legend-dot seg-index"></span>Indexes</span>
           <span class="size-legend-item"><span class="size-legend-dot seg-toast"></span>Toast</span>
         </div>
-        <div id="pg-sizes-bars"></div>
+        <table class="data-table size-bar-table" id="pg-sizes-table">
+          <thead><tr>
+            <th>Table</th>
+            <th>Size</th>
+            <th data-tip="Estimated row count from pg_class.reltuples (updated by ANALYZE).">Rows</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
       </div>
 
       <!-- Host metrics unavailable banner -->
