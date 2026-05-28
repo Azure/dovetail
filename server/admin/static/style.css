@@ -739,7 +739,8 @@ html, body {
 }
 /* For elements near the left edge, shift tooltip right */
 .stat:first-child [data-tip]::after,
-td:first-child[data-tip]::after {
+td:first-child[data-tip]::after,
+td:first-child [data-tip]::after {
   left: 0;
   transform: translateX(0);
 }
