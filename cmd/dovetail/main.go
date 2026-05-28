@@ -570,7 +570,7 @@ func main() {
 			logger.SetDefault(customLogger)
 
 			// Setup signal handler for runtime log level changes
-			logger.SetupSignalHandler()
+			_ = logger.SetupSignalHandler()
 
 			return nil
 		},
