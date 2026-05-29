@@ -393,9 +393,14 @@
   }
 
   function rpcTreemapColor(method, errRate) {
+    void errRate;
+    return RPC_TREEMAP_COLORS[hashString(method) % RPC_TREEMAP_COLORS.length];
+  }
+
+  function rpcTreemapBorderColor(errRate) {
     if (errRate > 0.05) return COLORS.error;
     if (errRate > 0) return COLORS.warning;
-    return RPC_TREEMAP_COLORS[hashString(method) % RPC_TREEMAP_COLORS.length];
+    return COLORS.surface;
   }
 
   // ---------------------------------------------------------------------------
@@ -879,7 +884,7 @@
         count: count,
         errors: m.errors || 0,
         errRate: errRate,
-        itemStyle: { color: rpcTreemapColor(m.method, errRate) },
+        itemStyle: { color: rpcTreemapColor(m.method, errRate), borderColor: rpcTreemapBorderColor(errRate) },
       });
     }
     rpcTreemapChart.setOption({
