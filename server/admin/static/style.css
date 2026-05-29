@@ -671,6 +671,16 @@ html, body {
   max-height: 420px;
 }
 
+.rpc-table-scroll {
+  overflow-x: hidden;
+}
+
+.rpc-table-scroll .data-table td,
+.rpc-table-scroll .data-table th {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Watcher table — no height cap; let the page scroll naturally */
 .watcher-table-scroll {
   max-height: none;
