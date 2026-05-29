@@ -38,7 +38,7 @@ type mockBroadcasterStorer struct {
 func (m *mockBroadcasterStorer) Open(ctx context.Context) error { panic("not implemented") }
 func (m *mockBroadcasterStorer) Close() error                   { panic("not implemented") }
 func (m *mockBroadcasterStorer) CompactedRevision() int64       { return m.compactedRevision }
-func (m *mockBroadcasterStorer) MaxCommittedRevision() int64 { panic("not implemented") }
+func (m *mockBroadcasterStorer) MaxCommittedRevision() int64    { panic("not implemented") }
 func (m *mockBroadcasterStorer) Begin(ctx context.Context) (*Transaction, error) {
 	panic("not implemented")
 }

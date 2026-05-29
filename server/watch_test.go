@@ -30,13 +30,13 @@ type mockWatchStorer struct {
 	rangeUnregistered  [][2]string
 }
 
-func (m *mockWatchStorer) Open(_ context.Context) error                     { return nil }
-func (m *mockWatchStorer) Close() error                                     { return nil }
-func (m *mockWatchStorer) Revision() int64                                  { return 0 }
-func (m *mockWatchStorer) CompactedRevision() int64                         { return 0 }
-func (m *mockWatchStorer) MaxCommittedRevision() int64                      { return 0 }
-func (m *mockWatchStorer) SafeRevision() int64                              { return 0 }
-func (m *mockWatchStorer) Begin(_ context.Context) (*Transaction, error)    { return nil, nil }
+func (m *mockWatchStorer) Open(_ context.Context) error                  { return nil }
+func (m *mockWatchStorer) Close() error                                  { return nil }
+func (m *mockWatchStorer) Revision() int64                               { return 0 }
+func (m *mockWatchStorer) CompactedRevision() int64                      { return 0 }
+func (m *mockWatchStorer) MaxCommittedRevision() int64                   { return 0 }
+func (m *mockWatchStorer) SafeRevision() int64                           { return 0 }
+func (m *mockWatchStorer) Begin(_ context.Context) (*Transaction, error) { return nil, nil }
 func (m *mockWatchStorer) BeginLease(_ context.Context) (*Transaction, error) {
 	return nil, nil
 }
@@ -1196,10 +1196,10 @@ type mockCompactStorer struct {
 	compactedRev int64
 }
 
-func (m *mockCompactStorer) SafeRevision() int64                              { return m.safeRev }
-func (m *mockCompactStorer) CompactedRevision() int64                         { return m.compactedRev }
-func (m *mockCompactStorer) Revision() int64                                  { return m.safeRev }
-func (m *mockCompactStorer) MaxCommittedRevision() int64                      { return m.safeRev }
+func (m *mockCompactStorer) SafeRevision() int64         { return m.safeRev }
+func (m *mockCompactStorer) CompactedRevision() int64    { return m.compactedRev }
+func (m *mockCompactStorer) Revision() int64             { return m.safeRev }
+func (m *mockCompactStorer) MaxCommittedRevision() int64 { return m.safeRev }
 
 // TestStreamCancelHandler_CompactedRevision verifies that when a watcher is
 // cancelled due to compaction (ErrGRPCCompacted), the stream() cancel handler
