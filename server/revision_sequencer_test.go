@@ -6,6 +6,7 @@ package server
 import (
 	"container/heap"
 	"context"
+	"fmt"
 	"math/rand"
 	"sort"
 	"sync"
@@ -49,6 +50,7 @@ func newTestRevisionSequencer() *RevisionSequencer {
 		bumpCh:                  make(chan struct{}, 1),
 		pendingHeap:             make(int64Heap, 0),
 		subscribers:             make([]chan int64, 0),
+		watermarkWake:           make(chan struct{}),
 		watermarkSyncInterval:   WatermarkSyncInterval,
 		stuckWatermarkThreshold: StuckWatermarkThreshold,
 		stuckWatermarkTimeout:   StuckWatermarkTimeout,
@@ -460,6 +462,134 @@ func TestRevisionSequencer_advanceWatermark(t *testing.T) {
 		}
 		seq.mu.Unlock()
 	})
+}
+
+func TestRevisionSequencer_WaitForRevision(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fast path returns immediately", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.visibleRevision.Store(100)
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+
+		if err := seq.WaitForRevision(ctx, 100); err != nil {
+			t.Fatalf("WaitForRevision() error = %v, want nil", err)
+		}
+	})
+
+	t.Run("wakes on watermark advance", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.visibleRevision.Store(99)
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- seq.WaitForRevision(ctx, 100)
+		}()
+
+		seq.MarkComplete(100)
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("WaitForRevision() error = %v, want nil", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("WaitForRevision did not wake after watermark advance")
+		}
+	})
+
+	t.Run("many concurrent waiters", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.visibleRevision.Store(99)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		const waiters = 200
+		var wg sync.WaitGroup
+		errs := make(chan error, waiters)
+		for i := 0; i < waiters; i++ {
+			rev := int64(100 + i%25)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs <- seq.WaitForRevision(ctx, rev)
+			}()
+		}
+
+		for rev := int64(100); rev < 125; rev++ {
+			seq.MarkComplete(rev)
+		}
+
+		wg.Wait()
+		close(errs)
+
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("WaitForRevision() error = %v, want nil", err)
+			}
+		}
+	})
+
+	t.Run("context cancellation", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.visibleRevision.Store(99)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- seq.WaitForRevision(ctx, 100)
+		}()
+
+		cancel()
+
+		select {
+		case err := <-done:
+			if err != context.Canceled {
+				t.Fatalf("WaitForRevision() error = %v, want %v", err, context.Canceled)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("WaitForRevision did not return after context cancellation")
+		}
+	})
+}
+
+func TestRevisionSequencer_WaitForRevisionNoMissedWakeup(t *testing.T) {
+	t.Parallel()
+
+	seq := newTestRevisionSequencer()
+	seq.visibleRevision.Store(0)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	const iterations = 1000
+	for rev := int64(1); rev <= iterations; rev++ {
+		done := make(chan error, 1)
+		go func(rev int64) {
+			done <- seq.WaitForRevision(ctx, rev)
+		}(rev)
+
+		seq.MarkComplete(rev)
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("WaitForRevision(%d) error = %v, want nil", rev, err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("WaitForRevision(%d) missed wakeup", rev)
+		}
+	}
 }
 
 func TestRevisionSequencer_Stats(t *testing.T) {
@@ -1247,6 +1377,60 @@ func BenchmarkMarkComplete(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		seq.MarkComplete(endRevisions[i])
+	}
+}
+
+func BenchmarkWaitForRevision_Concurrent(b *testing.B) {
+	for _, waiters := range []int{1, 32, 256} {
+		b.Run(fmt.Sprintf("waiters_%d", waiters), func(b *testing.B) {
+			activeWaiters := waiters
+			if b.N < activeWaiters {
+				activeWaiters = b.N
+			}
+
+			seq := setupTestSequencerWithUpperBound(1, int64(b.N+activeWaiters+1))
+			ctx := context.Background()
+			ready := make(chan struct{}, activeWaiters)
+			done := make(chan struct{}, activeWaiters)
+			var nextRevision atomic.Int64
+			nextRevision.Store(1)
+
+			for i := 0; i < activeWaiters; i++ {
+				go func() {
+					for {
+						rev := nextRevision.Add(1) - 1
+						if rev > int64(b.N) {
+							done <- struct{}{}
+							return
+						}
+						ready <- struct{}{}
+						if err := seq.WaitForRevision(ctx, rev); err != nil {
+							b.Errorf("WaitForRevision() error = %v", err)
+							done <- struct{}{}
+							return
+						}
+					}
+				}()
+			}
+
+			for i := 0; i < activeWaiters; i++ {
+				<-ready
+			}
+
+			b.ResetTimer()
+			b.ReportAllocs()
+
+			for rev := int64(1); rev <= int64(b.N); rev++ {
+				seq.MarkComplete(rev)
+				if int(rev)+activeWaiters <= b.N {
+					<-ready
+				}
+			}
+
+			for i := 0; i < activeWaiters; i++ {
+				<-done
+			}
+		})
 	}
 }
 

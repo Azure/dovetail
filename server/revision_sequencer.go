@@ -116,6 +116,11 @@ type RevisionSequencer struct {
 	subscribers   []chan int64
 	subscribersMu sync.RWMutex
 
+	// Wake channel for high-frequency WaitForRevision callers.
+	// Closed and replaced on every watermark advance so waiters can select on ctx.Done().
+	watermarkWakeMu sync.RWMutex
+	watermarkWake   chan struct{}
+
 	// Multi-instance mode: leader broadcasts watermark via pg_notify, follower listens
 	isLeader atomic.Bool
 
@@ -168,6 +173,7 @@ func NewRevisionSequencer(pool *pgxpool.Pool, instanceID string) *RevisionSequen
 		bumpCh:                  make(chan struct{}, 1),
 		pendingHeap:             make(int64Heap, 0),
 		subscribers:             make([]chan int64, 0),
+		watermarkWake:           make(chan struct{}),
 		broadcastCh:             make(chan int64, broadcastChannelBufferSize), // Buffered to avoid blocking writers
 		watermarkSyncInterval:   WatermarkSyncInterval,
 		stuckWatermarkThreshold: StuckWatermarkThreshold,
@@ -422,6 +428,11 @@ func (s *RevisionSequencer) advanceWatermarkLocked() {
 	// Local subscribers must always be notified here because MarkComplete can arrive
 	// via gRPC from followers, not just from local batch commits.
 	if currentVisible > startVisible {
+		// Wake high-frequency WaitForRevision callers without adding them to
+		// the subscriber slice. The wake channel is closed exactly once here,
+		// while s.mu serializes all watermark advancement.
+		s.notifyRevisionWaiters()
+
 		// Notify local subscribers (pattern workers, watchers)
 		s.notifySubscribers(currentVisible)
 
@@ -450,43 +461,62 @@ func (s *RevisionSequencer) SafeRevision() int64 {
 
 // WaitForRevision blocks until the visible revision (watermark) reaches at
 // least the given revision or the context is cancelled. It first checks the
-// fast path (already visible), then subscribes to watermark notifications.
+// fast path (already visible), then waits on the watermark wake channel.
 // This is used to guarantee read-after-write consistency: a batch that
 // committed revision N must not return to the client until SafeRevision >= N.
 func (s *RevisionSequencer) WaitForRevision(ctx context.Context, rev int64) error {
-	// Fast path: already visible
-	if s.visibleRevision.Load() >= rev {
-		return nil
-	}
-
-	// Subscribe to watermark advances and wait
-	ch := s.Subscribe()
-	defer s.Unsubscribe(ch)
-
-	// Re-check after subscribing to avoid missed notification
-	if s.visibleRevision.Load() >= rev {
-		return nil
-	}
-
 	for {
+		if s.visibleRevision.Load() >= rev {
+			return nil
+		}
+
+		ch := s.revisionWaitChannel()
+
+		// Re-check after loading the wake channel to avoid sleeping when the
+		// watermark advanced just before we observed the current generation.
+		if s.visibleRevision.Load() >= rev {
+			return nil
+		}
+
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case newVisible, ok := <-ch:
-			if !ok {
-				// Channel closed (e.g., sequencer shutdown)
-				return errors.New("watermark subscriber closed")
-			}
-			if newVisible >= rev {
-				return nil
-			}
-			// Watermark advanced but not enough, keep waiting.
-			// Re-read atomic in case we missed a non-blocking send.
-			if s.visibleRevision.Load() >= rev {
-				return nil
-			}
+		case <-ch:
+			// Watermark advanced. Loop and re-check the atomic watermark because
+			// this generation may wake waiters for revisions beyond the new value.
 		}
 	}
+}
+
+// revisionWaitChannel returns the current wake channel for WaitForRevision.
+// The channel is closed and replaced on every watermark advance.
+func (s *RevisionSequencer) revisionWaitChannel() <-chan struct{} {
+	s.watermarkWakeMu.RLock()
+	ch := s.watermarkWake
+	s.watermarkWakeMu.RUnlock()
+	if ch != nil {
+		return ch
+	}
+
+	s.watermarkWakeMu.Lock()
+	defer s.watermarkWakeMu.Unlock()
+	if s.watermarkWake == nil {
+		s.watermarkWake = make(chan struct{})
+	}
+	return s.watermarkWake
+}
+
+// notifyRevisionWaiters wakes high-frequency WaitForRevision callers by
+// closing the current generation channel and replacing it with a fresh one.
+func (s *RevisionSequencer) notifyRevisionWaiters() {
+	s.watermarkWakeMu.Lock()
+	ch := s.watermarkWake
+	s.watermarkWake = make(chan struct{})
+	s.watermarkWakeMu.Unlock()
+	if ch == nil {
+		return
+	}
+	close(ch)
 }
 
 // SequencerSnapshot holds a point-in-time view of the sequencer's key counters.
@@ -797,6 +827,7 @@ func (s *RevisionSequencer) listenForWatermarkUpdates(ctx context.Context) {
 		currentVisible := s.visibleRevision.Load()
 		if newWatermark > currentVisible {
 			s.visibleRevision.Store(newWatermark)
+			s.notifyRevisionWaiters()
 			s.notifySubscribers(newWatermark)
 
 			if logger.IsDebug() {
@@ -925,6 +956,7 @@ func NewRevisionSequencerForTest(pool *pgxpool.Pool, instanceID string) *Revisio
 		bumpCh:                  make(chan struct{}, 1),
 		pendingHeap:             make(int64Heap, 0),
 		subscribers:             make([]chan int64, 0),
+		watermarkWake:           make(chan struct{}),
 		broadcastCh:             make(chan int64, 1000),
 		watermarkSyncInterval:   WatermarkSyncInterval,
 		stuckWatermarkThreshold: StuckWatermarkThreshold,
