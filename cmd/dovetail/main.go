@@ -149,7 +149,7 @@ var (
 	watchFlushInterval           string
 	maxWatchBatchSize            int
 	maxReplayConcurrency         int
-	watchPoolMaxConns       int
+	watchPoolMaxConns            int
 	watchIndexScanLimit          int
 	// Watch registry tuning (C4)
 	registryHeartbeatInterval string
@@ -1029,11 +1029,11 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// counts and semaphore limits from readPoolMaxConns, then validates
 		// that sufficient headroom remains for dynamic consumers.
 		poolBudget, budgetErr := postgresbackend.ComputePoolBudget(int(readPoolMaxConns), postgresbackend.PoolBudgetOverrides{
-			RangeMuxWorkers:     rangeMuxWorkers,
-			KeyLookupWorkers:    keyLookupWorkers,
-			EventFetchWorkers:   eventFetchWorkers,
-			WatchConcurrency: watchPoolMaxConns,
-			ReplayConcurrency:   maxReplayConcurrency,
+			RangeMuxWorkers:   rangeMuxWorkers,
+			KeyLookupWorkers:  keyLookupWorkers,
+			EventFetchWorkers: eventFetchWorkers,
+			WatchConcurrency:  watchPoolMaxConns,
+			ReplayConcurrency: maxReplayConcurrency,
 		})
 		if budgetErr != nil {
 			return fmt.Errorf("read pool budget validation failed: %w", budgetErr)
@@ -1064,8 +1064,8 @@ func runServer(cmd *cobra.Command, args []string) error {
 			WriteMinConns:           writePoolMinConns,
 			ReadMaxConns:            int32(poolBudget.ReadPoolEffectiveSize()),
 			ReadMinConns:            readPoolMinConns,
-			WatchPoolMaxConns:        int32(poolBudget.WatchPoolSize),
-			WatchPoolMinConns:        int32(poolBudget.WatchPoolSize / 2),
+			WatchPoolMaxConns:       int32(poolBudget.WatchPoolSize),
+			WatchPoolMinConns:       int32(poolBudget.WatchPoolSize / 2),
 			LeasePoolMaxConns:       leasePoolMaxConns,
 			LeasePoolMinConns:       leasePoolMinConns,
 			SyncCommit:              syncCommit,
@@ -1168,7 +1168,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		WatcherHistoricalTimeout:     watcherHistTimeoutDuration,
 		WatcherReplayDeliveryTimeout: replayDeliveryTimeoutDuration,
 		MaxReplayConcurrency:         maxReplayConcurrency,
-		WatchPoolMaxConns:       watchPoolMaxConns,
+		WatchPoolMaxConns:            watchPoolMaxConns,
 		WatchIndexScanLimit:          watchIndexScanLimit,
 		WatchFlushInterval:           watchFlushDuration,
 		// Watch registry tuning (C4)

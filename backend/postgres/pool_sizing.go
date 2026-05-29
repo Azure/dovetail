@@ -73,11 +73,11 @@ const (
 // A zero value means "auto-size from the pool". Non-zero means "use this exact
 // value" (the budget will be validated to ensure it fits).
 type PoolBudgetOverrides struct {
-	RangeMuxWorkers     int
-	KeyLookupWorkers    int
-	EventFetchWorkers   int
-	WatchConcurrency int
-	ReplayConcurrency   int
+	RangeMuxWorkers   int
+	KeyLookupWorkers  int
+	EventFetchWorkers int
+	WatchConcurrency  int
+	ReplayConcurrency int
 }
 
 // PoolBudget holds the computed connection budget for the read pool.
@@ -90,8 +90,8 @@ type PoolBudget struct {
 	EventFetchWorkers int
 
 	// Transient semaphore-gated consumers
-	WatchConcurrency int
-	ReplayConcurrency   int
+	WatchConcurrency  int
+	ReplayConcurrency int
 
 	// WatchPoolSize is the number of connections carved into a dedicated
 	// pgx pool for watch snapshot reads. Equal to WatchConcurrency.

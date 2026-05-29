@@ -213,7 +213,7 @@ type PoolSnapshot struct {
 	Timestamp time.Time      `json:"ts"`
 	Write     PoolStatEntry  `json:"write"`
 	Read      PoolStatEntry  `json:"read"`
-	Watch  *PoolStatEntry `json:"watch,omitempty"`
+	Watch     *PoolStatEntry `json:"watch,omitempty"`
 	Lease     *PoolStatEntry `json:"lease,omitempty"`
 }
 

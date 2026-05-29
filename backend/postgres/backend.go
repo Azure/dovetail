@@ -291,7 +291,7 @@ func prewarmPool(ctx context.Context, pool *pgxpool.Pool, count int32) error {
 type Backend struct {
 	pool               *pgxpool.Pool          // Write pool - for transactions and writes
 	readPool           *pgxpool.Pool          // Read pool - dedicated for snapshots/reads (higher concurrency)
-	watchPool       *pgxpool.Pool          // Watch pool - dedicated for watch snapshot queries (nil if not configured)
+	watchPool          *pgxpool.Pool          // Watch pool - dedicated for watch snapshot queries (nil if not configured)
 	leasePool          *pgxpool.Pool          // Lease pool - dedicated for lease write operations (nil if not configured)
 	rangeMultiplexer   *RangeQueryMultiplexer // Multiplexer for range queries (reduces connection overhead)
 	keyLookupBatcher   *KeyLookupBatcher      // Batcher for single-key lookups (reduces connection overhead)
@@ -647,7 +647,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	b := &Backend{
 		pool:               writePool,
 		readPool:           readPool,
-		watchPool:       watchPool,
+		watchPool:          watchPool,
 		leasePool:          leasePool,
 		clusterID:          clusterID,
 		ctx:                opCtx,
