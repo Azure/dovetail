@@ -549,11 +549,11 @@ html, body {
   line-height: 1.4;
 }
 
-.sql-kw { color: #ff79c6; }
-.sql-str { color: #f1fa8c; }
-.sql-num { color: #bd93f9; }
-.sql-comment { color: #6272a4; }
-.sql-param { color: #8be9fd; }
+.sql-kw { color: #60a5fa; }
+.sql-str { color: #86efac; }
+.sql-num { color: #c4b5fd; }
+.sql-comment { color: #64748b; }
+.sql-param { color: #67e8f9; }
 
 .data-table td.heat-cell {
   border-radius: 4px;

@@ -2829,7 +2829,8 @@
     markCardUpdated('pg-conn-state-card');
   }
 
-  function buildDonutOption(data, centerValue, centerLabel, valueFormatter) {
+  function buildDonutOption(data, centerValue, centerLabel, valueFormatter, showLegend) {
+    if (showLegend == null) showLegend = true;
     return {
       tooltip: {
         trigger: 'item',
@@ -2842,6 +2843,7 @@
         },
       },
       legend: {
+        show: showLegend,
         orient: 'vertical',
         right: 4,
         top: 'middle',
@@ -2990,7 +2992,8 @@
       ],
       fmtBytes(total),
       'table storage',
-      function (value) { return fmtBytes(value); }
+      function (value) { return fmtBytes(value); },
+      false
     ));
   }
 
