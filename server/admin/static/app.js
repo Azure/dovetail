@@ -39,8 +39,9 @@
     border: '#2a2d35',
   };
   var RPC_TREEMAP_COLORS = [
-    '#3385ff', '#22c55e', '#8b5cf6', '#06b6d4', '#f97316',
-    '#14b8a6', '#a78bfa', '#eab308', '#ec4899', '#60a5fa',
+    COLORS.primary, COLORS.primaryDim, COLORS.success, COLORS.warning,
+    '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16', '#f97316', '#6366f1',
+    '#14b8a6', '#e879f9',
   ];
 
   // Shared ECharts base options

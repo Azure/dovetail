@@ -521,6 +521,11 @@ html, body {
   margin-top: 8px;
 }
 
+.rpc-treemap-container {
+  max-width: 100%;
+  overflow: hidden;
+}
+
 .chart-container-tall {
   width: 100%;
   height: 220px;
