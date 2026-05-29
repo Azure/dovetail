@@ -852,6 +852,7 @@ func (s *Server) Open(ctx context.Context) error {
 		if concreteStore, ok := s.store.(*Store); ok && concreteStore.revisionSequencer != nil {
 			// Create revision service (wraps local sequencer, started/stopped by callbacks)
 			s.revisionService = NewRevisionService(concreteStore.revisionSequencer)
+			s.revisionService.SetMaxAllocCount(s.opts.WriteBatchSize)
 
 			grpcAddr := s.opts.LeaderElection.GRPCAddress
 			revisionTLS := s.intraClusterServerTLSConfig()

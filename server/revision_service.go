@@ -10,21 +10,21 @@ import (
 	"fmt"
 	"net"
 	"sync"
-
-	"github.com/Azure/dovetail/pkg/logger"
-	pb "github.com/Azure/dovetail/proto"
+	"sync/atomic"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
+
+	"github.com/Azure/dovetail/pkg/logger"
+	pb "github.com/Azure/dovetail/proto"
 )
 
-// maxAllocCount caps the number of revisions a single AllocateRevisions
-// request may reserve. Observed callers request a handful at most; the cap
-// is set two orders of magnitude above that to leave headroom while
-// bounding the cost of a single RPC.
-const maxAllocCount = 1024
+// defaultMaxAllocCount caps the number of revisions a single AllocateRevisions
+// request may reserve until server bootstrap raises it to the write batch size.
+// This keeps a safe baseline while bounding the cost of a single RPC.
+const defaultMaxAllocCount = 1024
 
 // RevisionService implements the gRPC RevisionService for leader instances.
 // It wraps the local RevisionSequencer and exposes it over gRPC so followers
@@ -32,9 +32,10 @@ const maxAllocCount = 1024
 type RevisionService struct {
 	pb.UnimplementedRevisionServiceServer
 
-	sequencer *RevisionSequencer
-	server    *grpc.Server
-	listener  net.Listener
+	sequencer     *RevisionSequencer
+	server        *grpc.Server
+	listener      net.Listener
+	maxAllocCount atomic.Int64
 
 	mu      sync.RWMutex
 	started bool
@@ -43,9 +44,21 @@ type RevisionService struct {
 
 // NewRevisionService creates a new RevisionService wrapping the given sequencer.
 func NewRevisionService(sequencer *RevisionSequencer) *RevisionService {
-	return &RevisionService{
+	s := &RevisionService{
 		sequencer: sequencer,
 	}
+	s.maxAllocCount.Store(defaultMaxAllocCount)
+	return s
+}
+
+// SetMaxAllocCount raises the maximum revision allocation count accepted by
+// AllocateRevisions. Values below the default keep the default cap. This is
+// configured during server bootstrap to match the write batch size.
+func (s *RevisionService) SetMaxAllocCount(n int) {
+	if n < defaultMaxAllocCount {
+		n = defaultMaxAllocCount
+	}
+	s.maxAllocCount.Store(int64(n))
 }
 
 // Start starts the gRPC server on the given address. If tlsConfig is non-nil,
@@ -114,7 +127,8 @@ func (s *RevisionService) AllocateRevisions(ctx context.Context, req *pb.Allocat
 	if req.Count <= 0 {
 		return nil, status.Error(codes.InvalidArgument, "count must be positive")
 	}
-	if req.Count > maxAllocCount {
+	maxAllocCount := s.maxAllocCount.Load()
+	if int64(req.Count) > maxAllocCount {
 		return nil, status.Errorf(codes.InvalidArgument, "count must not exceed %d", maxAllocCount)
 	}
 

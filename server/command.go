@@ -114,6 +114,15 @@ var commandResultsPool = sync.Pool{
 	},
 }
 
+// revisionRangeSlicePool provides reusable int64 slices for contiguous revision ranges.
+// Slices are reset to zero length before returning to the pool.
+var revisionRangeSlicePool = sync.Pool{
+	New: func() interface{} {
+		s := make([]int64, 0, defaultWriteBatchSize)
+		return &s
+	},
+}
+
 // commandResultsWrapper wraps a CommandResult slice for proper pooling.
 type commandResultsWrapper struct {
 	results []CommandResult
@@ -1082,6 +1091,30 @@ func markRevisionsComplete(client RevisionClient, revisions []int64) {
 	}
 }
 
+// releaseAllocatedRange marks every revision in the inclusive [start, end] range complete.
+// It materializes the range into a pooled slice because RevisionClient accepts
+// explicit revision IDs.
+func releaseAllocatedRange(client RevisionClient, start, end int64) {
+	if client == nil || start <= 0 || end < start {
+		return
+	}
+	count := int(end - start + 1)
+	w := revisionRangeSlicePool.Get().(*[]int64)
+	if cap(*w) < count {
+		*w = make([]int64, 0, count)
+	}
+	revisions := (*w)[:count]
+	for i := range revisions {
+		revisions[i] = start + int64(i)
+	}
+	markRevisionsComplete(client, revisions)
+	for i := range revisions {
+		revisions[i] = 0
+	}
+	*w = revisions[:0]
+	revisionRangeSlicePool.Put(w)
+}
+
 // cacheEventEntries collects and writes event cache entries after successful commit.
 func (cq *CommandQueue) cacheEventEntries(store *Store, txn *Transaction, prefetchCacheWrites []CacheEntry) {
 	if !store.IsCacheOpen() {
@@ -1139,6 +1172,10 @@ func (cq *CommandQueue) cacheEventEntries(store *Store, txn *Transaction, prefet
 
 // executeBatchGroup executes a group of non-conflicting commands in a single backend transaction
 func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
+	if len(batch.commands) == 0 {
+		return nil
+	}
+
 	// Use cq.ctx as parent so shutdown cancellation propagates to all operations.
 	// The timeout prevents infinite retries under sustained contention.
 	ctx, cancel := context.WithTimeout(cq.ctx, cq.batchTimeout)
@@ -1153,9 +1190,9 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 	store := cq.server.store.(*Store)
 	revisionClient := store.GetRevisionClient()
 
-	// Track allocated revisions and whether they've been completed in the success path.
-	// Pre-allocate once outside the retry loop and reuse by resetting to [:0] on retries.
-	allocatedRevisions := make([]int64, 0, len(batch.commands))
+	// Track allocated revision range and whether it has been completed in the success path.
+	var allocStart, allocEnd int64
+	var allocated bool
 	var revisionsCompleted bool
 
 	// Cache prefetch results across retries to avoid redundant work.
@@ -1171,11 +1208,11 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 			logger.Error("Panic in batch execution", "panic", r)
 		}
 
-		// Mark each allocated revision complete individually (advances watermark).
+		// Mark allocated revisions complete (advances watermark).
 		// Skip if already done in the success path (which marks them complete
 		// before broadcasting results, so clients see updated SafeRevision).
-		if !revisionsCompleted {
-			markRevisionsComplete(revisionClient, allocatedRevisions)
+		if !revisionsCompleted && allocated {
+			releaseAllocatedRange(revisionClient, allocStart, allocEnd)
 		}
 
 		// Return prefetched data to pool
@@ -1193,15 +1230,18 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 		// Mark previous retry's revisions as complete before allocating new ones.
 		// This advances the watermark for revisions that will never be committed.
 		if retries > 0 {
-			markRevisionsComplete(revisionClient, allocatedRevisions)
+			if allocated {
+				releaseAllocatedRange(revisionClient, allocStart, allocEnd)
+				allocated = false
+				allocStart = 0
+				allocEnd = 0
+			}
 			// Release previous results wrapper before acquiring new one
 			releaseCommandResults(resultsWrapper)
 		}
-		// Reset slice to reuse capacity (allocated once before loop)
-		allocatedRevisions = allocatedRevisions[:0]
 
-		// Create transaction without pre-allocated revisions.
-		// Revisions are allocated per-command during execution.
+		// Create transaction without a fixed revision.
+		// Each command sets its revision from the allocated batch range.
 		var err error
 		txn, err = store.BeginWithRevision(ctx, 0) // revision 0 = placeholder, will be set per-command
 		if err != nil {
@@ -1232,20 +1272,22 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 			"prefetched_keys", len(prefetched),
 			"retry", retries)
 
+		// Allocate a contiguous revision range for the whole batch.
+		allocStart, allocEnd, err = revisionClient.AllocateRevisions(ctx, len(batch.commands))
+		if err != nil {
+			txn.Rollback(ctx)
+			broadcastError(batch, err)
+			return nil // no revisions allocated to complete
+		}
+		allocated = true
+
 		// Execute all commands in the batch using the SAME transaction.
-		// Allocate single revision for each command as we execute.
 		// Use pool to reduce allocations (wrapper tracks slice for proper return to pool)
 		resultsWrapper, results = acquireCommandResults(len(batch.commands))
 		var executeErr error
 
 		for i, qc := range batch.commands {
-			// Allocate single revision for this command via RevisionClient
-			revision, _, err := revisionClient.AllocateRevisions(ctx, 1)
-			if err != nil {
-				executeErr = err
-				break
-			}
-			allocatedRevisions = append(allocatedRevisions, revision)
+			revision := allocStart + int64(i)
 
 			txn.SetRevision(revision)
 			result, err := qc.Command.Execute(qc.Ctx, txn, revision)
@@ -1321,7 +1363,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 	// markRevisionsComplete triggers notifySubscribers → watermarkSubscriber,
 	// but watermarkSubscriber will skip the broadcast Notify() for this
 	// advance because NotifyKeys (below) stores the safe revision first.
-	markRevisionsComplete(revisionClient, allocatedRevisions)
+	releaseAllocatedRange(revisionClient, allocStart, allocEnd)
 	revisionsCompleted = true
 
 	// Wait for the watermark to reach this batch's max revision. When
@@ -1329,7 +1371,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 	// before batch A (rev 99), leaving SafeRevision at 98. The read path
 	// caps results at SafeRevision, so without this wait the client's
 	// immediate follow-up Get could miss its own write.
-	maxAllocated := allocatedRevisions[len(allocatedRevisions)-1]
+	maxAllocated := allocEnd
 	if err := store.WaitForRevision(ctx, maxAllocated); err != nil {
 		// Context cancelled (shutdown or batch timeout) — still send
 		// results since the DB commit already succeeded.
@@ -1346,16 +1388,13 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 	releaseCommandResults(resultsWrapper)
 
 	// Determine max revision for logging
-	var maxRevision int64
-	if len(allocatedRevisions) > 0 {
-		maxRevision = allocatedRevisions[len(allocatedRevisions)-1]
-	}
+	maxRevision := allocEnd
 
 	if logger.IsDebug() {
 		logger.Debug("Batch committed",
 			"batchSize", len(batch.commands),
 			"maxRevision", maxRevision,
-			"allocatedRevisions", len(allocatedRevisions))
+			"allocatedCount", int(allocEnd-allocStart+1))
 	}
 
 	// Return post-commit work to be executed after the in-flight semaphore is released.

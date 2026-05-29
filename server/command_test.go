@@ -720,6 +720,32 @@ type mockCommand struct {
 	executeFn func(ctx context.Context, txn *Transaction, revision int64) (interface{}, error)
 }
 
+type recordingRevisionClient struct {
+	mu                  sync.Mutex
+	markCompleteCalls   int
+	markedCompleteRange []int64
+}
+
+func (c *recordingRevisionClient) AllocateRevisions(ctx context.Context, count int) (int64, int64, error) {
+	return 0, 0, nil
+}
+
+func (c *recordingRevisionClient) MarkComplete(ctx context.Context, revisions []int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.markCompleteCalls++
+	c.markedCompleteRange = append(c.markedCompleteRange[:0], revisions...)
+	return nil
+}
+
+func (c *recordingRevisionClient) GetWatermark(ctx context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (c *recordingRevisionClient) Close() error {
+	return nil
+}
+
 func (m *mockCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (interface{}, error) {
 	if m.executeFn != nil {
 		return m.executeFn(ctx, txn, revision)
@@ -1176,6 +1202,35 @@ func TestResetTimer_AlreadyFired(t *testing.T) {
 	}
 
 	timer.Stop()
+}
+
+func TestReleaseAllocatedRange(t *testing.T) {
+	t.Parallel()
+
+	t.Run("releases contiguous range", func(t *testing.T) {
+		t.Parallel()
+		client := &recordingRevisionClient{}
+
+		releaseAllocatedRange(client, 10, 15)
+
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		require.Equal(t, 1, client.markCompleteCalls)
+		assert.Equal(t, []int64{10, 11, 12, 13, 14, 15}, client.markedCompleteRange)
+	})
+
+	t.Run("empty range no-op", func(t *testing.T) {
+		t.Parallel()
+		client := &recordingRevisionClient{}
+
+		releaseAllocatedRange(client, 0, 0)
+		releaseAllocatedRange(client, 16, 15)
+
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		require.Equal(t, 0, client.markCompleteCalls)
+		assert.Empty(t, client.markedCompleteRange)
+	})
 }
 
 // TestTxnCommand_ComputeKeys_IncludesCompareKeys verifies that computeKeys includes
