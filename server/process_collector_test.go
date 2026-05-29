@@ -48,7 +48,6 @@ func TestProcessSnapshotFields(t *testing.T) {
 		RSSB:           104857600,
 		HeapAllocB:     52428800,
 		HeapSysB:       67108864,
-		MemCeiling:     8589934592,
 		Goroutines:     42,
 		NumGC:          7,
 		GCPauseNs:      500000,
@@ -69,7 +68,6 @@ func TestProcessSnapshotFields(t *testing.T) {
 	assert.Equal(t, float64(104857600), out["rss_bytes"])
 	assert.Equal(t, float64(52428800), out["heap_alloc_bytes"])
 	assert.Equal(t, float64(67108864), out["heap_sys_bytes"])
-	assert.Equal(t, float64(8589934592), out["mem_ceiling"])
 	assert.Equal(t, float64(42), out["goroutines"])
 	assert.Equal(t, float64(7), out["num_gc"])
 	assert.Equal(t, float64(500000), out["gc_pause_ns"])
@@ -78,55 +76,6 @@ func TestProcessSnapshotFields(t *testing.T) {
 	assert.Equal(t, float64(2097152), out["disk_write_bytes"])
 	assert.Equal(t, float64(4096), out["net_sent_bytes"])
 	assert.Equal(t, float64(8192), out["net_recv_bytes"])
-}
-
-func TestParseCgroupMemoryLimit(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name      string
-		raw       string
-		hostTotal uint64
-		want      uint64
-		wantOK    bool
-	}{
-		{
-			name:      "limited cgroup",
-			raw:       "536870912\n",
-			hostTotal: 8589934592,
-			want:      536870912,
-			wantOK:    true,
-		},
-		{
-			name:      "v2 unlimited max",
-			raw:       "max",
-			hostTotal: 8589934592,
-			wantOK:    false,
-		},
-		{
-			name:      "v1 unlimited host sized",
-			raw:       "8589934592",
-			hostTotal: 8589934592,
-			wantOK:    false,
-		},
-		{
-			name:      "invalid value",
-			raw:       "not-a-number",
-			hostTotal: 8589934592,
-			wantOK:    false,
-		},
-	}
-
-	for _, tt := range tests {
-		tt := tt
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			got, gotOK := parseCgroupMemoryLimit(tt.raw, tt.hostTotal)
-			assert.Equal(t, tt.wantOK, gotOK)
-			assert.Equal(t, tt.want, got)
-		})
-	}
 }
 
 // TestCollectProcessStats_RuntimeFields verifies that collectProcessStats
