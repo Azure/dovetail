@@ -1141,7 +1141,6 @@ html, body {
 /* CSS Tooltips — instant on hover, no JS needed */
 [data-tip] {
   position: relative;
-  cursor: help;
 }
 [data-tip]::after {
   content: attr(data-tip);
