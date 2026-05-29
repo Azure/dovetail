@@ -262,6 +262,26 @@
       'hero-revisions': ['storage', 'revision-card'],
       'hero-watchers': ['watch', 'watch-delivery-card'],
       'hero-rps': ['rpc', 'rpc-card'],
+      'kpi-watch-streams': ['watch', 'watch-delivery-card'],
+      'kpi-watch-watchers': ['watch', 'watch-delivery-card'],
+      'kpi-watch-delivered': ['watch', 'watch-delivery-card'],
+      'kpi-watch-errors': ['watch', 'watch-delivery-card'],
+      'kpi-rpc-methods': ['rpc', 'rpc-card'],
+      'kpi-rpc-rps': ['rpc', 'rpc-card'],
+      'kpi-rpc-error-rate': ['rpc', 'rpc-card'],
+      'kpi-rpc-p99': ['rpc', 'rpc-card'],
+      'kpi-infra-write': ['infrastructure', 'throughput-card'],
+      'kpi-infra-read': ['infrastructure', 'readpipeline-card'],
+      'kpi-infra-conns': ['infrastructure', 'grpcconn-card'],
+      'kpi-infra-pool': ['infrastructure', 'pool-card'],
+      'kpi-db-size': ['database', 'pg-sizes-card'],
+      'kpi-db-cache': ['database', 'pg-cache-card'],
+      'kpi-db-dead': ['database', 'pg-vacuum-card'],
+      'kpi-db-locks': ['database', 'pg-locks-card'],
+      'kpi-storage-active': ['storage', 'keyspace-card'],
+      'kpi-storage-compacted': ['storage', 'compaction-card'],
+      'kpi-storage-pending': ['storage', 'compaction-card'],
+      'kpi-storage-cache': ['storage', 'cache-card'],
     };
     var ids = Object.keys(targets);
     for (var i = 0; i < ids.length; i++) {
@@ -289,6 +309,8 @@
     setTimeout(function () {
       var card = document.getElementById(target[1]);
       if (!card) return;
+      var group = card.closest('details');
+      if (group) group.open = true;
       card.scrollIntoView({ behavior: 'smooth', block: 'center' });
       card.classList.remove('glow-highlight');
       void card.offsetWidth;
@@ -416,6 +438,9 @@
     setText('kpi-storage-active', fmtCompact(data.active_keys || 0));
     setText('kpi-storage-compacted', fmtCompact(data.compacted_revision || 0));
     setText('kpi-storage-pending', fmtCompact(data.compaction_pending_rows || 0));
+    pushHeroSpark('kpi-storage-active', data.active_keys || 0);
+    pushHeroSpark('kpi-storage-compacted', data.compacted_revision || 0);
+    pushHeroSpark('kpi-storage-pending', data.compaction_pending_rows || 0);
 
     // Sequencer fields
     setText('rev-visible', fmtNum(data.visible_revision));
@@ -643,6 +668,8 @@
     setDelta('watch-active-watchers', data.active_watchers, fmtCompact);
     setText('kpi-watch-streams', fmtCompact(data.active_streams || 0));
     setText('kpi-watch-watchers', fmtCompact(data.active_watchers || 0));
+    pushHeroSpark('kpi-watch-streams', data.active_streams || 0);
+    pushHeroSpark('kpi-watch-watchers', data.active_watchers || 0);
 
     // Streams badge
     var streamBadge = document.getElementById('watch-streams-badge');
@@ -653,7 +680,9 @@
     setText('watch-delivery-errors', fmtCompact(data.delivery_errors));
     setText('watch-replay-errors', fmtCompact(data.replay_errors));
     setText('watch-events-dropped', fmtCompact(data.events_dropped));
-    setText('kpi-watch-errors', fmtCompact((data.delivery_errors || 0) + (data.replay_errors || 0) + (data.events_dropped || 0)));
+    var watchErrors = (data.delivery_errors || 0) + (data.replay_errors || 0) + (data.events_dropped || 0);
+    setText('kpi-watch-errors', fmtCompact(watchErrors));
+    pushHeroSpark('kpi-watch-errors', watchErrors);
 
     // Compute events/sec delta for the chart
     var now = new Date();
@@ -671,6 +700,7 @@
     });
     if (watchDeliveryHistory.length > MAX_HISTORY_POINTS) watchDeliveryHistory.shift();
     setText('kpi-watch-delivered', eventsSec < 10 ? eventsSec.toFixed(1) : fmtCompact(Math.round(eventsSec)));
+    pushHeroSpark('kpi-watch-delivered', eventsSec);
 
     renderWatchDeliveryChart();
 
@@ -835,14 +865,18 @@
     var methods = data.methods;
     if (badge) badge.textContent = methods.length + (methods.length === 1 ? ' method' : ' methods');
     setText('kpi-rpc-methods', fmtCompact(methods.length));
+    pushHeroSpark('kpi-rpc-methods', methods.length);
     var rpcTotal = 0, rpcErrors = 0, worstP99 = 0;
     for (var ri = 0; ri < methods.length; ri++) {
       rpcTotal += methods[ri].count || 0;
       rpcErrors += methods[ri].errors || 0;
       worstP99 = Math.max(worstP99, methods[ri].p99_ms || 0);
     }
-    setText('kpi-rpc-error-rate', rpcTotal > 0 ? fmtPct((rpcErrors / rpcTotal) * 100) : '0.0%');
+    var rpcErrorRate = rpcTotal > 0 ? (rpcErrors / rpcTotal) * 100 : 0;
+    setText('kpi-rpc-error-rate', fmtPct(rpcErrorRate));
     setText('kpi-rpc-p99', fmtMs(worstP99));
+    pushHeroSpark('kpi-rpc-error-rate', rpcErrorRate);
+    pushHeroSpark('kpi-rpc-p99', worstP99);
     renderRPCTreemap(methods);
     var cols = [
       { label: 'Method', tip: 'gRPC method name (e.g., Range, Put, Txn, LeaseGrant).', cmp: function (a, b) { return shortMethod(a.method).localeCompare(shortMethod(b.method)); } },
@@ -951,6 +985,7 @@
       // Update stat cards
       setText('cmdq-writes-sec', writesSec < 0.1 ? '0' : writesSec.toFixed(1));
       setText('kpi-infra-write', writesSec < 10 ? writesSec.toFixed(1) : fmtCompact(Math.round(writesSec)));
+      pushHeroSpark('kpi-infra-write', writesSec);
       setDelta('cmdq-writes-sec', writesSec, function (v) { return v.toFixed(1) + '/s'; });
       setText('cmdq-avg-batch', avgBatch < 0.1 ? '—' : avgBatch.toFixed(1));
       setText('cmdq-avg-latency', deltaBatches > 0 ? fmtMs(avgLatencyMs) : '—');
@@ -1013,6 +1048,7 @@
       if (p && p.max_conns > 0) peakUtil = Math.max(peakUtil, (p.acquired_conns || 0) / p.max_conns);
     }
     setText('kpi-infra-pool', fmtPct(peakUtil * 100));
+    pushHeroSpark('kpi-infra-pool', peakUtil * 100);
     markCardUpdated('pool-card');
   }
 
@@ -1022,6 +1058,7 @@
     setDelta('grpcconn-active', data.active_conns, fmtCompact);
     setText('grpcconn-watch-streams', fmtNum(data.watch_streams));
     setText('kpi-infra-conns', fmtCompact(data.active_conns || 0));
+    pushHeroSpark('kpi-infra-conns', data.active_conns || 0);
 
     var intervalSec = POLL_INTERVAL / 1000;
     var acceptsSec = 0;
@@ -1078,6 +1115,7 @@
       var util = data.utilization != null ? (data.utilization * 100).toFixed(1) + '%' : '—';
       utilEl.textContent = util;
       setText('kpi-storage-cache', util);
+      if (data.utilization != null) pushHeroSpark('kpi-storage-cache', data.utilization * 100);
     }
 
     // Disk
@@ -1208,7 +1246,9 @@
     setText('rp-rm-avg-latency',  rmAvgLatencyMs > 0 ? fmtMs(rmAvgLatencyMs) : '—');
     setText('rp-rm-errors',       fmtCompact(data.rm_errors));
     setText('rp-rm-reconnects',   fmtCompact(data.rm_reconnects));
-    setText('kpi-infra-read', fmtCompact(Math.round(klbBatchesSec + rbBatchesSec + rmBatchesSec)));
+    var readBatchesSec = klbBatchesSec + rbBatchesSec + rmBatchesSec;
+    setText('kpi-infra-read', fmtCompact(Math.round(readBatchesSec)));
+    pushHeroSpark('kpi-infra-read', readBatchesSec);
 
     readPipelineHistory.push({
       time: now,
@@ -2555,6 +2595,7 @@
           setText('kpi-rpc-rps', rps < 10 ? rps.toFixed(1) : fmtCompact(Math.round(rps)));
           setDelta('hero-rps', rps, function (v) { return v.toFixed(1) + '/s'; });
           pushHeroSpark('hero-rps', rps);
+          pushHeroSpark('kpi-rpc-rps', rps);
         }
       }
       prevTotalRPCCount = totalCount;
@@ -2604,6 +2645,8 @@
   // ---------------------------------------------------------------------------
 
   var pgCacheChart = null;
+  var pgConnStateChart = null;
+  var pgStorageBreakdownChart = null;
   var pgCacheHistory = []; // [{ts:Date, ratio:Number}]
   var PG_CACHE_HISTORY_MAX = 750; // 1h at 5s polling (matches MAX_HISTORY_POINTS)
 
@@ -2616,6 +2659,27 @@
   function escapeHTML(s) {
     return String(s).replace(/[&<>"']/g, function (c) {
       return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+    });
+  }
+
+  function highlightSQL(escapedText) {
+    var keywords = 'SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|LEFT|RIGHT|INNER|OUTER|CROSS|ON|AND|OR|NOT|IN|AS|SET|VALUES|GROUP|ORDER|BY|LIMIT|OFFSET|HAVING|UNION|WITH|RETURNING|CREATE|ALTER|DROP|INDEX|TABLE|INTO|DISTINCT|BETWEEN|LIKE|ILIKE|IS|NULL|TRUE|FALSE|CASE|WHEN|THEN|ELSE|END|EXISTS|COALESCE|CAST|ASC|DESC';
+    var tokenRe = new RegExp('(/\\*[\\s\\S]*?\\*/|--[^\\n]*|&#39;[\\s\\S]*?&#39;|\\$\\d+\\b|\\b\\d+(?:\\.\\d+)?\\b|\\b(?:' + keywords + ')\\b)', 'gi');
+
+    return String(escapedText).replace(tokenRe, function (token) {
+      if (token.indexOf('--') === 0 || token.indexOf('/*') === 0) {
+        return '<span class="sql-comment">' + token + '</span>';
+      }
+      if (token.indexOf('&#39;') === 0) {
+        return '<span class="sql-str">' + token + '</span>';
+      }
+      if (token.indexOf('$') === 0) {
+        return '<span class="sql-param">' + token + '</span>';
+      }
+      if (/^\d/.test(token)) {
+        return '<span class="sql-num">' + token + '</span>';
+      }
+      return '<span class="sql-kw">' + token + '</span>';
     });
   }
 
@@ -2729,11 +2793,83 @@
     var ratio = o.cache_hit_ratio || 0;
     setText('pg-cache-ratio', fmtPct(ratio * 100));
     setText('kpi-db-cache', fmtPct(ratio * 100));
+    pushHeroSpark('kpi-db-cache', ratio * 100);
     pgCacheHistory.push({ ts: new Date(), ratio: ratio });
     if (pgCacheHistory.length > PG_CACHE_HISTORY_MAX) pgCacheHistory.shift();
     updateCacheChart();
     markCardUpdated('pg-overview-card');
     markCardUpdated('pg-cache-card');
+    updateConnectionStateChart(o);
+  }
+
+  function updateConnectionStateChart(o) {
+    var el = document.getElementById('pg-conn-state-chart');
+    if (!el || !window.echarts) return;
+    if (!pgConnStateChart) pgConnStateChart = initChart('pg-conn-state-chart');
+    if (!pgConnStateChart) return;
+
+    var waiting = o.waiting || 0;
+    var active = Math.max(0, (o.active_connections || 0) - waiting);
+    var idleInTxn = o.idle_in_txn || 0;
+    var idle = o.idle_connections || 0;
+    var total = active + idle + idleInTxn + waiting;
+
+    setText('pg-conn-state-badge', fmtNum(total) + ' conn');
+    pgConnStateChart.setOption(buildDonutOption(
+      [
+        { name: 'Active', value: active, itemStyle: { color: COLORS.primary } },
+        { name: 'Idle', value: idle, itemStyle: { color: COLORS.textMuted } },
+        { name: 'Idle in Txn', value: idleInTxn, itemStyle: { color: COLORS.warning } },
+        { name: 'Waiting', value: waiting, itemStyle: { color: COLORS.error } },
+      ],
+      fmtNum(total),
+      'connections',
+      function (value) { return fmtNum(value); }
+    ));
+    markCardUpdated('pg-conn-state-card');
+  }
+
+  function buildDonutOption(data, centerValue, centerLabel, valueFormatter) {
+    return {
+      tooltip: {
+        trigger: 'item',
+        backgroundColor: COLORS.surface,
+        borderColor: COLORS.border,
+        textStyle: { color: COLORS.text, fontSize: 12 },
+        formatter: function (params) {
+          var value = valueFormatter ? valueFormatter(params.value || 0) : fmtNum(params.value || 0);
+          return params.marker + escapeHTML(params.name) + '<br/>' + value + ' (' + params.percent + '%)';
+        },
+      },
+      legend: {
+        orient: 'vertical',
+        right: 4,
+        top: 'middle',
+        itemWidth: 10,
+        itemHeight: 8,
+        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
+      },
+      graphic: [{
+        type: 'group',
+        left: '25%',
+        top: 'center',
+        bounding: 'raw',
+        children: [
+          { type: 'text', style: { text: centerValue, fill: COLORS.text, font: '600 16px monospace', textAlign: 'center' }, x: 0, y: -10 },
+          { type: 'text', style: { text: centerLabel, fill: COLORS.textMuted, font: '11px sans-serif', textAlign: 'center' }, x: 0, y: 12 },
+        ],
+      }],
+      series: [{
+        type: 'pie',
+        radius: ['54%', '74%'],
+        center: ['25%', '50%'],
+        avoidLabelOverlap: true,
+        label: { show: false },
+        labelLine: { show: false },
+        itemStyle: { borderColor: COLORS.surface, borderWidth: 2 },
+        data: data,
+      }],
+    };
   }
 
   function updateCacheChart() {
@@ -2770,6 +2906,7 @@
     if (!l) return;
     setText('pg-locks-waiters', fmtNum(l.waiting_backends));
     setText('kpi-db-locks', fmtCompact(l.waiting_backends || 0));
+    pushHeroSpark('kpi-db-locks', l.waiting_backends || 0);
     setText('pg-locks-longest', l.longest_wait || '—');
     setText('pg-locks-active', fmtNum(l.active_locks));
     setText('pg-locks-waiting', fmtNum(l.waiting_backends) + ' waiting');
@@ -2781,9 +2918,11 @@
     if (!s) return;
     setText('pg-sizes-db', fmtBytes(s.database_size_bytes || 0));
     setText('kpi-db-size', fmtBytes(s.database_size_bytes || 0));
+    pushHeroSpark('kpi-db-size', s.database_size_bytes || 0);
     var tbody = document.querySelector('#pg-sizes-table tbody');
     if (!tbody) return;
     var tables = s.tables || [];
+    updateStorageBreakdownChart(tables);
     if (!tables.length) { tbody.innerHTML = '<tr><td colspan="3" class="muted">No table data.</td></tr>'; return; }
     var maxTotal = 0;
     for (var i = 0; i < tables.length; i++) { if ((tables[i].total_bytes || 0) > maxTotal) maxTotal = tables[i].total_bytes; }
@@ -2823,6 +2962,38 @@
     markCardUpdated('pg-sizes-card');
   }
 
+  function updateStorageBreakdownChart(tables) {
+    var el = document.getElementById('pg-storage-breakdown-chart');
+    if (!el || !window.echarts) return;
+    if (!pgStorageBreakdownChart) pgStorageBreakdownChart = initChart('pg-storage-breakdown-chart');
+    if (!pgStorageBreakdownChart) return;
+
+    var heap = 0;
+    var idx = 0;
+    var toast = 0;
+    var total = 0;
+    for (var i = 0; i < tables.length; i++) {
+      var t = tables[i];
+      total += t.total_bytes || 0;
+      heap += t.heap_bytes || 0;
+      idx += t.index_bytes || 0;
+      toast += t.toast_bytes || 0;
+    }
+    var other = Math.max(0, total - heap - idx - toast);
+
+    pgStorageBreakdownChart.setOption(buildDonutOption(
+      [
+        { name: 'Heap', value: heap, itemStyle: { color: '#3b82f6' } },
+        { name: 'Indexes', value: idx, itemStyle: { color: '#8b5cf6' } },
+        { name: 'Toast', value: toast, itemStyle: { color: '#f97316' } },
+        { name: 'Other', value: other, itemStyle: { color: '#6b7280' } },
+      ],
+      fmtBytes(total),
+      'table storage',
+      function (value) { return fmtBytes(value); }
+    ));
+  }
+
   function recordPGSizeHistory(sizes) {
     var s = unwrap(sizes);
     if (!s || !Array.isArray(s.tables)) return;
@@ -2846,6 +3017,7 @@
     var tablesForKPI = v.tables || [];
     for (var di = 0; di < tablesForKPI.length; di++) totalDead += tablesForKPI[di].dead_tuples || 0;
     setText('kpi-db-dead', fmtCompact(totalDead));
+    pushHeroSpark('kpi-db-dead', totalDead);
     var tbody = document.querySelector('#pg-vacuum-table tbody');
     if (!tbody) return;
     var tables = v.tables || [];
@@ -2946,7 +3118,7 @@
     ];
     makeSortable('pg-slowq-table', slowCols, queries, function (r) {
       return '<tr>' +
-        '<td class="query-cell"><code>' + escapeHTML(r.query_text || '') + '</code></td>' +
+        '<td class="query-cell"><code>' + highlightSQL(escapeHTML(r.query_text || '')) + '</code></td>' +
         '<td>' + fmtCompact(r.calls || 0) + '</td>' +
         '<td>' + fmtNum(Math.round(r.mean_exec_time_ms || 0)) + '</td>' +
         '<td>' + fmtCompact(r.total_exec_time_ms || 0) + '</td>' +
@@ -2965,7 +3137,7 @@
         tcTable.classList.remove('hidden');
         makeSortable('pg-topcalls-table', slowCols, topCalls, function (c) {
           return '<tr>' +
-            '<td class="query-cell"><code>' + escapeHTML(c.query_text || '') + '</code></td>' +
+            '<td class="query-cell"><code>' + highlightSQL(escapeHTML(c.query_text || '')) + '</code></td>' +
             '<td>' + fmtCompact(c.calls || 0) + '</td>' +
             '<td>' + fmtNum(Math.round(c.mean_exec_time_ms || 0)) + '</td>' +
             '<td>' + fmtCompact(c.total_exec_time_ms || 0) + '</td>' +
@@ -3016,7 +3188,7 @@
       ];
       makeSortable('pg-tempspill-table', spillCols, spillers, function (s) {
         return '<tr>' +
-          '<td class="query-cell"><code>' + escapeHTML(s.query_text || '') + '</code></td>' +
+          '<td class="query-cell"><code>' + highlightSQL(escapeHTML(s.query_text || '')) + '</code></td>' +
           '<td>' + fmtCompact(s.calls || 0) + '</td>' +
           '<td>' + fmtBytes(s.temp_bytes_written || 0) + '</td>' +
           '<td>' + fmtBytes(s.temp_bytes_per_call || 0) + '</td>' +
@@ -3281,6 +3453,8 @@
     if (processDiskChart) processDiskChart.resize();
     if (grpcConnChart) grpcConnChart.resize();
     if (pgCacheChart) pgCacheChart.resize();
+    if (pgConnStateChart) pgConnStateChart.resize();
+    if (pgStorageBreakdownChart) pgStorageBreakdownChart.resize();
     var ids = Object.keys(rpcCharts);
     for (var i = 0; i < ids.length; i++) {
       var pair = rpcCharts[ids[i]];

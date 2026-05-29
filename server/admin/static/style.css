@@ -549,6 +549,12 @@ html, body {
   line-height: 1.4;
 }
 
+.sql-kw { color: #ff79c6; }
+.sql-str { color: #f1fa8c; }
+.sql-num { color: #bd93f9; }
+.sql-comment { color: #6272a4; }
+.sql-param { color: #8be9fd; }
+
 .data-table td.heat-cell {
   border-radius: 4px;
   font-weight: 600;
@@ -1087,43 +1093,6 @@ html, body {
   opacity: 0.85;
 }
 
-.tab-kpis {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(120px, 1fr));
-  gap: 10px;
-  margin-bottom: 12px;
-}
-
-.tab-kpi {
-  background: linear-gradient(180deg, rgba(255,255,255,0.035), rgba(255,255,255,0.015));
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius);
-  padding: 8px 10px;
-  min-width: 0;
-}
-
-.tab-kpi-value {
-  font-family: var(--font-mono);
-  font-size: 16px;
-  font-weight: 700;
-  color: var(--text-primary);
-  line-height: 1.15;
-}
-
-.tab-kpi-label {
-  margin-top: 3px;
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--text-muted);
-}
-
-@media (max-width: 900px) {
-  .tab-kpis {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
 .card.glow-highlight {
   animation: glowHighlight 1s ease-out;
 }
@@ -1238,10 +1207,29 @@ td:last-child[data-tip]::after {
   flex: 0 0 auto;
 }
 
-.size-bars-legend {
+.pg-donut-chart {
+  height: 150px;
+  min-height: 150px;
+}
+
+.pg-size-summary {
   display: flex;
+  align-items: center;
   gap: 16px;
   margin-bottom: 8px;
+}
+
+.pg-size-donut-chart {
+  flex: 1 1 auto;
+  height: 130px;
+  min-height: 130px;
+}
+
+.size-bars-legend {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 16px;
   font-size: 11px;
   color: var(--text-secondary);
 }

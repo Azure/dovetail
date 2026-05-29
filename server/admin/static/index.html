@@ -73,11 +73,11 @@
 
   <!-- Watch -->
   <section class="section tab-panel hidden" id="tab-watch">
-    <div class="tab-kpis">
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-watch-streams">—</div><div class="tab-kpi-label">Streams</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-watch-watchers">—</div><div class="tab-kpi-label">Watchers</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-watch-delivered">—</div><div class="tab-kpi-label">Delivered/s</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-watch-errors">—</div><div class="tab-kpi-label">Errors</div></div>
+    <div class="hero-stats">
+      <div class="hero-stat"><div class="hero-value" id="kpi-watch-streams">—</div><div class="hero-label">Streams</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-watch-watchers">—</div><div class="hero-label">Watchers</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-watch-delivered">—</div><div class="hero-label">Delivered/s</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-watch-errors">—</div><div class="hero-label">Errors</div></div>
     </div>
     <div class="section-grid section-grid-1">
 
@@ -105,11 +105,11 @@
 
   <!-- RPC Performance -->
   <section class="section tab-panel hidden" id="tab-rpc">
-    <div class="tab-kpis">
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-rpc-methods">—</div><div class="tab-kpi-label">Methods</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-rpc-rps">—</div><div class="tab-kpi-label">Requests/sec</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-rpc-error-rate">—</div><div class="tab-kpi-label">Error Rate</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-rpc-p99">—</div><div class="tab-kpi-label">Worst p99</div></div>
+    <div class="hero-stats">
+      <div class="hero-stat"><div class="hero-value" id="kpi-rpc-methods">—</div><div class="hero-label">Methods</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-rpc-rps">—</div><div class="hero-label">Requests/sec</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-rpc-error-rate">—</div><div class="hero-label">Error Rate</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-rpc-p99">—</div><div class="hero-label">Worst p99</div></div>
     </div>
     <div class="section-grid section-grid-1">
 
@@ -153,11 +153,11 @@
 
   <!-- Infrastructure -->
   <section class="section tab-panel hidden" id="tab-infrastructure">
-    <div class="tab-kpis">
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-infra-write">—</div><div class="tab-kpi-label">Writes/sec</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-infra-read">—</div><div class="tab-kpi-label">Reads/sec</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-infra-conns">—</div><div class="tab-kpi-label">Active Conns</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-infra-pool">—</div><div class="tab-kpi-label">Peak Pool Util</div></div>
+    <div class="hero-stats">
+      <div class="hero-stat"><div class="hero-value" id="kpi-infra-write">—</div><div class="hero-label">Writes/sec</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-infra-read">—</div><div class="hero-label">Reads/sec</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-infra-conns">—</div><div class="hero-label">Active Conns</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-infra-pool">—</div><div class="hero-label">Peak Pool Util</div></div>
     </div>
     <div class="section-grid section-grid-1">
 
@@ -298,11 +298,11 @@
 
   <!-- Database (Postgres health) -->
   <section class="section tab-panel hidden" id="tab-database">
-    <div class="tab-kpis">
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-db-size">—</div><div class="tab-kpi-label">DB Size</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-db-cache">—</div><div class="tab-kpi-label">Cache Hit</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-db-dead">—</div><div class="tab-kpi-label">Dead Tuples</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-db-locks">—</div><div class="tab-kpi-label">Lock Waiters</div></div>
+    <div class="hero-stats">
+      <div class="hero-stat"><div class="hero-value" id="kpi-db-size">—</div><div class="hero-label">DB Size</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-db-cache">—</div><div class="hero-label">Cache Hit</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-db-dead">—</div><div class="hero-label">Dead Tuples</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-db-locks">—</div><div class="hero-label">Lock Waiters</div></div>
     </div>
 
     <!-- Thin server info strip (replaces full card) -->
@@ -328,10 +328,14 @@
             <span class="card-badge" id="pg-sizes-db">—</span>
           </div>
           <div class="card-subtitle">Database, table, and index footprint.</div>
-          <div class="size-bars-legend">
-            <span class="size-legend-item"><span class="size-legend-dot seg-heap"></span>Heap</span>
-            <span class="size-legend-item"><span class="size-legend-dot seg-index"></span>Indexes</span>
-            <span class="size-legend-item"><span class="size-legend-dot seg-toast"></span>Toast</span>
+          <div class="pg-size-summary">
+            <div class="chart-container pg-size-donut-chart" id="pg-storage-breakdown-chart"></div>
+            <div class="size-bars-legend">
+              <span class="size-legend-item"><span class="size-legend-dot seg-heap"></span>Heap</span>
+              <span class="size-legend-item"><span class="size-legend-dot seg-index"></span>Indexes</span>
+              <span class="size-legend-item"><span class="size-legend-dot seg-toast"></span>Toast</span>
+              <span class="size-legend-item"><span class="size-legend-dot seg-other"></span>Other</span>
+            </div>
           </div>
           <table class="data-table size-bar-table" id="pg-sizes-table">
             <thead><tr>
@@ -367,6 +371,16 @@
                 </tr>
               </tbody>
             </table>
+          </div>
+
+          <!-- Connection States -->
+          <div class="card" id="pg-conn-state-card">
+            <div class="card-header">
+              <span class="card-title">Connection States</span>
+              <span class="card-badge" id="pg-conn-state-badge">—</span>
+            </div>
+            <div class="card-subtitle">Active, idle, idle-in-transaction, and waiting backends.</div>
+            <div class="chart-container pg-donut-chart" id="pg-conn-state-chart"></div>
           </div>
 
           <!-- Cache Hit Ratio -->
@@ -608,11 +622,11 @@
 
   <!-- Storage -->
   <section class="section tab-panel hidden" id="tab-storage">
-    <div class="tab-kpis">
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-storage-active">—</div><div class="tab-kpi-label">Active Keys</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-storage-compacted">—</div><div class="tab-kpi-label">Compacted Rev</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-storage-pending">—</div><div class="tab-kpi-label">Pending Rows</div></div>
-      <div class="tab-kpi"><div class="tab-kpi-value" id="kpi-storage-cache">—</div><div class="tab-kpi-label">Cache Util</div></div>
+    <div class="hero-stats">
+      <div class="hero-stat"><div class="hero-value" id="kpi-storage-active">—</div><div class="hero-label">Active Keys</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-storage-compacted">—</div><div class="hero-label">Compacted Rev</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-storage-pending">—</div><div class="hero-label">Pending Rows</div></div>
+      <div class="hero-stat"><div class="hero-value" id="kpi-storage-cache">—</div><div class="hero-label">Cache Util</div></div>
     </div>
     <div class="section-grid section-grid-1">
 
