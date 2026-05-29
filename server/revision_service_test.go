@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	pb "github.com/Azure/dovetail/proto"
-
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+
+	pb "github.com/Azure/dovetail/proto"
 )
 
 func TestRevisionService_AllocateRevisions(t *testing.T) {
@@ -45,9 +45,33 @@ func TestRevisionService_AllocateRevisions(t *testing.T) {
 		seq := newTestRevisionSequencer()
 		svc := NewRevisionService(seq)
 
-		_, err := svc.AllocateRevisions(context.Background(), &pb.AllocateRevisionsRequest{Count: maxAllocCount + 1})
+		_, err := svc.AllocateRevisions(context.Background(), &pb.AllocateRevisionsRequest{Count: defaultMaxAllocCount + 1})
 		if err == nil {
-			t.Fatalf("expected error for count=%d", maxAllocCount+1)
+			t.Fatalf("expected error for count=%d", defaultMaxAllocCount+1)
+		}
+		if got, want := status.Code(err), codes.InvalidArgument; got != want {
+			t.Errorf("got code %v, want %v", got, want)
+		}
+	})
+
+	t.Run("raised max accepts write batch sized request", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.upperBound.Store(5000)
+		svc := NewRevisionService(seq)
+		svc.SetMaxAllocCount(2000)
+
+		resp, err := svc.AllocateRevisions(context.Background(), &pb.AllocateRevisionsRequest{Count: 2000})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, want := resp.End-resp.Start+1, int64(2000); got != want {
+			t.Errorf("allocated count = %d, want %d", got, want)
+		}
+
+		_, err = svc.AllocateRevisions(context.Background(), &pb.AllocateRevisionsRequest{Count: 2001})
+		if err == nil {
+			t.Fatal("expected error for count above raised max")
 		}
 		if got, want := status.Code(err), codes.InvalidArgument; got != want {
 			t.Errorf("got code %v, want %v", got, want)
