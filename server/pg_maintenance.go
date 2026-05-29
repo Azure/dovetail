@@ -29,10 +29,6 @@ const (
 	defaultRepackCooldown          = 1 * time.Hour
 	defaultRepackTimeBudget        = 10 * time.Minute
 	defaultMaintenanceLogRetention = 24 * time.Hour
-
-	// Bloat thresholds for auto-repack.
-	repackBloatMinBytes = 10 * (1 << 30) // 10 GB
-	repackBloatMinRatio = 0.50           // 50%
 )
 
 // PGMaintenanceConfig holds configuration for the PostgreSQL maintenance worker.
