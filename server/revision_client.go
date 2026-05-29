@@ -63,9 +63,7 @@ func (c *LocalRevisionClient) AllocateRevisions(ctx context.Context, count int) 
 
 // MarkComplete marks revisions as complete in the local sequencer.
 func (c *LocalRevisionClient) MarkComplete(ctx context.Context, revisions []int64) error {
-	for _, rev := range revisions {
-		c.sequencer.MarkComplete(rev)
-	}
+	c.sequencer.MarkCompleteBatch(revisions)
 	return nil
 }
 

@@ -400,6 +400,241 @@ func TestRevisionSequencer_MarkComplete(t *testing.T) {
 	})
 }
 
+func TestRevisionSequencer_MarkCompleteBatch(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty slice no-op", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.visibleRevision.Store(99)
+
+		seq.MarkCompleteBatch(nil)
+		seq.MarkCompleteBatch([]int64{})
+
+		if seq.GetVisibleRevision() != 99 {
+			t.Errorf("VisibleRevision = %d, want 99", seq.GetVisibleRevision())
+		}
+
+		seq.mu.Lock()
+		if len(seq.pendingHeap) != 0 {
+			t.Errorf("pendingHeap length = %d, want 0", len(seq.pendingHeap))
+		}
+		seq.mu.Unlock()
+	})
+
+	t.Run("single revision advances watermark", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.visibleRevision.Store(99)
+
+		seq.MarkCompleteBatch([]int64{100})
+
+		if seq.GetVisibleRevision() != 100 {
+			t.Errorf("VisibleRevision = %d, want 100", seq.GetVisibleRevision())
+		}
+	})
+
+	t.Run("contiguous batch advances through all revisions", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.visibleRevision.Store(99)
+
+		revisions := make([]int64, 0, 100)
+		for rev := int64(100); rev < 200; rev++ {
+			revisions = append(revisions, rev)
+		}
+
+		seq.MarkCompleteBatch(revisions)
+
+		if seq.GetVisibleRevision() != 199 {
+			t.Errorf("VisibleRevision = %d, want 199", seq.GetVisibleRevision())
+		}
+
+		seq.mu.Lock()
+		if len(seq.pendingHeap) != 0 {
+			t.Errorf("pendingHeap length = %d, want 0", len(seq.pendingHeap))
+		}
+		seq.mu.Unlock()
+	})
+
+	t.Run("out of order batch advances through all contiguous revisions", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.visibleRevision.Store(99)
+
+		seq.MarkCompleteBatch([]int64{105, 100, 102, 101, 103, 104})
+
+		if seq.GetVisibleRevision() != 105 {
+			t.Errorf("VisibleRevision = %d, want 105", seq.GetVisibleRevision())
+		}
+	})
+
+	t.Run("batch with gap keeps later revisions pending", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.visibleRevision.Store(99)
+
+		seq.MarkCompleteBatch([]int64{100, 101, 103, 104})
+
+		if seq.GetVisibleRevision() != 101 {
+			t.Errorf("VisibleRevision = %d, want 101", seq.GetVisibleRevision())
+		}
+
+		seq.mu.Lock()
+		defer seq.mu.Unlock()
+		if len(seq.pendingHeap) != 2 {
+			t.Fatalf("pendingHeap length = %d, want 2", len(seq.pendingHeap))
+		}
+		got := append([]int64(nil), seq.pendingHeap...)
+		sort.Slice(got, func(i, j int) bool { return got[i] < got[j] })
+		want := []int64{103, 104}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("pendingHeap = %v, want %v", got, want)
+			}
+		}
+	})
+
+	t.Run("skips already visible revisions", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.visibleRevision.Store(99)
+
+		seq.MarkCompleteBatch([]int64{50, 99, 100, 101})
+
+		if seq.GetVisibleRevision() != 101 {
+			t.Errorf("VisibleRevision = %d, want 101", seq.GetVisibleRevision())
+		}
+	})
+
+	t.Run("deduplicates repeated revisions", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.visibleRevision.Store(99)
+
+		seq.MarkCompleteBatch([]int64{100, 100, 101})
+
+		if seq.GetVisibleRevision() != 101 {
+			t.Errorf("VisibleRevision = %d, want 101", seq.GetVisibleRevision())
+		}
+
+		seq.mu.Lock()
+		if len(seq.pendingHeap) != 0 {
+			t.Errorf("pendingHeap length = %d, want 0", len(seq.pendingHeap))
+		}
+		seq.mu.Unlock()
+	})
+
+	t.Run("stale heap duplicates do not wedge watermark", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.visibleRevision.Store(99)
+
+		seq.MarkComplete(100)
+		seq.MarkComplete(100)
+		seq.MarkCompleteBatch([]int64{101, 102})
+
+		if seq.GetVisibleRevision() != 102 {
+			t.Errorf("VisibleRevision = %d, want 102", seq.GetVisibleRevision())
+		}
+
+		seq.mu.Lock()
+		if len(seq.pendingHeap) != 0 {
+			t.Errorf("pendingHeap length = %d, want 0", len(seq.pendingHeap))
+		}
+		seq.mu.Unlock()
+	})
+
+	t.Run("notifies subscribers once per batch", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.visibleRevision.Store(99)
+		ch := seq.Subscribe()
+		defer seq.Unsubscribe(ch)
+
+		seq.MarkCompleteBatch([]int64{100, 101, 102, 103})
+
+		select {
+		case got := <-ch:
+			if got != 103 {
+				t.Errorf("subscriber got %d, want 103", got)
+			}
+		case <-time.After(100 * time.Millisecond):
+			t.Fatal("subscriber did not receive notification")
+		}
+
+		select {
+		case got := <-ch:
+			t.Fatalf("subscriber got unexpected extra notification %d", got)
+		case <-time.After(20 * time.Millisecond):
+		}
+	})
+
+	t.Run("interleaves with single MarkComplete", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.visibleRevision.Store(99)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			seq.MarkCompleteBatch([]int64{100, 102, 103, 104})
+		}()
+		go func() {
+			defer wg.Done()
+			seq.MarkComplete(101)
+		}()
+		wg.Wait()
+
+		if seq.GetVisibleRevision() != 104 {
+			t.Errorf("VisibleRevision = %d, want 104", seq.GetVisibleRevision())
+		}
+	})
+}
+
+func TestRevisionSequencer_MarkCompleteBatch_WakesWaiters(t *testing.T) {
+	t.Parallel()
+	seq := newTestRevisionSequencer()
+	seq.visibleRevision.Store(99)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	const waiters = 50
+	var wg sync.WaitGroup
+	ready := make(chan struct{}, waiters)
+	errs := make(chan error, waiters)
+
+	for i := 0; i < waiters; i++ {
+		rev := int64(100 + i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ready <- struct{}{}
+			errs <- seq.WaitForRevision(ctx, rev)
+		}()
+	}
+
+	for i := 0; i < waiters; i++ {
+		<-ready
+	}
+
+	revisions := make([]int64, 0, waiters)
+	for rev := int64(100); rev < 100+waiters; rev++ {
+		revisions = append(revisions, rev)
+	}
+	seq.MarkCompleteBatch(revisions)
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("WaitForRevision() error = %v, want nil", err)
+		}
+	}
+}
+
 func TestRevisionSequencer_advanceWatermark(t *testing.T) {
 	t.Parallel()
 
@@ -1377,6 +1612,27 @@ func BenchmarkMarkComplete(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		seq.MarkComplete(endRevisions[i])
+	}
+}
+
+func BenchmarkMarkCompleteBatch(b *testing.B) {
+	for _, batchSize := range []int{1, 32, 500, 2000, 5000} {
+		b.Run(fmt.Sprintf("batch_%d", batchSize), func(b *testing.B) {
+			totalRevisions := b.N * batchSize
+			seq := setupTestSequencerWithUpperBound(1, int64(totalRevisions+1))
+			revisions := make([]int64, batchSize)
+
+			b.ResetTimer()
+			b.ReportAllocs()
+
+			for i := 0; i < b.N; i++ {
+				start := int64(i*batchSize + 1)
+				for j := 0; j < batchSize; j++ {
+					revisions[j] = start + int64(j)
+				}
+				seq.MarkCompleteBatch(revisions)
+			}
+		})
 	}
 }
 
