@@ -390,7 +390,7 @@ func runKeysDelete(flags dbFlags, prefix, start, end string, dryRun, force bool,
 	}
 
 	// Count affected keys
-	countQuery := "SELECT COUNT(*) FROM kv_latest WHERE " + whereClause
+	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM kv_latest WHERE %s`, whereClause) //nolint:perfsprint
 	var count int64
 	err = pool.QueryRow(ctx, countQuery, args...).Scan(&count)
 	if err != nil {
