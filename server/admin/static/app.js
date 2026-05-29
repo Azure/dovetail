@@ -3363,6 +3363,19 @@
     });
   }
 
+  function initSidebarToggle() {
+    var sidebar = document.querySelector('.sidebar');
+    var toggle = document.getElementById('sidebar-toggle');
+    if (!sidebar || !toggle) return;
+
+    toggle.addEventListener('click', function () {
+      var expanded = sidebar.classList.toggle('expanded');
+      toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      toggle.setAttribute('aria-label', expanded ? 'Collapse navigation' : 'Expand navigation');
+      resizeAllCharts();
+    });
+  }
+
   // tabIdFromHash extracts the tab id from location.hash (e.g. "#watch" -> "watch").
   function tabIdFromHash() {
     var hash = window.location.hash;
@@ -3761,6 +3774,7 @@
 
   // Initialise tabs before first fetch so the correct panel is visible
   initTabs();
+  initSidebarToggle();
   initKeyboardNav();
   initializeSkeletons();
   wireHeroClickThrough();
