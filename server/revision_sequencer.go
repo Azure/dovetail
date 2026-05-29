@@ -410,6 +410,36 @@ func (s *RevisionSequencer) MarkComplete(rev int64) {
 	s.advanceWatermarkLocked()
 }
 
+// MarkCompleteBatch marks multiple revisions as complete while holding the
+// watermark mutex once. This keeps batch commits from taking the hot sequencer
+// lock and notifying waiters once per revision.
+func (s *RevisionSequencer) MarkCompleteBatch(revisions []int64) {
+	if len(revisions) == 0 {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	visible := s.visibleRevision.Load()
+	appended := 0
+
+	for _, rev := range revisions {
+		if rev <= 0 || rev <= visible {
+			continue
+		}
+		s.pendingHeap = append(s.pendingHeap, rev)
+		appended++
+	}
+
+	if appended == 0 {
+		return
+	}
+
+	heap.Init(&s.pendingHeap)
+	s.advanceWatermarkLocked()
+}
+
 // advanceWatermarkLocked advances the watermark while heap minimum is the next expected revision.
 // Caller must hold s.mu.
 // After advancing, notifies local subscribers and broadcasts to followers via pg_notify if leader.
@@ -417,8 +447,19 @@ func (s *RevisionSequencer) advanceWatermarkLocked() {
 	startVisible := s.visibleRevision.Load()
 	currentVisible := startVisible
 
-	// Advance while heap minimum is the next expected revision
-	for len(s.pendingHeap) > 0 && s.pendingHeap[0] == currentVisible+1 {
+	// Advance while heap minimum is the next expected revision. Stale entries can
+	// happen when a revision is marked complete more than once before it becomes
+	// visible; discard them so duplicates cannot wedge the watermark.
+	for len(s.pendingHeap) > 0 {
+		minRevision := s.pendingHeap[0]
+		if minRevision <= currentVisible {
+			heap.Pop(&s.pendingHeap)
+			continue
+		}
+		if minRevision != currentVisible+1 {
+			break
+		}
+
 		heap.Pop(&s.pendingHeap)
 		currentVisible++
 		s.visibleRevision.Store(currentVisible)

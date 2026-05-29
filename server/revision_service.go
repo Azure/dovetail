@@ -132,9 +132,7 @@ func (s *RevisionService) AllocateRevisions(ctx context.Context, req *pb.Allocat
 // MarkComplete implements the gRPC MarkComplete method.
 // It marks the given revisions as complete in the local sequencer.
 func (s *RevisionService) MarkComplete(ctx context.Context, req *pb.MarkCompleteRequest) (*pb.MarkCompleteResponse, error) {
-	for _, rev := range req.Revisions {
-		s.sequencer.MarkComplete(rev)
-	}
+	s.sequencer.MarkCompleteBatch(req.Revisions)
 
 	return &pb.MarkCompleteResponse{
 		Watermark: s.sequencer.GetVisibleRevision(),
