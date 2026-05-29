@@ -43,6 +43,11 @@ html, body {
 .main-content {
   flex: 1;
   min-width: 0;
+  margin-left: 200px;
+  transition: margin-left 0.18s ease;
+}
+
+.sidebar:not(.expanded) + .main-content {
   margin-left: 56px;
 }
 
@@ -227,10 +232,26 @@ html, body {
 .nav-icon {
   width: 20px;
   flex: 0 0 20px;
-  text-align: center;
-  font-size: 18px;
-  font-weight: 600;
-  line-height: 1;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.nav-icon svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.nav-icon svg rect,
+.nav-icon svg circle,
+.nav-icon svg ellipse {
+  fill: none;
 }
 
 .nav-label {
