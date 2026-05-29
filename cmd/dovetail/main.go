@@ -113,9 +113,11 @@ var (
 	leaderLeaseTimeout      string
 	grpcAddress             string
 	// Admin UI configuration
-	adminEnabled        bool
-	adminMetricsDir     string
-	adminMetricsMaxDisk int64
+	adminEnabled         bool
+	adminMetricsDir      string
+	adminMetricsMaxDisk  int64
+	pgHealthEnabled      bool
+	pgHostMetricsEnabled bool
 	// Worker tuning (promoted from env-only)
 	writeExecutors   int
 	readWorkers      int
@@ -147,7 +149,7 @@ var (
 	watchFlushInterval           string
 	maxWatchBatchSize            int
 	maxReplayConcurrency         int
-	maxLivePollConcurrency       int
+	watchPoolMaxConns            int
 	watchIndexScanLimit          int
 	// Watch registry tuning (C4)
 	registryHeartbeatInterval string
@@ -296,6 +298,8 @@ var envVarBindings = []envVarBinding{
 	{flag: "admin-ui", envVar: "DOVETAIL_ADMIN_UI"},
 	{flag: "admin-metrics-dir", envVar: "DOVETAIL_ADMIN_METRICS_DIR"},
 	{flag: "admin-metrics-max-disk", envVar: "DOVETAIL_ADMIN_METRICS_MAX_DISK"},
+	{flag: "pg-health-enabled", envVar: "DOVETAIL_PG_HEALTH_ENABLED"},
+	{flag: "pg-host-metrics-enabled", envVar: "DOVETAIL_PG_HOST_METRICS_ENABLED"},
 
 	// Worker tuning
 	{flag: "write-executors", envVar: "DOVETAIL_WRITE_EXECUTORS"},
@@ -331,7 +335,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "watch-flush-interval", envVar: "DOVETAIL_WATCH_FLUSH_INTERVAL"},
 	{flag: "max-watch-batch-size", envVar: "DOVETAIL_MAX_WATCH_BATCH_SIZE"},
 	{flag: "max-replay-concurrency", envVar: "DOVETAIL_MAX_REPLAY_CONCURRENCY"},
-	{flag: "max-live-poll-concurrency", envVar: "DOVETAIL_MAX_LIVE_POLL_CONCURRENCY"},
+	{flag: "watch-pool-max-conns", envVar: "DOVETAIL_WATCH_POOL_MAX_CONNS"},
 	{flag: "watch-index-scan-limit", envVar: "DOVETAIL_WATCH_INDEX_SCAN_LIMIT"},
 
 	// Watch registry tuning (C4)
@@ -629,6 +633,8 @@ func main() {
 	rootCmd.Flags().BoolVar(&adminEnabled, "admin-ui", true, "Enable the embedded admin dashboard on the pprof port")
 	rootCmd.Flags().StringVar(&adminMetricsDir, "admin-metrics-dir", "/tmp/dovetail-admin-metrics", "Directory for admin metrics storage")
 	rootCmd.Flags().Int64Var(&adminMetricsMaxDisk, "admin-metrics-max-disk", 64*1024*1024, "Maximum disk usage for admin metrics store in bytes (default: 64MB)")
+	rootCmd.Flags().BoolVar(&pgHealthEnabled, "pg-health-enabled", true, "Enable the PostgreSQL health collector that powers the admin Database tab")
+	rootCmd.Flags().BoolVar(&pgHostMetricsEnabled, "pg-host-metrics-enabled", true, "Enable host-level metrics (CPU, memory, disk, network) via the Postgres system_stats extension; ignored when --pg-health-enabled=false")
 
 	// Worker tuning flags (promoted from env-only variables)
 	rootCmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "Number of parallel write executors (default: 4)")
@@ -664,7 +670,7 @@ func main() {
 	rootCmd.Flags().StringVar(&watchFlushInterval, "watch-flush-interval", "250ms", "How often watch responses flush accumulated events (default: 250ms)")
 	rootCmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "Maximum events per watch response message (default: 1000)")
 	rootCmd.Flags().IntVar(&maxReplayConcurrency, "max-replay-concurrency", 0, "Max concurrent replay goroutines holding read-pool connections (0 = auto-size from read pool)")
-	rootCmd.Flags().IntVar(&maxLivePollConcurrency, "max-live-poll-concurrency", 0, "Max concurrent live-poll connections in dedicated pool (0 = auto-size from read pool)")
+	rootCmd.Flags().IntVar(&watchPoolMaxConns, "watch-pool-max-conns", 0, "Max connections in dedicated watch pool (0 = auto-size from read pool)")
 	rootCmd.Flags().IntVar(&watchIndexScanLimit, "watch-index-scan-limit", 0, "Max entries per watch index scan and historical replay page (0 = default 5000)")
 
 	// Watch registry tuning flags (C4)
@@ -681,7 +687,7 @@ func main() {
 	rootCmd.Flags().StringVar(&stuckWatermarkTimeout, "stuck-watermark-timeout", "5s", "How long the watermark must be stuck before recovery (default: 5s)")
 
 	// Compaction tuning flags (C6)
-	rootCmd.Flags().StringVar(&compactionInterval, "compaction-interval", "3s", "How often the background compaction worker runs (default: 3s)")
+	rootCmd.Flags().StringVar(&compactionInterval, "compaction-interval", "1s", "How often the background compaction worker runs (default: 1s)")
 	rootCmd.Flags().Int64Var(&compactionGap, "compaction-gap", 100000, "Revisions behind current at which compacted revision is auto-advanced (default: 100000)")
 	// Postgres notification mode
 	rootCmd.Flags().StringVar(&notifyMode, "notify-mode", "auto", "How cross-instance wake-up signals are propagated: 'auto' (probe at startup), 'notify' (force LISTEN/NOTIFY), or 'poll' (force polling for backends like CockroachDB/YugabyteDB).")
@@ -759,7 +765,7 @@ func main() {
 	rootCmd.Flags().IntVar(&snapshotChunkSize, "snapshot-chunk-size", 65536, "Size of each chunk when streaming snapshots in bytes (default: 64 KB)")
 
 	// PostgreSQL maintenance flags (C20)
-	rootCmd.Flags().BoolVar(&pgMaintenanceEnabled, "pg-maintenance-enabled", false, "Enable automatic PostgreSQL maintenance (VACUUM, ANALYZE, REINDEX)")
+	rootCmd.Flags().BoolVar(&pgMaintenanceEnabled, "pg-maintenance-enabled", true, "Enable automatic PostgreSQL maintenance (VACUUM, ANALYZE, REINDEX, pg_repack)")
 	rootCmd.Flags().StringVar(&pgMaintenanceInterval, "pg-maintenance-interval", "5m", "How often to evaluate maintenance actions")
 	rootCmd.Flags().StringVar(&pgVacuumCooldown, "pg-vacuum-cooldown", "30m", "Minimum time between VACUUM on the same table")
 	rootCmd.Flags().StringVar(&pgAnalyzeCooldown, "pg-analyze-cooldown", "1h", "Minimum time between ANALYZE on the same table")
@@ -774,7 +780,7 @@ func main() {
 
 	// Compaction tuning flags (C15)
 	rootCmd.Flags().Int64Var(&revisionBlockSize, "revision-block-size", 10000, "Number of revisions allocated per sequence block (default: 10000, minimum: 100)")
-	rootCmd.Flags().IntVar(&compactionBatchSize, "compaction-batch-size", 1000, "Rows deleted per batch during background compaction (default: 1000, minimum: 100)")
+	rootCmd.Flags().IntVar(&compactionBatchSize, "compaction-batch-size", 10000, "Rows deleted per batch during background compaction (default: 10000, minimum: 100)")
 
 	if err := rootCmd.Execute(); err != nil {
 		logger.Error("command execution failed", "error", err)
@@ -1023,11 +1029,11 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// counts and semaphore limits from readPoolMaxConns, then validates
 		// that sufficient headroom remains for dynamic consumers.
 		poolBudget, budgetErr := postgresbackend.ComputePoolBudget(int(readPoolMaxConns), postgresbackend.PoolBudgetOverrides{
-			RangeMuxWorkers:     rangeMuxWorkers,
-			KeyLookupWorkers:    keyLookupWorkers,
-			EventFetchWorkers:   eventFetchWorkers,
-			LivePollConcurrency: maxLivePollConcurrency,
-			ReplayConcurrency:   maxReplayConcurrency,
+			RangeMuxWorkers:   rangeMuxWorkers,
+			KeyLookupWorkers:  keyLookupWorkers,
+			EventFetchWorkers: eventFetchWorkers,
+			WatchConcurrency:  watchPoolMaxConns,
+			ReplayConcurrency: maxReplayConcurrency,
 		})
 		if budgetErr != nil {
 			return fmt.Errorf("read pool budget validation failed: %w", budgetErr)
@@ -1038,17 +1044,17 @@ func runServer(cmd *cobra.Command, args []string) error {
 		rangeMuxWorkers = poolBudget.RangeMuxWorkers
 		keyLookupWorkers = poolBudget.KeyLookupWorkers
 		eventFetchWorkers = poolBudget.EventFetchWorkers
-		maxLivePollConcurrency = poolBudget.LivePollConcurrency
+		watchPoolMaxConns = poolBudget.WatchConcurrency
 		maxReplayConcurrency = poolBudget.ReplayConcurrency
 
 		logger.Info("Read pool budget",
 			"pool_size", poolBudget.PoolSize,
 			"read_pool_effective", poolBudget.ReadPoolEffectiveSize(),
-			"live_poll_pool", poolBudget.LivePollPoolSize,
+			"watch_pool", poolBudget.WatchPoolSize,
 			"range_mux", poolBudget.RangeMuxWorkers,
 			"klb", poolBudget.KeyLookupWorkers,
 			"efb", poolBudget.EventFetchWorkers,
-			"live_poll", poolBudget.LivePollConcurrency,
+			"watch", poolBudget.WatchConcurrency,
 			"replay", poolBudget.ReplayConcurrency,
 			"headroom", poolBudget.Headroom,
 		)
@@ -1058,8 +1064,8 @@ func runServer(cmd *cobra.Command, args []string) error {
 			WriteMinConns:           writePoolMinConns,
 			ReadMaxConns:            int32(poolBudget.ReadPoolEffectiveSize()),
 			ReadMinConns:            readPoolMinConns,
-			LivePollMaxConns:        int32(poolBudget.LivePollPoolSize),
-			LivePollMinConns:        int32(poolBudget.LivePollPoolSize / 2),
+			WatchPoolMaxConns:       int32(poolBudget.WatchPoolSize),
+			WatchPoolMinConns:       int32(poolBudget.WatchPoolSize / 2),
 			LeasePoolMaxConns:       leasePoolMaxConns,
 			LeasePoolMinConns:       leasePoolMinConns,
 			SyncCommit:              syncCommit,
@@ -1096,8 +1102,8 @@ func runServer(cmd *cobra.Command, args []string) error {
 			"writePoolMinConns", poolCfg.WriteMinConns,
 			"readPoolMaxConns", poolCfg.ReadMaxConns,
 			"readPoolMinConns", poolCfg.ReadMinConns,
-			"livePollPoolMaxConns", poolCfg.LivePollMaxConns,
-			"livePollPoolMinConns", poolCfg.LivePollMinConns,
+			"watchPoolMaxConns", poolCfg.WatchPoolMaxConns,
+			"watchPoolMinConns", poolCfg.WatchPoolMinConns,
 			"leasePoolMaxConns", poolCfg.LeasePoolMaxConns,
 			"leasePoolMinConns", poolCfg.LeasePoolMinConns)
 
@@ -1129,9 +1135,11 @@ func runServer(cmd *cobra.Command, args []string) error {
 		MaxDeleteRange:  maxDeleteRange,
 		MaxRestoreBytes: maxRestoreBytes,
 		// Admin UI configuration
-		AdminEnabled:        adminEnabled,
-		AdminMetricsDir:     adminMetricsDir,
-		AdminMetricsMaxDisk: adminMetricsMaxDisk,
+		AdminEnabled:         adminEnabled,
+		AdminMetricsDir:      adminMetricsDir,
+		AdminMetricsMaxDisk:  adminMetricsMaxDisk,
+		PGHealthEnabled:      pgHealthEnabled,
+		PGHostMetricsEnabled: pgHostMetricsEnabled,
 		// Worker tuning
 		WriteExecutors:   writeExecutors,
 		ReadWorkers:      readWorkers,
@@ -1160,7 +1168,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		WatcherHistoricalTimeout:     watcherHistTimeoutDuration,
 		WatcherReplayDeliveryTimeout: replayDeliveryTimeoutDuration,
 		MaxReplayConcurrency:         maxReplayConcurrency,
-		MaxLivePollConcurrency:       maxLivePollConcurrency,
+		WatchPoolMaxConns:            watchPoolMaxConns,
 		WatchIndexScanLimit:          watchIndexScanLimit,
 		WatchFlushInterval:           watchFlushDuration,
 		// Watch registry tuning (C4)

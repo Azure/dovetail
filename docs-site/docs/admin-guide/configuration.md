@@ -151,7 +151,7 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | `--watcher-historical-timeout` | `DOVETAIL_WATCHER_HISTORICAL_TIMEOUT` | `5s` | Timeout for historical event snapshot acquisition. |
 | `--watcher-replay-delivery-timeout` | `DOVETAIL_WATCHER_REPLAY_DELIVERY_TIMEOUT` | `30s` | Per-event delivery timeout during historical replay. |
 | `--max-replay-concurrency` | `DOVETAIL_MAX_REPLAY_CONCURRENCY` | `0` | Max concurrent replay goroutines holding read-pool connections (0 = auto-size from read pool). |
-| `--max-live-poll-concurrency` | `DOVETAIL_MAX_LIVE_POLL_CONCURRENCY` | `0` | Max concurrent live-poll connections in dedicated pool (0 = auto-size from read pool). |
+| `--watch-pool-max-conns` | `DOVETAIL_WATCH_POOL_MAX_CONNS` | `0` | Max connections in dedicated watch pool (0 = auto-size from read pool). |
 | `--watch-flush-interval` | `DOVETAIL_WATCH_FLUSH_INTERVAL` | `250ms` | How often watch responses flush accumulated events. |
 | `--max-watch-batch-size` | `DOVETAIL_MAX_WATCH_BATCH_SIZE` | `1000` | Maximum events per watch response message. |
 | `--watch-index-scan-limit` | `DOVETAIL_WATCH_INDEX_SCAN_LIMIT` | `0` | Max entries per watch index scan and historical replay page (0 = default 5000). |

@@ -14,7 +14,6 @@ import (
 
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/backend/postgres"
-	"github.com/Azure/dovetail/pkg/adminstore"
 	"github.com/Azure/dovetail/pkg/bitcache"
 	"github.com/Azure/dovetail/pkg/logger"
 
@@ -68,7 +67,7 @@ type Storer interface {
 	Begin(ctx context.Context) (*Transaction, error)
 	BeginLease(ctx context.Context) (*Transaction, error)
 	Snapshot(ctx context.Context) (*Snapshot, error)
-	LivePollSnapshot(ctx context.Context) (*Snapshot, error)
+	WatchSnapshot(ctx context.Context) (*Snapshot, error)
 	GetBackendSnapshot(ctx context.Context) (backend.Snapshot, error)
 
 	// Compaction
@@ -190,6 +189,10 @@ type Store struct {
 	// fully cleaned up by compactEventRows. Memory-only; re-scans from zero on restart.
 	lastCleanedRevision int64
 
+	// Compaction progress counters (atomic, memory-only). Reset each cycle.
+	compactionPhase        int64 // 0=idle, 1=tombstones, 2=watch_index, 3=events
+	compactionDeletedTotal int64 // cumulative rows deleted across all phases since startup
+
 	// Configurable revision sequencer parameters (set from Server.opts before Open)
 	sequenceBumpSize        int64         // Sequence bump increment (0 = use package default)
 	sequenceBumpThreshold   int64         // How close to upperBound before bumping (0 = use package default)
@@ -207,7 +210,6 @@ type Store struct {
 	// PostgreSQL maintenance worker (leader-only, optional)
 	pgMaintenance       *PGMaintenanceWorker
 	pgMaintenanceConfig PGMaintenanceConfig
-	adminStore          *adminstore.Store // set by Server after Open
 }
 
 // NewStore creates a new Store with a provided index implementation.
@@ -639,14 +641,14 @@ func (s *Store) StatelessSnapshot(ctx context.Context) (backend.StatelessSnapsho
 	return statelessBackend.GetStatelessSnapshot(ctx)
 }
 
-// LivePollSnapshot returns a snapshot from the dedicated live-poll pool.
-// This eliminates contention between live-poll consumers and other read operations.
-// Falls back to a regular snapshot if the backend doesn't support live-poll pools.
-func (s *Store) LivePollSnapshot(ctx context.Context) (*Snapshot, error) {
-	if lpBackend, ok := s.backend.(backend.LivePollSnapshotBackend); ok {
-		snapshot, err := lpBackend.GetLivePollSnapshot(ctx)
+// WatchSnapshot returns a snapshot from the dedicated watch pool.
+// This eliminates contention between watch consumers and other read operations.
+// Falls back to a regular snapshot if the backend doesn't support watch pools.
+func (s *Store) WatchSnapshot(ctx context.Context) (*Snapshot, error) {
+	if watchBackend, ok := s.backend.(backend.WatchSnapshotBackend); ok {
+		snapshot, err := watchBackend.GetWatchSnapshot(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("failed to get live-poll snapshot: %w", err)
+			return nil, fmt.Errorf("failed to get watch snapshot: %w", err)
 		}
 		return NewSnapshot(snapshot, s), nil
 	}
@@ -1005,7 +1007,11 @@ func (s *Store) startCompactionWorker() {
 
 	// Start PG maintenance worker if configured (leader-only)
 	if s.pgMaintenanceConfig.Enabled && s.pool != nil {
-		s.pgMaintenance = NewPGMaintenanceWorker(s.pool, s.pgMaintenanceConfig, s.adminStore)
+		var pgBackend *postgres.Backend
+		if be, ok := s.backend.(*postgres.Backend); ok {
+			pgBackend = be
+		}
+		s.pgMaintenance = NewPGMaintenanceWorker(s.pool, pgBackend, s.pgMaintenanceConfig)
 		s.pgMaintenance.Start(s.compactionCtx)
 	}
 

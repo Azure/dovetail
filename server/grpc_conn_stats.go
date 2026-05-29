@@ -16,6 +16,12 @@ type grpcConnStats struct {
 	activeConns  atomic.Int64
 	totalAccepts atomic.Int64
 	totalCloses  atomic.Int64
+
+	// tlsRegistry, when non-nil, supplies captured *tls.ConnectionState for
+	// each accepted connection. The state is injected into the per-connection
+	// context so unary/stream interceptors can authenticate the peer even
+	// though TLS is terminated outside of gRPC's TransportCredentials path.
+	tlsRegistry *tlsConnRegistry
 }
 
 // connCtxKey is the context key for connection tagging.
@@ -29,9 +35,15 @@ func (s *grpcConnStats) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context
 // HandleRPC is a no-op; we only care about connection lifecycle.
 func (s *grpcConnStats) HandleRPC(_ context.Context, _ stats.RPCStats) {}
 
-// TagConn tags the context when a new gRPC connection is accepted.
-func (s *grpcConnStats) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
-	return context.WithValue(ctx, connCtxKey{}, true)
+// TagConn tags the context when a new gRPC connection is accepted. When a TLS
+// registry is configured it also surfaces the captured *tls.ConnectionState
+// for this connection so interceptors can authenticate the peer.
+func (s *grpcConnStats) TagConn(ctx context.Context, info *stats.ConnTagInfo) context.Context {
+	ctx = context.WithValue(ctx, connCtxKey{}, true)
+	if s.tlsRegistry != nil && info != nil && info.RemoteAddr != nil {
+		ctx = s.tlsRegistry.contextWithTLSState(ctx, info.RemoteAddr.String())
+	}
+	return ctx
 }
 
 // HandleConn increments/decrements the active connection gauge.

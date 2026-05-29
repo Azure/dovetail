@@ -94,9 +94,11 @@ type Options struct {
 	MaxRestoreBytes int64 // Maximum total upload size of a Restore RPC in bytes (0 = unlimited)
 
 	// Admin UI configuration
-	AdminEnabled        bool   // Enable the embedded admin dashboard (default true)
-	AdminMetricsDir     string // Directory for admin metrics PebbleDB store
-	AdminMetricsMaxDisk int64  // Max disk usage for admin metrics store in bytes (0 = default 64 MB)
+	AdminEnabled         bool   // Enable the embedded admin dashboard (default true)
+	AdminMetricsDir      string // Directory for admin metrics PebbleDB store
+	AdminMetricsMaxDisk  int64  // Max disk usage for admin metrics store in bytes (0 = default 64 MB)
+	PGHealthEnabled      bool   // Enable the PostgreSQL health collector (default true when AdminEnabled)
+	PGHostMetricsEnabled bool   // Enable Layer-2 system_stats host metrics (default true when PGHealthEnabled)
 
 	// Worker tuning
 	WriteExecutors   int           // Number of parallel write executors (default 4)
@@ -130,7 +132,7 @@ type Options struct {
 	WatchFlushInterval           time.Duration // How often watch responses flush accumulated events (default 250ms)
 	WatcherReplayDeliveryTimeout time.Duration // Per-event delivery timeout during historical replay (default 30s)
 	MaxReplayConcurrency         int           // Max concurrent replay goroutines holding read-pool connections (default 10)
-	MaxLivePollConcurrency       int           // Max concurrent live-poll connections in dedicated pool (0 = auto-size from read pool)
+	WatchPoolMaxConns            int           // Max connections in dedicated watch pool (0 = auto-size from read pool)
 	WatchIndexScanLimit          int           // Max entries per watch index scan / historical replay page (default 5000)
 
 	// Watch registry tuning (C4)
@@ -264,6 +266,10 @@ type Server struct {
 	// adminCollector gathers metrics and writes them to adminStore.
 	// Nil when the admin UI is disabled.
 	adminCollector *AdminCollector
+
+	// pgHealthCollector gathers PostgreSQL cluster-health snapshots.
+	// Nil when the admin UI is disabled or the backend is not postgres.
+	pgHealthCollector *PGHealthCollector
 
 	// grpcConnStats tracks active gRPC connections via stats.Handler.
 	grpcConnStats *grpcConnStats
@@ -607,8 +613,21 @@ func (s *Server) Open(ctx context.Context) error {
 	s.mux = mux
 	logger.InfoContext(ctx, "Server opened", "section", "listener", "duration", time.Since(listenerStart))
 
-	// Initialize gRPC connection stats handler for observability
+	// Initialize gRPC connection stats handler for observability.
 	s.grpcConnStats = &grpcConnStats{}
+
+	// When TLS is enabled we terminate TLS on `lis` (before cmux) so cmux can
+	// match HTTP/2 vs HTTP/1 on decrypted bytes. That layering means gRPC has
+	// no TransportCredentials and peer.AuthInfo is always nil, so the peer-
+	// cert interceptor cannot use credentials.TLSInfo. We instead wrap the
+	// gRPC listener so each accepted connection's *tls.ConnectionState is
+	// captured into a registry keyed by RemoteAddr, and the stats handler
+	// injects it into per-connection contexts where interceptors can read it.
+	if tlsConfig != nil {
+		registry := newTLSConnRegistry()
+		grpcL = newTLSTrackingListener(grpcL, registry)
+		s.grpcConnStats.tlsRegistry = registry
+	}
 
 	grpcStart := time.Now()
 	grpc.EnableTracing = false
@@ -696,11 +715,42 @@ func (s *Server) Open(ctx context.Context) error {
 			logger.WarnContext(ctx, "Failed to open admin metrics store, admin UI metrics disabled", "error", err)
 		} else {
 			s.adminStore = store
+			// Seed RPC counters from the most recent persisted snapshot so
+			// per-method Count / ErrorCount / ErrorsByCode survive a dovetail
+			// restart. Without this, the chart's delta(count) math produces
+			// a large negative spike at the restart boundary. Must run before
+			// AdminCollector.Start so the first collected snapshot already
+			// reflects the seeded values.
+			if data, rerr := store.ReadLatest("rpc"); rerr != nil {
+				logger.WarnContext(ctx, "Failed to read stored RPC snapshot for seeding", "error", rerr)
+			} else if len(data) == 0 {
+				logger.InfoContext(ctx, "No prior RPC snapshot found in adminstore; recorder starts empty")
+			} else {
+				var wrapper struct {
+					Methods []MethodSnapshot `json:"methods"`
+				}
+				if uerr := json.Unmarshal(data, &wrapper); uerr != nil {
+					logger.WarnContext(ctx, "Failed to parse stored RPC snapshot", "error", uerr)
+				} else if len(wrapper.Methods) == 0 {
+					logger.InfoContext(ctx, "Stored RPC snapshot has no methods; recorder starts empty")
+				} else {
+					s.metricsRecorder.Seed(wrapper.Methods)
+					logger.InfoContext(ctx, "Restored RPC metrics from adminstore",
+						"methods", len(wrapper.Methods))
+				}
+			}
 			s.adminCollector = NewAdminCollector(store, s, s.metricsRecorder)
 			s.adminCollector.Start(ctx)
-			// Wire admin store to store for PG maintenance metrics
-			if concreteStore, ok := s.store.(*Store); ok {
-				concreteStore.adminStore = store
+			// Start PG health collector when the backend is postgres and the
+			// operator has not explicitly disabled it.
+			if s.opts.PGHealthEnabled {
+				if concreteStore, ok := s.store.(*Store); ok {
+					if pgBackend, ok := concreteStore.backend.(*postgres.Backend); ok {
+						s.pgHealthCollector = NewPGHealthCollector(store, pgBackend)
+						s.pgHealthCollector.SetHostMetricsEnabled(s.opts.PGHostMetricsEnabled)
+						s.pgHealthCollector.Start(ctx)
+					}
+				}
 			}
 			logger.InfoContext(ctx, "Server opened", "section", "admin_metrics", "duration", time.Since(adminStart))
 		}
@@ -995,6 +1045,9 @@ func (s *Server) Close() error {
 	// Stop admin collector and close admin store after all goroutines are done
 	if s.adminCollector != nil {
 		s.adminCollector.Stop()
+	}
+	if s.pgHealthCollector != nil {
+		s.pgHealthCollector.Stop()
 	}
 	if s.adminStore != nil {
 		if err := s.adminStore.Close(); err != nil {

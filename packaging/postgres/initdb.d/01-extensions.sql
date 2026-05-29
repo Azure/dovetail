@@ -1,0 +1,14 @@
+-- Enable extensions used by the Dovetail Database admin tab.
+--
+-- pg_stat_statements is bundled with the standard postgres image and only
+-- needs to be loaded via shared_preload_libraries (set in
+-- docker-compose.dovetail.yml) and registered with CREATE EXTENSION.
+--
+-- system_stats is NOT bundled. To enable host-level metrics (CPU, memory,
+-- disk, network) on the Database tab you must build and install the
+-- extension from https://github.com/EnterpriseDB/system_stats, then add a
+-- line below:
+--
+--     CREATE EXTENSION IF NOT EXISTS system_stats;
+--
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;

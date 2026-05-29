@@ -346,6 +346,7 @@ write_files:
     content: |
       DOVETAIL_POSTGRES_DSN=${pg_dsn}
       DOVETAIL_CACHE_DIR=/var/lib/dovetail/cache
+      DOVETAIL_ADMIN_METRICS_DIR=/var/lib/dovetail/metrics
 EOF
 }
 
@@ -630,8 +631,10 @@ done
 log "Copying .deb package to VM..."
 scp -o StrictHostKeyChecking=no "$DEB_FILE" "azureuser@${VM_PUBLIC_IP}:/tmp/dovetail.deb"
 
-log "Waiting for cloud-init to finish..."
-ssh -o StrictHostKeyChecking=no "azureuser@${VM_PUBLIC_IP}" "sudo cloud-init status --wait" >/dev/null 2>&1
+log "Waiting for cloud-init to finish (timeout: 10m)..."
+if ! timeout 600 ssh -o StrictHostKeyChecking=no "azureuser@${VM_PUBLIC_IP}" "sudo cloud-init status --wait" >/dev/null 2>&1; then
+    warn "cloud-init did not finish within 10 minutes, proceeding anyway..."
+fi
 
 log "Installing dovetail .deb package..."
 ssh -o StrictHostKeyChecking=no "azureuser@${VM_PUBLIC_IP}" \

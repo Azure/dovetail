@@ -253,3 +253,61 @@ func TestHandleHistory_DurationCap(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, entries) // No data, but request succeeded
 }
+
+func TestHandlePGHealth_NilStore(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandler(nil)
+	req := httptest.NewRequest(http.MethodGet, "/admin/api/pg/health", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+
+	var result map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+	assert.Empty(t, result)
+}
+
+func TestHandlePGHealth_WithData(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	store, err := adminstore.Open(dir, 0)
+	require.NoError(t, err)
+	defer store.Close()
+
+	require.NoError(t, store.WriteSnapshot("pg_overview", []byte(`{"ts":"2025-01-01T00:00:00Z","snapshot":{"cache_hit_ratio":0.99}}`)))
+	require.NoError(t, store.WriteSnapshot("pg_sizes", []byte(`{"ts":"2025-01-01T00:00:00Z","snapshot":{"database_size_bytes":1024}}`)))
+	require.NoError(t, store.WriteSnapshot("pg_io", []byte(`{"ts":"2025-01-01T00:00:00Z","snapshot":{"database_hit":1}}`)))
+	require.NoError(t, store.WriteSnapshot("pg_host", []byte(`{"ts":"2025-01-01T00:00:00Z","snapshot":{"available":true}}`)))
+	// Should NOT appear in composite — not a pg_ category.
+	require.NoError(t, store.WriteSnapshot("rpc", []byte(`{"unrelated":true}`)))
+
+	h := NewHandler(store)
+	req := httptest.NewRequest(http.MethodGet, "/admin/api/pg/health", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+
+	var result map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+	assert.Contains(t, result, "pg_overview")
+	assert.Contains(t, result, "pg_sizes")
+	assert.Contains(t, result, "pg_io")
+	assert.Contains(t, result, "pg_host")
+	assert.NotContains(t, result, "rpc")
+}
+
+func TestHandlePGHealth_MethodNotAllowed(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandler(nil)
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/pg/health", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
+}

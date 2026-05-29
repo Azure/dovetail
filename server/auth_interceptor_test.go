@@ -61,6 +61,22 @@ func TestRequireVerifiedPeerCert(t *testing.T) {
 			}),
 			wantErr: codes.OK,
 		},
+		{
+			name: "ctx TLS state with verified chain",
+			ctx: context.WithValue(context.Background(), tlsStateKey{}, &tls.ConnectionState{
+				VerifiedChains: [][]*x509.Certificate{
+					{&x509.Certificate{}},
+				},
+			}),
+			wantErr: codes.OK,
+		},
+		{
+			name: "ctx TLS state without verified chains",
+			ctx: context.WithValue(context.Background(), tlsStateKey{}, &tls.ConnectionState{
+				VerifiedChains: nil,
+			}),
+			wantErr: codes.Unauthenticated,
+		},
 	}
 
 	for _, tc := range tests {

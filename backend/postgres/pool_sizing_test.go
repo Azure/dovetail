@@ -92,15 +92,15 @@ func TestComputePoolBudget_DefaultSizing(t *testing.T) {
 			assert.Equal(t, tt.wantRMux, budget.RangeMuxWorkers, "RangeMuxWorkers")
 			assert.Equal(t, tt.wantKLB, budget.KeyLookupWorkers, "KeyLookupWorkers")
 			assert.Equal(t, tt.wantEFB, budget.EventFetchWorkers, "EventFetchWorkers")
-			assert.Equal(t, tt.wantLP, budget.LivePollConcurrency, "LivePollConcurrency")
+			assert.Equal(t, tt.wantLP, budget.WatchConcurrency, "WatchConcurrency")
 			assert.Equal(t, tt.wantRC, budget.ReplayConcurrency, "ReplayConcurrency")
 			assert.GreaterOrEqual(t, budget.Headroom, tt.wantMin, "Headroom")
 			assert.Equal(t, tt.poolSize, budget.PoolSize, "PoolSize")
-			assert.Equal(t, tt.wantLP, budget.LivePollPoolSize, "LivePollPoolSize")
+			assert.Equal(t, tt.wantLP, budget.WatchPoolSize, "WatchPoolSize")
 
 			// Verify budget adds up
 			total := budget.RangeMuxWorkers + budget.KeyLookupWorkers + budget.EventFetchWorkers +
-				budget.LivePollPoolSize + budget.ReplayConcurrency + budget.Headroom
+				budget.WatchPoolSize + budget.ReplayConcurrency + budget.Headroom
 			assert.Equal(t, tt.poolSize, total, "budget must sum to pool size")
 
 			// Verify effective read pool size
@@ -110,7 +110,7 @@ func TestComputePoolBudget_DefaultSizing(t *testing.T) {
 			assert.Greater(t, budget.RangeMuxWorkers, 0, "RangeMuxWorkers > 0")
 			assert.Greater(t, budget.KeyLookupWorkers, 0, "KeyLookupWorkers > 0")
 			assert.Greater(t, budget.EventFetchWorkers, 0, "EventFetchWorkers > 0")
-			assert.Greater(t, budget.LivePollConcurrency, 0, "LivePollConcurrency > 0")
+			assert.Greater(t, budget.WatchConcurrency, 0, "WatchConcurrency > 0")
 			assert.Greater(t, budget.ReplayConcurrency, 0, "ReplayConcurrency > 0")
 			assert.Greater(t, budget.Headroom, 0, "Headroom > 0")
 		})
@@ -162,9 +162,9 @@ func TestComputePoolBudget_Overrides(t *testing.T) {
 			wantRC:    7,
 		},
 		{
-			name:      "override live poll only",
+			name:      "override watch pool only",
 			poolSize:  100,
-			overrides: PoolBudgetOverrides{LivePollConcurrency: 20},
+			overrides: PoolBudgetOverrides{WatchConcurrency: 20},
 			wantRMux:  4,
 			wantKLB:   32, // effective=80, 80*0.40=32
 			wantEFB:   8,
@@ -185,11 +185,11 @@ func TestComputePoolBudget_Overrides(t *testing.T) {
 			name:     "all overrides that fit",
 			poolSize: 100,
 			overrides: PoolBudgetOverrides{
-				RangeMuxWorkers:     6,
-				KeyLookupWorkers:    30,
-				EventFetchWorkers:   10,
-				LivePollConcurrency: 15,
-				ReplayConcurrency:   15,
+				RangeMuxWorkers:   6,
+				KeyLookupWorkers:  30,
+				EventFetchWorkers: 10,
+				WatchConcurrency:  15,
+				ReplayConcurrency: 15,
 			},
 			wantRMux: 6,
 			wantKLB:  30,
@@ -201,10 +201,10 @@ func TestComputePoolBudget_Overrides(t *testing.T) {
 			name:     "overrides exceed pool",
 			poolSize: 64,
 			overrides: PoolBudgetOverrides{
-				KeyLookupWorkers:    32,
-				EventFetchWorkers:   8,
-				LivePollConcurrency: 10,
-				ReplayConcurrency:   10,
+				KeyLookupWorkers:  32,
+				EventFetchWorkers: 8,
+				WatchConcurrency:  10,
+				ReplayConcurrency: 10,
 			},
 			// 4+32+8+10+10=64, headroom=0 < 8
 			wantErr: true,
@@ -234,14 +234,14 @@ func TestComputePoolBudget_Overrides(t *testing.T) {
 			assert.Equal(t, tt.wantRMux, budget.RangeMuxWorkers, "RangeMuxWorkers")
 			assert.Equal(t, tt.wantKLB, budget.KeyLookupWorkers, "KeyLookupWorkers")
 			assert.Equal(t, tt.wantEFB, budget.EventFetchWorkers, "EventFetchWorkers")
-			assert.Equal(t, tt.wantLP, budget.LivePollConcurrency, "LivePollConcurrency")
+			assert.Equal(t, tt.wantLP, budget.WatchConcurrency, "WatchConcurrency")
 			assert.Equal(t, tt.wantRC, budget.ReplayConcurrency, "ReplayConcurrency")
-			assert.Equal(t, tt.wantLP, budget.LivePollPoolSize, "LivePollPoolSize")
+			assert.Equal(t, tt.wantLP, budget.WatchPoolSize, "WatchPoolSize")
 			assert.GreaterOrEqual(t, budget.Headroom, MinReadPoolHeadroom, "Headroom >= MinReadPoolHeadroom")
 
 			// Verify budget adds up
 			total := budget.RangeMuxWorkers + budget.KeyLookupWorkers + budget.EventFetchWorkers +
-				budget.LivePollPoolSize + budget.ReplayConcurrency + budget.Headroom
+				budget.WatchPoolSize + budget.ReplayConcurrency + budget.Headroom
 			assert.Equal(t, tt.poolSize, total, "budget must sum to pool size")
 		})
 	}
@@ -272,7 +272,7 @@ func TestComputePoolBudget_MinimumViablePool(t *testing.T) {
 
 		// Verify budget adds up
 		total := budget.RangeMuxWorkers + budget.KeyLookupWorkers + budget.EventFetchWorkers +
-			budget.LivePollConcurrency + budget.ReplayConcurrency + budget.Headroom
+			budget.WatchConcurrency + budget.ReplayConcurrency + budget.Headroom
 		assert.Equal(t, minViable, total, "budget must sum to pool size")
 	})
 
@@ -297,7 +297,7 @@ func TestComputePoolBudget_ErrorMessage(t *testing.T) {
 	assert.Contains(t, msg, "range_mux=")
 	assert.Contains(t, msg, "klb=")
 	assert.Contains(t, msg, "efb=")
-	assert.Contains(t, msg, "live_poll_pool=")
+	assert.Contains(t, msg, "watch_pool=")
 	assert.Contains(t, msg, "replay=")
 }
 
@@ -308,7 +308,7 @@ func TestComputePoolBudget_AllocatedMethod(t *testing.T) {
 	require.NoError(t, err)
 
 	expected := budget.RangeMuxWorkers + budget.KeyLookupWorkers + budget.EventFetchWorkers +
-		budget.LivePollPoolSize + budget.ReplayConcurrency
+		budget.WatchPoolSize + budget.ReplayConcurrency
 	assert.Equal(t, expected, budget.allocated())
 	assert.Equal(t, budget.PoolSize-expected, budget.Headroom)
 }

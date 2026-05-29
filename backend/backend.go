@@ -169,7 +169,7 @@ const DefaultWatchIndexScanLimit = 5000
 // for goroutines getting stuck in rows.Close() during historical replay.
 // Pass 0 for unlimited.
 //
-// See also DefaultWatchIndexScanLimit (5000) which bounds live-poll queries.
+// See also DefaultWatchIndexScanLimit (5000) which bounds watch queries.
 const DefaultEventScanLimit = 500
 
 // WatchIndexEntry represents a single entry in the watch index table.
@@ -808,17 +808,17 @@ type EventBatchBackend interface {
 	BatchGetEventsByIDsDirect(ctx context.Context, eventIDs []int64) (map[int64]*Event, error)
 }
 
-// LivePollSnapshotBackend is implemented by backends that provide a dedicated
-// connection pool for live-poll snapshot queries. This eliminates contention
-// between live-poll consumers and other read operations (replay, range, KLB).
+// WatchSnapshotBackend is implemented by backends that provide a dedicated
+// connection pool for watch snapshot queries. This eliminates contention
+// between watch consumers and other read operations (replay, range, KLB).
 // The pool's MaxConns acts as a natural concurrency limiter, replacing
 // semaphore-based approaches.
-type LivePollSnapshotBackend interface {
+type WatchSnapshotBackend interface {
 	Backend
 
-	// GetLivePollSnapshot creates a read-only snapshot from the dedicated live-poll pool.
-	// Falls back to GetSnapshot if no live-poll pool is configured.
-	GetLivePollSnapshot(ctx context.Context) (Snapshot, error)
+	// GetWatchSnapshot creates a read-only snapshot from the dedicated watch pool.
+	// Falls back to GetSnapshot if no watch pool is configured.
+	GetWatchSnapshot(ctx context.Context) (Snapshot, error)
 }
 
 // LeasePoolBackend is implemented by backends that provide a dedicated

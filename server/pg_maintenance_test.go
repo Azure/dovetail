@@ -117,7 +117,7 @@ func TestDefaultPGMaintenanceConfig(t *testing.T) {
 	t.Parallel()
 
 	cfg := DefaultPGMaintenanceConfig()
-	require.False(t, cfg.Enabled)
+	require.True(t, cfg.Enabled)
 	assert.Equal(t, 5*time.Minute, cfg.Interval)
 	assert.Equal(t, 30*time.Minute, cfg.VacuumCooldown)
 	assert.Equal(t, time.Hour, cfg.AnalyzeCooldown)

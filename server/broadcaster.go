@@ -67,7 +67,7 @@ const (
 	// concurrently run pollEvents. Even with targeted notifications, a burst
 	// of writes to a heavily-watched prefix (e.g., /registry/pods/) can wake
 	// many watchers simultaneously. This semaphore prevents them from
-	// stampeding the live-poll connection pool.
+	// stampeding the watch connection pool.
 	defaultMaxPollConcurrency = 16
 
 	// historicalEventsPageTimeout is the per-page context timeout for the SQL query
@@ -1293,9 +1293,9 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 		return false, nil // nothing new
 	}
 
-	// Acquire snapshot from live-poll pool.
+	// Acquire snapshot from watch pool.
 	snapCtx, cancel := context.WithTimeout(ctx, pollEventsSnapshotTimeout)
-	snap, err := b.store.LivePollSnapshot(snapCtx)
+	snap, err := b.store.WatchSnapshot(snapCtx)
 	cancel()
 	if err != nil {
 		return false, err

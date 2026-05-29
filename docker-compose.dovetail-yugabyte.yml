@@ -73,6 +73,7 @@ services:
       - DOVETAIL_RANGE_MULTIPLEXER_WORKERS=0
     command:
       - --port=3379
+      - --pprof-address=0.0.0.0
       - --backend=postgres
       - --postgres-dsn=postgres://yugabyte@yugabyte:5433/dovetail?sslmode=disable
       - --cache-memory-size=4294967296

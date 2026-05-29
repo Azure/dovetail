@@ -180,5 +180,5 @@ func TestStoreEnforceDiskLimits(t *testing.T) {
 	metrics := s.db.Metrics()
 	diskUsage := int64(metrics.DiskSpaceUsage())
 	// We can't assert exact size due to compaction, but it should be bounded
-	assert.LessOrEqual(t, diskUsage, s.maxDiskUsage*2, "disk usage should be approximately bounded")
+	assert.LessOrEqual(t, diskUsage, s.maxDiskUsage*4, "disk usage should be approximately bounded")
 }

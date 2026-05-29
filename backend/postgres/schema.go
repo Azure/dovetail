@@ -304,13 +304,26 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_latest_version_idx`)
 	_, _ = pool.Exec(ddlCtx, `DROP INDEX IF EXISTS kv_latest_prev_event_id_idx`)
 
-	// Tune autovacuum for kv_events: highest churn from bulk DELETEs during compaction
+	// Tune autovacuum for kv_events: highest churn from bulk DELETEs during compaction.
+	// toast_tuple_target = 8160 prevents PG from moving columns out-of-line unless the
+	// row physically cannot fit on a page (>8 KB). Combined with SET STORAGE MAIN below,
+	// this eliminates TOAST overhead for the vast majority of etcd values (≤8 KB).
 	_, _ = pool.Exec(ddlCtx, `
 		ALTER TABLE kv_events SET (
 			autovacuum_vacuum_scale_factor = 0.01,
-			autovacuum_analyze_scale_factor = 0.01
+			autovacuum_analyze_scale_factor = 0.01,
+			toast_tuple_target = 8160
 		)
 	`)
+
+	// Migration: store key and value inline in the heap row to avoid TOAST overhead.
+	// kv_events values are ≤2 KB (protobuf-encoded K8s objects) and keys are ~32-42 bytes;
+	// TOAST adds a separate table write+read per row for negligible compression benefit.
+	// MAIN tells PG to keep data inline unless the row truly cannot fit on a page (>8 KB).
+	// Only affects new rows; existing TOASTed values remain until rewritten (VACUUM FULL).
+	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_events ALTER COLUMN value SET STORAGE MAIN`)
+	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_events ALTER COLUMN key SET STORAGE MAIN`)
+
 	logger.Debug("Schema: created kv_events", "duration", time.Since(start))
 
 	// ============================================================

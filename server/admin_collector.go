@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -51,11 +52,15 @@ type AdminCollector struct {
 	// proc is a gopsutil handle for RSS/CPU/disk stats; nil = graceful no-op.
 	proc *process.Process
 
+	// prevNumGC tracks the last-seen NumGC to extract new GC timestamps.
+	prevNumGC uint32
+
 	// storageMu guards the storage fields below, which are written by
-	// collectKeySpace (30s ticker) and read by collectRevisionStats (5s ticker).
-	storageMu         sync.RWMutex
-	storageActiveKeys int64
-	storageDataSize   int64
+	storageMu             sync.RWMutex
+	storageActiveKeys     int64
+	storageDataSize       int64
+	storageTotalRevisions int64
+	compactionPendingRows int64
 
 	wg   sync.WaitGroup
 	done chan struct{}
@@ -135,9 +140,18 @@ func (c *AdminCollector) collectRPCMetrics() {
 		return
 	}
 
+	methods := c.recorder.Snapshot()
+	// Skip writes when the recorder has no methods registered yet. Otherwise we
+	// would overwrite a meaningful pre-restart snapshot in the same time bucket
+	// with an empty one, breaking Seed on the next restart (which reads the most
+	// recent entry and skips when methods is empty).
+	if len(methods) == 0 {
+		return
+	}
+
 	snap := RPCSnapshot{
 		Timestamp:        time.Now(),
-		Methods:          c.recorder.Snapshot(),
+		Methods:          methods,
 		HistogramBuckets: HistogramBucketsMs(),
 	}
 
@@ -199,7 +213,7 @@ type PoolSnapshot struct {
 	Timestamp time.Time      `json:"ts"`
 	Write     PoolStatEntry  `json:"write"`
 	Read      PoolStatEntry  `json:"read"`
-	LivePoll  *PoolStatEntry `json:"live_poll,omitempty"`
+	Watch     *PoolStatEntry `json:"watch,omitempty"`
 	Lease     *PoolStatEntry `json:"lease,omitempty"`
 }
 
@@ -208,6 +222,8 @@ type PoolStatEntry struct {
 	TotalConns      int32         `json:"total_conns"`
 	AcquiredConns   int32         `json:"acquired_conns"`
 	IdleConns       int32         `json:"idle_conns"`
+	MaxConns        int32         `json:"max_conns"`
+	MinConns        int32         `json:"min_conns"`
 	AcquireCount    int64         `json:"acquire_count"`
 	AcquireDuration time.Duration `json:"acquire_duration_ns"`
 }
@@ -217,6 +233,7 @@ func poolStatToEntry(s *pgxpool.Stat) PoolStatEntry {
 		TotalConns:      s.TotalConns(),
 		AcquiredConns:   s.AcquiredConns(),
 		IdleConns:       s.IdleConns(),
+		MaxConns:        s.MaxConns(),
 		AcquireCount:    s.AcquireCount(),
 		AcquireDuration: s.AcquireDuration(),
 	}
@@ -234,20 +251,25 @@ func (c *AdminCollector) collectPoolStats() {
 	}
 
 	writeStats, readStats := pgBackend.PoolStats()
+	writeMin, readMin, watchMin, leaseMin := pgBackend.PoolMinConns()
 
 	snap := PoolSnapshot{
 		Timestamp: time.Now(),
 		Write:     poolStatToEntry(writeStats),
 		Read:      poolStatToEntry(readStats),
 	}
+	snap.Write.MinConns = writeMin
+	snap.Read.MinConns = readMin
 
-	if lpStats := pgBackend.LivePollPoolStats(); lpStats != nil {
-		entry := poolStatToEntry(lpStats)
-		snap.LivePoll = &entry
+	if watchStats := pgBackend.WatchPoolStats(); watchStats != nil {
+		entry := poolStatToEntry(watchStats)
+		entry.MinConns = watchMin
+		snap.Watch = &entry
 	}
 
 	if leaseStats := pgBackend.LeasePoolStats(); leaseStats != nil {
 		entry := poolStatToEntry(leaseStats)
+		entry.MinConns = leaseMin
 		snap.Lease = &entry
 	}
 
@@ -407,6 +429,8 @@ type CacheSnapshot struct {
 	FlushedEntries  int64   `json:"flushed_entries"`
 	FlushErrors     int64   `json:"flush_errors"`
 	PendingFlushes  int64   `json:"pending_flushes"`
+	// AdminStore disk usage
+	AdminStoreDiskSize int64 `json:"adminstore_disk_size"`
 }
 
 func (c *AdminCollector) collectCacheStats() {
@@ -444,6 +468,8 @@ func (c *AdminCollector) collectCacheStats() {
 		snap.FlushErrors = ms.FlushErrors
 		snap.PendingFlushes = ms.PendingFlushes
 	}
+
+	snap.AdminStoreDiskSize = c.store.DiskUsage()
 
 	data, err := json.Marshal(snap)
 	if err != nil {
@@ -550,8 +576,16 @@ type RevisionSnapshot struct {
 	InFlightEstimate   int64 `json:"in_flight_estimate"`
 	WatermarkGap       int64 `json:"watermark_gap"`
 	// Storage fields (populated by collectKeySpace on 30s ticker)
-	ActiveKeys int64 `json:"active_keys"`
-	DataSize   int64 `json:"data_size"`
+	ActiveKeys     int64 `json:"active_keys"`
+	TotalRevisions int64 `json:"total_revisions"`
+	DataSize       int64 `json:"data_size"`
+	// Compaction fields
+	LastCleanedRevision   int64 `json:"last_cleaned_revision"`
+	WatcherCapRevision    int64 `json:"watcher_cap_revision"`
+	CompactionPending     int64 `json:"compaction_pending"`
+	CompactionPendingRows int64 `json:"compaction_pending_rows"`
+	CompactionPhase       int64 `json:"compaction_phase"`
+	CompactionDeleted     int64 `json:"compaction_deleted"`
 }
 
 func (c *AdminCollector) collectRevisionStats(_ context.Context) {
@@ -575,8 +609,27 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 	// Carry forward storage fields written by collectKeySpace (30s ticker).
 	c.storageMu.RLock()
 	snap.ActiveKeys = c.storageActiveKeys
+	snap.TotalRevisions = c.storageTotalRevisions
 	snap.DataSize = c.storageDataSize
+	snap.CompactionPendingRows = c.compactionPendingRows
 	c.storageMu.RUnlock()
+
+	// Populate compaction fields from concrete Store.
+	if concreteStore, ok := c.server.store.(*Store); ok {
+		lastCleaned := atomic.LoadInt64(&concreteStore.lastCleanedRevision)
+		snap.LastCleanedRevision = lastCleaned
+		snap.CompactionPending = snap.CompactedRevision - lastCleaned
+		if snap.CompactionPending < 0 {
+			snap.CompactionPending = 0
+		}
+		snap.CompactionPhase = atomic.LoadInt64(&concreteStore.compactionPhase)
+		snap.CompactionDeleted = atomic.LoadInt64(&concreteStore.compactionDeletedTotal)
+		if concreteStore.minActiveRevisionFn != nil {
+			if minRev := concreteStore.minActiveRevisionFn(); minRev > 0 {
+				snap.WatcherCapRevision = minRev
+			}
+		}
+	}
 
 	data, err := json.Marshal(snap)
 	if err != nil {
@@ -617,21 +670,22 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 	pool := pgBackend.GetReadPool()
 
 	// Query kv_latest for key prefix distribution.
-	// Uses encode(key, 'escape') instead of convert_from(key, 'UTF8') to safely
-	// handle keys that may contain non-UTF8 binary data (e.g. lease keys with
-	// binary-encoded lease IDs). The escape encoding produces a text
-	// representation that preserves ASCII characters while escaping non-ASCII
-	// bytes, allowing LIKE and split_part to work on all keys without error.
+	// Uses a bytea prefix check to avoid calling encode() on every row —
+	// only rows matching /registry/ are decoded via encode()+split_part().
+	// The CTE ensures the expensive text conversion runs only on matching keys.
 	rows, err := pool.Query(ctx, `
-		SELECT
-			CASE
-				WHEN encode(key, 'escape') LIKE '/registry/%'
-				THEN split_part(encode(key, 'escape'), '/', 3)
-				ELSE '(other)'
-			END AS resource_type,
-			count(*) AS cnt
-		FROM kv_latest
-		WHERE event_type = 0
+		WITH classified AS (
+			SELECT
+				CASE
+					WHEN position(decode('2f72656769737472792f', 'hex') in key) = 1
+					THEN split_part(encode(key, 'escape'), '/', 3)
+					ELSE '(other)'
+				END AS resource_type
+			FROM kv_latest
+			WHERE event_type = 0
+		)
+		SELECT resource_type, count(*) AS cnt
+		FROM classified
 		GROUP BY resource_type
 		ORDER BY cnt DESC
 	`)
@@ -678,10 +732,23 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 		logger.Debug("admin collector: failed to query database size", "error", err)
 	}
 
+	// Query rows pending compaction deletion.
+	var pendingRows int64
+	compactedRev := c.server.store.CompactedRevision()
+	if compactedRev > 0 {
+		_ = pool.QueryRow(ctx, `/* dovetail:pg_health */ SELECT count(*) FROM kv_events WHERE revision < $1`, compactedRev).Scan(&pendingRows)
+	}
+
+	// Query total kv_events rows.
+	var totalRevisions int64
+	_ = pool.QueryRow(ctx, `/* dovetail:pg_health */ SELECT count(*) FROM kv_events`).Scan(&totalRevisions)
+
 	// Persist storage fields so collectRevisionStats can embed them.
 	c.storageMu.Lock()
 	c.storageActiveKeys = activeKeys
 	c.storageDataSize = dataSize
+	c.storageTotalRevisions = totalRevisions
+	c.compactionPendingRows = pendingRows
 	c.storageMu.Unlock()
 
 	snap := KeySpaceSnapshot{

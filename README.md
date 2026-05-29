@@ -61,6 +61,71 @@ docker compose down
 
 Dovetail can replace etcd as the backing datastore for Kubernetes and K3s clusters. See the [Kubernetes Integration Guide](https://azure.github.io/dovetail/admin-guide/kubernetes) for setup instructions.
 
+## Admin Dashboard
+
+Dovetail ships with an embedded admin dashboard served on the pprof port and
+enabled by default (`--admin-ui=true`, `DOVETAIL_ADMIN_UI`). The dashboard
+exposes RPC, watch, cache, keyspace, and Postgres health metrics.
+
+### Database tab (Postgres health)
+
+The Database tab is powered by the PG health collector and shows:
+
+- Server version and detected flavor (vanilla, Citus, Cockroach, Yugabyte)
+- Sizes & growth, vacuum & bloat, connections & activity
+- Buffer cache hit ratio (with the standard 99% target)
+- Top 10 slow queries from `pg_stat_statements`
+- Database I/O: cumulative blocks hit/read, temp bytes, WAL bytes/sync time,
+  and on PG16+ a per-backend-type breakdown from `pg_stat_io`
+- Host Resources and Host I/O: CPU, memory, swap, load averages, disk
+  throughput + IOPS, and network throughput (requires `system_stats`)
+- BGWriter / checkpoint / WAL counters and replication lag (if any)
+- Rule-based recommendations (suppressed on non-vanilla flavors)
+
+Slow queries require the `pg_stat_statements` extension. Add it to
+`shared_preload_libraries` in `postgresql.conf` and run
+`CREATE EXTENSION pg_stat_statements;` in the Dovetail database. When the
+extension is missing the Slow Queries panel renders a hint instead of data;
+all other panels continue to work. The Dovetail role needs `pg_read_all_stats`
+(or superuser) to read system catalogs and pg_stat_statements.
+
+#### Host-level metrics (Layer 2)
+
+The Host Resources and Host I/O panels read from EnterpriseDB's
+[`system_stats`](https://github.com/EnterpriseDB/system_stats) extension.
+It is not packaged by PGDG and must be built from source against the
+matching PostgreSQL server-dev headers, then enabled with:
+
+```
+shared_preload_libraries = 'pg_stat_statements,system_stats'
+CREATE EXTENSION system_stats;
+```
+
+When `system_stats` is absent the host panels are hidden and a banner
+explains how to enable them. Layer 1 metrics (`pg_io`) require no extra
+extension and work out of the box. A Prometheus node-exporter scrape
+path (Layer 3) is not yet implemented.
+
+Flags:
+
+| Flag | Env | Default | Description |
+| --- | --- | --- | --- |
+| `--admin-ui` | `DOVETAIL_ADMIN_UI` | `true` | Enable the embedded dashboard |
+| `--admin-metrics-dir` | `DOVETAIL_ADMIN_METRICS_DIR` | `/tmp/dovetail-admin-metrics` | Metrics store directory |
+| `--admin-metrics-max-disk` | `DOVETAIL_ADMIN_METRICS_MAX_DISK` | `64MB` | Metrics store disk cap |
+| `--pg-health-enabled` | `DOVETAIL_PG_HEALTH_ENABLED` | `true` | Enable the Postgres health collector |
+| `--pg-host-metrics-enabled` | `DOVETAIL_PG_HOST_METRICS_ENABLED` | `true` | Enable Layer-2 host metrics via `system_stats` |
+
+### Migration note
+
+The internal admin metrics categories `database` and `database:indexes` have
+been removed. Postgres metrics are now exposed under the `pg_*` namespace
+(`pg_overview`, `pg_locks`, `pg_sizes`, `pg_vacuum`, `pg_indexes`,
+`pg_slow_queries`, `pg_bgwriter_wal`, `pg_replication`, `pg_features`,
+`pg_recommendations`) and via the new composite endpoint
+`GET /admin/api/pg/health`. The maintenance worker still performs
+VACUUM/ANALYZE/REINDEX and reports via `GET /admin/api/maintenance/status`.
+
 ## Documentation
 
 Full documentation is available at **[azure.github.io/dovetail](https://azure.github.io/dovetail/)**.

@@ -94,9 +94,9 @@ const (
 	// read pool. The read pool budget is dynamically sized by ComputePoolBudget()
 	// in pool_sizing.go, which allocates connections to permanent workers
 	// (RangeQueryMultiplexer, KeyLookupBatcher, EventFetchBatcher), transient
-	// semaphore-gated consumers (live-poll, replay), and dynamic headroom.
+	// semaphore-gated consumers (watch, replay), and dynamic headroom.
 	//
-	// At pool=150: range_mux=4, klb=40, efb=8, live_poll=37, replay=10, headroom=51.
+	// At pool=150: range_mux=4, klb=40, efb=8, watch=37, replay=10, headroom=51.
 	//
 	// NOTE: Total connections (150 read + 30 write = 180) exceed PostgreSQL's
 	// default max_connections=100. Production deployments must increase
@@ -178,12 +178,12 @@ type PoolConfig struct {
 	// Revision block allocation (0 = use compiled default)
 	RevisionBlockSize int64 // Revisions allocated per sequence block (default: 10000)
 
-	// LivePollMaxConns is the max connections for the dedicated live-poll pool.
-	// When > 0, a separate pgxpool is created for live-poll snapshot queries,
-	// eliminating contention between live-poll and other read operations.
+	// WatchPoolMaxConns is the max connections for the dedicated watch pool.
+	// When > 0, a separate pgxpool is created for watch snapshot queries,
+	// eliminating contention between watch and other read operations.
 	// The read pool's MaxConns is reduced by this amount.
-	LivePollMaxConns int32
-	LivePollMinConns int32
+	WatchPoolMaxConns int32
+	WatchPoolMinConns int32
 
 	// LeasePoolMaxConns is the max connections for the dedicated lease pool.
 	// When > 0, a separate pgxpool is created for lease write operations
@@ -291,7 +291,7 @@ func prewarmPool(ctx context.Context, pool *pgxpool.Pool, count int32) error {
 type Backend struct {
 	pool               *pgxpool.Pool          // Write pool - for transactions and writes
 	readPool           *pgxpool.Pool          // Read pool - dedicated for snapshots/reads (higher concurrency)
-	livePollPool       *pgxpool.Pool          // Live-poll pool - dedicated for live-poll snapshot queries (nil if not configured)
+	watchPool          *pgxpool.Pool          // Watch pool - dedicated for watch snapshot queries (nil if not configured)
 	leasePool          *pgxpool.Pool          // Lease pool - dedicated for lease write operations (nil if not configured)
 	rangeMultiplexer   *RangeQueryMultiplexer // Multiplexer for range queries (reduces connection overhead)
 	keyLookupBatcher   *KeyLookupBatcher      // Batcher for single-key lookups (reduces connection overhead)
@@ -325,7 +325,7 @@ type cleanupItem struct {
 var _ backend.PipelinedBackend = (*Backend)(nil)
 var _ backend.StatelessSnapshotBackend = (*Backend)(nil)
 var _ backend.EventBatchBackend = (*Backend)(nil)
-var _ backend.LivePollSnapshotBackend = (*Backend)(nil)
+var _ backend.WatchSnapshotBackend = (*Backend)(nil)
 var _ backend.LeasePoolBackend = (*Backend)(nil)
 
 // acquireCtx returns ctx with a deadline if it doesn't already have one.
@@ -473,49 +473,49 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	// ============================================================
 	// Live-Poll Pool Configuration (optional)
 	// ============================================================
-	// Dedicated pool for live-poll snapshot queries, eliminating contention
-	// between live-poll consumers and other read operations (replay, range, KLB).
+	// Dedicated pool for watch snapshot queries, eliminating contention
+	// between watch consumers and other read operations (replay, range, KLB).
 	// The pool's MaxConns acts as a natural concurrency limiter, replacing the
 	// previous semaphore-based approach.
-	var livePollPool *pgxpool.Pool
-	if cfg.LivePollMaxConns > 0 {
-		livePollConfig, err := pgxpool.ParseConfig(dsn)
+	var watchPool *pgxpool.Pool
+	if cfg.WatchPoolMaxConns > 0 {
+		watchPoolConfig, err := pgxpool.ParseConfig(dsn)
 		if err != nil {
 			writePool.Close()
 			readPool.Close()
 			cancel()
-			return nil, fmt.Errorf("failed to parse live-poll config: %w", err)
+			return nil, fmt.Errorf("failed to parse watch config: %w", err)
 		}
 
-		livePollConfig.MaxConns = cfg.LivePollMaxConns
-		livePollConfig.MinConns = cfg.LivePollMinConns
-		livePollConfig.MaxConnLifetime = maxConnLifetime
-		livePollConfig.MaxConnLifetimeJitter = maxConnLifetimeJitter
-		livePollConfig.MaxConnIdleTime = maxConnIdleTime
-		livePollConfig.HealthCheckPeriod = healthCheckPeriod
+		watchPoolConfig.MaxConns = cfg.WatchPoolMaxConns
+		watchPoolConfig.MinConns = cfg.WatchPoolMinConns
+		watchPoolConfig.MaxConnLifetime = maxConnLifetime
+		watchPoolConfig.MaxConnLifetimeJitter = maxConnLifetimeJitter
+		watchPoolConfig.MaxConnIdleTime = maxConnIdleTime
+		watchPoolConfig.HealthCheckPeriod = healthCheckPeriod
 
-		livePollConfig.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
-		livePollConfig.ConnConfig.StatementCacheCapacity = readStmtCacheSize
+		watchPoolConfig.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
+		watchPoolConfig.ConnConfig.StatementCacheCapacity = readStmtCacheSize
 
-		if livePollConfig.ConnConfig.RuntimeParams == nil {
-			livePollConfig.ConnConfig.RuntimeParams = make(map[string]string)
+		if watchPoolConfig.ConnConfig.RuntimeParams == nil {
+			watchPoolConfig.ConnConfig.RuntimeParams = make(map[string]string)
 		}
-		livePollConfig.ConnConfig.RuntimeParams["application_name"] = "dovetail-livepoll"
+		watchPoolConfig.ConnConfig.RuntimeParams["application_name"] = "dovetail-watch"
 
-		livePollPool, err = pgxpool.NewWithConfig(context.Background(), livePollConfig)
+		watchPool, err = pgxpool.NewWithConfig(context.Background(), watchPoolConfig)
 		if err != nil {
 			writePool.Close()
 			readPool.Close()
 			cancel()
-			return nil, fmt.Errorf("failed to create live-poll pool: %w", err)
+			return nil, fmt.Errorf("failed to create watch pool: %w", err)
 		}
 
-		if err := prewarmPool(context.Background(), livePollPool, livePollConfig.MinConns); err != nil {
+		if err := prewarmPool(context.Background(), watchPool, watchPoolConfig.MinConns); err != nil {
 			writePool.Close()
 			readPool.Close()
-			livePollPool.Close()
+			watchPool.Close()
 			cancel()
-			return nil, fmt.Errorf("failed to prewarm live-poll pool: %w", err)
+			return nil, fmt.Errorf("failed to prewarm watch pool: %w", err)
 		}
 	}
 
@@ -532,8 +532,8 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		if err != nil {
 			writePool.Close()
 			readPool.Close()
-			if livePollPool != nil {
-				livePollPool.Close()
+			if watchPool != nil {
+				watchPool.Close()
 			}
 			cancel()
 			return nil, fmt.Errorf("failed to parse lease pool config: %w", err)
@@ -563,8 +563,8 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		if err != nil {
 			writePool.Close()
 			readPool.Close()
-			if livePollPool != nil {
-				livePollPool.Close()
+			if watchPool != nil {
+				watchPool.Close()
 			}
 			cancel()
 			return nil, fmt.Errorf("failed to create lease pool: %w", err)
@@ -573,8 +573,8 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		if err := prewarmPool(context.Background(), leasePool, leasePoolConfig.MinConns); err != nil {
 			writePool.Close()
 			readPool.Close()
-			if livePollPool != nil {
-				livePollPool.Close()
+			if watchPool != nil {
+				watchPool.Close()
 			}
 			leasePool.Close()
 			cancel()
@@ -586,8 +586,8 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	if err := writePool.Ping(context.Background()); err != nil {
 		writePool.Close()
 		readPool.Close()
-		if livePollPool != nil {
-			livePollPool.Close()
+		if watchPool != nil {
+			watchPool.Close()
 		}
 		if leasePool != nil {
 			leasePool.Close()
@@ -599,8 +599,8 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	if err := readPool.Ping(context.Background()); err != nil {
 		writePool.Close()
 		readPool.Close()
-		if livePollPool != nil {
-			livePollPool.Close()
+		if watchPool != nil {
+			watchPool.Close()
 		}
 		if leasePool != nil {
 			leasePool.Close()
@@ -619,8 +619,8 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	if err := createSchema(writePool, resolvedRevisionBlockSize); err != nil {
 		writePool.Close()
 		readPool.Close()
-		if livePollPool != nil {
-			livePollPool.Close()
+		if watchPool != nil {
+			watchPool.Close()
 		}
 		if leasePool != nil {
 			leasePool.Close()
@@ -634,8 +634,8 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	if err != nil {
 		writePool.Close()
 		readPool.Close()
-		if livePollPool != nil {
-			livePollPool.Close()
+		if watchPool != nil {
+			watchPool.Close()
 		}
 		if leasePool != nil {
 			leasePool.Close()
@@ -647,7 +647,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	b := &Backend{
 		pool:               writePool,
 		readPool:           readPool,
-		livePollPool:       livePollPool,
+		watchPool:          watchPool,
 		leasePool:          leasePool,
 		clusterID:          clusterID,
 		ctx:                opCtx,
@@ -910,18 +910,18 @@ func (b *Backend) GetSnapshot(ctx context.Context) (backend.Snapshot, error) {
 	return b.getSnapshotFromPool(ctx, b.readPool, "snapshot")
 }
 
-// GetLivePollSnapshot creates a read-only snapshot from the dedicated live-poll pool.
+// GetWatchSnapshot creates a read-only snapshot from the dedicated watch pool.
 //
-// This is identical to GetSnapshot but acquires from livePollPool instead of readPool,
-// eliminating contention between live-poll consumers and other read operations.
+// This is identical to GetSnapshot but acquires from watchPool instead of readPool,
+// eliminating contention between watch consumers and other read operations.
 // The pool's MaxConns acts as a natural concurrency limiter.
 //
-// Falls back to GetSnapshot if no live-poll pool is configured.
-func (b *Backend) GetLivePollSnapshot(ctx context.Context) (backend.Snapshot, error) {
-	if b.livePollPool == nil {
+// Falls back to GetSnapshot if no watch pool is configured.
+func (b *Backend) GetWatchSnapshot(ctx context.Context) (backend.Snapshot, error) {
+	if b.watchPool == nil {
 		return b.GetSnapshot(ctx)
 	}
-	return b.getSnapshotFromPool(ctx, b.livePollPool, "live-poll snapshot")
+	return b.getSnapshotFromPool(ctx, b.watchPool, "watch snapshot")
 }
 
 // getSnapshotFromPool acquires a connection from pool, starts a REPEATABLE READ
@@ -1082,13 +1082,13 @@ func (b *Backend) PoolStats() (write, read *pgxpool.Stat) {
 	return b.pool.Stat(), b.readPool.Stat()
 }
 
-// LivePollPoolStats returns connection pool statistics for the dedicated live-poll pool.
-// Returns nil if no live-poll pool is configured.
-func (b *Backend) LivePollPoolStats() *pgxpool.Stat {
-	if b.livePollPool == nil {
+// WatchPoolStats returns connection pool statistics for the dedicated watch pool.
+// Returns nil if no watch pool is configured.
+func (b *Backend) WatchPoolStats() *pgxpool.Stat {
+	if b.watchPool == nil {
 		return nil
 	}
-	return b.livePollPool.Stat()
+	return b.watchPool.Stat()
 }
 
 // LeasePoolStats returns connection pool statistics for the dedicated lease pool.
@@ -1098,6 +1098,20 @@ func (b *Backend) LeasePoolStats() *pgxpool.Stat {
 		return nil
 	}
 	return b.leasePool.Stat()
+}
+
+// PoolMinConns returns the configured minimum connections for each pool.
+// Pools that are not configured return 0.
+func (b *Backend) PoolMinConns() (write, read, watchPool, lease int32) {
+	write = b.pool.Config().MinConns
+	read = b.readPool.Config().MinConns
+	if b.watchPool != nil {
+		watchPool = b.watchPool.Config().MinConns
+	}
+	if b.leasePool != nil {
+		lease = b.leasePool.Config().MinConns
+	}
+	return
 }
 
 // GetRangeMultiplexer returns the range query multiplexer for efficient batched reads
@@ -1245,8 +1259,8 @@ func (b *Backend) Close() error {
 	go func() {
 		b.pool.Close()     // Close write pool
 		b.readPool.Close() // Close read pool
-		if b.livePollPool != nil {
-			b.livePollPool.Close() // Close live-poll pool
+		if b.watchPool != nil {
+			b.watchPool.Close() // Close watch pool
 		}
 		if b.leasePool != nil {
 			b.leasePool.Close() // Close lease pool

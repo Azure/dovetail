@@ -73,7 +73,7 @@ func (m *mockBroadcasterStorer) Snapshot(ctx context.Context) (*Snapshot, error)
 	return nil, nil
 }
 
-func (m *mockBroadcasterStorer) LivePollSnapshot(ctx context.Context) (*Snapshot, error) {
+func (m *mockBroadcasterStorer) WatchSnapshot(ctx context.Context) (*Snapshot, error) {
 	if m.snapshotFn != nil {
 		return m.snapshotFn(ctx)
 	}

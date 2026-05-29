@@ -97,7 +97,7 @@ func Open(dir string, maxDiskUsage int64) (*Store, error) {
 		L0CompactionThreshold:       l0CompactionThreshold,
 		L0StopWritesThreshold:       l0CompactionThreshold * l0StopWritesMultiplier,
 		LBaseMaxBytes:               64 << 20,
-		DisableWAL:                  true,
+		DisableWAL:                  false,
 		Cache:                       cache,
 		MaxConcurrentCompactions:    func() int { return 1 },
 		FormatMajorVersion:          pebble.FormatNewest,
@@ -211,6 +211,14 @@ func (s *Store) ReadRange(category string, since time.Time) ([]Entry, error) {
 }
 
 // Close stops the background goroutine and closes the PebbleDB.
+// DiskUsage returns the current on-disk size of the adminstore in bytes.
+func (s *Store) DiskUsage() int64 {
+	if s.closed.Load() {
+		return 0
+	}
+	return int64(s.db.Metrics().DiskSpaceUsage())
+}
+
 func (s *Store) Close() error {
 	if s.closed.Swap(true) {
 		return nil // Already closed

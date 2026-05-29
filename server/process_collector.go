@@ -23,6 +23,7 @@ type ProcessSnapshot struct {
 
 	// CPU
 	CPUPercent float64 `json:"cpu_percent"`
+	NumCPU     int     `json:"num_cpu"`
 
 	// Memory
 	RSSB       uint64 `json:"rss_bytes"`
@@ -38,6 +39,10 @@ type ProcessSnapshot struct {
 	GCPauseNs uint64  `json:"gc_pause_ns"` // most recent STW pause
 	GCCPUFrac float64 `json:"gc_cpu_frac"`
 
+	// GCEvents contains wall-clock millisecond timestamps of GC cycles that
+	// completed since the previous snapshot (extracted from runtime.MemStats.PauseEnd).
+	GCEvents []int64 `json:"gc_events,omitempty"`
+
 	// Disk I/O (process-level, cumulative counters)
 	DiskReadBytes  uint64 `json:"disk_read_bytes"`
 	DiskWriteBytes uint64 `json:"disk_write_bytes"`
@@ -50,7 +55,7 @@ type ProcessSnapshot struct {
 // collectProcessStats gathers CPU, memory, goroutine, GC, disk and network stats
 // and writes a ProcessSnapshot to the admin store.
 func (c *AdminCollector) collectProcessStats() {
-	snap := ProcessSnapshot{Timestamp: time.Now()}
+	snap := ProcessSnapshot{Timestamp: time.Now(), NumCPU: runtime.NumCPU()}
 
 	// --- Go runtime stats (always available) ---
 	var mem runtime.MemStats
@@ -65,6 +70,23 @@ func (c *AdminCollector) collectProcessStats() {
 		snap.GCPauseNs = mem.PauseNs[(mem.NumGC+255)%256]
 	}
 	snap.GCCPUFrac = mem.GCCPUFraction
+
+	// Extract precise GC timestamps since previous poll from PauseEnd circular buffer.
+	if c.prevNumGC > 0 && mem.NumGC > c.prevNumGC {
+		delta := mem.NumGC - c.prevNumGC
+		if delta > 256 {
+			delta = 256 // buffer is only 256 entries
+		}
+		events := make([]int64, 0, delta)
+		for i := c.prevNumGC; i < c.prevNumGC+delta; i++ {
+			nsEpoch := mem.PauseEnd[i%256]
+			if nsEpoch > 0 {
+				events = append(events, int64(nsEpoch/1e6)) // nanoseconds → milliseconds
+			}
+		}
+		snap.GCEvents = events
+	}
+	c.prevNumGC = mem.NumGC
 
 	// --- gopsutil process stats (RSS, CPU, disk I/O) ---
 	if c.proc != nil {

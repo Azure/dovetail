@@ -228,6 +228,15 @@ func buildTLSConfig(cfg TLSConfig) (*tls.Config, error) {
 		return nil, nil // No TLS
 	}
 
+	// Reject partial client-cert config explicitly. Previously this branch
+	// silently dropped the client cert when only one of --cert/--key was
+	// provided, producing TLS connections with no client certificate — the
+	// dovetail server then rejected every RPC with codes.Unauthenticated
+	// while the bench loop swallowed the per-call error and appeared to hang.
+	if (cfg.CertFile == "") != (cfg.KeyFile == "") {
+		return nil, fmt.Errorf("--cert and --key must be provided together (got cert=%q key=%q)", cfg.CertFile, cfg.KeyFile)
+	}
+
 	tlsCfg := &tls.Config{
 		InsecureSkipVerify: cfg.SkipVerify,
 	}

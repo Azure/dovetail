@@ -55,6 +55,8 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&adminEnabled, "admin-ui", true, "")
 	cmd.Flags().StringVar(&adminMetricsDir, "admin-metrics-dir", "/tmp/dovetail-admin-metrics", "")
 	cmd.Flags().Int64Var(&adminMetricsMaxDisk, "admin-metrics-max-disk", 64*1024*1024, "")
+	cmd.Flags().BoolVar(&pgHealthEnabled, "pg-health-enabled", true, "")
+	cmd.Flags().BoolVar(&pgHostMetricsEnabled, "pg-host-metrics-enabled", true, "")
 	cmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "")
 	cmd.Flags().IntVar(&readWorkers, "read-workers", 4, "")
 	cmd.Flags().IntVar(&rangeMuxWorkers, "range-mux-workers", 4, "")
@@ -88,7 +90,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&watchFlushInterval, "watch-flush-interval", "250ms", "")
 	cmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "")
 	cmd.Flags().IntVar(&maxReplayConcurrency, "max-replay-concurrency", 10, "")
-	cmd.Flags().IntVar(&maxLivePollConcurrency, "max-live-poll-concurrency", 10, "")
+	cmd.Flags().IntVar(&watchPoolMaxConns, "watch-pool-max-conns", 10, "")
 	cmd.Flags().IntVar(&watchIndexScanLimit, "watch-index-scan-limit", 0, "")
 
 	// Watch registry tuning (C4)
@@ -182,7 +184,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&snapshotChunkSize, "snapshot-chunk-size", 65536, "")
 
 	// PostgreSQL maintenance (C20)
-	cmd.Flags().BoolVar(&pgMaintenanceEnabled, "pg-maintenance-enabled", false, "")
+	cmd.Flags().BoolVar(&pgMaintenanceEnabled, "pg-maintenance-enabled", true, "")
 	cmd.Flags().StringVar(&pgMaintenanceInterval, "pg-maintenance-interval", "5m", "")
 	cmd.Flags().StringVar(&pgVacuumCooldown, "pg-vacuum-cooldown", "30m", "")
 	cmd.Flags().StringVar(&pgAnalyzeCooldown, "pg-analyze-cooldown", "1h", "")
@@ -266,7 +268,7 @@ func resetFlags() {
 	watchFlushInterval = ""
 	maxWatchBatchSize = 0
 	maxReplayConcurrency = 0
-	maxLivePollConcurrency = 0
+	watchPoolMaxConns = 0
 	// Watch registry tuning (C4)
 	registryHeartbeatInterval = ""
 	registryCleanupInterval = ""

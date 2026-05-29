@@ -19,7 +19,7 @@ const (
 
 	// compactionTickerInterval is how often the background compaction worker
 	// runs row-level compaction and auto-compaction checks.
-	compactionTickerInterval = 3 * time.Second
+	compactionTickerInterval = 1 * time.Second
 
 	// autoAdvanceCompactedGap is the number of revisions behind the current
 	// revision at which the compacted revision is automatically advanced.
@@ -146,6 +146,7 @@ func (s *Store) compactEventRows(ctx context.Context) {
 
 	// Phase 1: Delete tombstones from kv_latest
 	// Tombstones (event_type=1) below compacted revision can be safely removed.
+	atomic.StoreInt64(&s.compactionPhase, 1)
 	for {
 		select {
 		case <-ctx.Done():
@@ -165,14 +166,17 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		}
 
 		if result.RowsAffected() < int64(batchSize) {
+			atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
 			break // Done with this phase
 		}
+		atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
 		time.Sleep(compactionBatchSleep)
 	}
 
 	// Phase 2: Delete old watch index entries (BEFORE kv_events deletion)
 	// Must run before Phase 3 so that surviving watch index entries are bounded
 	// and the Phase 3 anti-join against kv_watch_index.prev_event_id is efficient.
+	atomic.StoreInt64(&s.compactionPhase, 2)
 	for {
 		select {
 		case <-ctx.Done():
@@ -192,8 +196,10 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		}
 
 		if result.RowsAffected() < int64(batchSize) {
+			atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
 			break // Done with this phase
 		}
+		atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
 		time.Sleep(compactionBatchSleep)
 	}
 
@@ -206,6 +212,7 @@ func (s *Store) compactEventRows(ctx context.Context) {
 	//   NOT EXISTS (SELECT 1 FROM kv_latest l
 	//               WHERE l.key = e.key
 	//                 AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id))
+	atomic.StoreInt64(&s.compactionPhase, 3)
 	//
 	// Invariant: prev_event_id in kv_latest always references the same key's prior
 	// event (set by the UPSERT: prev_event_id = kv_latest.event_id ON CONFLICT).
@@ -215,6 +222,9 @@ func (s *Store) compactEventRows(ctx context.Context) {
 	// A second NOT EXISTS on kv_watch_index preserves events still needed for
 	// PrevKv lookups by surviving watch index entries (Phase 2 already removed
 	// entries below compactedRev, bounding this scan).
+	//
+	// We wrap each batch in a transaction with SET LOCAL work_mem so the
+	// hash-join can use a larger sort budget without inflating the global setting.
 	for {
 		select {
 		case <-ctx.Done():
@@ -222,7 +232,17 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		default:
 		}
 
-		result, err := pool.Exec(ctx, `
+		tx, txErr := pool.Begin(ctx)
+		if txErr != nil {
+			logger.WarnContext(ctx, "Compaction: failed to begin Phase 3 transaction", "error", txErr)
+			return
+		}
+		if _, setErr := tx.Exec(ctx, "SET LOCAL work_mem = '64MB'"); setErr != nil {
+			logger.WarnContext(ctx, "Compaction: failed to set work_mem", "error", setErr)
+			_ = tx.Rollback(ctx)
+			return
+		}
+		result, err := tx.Exec(ctx, `
 			DELETE FROM kv_events WHERE ctid IN (
 				SELECT e.ctid FROM kv_events e
 				WHERE e.revision < $1
@@ -236,17 +256,25 @@ func (s *Store) compactEventRows(ctx context.Context) {
 			)
 		`, compactedRev, batchSize)
 		if err != nil {
+			_ = tx.Rollback(ctx)
 			logger.WarnContext(ctx, "Compaction: failed to delete kv_events rows",
 				"error", err, "compacted_revision", compactedRev)
 			return
 		}
+		if commitErr := tx.Commit(ctx); commitErr != nil {
+			logger.WarnContext(ctx, "Compaction: failed to commit Phase 3 batch", "error", commitErr)
+			return
+		}
 
 		if result.RowsAffected() < int64(batchSize) {
+			atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
 			break // Done with this phase
 		}
+		atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
 		time.Sleep(compactionBatchSleep)
 	}
 
 	// All phases complete — update last cleaned revision
+	atomic.StoreInt64(&s.compactionPhase, 0)
 	atomic.StoreInt64(&s.lastCleanedRevision, compactedRev)
 }
