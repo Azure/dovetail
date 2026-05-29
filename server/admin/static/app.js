@@ -1299,6 +1299,7 @@
       heapAllocBytes: data.heap_alloc_bytes,
       heapInUseBytes: data.heap_in_use_bytes,
       heapSysBytes:  data.heap_sys_bytes,
+      memCeiling:    data.mem_ceiling || 0,
       gcEvents:      data.gc_events || [],
       diskReadSec:  diskReadSec,
       diskWriteSec: diskWriteSec,
@@ -1892,6 +1893,8 @@
     }
 
     var heapAlloc = [], heapInUse = [], heapSys = [];
+    var latest = processHistory[processHistory.length - 1] || {};
+    var memCeiling = latest.memCeiling || 0;
     // Collect GC event timestamps (ms epoch) for scatter markers.
     var gcScatter = [];
     for (var i = 0; i < processHistory.length; i++) {
@@ -1941,7 +1944,7 @@
         splitLine: { show: false },
       },
       yAxis: {
-        type: 'value', name: 'bytes', min: 0,
+        type: 'value', name: 'bytes', min: 0, max: memCeiling || null,
         nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
         splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } },
         axisLabel: {
@@ -3837,6 +3840,7 @@
           heapAllocBytes: d.heap_alloc_bytes || 0,
           heapInUseBytes: d.heap_in_use_bytes || 0,
           heapSysBytes:   d.heap_sys_bytes || 0,
+          memCeiling:     d.mem_ceiling || 0,
           gcEvents:       d.gc_events || [],
           diskReadSec:    diskReadSec,
           diskWriteSec:   diskWriteSec,

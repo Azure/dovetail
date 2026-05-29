@@ -53,7 +53,8 @@ type AdminCollector struct {
 	proc *process.Process
 
 	// prevNumGC tracks the last-seen NumGC to extract new GC timestamps.
-	prevNumGC uint32
+	prevNumGC  uint32
+	memCeiling uint64
 
 	// storageMu guards the storage fields below, which are written by
 	storageMu             sync.RWMutex
@@ -69,11 +70,12 @@ type AdminCollector struct {
 // NewAdminCollector creates a new AdminCollector.
 func NewAdminCollector(store *adminstore.Store, server *Server, recorder *MetricsRecorder) *AdminCollector {
 	return &AdminCollector{
-		store:    store,
-		server:   server,
-		recorder: recorder,
-		proc:     initProcHandle(),
-		done:     make(chan struct{}),
+		store:      store,
+		server:     server,
+		recorder:   recorder,
+		proc:       initProcHandle(),
+		memCeiling: getMemCeiling(),
+		done:       make(chan struct{}),
 	}
 }
 

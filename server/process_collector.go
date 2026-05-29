@@ -7,15 +7,23 @@ import (
 	"encoding/json"
 	"os"
 	"runtime"
+	"strconv"
+	"strings"
 	"time"
 
-	"github.com/Azure/dovetail/pkg/logger"
-
+	gopsmem "github.com/shirou/gopsutil/v4/mem"
 	gopsnet "github.com/shirou/gopsutil/v4/net"
 	"github.com/shirou/gopsutil/v4/process"
+
+	"github.com/Azure/dovetail/pkg/logger"
 )
 
-const categoryProcess = "process"
+const (
+	categoryProcess = "process"
+
+	cgroupV2MemoryMaxPath   = "/sys/fs/cgroup/memory.max"
+	cgroupV1MemoryLimitPath = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+)
 
 // ProcessSnapshot is the JSON-serializable process-level resource metrics.
 type ProcessSnapshot struct {
@@ -30,6 +38,7 @@ type ProcessSnapshot struct {
 	HeapAllocB uint64 `json:"heap_alloc_bytes"`
 	HeapInUseB uint64 `json:"heap_in_use_bytes"`
 	HeapSysB   uint64 `json:"heap_sys_bytes"`
+	MemCeiling uint64 `json:"mem_ceiling"`
 
 	// Goroutines
 	Goroutines int `json:"goroutines"`
@@ -55,7 +64,7 @@ type ProcessSnapshot struct {
 // collectProcessStats gathers CPU, memory, goroutine, GC, disk and network stats
 // and writes a ProcessSnapshot to the admin store.
 func (c *AdminCollector) collectProcessStats() {
-	snap := ProcessSnapshot{Timestamp: time.Now(), NumCPU: runtime.NumCPU()}
+	snap := ProcessSnapshot{Timestamp: time.Now(), NumCPU: runtime.NumCPU(), MemCeiling: c.memCeiling}
 
 	// --- Go runtime stats (always available) ---
 	var mem runtime.MemStats
@@ -127,4 +136,46 @@ func initProcHandle() *process.Process {
 		return nil
 	}
 	return p
+}
+
+func getMemCeiling() uint64 {
+	hostTotal := getHostMemoryTotal()
+	if limit, ok := readCgroupMemoryLimit(cgroupV2MemoryMaxPath, hostTotal); ok {
+		return limit
+	}
+	if limit, ok := readCgroupMemoryLimit(cgroupV1MemoryLimitPath, hostTotal); ok {
+		return limit
+	}
+	return hostTotal
+}
+
+func getHostMemoryTotal() uint64 {
+	vm, err := gopsmem.VirtualMemory()
+	if err != nil || vm == nil {
+		return 0
+	}
+	return vm.Total
+}
+
+func readCgroupMemoryLimit(path string, hostTotal uint64) (uint64, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	return parseCgroupMemoryLimit(string(data), hostTotal)
+}
+
+func parseCgroupMemoryLimit(raw string, hostTotal uint64) (uint64, bool) {
+	value := strings.TrimSpace(raw)
+	if value == "" || value == "max" {
+		return 0, false
+	}
+	limit, err := strconv.ParseUint(value, 10, 64)
+	if err != nil || limit == 0 {
+		return 0, false
+	}
+	if hostTotal > 0 && limit >= hostTotal {
+		return 0, false
+	}
+	return limit, true
 }
