@@ -59,7 +59,7 @@ func (t *Transaction) Commit(ctx context.Context) error {
 	defer t.mu.Unlock()
 
 	if t.committed {
-		return fmt.Errorf("transaction already committed")
+		return errors.New("transaction already committed")
 	}
 
 	if err := t.tx.Commit(ctx); err != nil {
@@ -671,7 +671,7 @@ func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchR
 	defer t.mu.Unlock()
 
 	if t.committed {
-		return nil, fmt.Errorf("transaction already committed")
+		return nil, errors.New("transaction already committed")
 	}
 
 	if req == nil || req.IsEmpty() {

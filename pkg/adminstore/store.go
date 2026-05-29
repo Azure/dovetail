@@ -11,6 +11,7 @@
 package adminstore
 
 import (
+	"errors"
 	"encoding/binary"
 	"fmt"
 	"sync"
@@ -132,7 +133,7 @@ func Open(dir string, maxDiskUsage int64) (*Store, error) {
 // This is best-effort: errors are returned but callers should not treat them as fatal.
 func (s *Store) WriteSnapshot(category string, data []byte) error {
 	if s.closed.Load() {
-		return fmt.Errorf("store is closed")
+		return errors.New("store is closed")
 	}
 
 	key := makeKey(category, time.Now())
@@ -143,7 +144,7 @@ func (s *Store) WriteSnapshot(category string, data []byte) error {
 // Returns nil data if no entry exists.
 func (s *Store) ReadLatest(category string) ([]byte, error) {
 	if s.closed.Load() {
-		return nil, fmt.Errorf("store is closed")
+		return nil, errors.New("store is closed")
 	}
 
 	// Seek to the upper bound of this category and iterate backward
@@ -179,7 +180,7 @@ func (s *Store) ReadLatest(category string) ([]byte, error) {
 // Results are ordered oldest to newest.
 func (s *Store) ReadRange(category string, since time.Time) ([]Entry, error) {
 	if s.closed.Load() {
-		return nil, fmt.Errorf("store is closed")
+		return nil, errors.New("store is closed")
 	}
 
 	lowerKey := makeKey(category, since)

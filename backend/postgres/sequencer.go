@@ -61,7 +61,7 @@ func NewSequencer(pool *pgxpool.Pool, key []byte) (*Sequencer, error) {
 
 	// Load the current value
 	var currentVal int64
-	err = pool.QueryRow(ctx, fmt.Sprintf("SELECT last_value FROM %s", seqName)).Scan(&currentVal)
+	err = pool.QueryRow(ctx, "SELECT last_value FROM " + seqName).Scan(&currentVal)
 	if err != nil {
 		// If sequence was just created and never used, last_value might not be set correctly
 		// This is fine, we'll just start from 0

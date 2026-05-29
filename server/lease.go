@@ -4,6 +4,7 @@
 package server
 
 import (
+	"errors"
 	"context"
 	"fmt"
 	"math/rand"
@@ -778,7 +779,7 @@ RETRY:
 		logger.WarnContext(ctx, "expireLeaseSubBatch: exceeded max retries due to write conflicts",
 			"leaseCount", len(leaseIDs),
 			"retries", retryCount-1)
-		return fmt.Errorf("too many retries due to write conflicts")
+		return errors.New("too many retries due to write conflicts")
 	}
 
 	txn, err := s.store.BeginLease(ctx)

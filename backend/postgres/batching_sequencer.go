@@ -4,6 +4,7 @@
 package postgres
 
 import (
+	"errors"
 	"context"
 	"fmt"
 	"sync"
@@ -123,7 +124,7 @@ func NewBatchingSequencer(pool *pgxpool.Pool, key []byte, config BatchingSequenc
 // return immediately from the pre-allocated range using lock-free atomic CAS.
 func (s *BatchingSequencer) Next(ctx context.Context) (uint64, error) {
 	if s.closed.Load() {
-		return 0, fmt.Errorf("sequencer is closed")
+		return 0, errors.New("sequencer is closed")
 	}
 
 	for {
@@ -161,7 +162,7 @@ func (s *BatchingSequencer) Next(ctx context.Context) (uint64, error) {
 // this is very fast as each call is just an atomic CAS.
 func (s *BatchingSequencer) NextN(ctx context.Context, n int) ([]uint64, error) {
 	if s.closed.Load() {
-		return nil, fmt.Errorf("sequencer is closed")
+		return nil, errors.New("sequencer is closed")
 	}
 
 	if n <= 0 {

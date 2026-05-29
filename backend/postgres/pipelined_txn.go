@@ -788,7 +788,7 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 	defer t.mu.Unlock()
 
 	if t.committed {
-		return nil, fmt.Errorf("transaction already committed")
+		return nil, errors.New("transaction already committed")
 	}
 
 	if req == nil || req.IsEmpty() {
