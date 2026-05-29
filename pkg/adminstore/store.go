@@ -11,8 +11,8 @@
 package adminstore
 
 import (
-	"errors"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"

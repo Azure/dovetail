@@ -4,8 +4,8 @@
 package main
 
 import (
-	"errors"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -382,7 +382,7 @@ func runSnapshotVerify(snapshotPath string) error {
 	err = db.View(func(tx *bbolt.Tx) error {
 		for _, name := range requiredBuckets {
 			if tx.Bucket([]byte(name)) == nil {
-				issues = append(issues, "missing required bucket: " + name)
+				issues = append(issues, "missing required bucket: "+name)
 			}
 		}
 		return nil

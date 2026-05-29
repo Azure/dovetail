@@ -4,8 +4,8 @@
 package postgres
 
 import (
-	"errors"
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/Azure/dovetail/backend"

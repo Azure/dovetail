@@ -4,8 +4,8 @@
 package main
 
 import (
-	"errors"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -118,7 +118,7 @@ func runDBReset(flags dbFlags, confirmClusterID uint64) error {
 	}
 
 	for _, table := range tables {
-		_, err = tx.Exec(ctx, "TRUNCATE TABLE " + table)
+		_, err = tx.Exec(ctx, "TRUNCATE TABLE "+table)
 		if err != nil {
 			fmt.Printf("  Warning: failed to truncate %s: %v\n", table, err)
 		} else {

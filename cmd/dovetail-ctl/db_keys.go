@@ -4,10 +4,10 @@
 package main
 
 import (
-	"errors"
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"strings"

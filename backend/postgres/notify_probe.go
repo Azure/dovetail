@@ -99,7 +99,7 @@ func probeOnce(ctx context.Context, pool *pgxpool.Pool, timeout time.Duration) (
 		_, _ = conn.Exec(ctx, "UNLISTEN *")
 	}()
 
-	if _, err := conn.Exec(ctx, "LISTEN " + probeChannel); err != nil {
+	if _, err := conn.Exec(ctx, "LISTEN "+probeChannel); err != nil {
 		return classifyProbeErr(err), false
 	}
 

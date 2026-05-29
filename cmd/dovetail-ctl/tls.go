@@ -4,12 +4,12 @@
 package main
 
 import (
-	"errors"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -327,7 +327,7 @@ func createClientCert(outputDir, caFile, caKeyFile, clientName, organization str
 	}
 
 	// Write client certificate
-	clientCertPath := filepath.Join(outputDir, clientName + ".crt")
+	clientCertPath := filepath.Join(outputDir, clientName+".crt")
 	clientCertFile, err := os.Create(clientCertPath)
 	if err != nil {
 		return fmt.Errorf("failed to create client certificate file: %w", err)
@@ -339,7 +339,7 @@ func createClientCert(outputDir, caFile, caKeyFile, clientName, organization str
 	}
 
 	// Write client private key
-	clientKeyPath := filepath.Join(outputDir, clientName + ".key")
+	clientKeyPath := filepath.Join(outputDir, clientName+".key")
 	clientKeyFile, err := os.Create(clientKeyPath)
 	if err != nil {
 		return fmt.Errorf("failed to create client key file: %w", err)
