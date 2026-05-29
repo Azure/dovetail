@@ -276,10 +276,10 @@
       'kpi-infra-pool': ['infrastructure', 'pool-card'],
       'kpi-db-size': ['database', 'pg-sizes-card'],
       'kpi-db-cache': ['database', 'pg-cache-card'],
-      'kpi-db-dead': ['database', 'pg-vacuum-card'],
+      'kpi-db-active': ['database', 'pg-conn-state-card'],
       'kpi-db-locks': ['database', 'pg-locks-card'],
       'kpi-storage-active': ['storage', 'keyspace-card'],
-      'kpi-storage-compacted': ['storage', 'compaction-card'],
+      'kpi-storage-db-size': ['storage', 'storage-chart-card'],
       'kpi-storage-pending': ['storage', 'compaction-card'],
       'kpi-storage-cache': ['storage', 'cache-card'],
     };
@@ -436,10 +436,10 @@
     setText('rev-compacted', fmtNum(data.compacted_revision));
     setText('rev-committed', fmtNum(data.max_committed_revision));
     setText('kpi-storage-active', fmtCompact(data.active_keys || 0));
-    setText('kpi-storage-compacted', fmtCompact(data.compacted_revision || 0));
+    setText('kpi-storage-db-size', fmtBytes(data.data_size || 0));
     setText('kpi-storage-pending', fmtCompact(data.compaction_pending_rows || 0));
     pushHeroSpark('kpi-storage-active', data.active_keys || 0);
-    pushHeroSpark('kpi-storage-compacted', data.compacted_revision || 0);
+    pushHeroSpark('kpi-storage-db-size', data.data_size || 0);
     pushHeroSpark('kpi-storage-pending', data.compaction_pending_rows || 0);
 
     // Sequencer fields
@@ -2789,6 +2789,8 @@
     setText('pg-commits', fmtCompact(o.commits));
     setText('pg-rollbacks', fmtCompact(o.rollbacks));
     setText('pg-overview-conn', fmtNum(o.total_connections) + ' conn');
+    setText('kpi-db-active', fmtCompact(o.active_connections || 0));
+    pushHeroSpark('kpi-db-active', o.active_connections || 0);
 
     var ratio = o.cache_hit_ratio || 0;
     setText('pg-cache-ratio', fmtPct(ratio * 100));
@@ -3016,11 +3018,6 @@
     var v = unwrap(vacuum);
     if (!v) return;
     setText('pg-vacuum-xid', 'xid age ' + fmtCompact(v.database_xid_age || 0));
-    var totalDead = 0;
-    var tablesForKPI = v.tables || [];
-    for (var di = 0; di < tablesForKPI.length; di++) totalDead += tablesForKPI[di].dead_tuples || 0;
-    setText('kpi-db-dead', fmtCompact(totalDead));
-    pushHeroSpark('kpi-db-dead', totalDead);
     var tbody = document.querySelector('#pg-vacuum-table tbody');
     if (!tbody) return;
     var tables = v.tables || [];
