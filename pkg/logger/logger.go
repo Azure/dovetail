@@ -462,47 +462,36 @@ func (l *Logger) ErrorContext(ctx context.Context, msg string, args ...any) {
 	ctxLogger.Error(msg, args...)
 }
 
-// AddToContext adds key-value pairs to the context for logging
-func AddToContext(ctx context.Context, key string, value any) context.Context {
+// cloneContextValues returns a mutable copy of the logger values stored in ctx,
+// pre-sized to hold extraCap additional entries. If ctx is nil it is replaced
+// with context.Background().
+func cloneContextValues(ctx context.Context, extraCap int) (context.Context, map[string]any) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	var ctxValues map[string]any
-	if existing, ok := ctx.Value(loggerContextKey).(map[string]any); ok {
-		// Copy existing values
-		ctxValues = make(map[string]any, len(existing)+1)
-		for k, v := range existing {
-			ctxValues[k] = v
-		}
-	} else {
-		ctxValues = make(map[string]any, 1)
+	existing, _ := ctx.Value(loggerContextKey).(map[string]any)
+	ctxValues := make(map[string]any, len(existing)+extraCap)
+	for k, v := range existing {
+		ctxValues[k] = v
 	}
+	return ctx, ctxValues
+}
 
+// AddToContext adds key-value pairs to the context for logging
+func AddToContext(ctx context.Context, key string, value any) context.Context {
+	ctx, ctxValues := cloneContextValues(ctx, 1)
 	ctxValues[key] = value
 	return context.WithValue(ctx, loggerContextKey, ctxValues)
 }
 
 // AddMultipleToContext adds multiple key-value pairs to the context for logging
 func AddMultipleToContext(ctx context.Context, keyValues ...any) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
 	if len(keyValues)%2 != 0 {
 		panic("keyValues must be pairs of key-value")
 	}
 
-	var ctxValues map[string]any
-	if existing, ok := ctx.Value(loggerContextKey).(map[string]any); ok {
-		// Copy existing values
-		ctxValues = make(map[string]any, len(existing)+len(keyValues)/2)
-		for k, v := range existing {
-			ctxValues[k] = v
-		}
-	} else {
-		ctxValues = make(map[string]any, len(keyValues)/2)
-	}
+	ctx, ctxValues := cloneContextValues(ctx, len(keyValues)/2)
 
 	for i := 0; i < len(keyValues); i += 2 {
 		key, ok := keyValues[i].(string)
