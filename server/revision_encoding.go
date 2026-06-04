@@ -233,30 +233,30 @@ func (p PackedRevisionEntry) Size() int {
 	return len(p)
 }
 
-// Unpack creates a RevisionEntry with copied data from the packed format.
-// The returned entry is from a pool. Callers should call ReleaseRevisionEntry()
-// when done to return it to the pool for reuse.
-func (p PackedRevisionEntry) Unpack() (*RevisionEntry, error) {
+// validateAndLengths validates the packed entry header and returns the variable-length
+// field sizes. Returns an error if the buffer is too small or the schema version is wrong.
+func (p PackedRevisionEntry) validateAndLengths() (keyLen uint16, valueLen, prevKvValueLen uint32, err error) {
 	if len(p) < fixedHeaderSize {
-		return nil, errors.New("buffer too small")
+		return 0, 0, 0, errors.New("buffer too small")
 	}
 
-	version := p.SchemaVersion()
-	if version != RevisionEntrySchemaVersion {
-		return nil, errors.New("unsupported schema version")
+	if p.SchemaVersion() != RevisionEntrySchemaVersion {
+		return 0, 0, 0, errors.New("unsupported schema version")
 	}
 
-	keyLen := unpackUint16(p[offsetKeyLen:])
-	valueLen := unpackUint32(p[offsetValueLen:])
-	prevKvValueLen := unpackUint32(p[offsetPrevKvValueLen:])
+	keyLen = unpackUint16(p[offsetKeyLen:])
+	valueLen = unpackUint32(p[offsetValueLen:])
+	prevKvValueLen = unpackUint32(p[offsetPrevKvValueLen:])
 
 	expectedSize := fixedHeaderSize + int(keyLen) + int(valueLen) + int(prevKvValueLen)
 	if len(p) < expectedSize {
-		return nil, fmt.Errorf("buffer too small for declared lengths: %d < %d", len(p), expectedSize)
+		return 0, 0, 0, fmt.Errorf("buffer too small for declared lengths: %d < %d", len(p), expectedSize)
 	}
+	return keyLen, valueLen, prevKvValueLen, nil
+}
 
-	// Get entry from pool to reduce allocations
-	entry := AcquireRevisionEntry()
+// unpackFixedFields populates the fixed-size fields of entry from the packed data.
+func (p PackedRevisionEntry) unpackFixedFields(entry *RevisionEntry) {
 	entry.Revision = p.Revision()
 	entry.CreateRevision = p.CreateRevision()
 	entry.ModRevision = p.ModRevision()
@@ -269,15 +269,11 @@ func (p PackedRevisionEntry) Unpack() (*RevisionEntry, error) {
 	entry.PrevKvModRevision = p.PrevKvModRevision()
 	entry.PrevKvVersion = p.PrevKvVersion()
 	entry.PrevKvLease = p.PrevKvLease()
+}
 
-	// Allocate a single slice for all variable-length data
-	totalVarLen := int(keyLen) + int(valueLen) + int(prevKvValueLen)
-	varData := make([]byte, totalVarLen)
-
-	// Copy all variable-length data in one operation
-	copy(varData, p[offsetVariableData:offsetVariableData+totalVarLen])
-
-	// Create subslices for each field
+// assignVarData slices varData into Key, Value, and PrevKvValue fields on entry.
+// varData must already contain the copied variable-length data.
+func assignVarData(entry *RevisionEntry, varData []byte, keyLen uint16, valueLen, prevKvValueLen uint32) {
 	offset := 0
 	entry.Key = varData[offset : offset+int(keyLen)]
 	offset += int(keyLen)
@@ -290,7 +286,26 @@ func (p PackedRevisionEntry) Unpack() (*RevisionEntry, error) {
 	} else {
 		entry.PrevKvValue = nil
 	}
+}
 
+// Unpack creates a RevisionEntry with copied data from the packed format.
+// The returned entry is from a pool. Callers should call ReleaseRevisionEntry()
+// when done to return it to the pool for reuse.
+func (p PackedRevisionEntry) Unpack() (*RevisionEntry, error) {
+	keyLen, valueLen, prevKvValueLen, err := p.validateAndLengths()
+	if err != nil {
+		return nil, err
+	}
+
+	entry := AcquireRevisionEntry()
+	p.unpackFixedFields(entry)
+
+	// Allocate a single slice for all variable-length data
+	totalVarLen := int(keyLen) + int(valueLen) + int(prevKvValueLen)
+	varData := make([]byte, totalVarLen)
+	copy(varData, p[offsetVariableData:offsetVariableData+totalVarLen])
+
+	assignVarData(entry, varData, keyLen, valueLen, prevKvValueLen)
 	return entry, nil
 }
 
@@ -313,38 +328,14 @@ var unpackVarDataPool = sync.Pool{
 //	defer release()
 //	// use entry...
 func (p PackedRevisionEntry) UnpackPooled() (*RevisionEntry, func(), error) {
-	if len(p) < fixedHeaderSize {
-		return nil, nil, errors.New("buffer too small")
-	}
-
-	version := p.SchemaVersion()
-	if version != RevisionEntrySchemaVersion {
-		return nil, nil, errors.New("unsupported schema version")
-	}
-
-	keyLen := unpackUint16(p[offsetKeyLen:])
-	valueLen := unpackUint32(p[offsetValueLen:])
-	prevKvValueLen := unpackUint32(p[offsetPrevKvValueLen:])
-
-	expectedSize := fixedHeaderSize + int(keyLen) + int(valueLen) + int(prevKvValueLen)
-	if len(p) < expectedSize {
-		return nil, nil, fmt.Errorf("buffer too small for declared lengths: %d < %d", len(p), expectedSize)
+	keyLen, valueLen, prevKvValueLen, err := p.validateAndLengths()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Get pooled RevisionEntry struct
 	entry := revisionEntryPool.Get().(*RevisionEntry)
-	entry.Revision = p.Revision()
-	entry.CreateRevision = p.CreateRevision()
-	entry.ModRevision = p.ModRevision()
-	entry.Version = p.Version()
-	entry.Lease = p.Lease()
-	entry.EventID = p.EventID()
-	entry.PrevEventID = p.PrevEventID()
-	entry.Type = p.EventType()
-	entry.PrevKvCreateRevision = p.PrevKvCreateRevision()
-	entry.PrevKvModRevision = p.PrevKvModRevision()
-	entry.PrevKvVersion = p.PrevKvVersion()
-	entry.PrevKvLease = p.PrevKvLease()
+	p.unpackFixedFields(entry)
 
 	// Get pooled buffer for variable-length data
 	totalVarLen := int(keyLen) + int(valueLen) + int(prevKvValueLen)
@@ -357,22 +348,8 @@ func (p PackedRevisionEntry) UnpackPooled() (*RevisionEntry, func(), error) {
 		varData = varData[:totalVarLen]
 	}
 
-	// Copy all variable-length data in one operation
 	copy(varData, p[offsetVariableData:offsetVariableData+totalVarLen])
-
-	// Create subslices for each field
-	offset := 0
-	entry.Key = varData[offset : offset+int(keyLen)]
-	offset += int(keyLen)
-
-	entry.Value = varData[offset : offset+int(valueLen)]
-	offset += int(valueLen)
-
-	if prevKvValueLen > 0 {
-		entry.PrevKvValue = varData[offset : offset+int(prevKvValueLen)]
-	} else {
-		entry.PrevKvValue = nil
-	}
+	assignVarData(entry, varData, keyLen, valueLen, prevKvValueLen)
 
 	release := func() {
 		// Clear slice references before returning to pool
