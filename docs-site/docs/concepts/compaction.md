@@ -5,7 +5,7 @@ sidebar_position: 6
 
 # Compaction
 
-Compaction removes superseded [revision](/concepts/revisions) history to reclaim storage. While Dovetail records every mutation as a new revision, keeping this history indefinitely would consume unbounded storage. Compaction permanently discards revisions up to a specified point.
+Compaction removes superseded [revision](./revisions.md) history to reclaim storage. While Dovetail records every mutation as a new revision, keeping this history indefinitely would consume unbounded storage. Compaction permanently discards revisions up to a specified point.
 
 <img src="/img/compaction.svg" alt="Compaction" style={{maxWidth: '100%', margin: '24px 0'}} />
 
@@ -15,8 +15,8 @@ When you compact the store to a specific revision:
 
 - All historical events at or before that revision are permanently removed.
 - The **latest value** for every key is always preserved, even if its last modification was before the compaction point.
-- [Historical reads](/concepts/revisions) at compacted revisions return `ErrCompacted`.
-- [Watches](/concepts/watches) cannot start with a `start_revision` older than the compacted revision.
+- [Historical reads](./revisions.md) at compacted revisions return `ErrCompacted`.
+- [Watches](./watches.md) cannot start with a `start_revision` older than the compacted revision.
 
 ## Manual Compaction
 
@@ -35,7 +35,7 @@ dovetail-ctl --postgres-dsn="..." compact --revision=1000
 
 ## Automatic Compaction
 
-Dovetail supports automatic periodic compaction. When enabled, it compacts the store at regular intervals, retaining a configurable window of revision history. See the [Configuration](/admin-guide/configuration) guide for details.
+Dovetail supports automatic periodic compaction. When enabled, it compacts the store at regular intervals, retaining a configurable window of revision history. See the [Configuration](../admin-guide/configuration.md) guide for details.
 
 ## Best Practices
 

@@ -5,7 +5,7 @@ sidebar_position: 5
 
 # Transactions
 
-Transactions provide atomic compare-and-swap (CAS) operations. A transaction evaluates a set of conditions and executes one of two operation sets based on the result — all at a single [revision](/concepts/revisions). This is the same model as [etcd transactions](https://etcd.io/docs/v3.5/learning/api/#transaction).
+Transactions provide atomic compare-and-swap (CAS) operations. A transaction evaluates a set of conditions and executes one of two operation sets based on the result — all at a single [revision](./revisions.md). This is the same model as [etcd transactions](https://etcd.io/docs/v3.5/learning/api/#transaction).
 
 <img src="/img/transaction.svg" alt="Transaction Structure" style={{maxWidth: '100%', margin: '24px 0'}} />
 
@@ -25,9 +25,9 @@ Both success and failure branches can contain any combination of `Put`, `Range`,
 |--------|-----------------|
 | **VALUE** | The byte content of the key. |
 | **VERSION** | The number of modifications since the key was created. |
-| **CREATE** | The [CreateRevision](/concepts/revisions) of the key. |
-| **MOD** | The [ModRevision](/concepts/revisions) of the key. |
-| **LEASE** | The [lease](/concepts/leases) ID attached to the key. |
+| **CREATE** | The [CreateRevision](./revisions.md) of the key. |
+| **MOD** | The [ModRevision](./revisions.md) of the key. |
+| **LEASE** | The [lease](./leases.md) ID attached to the key. |
 
 ## Compare Operators
 

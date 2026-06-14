@@ -21,7 +21,7 @@ Watches provide real-time event notifications when keys are created, updated, or
 
 | Option | Description |
 |--------|-------------|
-| `start_revision` | Replay events starting from a specific [revision](/concepts/revisions). Useful for resuming after a disconnect. |
+| `start_revision` | Replay events starting from a specific [revision](./revisions.md). Useful for resuming after a disconnect. |
 | `progress_notify` | Request periodic progress notifications from the server, even when no events occur. |
 | `prev_kv` | Include the previous key-value pair in each event. |
 | `filters` | Filter events by type: `NOPUT` (only deletions) or `NODELETE` (only puts). |
@@ -37,13 +37,13 @@ Every watch event is one of two types:
 
 ## Resuming Watches
 
-Because Dovetail tracks [revisions](/concepts/revisions), a client can resume a watch from the last revision it processed. This makes watches resilient to network interruptions — no events are lost as long as the start revision has not been [compacted](/concepts/compaction).
+Because Dovetail tracks [revisions](./revisions.md), a client can resume a watch from the last revision it processed. This makes watches resilient to network interruptions — no events are lost as long as the start revision has not been [compacted](./compaction.md).
 
 ```bash
 # Watch all changes to /foo from revision 100 onward
 etcdctl --endpoints=localhost:3379 watch /foo --rev=100
 ```
 
-If the requested `start_revision` has already been compacted, the watch will fail with an `ErrCompacted` error. See [Compaction](/concepts/compaction) for details.
+If the requested `start_revision` has already been compacted, the watch will fail with an `ErrCompacted` error. See [Compaction](./compaction.md) for details.
 
 See the [etcd Watch API documentation](https://etcd.io/docs/v3.5/learning/api/#watch-api) for full protocol details.
