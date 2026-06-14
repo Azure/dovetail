@@ -201,4 +201,4 @@ Secure your deployment with TLS. Dovetail supports both server-side TLS and mutu
 
 Dovetail supports multi-tenancy through PostgreSQL schema-level isolation: each tenant gets a dedicated schema, database user, and its own set of Dovetail instances pointed at the appropriate `--postgres-dsn`. Tenants can share a PostgreSQL server or use dedicated databases for stronger isolation.
 
-For the model, see [Data Isolation](/concepts/namespaces) (including [Scaling](/concepts/namespaces#scaling) for the full menu of scale-out options). For the operational how-to, see [Namespace Management](namespace-management.md).
+For the model, see [Data Isolation](../concepts/namespaces.md) (including [Scaling](../concepts/namespaces.md#scaling) for the full menu of scale-out options). For the operational how-to, see [Namespace Management](namespace-management.md).

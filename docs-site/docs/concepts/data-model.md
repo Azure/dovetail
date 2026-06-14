@@ -27,7 +27,7 @@ Since events in `kv_events` are immutable once written, their values never chang
 
 This avoids transferring large values over the network from PostgreSQL on every read. Since values can be significantly larger than the keys and metadata that `kv_latest` stores, the cache saves substantial disk I/O and network bandwidth.
 
-The cache has two tiers: an in-memory layer for hot data, and an optional on-disk layer for larger working sets that can be enabled with `--cache-enabled` and tuned via the `--cache-disk-*` flags (see [Configuration Reference](/admin-guide/configuration)). New events are written into the cache at commit time, so subsequent reads for recently written data are served locally without a database round-trip. The cache is keyed by event ID, which is safe because events are append-only — an event ID always maps to the same data.
+The cache has two tiers: an in-memory layer for hot data, and an optional on-disk layer for larger working sets that can be enabled with `--cache-enabled` and tuned via the `--cache-disk-*` flags (see [Configuration Reference](../admin-guide/configuration.md)). New events are written into the cache at commit time, so subsequent reads for recently written data are served locally without a database round-trip. The cache is keyed by event ID, which is safe because events are append-only — an event ID always maps to the same data.
 
 ## Compaction
 
@@ -72,7 +72,7 @@ Because revisions are allocated ahead of time and committed asynchronously, a gi
 ## Performance Optimizations
 
 :::tip Tuning these knobs
-The defaults below work well for most workloads. For sizing guidance, PgBouncer formulas, and the full set of tunable flags, see the [PostgreSQL Backend Guide](/admin-guide/postgresql) and the [Configuration Reference](/admin-guide/configuration).
+The defaults below work well for most workloads. For sizing guidance, PgBouncer formulas, and the full set of tunable flags, see the [PostgreSQL Backend Guide](../admin-guide/postgresql.md) and the [Configuration Reference](../admin-guide/configuration.md).
 :::
 
 ### Write Batching
