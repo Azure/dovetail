@@ -141,10 +141,9 @@ func TestCreateServerCert(t *testing.T) {
 	caKeyFile := filepath.Join(tmpDir, "ca.key")
 
 	// Create server cert
-	err = createServerCert(tmpDir, caFile, caKeyFile, "test-server",
+	err = createServerCert(certConfig{outputDir: tmpDir, caFile: caFile, caKeyFile: caKeyFile, validDays: 365}, "test-server",
 		[]string{"localhost", "server.local"},
-		[]string{"127.0.0.1", "::1"},
-		365)
+		[]string{"127.0.0.1", "::1"})
 	if err != nil {
 		t.Fatalf("createServerCert() error = %v", err)
 	}
@@ -184,7 +183,7 @@ func TestCreateClientCert(t *testing.T) {
 	caKeyFile := filepath.Join(tmpDir, "ca.key")
 
 	// Create client cert
-	err = createClientCert(tmpDir, caFile, caKeyFile, "test-client", "Client Org", 365)
+	err = createClientCert(certConfig{outputDir: tmpDir, caFile: caFile, caKeyFile: caKeyFile, validDays: 365}, "test-client", "Client Org")
 	if err != nil {
 		t.Fatalf("createClientCert() error = %v", err)
 	}
@@ -281,13 +280,14 @@ func TestLoadCA_InvalidCert(t *testing.T) {
 func TestCreateServerCert_InvalidCA(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	err := createServerCert(tmpDir,
-		filepath.Join(tmpDir, "nonexistent.crt"),
-		filepath.Join(tmpDir, "nonexistent.key"),
-		"test-server",
+	err := createServerCert(certConfig{
+		outputDir: tmpDir,
+		caFile:    filepath.Join(tmpDir, "nonexistent.crt"),
+		caKeyFile: filepath.Join(tmpDir, "nonexistent.key"),
+		validDays: 365,
+	}, "test-server",
 		[]string{"localhost"},
-		[]string{"127.0.0.1"},
-		365)
+		[]string{"127.0.0.1"})
 
 	if err == nil {
 		t.Error("createServerCert() should fail with non-existent CA")
@@ -297,12 +297,12 @@ func TestCreateServerCert_InvalidCA(t *testing.T) {
 func TestCreateClientCert_InvalidCA(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	err := createClientCert(tmpDir,
-		filepath.Join(tmpDir, "nonexistent.crt"),
-		filepath.Join(tmpDir, "nonexistent.key"),
-		"test-client",
-		"Client Org",
-		365)
+	err := createClientCert(certConfig{
+		outputDir: tmpDir,
+		caFile:    filepath.Join(tmpDir, "nonexistent.crt"),
+		caKeyFile: filepath.Join(tmpDir, "nonexistent.key"),
+		validDays: 365,
+	}, "test-client", "Client Org")
 
 	if err == nil {
 		t.Error("createClientCert() should fail with non-existent CA")
