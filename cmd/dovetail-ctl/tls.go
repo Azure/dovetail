@@ -22,6 +22,16 @@ import (
 
 // TLS certificate management commands
 
+// certConfig holds common configuration for certificate creation commands.
+// Grouping these shared parameters avoids passing 6-7 individual arguments
+// through the call stack.
+type certConfig struct {
+	outputDir string
+	caFile    string
+	caKeyFile string
+	validDays int
+}
+
 func NewTLSCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "tls",
@@ -65,13 +75,10 @@ func NewCreateCACommand() *cobra.Command {
 
 func NewCreateServerCertCommand() *cobra.Command {
 	var (
-		outputDir  string
-		caFile     string
-		caKeyFile  string
+		cfg        certConfig
 		serverName string
 		hostnames  []string
 		ips        []string
-		validDays  int
 	)
 
 	cmd := &cobra.Command{
@@ -79,17 +86,17 @@ func NewCreateServerCertCommand() *cobra.Command {
 		Short: "Create a server certificate signed by CA",
 		Long:  "Generate a server certificate and private key signed by the specified CA",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return createServerCert(outputDir, caFile, caKeyFile, serverName, hostnames, ips, validDays)
+			return createServerCert(cfg, serverName, hostnames, ips)
 		},
 	}
 
-	cmd.Flags().StringVar(&outputDir, "output-dir", ".", "Directory to write server certificate files")
-	cmd.Flags().StringVar(&caFile, "ca-file", "ca.crt", "CA certificate file")
-	cmd.Flags().StringVar(&caKeyFile, "ca-key-file", "ca.key", "CA private key file")
+	cmd.Flags().StringVar(&cfg.outputDir, "output-dir", ".", "Directory to write server certificate files")
+	cmd.Flags().StringVar(&cfg.caFile, "ca-file", "ca.crt", "CA certificate file")
+	cmd.Flags().StringVar(&cfg.caKeyFile, "ca-key-file", "ca.key", "CA private key file")
 	cmd.Flags().StringVar(&serverName, "server-name", "dovetail-server", "Name for the server certificate")
 	cmd.Flags().StringSliceVar(&hostnames, "hostnames", []string{"localhost", "dovetail"}, "Hostnames for the certificate")
 	cmd.Flags().StringSliceVar(&ips, "ips", []string{"127.0.0.1", "::1"}, "IP addresses for the certificate")
-	cmd.Flags().IntVar(&validDays, "valid-days", 365, "Certificate validity in days (default: 1 year)")
+	cmd.Flags().IntVar(&cfg.validDays, "valid-days", 365, "Certificate validity in days (default: 1 year)")
 
 	cmd.MarkFlagRequired("ca-file")
 	cmd.MarkFlagRequired("ca-key-file")
@@ -99,12 +106,9 @@ func NewCreateServerCertCommand() *cobra.Command {
 
 func NewCreateClientCertCommand() *cobra.Command {
 	var (
-		outputDir    string
-		caFile       string
-		caKeyFile    string
+		cfg          certConfig
 		clientName   string
 		organization string
-		validDays    int
 	)
 
 	cmd := &cobra.Command{
@@ -112,16 +116,16 @@ func NewCreateClientCertCommand() *cobra.Command {
 		Short: "Create a client certificate signed by CA",
 		Long:  "Generate a client certificate and private key signed by the specified CA for client authentication",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return createClientCert(outputDir, caFile, caKeyFile, clientName, organization, validDays)
+			return createClientCert(cfg, clientName, organization)
 		},
 	}
 
-	cmd.Flags().StringVar(&outputDir, "output-dir", ".", "Directory to write client certificate files")
-	cmd.Flags().StringVar(&caFile, "ca-file", "ca.crt", "CA certificate file")
-	cmd.Flags().StringVar(&caKeyFile, "ca-key-file", "ca.key", "CA private key file")
+	cmd.Flags().StringVar(&cfg.outputDir, "output-dir", ".", "Directory to write client certificate files")
+	cmd.Flags().StringVar(&cfg.caFile, "ca-file", "ca.crt", "CA certificate file")
+	cmd.Flags().StringVar(&cfg.caKeyFile, "ca-key-file", "ca.key", "CA private key file")
 	cmd.Flags().StringVar(&clientName, "client-name", "dovetail-client", "Name for the client certificate")
-	cmd.Flags().StringVar(&organization, "organization", "Dovetail Client", "Organization name for client")
-	cmd.Flags().IntVar(&validDays, "valid-days", 365, "Certificate validity in days (default: 1 year)")
+	cmd.Flags().StringVar(&organization, "organization", "Dovetail Client", "Client organization name")
+	cmd.Flags().IntVar(&cfg.validDays, "valid-days", 365, "Certificate validity in days (default: 1 year)")
 
 	cmd.MarkFlagRequired("ca-file")
 	cmd.MarkFlagRequired("ca-key-file")
@@ -205,11 +209,11 @@ func createCA(outputDir, caName, organization, country string, validDays int) er
 	return nil
 }
 
-func createServerCert(outputDir, caFile, caKeyFile, serverName string, hostnames, ips []string, validDays int) error {
+func createServerCert(cfg certConfig, serverName string, hostnames, ips []string) error {
 	fmt.Printf("Creating server certificate '%s'...\n", serverName)
 
 	// Load CA certificate and key
-	caCert, caKey, err := loadCA(caFile, caKeyFile)
+	caCert, caKey, err := loadCA(cfg.caFile, cfg.caKeyFile)
 	if err != nil {
 		return fmt.Errorf("failed to load CA: %w", err)
 	}
@@ -236,7 +240,7 @@ func createServerCert(outputDir, caFile, caKeyFile, serverName string, hostnames
 			CommonName:   serverName,
 		},
 		NotBefore:   time.Now(),
-		NotAfter:    time.Now().Add(time.Duration(validDays) * 24 * time.Hour),
+		NotAfter:    time.Now().Add(time.Duration(cfg.validDays) * 24 * time.Hour),
 		KeyUsage:    x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		DNSNames:    hostnames,
@@ -250,7 +254,7 @@ func createServerCert(outputDir, caFile, caKeyFile, serverName string, hostnames
 	}
 
 	// Write server certificate
-	serverCertPath := filepath.Join(outputDir, "server.crt")
+	serverCertPath := filepath.Join(cfg.outputDir, "server.crt")
 	serverCertFile, err := os.Create(serverCertPath)
 	if err != nil {
 		return fmt.Errorf("failed to create server certificate file: %w", err)
@@ -262,7 +266,7 @@ func createServerCert(outputDir, caFile, caKeyFile, serverName string, hostnames
 	}
 
 	// Write server private key
-	serverKeyPath := filepath.Join(outputDir, "server.key")
+	serverKeyPath := filepath.Join(cfg.outputDir, "server.key")
 	serverKeyFile, err := os.Create(serverKeyPath)
 	if err != nil {
 		return fmt.Errorf("failed to create server key file: %w", err)
@@ -285,18 +289,18 @@ func createServerCert(outputDir, caFile, caKeyFile, serverName string, hostnames
 
 	fmt.Printf("✓ Server certificate created: %s\n", serverCertPath)
 	fmt.Printf("✓ Server private key created: %s\n", serverKeyPath)
-	fmt.Printf("  Certificate valid for %d days\n", validDays)
+	fmt.Printf("  Certificate valid for %d days\n", cfg.validDays)
 	fmt.Printf("  DNS names: %v\n", hostnames)
 	fmt.Printf("  IP addresses: %v\n", ips)
 
 	return nil
 }
 
-func createClientCert(outputDir, caFile, caKeyFile, clientName, organization string, validDays int) error {
+func createClientCert(cfg certConfig, clientName, organization string) error {
 	fmt.Printf("Creating client certificate '%s'...\n", clientName)
 
 	// Load CA certificate and key
-	caCert, caKey, err := loadCA(caFile, caKeyFile)
+	caCert, caKey, err := loadCA(cfg.caFile, cfg.caKeyFile)
 	if err != nil {
 		return fmt.Errorf("failed to load CA: %w", err)
 	}
@@ -315,7 +319,7 @@ func createClientCert(outputDir, caFile, caKeyFile, clientName, organization str
 			CommonName:   clientName,
 		},
 		NotBefore:   time.Now(),
-		NotAfter:    time.Now().Add(time.Duration(validDays) * 24 * time.Hour),
+		NotAfter:    time.Now().Add(time.Duration(cfg.validDays) * 24 * time.Hour),
 		KeyUsage:    x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
@@ -327,7 +331,7 @@ func createClientCert(outputDir, caFile, caKeyFile, clientName, organization str
 	}
 
 	// Write client certificate
-	clientCertPath := filepath.Join(outputDir, clientName+".crt")
+	clientCertPath := filepath.Join(cfg.outputDir, clientName+".crt")
 	clientCertFile, err := os.Create(clientCertPath)
 	if err != nil {
 		return fmt.Errorf("failed to create client certificate file: %w", err)
@@ -339,7 +343,7 @@ func createClientCert(outputDir, caFile, caKeyFile, clientName, organization str
 	}
 
 	// Write client private key
-	clientKeyPath := filepath.Join(outputDir, clientName+".key")
+	clientKeyPath := filepath.Join(cfg.outputDir, clientName+".key")
 	clientKeyFile, err := os.Create(clientKeyPath)
 	if err != nil {
 		return fmt.Errorf("failed to create client key file: %w", err)
@@ -362,7 +366,7 @@ func createClientCert(outputDir, caFile, caKeyFile, clientName, organization str
 
 	fmt.Printf("✓ Client certificate created: %s\n", clientCertPath)
 	fmt.Printf("✓ Client private key created: %s\n", clientKeyPath)
-	fmt.Printf("  Certificate valid for %d days\n", validDays)
+	fmt.Printf("  Certificate valid for %d days\n", cfg.validDays)
 	fmt.Printf("  Organization: %s\n", organization)
 
 	return nil
