@@ -4,7 +4,7 @@
 package partmap
 
 import (
-	"fmt"
+	"errors"
 	"sync"
 
 	"github.com/cespare/xxhash"
@@ -96,7 +96,7 @@ func (s *syncMap[V]) getOrCreate(key string, fn func() (V, error)) (V, error) {
 
 func (s *syncMap[V]) mutate(key string, fn func(value V) (V, error)) error {
 	if fn == nil {
-		return fmt.Errorf("fn is nil")
+		return errors.New("fn is nil")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -326,7 +327,7 @@ func createClientCert(outputDir, caFile, caKeyFile, clientName, organization str
 	}
 
 	// Write client certificate
-	clientCertPath := filepath.Join(outputDir, fmt.Sprintf("%s.crt", clientName))
+	clientCertPath := filepath.Join(outputDir, clientName+".crt")
 	clientCertFile, err := os.Create(clientCertPath)
 	if err != nil {
 		return fmt.Errorf("failed to create client certificate file: %w", err)
@@ -338,7 +339,7 @@ func createClientCert(outputDir, caFile, caKeyFile, clientName, organization str
 	}
 
 	// Write client private key
-	clientKeyPath := filepath.Join(outputDir, fmt.Sprintf("%s.key", clientName))
+	clientKeyPath := filepath.Join(outputDir, clientName+".key")
 	clientKeyFile, err := os.Create(clientKeyPath)
 	if err != nil {
 		return fmt.Errorf("failed to create client key file: %w", err)
@@ -377,7 +378,7 @@ func loadCA(caFile, caKeyFile string) (*x509.Certificate, interface{}, error) {
 
 	caCertBlock, _ := pem.Decode(caCertPEM)
 	if caCertBlock == nil {
-		return nil, nil, fmt.Errorf("failed to decode CA certificate PEM")
+		return nil, nil, errors.New("failed to decode CA certificate PEM")
 	}
 
 	caCert, err := x509.ParseCertificate(caCertBlock.Bytes)
@@ -393,7 +394,7 @@ func loadCA(caFile, caKeyFile string) (*x509.Certificate, interface{}, error) {
 
 	caKeyBlock, _ := pem.Decode(caKeyPEM)
 	if caKeyBlock == nil {
-		return nil, nil, fmt.Errorf("failed to decode CA private key PEM")
+		return nil, nil, errors.New("failed to decode CA private key PEM")
 	}
 
 	caKey, err := x509.ParsePKCS8PrivateKey(caKeyBlock.Bytes)

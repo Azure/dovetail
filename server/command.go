@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/rand"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2089,18 +2090,18 @@ func summarizeInts(vals []int) string {
 		// Show all values for small slices
 		var parts []string
 		for _, v := range vals {
-			parts = append(parts, fmt.Sprintf("%d", v))
+			parts = append(parts, strconv.Itoa(v))
 		}
 		return "[" + strings.Join(parts, ",") + "]"
 	}
 	// For large slices, show first 4 and last 4
 	var parts []string
 	for _, v := range vals[:4] {
-		parts = append(parts, fmt.Sprintf("%d", v))
+		parts = append(parts, strconv.Itoa(v))
 	}
 	parts = append(parts, "...")
 	for _, v := range vals[len(vals)-4:] {
-		parts = append(parts, fmt.Sprintf("%d", v))
+		parts = append(parts, strconv.Itoa(v))
 	}
 	return "[" + strings.Join(parts, ",") + "]"
 }

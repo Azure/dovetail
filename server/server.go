@@ -467,7 +467,7 @@ func (s *Server) configureTLS() (*tls.Config, error) {
 	// Configure client certificate authentication if enabled
 	if s.opts.ClientCertAuth {
 		if s.opts.TrustedCAFile == "" {
-			return nil, fmt.Errorf("client cert auth enabled but no trusted CA file specified")
+			return nil, errors.New("client cert auth enabled but no trusted CA file specified")
 		}
 
 		// Load CA certificate for client verification
@@ -478,7 +478,7 @@ func (s *Server) configureTLS() (*tls.Config, error) {
 
 		caCertPool := x509.NewCertPool()
 		if !caCertPool.AppendCertsFromPEM(caCert) {
-			return nil, fmt.Errorf("failed to parse trusted CA certificate")
+			return nil, errors.New("failed to parse trusted CA certificate")
 		}
 
 		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert

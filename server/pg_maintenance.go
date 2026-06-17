@@ -617,7 +617,7 @@ func (w *PGMaintenanceWorker) executeVacuum(ctx context.Context, table string) (
 	if w.config.VacuumParallelWorkers > 0 {
 		query = fmt.Sprintf("VACUUM (PARALLEL %d) %s", w.config.VacuumParallelWorkers, table)
 	} else {
-		query = fmt.Sprintf("VACUUM %s", table)
+		query = fmt.Sprintf("VACUUM %s", table) //nolint:perfsprint
 	}
 	_, err := w.pool.Exec(ctx, query)
 	dur := time.Since(start)
@@ -632,7 +632,7 @@ func (w *PGMaintenanceWorker) executeVacuum(ctx context.Context, table string) (
 // executeAnalyze runs ANALYZE on a table.
 func (w *PGMaintenanceWorker) executeAnalyze(ctx context.Context, table string) (time.Duration, error) {
 	start := time.Now()
-	query := fmt.Sprintf("ANALYZE %s", table)
+	query := fmt.Sprintf("ANALYZE %s", table) //nolint:perfsprint
 	_, err := w.pool.Exec(ctx, query)
 	dur := time.Since(start)
 	if err != nil {
@@ -646,7 +646,7 @@ func (w *PGMaintenanceWorker) executeAnalyze(ctx context.Context, table string) 
 // executeReindex runs REINDEX CONCURRENTLY on an index.
 func (w *PGMaintenanceWorker) executeReindex(ctx context.Context, index string) (time.Duration, error) {
 	start := time.Now()
-	query := fmt.Sprintf("REINDEX INDEX CONCURRENTLY %s", index)
+	query := fmt.Sprintf("REINDEX INDEX CONCURRENTLY %s", index) //nolint:perfsprint
 	_, err := w.pool.Exec(ctx, query)
 	dur := time.Since(start)
 	if err != nil {

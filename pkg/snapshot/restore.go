@@ -5,6 +5,7 @@ package snapshot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -59,7 +60,7 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 
 	if hasData {
 		if !r.opts.Force {
-			return fmt.Errorf("database contains existing data; use --force to clear and restore")
+			return errors.New("database contains existing data; use --force to clear and restore")
 		}
 		// Clear existing data
 		if err := r.clearData(ctx); err != nil {

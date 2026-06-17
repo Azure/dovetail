@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	_ "net/http/pprof"
@@ -541,7 +542,7 @@ func resolvePostgresDSN(cmd *cobra.Command) (dsn string, source string, err erro
 		return fileDSN, "file (" + dsnFileSource + ")", nil
 	}
 
-	return "", "", fmt.Errorf("postgres DSN required: use --postgres-dsn, --postgres-dsn-file, DOVETAIL_POSTGRES_DSN, or DOVETAIL_POSTGRES_DSN_FILE")
+	return "", "", errors.New("postgres DSN required: use --postgres-dsn, --postgres-dsn-file, DOVETAIL_POSTGRES_DSN, or DOVETAIL_POSTGRES_DSN_FILE")
 }
 
 func main() {

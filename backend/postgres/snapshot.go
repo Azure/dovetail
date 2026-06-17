@@ -67,7 +67,7 @@ func (s *Snapshot) Close() error {
 // Returns 0 if the table is empty.
 func (s *Snapshot) GetMaxRevision(ctx context.Context) (int64, error) {
 	if s.closed {
-		return 0, fmt.Errorf("snapshot is closed")
+		return 0, errors.New("snapshot is closed")
 	}
 
 	var maxRev *int64
@@ -86,7 +86,7 @@ func (s *Snapshot) GetMaxRevision(ctx context.Context) (int64, error) {
 // Returns 0 if the table is empty.
 func (s *Snapshot) GetMinRevision(ctx context.Context) (int64, error) {
 	if s.closed {
-		return 0, fmt.Errorf("snapshot is closed")
+		return 0, errors.New("snapshot is closed")
 	}
 
 	var minRev *int64
@@ -105,7 +105,7 @@ func (s *Snapshot) GetMinRevision(ctx context.Context) (int64, error) {
 // This is a postgres-native operation that bypasses the legacy kv table.
 func (s *Snapshot) GetLatestEvent(ctx context.Context, key []byte) (*Event, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	var event Event
@@ -139,7 +139,7 @@ func (s *Snapshot) GetLatestEvent(ctx context.Context, key []byte) (*Event, erro
 // This is a postgres-native operation that bypasses the legacy kv table.
 func (s *Snapshot) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map[string]*Event, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	if len(keys) == 0 {
@@ -183,7 +183,7 @@ func (s *Snapshot) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map
 // This is used for the split query approach where events can be cached by event_id.
 func (s *Snapshot) BatchGetLatestEventIDs(ctx context.Context, keys [][]byte) (map[string]int64, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	if len(keys) == 0 {
@@ -219,7 +219,7 @@ func (s *Snapshot) BatchGetLatestEventIDs(ctx context.Context, keys [][]byte) (m
 // This is used for the split query approach where events can be cached by event_id.
 func (s *Snapshot) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	if len(eventIDs) == 0 {
@@ -259,7 +259,7 @@ func (s *Snapshot) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (m
 // not needed, avoiding the overhead of transferring large values.
 func (s *Snapshot) BatchGetLatestMetadata(ctx context.Context, keys [][]byte) (map[string]*backend.EventMetadata, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	if len(keys) == 0 {
@@ -300,7 +300,7 @@ func (s *Snapshot) BatchGetLatestMetadata(ctx context.Context, keys [][]byte) (m
 // Returns event_id, found, error.
 func (s *Snapshot) GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error) {
 	if s.closed {
-		return 0, false, fmt.Errorf("snapshot is closed")
+		return 0, false, errors.New("snapshot is closed")
 	}
 
 	var eventID int64
@@ -320,7 +320,7 @@ func (s *Snapshot) GetLatestEventID(ctx context.Context, key []byte) (int64, boo
 // Returns entries in key order.
 func (s *Snapshot) RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]LatestEntry, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	var rows pgx.Rows
@@ -384,7 +384,7 @@ func (s *Snapshot) RangeLatestEventIDs(ctx context.Context, startKey, endKey []b
 // Caller must call Close() when done.
 func (s *Snapshot) RangeLatestEventIDsIter(ctx context.Context, startKey, endKey []byte) (backend.LatestEntryIterator, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	var rows pgx.Rows
@@ -421,7 +421,7 @@ func (s *Snapshot) RangeLatestEventIDsIter(ctx context.Context, startKey, endKey
 // Queries kv_events directly for revision <= requested.
 func (s *Snapshot) GetEventAtRevision(ctx context.Context, key []byte, revision int64) (*Event, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	var event Event
@@ -453,7 +453,7 @@ func (s *Snapshot) GetEventAtRevision(ctx context.Context, key []byte, revision 
 // preventing pgx from having to drain unconsumed rows on early exit.
 func (s *Snapshot) ForEachEventInRevisionRange(ctx context.Context, minRevision, maxRevision int64, limit int, fn func(*Event) bool) error {
 	if s.closed {
-		return fmt.Errorf("snapshot is closed")
+		return errors.New("snapshot is closed")
 	}
 
 	// Use a LEFT JOIN to include previous event data, avoiding the need for
@@ -505,7 +505,7 @@ func (s *Snapshot) ForEachEventInRevisionRange(ctx context.Context, minRevision,
 //   - key != nil && rangeEnd != nil: range match (WHERE e.key >= $3 AND e.key < $4)
 func (s *Snapshot) ForEachEventInRevisionRangeFiltered(ctx context.Context, minRevision, maxRevision int64, limit int, key, rangeEnd []byte, fn func(*Event) bool) error {
 	if s.closed {
-		return fmt.Errorf("snapshot is closed")
+		return errors.New("snapshot is closed")
 	}
 
 	// Fast path: no key filter — delegate to the existing unfiltered method.
@@ -574,7 +574,7 @@ func (s *Snapshot) ForEachEventInRevisionRangeFiltered(ctx context.Context, minR
 // GetLeaseNew retrieves lease information.
 func (s *Snapshot) GetLeaseNew(ctx context.Context, leaseID int64) (*LeaseEntry, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	var lease LeaseEntry
@@ -598,7 +598,7 @@ func (s *Snapshot) GetLeaseNew(ctx context.Context, leaseID int64) (*LeaseEntry,
 // limit results (ordered by lease_id). A limit of 0 returns all.
 func (s *Snapshot) GetExpiredLeases(ctx context.Context, limit int) ([]*LeaseEntry, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	query := `
@@ -637,7 +637,7 @@ func (s *Snapshot) GetExpiredLeases(ctx context.Context, limit int) ([]*LeaseEnt
 // GetKeysForLease returns all keys attached to a lease.
 func (s *Snapshot) GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	rows, err := s.tx.Query(ctx, `SELECT key FROM kv_key_leases WHERE lease_id = $1`, leaseID)
@@ -666,7 +666,7 @@ func (s *Snapshot) GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte
 // Returns a map of lease_id to the list of keys attached to that lease.
 func (s *Snapshot) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[int64][][]byte, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	if len(leaseIDs) == 0 {
@@ -699,7 +699,7 @@ func (s *Snapshot) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[
 // ListAllLeases returns all active leases.
 func (s *Snapshot) ListAllLeases(ctx context.Context) ([]*LeaseEntry, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	rows, err := s.tx.Query(ctx, `
@@ -731,7 +731,7 @@ func (s *Snapshot) ListAllLeases(ctx context.Context) ([]*LeaseEntry, error) {
 // GetEventByID retrieves a single event by its event_id.
 func (s *Snapshot) GetEventByID(ctx context.Context, eventID int64) (*Event, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	var event Event
@@ -759,7 +759,7 @@ func (s *Snapshot) GetEventByID(ctx context.Context, eventID int64) (*Event, err
 // If limit > 0, at most limit entries are returned. Pass 0 for unlimited.
 func (s *Snapshot) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (backend.WatchIndexIterator, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	var query string
@@ -811,7 +811,7 @@ func (s *Snapshot) ScanWatchIndex(ctx context.Context, patternType backend.Watch
 // GetCompactedRevision retrieves the compacted revision from storage.
 func (s *Snapshot) GetCompactedRevision(ctx context.Context) (int64, error) {
 	if s.closed {
-		return 0, fmt.Errorf("snapshot is closed")
+		return 0, errors.New("snapshot is closed")
 	}
 
 	var revision int64
@@ -833,7 +833,7 @@ func (s *Snapshot) GetCompactedRevision(ctx context.Context) (int64, error) {
 // Returns (entries, totalCount, hasMore, error).
 func (s *Snapshot) RangeLatestWithOptions(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
 	if s.closed {
-		return nil, 0, false, fmt.Errorf("snapshot is closed")
+		return nil, 0, false, errors.New("snapshot is closed")
 	}
 
 	// Handle CountOnly mode
@@ -1054,7 +1054,7 @@ func (s *Snapshot) buildOrderByClause(target backend.SortTarget, order backend.S
 // Returns LatestEntry pairs for cache-based value fetching.
 func (s *Snapshot) RangeAtRevisionWithOptions(ctx context.Context, revision int64, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
 	if s.closed {
-		return nil, 0, false, fmt.Errorf("snapshot is closed")
+		return nil, 0, false, errors.New("snapshot is closed")
 	}
 
 	// Handle CountOnly mode
@@ -1298,7 +1298,7 @@ func (s *Snapshot) buildHistoricalOrderByClause(target backend.SortTarget, order
 // avoiding loading all values into memory unless PrevKv is needed.
 func (s *Snapshot) QueryDeleteCandidates(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64) ([]backend.DeleteCandidate, bool, error) {
 	if s.closed {
-		return nil, false, fmt.Errorf("snapshot is closed")
+		return nil, false, errors.New("snapshot is closed")
 	}
 
 	var query string
@@ -1385,7 +1385,7 @@ func (s *Snapshot) QueryDeleteCandidates(ctx context.Context, startKey, endKey [
 // Returns count of candidates processed.
 func (s *Snapshot) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
 	if s.closed {
-		return 0, fmt.Errorf("snapshot is closed")
+		return 0, errors.New("snapshot is closed")
 	}
 
 	var query string

@@ -6,6 +6,7 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -122,7 +123,7 @@ func (c *RemoteRevisionClient) Start(ctx context.Context) error {
 		return fmt.Errorf("failed to get leader: %w", err)
 	}
 	if leader == nil {
-		return fmt.Errorf("no leader available")
+		return errors.New("no leader available")
 	}
 
 	return c.connectToLeader(leader.GRPCAddress)
@@ -167,7 +168,7 @@ func (c *RemoteRevisionClient) connectToLeader(address string) error {
 func (c *RemoteRevisionClient) AllocateRevisions(ctx context.Context, count int) (start, end int64, err error) {
 	client := c.getClient()
 	if client == nil {
-		return 0, 0, fmt.Errorf("not connected to leader")
+		return 0, 0, errors.New("not connected to leader")
 	}
 
 	// Add timeout if not already set
@@ -191,7 +192,7 @@ func (c *RemoteRevisionClient) AllocateRevisions(ctx context.Context, count int)
 func (c *RemoteRevisionClient) MarkComplete(ctx context.Context, revisions []int64) error {
 	client := c.getClient()
 	if client == nil {
-		return fmt.Errorf("not connected to leader")
+		return errors.New("not connected to leader")
 	}
 
 	// Add timeout if not already set
@@ -215,7 +216,7 @@ func (c *RemoteRevisionClient) MarkComplete(ctx context.Context, revisions []int
 func (c *RemoteRevisionClient) GetWatermark(ctx context.Context) (int64, error) {
 	client := c.getClient()
 	if client == nil {
-		return 0, fmt.Errorf("not connected to leader")
+		return 0, errors.New("not connected to leader")
 	}
 
 	// Add timeout if not already set

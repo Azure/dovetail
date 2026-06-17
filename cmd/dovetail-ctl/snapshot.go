@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -144,7 +145,7 @@ Examples:
 				return runSnapshotSaveGRPC(args[0], endpoints, timeout)
 			}
 			if dsn == "" {
-				return fmt.Errorf("either --endpoints or --dsn is required")
+				return errors.New("either --endpoints or --dsn is required")
 			}
 			return runSnapshotSave(args[0], dsn, timeout)
 		},
@@ -262,7 +263,7 @@ func runSnapshotSave(snapshotPath, dsn string, timeout time.Duration) error {
 	// Verify snapshot supports export
 	source, ok := snap.(snapshot.SnapshotSource)
 	if !ok {
-		return fmt.Errorf("backend does not support snapshot export")
+		return errors.New("backend does not support snapshot export")
 	}
 
 	// Export to bbolt file
@@ -381,7 +382,7 @@ func runSnapshotVerify(snapshotPath string) error {
 	err = db.View(func(tx *bbolt.Tx) error {
 		for _, name := range requiredBuckets {
 			if tx.Bucket([]byte(name)) == nil {
-				issues = append(issues, fmt.Sprintf("missing required bucket: %s", name))
+				issues = append(issues, "missing required bucket: "+name)
 			}
 		}
 		return nil
@@ -474,7 +475,7 @@ func runSnapshotRestore(snapshotPath, dsn string, force, dryRun bool, timeout ti
 	}
 
 	if dsn == "" {
-		return fmt.Errorf("--dsn or --endpoints is required for restore (omit for --dry-run)")
+		return errors.New("--dsn or --endpoints is required for restore (omit for --dry-run)")
 	}
 
 	// Create a PostgreSQL connection pool

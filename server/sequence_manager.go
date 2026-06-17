@@ -4,6 +4,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 
@@ -135,7 +136,7 @@ func (sm *SequenceManager) getOrCreateSequencer(seqKey []byte) (backend.Sequence
 
 	default:
 		// Fallback: try CAS-based sequencer for backends that support it
-		return nil, fmt.Errorf("backend does not support sequencer creation")
+		return nil, errors.New("backend does not support sequencer creation")
 	}
 
 	// Cache the sequencer

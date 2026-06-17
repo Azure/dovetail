@@ -5,6 +5,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/Azure/dovetail/backend"
@@ -112,7 +113,7 @@ func (i *StreamingIterator) Valid() bool {
 // Next advances the iterator to the next key-value pair
 func (i *StreamingIterator) Next() error {
 	if i.closed {
-		return fmt.Errorf("iterator is closed")
+		return errors.New("iterator is closed")
 	}
 	if i.err != nil {
 		return i.err
@@ -201,7 +202,7 @@ func (i *StreamingLatestEntryIterator) Valid() bool {
 // Next advances the iterator to the next entry
 func (i *StreamingLatestEntryIterator) Next() error {
 	if i.closed {
-		return fmt.Errorf("iterator is closed")
+		return errors.New("iterator is closed")
 	}
 	if i.err != nil {
 		return i.err

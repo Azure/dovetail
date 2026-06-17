@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -581,7 +582,7 @@ func (s *RevisionSequencer) broadcastWatermark(newVisible int64) {
 	defer cancel()
 
 	// Use fmt.Sprintf to convert int64 to string since pg_notify requires text payload
-	payload := fmt.Sprintf("%d", newVisible)
+	payload := strconv.FormatInt(newVisible, 10)
 	if err := s.notifier.Broadcast(ctx, "watermark_advance", payload); err != nil {
 		logger.Warn("Failed to broadcast watermark", "watermark", newVisible, "error", err)
 	}
@@ -750,7 +751,7 @@ func (s *RevisionSequencer) IsLeader() bool {
 // Should be called when this instance becomes a follower.
 func (s *RevisionSequencer) StartFollowerListener(ctx context.Context) error {
 	if s.pool == nil {
-		return fmt.Errorf("pool is nil")
+		return errors.New("pool is nil")
 	}
 
 	s.ensureNotifier()

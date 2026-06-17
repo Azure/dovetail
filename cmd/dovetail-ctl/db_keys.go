@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -163,7 +164,7 @@ Examples:
   dovetail-ctl db keys delete --dsn="..." --prefix="/old-data/" --force`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if prefix == "" && start == "" && end == "" {
-				return fmt.Errorf("at least one of --prefix, --start, or --end must be specified")
+				return errors.New("at least one of --prefix, --start, or --end must be specified")
 			}
 			return runKeysDelete(flags, prefix, start, end, dryRun, force, batchSize)
 		},
@@ -389,7 +390,7 @@ func runKeysDelete(flags dbFlags, prefix, start, end string, dryRun, force bool,
 	}
 
 	// Count affected keys
-	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM kv_latest WHERE %s`, whereClause)
+	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM kv_latest WHERE %s`, whereClause) //nolint:perfsprint
 	var count int64
 	err = pool.QueryRow(ctx, countQuery, args...).Scan(&count)
 	if err != nil {

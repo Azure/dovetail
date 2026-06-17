@@ -6,6 +6,7 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -55,7 +56,7 @@ func (s *RevisionService) Start(address string, tlsConfig *tls.Config) error {
 	defer s.mu.Unlock()
 
 	if s.started {
-		return fmt.Errorf("revision service already started")
+		return errors.New("revision service already started")
 	}
 
 	listener, err := net.Listen("tcp", address)

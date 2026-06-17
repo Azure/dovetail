@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -34,7 +35,7 @@ type RestoreResult struct {
 // A fresh/initial state (0 rows in kv_events) is treated as empty.
 func (s *Store) Restore(ctx context.Context, snapshotPath string, force bool) (*RestoreResult, error) {
 	if s.pool == nil {
-		return nil, fmt.Errorf("restore requires a PostgreSQL backend")
+		return nil, errors.New("restore requires a PostgreSQL backend")
 	}
 
 	// Warn if active watch streams exist
@@ -176,7 +177,7 @@ func (h *restoreHandler) Restore(stream pb.RestoreService_RestoreServer) error {
 
 	metadata := firstMsg.GetMetadata()
 	if metadata == nil {
-		return fmt.Errorf("first message must contain restore metadata")
+		return errors.New("first message must contain restore metadata")
 	}
 
 	// Create temp file for the snapshot. We stage uploads under the
@@ -210,7 +211,7 @@ func (h *restoreHandler) Restore(stream pb.RestoreService_RestoreServer) error {
 		chunk := msg.GetChunk()
 		if chunk == nil {
 			tmpFile.Close()
-			return fmt.Errorf("expected chunk message after metadata")
+			return errors.New("expected chunk message after metadata")
 		}
 
 		// Enforce the configured upload cap before writing this chunk so that

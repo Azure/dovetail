@@ -42,7 +42,7 @@ func (s *StatelessSnapshot) Close() error {
 // This is the core method for Range queries - it doesn't join with kv_events.
 func (s *StatelessSnapshot) RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]LatestEntry, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	var rows pgx.Rows
@@ -108,7 +108,7 @@ func (s *StatelessSnapshot) RangeLatestEventIDs(ctx context.Context, startKey, e
 // Caller must call Close() when done.
 func (s *StatelessSnapshot) RangeLatestEventIDsIter(ctx context.Context, startKey, endKey []byte) (backend.LatestEntryIterator, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	var rows pgx.Rows
@@ -144,7 +144,7 @@ func (s *StatelessSnapshot) RangeLatestEventIDsIter(ctx context.Context, startKe
 // BatchGetEventsByIDs fetches events by their event_ids from kv_events.
 func (s *StatelessSnapshot) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	if len(eventIDs) == 0 {
@@ -182,7 +182,7 @@ func (s *StatelessSnapshot) BatchGetEventsByIDs(ctx context.Context, eventIDs []
 // GetLatestEventID returns the event_id for a key from kv_latest only.
 func (s *StatelessSnapshot) GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error) {
 	if s.closed {
-		return 0, false, fmt.Errorf("snapshot is closed")
+		return 0, false, errors.New("snapshot is closed")
 	}
 
 	var eventID int64
@@ -201,7 +201,7 @@ func (s *StatelessSnapshot) GetLatestEventID(ctx context.Context, key []byte) (i
 // GetEventByID retrieves a single event by its event_id.
 func (s *StatelessSnapshot) GetEventByID(ctx context.Context, eventID int64) (*Event, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	var event Event
@@ -226,7 +226,7 @@ func (s *StatelessSnapshot) GetEventByID(ctx context.Context, eventID int64) (*E
 // GetLatestEvent retrieves the latest event for a key (single query with JOIN).
 func (s *StatelessSnapshot) GetLatestEvent(ctx context.Context, key []byte) (*Event, error) {
 	if s.closed {
-		return nil, fmt.Errorf("snapshot is closed")
+		return nil, errors.New("snapshot is closed")
 	}
 
 	var event Event
@@ -258,7 +258,7 @@ func (s *StatelessSnapshot) GetLatestEvent(ctx context.Context, key []byte) (*Ev
 // Returns (entries, totalCount, hasMore, error).
 func (s *StatelessSnapshot) RangeLatestWithOptions(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
 	if s.closed {
-		return nil, 0, false, fmt.Errorf("snapshot is closed")
+		return nil, 0, false, errors.New("snapshot is closed")
 	}
 
 	// Handle CountOnly mode

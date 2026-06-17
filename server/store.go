@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -518,10 +519,10 @@ func (s *Store) Begin(ctx context.Context) (*Transaction, error) {
 // contending with the shared write pool. Otherwise, it falls back to Begin().
 func (s *Store) BeginLease(ctx context.Context) (*Transaction, error) {
 	if s.closed.Load() {
-		return nil, fmt.Errorf("store is closed")
+		return nil, errors.New("store is closed")
 	}
 	if s.restoring.Load() {
-		return nil, fmt.Errorf("store is restoring from snapshot")
+		return nil, errors.New("store is restoring from snapshot")
 	}
 
 	var backendTxn backend.Txn
@@ -558,10 +559,10 @@ func (s *Store) BeginLease(ctx context.Context) (*Transaction, error) {
 // advances when ranges are committed. Individual revision tracking is not needed.
 func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transaction, error) {
 	if s.closed.Load() {
-		return nil, fmt.Errorf("store is closed")
+		return nil, errors.New("store is closed")
 	}
 	if s.restoring.Load() {
-		return nil, fmt.Errorf("store is restoring from snapshot")
+		return nil, errors.New("store is restoring from snapshot")
 	}
 
 	// Create backend transaction - this will be shared by all commands in a batch
@@ -600,7 +601,7 @@ func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transac
 // This method is thread-safe.
 func (s *Store) NextSequence(seqKey []byte) (uint64, error) {
 	if s.closed.Load() {
-		return 0, fmt.Errorf("store is closed")
+		return 0, errors.New("store is closed")
 	}
 	return s.sequenceManager.NextSequence(seqKey)
 }
@@ -1134,7 +1135,7 @@ func (s *Store) broadcastCompaction(revision int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	payload := fmt.Sprintf("%d", revision)
+	payload := strconv.FormatInt(revision, 10)
 	if err := s.notifier.Broadcast(ctx, "compaction_advance", payload); err != nil {
 		logger.Warn("Failed to broadcast compaction advance", "revision", revision, "error", err)
 	}

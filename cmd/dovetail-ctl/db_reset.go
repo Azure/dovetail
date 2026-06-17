@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -46,10 +47,10 @@ Examples:
   dovetail-ctl db reset --dsn="..." --force --confirm-cluster-id=1234567890`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !force {
-				return fmt.Errorf("--force flag is required for database reset")
+				return errors.New("--force flag is required for database reset")
 			}
 			if confirmClusterID == 0 {
-				return fmt.Errorf("--confirm-cluster-id flag is required for database reset")
+				return errors.New("--confirm-cluster-id flag is required for database reset")
 			}
 			return runDBReset(flags, confirmClusterID)
 		},
@@ -117,7 +118,7 @@ func runDBReset(flags dbFlags, confirmClusterID uint64) error {
 	}
 
 	for _, table := range tables {
-		_, err = tx.Exec(ctx, fmt.Sprintf("TRUNCATE TABLE %s", table))
+		_, err = tx.Exec(ctx, fmt.Sprintf("TRUNCATE TABLE %s", table)) //nolint:perfsprint
 		if err != nil {
 			fmt.Printf("  Warning: failed to truncate %s: %v\n", table, err)
 		} else {
