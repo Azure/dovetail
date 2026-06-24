@@ -37,9 +37,11 @@ const (
 	defaultL0CompactionThreshold = 8
 
 	// defaultBlockCacheSize is the Pebble block cache size. With CGO_ENABLED=0,
-	// the block cache lives on the Go heap, so a smaller value reduces GC
-	// pressure. The MemCache layer above is the primary read cache (64 MB).
-	defaultBlockCacheSize = 64 * 1024 * 1024
+	// the block cache lives on the Go heap, so it is sized conservatively. The
+	// MemCache layer above is the primary read cache; this L2 block cache only
+	// serves cold and warmup reads, but 256 MB meaningfully cuts the per-shard
+	// block-cache mutex contention seen on those residual misses.
+	defaultBlockCacheSize = 256 * 1024 * 1024
 
 	// defaultMemTableStopWritesThreshold is the number of memtables allowed
 	// before Pebble stalls writes waiting for flush. With 4 flush workers,
@@ -148,7 +150,7 @@ type DiskCacheConfig struct {
 
 	// CacheSize is the size of Pebble's block cache in bytes
 	// A larger cache reduces disk I/O and lock contention on cache shards
-	// If 0, defaults to 256MB
+	// If 0, defaults to defaultBlockCacheSize (256 MB)
 	CacheSize int64
 }
 
