@@ -242,11 +242,17 @@ const (
 	estimatedMapEntryOverhead = 32
 
 	// defaultMaxMemoryBytes is the default memory budget for the in-memory
-	// cache layer when no explicit limit is provided. The DiskCache provides
-	// the main persistent cache; the MemCache is a hot-path optimization.
-	// 256 MB keeps the GC accounting gap (swapAndCollect logical-free-before-
-	// physical-GC) manageable at ~512–768 MB worst-case.
-	defaultMaxMemoryBytes = 256 * 1024 * 1024
+	// cache layer when no explicit limit is provided. The MemCache is the
+	// primary read cache; the DiskCache (Pebble L2) backs it on misses.
+	// 8 GiB lets the MemCache hold the full read working set (sized to match
+	// etcd's default max DB size) so that Range/KV reads are served from
+	// memory instead of falling through to the L2 block cache, where they
+	// contend on the per-shard block-cache mutex. This is a bounded default:
+	// the limit is enforced, not unlimited. Operators can override it with
+	// --cache-memory-size. Note the GC accounting gap (swapAndCollect
+	// logical-free-before-physical-GC) scales with this value, so the live
+	// heap can transiently reach a multiple of the limit before a GC cycle.
+	defaultMaxMemoryBytes = 8 * 1024 * 1024 * 1024
 
 	// defaultFlushWorkers is the number of background goroutines that flush
 	// dirty pages to the backing DiskCache. More workers provide diminishing

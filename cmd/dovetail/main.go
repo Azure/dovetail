@@ -601,7 +601,7 @@ func main() {
 
 	// Bitcache flags
 	rootCmd.Flags().StringVar(&cacheDir, "cache-dir", "/tmp/dovetail-cache", "Directory for bitcache storage")
-	rootCmd.Flags().Int64Var(&cacheMemorySize, "cache-memory-size", 0, "Maximum memory size for cache in bytes (0 = unlimited, default)")
+	rootCmd.Flags().Int64Var(&cacheMemorySize, "cache-memory-size", 0, "Maximum in-memory cache size in bytes (0 = use default 8 GB; limit is enforced, not unlimited)")
 	rootCmd.Flags().Int64Var(&cacheSegmentSize, "cache-segment-size", 64*1024*1024, "Segment size for cache in bytes (default: 64MB)")
 
 	// Logging flags
@@ -761,7 +761,7 @@ func main() {
 	rootCmd.Flags().IntVar(&cacheDiskMaxConcurrentCompactions, "cache-disk-max-concurrent-compactions", 0, "Max concurrent Pebble compactions (default: 2, 0 = use default)")
 	rootCmd.Flags().IntVar(&cacheDiskL0CompactionThreshold, "cache-disk-l0-compaction-threshold", 0, "L0 files that trigger Pebble compaction (default: 8, 0 = use default)")
 	rootCmd.Flags().IntVar(&cacheDiskL0StopWritesThreshold, "cache-disk-l0-stop-writes-threshold", 0, "L0 files that trigger Pebble write stall (default: 24, 0 = use default)")
-	rootCmd.Flags().Int64Var(&cacheDiskCacheSize, "cache-disk-cache-size", 0, "Pebble block cache size in bytes (default: 256 MB, 0 = use default)")
+	rootCmd.Flags().Int64Var(&cacheDiskCacheSize, "cache-disk-cache-size", 0, "Pebble block cache size in bytes (0 = use default 256 MB)")
 
 	// Maintenance tuning flags (C14)
 	rootCmd.Flags().Int64Var(&dbSizeQuota, "db-size-quota", 8589934592, "Database size quota reported in Status RPC in bytes (default: 8 GB)")
