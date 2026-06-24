@@ -622,6 +622,11 @@ func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (interface{}, e
 		executorIdx = uint64(rand.Intn(len(cq.executors)))
 	}
 
+	// Capture ResultCh before handing queuedCmd to the executor. Once the executor
+	// processes the command it returns the struct to the pool, and another goroutine
+	// may overwrite the ResultCh field. Reading the field after that point is a data race.
+	resultCh := queuedCmd.ResultCh
+
 	// Block until we can queue the command (key-based routing means
 	// retrying would just pick the same executor anyway)
 	select {
@@ -639,7 +644,7 @@ func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (interface{}, e
 	// Note: The executor always returns commands to the pool after sending the result,
 	// using returnOnce to ensure single return even if context is cancelled.
 	select {
-	case result := <-queuedCmd.ResultCh:
+	case result := <-resultCh:
 		// Executor will return to pool (or already has via returnOnce)
 		return result.Result, result.Error
 	case <-ctx.Done():
