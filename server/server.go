@@ -109,8 +109,8 @@ type Options struct {
 
 	// gRPC server tuning (C1)
 	SlowOperationThreshold          time.Duration // Threshold for logging slow gRPC operations (default 250ms)
-	GRPCInitialWindowSize           int32         // Per-stream flow control window size (default 64 KiB)
-	GRPCInitialConnWindowSize       int32         // Per-connection flow control window size (default 512 KiB)
+	GRPCInitialWindowSize           int32         // Per-stream flow control window size (default 256 KiB)
+	GRPCInitialConnWindowSize       int32         // Per-connection flow control window size (default 2 MiB)
 	GRPCStreamWorkers               uint32        // Number of goroutines for processing gRPC streams (default 64)
 	GRPCMaxConcurrentStreams        uint32        // Max concurrent streams per gRPC connection (default 256, 0 = unlimited)
 	GRPCKeepaliveTime               time.Duration // Interval between server keepalive pings (default 5s)
