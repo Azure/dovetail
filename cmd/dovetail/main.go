@@ -647,8 +647,8 @@ func main() {
 
 	// gRPC server tuning flags (C1)
 	rootCmd.Flags().StringVar(&slowOperationThresholdFlag, "slow-operation-threshold", "250ms", "Threshold for logging slow gRPC operations (default: 250ms)")
-	rootCmd.Flags().Int32Var(&grpcInitialWindowSize, "grpc-initial-window-size", 64*1024, "Per-stream gRPC flow control window size in bytes (default: 65536)")
-	rootCmd.Flags().Int32Var(&grpcInitialConnWindowSize, "grpc-initial-conn-window-size", 512*1024, "Per-connection gRPC flow control window size in bytes (default: 524288)")
+	rootCmd.Flags().Int32Var(&grpcInitialWindowSize, "grpc-initial-window-size", 256*1024, "Per-stream gRPC flow control window size in bytes (default: 262144)")
+	rootCmd.Flags().Int32Var(&grpcInitialConnWindowSize, "grpc-initial-conn-window-size", 2*1024*1024, "Per-connection gRPC flow control window size in bytes (default: 2097152)")
 	rootCmd.Flags().Uint32Var(&grpcStreamWorkers, "grpc-stream-workers", 0, "Number of goroutines for processing gRPC streams (0 = auto: runtime.NumCPU)")
 	rootCmd.Flags().Uint32Var(&grpcMaxConcurrentStreams, "grpc-max-concurrent-streams", 256, "Max concurrent gRPC streams per connection (default: 256, 0 = unlimited)")
 	rootCmd.Flags().StringVar(&grpcKeepaliveTime, "grpc-keepalive-time", "30s", "Interval between server keepalive pings (default: 30s)")
