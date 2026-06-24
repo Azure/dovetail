@@ -205,41 +205,20 @@ func (r *Reader) GetLeaseCount() (int64, error) {
 // GetMaxRevision returns the maximum revision in the snapshot.
 // Returns 0 if the snapshot is empty.
 func (r *Reader) GetMaxRevision() (int64, error) {
-	var maxRev int64
-
-	err := r.db.View(func(tx *bbolt.Tx) error {
-		keyBkt := tx.Bucket([]byte(BucketKey))
-		if keyBkt == nil {
-			return nil
-		}
-
-		// Get the last key (highest revision due to big-endian encoding)
-		cursor := keyBkt.Cursor()
-		k, _ := cursor.Last()
-		if k == nil {
-			return nil
-		}
-
-		mainRev, _, _, err := BytesToRev(k)
-		if err != nil {
-			return fmt.Errorf("failed to decode revision: %w", err)
-		}
-
-		maxRev = mainRev
-		return nil
-	})
-
-	if err != nil {
-		return 0, err
-	}
-
-	return maxRev, nil
+	return r.getBoundaryRevision(func(c *bbolt.Cursor) ([]byte, []byte) { return c.Last() })
 }
 
 // GetMinRevision returns the minimum revision in the snapshot.
 // Returns 0 if the snapshot is empty.
 func (r *Reader) GetMinRevision() (int64, error) {
-	var minRev int64
+	return r.getBoundaryRevision(func(c *bbolt.Cursor) ([]byte, []byte) { return c.First() })
+}
+
+// getBoundaryRevision returns the main revision of the key at a cursor
+// boundary (first or last) in the key bucket. The seek function should call
+// either Cursor.First or Cursor.Last. Returns 0 when the bucket is empty.
+func (r *Reader) getBoundaryRevision(seek func(*bbolt.Cursor) ([]byte, []byte)) (int64, error) {
+	var rev int64
 
 	err := r.db.View(func(tx *bbolt.Tx) error {
 		keyBkt := tx.Bucket([]byte(BucketKey))
@@ -247,9 +226,8 @@ func (r *Reader) GetMinRevision() (int64, error) {
 			return nil
 		}
 
-		// Get the first key (lowest revision due to big-endian encoding)
 		cursor := keyBkt.Cursor()
-		k, _ := cursor.First()
+		k, _ := seek(cursor)
 		if k == nil {
 			return nil
 		}
@@ -259,7 +237,7 @@ func (r *Reader) GetMinRevision() (int64, error) {
 			return fmt.Errorf("failed to decode revision: %w", err)
 		}
 
-		minRev = mainRev
+		rev = mainRev
 		return nil
 	})
 
@@ -267,7 +245,7 @@ func (r *Reader) GetMinRevision() (int64, error) {
 		return 0, err
 	}
 
-	return minRev, nil
+	return rev, nil
 }
 
 // Close closes the reader and releases resources.
