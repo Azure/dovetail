@@ -777,10 +777,11 @@ func (s *cacheShard[V]) tryCache(key int64, value V) {
 
 	// Check if entry already exists in active page
 	if existing, found := activePage.entries[key]; found {
-		// Release old entry's memory
-		s.memCache.memoryUsed.Add(-existing.size)
+		// Release the old entry. removeEntryFromPage is the sole owner of the
+		// per-entry memoryUsed decrement (it subtracts existing.size); do NOT
+		// also subtract here or the old size is released twice, driving the
+		// global counter negative. We already reserved the new entry's size above.
 		s.removeEntryFromPage(activePage, existing)
-		// We already reserved memory for the new entry above
 	}
 
 	// Allocate new entry (no pooling to avoid memory bloat)
@@ -884,7 +885,9 @@ func (s *cacheShard[V]) tryCacheBatch(entries []shardEntry[V]) {
 	for _, p := range prepared {
 		// Check if entry already exists
 		if existing, found := activePage.entries[p.key]; found {
-			s.memCache.memoryUsed.Add(-existing.size)
+			// removeEntryFromPage is the sole owner of the per-entry memoryUsed
+			// decrement; subtracting existing.size here as well would release the
+			// old size twice and drive the global counter negative.
 			s.removeEntryFromPage(activePage, existing)
 		}
 
