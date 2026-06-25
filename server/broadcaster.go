@@ -301,6 +301,24 @@ type WatcherHealthSnap struct {
 	ChannelFullFor time.Duration `json:"channel_full_for"`
 }
 
+// watchEvent is the unit delivered on a watcher's event channel. It carries the
+// per-watcher event value (used for filtering, batching, and the fallback
+// marshal path) together with optional pre-marshalled wire bytes.
+//
+// framed, when non-nil, holds the single fully-framed repeated-Events entry
+// (proto field 11: tag 0x5a + length + Event payload) for this event in this
+// watcher's exact shape (PrevKv resolved, DELETE-zeroed). It is built once per
+// poll cycle in pollEventsForPattern and shared, read-only, across every
+// watcher observing the same shape, letting the send path concatenate frames
+// into a WatchResponse without a per-watcher proto marshal. When framed is nil
+// (replay, progress notifications, or any path that did not pre-marshal), the
+// send path falls back to marshalling event the usual way — identical to the
+// pre-optimization behavior.
+type watchEvent struct {
+	event  mvccpb.Event
+	framed []byte
+}
+
 // WatcherInfo contains the state and configuration of an active watcher.
 //
 // WatcherInfo is created by the broadcaster when a watch is registered and
@@ -315,7 +333,7 @@ type WatcherInfo struct {
 
 	// ch is the buffered channel where events are sent to the watcher.
 	// The broadcaster writes to this channel; the watch consumer reads from it.
-	ch chan mvccpb.Event
+	ch chan watchEvent
 
 	// cancelCh is used to signal cancellation errors to the watcher.
 	// Used when the broadcaster needs to cancel watches due to compaction.
@@ -450,7 +468,7 @@ func NewWatcherInfo(watchID, startRev int64, key []byte, rangeEnd []byte, prevKv
 		watchID:               watchID,
 		cancelCh:              make(chan error),
 		cancelFn:              cancel,
-		ch:                    make(chan mvccpb.Event, watcherEventChannelBufferSize), // Buffered channel to handle bursts
+		ch:                    make(chan watchEvent, watcherEventChannelBufferSize), // Buffered channel to handle bursts
 		startRev:              startRev,
 		key:                   append([]byte(nil), key...),
 		rangeEnd:              append([]byte(nil), rangeEnd...),
@@ -568,7 +586,7 @@ func (w *WatcherInfo) CancelCh() chan error {
 }
 
 // EventCh returns the channel where events are delivered to this watcher.
-func (w *WatcherInfo) EventCh() chan mvccpb.Event {
+func (w *WatcherInfo) EventCh() chan watchEvent {
 	return w.ch
 }
 
@@ -909,7 +927,7 @@ func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rang
 
 	// Override the default channel buffer size with the broadcaster's configured value
 	if b.watcherEventBufSize > 0 && b.watcherEventBufSize != watcherEventChannelBufferSize {
-		watcherInfo.ch = make(chan mvccpb.Event, b.watcherEventBufSize)
+		watcherInfo.ch = make(chan watchEvent, b.watcherEventBufSize)
 	}
 
 	b.watchers[b.watchID] = watcherInfo
@@ -1347,10 +1365,19 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 	}
 
 	// Build events paired with their watch-index cursor coordinates.
+	//
+	// framedNoPrev / framedPrev memoize the fully-framed wire bytes (one
+	// repeated-Events entry, tag 0x5a) for the two possible per-watcher shapes
+	// of this event: PrevKv excluded vs included. Both shapes are DELETE-zeroed
+	// when applicable. They are built lazily during fan-out (only the variants
+	// actually needed by some watcher are produced) and shared read-only across
+	// every watcher with the matching shape. A nil entry means "not built yet".
 	type indexedEvent struct {
-		event    mvccpb.Event
-		revision int64 // from WatchIndexEntry.Revision
-		sequence int64 // from WatchIndexEntry.Sequence
+		event        mvccpb.Event
+		revision     int64 // from WatchIndexEntry.Revision
+		sequence     int64 // from WatchIndexEntry.Sequence
+		framedNoPrev []byte
+		framedPrev   []byte
 	}
 	events := make([]indexedEvent, 0, len(entries))
 	for _, entry := range entries {
@@ -1413,8 +1440,26 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 				eventToSend.PrevKv = nil
 			}
 
+			// Resolve the shared, pre-marshalled wire bytes for this event in
+			// this watcher's shape, building the variant on first use. Sharing
+			// these frames across watchers is what removes the per-watcher proto
+			// marshal from the hot path. A build error leaves framed nil, which
+			// makes the send path fall back to per-watcher marshalling.
+			var framed []byte
+			if w.prevKv {
+				if ie.framedPrev == nil {
+					ie.framedPrev = buildFramedEventVariant(&ie.event, true)
+				}
+				framed = ie.framedPrev
+			} else {
+				if ie.framedNoPrev == nil {
+					ie.framedNoPrev = buildFramedEventVariant(&ie.event, false)
+				}
+				framed = ie.framedNoPrev
+			}
+
 			select {
-			case w.ch <- eventToSend:
+			case w.ch <- watchEvent{event: eventToSend, framed: framed}:
 				// Advance cursor per-event so partial delivery is resumable.
 				w.SetLastDeliveredCursor(ie.revision, ie.sequence)
 				delivered++
@@ -1447,6 +1492,39 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 	}
 
 	return hitLimit, nil
+}
+
+// buildFramedEventVariant marshals a single event into one fully-framed
+// repeated-Events entry (proto field 11: tag 0x5a + length + Event payload) in
+// the exact shape a watcher would deliver it: PrevKv included only when
+// includePrevKv is true, and DELETE events zeroed (Value/CreateRevision/Version
+// cleared) to match processWatchEvent. The returned bytes are byte-identical to
+// the Events section that etcdserverpb.(*WatchResponse).Marshal would produce
+// for this event, so they can be shared, read-only, across every watcher with
+// the same shape.
+//
+// The source event and its Kv are never mutated: a value copy of the event is
+// taken, and the Kv is shallow-copied before any zeroing so the shared
+// KeyValue backing src is left intact for other watchers and the fallback path.
+// On marshal error it returns nil, which signals the send path to fall back to
+// per-watcher marshalling.
+func buildFramedEventVariant(src *mvccpb.Event, includePrevKv bool) []byte {
+	ev := *src
+	if !includePrevKv {
+		ev.PrevKv = nil
+	}
+	if ev.Type == mvccpb.DELETE && ev.Kv != nil {
+		kvCopy := *ev.Kv
+		kvCopy.Value = nil
+		kvCopy.CreateRevision = 0
+		kvCopy.Version = 0
+		ev.Kv = &kvCopy
+	}
+	framed, err := appendEventFrame(nil, &ev)
+	if err != nil {
+		return nil
+	}
+	return framed
 }
 
 // waitForSafeRevision blocks until SafeRevision() >= targetRev or a timeout/cancellation occurs.
@@ -1505,7 +1583,7 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 			// in-order delivery when stream() drains the channel.
 			if w.ProgressNotify() {
 				select {
-				case w.ch <- mvccpb.Event{Type: mvccpb.PUT, Kv: nil}:
+				case w.ch <- watchEvent{event: mvccpb.Event{Type: mvccpb.PUT, Kv: nil}}:
 				case <-w.ctx.Done():
 				case <-ctx.Done():
 				}
@@ -1783,7 +1861,7 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 				case <-w.ctx.Done():
 					deliveryTimer.Stop()
 					return w.ctx.Err()
-				case w.ch <- info.event:
+				case w.ch <- watchEvent{event: info.event}:
 					w.SetLastDeliveredRevision(info.revision)
 				case <-deliveryTimer.C:
 					logger.Warn("Watcher replay delivery timeout, unregistering",
@@ -2195,10 +2273,10 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case watcherInfo.EventCh() <- mvccpb.Event{
+			case watcherInfo.EventCh() <- watchEvent{event: mvccpb.Event{
 				Type: mvccpb.PUT, // Use PUT type but with nil Kv to indicate progress
 				Kv:   nil,        // Nil Kv indicates this is a progress notification
-			}:
+			}}:
 				// Channel accepted the notification — clear the stuck timer.
 				watcherInfo.clearChannelFull()
 				if logger.IsDebug() {

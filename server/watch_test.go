@@ -688,6 +688,36 @@ type mockWatchStream struct {
 }
 
 func (m *mockWatchStream) Send(resp *etcdserverpb.WatchResponse) error {
+	// Mirror real gRPC ServerStream semantics: Send delegates to SendMsg,
+	// which is the path production sendLoop now exercises.
+	return m.SendMsg(resp)
+}
+
+func (m *mockWatchStream) Recv() (*etcdserverpb.WatchRequest, error) { return nil, nil }
+func (m *mockWatchStream) SetHeader(metadata.MD) error               { return nil }
+func (m *mockWatchStream) SendHeader(metadata.MD) error              { return nil }
+func (m *mockWatchStream) SetTrailer(metadata.MD)                    {}
+func (m *mockWatchStream) Context() context.Context                  { return m.ctx }
+
+// SendMsg records the message sent through sendLoop. Production sends either a
+// *etcdserverpb.WatchResponse (per-watcher fallback path) or a *preEncodedMessage
+// carrying pre-marshalled WatchResponse wire bytes (shared-frame path). For the
+// latter we unmarshal the bytes back into a WatchResponse so test assertions on
+// recorded responses remain valid regardless of which send path was taken.
+func (m *mockWatchStream) SendMsg(msg interface{}) error {
+	var resp *etcdserverpb.WatchResponse
+	switch v := msg.(type) {
+	case *etcdserverpb.WatchResponse:
+		resp = v
+	case *preEncodedMessage:
+		resp = &etcdserverpb.WatchResponse{}
+		if err := resp.Unmarshal(v.data); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("mockWatchStream.SendMsg: unexpected message type %T", msg)
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// Deep copy to prevent aliasing with batch slice reuse
@@ -704,13 +734,7 @@ func (m *mockWatchStream) Send(resp *etcdserverpb.WatchResponse) error {
 	return nil
 }
 
-func (m *mockWatchStream) Recv() (*etcdserverpb.WatchRequest, error) { return nil, nil }
-func (m *mockWatchStream) SetHeader(metadata.MD) error               { return nil }
-func (m *mockWatchStream) SendHeader(metadata.MD) error              { return nil }
-func (m *mockWatchStream) SetTrailer(metadata.MD)                    {}
-func (m *mockWatchStream) Context() context.Context                  { return m.ctx }
-func (m *mockWatchStream) SendMsg(interface{}) error                 { return nil }
-func (m *mockWatchStream) RecvMsg(interface{}) error                 { return nil }
+func (m *mockWatchStream) RecvMsg(interface{}) error { return nil }
 
 // mockStreamBroadcaster implements Broadcaster for stream() unit tests.
 // It provides a simple Get/Unregister with pre-created WatcherInfo instances.
@@ -753,7 +777,7 @@ func TestStreamBatchesPendingEvents(t *testing.T) {
 	// Fill channel with events before stream() starts — simulating burst load
 	for i := 0; i < numEvents; i++ {
 		key := fmt.Sprintf("/test/key-%03d", i)
-		watcherInfo.ch <- mvccpb.Event{
+		watcherInfo.ch <- watchEvent{event: mvccpb.Event{
 			Type: mvccpb.PUT,
 			Kv: &mvccpb.KeyValue{
 				Key:            []byte(key),
@@ -762,7 +786,7 @@ func TestStreamBatchesPendingEvents(t *testing.T) {
 				CreateRevision: int64(i + 1),
 				Version:        1,
 			},
-		}
+		}}
 	}
 
 	// Set up mock broadcaster
@@ -894,7 +918,7 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 	// Send events one at a time with delays to ensure no batching opportunity
 	for i := 0; i < numEvents; i++ {
 		key := fmt.Sprintf("/test/key-%03d", i)
-		watcherInfo.ch <- mvccpb.Event{
+		watcherInfo.ch <- watchEvent{event: mvccpb.Event{
 			Type: mvccpb.PUT,
 			Kv: &mvccpb.KeyValue{
 				Key:            []byte(key),
@@ -903,7 +927,7 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 				CreateRevision: int64(i + 1),
 				Version:        1,
 			},
-		}
+		}}
 		// Wait long enough for stream() to process and send the event
 		time.Sleep(50 * time.Millisecond)
 	}
