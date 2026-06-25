@@ -725,3 +725,15 @@ func TestResolvePostgresDSN_ConflictDSNEnvAndFileFlag(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "conflicting configuration")
 }
+
+// TestDefaultWatcherEventBufferSize_Is512 pins the shipped per-watcher event
+// channel capacity default. The newTestCmd helper registers this flag with a
+// 10*1024 sentinel default, so nothing else asserts the production value; this
+// test locks it so a future edit cannot silently revert the memory win.
+//
+// Intentionally not t.Parallel: the sibling tests in this package mutate
+// process-global flags/env serially, so running serially keeps their ordering
+// undisturbed.
+func TestDefaultWatcherEventBufferSize_Is512(t *testing.T) {
+	require.Equal(t, 512, defaultWatcherEventBufferSize)
+}

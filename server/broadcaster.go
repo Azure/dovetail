@@ -21,11 +21,21 @@ import (
 )
 
 const (
-	// watcherEventChannelBufferSize is the capacity of each watcher's event channel.
-	// With LIMIT-based pagination (default 5000 entries per poll) and the
-	// non-blocking fan-out mechanism, a 2048-element buffer
-	// absorbs high-churn prefix bursts (e.g. /registry/leases/) without
-	// deferring delivery, at the cost of ~2x per-watcher memory (~112 KB each).
+	// watcherEventChannelBufferSize is the in-code fallback capacity of each
+	// watcher's event channel. The channel element type is watchEvent (an
+	// mvccpb.Event value plus a []byte slice header), ~80 B per slot, so this
+	// 2048-slot fallback costs ~160 KB per watcher (~1.56 GB at 10k watchers).
+	//
+	// This constant is the fallback default AND the override sentinel: the
+	// per-watcher channel is sized from this value unless Options.WatcherEventBufferSize
+	// (flag --watcher-event-buffer-size) is set to a different positive value
+	// (see RegisterWithFilter). The shipped binary sets that flag's default lower
+	// (512, ~40 KB per watcher, ~0.39 GB at 10k) in cmd/dovetail/main.go; raise it
+	// for deployments with very bursty hot prefixes (e.g. /registry/leases/).
+	//
+	// A smaller buffer is safe: the live fan-out send is non-blocking and does
+	// not advance the watcher's cursor when the channel is full, so overflow
+	// events are re-fetched on the next poll (cursor-ordered) rather than lost.
 	watcherEventChannelBufferSize = 2048
 
 	// watcherPollInterval is how often the broadcaster's poll loop checks for new events
