@@ -603,7 +603,23 @@ func (s *Server) expireLeaseKeysBatch(ctx context.Context, txn *Transaction, sna
 
 	// Step 3: For each lease, filter keys and build delete events (in-memory)
 	hasDeletes := false
+	nowUnix := time.Now().Unix()
 	for _, leaseID := range leaseIDs {
+		// Re-validate that the lease is still past its TTL before acting on it.
+		// The expired-lease set was selected from a snapshot frozen at the start
+		// of the reaper cycle; a concurrent LeaseKeepAlive may have renewed this
+		// lease since then. txn.GetLease is a live (autocommit) read that sees the
+		// current database state, so a renewed lease is detected here and skipped
+		// entirely - we emit neither key-delete events nor the lease delete for it.
+		// The authoritative guard remains the compare-and-delete in CommitBatch.
+		expires, ttl, gerr := txn.GetLease(ctx, leaseID)
+		if gerr != nil {
+			return fmt.Errorf("failed to re-validate lease %d expiry: %w", leaseID, gerr)
+		}
+		if (expires == 0 && ttl == 0) || expires > nowUnix {
+			continue
+		}
+
 		keys := keysPerLease[leaseID]
 
 		for _, key := range keys {
@@ -650,8 +666,11 @@ func (s *Server) expireLeaseKeysBatch(ctx context.Context, txn *Transaction, sna
 			}
 		}
 
-		// Delete the lease itself
-		if err := txn.DeleteLease(leaseID); err != nil {
+		// Delete the lease itself. Use the compare-and-delete variant so that if
+		// the lease was renewed between the re-validation above and this commit,
+		// the guarded DELETE (... AND expires_at <= now()) affects zero rows and
+		// the still-live lease is preserved.
+		if err := txn.DeleteLeaseIfExpired(leaseID); err != nil {
 			return fmt.Errorf("failed to queue lease delete for %d: %w", leaseID, err)
 		}
 	}

@@ -105,6 +105,11 @@ type Transaction struct {
 
 	// pendingLeaseDeletes holds lease deletes queued for commit.
 	pendingLeaseDeletes []int64
+
+	// pendingLeaseExpiryDeletes holds lease IDs the expiry reaper wants to
+	// delete. They are committed conditionally (only if still past TTL), unlike
+	// pendingLeaseDeletes which are unconditional (e.g. explicit revoke).
+	pendingLeaseExpiryDeletes []int64
 }
 
 // GetWatchRegistry returns the watch registry
@@ -397,11 +402,12 @@ func (t *Transaction) buildCommitRequest() (*backend.CommitBatchRequest, []*back
 	}
 
 	return &backend.CommitBatchRequest{
-		Events:          events,
-		WatchIndexes:    append([]*backend.WatchIndexEntry(nil), watchIndexWrites...),
-		LeaseGrants:     leaseGrants,
-		LeaseKeepalives: t.pendingLeaseKeepalives,
-		LeaseDeletes:    t.pendingLeaseDeletes,
+		Events:             events,
+		WatchIndexes:       append([]*backend.WatchIndexEntry(nil), watchIndexWrites...),
+		LeaseGrants:        leaseGrants,
+		LeaseKeepalives:    t.pendingLeaseKeepalives,
+		LeaseDeletes:       t.pendingLeaseDeletes,
+		LeaseExpiryDeletes: t.pendingLeaseExpiryDeletes,
 	}, eventData
 }
 
@@ -532,6 +538,16 @@ func (t *Transaction) GetLease(ctx context.Context, id int64) (int64, int64, err
 func (t *Transaction) DeleteLease(id int64) error {
 	// Queue the lease delete for commit-time execution
 	t.pendingLeaseDeletes = append(t.pendingLeaseDeletes, id)
+	return nil
+}
+
+// DeleteLeaseIfExpired queues a lease delete that the backend applies only if
+// the lease is still past its TTL at commit time (compare-and-delete). This is
+// used by the expiry reaper so a lease renewed by a concurrent keepalive
+// between selection and deletion is not wrongly removed. A delete affecting 0
+// rows (lease renewed) is a successful no-op, not an error.
+func (t *Transaction) DeleteLeaseIfExpired(id int64) error {
+	t.pendingLeaseExpiryDeletes = append(t.pendingLeaseExpiryDeletes, id)
 	return nil
 }
 
