@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -399,6 +400,26 @@ type sendRequest struct {
 	resultCh chan<- error // nil for fire-and-forget sends
 }
 
+// isStreamClosedErr reports whether err is a benign watch-stream-close
+// cancellation rather than a real send failure. When a Watch stream is torn
+// down (client disconnect, or streamCancel() after a send timeout), every
+// watcher sharing that stream observes context.Canceled from sendVia. Logging
+// each of these at ERROR produces a burst (one line per watcher on the stream)
+// that floods the journal and overruns the async log buffer. Callers use this
+// to stay quiet on stream close while still reporting genuine errors.
+//
+// Mirrors the cancellation handling in watch() (recv side) and the unary
+// interceptor in server.go. The string check is a defensive fallback for
+// cancellations wrapped by intermediate layers that defeat errors.Is.
+func isStreamClosedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, context.Canceled) ||
+		status.Code(err) == codes.Canceled ||
+		strings.Contains(err.Error(), "context canceled")
+}
+
 // sendLoop is the single goroutine per gRPC Watch stream that serializes all
 // w.Send() calls. gRPC's ServerStream.Send() is not safe for concurrent use;
 // this goroutine ensures only one Send is in-flight at a time.
@@ -594,6 +615,10 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 				s.setCommonHeaders(response.Header)
 				sendStart := time.Now()
 				if err := sendVia(ctx, sendCh, response); err != nil {
+					if isStreamClosedErr(err) {
+						logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
+						return
+					}
 					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
 					watcherInfo.IncrDeliveryErrors()
 					return
@@ -613,6 +638,10 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 			s.setCommonHeaders(response.Header)
 			sendStart := time.Now()
 			if err := sendVia(ctx, sendCh, response); err != nil {
+				if isStreamClosedErr(err) {
+					logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
+					return
+				}
 				logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
 				watcherInfo.IncrDeliveryErrors()
 				return
@@ -639,6 +668,10 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 				s.setCommonHeaders(response.Header)
 				sendStart := time.Now()
 				if err := sendVia(ctx, sendCh, response); err != nil {
+					if isStreamClosedErr(err) {
+						logger.DebugContext(ctx, "watch stream closed during progress notify", "watchID", watchID, "error", err)
+						return
+					}
 					logger.ErrorContext(ctx, "Failed watch progress notify", "watchID", watchID, "error", err)
 					return
 				}
@@ -677,6 +710,10 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 							s.setCommonHeaders(response.Header)
 							sendStart := time.Now()
 							if err := sendVia(ctx, sendCh, response); err != nil {
+								if isStreamClosedErr(err) {
+									logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
+									return
+								}
 								logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
 								watcherInfo.IncrDeliveryErrors()
 								return
@@ -692,6 +729,10 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 						s.setCommonHeaders(response.Header)
 						sendStart := time.Now()
 						if err := sendVia(ctx, sendCh, response); err != nil {
+							if isStreamClosedErr(err) {
+								logger.DebugContext(ctx, "watch stream closed during progress notify", "watchID", watchID, "error", err)
+								return
+							}
 							logger.ErrorContext(ctx, "Failed watch progress notify", "watchID", watchID, "error", err)
 							return
 						}
@@ -728,6 +769,10 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 					s.setCommonHeaders(response.Header)
 					sendStart := time.Now()
 					if err := sendVia(ctx, sendCh, response); err != nil {
+						if isStreamClosedErr(err) {
+							logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
+							return
+						}
 						logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
 						watcherInfo.IncrDeliveryErrors()
 						return
