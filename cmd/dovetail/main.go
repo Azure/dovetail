@@ -719,7 +719,7 @@ func main() {
 
 	// GC tuning flags (C19)
 	rootCmd.Flags().IntVar(&gcPercent, "gc-percent", defaultGCPercent, "Target GC percentage (GOGC). Higher values reduce GC frequency at the cost of more memory. 100 is Go's default. (default: 100)")
-	rootCmd.Flags().Int64Var(&memLimit, "mem-limit", 6*1024*1024*1024, "Soft memory limit in bytes (GOMEMLIMIT). 0 = disabled. Set to ~80-90% of container memory limit for best GC performance. (default: 6442450944)")
+	rootCmd.Flags().Int64Var(&memLimit, "mem-limit", memLimitAuto, "Soft memory limit in bytes (GOMEMLIMIT). -1 = auto-derive (~80% of min(host RAM, cgroup limit), floor 6 GiB); 0 = disabled; >0 = explicit. (default: -1 auto)")
 
 	// Connection pool lifetime/health flags (C9)
 	rootCmd.Flags().StringVar(&poolMaxConnLifetime, "pool-max-conn-lifetime", "30m", "Max lifetime of a connection before replacement (default: 30m)")
@@ -763,7 +763,7 @@ func main() {
 	rootCmd.Flags().IntVar(&cacheDiskMaxConcurrentCompactions, "cache-disk-max-concurrent-compactions", 0, "Max concurrent Pebble compactions (default: 2, 0 = use default)")
 	rootCmd.Flags().IntVar(&cacheDiskL0CompactionThreshold, "cache-disk-l0-compaction-threshold", 0, "L0 files that trigger Pebble compaction (default: 8, 0 = use default)")
 	rootCmd.Flags().IntVar(&cacheDiskL0StopWritesThreshold, "cache-disk-l0-stop-writes-threshold", 0, "L0 files that trigger Pebble write stall (default: 24, 0 = use default)")
-	rootCmd.Flags().Int64Var(&cacheDiskCacheSize, "cache-disk-cache-size", 0, "Pebble block cache size in bytes (0 = use default 256 MB)")
+	rootCmd.Flags().Int64Var(&cacheDiskCacheSize, "cache-disk-cache-size", 0, "Pebble block cache size in bytes (0 = auto-derive ~20% of mem-limit, clamped to [256 MiB, 4 GiB]; >0 = explicit)")
 
 	// Maintenance tuning flags (C14)
 	rootCmd.Flags().Int64Var(&dbSizeQuota, "db-size-quota", 8589934592, "Database size quota reported in Status RPC in bytes (default: 8 GB)")
@@ -829,6 +829,14 @@ func runServer(cmd *cobra.Command, args []string) error {
 	// GC tuning: adjust garbage collection aggressiveness and memory limit.
 	prevGC := debug.SetGCPercent(gcPercent)
 	logger.Info("GC tuning configured", "gc-percent", gcPercent, "previous", prevGC)
+
+	// Resolve memory auto-sizing before applying GOMEMLIMIT and before the
+	// resolved block-cache size feeds into server.Options below. This mutates
+	// both flag variables in place: an auto (-1) mem-limit becomes a derived
+	// value; a 0 cache size becomes a derived value. Explicit operator values
+	// (mem-limit 0/>0, cache size >0) pass through unchanged.
+	memLimit, cacheDiskCacheSize = resolveMemoryDefaults(memLimit, cacheDiskCacheSize)
+
 	if memLimit > 0 {
 		prevLimit := debug.SetMemoryLimit(memLimit)
 		logger.Info("GC memory limit configured", "mem-limit", memLimit, "previous", prevLimit)
