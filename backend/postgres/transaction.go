@@ -738,17 +738,29 @@ func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchR
 		batch.Queue(`UPDATE kv_leases SET expires_at = now() + interval '1 second' * ttl_seconds WHERE lease_id = $1`, leaseID)
 	}
 
-	// Add lease deletes
+	// Add lease deletes (unconditional, e.g. explicit revoke)
 	for _, leaseID := range req.LeaseDeletes {
 		batch.Queue(`DELETE FROM kv_leases WHERE lease_id = $1`, leaseID)
 	}
 
+	// Add conditional lease expiry deletes (compare-and-delete: only delete if
+	// the lease is still past its TTL, so a lease renewed concurrently by a
+	// keepalive between expiry selection and this commit is not wrongly removed).
+	for _, leaseID := range req.LeaseExpiryDeletes {
+		batch.Queue(`DELETE FROM kv_leases WHERE lease_id = $1 AND expires_at <= now()`, leaseID)
+	}
+
 	// Bulk cleanup kv_key_leases for deleted leases.
 	// When a lease is deleted, its key-lease mappings in kv_key_leases become orphaned.
-	// Clean them up in a single bulk DELETE instead of per-key cleanup.
-	hasLeaseKeyCleanup := len(req.LeaseDeletes) > 0
+	// Clean them up in a single bulk DELETE instead of per-key cleanup. Includes both
+	// revoke and expiry deletes; cleaning a mapping for a renewed-and-thus-surviving
+	// lease is harmless — the mapping is re-created on the next write to that key.
+	hasLeaseKeyCleanup := len(req.LeaseDeletes) > 0 || len(req.LeaseExpiryDeletes) > 0
 	if hasLeaseKeyCleanup {
-		batch.Queue(`DELETE FROM kv_key_leases WHERE lease_id = ANY($1::bigint[])`, req.LeaseDeletes)
+		leaseKeyCleanupIDs := make([]int64, 0, len(req.LeaseDeletes)+len(req.LeaseExpiryDeletes))
+		leaseKeyCleanupIDs = append(leaseKeyCleanupIDs, req.LeaseDeletes...)
+		leaseKeyCleanupIDs = append(leaseKeyCleanupIDs, req.LeaseExpiryDeletes...)
+		batch.Queue(`DELETE FROM kv_key_leases WHERE lease_id = ANY($1::bigint[])`, leaseKeyCleanupIDs)
 	}
 
 	// Send the batch
@@ -808,6 +820,12 @@ func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchR
 		if _, err := results.Exec(); err != nil {
 			results.Close()
 			return nil, fmt.Errorf("lease delete failed: %w", err)
+		}
+	}
+	for range req.LeaseExpiryDeletes {
+		if _, err := results.Exec(); err != nil {
+			results.Close()
+			return nil, fmt.Errorf("lease expiry delete failed: %w", err)
 		}
 	}
 	if hasLeaseKeyCleanup {

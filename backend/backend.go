@@ -20,7 +20,12 @@ type CommitBatchRequest struct {
 	WatchIndexes    []*WatchIndexEntry // Watch index entries
 	LeaseGrants     []LeaseGrant       // New leases
 	LeaseKeepalives []int64            // Lease IDs to refresh
-	LeaseDeletes    []int64            // Lease IDs to delete
+	LeaseDeletes    []int64            // Lease IDs to delete (unconditional, e.g. explicit revoke)
+	// LeaseExpiryDeletes holds lease IDs the expiry reaper wants to delete.
+	// Unlike LeaseDeletes these are deleted conditionally (only if still past
+	// TTL at commit time) so a lease renewed concurrently by a keepalive is not
+	// wrongly removed. See backend's CommitBatch for the compare-and-delete guard.
+	LeaseExpiryDeletes []int64
 }
 
 // IsEmpty returns true if the request has no work to do.
@@ -29,7 +34,8 @@ func (r *CommitBatchRequest) IsEmpty() bool {
 		len(r.WatchIndexes) == 0 &&
 		len(r.LeaseGrants) == 0 &&
 		len(r.LeaseKeepalives) == 0 &&
-		len(r.LeaseDeletes) == 0
+		len(r.LeaseDeletes) == 0 &&
+		len(r.LeaseExpiryDeletes) == 0
 }
 
 // CommitBatchResult contains the results of a batch commit.

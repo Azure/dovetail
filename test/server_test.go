@@ -1279,6 +1279,62 @@ func TestServer_Lease(t *testing.T) {
 	})
 }
 
+// TestServer_LeaseKeepAliveSurvivesReaper is a regression test for a lease
+// expiry reaper race: the reaper selected expired lease IDs from a snapshot
+// frozen at the start of its cycle, then deleted them unconditionally in a
+// later transaction. A lease that was renewed by a keepalive in between was
+// wrongly deleted, so the client's next keepalive returned NotFound even though
+// the lease was never meant to expire. The fix re-validates each lease against
+// live state and uses a compare-and-delete (DELETE ... WHERE expires_at <= now()).
+//
+// This test grants a lease whose TTL is comfortably larger than the keepalive
+// cadence and renews it once per second across many reaper cycles, asserting the
+// lease is never spuriously reported missing while it is being kept alive.
+func TestServer_LeaseKeepAliveSurvivesReaper(t *testing.T) {
+	cli := mustSetup(t)
+	ctx := context.Background()
+
+	const (
+		leaseTTL      = int64(5)    // TTL well above the keepalive cadence
+		keepAliveEach = time.Second // renew every second (reaper ticks every 1s)
+		iterations    = 14          // ~14s, spanning many reaper cycles
+	)
+
+	resp, err := cli.Grant(ctx, leaseTTL)
+	require.NoError(t, err)
+	require.Greater(t, resp.ID, int64(0))
+
+	// Attach a key so the lease has associated state the reaper would clean up.
+	_, err = cli.Put(ctx, t.Name(), "reaper-race", clientv3.WithLease(resp.ID))
+	require.NoError(t, err)
+
+	for i := 0; i < iterations; i++ {
+		time.Sleep(keepAliveEach)
+
+		// A continuously renewed lease must never be reported as not found.
+		kaResp, kaErr := cli.KeepAliveOnce(ctx, resp.ID)
+		require.NoErrorf(t, kaErr, "keepalive %d/%d for lease %d must not fail (spurious reaper deletion)", i+1, iterations, resp.ID)
+		require.NotNil(t, kaResp)
+		require.Equal(t, resp.ID, kaResp.ID)
+		require.Greaterf(t, kaResp.TTL, int64(0), "lease %d must remain alive on keepalive %d/%d", resp.ID, i+1, iterations)
+
+		// The lease row and its attached key must persist across reaper cycles.
+		ttlResp, ttlErr := cli.TimeToLive(ctx, resp.ID, clientv3.WithAttachedKeys())
+		require.NoError(t, ttlErr)
+		require.Greaterf(t, ttlResp.TTL, int64(0), "TimeToLive for lease %d must be positive on iteration %d/%d", resp.ID, i+1, iterations)
+		require.Lenf(t, ttlResp.Keys, 1, "attached key for lease %d must survive iteration %d/%d", resp.ID, i+1, iterations)
+	}
+
+	// The key is still present because the lease was kept alive throughout.
+	gr, err := cli.Get(ctx, t.Name())
+	require.NoError(t, err)
+	require.Len(t, gr.Kvs, 1)
+
+	// Clean up.
+	_, err = cli.Revoke(ctx, resp.ID)
+	require.NoError(t, err)
+}
+
 func TestServer_Txn(t *testing.T) {
 	cli := mustSetup(t)
 	ctx := context.Background()
