@@ -146,7 +146,7 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--watcher-event-buffer-size` | `DOVETAIL_WATCHER_EVENT_BUFFER_SIZE` | `2048` | Capacity of each watcher's event channel. |
+| `--watcher-event-buffer-size` | `DOVETAIL_WATCHER_EVENT_BUFFER_SIZE` | `512` | Capacity of each watcher's event channel (~80 B/slot, ~40 KB/watcher at 512). Higher values absorb larger bursts on hot prefixes at the cost of more per-watcher memory. |
 | `--watcher-poll-interval` | `DOVETAIL_WATCHER_POLL_INTERVAL` | `100ms` | How often a watcher polls for new events. |
 | `--watcher-historical-timeout` | `DOVETAIL_WATCHER_HISTORICAL_TIMEOUT` | `5s` | Timeout for historical event snapshot acquisition. |
 | `--watcher-replay-delivery-timeout` | `DOVETAIL_WATCHER_REPLAY_DELIVERY_TIMEOUT` | `30s` | Per-event delivery timeout during historical replay. |

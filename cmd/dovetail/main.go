@@ -47,6 +47,15 @@ const (
 	// into a single WatchResponse message.
 	defaultMaxWatchBatchSize = 1000
 
+	// defaultWatcherEventBufferSize is the shipped capacity of each watcher's
+	// event channel. It is intentionally lower than the in-code fallback
+	// (server.watcherEventChannelBufferSize = 2048) to cut per-watcher memory:
+	// at ~80 B/slot, 512 costs ~40 KB/watcher (~0.39 GB at 10k watchers) versus
+	// ~160 KB/watcher at 2048. A full channel re-fetches on the next poll rather
+	// than dropping events, so a smaller buffer is safe. Raise it for very
+	// bursty hot prefixes via --watcher-event-buffer-size.
+	defaultWatcherEventBufferSize = 512
+
 	// defaultBlockProfileRate is the nanosecond threshold for block profiling.
 	// Events shorter than this are not recorded. 1ms keeps profiling useful
 	// while avoiding the massive overhead of sub-microsecond recording.
@@ -660,7 +669,7 @@ func main() {
 	rootCmd.Flags().IntVar(&cacheChannelBufferSize, "cache-channel-buffer-size", 10000, "Capacity of the async cache write channel (default: 10000)")
 
 	// Watch system tuning flags (C3)
-	rootCmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", 2048, "Capacity of each watcher's event channel (default: 2048)")
+	rootCmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", defaultWatcherEventBufferSize, "Capacity of each watcher's event channel (default: 512)")
 	rootCmd.Flags().StringVar(&watcherPollInterval, "watcher-poll-interval", "100ms", "How often a watcher polls for new events (default: 100ms)")
 	rootCmd.Flags().StringVar(&watcherHistoricalTimeout, "watcher-historical-timeout", "5s", "Timeout for historical event snapshot acquisition (default: 5s)")
 	rootCmd.Flags().StringVar(&watcherReplayDeliveryTimeout, "watcher-replay-delivery-timeout", "30s", "Per-event delivery timeout during historical replay (default: 30s)")
