@@ -395,8 +395,20 @@ const sendChBufSize = 128
 
 // sendRequest is a message from stream()/watch() to the single sendLoop
 // goroutine that serializes all w.Send() calls on a gRPC Watch stream.
+//
+// msg is the value handed to gRPC's ServerStream.SendMsg. It is either a
+// *etcdserverpb.WatchResponse (the per-watcher marshal/fallback path) or a
+// *preEncodedMessage carrying pre-marshalled wire bytes (the shared-bytes fast
+// path). The registered passthrough codec handles both.
+//
+// pooled is non-nil only when msg is a pooled *etcdserverpb.WatchResponse that
+// must be returned to the response pool after the send completes. It is nil for
+// *preEncodedMessage sends (their backing event bytes are shared and reclaimed
+// by GC, never pooled).
 type sendRequest struct {
-	resp     *etcdserverpb.WatchResponse
+	msg      any
+	pooled   *etcdserverpb.WatchResponse
+	watchID  int64        // for diagnostics on send timeout
 	resultCh chan<- error // nil for fire-and-forget sends
 }
 
@@ -461,7 +473,7 @@ func sendLoop(ctx context.Context, w etcdserverpb.Watch_WatchServer, sendCh <-ch
 			// a sendTimeout deadline. This prevents HTTP/2 flow control
 			// backpressure (writeQuota.get()) from blocking the loop forever.
 			go func() {
-				done <- w.Send(req.resp)
+				done <- w.SendMsg(req.msg)
 			}()
 
 			if !timer.Stop() {
@@ -476,14 +488,15 @@ func sendLoop(ctx context.Context, w etcdserverpb.Watch_WatchServer, sendCh <-ch
 			select {
 			case err = <-done:
 				// Send completed (success or error). The response has been
-				// marshaled to the wire; return it to the pool.
-				releaseWatchResponse(req.resp)
+				// marshaled to the wire; return any pooled response to the pool.
+				// (nil for pre-encoded sends, whose bytes are GC-reclaimed.)
+				releaseWatchResponse(req.pooled)
 			case <-timer.C:
-				err = fmt.Errorf("%w: blocked for %s on watchID %d", errSendTimeout, sendTimeout, req.resp.WatchId)
+				err = fmt.Errorf("%w: blocked for %s on watchID %d", errSendTimeout, sendTimeout, req.watchID)
 				// Tear down the stream. This unblocks:
 				// (1) w.Recv() in watch(), causing cleanup of all watchers
 				// (2) the orphaned w.Send() goroutine stuck in writeQuota.get()
-				// NOTE: req.resp is NOT released here — the orphaned goroutine
+				// NOTE: req.pooled is NOT released here — the orphaned goroutine
 				// still references it until streamCancel propagates.
 				streamCancel()
 				// Report error to this caller, then drain remaining senders
@@ -494,7 +507,7 @@ func sendLoop(ctx context.Context, w etcdserverpb.Watch_WatchServer, sendCh <-ch
 				for {
 					select {
 					case pending := <-sendCh:
-						releaseWatchResponse(pending.resp)
+						releaseWatchResponse(pending.pooled)
 						if pending.resultCh != nil {
 							pending.resultCh <- err
 						}
@@ -511,13 +524,14 @@ func sendLoop(ctx context.Context, w etcdserverpb.Watch_WatchServer, sendCh <-ch
 	}
 }
 
-// sendVia enqueues a WatchResponse to the sendLoop and waits for the result.
+// sendVia enqueues a pooled WatchResponse to the sendLoop and waits for the
+// result. The response is returned to the pool by sendLoop after the send.
 // Returns the Send error (nil on success), or ctx.Err() if the context is
 // cancelled before the send could be enqueued or completed.
 func sendVia(ctx context.Context, sendCh chan<- sendRequest, resp *etcdserverpb.WatchResponse) error {
 	resultCh := acquireResultCh()
 	defer releaseResultCh(resultCh)
-	req := sendRequest{resp: resp, resultCh: resultCh}
+	req := sendRequest{msg: resp, pooled: resp, watchID: resp.WatchId, resultCh: resultCh}
 
 	// Enqueue — must select on ctx.Done to avoid blocking if sendLoop exited.
 	select {
@@ -536,17 +550,119 @@ func sendVia(ctx context.Context, sendCh chan<- sendRequest, resp *etcdserverpb.
 	}
 }
 
-// trySendVia enqueues a fire-and-forget WatchResponse to the sendLoop.
+// sendPreEncodedVia enqueues a pre-marshalled WatchResponse to the sendLoop and
+// waits for the result. The pre-encoded bytes are not pooled (their backing
+// event frames are shared and GC-reclaimed), so nothing is released after send.
+// watchID is carried for send-timeout diagnostics only.
+func sendPreEncodedVia(ctx context.Context, sendCh chan<- sendRequest, pre *preEncodedMessage, watchID int64) error {
+	resultCh := acquireResultCh()
+	defer releaseResultCh(resultCh)
+	req := sendRequest{msg: pre, watchID: watchID, resultCh: resultCh}
+
+	select {
+	case sendCh <- req:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	select {
+	case err := <-resultCh:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// trySendVia enqueues a fire-and-forget pooled WatchResponse to the sendLoop.
 // It does not wait for the send result. If the sendCh is full or the context
 // is cancelled, the message is silently dropped. Used for cleanup/cancel
 // sends where the caller is about to exit anyway.
 func trySendVia(ctx context.Context, sendCh chan<- sendRequest, resp *etcdserverpb.WatchResponse) {
-	req := sendRequest{resp: resp, resultCh: nil}
+	req := sendRequest{msg: resp, pooled: resp, watchID: resp.WatchId, resultCh: nil}
 	select {
 	case sendCh <- req:
 	case <-ctx.Done():
 	default:
 	}
+}
+
+// trySendPreEncodedVia enqueues a fire-and-forget pre-marshalled WatchResponse
+// to the sendLoop. Like trySendVia, it drops the message if sendCh is full or
+// the context is cancelled. The pre-encoded bytes are not pooled.
+func trySendPreEncodedVia(ctx context.Context, sendCh chan<- sendRequest, pre *preEncodedMessage, watchID int64) {
+	req := sendRequest{msg: pre, watchID: watchID, resultCh: nil}
+	select {
+	case sendCh <- req:
+	case <-ctx.Done():
+	default:
+	}
+}
+
+// allFramed reports whether every event in framed has non-nil pre-marshalled
+// wire bytes, i.e. the whole batch can be sent via the shared-bytes fast path.
+// An empty slice is not eligible (nothing to share).
+func allFramed(framed [][]byte) bool {
+	if len(framed) == 0 {
+		return false
+	}
+	for _, f := range framed {
+		if f == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// buildPreEncodedBatch assembles a *preEncodedMessage for an event batch using
+// the shared per-event frames, with header revision hdrRev. The caller must
+// have verified allFramed(framed). On any assembly error it returns nil so the
+// caller can fall back to the pooled marshal path.
+func (s *Server) buildPreEncodedBatch(watchID, hdrRev int64, framed [][]byte) *preEncodedMessage {
+	hdr := &etcdserverpb.ResponseHeader{Revision: hdrRev}
+	s.setCommonHeaders(hdr)
+
+	data, err := assembleWatchResponseBytesFromFrames(hdr, watchID, framed)
+	if err != nil {
+		return nil
+	}
+	return &preEncodedMessage{data: data}
+}
+
+// sendEventBatch synchronously sends one WatchResponse carrying events with the
+// given header revision. framed holds the per-event pre-marshalled frames
+// aligned 1:1 with events; when every frame is present the response is assembled
+// from shared bytes (no per-watcher proto marshal), otherwise it falls back to
+// the pooled WatchResponse marshal path — byte-identical either way. Returns the
+// send error (nil on success).
+func (s *Server) sendEventBatch(ctx context.Context, sendCh chan<- sendRequest, watchID, hdrRev int64, events []*mvccpb.Event, framed [][]byte) error {
+	if allFramed(framed) {
+		if pre := s.buildPreEncodedBatch(watchID, hdrRev, framed); pre != nil {
+			return sendPreEncodedVia(ctx, sendCh, pre, watchID)
+		}
+	}
+	response, hdr := acquireWatchResponse()
+	hdr.Revision = hdrRev
+	response.WatchId = watchID
+	response.Events = events
+	s.setCommonHeaders(response.Header)
+	return sendVia(ctx, sendCh, response)
+}
+
+// trySendEventBatch is the fire-and-forget counterpart of sendEventBatch, used
+// on teardown/cancel paths where the result is not awaited.
+func (s *Server) trySendEventBatch(ctx context.Context, sendCh chan<- sendRequest, watchID, hdrRev int64, events []*mvccpb.Event, framed [][]byte) {
+	if allFramed(framed) {
+		if pre := s.buildPreEncodedBatch(watchID, hdrRev, framed); pre != nil {
+			trySendPreEncodedVia(ctx, sendCh, pre, watchID)
+			return
+		}
+	}
+	response, hdr := acquireWatchResponse()
+	hdr.Revision = hdrRev
+	response.WatchId = watchID
+	response.Events = events
+	s.setCommonHeaders(response.Header)
+	trySendVia(ctx, sendCh, response)
 }
 
 func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, watchID int64, sendCh chan<- sendRequest, t *etcdserverpb.WatchRequest_CreateRequest, activeWatches map[int64]bool, activeWatchesMu *sync.RWMutex) {
@@ -572,8 +688,13 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 	defer s.unregisterWatchPattern(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
 
 	var (
-		batch  []*mvccpb.Event
-		maxRev int64
+		batch []*mvccpb.Event
+		// framedBatch holds the pre-marshalled wire frame for each event in
+		// batch, aligned 1:1 (framedBatch[i] corresponds to batch[i]). A nil
+		// entry means that event was not pre-marshalled (replay/fallback), which
+		// forces the whole containing send to use the per-watcher marshal path.
+		framedBatch [][]byte
+		maxRev      int64
 	)
 	flushInterval := watchFlushTickerInterval
 	if s.opts.WatchFlushInterval > 0 {
@@ -592,12 +713,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 		case <-ctx.Done():
 			// Flush any pending events before returning (fire-and-forget: context is done)
 			if len(batch) > 0 {
-				response, hdr := acquireWatchResponse()
-				hdr.Revision = watchHeaderRevision(batch)
-				response.WatchId = watchID
-				response.Events = batch
-				s.setCommonHeaders(response.Header)
-				trySendVia(ctx, sendCh, response)
+				s.trySendEventBatch(ctx, sendCh, watchID, watchHeaderRevision(batch), batch, framedBatch)
 			}
 			return
 		case <-flushTicker.C:
@@ -608,13 +724,8 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 			}
 
 			for len(batch) > s.opts.MaxWatchBatchSize && s.opts.MaxWatchBatchSize > 0 {
-				response, hdr := acquireWatchResponse()
-				hdr.Revision = watchHeaderRevision(batch[:s.opts.MaxWatchBatchSize])
-				response.WatchId = watchID
-				response.Events = batch[:s.opts.MaxWatchBatchSize]
-				s.setCommonHeaders(response.Header)
 				sendStart := time.Now()
-				if err := sendVia(ctx, sendCh, response); err != nil {
+				if err := s.sendEventBatch(ctx, sendCh, watchID, watchHeaderRevision(batch[:s.opts.MaxWatchBatchSize]), batch[:s.opts.MaxWatchBatchSize], framedBatch[:s.opts.MaxWatchBatchSize]); err != nil {
 					if isStreamClosedErr(err) {
 						logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
 						return
@@ -625,19 +736,15 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 				}
 				watcherInfo.RecordSend(time.Since(sendStart), int64(s.opts.MaxWatchBatchSize))
 				batch = batch[s.opts.MaxWatchBatchSize:]
+				framedBatch = framedBatch[s.opts.MaxWatchBatchSize:]
 			}
 
 			if len(batch) == 0 {
 				continue
 			}
 
-			response, hdr := acquireWatchResponse()
-			hdr.Revision = watchHeaderRevision(batch)
-			response.WatchId = watchID
-			response.Events = batch
-			s.setCommonHeaders(response.Header)
 			sendStart := time.Now()
-			if err := sendVia(ctx, sendCh, response); err != nil {
+			if err := s.sendEventBatch(ctx, sendCh, watchID, watchHeaderRevision(batch), batch, framedBatch); err != nil {
 				if isStreamClosedErr(err) {
 					logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
 					return
@@ -649,13 +756,14 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 			watcherInfo.RecordSend(time.Since(sendStart), int64(len(batch)))
 
 			batch = batch[:0]
+			framedBatch = framedBatch[:0]
 
 		case msg := <-watcherInfo.ch:
 			// Record that the stream goroutine successfully drained an event.
 			watcherInfo.RecordDrain()
 
 			// Handle progress notification events (marked by nil Kv)
-			if msg.Kv == nil {
+			if msg.event.Kv == nil {
 				// Use lastDeliveredRevision instead of SafeRevision() to avoid
 				// overshooting. pollEvents() updates lastDeliveredRevision after
 				// scanning through events — it represents the highest revision
@@ -680,8 +788,9 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 			}
 
 			// Process the first event
-			if evt := s.processWatchEvent(ctx, &msg, watchID, watcherInfo, t.CreateRequest.PrevKv, &maxRev); evt != nil {
+			if evt := s.processWatchEvent(ctx, &msg.event, watchID, watcherInfo, t.CreateRequest.PrevKv, &maxRev); evt != nil {
 				batch = append(batch, evt)
+				framedBatch = append(framedBatch, msg.framed)
 			}
 
 			// Non-blocking drain: collect all additionally-ready events from the
@@ -700,16 +809,11 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 
 					// Progress notification in drain: flush current batch first,
 					// then send the progress notification.
-					if nextMsg.Kv == nil {
+					if nextMsg.event.Kv == nil {
 						// Send accumulated real events first
 						if len(batch) > 0 {
-							response, hdr := acquireWatchResponse()
-							hdr.Revision = watchHeaderRevision(batch)
-							response.WatchId = watchID
-							response.Events = batch
-							s.setCommonHeaders(response.Header)
 							sendStart := time.Now()
-							if err := sendVia(ctx, sendCh, response); err != nil {
+							if err := s.sendEventBatch(ctx, sendCh, watchID, watchHeaderRevision(batch), batch, framedBatch); err != nil {
 								if isStreamClosedErr(err) {
 									logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
 									return
@@ -720,6 +824,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 							}
 							watcherInfo.RecordSend(time.Since(sendStart), int64(len(batch)))
 							batch = batch[:0]
+							framedBatch = framedBatch[:0]
 						}
 
 						// Send progress notification (see site 2 comment above for rationale)
@@ -740,8 +845,9 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 						break drainLoop
 					}
 
-					if evt := s.processWatchEvent(ctx, &nextMsg, watchID, watcherInfo, t.CreateRequest.PrevKv, &maxRev); evt != nil {
+					if evt := s.processWatchEvent(ctx, &nextMsg.event, watchID, watcherInfo, t.CreateRequest.PrevKv, &maxRev); evt != nil {
 						batch = append(batch, evt)
+						framedBatch = append(framedBatch, nextMsg.framed)
 					}
 				default:
 					// No more events ready — stop draining
@@ -762,13 +868,8 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 						logger.DebugContext(ctx, "Sending batch", "watchID", watchID, "batchSize", end, "firstKey", string(batch[0].Kv.Key))
 					}
 
-					response, hdr := acquireWatchResponse()
-					hdr.Revision = watchHeaderRevision(batch[:end])
-					response.WatchId = watchID
-					response.Events = batch[:end]
-					s.setCommonHeaders(response.Header)
 					sendStart := time.Now()
-					if err := sendVia(ctx, sendCh, response); err != nil {
+					if err := s.sendEventBatch(ctx, sendCh, watchID, watchHeaderRevision(batch[:end]), batch[:end], framedBatch[:end]); err != nil {
 						if isStreamClosedErr(err) {
 							logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
 							return
@@ -779,19 +880,16 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 					}
 					watcherInfo.RecordSend(time.Since(sendStart), int64(end))
 					batch = batch[end:]
+					framedBatch = framedBatch[end:]
 				}
 				batch = batch[:0]
+				framedBatch = framedBatch[:0]
 			}
 
 		case reason := <-watcherInfo.cancelCh:
 			// Flush any pending events before sending cancellation (fire-and-forget)
 			if len(batch) > 0 {
-				response, hdr := acquireWatchResponse()
-				hdr.Revision = watchHeaderRevision(batch)
-				response.WatchId = watchID
-				response.Events = batch
-				s.setCommonHeaders(response.Header)
-				trySendVia(ctx, sendCh, response)
+				s.trySendEventBatch(ctx, sendCh, watchID, watchHeaderRevision(batch), batch, framedBatch)
 			}
 
 			// When the cancel reason is ErrGRPCCompacted, include CompactRevision

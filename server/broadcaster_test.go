@@ -1590,7 +1590,7 @@ func TestSendHistoricalEvents_ChannelFull(t *testing.T) {
 	defer b.Close()
 
 	watcher := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
-	watcher.ch = make(chan mvccpb.Event, 4)
+	watcher.ch = make(chan watchEvent, 4)
 
 	// Start a consumer goroutine that slowly drains the channel.
 	var received int64
@@ -1846,7 +1846,8 @@ func TestPollEvents(t *testing.T) {
 
 	// Check event was sent
 	select {
-	case evt := <-w.EventCh():
+	case we := <-w.EventCh():
+		evt := we.event
 		if string(evt.Kv.Key) != "key" {
 			t.Errorf("event key = %s, want key", evt.Kv.Key)
 		}
@@ -1977,7 +1978,8 @@ func TestSendPeriodicProgress(t *testing.T) {
 
 	// Wait for progress notification - use longer timeout since env var change may race
 	select {
-	case evt := <-w.EventCh():
+	case we := <-w.EventCh():
+		evt := we.event
 		// Progress notification has Type=PUT and Kv=nil
 		if evt.Type != mvccpb.PUT {
 			t.Errorf("progress event type = %v, want PUT", evt.Type)
@@ -2425,7 +2427,8 @@ func TestSendHistoricalEvents_WithPrevKv(t *testing.T) {
 
 	// Check event was sent with PrevKv
 	select {
-	case evt := <-watcher.EventCh():
+	case we := <-watcher.EventCh():
+		evt := we.event
 		if evt.PrevKv == nil {
 			t.Error("expected PrevKv to be populated")
 		} else if string(evt.PrevKv.Value) != "prev-val" {
@@ -2489,7 +2492,8 @@ func TestSendHistoricalEvents_PrevKvDisabled(t *testing.T) {
 
 	// Check event was sent WITHOUT PrevKv
 	select {
-	case evt := <-watcher.EventCh():
+	case we := <-watcher.EventCh():
+		evt := we.event
 		if evt.PrevKv != nil {
 			t.Error("PrevKv should be nil when prevKv is disabled")
 		}
@@ -2702,7 +2706,8 @@ func TestPollEvents_WithPrevKv(t *testing.T) {
 
 	// Check event has PrevKv
 	select {
-	case evt := <-w.EventCh():
+	case we := <-w.EventCh():
+		evt := we.event
 		if evt.PrevKv == nil {
 			t.Error("expected PrevKv to be populated")
 		} else if string(evt.PrevKv.Value) != "prev-value" {
@@ -2766,7 +2771,7 @@ func TestPollEvents_NonBlockingDelivery(t *testing.T) {
 
 	// Pre-fill the channel so it's full — pollEventsForPattern should skip
 	// delivery to this watcher without blocking.
-	w.EventCh() <- mvccpb.Event{}
+	w.EventCh() <- watchEvent{}
 
 	// With channel full, poll should succeed but not deliver (cursor stays at 50).
 	_, pollErr := b.pollEventsForWatcher(ctx, w)
@@ -2786,7 +2791,7 @@ func TestPollEvents_NonBlockingDelivery(t *testing.T) {
 	// Verify the event was delivered.
 	select {
 	case evt := <-w.EventCh():
-		assert.Equal(t, "key", string(evt.Kv.Key))
+		assert.Equal(t, "key", string(evt.event.Kv.Key))
 	default:
 		t.Error("expected the queued event to be delivered")
 	}
@@ -2911,7 +2916,8 @@ func TestSendHistoricalEvents_DeleteEventPrevKv(t *testing.T) {
 
 	// Check DELETE event has PrevKv from fallback
 	select {
-	case evt := <-watcher.EventCh():
+	case we := <-watcher.EventCh():
+		evt := we.event
 		if evt.Type != mvccpb.DELETE {
 			t.Errorf("event type = %v, want DELETE", evt.Type)
 		}
@@ -2976,8 +2982,8 @@ loop:
 		select {
 		case evt := <-watcher.EventCh():
 			receivedCount++
-			if string(evt.Kv.Key) != "key1" {
-				t.Errorf("unexpected event key: %s", evt.Kv.Key)
+			if string(evt.event.Kv.Key) != "key1" {
+				t.Errorf("unexpected event key: %s", evt.event.Kv.Key)
 			}
 		case <-timeout:
 			break loop
@@ -3115,7 +3121,7 @@ func TestSendPeriodicProgress_ChannelFull(t *testing.T) {
 	// Fill the event channel to capacity to trigger channel full path
 	for i := 0; i < cap(w.EventCh()); i++ {
 		select {
-		case w.EventCh() <- mvccpb.Event{}:
+		case w.EventCh() <- watchEvent{}:
 		default:
 		}
 	}
@@ -3160,7 +3166,7 @@ func TestSendPeriodicProgress_SkipsReplayingWatcher(t *testing.T) {
 	// Channel should be empty — no progress notifications sent during replay
 	select {
 	case evt := <-w.EventCh():
-		t.Errorf("expected no progress notification while replaying, got event type=%v kv=%v", evt.Type, evt.Kv)
+		t.Errorf("expected no progress notification while replaying, got event type=%v kv=%v", evt.event.Type, evt.event.Kv)
 	default:
 		// Good — no events in channel
 	}
@@ -3169,7 +3175,8 @@ func TestSendPeriodicProgress_SkipsReplayingWatcher(t *testing.T) {
 	w.setReplaying(false)
 
 	select {
-	case evt := <-w.EventCh():
+	case we := <-w.EventCh():
+		evt := we.event
 		if evt.Type != mvccpb.PUT {
 			t.Errorf("progress event type = %v, want PUT", evt.Type)
 		}
@@ -3578,7 +3585,7 @@ func TestPollEvents_NoPrevKvStrip(t *testing.T) {
 	// Check event does NOT have PrevKv since watcher.prevKv = false
 	select {
 	case evt := <-w.EventCh():
-		if evt.PrevKv != nil {
+		if evt.event.PrevKv != nil {
 			t.Error("PrevKv should be nil when watcher.prevKv is false")
 		}
 	default:
@@ -3643,7 +3650,7 @@ loop:
 	for {
 		select {
 		case evt := <-watcher.EventCh():
-			receivedRevs = append(receivedRevs, evt.Kv.ModRevision)
+			receivedRevs = append(receivedRevs, evt.event.Kv.ModRevision)
 		case <-timeout:
 			break loop
 		}
@@ -3843,11 +3850,11 @@ func TestSendHistoricalEvents_ReplayDeliveryTimeout(t *testing.T) {
 	// Create the watcher directly to avoid spawning a background replayHistoricalEvents
 	// goroutine (via RegisterWithFilter) that would race with the direct call below.
 	watcher := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
-	watcher.ch = make(chan mvccpb.Event, 2)
+	watcher.ch = make(chan watchEvent, 2)
 
 	// Fill the channel completely — no consumer is draining it.
 	for i := 0; i < cap(watcher.EventCh()); i++ {
-		watcher.EventCh() <- mvccpb.Event{}
+		watcher.EventCh() <- watchEvent{}
 	}
 
 	// Register the watcher directly in the broadcaster's map so that the
@@ -3929,7 +3936,7 @@ func TestSendHistoricalEvents_BlockingDeliverySucceeds(t *testing.T) {
 	defer b.Close()
 
 	watcher := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
-	watcher.ch = make(chan mvccpb.Event, 4)
+	watcher.ch = make(chan watchEvent, 4)
 
 	// Slow consumer: drain one event every 1ms.
 	var received int64
@@ -4249,7 +4256,7 @@ func TestDefaultBroadcaster_ChannelFullEscalation(t *testing.T) {
 	// Fill the channel completely so the next progress notification is skipped
 	ch := w.EventCh()
 	for i := 0; i < cap(ch); i++ {
-		ch <- mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte("k")}}
+		ch <- watchEvent{event: mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte("k")}}}
 	}
 	require.Equal(t, cap(ch), len(ch), "channel should be full")
 
@@ -4335,7 +4342,7 @@ func TestSendPeriodicProgress_KillsStuckWatcher(t *testing.T) {
 	// Fill the channel so the progress notification path takes the "default" branch.
 	ch := w.EventCh()
 	for i := 0; i < cap(ch); i++ {
-		ch <- mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte("k")}}
+		ch <- watchEvent{event: mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte("k")}}}
 	}
 	require.Equal(t, cap(ch), len(ch), "channel should be full")
 
