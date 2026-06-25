@@ -179,13 +179,25 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 	// (1) w.Recv() in this loop, causing watch() to exit and clean up all watchers
 	// (2) the orphaned w.Send() goroutine stuck in writeQuota.get()
 	streamCtx, streamCancel := context.WithCancel(w.Context())
-	defer streamCancel()
+
+	// sendWG tracks the per-send w.SendMsg goroutines spawned by sendLoop. On
+	// stream teardown we must cancel first (to unblock any send stuck in the
+	// HTTP/2 writeQuota) and only then Wait, so no orphaned send goroutine
+	// outlives the stream or references a (future-pooled) wire buffer after it
+	// is released. The cancel-then-Wait ordering is load-bearing: a plain
+	// `defer sendWG.Wait()` would run before streamCancel (LIFO) and deadlock
+	// on a stuck send.
+	var sendWG sync.WaitGroup
+	defer func() {
+		streamCancel()
+		sendWG.Wait()
+	}()
 
 	// Single sendLoop goroutine serializes all w.Send() calls on this stream.
 	// gRPC's ServerStream.Send() is not safe for concurrent use; all stream()
 	// goroutines and this watch() goroutine funnel sends through sendCh.
 	sendCh := make(chan sendRequest, sendChBufSize)
-	go sendLoop(streamCtx, w, sendCh, streamCancel)
+	go sendLoop(streamCtx, w, sendCh, streamCancel, &sendWG)
 
 	// Track all active watches on this stream
 	activeWatches := make(map[int64]bool)
@@ -446,7 +458,7 @@ func isStreamClosedErr(err error) bool {
 // Shutdown paths:
 //   - ctx.Done(): stream context cancelled (normal teardown or timeout)
 //   - sendCh becomes unreachable: all senders exited, GC collects channel
-func sendLoop(ctx context.Context, w etcdserverpb.Watch_WatchServer, sendCh <-chan sendRequest, streamCancel context.CancelFunc) {
+func sendLoop(ctx context.Context, w etcdserverpb.Watch_WatchServer, sendCh <-chan sendRequest, streamCancel context.CancelFunc, sendWG *sync.WaitGroup) {
 	done := make(chan error, 1)
 	timer := time.NewTimer(sendTimeout)
 	timer.Stop() // start stopped; Reset is called per-send
@@ -472,7 +484,9 @@ func sendLoop(ctx context.Context, w etcdserverpb.Watch_WatchServer, sendCh <-ch
 			// Inline send-with-timeout: run w.Send() in a goroutine with
 			// a sendTimeout deadline. This prevents HTTP/2 flow control
 			// backpressure (writeQuota.get()) from blocking the loop forever.
+			sendWG.Add(1)
 			go func() {
+				defer sendWG.Done()
 				done <- w.SendMsg(req.msg)
 			}()
 
