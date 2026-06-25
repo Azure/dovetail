@@ -98,9 +98,10 @@ const (
 	//
 	// At pool=150: range_mux=4, klb=40, efb=8, watch=37, replay=10, headroom=51.
 	//
-	// NOTE: Total connections (150 read + 30 write = 180) exceed PostgreSQL's
-	// default max_connections=100. Production deployments must increase
-	// PostgreSQL max_connections to at least ReadMaxConns + WriteMaxConns.
+	// NOTE: Total connections (150 read + 30 write + 128 lease = 308) exceed
+	// PostgreSQL's default max_connections=100. Production deployments must
+	// increase PostgreSQL max_connections to at least
+	// ReadMaxConns + WriteMaxConns + LeasePoolMaxConns.
 	DefaultReadMaxConns int32 = 150
 
 	// DefaultReadMinConns is the default minimum number of connections kept
@@ -108,9 +109,16 @@ const (
 	DefaultReadMinConns int32 = 10
 
 	// DefaultLeasePoolMaxConns is the default maximum connections for the
-	// dedicated lease pool. Sized for ~10K keepalives/sec with pipelined
-	// transactions (~1ms each). 20 connections provide ~20K txns/sec capacity.
-	DefaultLeasePoolMaxConns int32 = 20
+	// dedicated lease pool. Each keepalive holds a connection across a read
+	// (GetLease), an UPDATE (KeepaliveLeaseNew), and a commit, so real hold
+	// times are well above 1ms and the prior default of 20 saturated under
+	// high lease fan-out: at ~10K keepalives/sec the pool ran fully acquired
+	// and acquires routinely exceeded the 100ms "slow lease pool acquire"
+	// warn threshold. 128 connections clear that backlog with headroom;
+	// validated on a 100-client load test where 20 produced a steady warning
+	// flood and 128 eliminated it. Deployments can still tune this via
+	// --lease-pool-max-conns (0 = use the shared write pool).
+	DefaultLeasePoolMaxConns int32 = 128
 
 	// DefaultLeasePoolMinConns is the default minimum connections kept warm
 	// in the lease pool.
