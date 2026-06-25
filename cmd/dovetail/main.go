@@ -243,6 +243,7 @@ var (
 	// Compaction tuning (C15)
 	revisionBlockSize   int64
 	compactionBatchSize int
+	compactionWorkMem   string
 )
 
 // envVarBindings defines the mapping from CLI flag names to environment variables.
@@ -447,6 +448,7 @@ var envVarBindings = []envVarBinding{
 	// Compaction tuning (C15)
 	{flag: "revision-block-size", envVar: "DOVETAIL_REVISION_BLOCK_SIZE"},
 	{flag: "compaction-batch-size", envVar: "DOVETAIL_COMPACTION_BATCH_SIZE"},
+	{flag: "compaction-work-mem", envVar: "DOVETAIL_COMPACTION_WORK_MEM"},
 }
 
 // envVarBinding maps a cobra flag name to its corresponding environment variable.
@@ -782,6 +784,7 @@ func main() {
 	// Compaction tuning flags (C15)
 	rootCmd.Flags().Int64Var(&revisionBlockSize, "revision-block-size", 10000, "Number of revisions allocated per sequence block (default: 10000, minimum: 100)")
 	rootCmd.Flags().IntVar(&compactionBatchSize, "compaction-batch-size", 10000, "Rows deleted per batch during background compaction (default: 10000, minimum: 100)")
+	rootCmd.Flags().StringVar(&compactionWorkMem, "compaction-work-mem", "256MB", "SET LOCAL work_mem for Phase 3 compaction anti-join query (default: 256MB)")
 
 	if err := rootCmd.Execute(); err != nil {
 		logger.Error("command execution failed", "error", err)
@@ -1259,6 +1262,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// Compaction tuning (C15)
 		RevisionBlockSize:   revisionBlockSize,
 		CompactionBatchSize: compactionBatchSize,
+		CompactionWorkMem:   compactionWorkMem,
 	}
 
 	// Build leader election configuration from flags (always-on).

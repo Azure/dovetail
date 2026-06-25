@@ -179,6 +179,7 @@ type Store struct {
 	compactionInterval  time.Duration // How often background compaction runs (0 = use package default)
 	compactionGap       int64         // Revisions behind current for auto-compaction (0 = use package default)
 	compactionBatchSize int           // Rows deleted per batch during background compaction (0 = use package default)
+	compactionWorkMem   string        // SET LOCAL work_mem for Phase 3 anti-join query (empty = "256MB")
 
 	// minActiveRevisionFn returns the minimum LastDeliveredRevision across all
 	// active watchers. Used by background compaction to avoid advancing past
