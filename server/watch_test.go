@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -685,6 +686,11 @@ type mockWatchStream struct {
 	mu        sync.Mutex
 	responses []*etcdserverpb.WatchResponse
 	ctx       context.Context
+	// blockCh, when non-nil, makes SendMsg block until it is closed or ctx is
+	// cancelled. Used to simulate a send stuck in HTTP/2 flow control so tests
+	// can verify the per-send goroutine is reclaimed on teardown. Left nil by
+	// default so existing tests are unaffected.
+	blockCh chan struct{}
 }
 
 func (m *mockWatchStream) Send(resp *etcdserverpb.WatchResponse) error {
@@ -705,6 +711,16 @@ func (m *mockWatchStream) Context() context.Context                  { return m.
 // latter we unmarshal the bytes back into a WatchResponse so test assertions on
 // recorded responses remain valid regardless of which send path was taken.
 func (m *mockWatchStream) SendMsg(msg interface{}) error {
+	// Simulate a send stuck in HTTP/2 flow control: park until released or the
+	// stream context is cancelled (mirrors gRPC unblocking a stuck write on
+	// stream teardown).
+	if m.blockCh != nil {
+		select {
+		case <-m.blockCh:
+		case <-m.ctx.Done():
+			return m.ctx.Err()
+		}
+	}
 	var resp *etcdserverpb.WatchResponse
 	switch v := msg.(type) {
 	case *etcdserverpb.WatchResponse:
@@ -814,7 +830,7 @@ func TestStreamBatchesPendingEvents(t *testing.T) {
 
 	// Create sendCh and spawn sendLoop to serialize all sends
 	sendCh := make(chan sendRequest, sendChBufSize)
-	go sendLoop(streamCtx, mockStream, sendCh, streamCancel)
+	go sendLoop(streamCtx, mockStream, sendCh, streamCancel, &sync.WaitGroup{})
 
 	// Create the watch request
 	req := &etcdserverpb.WatchRequest_CreateRequest{
@@ -900,7 +916,7 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 
 	// Create sendCh and spawn sendLoop to serialize all sends
 	sendCh := make(chan sendRequest, sendChBufSize)
-	go sendLoop(streamCtx2, mockStream, sendCh, streamCancel2)
+	go sendLoop(streamCtx2, mockStream, sendCh, streamCancel2, &sync.WaitGroup{})
 
 	req := &etcdserverpb.WatchRequest_CreateRequest{
 		CreateRequest: &etcdserverpb.WatchCreateRequest{
@@ -1299,7 +1315,7 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 
 			// Create sendCh and spawn sendLoop to serialize all sends
 			sendCh := make(chan sendRequest, sendChBufSize)
-			go sendLoop(streamCtx, mockStream, sendCh, streamCancel)
+			go sendLoop(streamCtx, mockStream, sendCh, streamCancel, &sync.WaitGroup{})
 
 			req := &etcdserverpb.WatchRequest_CreateRequest{
 				CreateRequest: &etcdserverpb.WatchCreateRequest{
@@ -1368,7 +1384,7 @@ func TestSendLoopSerializesConcurrentSends(t *testing.T) {
 
 	mockStream := &mockWatchStream{ctx: ctx}
 	sendCh := make(chan sendRequest, sendChBufSize)
-	go sendLoop(ctx, mockStream, sendCh, cancel)
+	go sendLoop(ctx, mockStream, sendCh, cancel, &sync.WaitGroup{})
 
 	// Launch multiple goroutines that all send concurrently via sendVia
 	var wg sync.WaitGroup
@@ -1405,4 +1421,33 @@ func TestSendLoopSerializesConcurrentSends(t *testing.T) {
 	// concurrent goroutines → sendCh → single sendLoop → sequential Send() calls.
 	t.Logf("Serialization result: %d concurrent senders × %d sends = %d total, all serialized through sendLoop",
 		numSenders, sendsPerGo, len(mockStream.responses))
+}
+
+// TestSendLoop_NoOrphanGoroutineLeakOnTeardown verifies Phase 3: the per-send
+// w.SendMsg goroutine spawned by sendLoop is reclaimed on stream teardown (it
+// does not outlive the stream), and the per-stream WaitGroup Wait() does not
+// hang even when a send is blocked. Cancel-driven (does not wait for the 5s
+// sendTimeout).
+func TestSendLoop_NoOrphanGoroutineLeakOnTeardown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mock := &mockWatchStream{ctx: ctx, blockCh: make(chan struct{})} // never closed => SendMsg blocks until ctx cancel
+	sendCh := make(chan sendRequest, sendChBufSize)
+	var wg sync.WaitGroup
+	baseline := runtime.NumGoroutine()
+	go sendLoop(ctx, mock, sendCh, cancel, &wg)
+	resp, _ := acquireWatchResponse()
+	resp.WatchId = 1
+	sendCh <- sendRequest{msg: resp, pooled: resp, watchID: 1}
+	// Wait for sendLoop to spawn the (blocked) send goroutine.
+	require.Eventually(t, func() bool { return runtime.NumGoroutine() > baseline+1 }, 2*time.Second, 5*time.Millisecond)
+	cancel() // unblocks mock.SendMsg via ctx.Done; sendLoop returns
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sendWG.Wait() hung after streamCancel — orphan goroutine not reclaimed")
+	}
+	require.Eventually(t, func() bool { return runtime.NumGoroutine() <= baseline+1 }, 2*time.Second, 5*time.Millisecond)
 }
