@@ -56,10 +56,6 @@ const (
 	// contention profiling. 100 means ~1% of contention events are recorded.
 	defaultMutexProfileFraction = 100
 
-	// defaultCPUProfileRate is the Hz rate for CPU profiling (samples/sec).
-	// 100 Hz is Go's default.
-	defaultCPUProfileRate = 100
-
 	// defaultGCPercent is the target GC percentage (GOGC). 100 is Go's
 	// default: the GC triggers when newly allocated memory equals the
 	// amount of live heap after the previous collection. Higher values
@@ -183,7 +179,6 @@ var (
 	// Profiling and logging (C16/C17)
 	blockProfileRate     int
 	mutexProfileFraction int
-	cpuProfileRate       int
 	slowRequestLogRate   int
 	// GC tuning (C19)
 	gcPercent int
@@ -376,7 +371,6 @@ var envVarBindings = []envVarBinding{
 	// Profiling and logging (C16/C17)
 	{flag: "block-profile-rate", envVar: "DOVETAIL_BLOCK_PROFILE_RATE"},
 	{flag: "mutex-profile-fraction", envVar: "DOVETAIL_MUTEX_PROFILE_FRACTION"},
-	{flag: "cpu-profile-rate", envVar: "DOVETAIL_CPU_PROFILE_RATE"},
 	{flag: "slow-request-log-rate", envVar: "DOVETAIL_SLOW_REQUEST_LOG_RATE"},
 
 	// GC tuning (C19)
@@ -712,7 +706,6 @@ func main() {
 	// Profiling and logging flags (C16/C17)
 	rootCmd.Flags().IntVar(&blockProfileRate, "block-profile-rate", defaultBlockProfileRate, "Nanosecond threshold for block profiling; events shorter than this are not recorded (default: 1000000)")
 	rootCmd.Flags().IntVar(&mutexProfileFraction, "mutex-profile-fraction", defaultMutexProfileFraction, "1-in-N sampling rate for mutex contention profiling (default: 100)")
-	rootCmd.Flags().IntVar(&cpuProfileRate, "cpu-profile-rate", defaultCPUProfileRate, "CPU profiling sample rate in Hz (default: 100)")
 	rootCmd.Flags().IntVar(&slowRequestLogRate, "slow-request-log-rate", 100, "Log every Nth slow request to reduce log volume (default: 100)")
 
 	// GC tuning flags (C19)
@@ -818,9 +811,11 @@ func runServer(cmd *cobra.Command, args []string) error {
 	// This helps ensure goroutines are properly tracked
 	runtime.GOMAXPROCS(runtime.NumCPU())
 
-	// CPU profiling: sets the sampling rate in Hz (samples per second).
-	// 100 Hz is Go's default.
-	runtime.SetCPUProfileRate(cpuProfileRate)
+	// NOTE: CPU profiling rate is intentionally NOT set here. The HTTP
+	// pprof handler (/debug/pprof/profile) calls runtime.SetCPUProfileRate
+	// internally via pprof.StartCPUProfile, and the runtime forbids changing
+	// the rate while a profile is active. Setting it at startup poisons every
+	// HTTP CPU profile with lostProfileEvent samples, making them unusable.
 
 	// GC tuning: adjust garbage collection aggressiveness and memory limit.
 	prevGC := debug.SetGCPercent(gcPercent)

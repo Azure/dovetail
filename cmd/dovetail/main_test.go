@@ -128,7 +128,6 @@ func newTestCmd() *cobra.Command {
 	// Profiling and logging (C16/C17)
 	cmd.Flags().IntVar(&blockProfileRate, "block-profile-rate", defaultBlockProfileRate, "")
 	cmd.Flags().IntVar(&mutexProfileFraction, "mutex-profile-fraction", defaultMutexProfileFraction, "")
-	cmd.Flags().IntVar(&cpuProfileRate, "cpu-profile-rate", defaultCPUProfileRate, "")
 	cmd.Flags().IntVar(&slowRequestLogRate, "slow-request-log-rate", 100, "")
 
 	// GC tuning (C19)
@@ -299,7 +298,6 @@ func resetFlags() {
 	// Profiling and logging (C16/C17)
 	blockProfileRate = 0
 	mutexProfileFraction = 0
-	cpuProfileRate = 0
 	slowRequestLogRate = 0
 	// GC tuning (C19)
 	gcPercent = 0

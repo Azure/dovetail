@@ -218,7 +218,6 @@ Controls how Dovetail propagates cross-instance wake-up signals (leader changes,
 |:---|:---|:---|:---|
 | `--block-profile-rate` | `DOVETAIL_BLOCK_PROFILE_RATE` | `1000000` | Nanosecond threshold for block profiling; events shorter than this are not recorded. |
 | `--mutex-profile-fraction` | `DOVETAIL_MUTEX_PROFILE_FRACTION` | `100` | 1-in-N sampling rate for mutex contention profiling. |
-| `--cpu-profile-rate` | `DOVETAIL_CPU_PROFILE_RATE` | `100` | CPU profiling sample rate in Hz. |
 | `--slow-request-log-rate` | `DOVETAIL_SLOW_REQUEST_LOG_RATE` | `100` | Log every Nth slow request to reduce log volume. |
 
 ### Runtime Tuning Flags
