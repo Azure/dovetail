@@ -40,7 +40,7 @@ const (
 
 	// expectedIndexCount is the number of indexes createSchema creates.
 	// IMPORTANT: update this when adding or removing indexes.
-	expectedIndexCount = 9
+	expectedIndexCount = 10
 
 	// expectedSequenceCount is the number of sequences createSchema creates.
 	// Update this whenever a new CREATE SEQUENCE is added to createSchema.
@@ -124,7 +124,8 @@ func schemaIsComplete(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 			     'kv_events_key_revision_idx',
 			     'kv_leases_expires_at_idx','kv_key_leases_key_idx',
 			     'kv_watch_registry_heartbeat_idx',
-			     'kv_watch_index_scan_idx','kv_watch_index_revision_idx'
+			     'kv_watch_index_scan_idx','kv_watch_index_revision_idx',
+			     'kv_watch_index_prev_event_id_idx'
 			   )
 			) AS indexes,
 			(SELECT COUNT(*)::int FROM pg_sequences
@@ -527,6 +528,18 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to create kv_watch_index_revision_idx: %w", err)
+	}
+
+	// Compaction Phase 3: anti-join index for prev_event_id lookups.
+	// Without this index, Phase 3 seq-scans the entire kv_watch_index table
+	// and builds a hash to check NOT EXISTS (prev_event_id = e.event_id).
+	// With this index, Postgres uses an Index Only Scan per candidate row.
+	_, err = pool.Exec(ddlCtx, `
+		CREATE INDEX IF NOT EXISTS kv_watch_index_prev_event_id_idx
+			ON kv_watch_index (prev_event_id)
+	`)
+	if err != nil {
+		return fmt.Errorf("failed to create kv_watch_index_prev_event_id_idx: %w", err)
 	}
 
 	// Tune autovacuum for kv_watch_index: bulk DELETEs during compaction

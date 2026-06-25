@@ -32,6 +32,11 @@ const (
 	// that block autovacuum and concurrent queries.
 	defaultCompactionBatchSize = 1000
 
+	// defaultCompactionWorkMem is the work_mem setting for Phase 3 anti-join
+	// queries. Phase 3 joins kv_events against kv_latest and kv_watch_index;
+	// if the hash tables spill to temp files the query slows drastically.
+	defaultCompactionWorkMem = "256MB"
+
 	// compactionBatchSleep is the sleep between compaction batches.
 	// Prevents compaction from monopolizing I/O and CPU.
 	compactionBatchSleep = 10 * time.Millisecond
@@ -224,7 +229,12 @@ func (s *Store) compactEventRows(ctx context.Context) {
 	// entries below compactedRev, bounding this scan).
 	//
 	// We wrap each batch in a transaction with SET LOCAL work_mem so the
-	// hash-join can use a larger sort budget without inflating the global setting.
+	// anti-join can use a larger sort budget without inflating the global setting.
+	workMem := s.compactionWorkMem
+	if workMem == "" {
+		workMem = defaultCompactionWorkMem
+	}
+	setWorkMemSQL := "SET LOCAL work_mem = '" + workMem + "'"
 	for {
 		select {
 		case <-ctx.Done():
@@ -237,7 +247,7 @@ func (s *Store) compactEventRows(ctx context.Context) {
 			logger.WarnContext(ctx, "Compaction: failed to begin Phase 3 transaction", "error", txErr)
 			return
 		}
-		if _, setErr := tx.Exec(ctx, "SET LOCAL work_mem = '64MB'"); setErr != nil {
+		if _, setErr := tx.Exec(ctx, setWorkMemSQL); setErr != nil {
 			logger.WarnContext(ctx, "Compaction: failed to set work_mem", "error", setErr)
 			_ = tx.Rollback(ctx)
 			return
@@ -245,16 +255,16 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		result, err := tx.Exec(ctx, `
 			DELETE FROM kv_events WHERE ctid IN (
 				SELECT e.ctid FROM kv_events e
-				WHERE e.revision < $1
+				WHERE e.revision >= $1 AND e.revision < $2
 				  AND NOT EXISTS (
 				      SELECT 1 FROM kv_latest l
 				      WHERE l.key = e.key
 				        AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id)
 				  )
 				  AND NOT EXISTS (SELECT 1 FROM kv_watch_index w WHERE w.prev_event_id = e.event_id)
-				ORDER BY e.revision LIMIT $2
+				ORDER BY e.revision LIMIT $3
 			)
-		`, compactedRev, batchSize)
+		`, lastCleaned, compactedRev, batchSize)
 		if err != nil {
 			_ = tx.Rollback(ctx)
 			logger.WarnContext(ctx, "Compaction: failed to delete kv_events rows",

@@ -224,8 +224,9 @@ type Options struct {
 	SnapshotChunkSize int   // Size of each chunk when streaming snapshots in bytes (default 64 KB)
 
 	// Compaction tuning (C15)
-	RevisionBlockSize   int64 // Revisions allocated per sequence block (default 10000)
-	CompactionBatchSize int   // Rows deleted per batch during background compaction (default 1000)
+	RevisionBlockSize   int64  // Revisions allocated per sequence block (default 10000)
+	CompactionBatchSize int    // Rows deleted per batch during background compaction (default 1000)
+	CompactionWorkMem   string // SET LOCAL work_mem for Phase 3 compaction anti-join (default "256MB")
 
 	// Leader election configuration (always-on)
 	LeaderElection *LeaderElectionConfig
@@ -325,6 +326,7 @@ func NewServer(opts *Options) (*Server, error) {
 		concreteStore.cacheShardCount = opts.CacheShardCount
 		concreteStore.sequencerBatchSize = opts.SequencerBatchSize
 		concreteStore.compactionBatchSize = opts.CompactionBatchSize
+		concreteStore.compactionWorkMem = opts.CompactionWorkMem
 		concreteStore.pgMaintenanceConfig = opts.PGMaintenance
 
 		// Wire cache toggle and Pebble disk cache tuning parameters to the CacheManager
