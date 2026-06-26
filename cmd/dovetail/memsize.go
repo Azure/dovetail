@@ -147,8 +147,8 @@ func deriveBlockCacheSize(memLimit int64) int64 {
 // It never fails: if host/cgroup detection is unavailable it falls back to the
 // historical static defaults and logs a warning.
 func resolveMemoryDefaults(memLimitFlag, cacheSizeFlag int64) (resolvedMemLimit, resolvedCacheSize int64) {
-	switch {
-	case memLimitFlag == memLimitAuto:
+	switch memLimitFlag {
+	case memLimitAuto:
 		hostTotal, err := hostTotalMemory()
 		if err != nil {
 			logger.Warn("memory auto-sizing: host memory detection failed; using static default",
