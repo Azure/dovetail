@@ -91,6 +91,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "")
 	cmd.Flags().IntVar(&maxReplayConcurrency, "max-replay-concurrency", 10, "")
 	cmd.Flags().IntVar(&watchPoolMaxConns, "watch-pool-max-conns", 10, "")
+	cmd.Flags().IntVar(&watchPoolMinConns, "watch-pool-min-conns", 0, "")
 	cmd.Flags().IntVar(&watchIndexScanLimit, "watch-index-scan-limit", 0, "")
 
 	// Watch registry tuning (C4)

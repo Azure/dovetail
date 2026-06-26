@@ -156,6 +156,7 @@ var (
 	maxWatchBatchSize            int
 	maxReplayConcurrency         int
 	watchPoolMaxConns            int
+	watchPoolMinConns            int
 	watchIndexScanLimit          int
 	// Watch registry tuning (C4)
 	registryHeartbeatInterval string
@@ -342,6 +343,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "max-watch-batch-size", envVar: "DOVETAIL_MAX_WATCH_BATCH_SIZE"},
 	{flag: "max-replay-concurrency", envVar: "DOVETAIL_MAX_REPLAY_CONCURRENCY"},
 	{flag: "watch-pool-max-conns", envVar: "DOVETAIL_WATCH_POOL_MAX_CONNS"},
+	{flag: "watch-pool-min-conns", envVar: "DOVETAIL_WATCH_POOL_MIN_CONNS"},
 	{flag: "watch-index-scan-limit", envVar: "DOVETAIL_WATCH_INDEX_SCAN_LIMIT"},
 
 	// Watch registry tuning (C4)
@@ -677,6 +679,7 @@ func main() {
 	rootCmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "Maximum events per watch response message (default: 1000)")
 	rootCmd.Flags().IntVar(&maxReplayConcurrency, "max-replay-concurrency", 0, "Max concurrent replay goroutines holding read-pool connections (0 = auto-size from read pool)")
 	rootCmd.Flags().IntVar(&watchPoolMaxConns, "watch-pool-max-conns", 0, "Max connections in dedicated watch pool (0 = auto-size from read pool)")
+	rootCmd.Flags().IntVar(&watchPoolMinConns, "watch-pool-min-conns", 0, "Min connections kept warm in dedicated watch pool (0 = half the watch pool max)")
 	rootCmd.Flags().IntVar(&watchIndexScanLimit, "watch-index-scan-limit", 0, "Max entries per watch index scan and historical replay page (0 = default 5000)")
 
 	// Watch registry tuning flags (C4)
@@ -1075,13 +1078,25 @@ func runServer(cmd *cobra.Command, args []string) error {
 			"headroom", poolBudget.Headroom,
 		)
 
+		// Watch pool min connections default to half the watch pool max
+		// (the historical default). An explicit --watch-pool-min-conns
+		// overrides this as an opt-in tuning knob, clamped to the pool max
+		// since pgx rejects MinConns > MaxConns.
+		watchPoolMin := poolBudget.WatchPoolSize / 2
+		if watchPoolMinConns > 0 {
+			watchPoolMin = watchPoolMinConns
+			if watchPoolMin > poolBudget.WatchPoolSize {
+				watchPoolMin = poolBudget.WatchPoolSize
+			}
+		}
+
 		poolCfg := postgresbackend.PoolConfig{
 			WriteMaxConns:           writePoolMaxConns,
 			WriteMinConns:           writePoolMinConns,
 			ReadMaxConns:            int32(poolBudget.ReadPoolEffectiveSize()),
 			ReadMinConns:            readPoolMinConns,
 			WatchPoolMaxConns:       int32(poolBudget.WatchPoolSize),
-			WatchPoolMinConns:       int32(poolBudget.WatchPoolSize / 2),
+			WatchPoolMinConns:       int32(watchPoolMin),
 			LeasePoolMaxConns:       leasePoolMaxConns,
 			LeasePoolMinConns:       leasePoolMinConns,
 			SyncCommit:              syncCommit,
