@@ -348,6 +348,25 @@ func (b *Backend) acquireCtx(ctx context.Context) (context.Context, context.Canc
 	return context.WithTimeout(ctx, b.acquireTimeout)
 }
 
+// disableAcquirePing turns off pgx's acquire-time connection health check.
+//
+// pgx/v5 v5.10.0 added a default ShouldPing that pings any connection idle for
+// more than 1s when it is acquired from the pool. That ping is a full database
+// round-trip; against a remote (Azure) PostgreSQL with sslmode=require it costs
+// ~400ms. Our pools are intentionally over-provisioned (e.g. the lease pool has
+// 128 conns with ~100 idle under load), so individual connections routinely sit
+// idle >1s between reuse and nearly every acquire would pay that round-trip,
+// producing the "slow lease pool acquire" warnings.
+//
+// We disable the acquire-time ping and rely on the background HealthCheckPeriod
+// (30s) plus MaxConnLifetime/MaxConnIdleTime to prune stale connections. The
+// trade-off is that a rare stale/half-open connection is detected on first use
+// rather than on acquire, surfacing as an error that the caller retries — which
+// matches pgxpool's behavior before v5.10.0.
+func disableAcquirePing(cfg *pgxpool.Config) {
+	cfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+}
+
 // NewBackend creates a new PostgreSQL backend
 func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	// Create a cancellable context for operations. This is separate from
@@ -420,6 +439,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		writeConfig.ConnConfig.RuntimeParams["synchronous_commit"] = cfg.SyncCommit
 		logger.Info("PostgreSQL synchronous_commit override", "value", cfg.SyncCommit)
 	}
+	disableAcquirePing(writeConfig)
 	writePool, err := pgxpool.NewWithConfig(context.Background(), writeConfig)
 	if err != nil {
 		cancel()
@@ -463,6 +483,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	}
 	readConfig.ConnConfig.RuntimeParams["application_name"] = "dovetail-read"
 
+	disableAcquirePing(readConfig)
 	readPool, err := pgxpool.NewWithConfig(context.Background(), readConfig)
 	if err != nil {
 		writePool.Close()
@@ -510,6 +531,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		}
 		watchPoolConfig.ConnConfig.RuntimeParams["application_name"] = "dovetail-watch"
 
+		disableAcquirePing(watchPoolConfig)
 		watchPool, err = pgxpool.NewWithConfig(context.Background(), watchPoolConfig)
 		if err != nil {
 			writePool.Close()
@@ -567,6 +589,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 			leasePoolConfig.ConnConfig.RuntimeParams["synchronous_commit"] = cfg.SyncCommit
 		}
 
+		disableAcquirePing(leasePoolConfig)
 		leasePool, err = pgxpool.NewWithConfig(context.Background(), leasePoolConfig)
 		if err != nil {
 			writePool.Close()
@@ -897,6 +920,10 @@ func (b *Backend) BeginLease(ctx context.Context) (backend.PipelinedTxn, error) 
 			"totalConns", stat.TotalConns(),
 			"idleConns", stat.IdleConns(),
 			"acquiredConns", stat.AcquiredConns(),
+			"newConns", stat.NewConnsCount(),
+			"lifetimeDestroys", stat.MaxLifetimeDestroyCount(),
+			"idleDestroys", stat.MaxIdleDestroyCount(),
+			"emptyAcquires", stat.EmptyAcquireCount(),
 		)
 	}
 
