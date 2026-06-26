@@ -722,7 +722,7 @@ func main() {
 
 	// GC tuning flags (C19)
 	rootCmd.Flags().IntVar(&gcPercent, "gc-percent", defaultGCPercent, "Target GC percentage (GOGC). Higher values reduce GC frequency at the cost of more memory. 100 is Go's default. (default: 100)")
-	rootCmd.Flags().Int64Var(&memLimit, "mem-limit", memLimitAuto, "Soft memory limit in bytes (GOMEMLIMIT). -1 = auto-derive (~80% of min(host RAM, cgroup limit), floor 6 GiB); 0 = disabled; >0 = explicit. (default: -1 auto)")
+	rootCmd.Flags().Int64Var(&memLimit, "mem-limit", memLimitAuto, "Soft memory limit in bytes (GOMEMLIMIT). -1 = auto-derive (tiered 70/75/80% of min(host RAM, cgroup limit), floor 6 GiB, cap 64 GiB); 0 = disabled; >0 = explicit. Honors the GOMEMLIMIT env var when unset. (default: -1 auto)")
 
 	// Connection pool lifetime/health flags (C9)
 	rootCmd.Flags().StringVar(&poolMaxConnLifetime, "pool-max-conn-lifetime", "30m", "Max lifetime of a connection before replacement (default: 30m)")
@@ -830,15 +830,21 @@ func runServer(cmd *cobra.Command, args []string) error {
 	// HTTP CPU profile with lostProfileEvent samples, making them unusable.
 
 	// GC tuning: adjust garbage collection aggressiveness and memory limit.
+	// Precedence for both knobs is: explicit flag (--gc-percent / --mem-limit,
+	// including their DOVETAIL_* env bindings, which PreRunE marks as Changed)
+	// > Go-native env var (GOGC / GOMEMLIMIT) > auto/default. resolveEnvVars has
+	// already merged DOVETAIL_* values into the flags, so f.Changed here means
+	// "operator set this explicitly via flag or DOVETAIL_* env".
+	gcPercent, gcSource := resolveGCPercent(gcPercent, lookupFlag(cmd, "gc-percent").Changed)
 	prevGC := debug.SetGCPercent(gcPercent)
-	logger.Info("GC tuning configured", "gc-percent", gcPercent, "previous", prevGC)
+	logger.Info("GC tuning configured", "gc-percent", gcPercent, "source", gcSource, "previous", prevGC)
 
 	// Resolve memory auto-sizing before applying GOMEMLIMIT and before the
 	// resolved block-cache size feeds into server.Options below. This mutates
 	// both flag variables in place: an auto (-1) mem-limit becomes a derived
 	// value; a 0 cache size becomes a derived value. Explicit operator values
 	// (mem-limit 0/>0, cache size >0) pass through unchanged.
-	memLimit, cacheDiskCacheSize = resolveMemoryDefaults(memLimit, cacheDiskCacheSize)
+	memLimit, cacheDiskCacheSize = resolveMemoryDefaults(memLimit, lookupFlag(cmd, "mem-limit").Changed, cacheDiskCacheSize)
 
 	if memLimit > 0 {
 		prevLimit := debug.SetMemoryLimit(memLimit)

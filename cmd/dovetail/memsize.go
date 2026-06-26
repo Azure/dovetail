@@ -5,6 +5,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -23,14 +24,27 @@ const (
 	// explicit operator override.
 	memLimitAuto int64 = -1
 
-	// memLimitFraction is the share of the detected memory budget used for
-	// GOMEMLIMIT. ~80% leaves headroom for non-heap and transient overshoot.
-	memLimitFraction = 0.80
-
 	// memLimitFloor is the minimum auto-derived GOMEMLIMIT. It matches the
 	// historical static default so auto-sizing never shrinks the limit below
 	// what shipped before on small hosts.
 	memLimitFloor int64 = 6 * 1024 * 1024 * 1024 // 6 GiB
+
+	// memLimitCap bounds the auto-derived GOMEMLIMIT. Go's GC rarely benefits
+	// from limits beyond this, and very large bare-metal hosts otherwise get
+	// nonsensical multi-hundred-GiB limits. Operators who genuinely want more
+	// can set --mem-limit explicitly.
+	memLimitCap int64 = 64 * 1024 * 1024 * 1024 // 64 GiB
+
+	// Tiered GOMEMLIMIT fractions. Smaller budgets reserve proportionally more
+	// headroom because fixed non-heap overhead (goroutine stacks, runtime
+	// metadata, pgx buffers, kernel page cache on bare metal) is a larger share
+	// of a small total. The thresholds bound the budget the fraction applies to.
+	memLimitTierSmall  int64 = 8 * 1024 * 1024 * 1024  // budgets <= 8 GiB
+	memLimitTierMedium int64 = 32 * 1024 * 1024 * 1024 // budgets <= 32 GiB
+
+	memLimitFractionSmall  = 0.70 // budget <= 8 GiB
+	memLimitFractionMedium = 0.75 // 8 GiB < budget <= 32 GiB
+	memLimitFractionLarge  = 0.80 // budget > 32 GiB
 
 	// blockCacheFraction is the share of the resolved GOMEMLIMIT budgeted for
 	// the Pebble L2 block cache. Deriving from the limit (not raw host RAM)
@@ -45,6 +59,14 @@ const (
 	// not dedicate an absurd amount of heap to SST blocks. It comfortably
 	// covers the observed Range/LIST working set.
 	blockCacheCap int64 = 8 * 1024 * 1024 * 1024 // 8 GiB
+)
+
+// Go runtime environment variables. These are read by the Go runtime itself at
+// startup; Dovetail honors them as a middle precedence tier between explicit
+// flags (highest) and auto-derivation (lowest).
+const (
+	goEnvMemLimit  = "GOMEMLIMIT"
+	goEnvGCPercent = "GOGC"
 )
 
 // cgroup memory-limit paths. v2 is preferred; v1 is the fallback.
@@ -104,6 +126,84 @@ func parseCgroupLimit(s string) (int64, bool) {
 	return v, true
 }
 
+// parseGoMemLimit interprets a GOMEMLIMIT environment value using Go's own
+// grammar: a non-negative integer optionally suffixed with B, KiB, MiB, GiB, or
+// TiB (powers of 1024). The literal "off" means "no limit" and maps to 0, which
+// Dovetail treats as disabled (the runtime keeps its own unlimited default).
+// Returns ok=false for empty, malformed, zero, or overflowing input. Pure.
+func parseGoMemLimit(s string) (int64, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	if s == "off" {
+		// Explicitly no limit: model as "disabled" so we skip SetMemoryLimit.
+		return 0, true
+	}
+
+	// Suffixes must be checked with the bare "B" last, since the binary
+	// suffixes all end in "B".
+	units := []struct {
+		suffix string
+		mult   int64
+	}{
+		{"KiB", 1024},
+		{"MiB", 1024 * 1024},
+		{"GiB", 1024 * 1024 * 1024},
+		{"TiB", 1024 * 1024 * 1024 * 1024},
+		{"B", 1},
+	}
+	for _, u := range units {
+		if !strings.HasSuffix(s, u.suffix) {
+			continue
+		}
+		numStr := strings.TrimSpace(strings.TrimSuffix(s, u.suffix))
+		n, err := strconv.ParseInt(numStr, 10, 64)
+		if err != nil || n <= 0 {
+			return 0, false
+		}
+		if n > math.MaxInt64/u.mult {
+			return 0, false // would overflow
+		}
+		return n * u.mult, true
+	}
+
+	// No suffix: plain integer bytes.
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// readGoEnvMemLimit reads and parses the GOMEMLIMIT environment variable.
+func readGoEnvMemLimit() (int64, bool) {
+	return parseGoMemLimit(os.Getenv(goEnvMemLimit))
+}
+
+// parseGoGCPercent interprets a GOGC environment value: a positive integer, or
+// the literal "off" (GC disabled), which maps to -1 for debug.SetGCPercent.
+// Returns ok=false for empty, malformed, zero, or negative input. Pure.
+func parseGoGCPercent(s string) (int, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	if s == "off" {
+		return -1, true // GC disabled
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// readGoEnvGCPercent reads and parses the GOGC environment variable.
+func readGoEnvGCPercent() (int, bool) {
+	return parseGoGCPercent(os.Getenv(goEnvGCPercent))
+}
+
 // detectMemoryBudget returns the effective memory budget as the minimum of the
 // host total and any finite cgroup limit. Pure for testability.
 func detectMemoryBudget(hostTotal, cgroupLimit int64, cgroupOK bool) int64 {
@@ -114,12 +214,28 @@ func detectMemoryBudget(hostTotal, cgroupLimit int64, cgroupOK bool) int64 {
 	return budget
 }
 
-// deriveMemLimit computes GOMEMLIMIT from the memory budget: a fraction of the
-// budget, floored at the historical default. Pure.
+// memLimitFractionForBudget returns the GOMEMLIMIT fraction for a budget using a
+// tiered schedule: smaller budgets reserve proportionally more headroom. Pure.
+func memLimitFractionForBudget(budget int64) float64 {
+	switch {
+	case budget <= memLimitTierSmall:
+		return memLimitFractionSmall
+	case budget <= memLimitTierMedium:
+		return memLimitFractionMedium
+	default:
+		return memLimitFractionLarge
+	}
+}
+
+// deriveMemLimit computes GOMEMLIMIT from the memory budget: a tiered fraction
+// of the budget, capped at memLimitCap and floored at memLimitFloor. Pure.
 func deriveMemLimit(budget int64) int64 {
-	derived := int64(float64(budget) * memLimitFraction)
+	derived := int64(float64(budget) * memLimitFractionForBudget(budget))
+	if derived > memLimitCap {
+		derived = memLimitCap
+	}
 	if derived < memLimitFloor {
-		return memLimitFloor
+		derived = memLimitFloor
 	}
 	return derived
 }
@@ -137,18 +253,57 @@ func deriveBlockCacheSize(memLimit int64) int64 {
 	return derived
 }
 
-// resolveMemoryDefaults turns the raw flag values into the concrete GOMEMLIMIT
-// and Pebble block-cache size to apply, honoring operator overrides:
+// resolveGCPercent determines the effective GOGC value honoring precedence:
 //
-//   - memLimitFlag: memLimitAuto (-1) derives; 0 disables GOMEMLIMIT; >0 is used verbatim.
-//   - cacheSizeFlag: 0 derives (from the resolved limit, or the floor when the
-//     limit is disabled); >0 is used verbatim.
+//   - flagSet (explicit --gc-percent or DOVETAIL_GC_PERCENT): use the flag value.
+//   - otherwise, a valid GOGC environment variable: use it.
+//   - otherwise: the compiled default (the flag's default value).
+//
+// The returned source identifies which tier won, for logging. The value is
+// always concrete and safe to pass to debug.SetGCPercent (-1 disables GC). Pure
+// aside from reading the GOGC environment variable.
+func resolveGCPercent(gcPercentFlag int, flagSet bool) (gcPercent int, source string) {
+	if flagSet {
+		return gcPercentFlag, "flag"
+	}
+	if v, ok := readGoEnvGCPercent(); ok {
+		return v, "env"
+	}
+	return gcPercentFlag, "default"
+}
+
+// resolveMemoryDefaults turns the raw flag values into the concrete GOMEMLIMIT
+// and Pebble block-cache size to apply, honoring this precedence for the limit:
+//
+//   - flag explicitly set (--mem-limit or DOVETAIL_MEM_LIMIT), value != auto:
+//     0 disables GOMEMLIMIT; >0 is used verbatim; -1 forces auto-derivation.
+//   - flag left at its auto default AND a valid GOMEMLIMIT env var is present:
+//     honor the environment value.
+//   - otherwise: auto-derive from the detected budget (tiered fraction, capped
+//     at 64 GiB, floored at 6 GiB).
+//
+// The cache size resolves independently: cacheSizeFlag 0 derives (from the
+// resolved limit, or the floor when the limit is disabled); >0 is used verbatim.
 //
 // It never fails: if host/cgroup detection is unavailable it falls back to the
 // historical static defaults and logs a warning.
-func resolveMemoryDefaults(memLimitFlag, cacheSizeFlag int64) (resolvedMemLimit, resolvedCacheSize int64) {
-	switch memLimitFlag {
-	case memLimitAuto:
+func resolveMemoryDefaults(memLimitFlag int64, memLimitFlagSet bool, cacheSizeFlag int64) (resolvedMemLimit, resolvedCacheSize int64) {
+	envLimit, envOK := readGoEnvMemLimit()
+
+	switch {
+	case memLimitFlag != memLimitAuto:
+		// Highest precedence: 0 (disabled) or an explicit positive override from
+		// the --mem-limit flag or DOVETAIL_MEM_LIMIT. Use as-is.
+		resolvedMemLimit = memLimitFlag
+	case !memLimitFlagSet && envOK:
+		// Flag left at its auto default and a Go-native GOMEMLIMIT is present:
+		// honor it. ("off" parses to 0 here, i.e. disabled.)
+		resolvedMemLimit = envLimit
+		logger.Info("memory auto-sizing: honoring GOMEMLIMIT from environment",
+			"mem-limit", resolvedMemLimit)
+	default:
+		// Auto-derive from the detected budget. Reached when the flag defaulted
+		// to auto with no GOMEMLIMIT env, or when -1 was passed explicitly.
 		hostTotal, err := hostTotalMemory()
 		if err != nil {
 			logger.Warn("memory auto-sizing: host memory detection failed; using static default",
@@ -164,11 +319,9 @@ func resolveMemoryDefaults(memLimitFlag, cacheSizeFlag int64) (resolvedMemLimit,
 				"cgroup-limit", cgroupLimit,
 				"cgroup-detected", cgroupOK,
 				"budget", budget,
-				"fraction", memLimitFraction)
+				"fraction", memLimitFractionForBudget(budget),
+				"cap", memLimitCap)
 		}
-	default:
-		// 0 (disabled) or an explicit positive override: use as-is.
-		resolvedMemLimit = memLimitFlag
 	}
 
 	if cacheSizeFlag > 0 {

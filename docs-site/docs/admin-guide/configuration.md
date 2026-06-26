@@ -224,8 +224,8 @@ Controls how Dovetail propagates cross-instance wake-up signals (leader changes,
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--gc-percent` | `DOVETAIL_GC_PERCENT` | `100` | Target GC percentage (`GOGC`). Higher values reduce GC frequency at the cost of more memory. |
-| `--mem-limit` | `DOVETAIL_MEM_LIMIT` | `6442450944` | Soft memory limit in bytes (`GOMEMLIMIT`); 6 GB by default, 0 = disabled. Set to ~80–90% of container memory limit for best GC performance. |
+| `--gc-percent` | `DOVETAIL_GC_PERCENT` | `100` | Target GC percentage (`GOGC`). Higher values reduce GC frequency at the cost of more memory. Precedence: `--gc-percent` / `DOVETAIL_GC_PERCENT` > the native `GOGC` env var > the `100` default. `GOGC=off` disables GC. |
+| `--mem-limit` | `DOVETAIL_MEM_LIMIT` | `-1` (auto) | Soft memory limit in bytes (`GOMEMLIMIT`). `-1` = auto-derive a tiered fraction of `min(host RAM, cgroup limit)` — 70% ≤ 8 GiB, 75% ≤ 32 GiB, 80% above — floored at 6 GiB and **capped at 64 GiB**; `0` = disabled; `>0` = explicit bytes. Precedence: `--mem-limit` / `DOVETAIL_MEM_LIMIT` > the native `GOMEMLIMIT` env var (accepts `1GiB`, `512MiB`, `off`, or plain bytes) > auto-derivation. Set explicitly to ~80–90% of the container memory limit if you want to override auto-sizing. |
 
 ### Connection Pool Lifetime & Health Flags
 
