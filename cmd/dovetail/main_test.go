@@ -149,7 +149,7 @@ func newTestCmd() *cobra.Command {
 
 	// Key lookup batcher tuning (C11)
 	cmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 32, "")
-	cmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 500, "")
+	cmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 1000, "")
 	cmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "2ms", "")
 	cmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 10000, "")
 
@@ -163,7 +163,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&poolAcquireTimeout, "pool-acquire-timeout", "30s", "")
 
 	// Sequencer tuning (C12)
-	cmd.Flags().Uint64Var(&sequencerBatchSize, "sequencer-batch-size", 1000, "")
+	cmd.Flags().Uint64Var(&sequencerBatchSize, "sequencer-batch-size", 10000, "")
 
 	// Cache tuning (C13)
 	cmd.Flags().Int64Var(&cacheMaxDiskUsage, "cache-max-disk-usage", 10737418240, "")

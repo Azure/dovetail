@@ -736,7 +736,7 @@ func main() {
 
 	// Key lookup batcher tuning flags (C11)
 	rootCmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 0, "Number of dedicated key lookup workers (0 = auto-size from read pool)")
-	rootCmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 500, "Max keys per key lookup batch before flush (default: 500)")
+	rootCmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 1000, "Max keys per key lookup batch before flush (default: 1000)")
 	rootCmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "2ms", "Max time to wait before flushing key lookup batch (default: 2ms)")
 	rootCmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 10000, "Input channel buffer size per key lookup worker (default: 10000)")
 
@@ -750,7 +750,7 @@ func main() {
 	rootCmd.Flags().StringVar(&poolAcquireTimeout, "pool-acquire-timeout", "30s", "Max time to wait for a pool connection when caller has no deadline (default: 30s)")
 
 	// Sequencer tuning flags (C12)
-	rootCmd.Flags().Uint64Var(&sequencerBatchSize, "sequencer-batch-size", 1000, "Sequence IDs allocated per batch from PostgreSQL (default: 1000)")
+	rootCmd.Flags().Uint64Var(&sequencerBatchSize, "sequencer-batch-size", 10000, "Sequence IDs allocated per batch from PostgreSQL (default: 10000)")
 
 	// Cache tuning flags (C13)
 	rootCmd.Flags().Int64Var(&cacheMaxDiskUsage, "cache-max-disk-usage", 10737418240, "Maximum disk space for on-disk cache in bytes (default: 10 GB)")
@@ -763,7 +763,7 @@ func main() {
 	rootCmd.Flags().IntVar(&cacheDiskMaxConcurrentCompactions, "cache-disk-max-concurrent-compactions", 0, "Max concurrent Pebble compactions (default: 2, 0 = use default)")
 	rootCmd.Flags().IntVar(&cacheDiskL0CompactionThreshold, "cache-disk-l0-compaction-threshold", 0, "L0 files that trigger Pebble compaction (default: 8, 0 = use default)")
 	rootCmd.Flags().IntVar(&cacheDiskL0StopWritesThreshold, "cache-disk-l0-stop-writes-threshold", 0, "L0 files that trigger Pebble write stall (default: 24, 0 = use default)")
-	rootCmd.Flags().Int64Var(&cacheDiskCacheSize, "cache-disk-cache-size", 0, "Pebble block cache size in bytes (0 = auto-derive ~20% of mem-limit, clamped to [256 MiB, 4 GiB]; >0 = explicit)")
+	rootCmd.Flags().Int64Var(&cacheDiskCacheSize, "cache-disk-cache-size", 0, "Pebble block cache size in bytes (0 = auto-derive ~20% of mem-limit, clamped to [256 MiB, 8 GiB]; >0 = explicit)")
 
 	// Maintenance tuning flags (C14)
 	rootCmd.Flags().Int64Var(&dbSizeQuota, "db-size-quota", 8589934592, "Database size quota reported in Status RPC in bytes (default: 8 GB)")

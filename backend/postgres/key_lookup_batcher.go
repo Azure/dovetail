@@ -27,7 +27,7 @@ type KeyLookupBatcherConfig struct {
 func DefaultKeyLookupBatcherConfig() KeyLookupBatcherConfig {
 	return KeyLookupBatcherConfig{
 		NumWorkers:      32,
-		MaxBatchSize:    500,
+		MaxBatchSize:    1000,
 		MaxBatchWait:    2 * time.Millisecond,
 		InputBufferSize: 10000,
 	}
