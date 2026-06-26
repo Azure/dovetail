@@ -44,8 +44,11 @@ const (
 	defaultMaxDeleteRange = 100000
 
 	// defaultMaxWatchBatchSize is the maximum number of watch events grouped
-	// into a single WatchResponse message.
-	defaultMaxWatchBatchSize = 1000
+	// into a single WatchResponse message. Capping this bounds the size of each
+	// assembled response buffer (the dominant allocation under heavy watch load),
+	// which directly limits the heap/RSS spike when many streams fan out at once.
+	// Raise it via --max-watch-batch-size for higher per-message throughput.
+	defaultMaxWatchBatchSize = 100
 
 	// defaultWatcherEventBufferSize is the shipped capacity of each watcher's
 	// event channel. It is intentionally lower than the in-code fallback
@@ -675,8 +678,8 @@ func main() {
 	rootCmd.Flags().StringVar(&watcherPollInterval, "watcher-poll-interval", "100ms", "How often a watcher polls for new events (default: 100ms)")
 	rootCmd.Flags().StringVar(&watcherHistoricalTimeout, "watcher-historical-timeout", "5s", "Timeout for historical event snapshot acquisition (default: 5s)")
 	rootCmd.Flags().StringVar(&watcherReplayDeliveryTimeout, "watcher-replay-delivery-timeout", "30s", "Per-event delivery timeout during historical replay (default: 30s)")
-	rootCmd.Flags().StringVar(&watchFlushInterval, "watch-flush-interval", "250ms", "How often watch responses flush accumulated events (default: 250ms)")
-	rootCmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "Maximum events per watch response message (default: 1000)")
+	rootCmd.Flags().StringVar(&watchFlushInterval, "watch-flush-interval", "100ms", "How often watch responses flush accumulated events (default: 100ms)")
+	rootCmd.Flags().IntVar(&maxWatchBatchSize, "max-watch-batch-size", defaultMaxWatchBatchSize, "Maximum events per watch response message (default: 100)")
 	rootCmd.Flags().IntVar(&maxReplayConcurrency, "max-replay-concurrency", 0, "Max concurrent replay goroutines holding read-pool connections (0 = auto-size from read pool)")
 	rootCmd.Flags().IntVar(&watchPoolMaxConns, "watch-pool-max-conns", 0, "Max connections in dedicated watch pool (0 = auto-size from read pool)")
 	rootCmd.Flags().IntVar(&watchPoolMinConns, "watch-pool-min-conns", 0, "Min connections kept warm in dedicated watch pool (0 = half the watch pool max)")
@@ -722,7 +725,7 @@ func main() {
 
 	// GC tuning flags (C19)
 	rootCmd.Flags().IntVar(&gcPercent, "gc-percent", defaultGCPercent, "Target GC percentage (GOGC). Higher values reduce GC frequency at the cost of more memory. 100 is Go's default. (default: 100)")
-	rootCmd.Flags().Int64Var(&memLimit, "mem-limit", memLimitAuto, "Soft memory limit in bytes (GOMEMLIMIT). -1 = auto-derive (tiered 70/75/80% of min(host RAM, cgroup limit), floor 6 GiB, cap 64 GiB); 0 = disabled; >0 = explicit. Honors the GOMEMLIMIT env var when unset. (default: -1 auto)")
+	rootCmd.Flags().Int64Var(&memLimit, "mem-limit", 8*1024*1024*1024, "Soft memory limit in bytes (GOMEMLIMIT). Defaults to 8 GiB to cap the watch-load heap/RSS spike. -1 = auto-derive (tiered 70/75/80% of min(host RAM, cgroup limit), floor 6 GiB, cap 64 GiB), which also honors the GOMEMLIMIT env var; 0 = disabled; >0 = explicit. (default: 8589934592 = 8 GiB)")
 
 	// Connection pool lifetime/health flags (C9)
 	rootCmd.Flags().StringVar(&poolMaxConnLifetime, "pool-max-conn-lifetime", "30m", "Max lifetime of a connection before replacement (default: 30m)")
