@@ -1883,7 +1883,8 @@
   }
 
   // renderProcessMemChart renders Go heap memory as a time-series chart:
-  // Heap Alloc (live objects), Heap In Use (mapped pages), Heap Sys (dashed ceiling).
+  // Heap Alloc (live objects), Heap In Use (mapped pages), Heap Sys (dashed ceiling),
+  // and RSS (resident set size — actual physical memory held by the process).
   function renderProcessMemChart() {
     if (processHistory.length < 2) return;
     if (!processMemChart) {
@@ -1891,7 +1892,7 @@
       if (!processMemChart) return;
     }
 
-    var heapAlloc = [], heapInUse = [], heapSys = [];
+    var heapAlloc = [], heapInUse = [], heapSys = [], rss = [];
     // Collect GC event timestamps (ms epoch) for scatter markers.
     var gcScatter = [];
     for (var i = 0; i < processHistory.length; i++) {
@@ -1900,6 +1901,7 @@
       heapAlloc.push([t, entry.heapAllocBytes]);
       heapInUse.push([t, entry.heapInUseBytes]);
       heapSys.push([t, entry.heapSysBytes]);
+      rss.push([t, entry.rssBytes]);
       var evts = entry.gcEvents;
       for (var j = 0; j < evts.length; j++) {
         gcScatter.push([evts[j], 0]);
@@ -1966,6 +1968,11 @@
           name: 'Heap Sys', type: 'line', data: heapSys,
           lineStyle: { color: COLORS.textMuted, width: 1, type: 'dashed' },
           itemStyle: { color: COLORS.textMuted }, symbol: 'none',
+        },
+        {
+          name: 'RSS', type: 'line', data: rss,
+          lineStyle: { color: '#a78bfa', width: 2 },
+          itemStyle: { color: '#a78bfa' }, symbol: 'none',
         },
         {
           name: 'GC', type: 'scatter', data: gcScatter,
