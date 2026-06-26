@@ -2535,70 +2535,7 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 					)
 				}
 			default:
-				// Channel is full — record how long it has been stuck and log
-				// diagnostics so operators can distinguish slow-but-progressing
-				// watchers from truly stuck ones.
-				channelFullSince := watcherInfo.markChannelFull()
-				stuckFor := time.Duration(time.Now().UnixNano() - channelFullSince)
-
-				lastDrainNano := atomic.LoadInt64(&watcherInfo.lastDrainNano)
-				var lastDrainAgo time.Duration
-				if lastDrainNano > 0 {
-					lastDrainAgo = time.Since(time.Unix(0, lastDrainNano))
-				}
-				delivered := atomic.LoadInt64(&watcherInfo.eventsDelivered)
-				lastSend := time.Duration(atomic.LoadInt64(&watcherInfo.lastSendNanos))
-				chLen := len(watcherInfo.EventCh())
-
-				if stuckFor >= stuckWatcherThreshold {
-					// Channel has been continuously full for an extended period.
-					// The stream() goroutine is likely blocked on w.Send() due to
-					// HTTP/2 flow-control backpressure from a slow or unresponsive
-					// gRPC client. This warrants operator attention.
-					logger.ErrorContext(ctx, "Watcher channel full, possibly stuck",
-						"watchID", watchID,
-						"channelLen", chLen,
-						"channelCap", cap(watcherInfo.EventCh()),
-						"stuckFor", stuckFor,
-						"lastDrainAgo", lastDrainAgo,
-						"eventsDelivered", delivered,
-						"lastSendDuration", lastSend,
-						"lastDeliveredRevision", watcherInfo.LastDeliveredRevision(),
-						"safeRevision", b.store.SafeRevision(),
-						"maxCommittedRevision", currentRevision)
-
-					// If the channel has not been drained for at least the full
-					// threshold duration, the stream() goroutine has either exited
-					// silently or is permanently blocked on w.Send() due to HTTP/2
-					// flow-control backpressure. Force-unregister so that:
-					//   1. The watcher is removed from b.watchers immediately.
-					//   2. watcherInfo.ctx is cancelled, causing watcherLoop to exit
-					//      and stop queuing new events to the full channel.
-					//   3. pollEvents() goroutine unblocks (its blocking ch send
-					//      will never succeed once watcherLoop stops draining).
-					// stream() may remain blocked on w.Send() until the gRPC
-					// keepalive timeout fires, but it is now bounded and harmless.
-					if lastDrainAgo >= stuckWatcherThreshold {
-						logger.ErrorContext(ctx, "Terminating stuck watcher",
-							"watchID", watchID,
-							"stuckFor", stuckFor,
-							"lastDrainAgo", lastDrainAgo,
-							"safeRevision", b.store.SafeRevision(),
-							"maxCommittedRevision", currentRevision)
-						b.Unregister(watchID)
-					}
-				} else if logger.IsDebug() {
-					logger.DebugContext(ctx, "Watcher channel full, skipping progress notification",
-						"watchID", watchID,
-						"channelLen", chLen,
-						"channelCap", cap(watcherInfo.EventCh()),
-						"stuckFor", stuckFor,
-						"lastDrainAgo", lastDrainAgo,
-						"eventsDelivered", delivered,
-						"lastSendDuration", lastSend,
-						"safeRevision", b.store.SafeRevision(),
-						"maxCommittedRevision", currentRevision)
-				}
+				b.handleWatcherChannelFull(ctx, watchID, watcherInfo, currentRevision)
 			}
 		}
 	}
@@ -2628,6 +2565,75 @@ func minWatcherCursor(watchers []*WatcherInfo) (minRev, minSeq int64) {
 		}
 	}
 	return minRev, minSeq
+}
+
+// handleWatcherChannelFull records how long a watcher's event channel has been
+// full and escalates to termination if the watcher appears permanently stuck.
+// It is called from sendPeriodicProgress when a non-blocking send fails.
+func (b *DefaultBroadcaster) handleWatcherChannelFull(ctx context.Context, watchID int64, watcherInfo *WatcherInfo, currentRevision int64) {
+	// Record how long it has been stuck and log diagnostics so operators
+	// can distinguish slow-but-progressing watchers from truly stuck ones.
+	channelFullSince := watcherInfo.markChannelFull()
+	stuckFor := time.Duration(time.Now().UnixNano() - channelFullSince)
+
+	lastDrainNano := atomic.LoadInt64(&watcherInfo.lastDrainNano)
+	var lastDrainAgo time.Duration
+	if lastDrainNano > 0 {
+		lastDrainAgo = time.Since(time.Unix(0, lastDrainNano))
+	}
+	delivered := atomic.LoadInt64(&watcherInfo.eventsDelivered)
+	lastSend := time.Duration(atomic.LoadInt64(&watcherInfo.lastSendNanos))
+	chLen := len(watcherInfo.EventCh())
+
+	if stuckFor >= stuckWatcherThreshold {
+		// Channel has been continuously full for an extended period.
+		// The stream() goroutine is likely blocked on w.Send() due to
+		// HTTP/2 flow-control backpressure from a slow or unresponsive
+		// gRPC client. This warrants operator attention.
+		logger.ErrorContext(ctx, "Watcher channel full, possibly stuck",
+			"watchID", watchID,
+			"channelLen", chLen,
+			"channelCap", cap(watcherInfo.EventCh()),
+			"stuckFor", stuckFor,
+			"lastDrainAgo", lastDrainAgo,
+			"eventsDelivered", delivered,
+			"lastSendDuration", lastSend,
+			"lastDeliveredRevision", watcherInfo.LastDeliveredRevision(),
+			"safeRevision", b.store.SafeRevision(),
+			"maxCommittedRevision", currentRevision)
+
+		// If the channel has not been drained for at least the full
+		// threshold duration, the stream() goroutine has either exited
+		// silently or is permanently blocked on w.Send() due to HTTP/2
+		// flow-control backpressure. Force-unregister so that:
+		//   1. The watcher is removed from b.watchers immediately.
+		//   2. watcherInfo.ctx is cancelled, causing watcherLoop to exit
+		//      and stop queuing new events to the full channel.
+		//   3. pollEvents() goroutine unblocks (its blocking ch send
+		//      will never succeed once watcherLoop stops draining).
+		// stream() may remain blocked on w.Send() until the gRPC
+		// keepalive timeout fires, but it is now bounded and harmless.
+		if lastDrainAgo >= stuckWatcherThreshold {
+			logger.ErrorContext(ctx, "Terminating stuck watcher",
+				"watchID", watchID,
+				"stuckFor", stuckFor,
+				"lastDrainAgo", lastDrainAgo,
+				"safeRevision", b.store.SafeRevision(),
+				"maxCommittedRevision", currentRevision)
+			b.Unregister(watchID)
+		}
+	} else if logger.IsDebug() {
+		logger.DebugContext(ctx, "Watcher channel full, skipping progress notification",
+			"watchID", watchID,
+			"channelLen", chLen,
+			"channelCap", cap(watcherInfo.EventCh()),
+			"stuckFor", stuckFor,
+			"lastDrainAgo", lastDrainAgo,
+			"eventsDelivered", delivered,
+			"lastSendDuration", lastSend,
+			"safeRevision", b.store.SafeRevision(),
+			"maxCommittedRevision", currentRevision)
+	}
 }
 
 // Note: encodeRangePattern is defined in watch_registry.go
