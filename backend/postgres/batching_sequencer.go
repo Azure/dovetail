@@ -21,11 +21,11 @@ const (
 	// defaultSequencerBatchSize is the number of sequence IDs allocated per
 	// batch from PostgreSQL. Larger batches reduce round-trips but increase
 	// wasted IDs on restart.
-	defaultSequencerBatchSize = 1000
+	defaultSequencerBatchSize = 10000
 
 	// defaultRefillThreshold is the fraction of remaining IDs (0.0-1.0) at
 	// which a background refill is triggered. At 0.2 (20%), refill starts
-	// when 800 of 1000 IDs have been consumed.
+	// when 8000 of 10000 IDs have been consumed.
 	defaultRefillThreshold = 0.2
 
 	// backgroundRefillTimeout is the maximum time allowed for a background

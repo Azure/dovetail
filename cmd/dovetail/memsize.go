@@ -44,7 +44,7 @@ const (
 	// blockCacheCap bounds the auto-derived block cache so very large hosts do
 	// not dedicate an absurd amount of heap to SST blocks. It comfortably
 	// covers the observed Range/LIST working set.
-	blockCacheCap int64 = 4 * 1024 * 1024 * 1024 // 4 GiB
+	blockCacheCap int64 = 8 * 1024 * 1024 * 1024 // 8 GiB
 )
 
 // cgroup memory-limit paths. v2 is preferred; v1 is the fallback.

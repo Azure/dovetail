@@ -111,8 +111,9 @@ func TestDeriveBlockCacheSize(t *testing.T) {
 		{name: "small limit floors at 256 MiB", memLimit: 1 * gib, want: blockCacheFloor}, // 0.2*1GiB=205 MiB < 256 MiB
 		{name: "6 GiB -> 1.2 GiB mid-range", memLimit: 6 * gib, want: int64(float64(6*gib) * blockCacheFraction)},
 		{name: "16 GiB -> 3.2 GiB mid-range", memLimit: 16 * gib, want: int64(float64(16*gib) * blockCacheFraction)},
-		{name: "20 GiB -> 4 GiB exactly at cap", memLimit: 20 * gib, want: blockCacheCap}, // 0.2*20=4 GiB
-		{name: "100 GiB caps at 4 GiB", memLimit: 100 * gib, want: blockCacheCap},
+		{name: "20 GiB -> 4 GiB mid-range (below cap)", memLimit: 20 * gib, want: int64(float64(20*gib) * blockCacheFraction)}, // 0.2*20=4 GiB
+		{name: "40 GiB -> 8 GiB exactly at cap", memLimit: 40 * gib, want: blockCacheCap},                                      // 0.2*40=8 GiB
+		{name: "100 GiB caps at 8 GiB", memLimit: 100 * gib, want: blockCacheCap},
 	}
 
 	for _, tt := range tests {
@@ -132,7 +133,7 @@ func TestDeriveBlockCacheSize(t *testing.T) {
 func TestDeriveChainComposition(t *testing.T) {
 	t.Parallel()
 
-	// 125 GiB host, no cgroup: limit = 0.8*125 GiB = 100 GiB; cache caps at 4 GiB.
+	// 125 GiB host, no cgroup: limit = 0.8*125 GiB = 100 GiB; cache caps at 8 GiB.
 	budget := detectMemoryBudget(125*gib, 0, false)
 	limit := deriveMemLimit(budget)
 	cache := deriveBlockCacheSize(limit)
