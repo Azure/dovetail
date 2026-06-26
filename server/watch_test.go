@@ -1435,13 +1435,25 @@ func TestSendLoop_NoOrphanGoroutineLeakOnTeardown(t *testing.T) {
 	sendCh := make(chan sendRequest, sendChBufSize)
 	var wg sync.WaitGroup
 	baseline := runtime.NumGoroutine()
-	go sendLoop(ctx, mock, sendCh, cancel, &wg)
+	// sendLoop is the sole caller of wg.Add. Signal its return via loopDone so
+	// the wg.Wait() below runs strictly after sendLoop's final Add — this mirrors
+	// production (watch() defers streamCancel()+sendWG.Wait() only after the Recv
+	// loop exits) and avoids a WaitGroup Add-concurrent-with-Wait data race.
+	loopDone := make(chan struct{})
+	go func() { defer close(loopDone); sendLoop(ctx, mock, sendCh, cancel, &wg) }()
 	resp, _ := acquireWatchResponse()
 	resp.WatchId = 1
 	sendCh <- sendRequest{msg: resp, pooled: resp, watchID: 1}
 	// Wait for sendLoop to spawn the (blocked) send goroutine.
 	require.Eventually(t, func() bool { return runtime.NumGoroutine() > baseline+1 }, 2*time.Second, 5*time.Millisecond)
 	cancel() // unblocks mock.SendMsg via ctx.Done; sendLoop returns
+	// Wait for sendLoop itself to return before calling wg.Wait(); after this no
+	// further wg.Add can occur.
+	select {
+	case <-loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sendLoop did not return after streamCancel")
+	}
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
 	select {
