@@ -252,6 +252,7 @@ type Server struct {
 	instanceID  string // Instance ID for multi-instance lease expiration tracking
 
 	commandQueue *CommandQueue
+	leaseBatcher *leaseBatcher
 
 	maintenanceHandler etcdserverpb.MaintenanceServer
 	clusterHandler     etcdserverpb.ClusterServer
@@ -364,6 +365,9 @@ func NewServer(opts *Options) (*Server, error) {
 
 	// Initialize command queue for batching operations
 	s.commandQueue = NewCommandQueue(s, opts.WriteBatchSize, opts.WriteBatchWaitMs)
+
+	// Initialize lease batcher to coalesce concurrent lease ops onto few connections
+	s.leaseBatcher = newLeaseBatcher(s)
 
 	// Initialize metrics recorder when admin UI is enabled
 	if opts.AdminEnabled {
@@ -995,6 +999,11 @@ func (s *Server) Close() error {
 	// Now safe to close command queue since no new requests
 	if s.commandQueue != nil {
 		s.commandQueue.Close()
+	}
+
+	// Close the lease batcher before the store so in-flight batches can finish.
+	if s.leaseBatcher != nil {
+		s.leaseBatcher.Close()
 	}
 
 	// Gracefully shutdown HTTP server with a timeout
