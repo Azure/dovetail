@@ -1,0 +1,377 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Azure/dovetail/pkg/logger"
+)
+
+// errLeaseNotFound is delivered by the batcher when a keepalive or revoke targets
+// a lease that no longer exists. The submitting handler translates it into a
+// gRPC NotFound status, matching the non-batched lease handlers.
+var errLeaseNotFound = errors.New("lease not found")
+
+// Lease batcher tuning. Lease operations (grant/keepalive/revoke) deliberately
+// bypass the CommandQueue, so without coalescing each RPC independently acquires
+// its own lease-pool connection and commits a single-op transaction. Under a
+// large burst of concurrent LeaseGrant requests this demands one connection per
+// in-flight grant, forcing the pool to construct connections on demand (a full
+// TCP+TLS round-trip to the database) and producing "slow lease pool acquire"
+// stalls. The batcher fans concurrent lease operations into a few multi-op
+// transactions on a few connections instead.
+const (
+	defaultLeaseBatchSize   = 256
+	defaultLeaseBatchWaitMs = 2
+	defaultLeaseWorkers     = 16
+)
+
+// leaseOpType identifies which lease operation a batched request performs.
+type leaseOpType int
+
+const (
+	leaseOpGrant leaseOpType = iota
+	leaseOpKeepalive
+	leaseOpRevoke
+)
+
+// leaseResult is the outcome of a single batched lease operation, delivered back
+// to the submitting handler on its dedicated result channel.
+type leaseResult struct {
+	leaseID  int64
+	ttl      int64
+	revision int64
+	err      error
+}
+
+// leaseRequest is a single lease operation queued onto the batcher. ctx is the
+// submitting caller's context, used only to stop that caller from waiting on its
+// result; it is never used for the shared batch transaction (a single caller
+// cancelling must not abort operations belonging to other callers in the batch).
+type leaseRequest struct {
+	op       leaseOpType
+	ttl      int64 // grant: requested TTL seconds
+	leaseID  int64 // keepalive/revoke: target lease ID
+	ctx      context.Context
+	resultCh chan leaseResult
+}
+
+// leaseBatcher coalesces concurrent lease operations into batched transactions
+// executed on a small number of lease-pool connections.
+type leaseBatcher struct {
+	s          *Server
+	workers    []*leaseBatchWorker
+	nextWorker uint64
+
+	maxBatchSize   int
+	maxBatchWaitMs int
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// leaseBatchWorker owns a single goroutine that accumulates and flushes batches.
+type leaseBatchWorker struct {
+	id      int
+	batcher *leaseBatcher
+	inputCh chan *leaseRequest
+	batch   []*leaseRequest
+	batchMu sync.Mutex
+	ctx     context.Context
+}
+
+// newLeaseBatcher constructs and starts the lease batcher with internal
+// defaults. The batcher uses its own background context so that the lifetime of
+// a batch transaction is decoupled from any individual caller's context.
+func newLeaseBatcher(s *Server) *leaseBatcher {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	lb := &leaseBatcher{
+		s:              s,
+		maxBatchSize:   defaultLeaseBatchSize,
+		maxBatchWaitMs: defaultLeaseBatchWaitMs,
+		ctx:            ctx,
+		cancel:         cancel,
+	}
+
+	numWorkers := defaultLeaseWorkers
+	lb.workers = make([]*leaseBatchWorker, numWorkers)
+	for i := 0; i < numWorkers; i++ {
+		w := &leaseBatchWorker{
+			id:      i,
+			batcher: lb,
+			inputCh: make(chan *leaseRequest, lb.maxBatchSize),
+			batch:   make([]*leaseRequest, 0, lb.maxBatchSize),
+			ctx:     ctx,
+		}
+		lb.workers[i] = w
+		lb.wg.Add(1)
+		go w.run()
+	}
+
+	logger.Info("lease batcher initialized",
+		"workers", numWorkers,
+		"maxBatchSize", lb.maxBatchSize,
+		"maxBatchWaitMs", lb.maxBatchWaitMs,
+	)
+
+	return lb
+}
+
+// Close stops all workers and waits for in-flight batches to finish. Requests
+// still queued are answered with an error by the workers' drain on shutdown.
+func (lb *leaseBatcher) Close() {
+	lb.cancel()
+	for _, w := range lb.workers {
+		close(w.inputCh)
+	}
+	lb.wg.Wait()
+}
+
+// Submit enqueues a lease operation and blocks until its result is available,
+// the caller's context is cancelled, or the batcher is shutting down.
+func (lb *leaseBatcher) Submit(ctx context.Context, req *leaseRequest) leaseResult {
+	req.ctx = ctx
+	req.resultCh = make(chan leaseResult, 1)
+
+	workerIdx := atomic.AddUint64(&lb.nextWorker, 1) % uint64(len(lb.workers))
+	w := lb.workers[workerIdx]
+
+	select {
+	case w.inputCh <- req:
+	case <-ctx.Done():
+		return leaseResult{err: ctx.Err()}
+	case <-lb.ctx.Done():
+		return leaseResult{err: lb.ctx.Err()}
+	}
+
+	select {
+	case res := <-req.resultCh:
+		return res
+	case <-ctx.Done():
+		return leaseResult{err: ctx.Err()}
+	case <-lb.ctx.Done():
+		return leaseResult{err: lb.ctx.Err()}
+	}
+}
+
+// run accumulates requests and flushes them on size or time triggers. The
+// shutdown path is documented: cancel() + closing inputCh both cause the loop to
+// flush any pending batch and return, releasing the WaitGroup.
+func (w *leaseBatchWorker) run() {
+	defer w.batcher.wg.Done()
+
+	flushInterval := time.Duration(w.batcher.maxBatchWaitMs) * time.Millisecond
+	timer := time.NewTimer(flushInterval)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-w.ctx.Done():
+			w.executeBatch()
+			return
+		case <-timer.C:
+			w.executeBatch()
+			timer.Reset(flushInterval)
+		case req, ok := <-w.inputCh:
+			if !ok {
+				w.executeBatch()
+				return
+			}
+			w.batchMu.Lock()
+			w.batch = append(w.batch, req)
+			full := len(w.batch) >= w.batcher.maxBatchSize
+			w.batchMu.Unlock()
+			if full {
+				w.executeBatch()
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(flushInterval)
+			}
+		}
+	}
+}
+
+// executeBatch swaps out the pending batch and processes it. Grants and
+// keepalives share one transaction (both are revision-free); revokes each run in
+// their own transaction (each needs a distinct allocated revision) but still on
+// the batcher's connections, collapsing the per-RPC acquire storm.
+func (w *leaseBatchWorker) executeBatch() {
+	w.batchMu.Lock()
+	batch := w.batch
+	w.batch = make([]*leaseRequest, 0, w.batcher.maxBatchSize)
+	w.batchMu.Unlock()
+
+	if len(batch) == 0 {
+		return
+	}
+
+	s := w.batcher.s
+
+	// Separate revokes (own-transaction) from grants+keepalives (shared txn).
+	shared := batch[:0:0]
+	for _, req := range batch {
+		if req.op == leaseOpRevoke {
+			w.processRevoke(req)
+			continue
+		}
+		shared = append(shared, req)
+	}
+
+	if len(shared) == 0 {
+		return
+	}
+
+	// Use the batcher's own context so a single caller cancelling cannot abort
+	// the shared transaction that serves the whole batch.
+	txn, err := s.store.BeginLease(w.ctx)
+	if err != nil {
+		err = fmt.Errorf("lease batch: begin transaction: %w", err)
+		for _, req := range shared {
+			req.resultCh <- leaseResult{err: err}
+		}
+		return
+	}
+	defer func() {
+		if rbErr := txn.Rollback(w.ctx); rbErr != nil {
+			logger.WarnContext(w.ctx, "lease batch: rollback failed", "error", rbErr)
+		}
+	}()
+
+	// Build up the transaction. Track which requests were actually applied so we
+	// only deliver commit results to those (keepalives for missing leases are
+	// answered NotFound here and excluded from the commit fan-out).
+	applied := shared[:0:0]
+	for _, req := range shared {
+		switch req.op {
+		case leaseOpGrant:
+			leaseID := rand.Int63()
+			expires := time.Now().UTC().Unix() + req.ttl
+			if serr := txn.SetLease(leaseID, expires, req.ttl); serr != nil {
+				req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: set lease: %w", serr)}
+				continue
+			}
+			req.leaseID = leaseID
+			applied = append(applied, req)
+		case leaseOpKeepalive:
+			expires, ttl, gerr := txn.GetLease(w.ctx, req.leaseID)
+			if gerr != nil {
+				req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: get lease: %w", gerr)}
+				continue
+			}
+			if (expires == -1 && ttl == -1) || (expires == 0 && ttl == 0) {
+				req.resultCh <- leaseResult{err: errLeaseNotFound}
+				continue
+			}
+			if kerr := txn.KeepaliveLeaseNew(req.leaseID); kerr != nil {
+				req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: keepalive: %w", kerr)}
+				continue
+			}
+			req.ttl = ttl
+			applied = append(applied, req)
+		}
+	}
+
+	if len(applied) == 0 {
+		return
+	}
+
+	if cerr := txn.Commit(w.ctx); cerr != nil {
+		for _, req := range applied {
+			req.resultCh <- leaseResult{err: cerr}
+		}
+		return
+	}
+
+	for _, req := range applied {
+		switch req.op {
+		case leaseOpGrant:
+			req.resultCh <- leaseResult{leaseID: req.leaseID, ttl: req.ttl}
+		case leaseOpKeepalive:
+			req.resultCh <- leaseResult{leaseID: req.leaseID, ttl: req.ttl}
+		}
+	}
+}
+
+// processRevoke executes a single lease revoke in its own transaction so it can
+// own a distinct allocated revision for its key-delete events, while still using
+// the batcher's connection. Mirrors the revision/MarkComplete handling of the
+// direct LeaseRevoke path.
+func (w *leaseBatchWorker) processRevoke(req *leaseRequest) {
+	s := w.batcher.s
+
+	// GetRevisionClient lives on the concrete *Store, not the Storer interface;
+	// mirror the direct LeaseRevoke handler's type assertion (see LeaseRevoke).
+	var revClient RevisionClient
+	if st, ok := s.store.(*Store); ok {
+		revClient = st.GetRevisionClient()
+	}
+	var allocated int64
+
+	txn, err := s.store.BeginLease(w.ctx)
+	if err != nil {
+		req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: begin revoke transaction: %w", err)}
+		return
+	}
+	defer func() {
+		if rbErr := txn.Rollback(w.ctx); rbErr != nil {
+			logger.WarnContext(w.ctx, "lease batch: revoke rollback failed", "error", rbErr)
+		}
+		if allocated > 0 {
+			markRevisionsComplete(revClient, []int64{allocated})
+		}
+	}()
+
+	// Verify the lease exists before allocating a revision.
+	expires, ttl, gerr := txn.GetLease(w.ctx, req.leaseID)
+	if gerr != nil {
+		req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: revoke get lease: %w", gerr)}
+		return
+	}
+	if (expires == -1 && ttl == -1) || (expires == 0 && ttl == 0) {
+		req.resultCh <- leaseResult{err: errLeaseNotFound}
+		return
+	}
+
+	if revClient != nil {
+		rev, _, aerr := revClient.AllocateRevisions(w.ctx, 1)
+		if aerr != nil {
+			req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: allocate revision: %w", aerr)}
+			return
+		}
+		allocated = rev
+		txn.SetRevision(rev)
+	}
+
+	snapshot, serr := s.store.Snapshot(w.ctx)
+	if serr != nil {
+		req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: revoke snapshot: %w", serr)}
+		return
+	}
+	if eerr := s.ExpireLeaseKeys(w.ctx, txn, snapshot, req.leaseID); eerr != nil {
+		snapshot.Close()
+		req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: expire lease keys: %w", eerr)}
+		return
+	}
+	snapshot.Close()
+
+	if cerr := txn.Commit(w.ctx); cerr != nil {
+		req.resultCh <- leaseResult{err: cerr}
+		return
+	}
+
+	req.resultCh <- leaseResult{leaseID: req.leaseID, revision: txn.Revision()}
+}
