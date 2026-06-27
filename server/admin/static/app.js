@@ -8,24 +8,24 @@
   // Configuration
   // ---------------------------------------------------------------------------
 
-  var POLL_INTERVAL = 5000; // ms
-  var HISTORY_DURATION = '1h';
+  const POLL_INTERVAL = 5000; // ms
+  const HISTORY_DURATION = '1h';
   // Per-array cap for time-series histories. Sized for the 1h window at 5s
   // polling (720 samples) plus a small headroom for live samples that arrive
   // between preload completion and the next ring-rollover.
-  var MAX_HISTORY_POINTS = 750;
-  var STALE_AFTER_MS = POLL_INTERVAL * 3;
+  const MAX_HISTORY_POINTS = 750;
+  const STALE_AFTER_MS = POLL_INTERVAL * 3;
 
   // Hero stats — aggregate RPC request/s tracking
-  var prevTotalRPCCount = null;
-  var prevRPCTimestamp = null;
-  var lastSuccessfulFetchAt = 0;
-  var deltaValues = {};
-  var heroSparkData = {};
-  var latestHealthInputs = { metrics: null, pg: null };
+  let prevTotalRPCCount = null;
+  let prevRPCTimestamp = null;
+  let lastSuccessfulFetchAt = 0;
+  const deltaValues = {};
+  const heroSparkData = {};
+  const latestHealthInputs = { metrics: null, pg: null };
 
   // ECharts theme colors matching style.css
-  var COLORS = {
+  const COLORS = {
     primary: '#3385ff',
     primaryDim: '#0066ff',
     success: '#22c55e',
@@ -38,14 +38,14 @@
     surface: '#16181d',
     border: '#2a2d35',
   };
-  var RPC_TREEMAP_COLORS = [
+  const RPC_TREEMAP_COLORS = [
     COLORS.primary, COLORS.primaryDim, COLORS.success, COLORS.warning,
     '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16', '#f97316', '#6366f1',
     '#14b8a6', '#e879f9',
   ];
 
   // Shared ECharts base options
-  var CHART_DEFAULTS = {
+  const CHART_DEFAULTS = {
     backgroundColor: 'transparent',
     textStyle: { color: COLORS.textSecondary, fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' },
     grid: { top: 30, right: 16, bottom: 28, left: 52, containLabel: false },
@@ -102,43 +102,43 @@
   // Chart instances (lazy-initialized)
   // ---------------------------------------------------------------------------
 
-  var cmdqChart = null;
-  var poolWriteChart = null;
-  var poolReadChart = null;
-  var poolWatchChart = null;
-  var poolLeaseChart = null;
-  var keyspaceChart = null;
-  var watchDeliveryChart = null;
-  var readPipelineChart = null;
-  var processCpuChart  = null;
-  var processMemChart  = null;
-  var processNetChart  = null;
-  var processDiskChart = null;
-  var grpcConnChart = null;
-  var storageChart = null;
-  var storageWaterfallChart = null;
-  var rpcTreemapChart = null;
+  let cmdqChart = null;
+  let poolWriteChart = null;
+  let poolReadChart = null;
+  let poolWatchChart = null;
+  let poolLeaseChart = null;
+  let keyspaceChart = null;
+  let watchDeliveryChart = null;
+  let readPipelineChart = null;
+  let processCpuChart  = null;
+  let processMemChart  = null;
+  let processNetChart  = null;
+  let processDiskChart = null;
+  let grpcConnChart = null;
+  let storageChart = null;
+  let storageWaterfallChart = null;
+  let rpcTreemapChart = null;
 
   // RPC per-method charts: Map<method, { line: ECharts, heat: ECharts }>
-  var rpcCharts = {};
+  const rpcCharts = {};
 
   // History arrays for time-series charts
-  var cmdqHistory = [];
-  var poolHistory = [];
-  var watchDeliveryHistory = [];
-  var readPipelineHistory = [];
-  var processHistory = [];
-  var grpcConnHistory = [];
-  var storageHistory = [];
-  var pgSizeHistory = [];
+  const cmdqHistory = [];
+  const poolHistory = [];
+  const watchDeliveryHistory = [];
+  const readPipelineHistory = [];
+  const processHistory = [];
+  const grpcConnHistory = [];
+  const storageHistory = [];
+  const pgSizeHistory = [];
 
   // Previous snapshots for delta calculations (cumulative counters)
-  var prevCmdq = null;
-  var prevWatch = null;
-  var prevReadPipeline = null;
-  var prevProcess = null;
-  var processNumCPU = 1;
-  var prevGRPCConn = null;
+  let prevCmdq = null;
+  let prevWatch = null;
+  let prevReadPipeline = null;
+  let prevProcess = null;
+  let processNumCPU = 1;
+  let prevGRPCConn = null;
 
   // ---------------------------------------------------------------------------
   // Formatting helpers
@@ -159,8 +159,8 @@
   function fmtBytes(b) {
     if (b == null || isNaN(b)) return '—';
     if (b === 0) return '0 B';
-    var units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    var i = Math.floor(Math.log(b) / Math.log(1024));
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = Math.floor(Math.log(b) / Math.log(1024));
     if (i >= units.length) i = units.length - 1;
     return (b / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1) + ' ' + units[i];
   }
@@ -187,7 +187,7 @@
   }
 
   function fmtTime(ts) {
-    var d = new Date(ts);
+    const d = new Date(ts);
     return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
 
@@ -196,65 +196,65 @@
   }
 
   function timeAgo(d) {
-    var secs = Math.floor((Date.now() - d.getTime()) / 1000);
+    const secs = Math.floor((Date.now() - d.getTime()) / 1000);
     if (secs < 5)  return 'just now';
     if (secs < 60) return secs + 's ago';
-    var mins = Math.floor(secs / 60);
+    const mins = Math.floor(secs / 60);
     if (mins < 60) return mins + 'm ago';
-    var hrs = Math.floor(mins / 60);
+    const hrs = Math.floor(mins / 60);
     if (hrs < 24)  return hrs + 'h ago';
-    var days = Math.floor(hrs / 24);
+    const days = Math.floor(hrs / 24);
     return days + 'd ago';
   }
 
   // fmtVacuumTime renders a vacuum timestamp as relative time with absolute tooltip.
   // Returns '—' for falsy values or zero-value timestamps (before year 2000).
-  var EPOCH_2000 = new Date('2000-01-01T00:00:00Z').getTime();
+  const EPOCH_2000 = new Date('2000-01-01T00:00:00Z').getTime();
   function fmtVacuumTime(raw) {
     if (!raw) return '—';
-    var d = new Date(raw);
+    const d = new Date(raw);
     if (isNaN(d.getTime()) || d.getTime() < EPOCH_2000) return '—';
     return '<span data-tip="' + fmtAbsTime(d) + '">' + timeAgo(d) + '</span>';
   }
 
   function fmtVacuumText(raw) {
     if (!raw) return '—';
-    var d = new Date(raw);
+    const d = new Date(raw);
     if (isNaN(d.getTime()) || d.getTime() < EPOCH_2000) return '—';
     return timeAgo(d) + ' (' + fmtAbsTime(d) + ')';
   }
 
   function heatColor(score) {
-    var s = Math.max(0, Math.min(1, score || 0));
+    const s = Math.max(0, Math.min(1, score || 0));
     if (s < 0.33) return 'rgba(34, 197, 94, ' + (0.12 + s * 0.35).toFixed(2) + ')';
     if (s < 0.66) return 'rgba(245, 158, 11, ' + (0.16 + s * 0.35).toFixed(2) + ')';
     return 'rgba(239, 68, 68, ' + (0.18 + s * 0.42).toFixed(2) + ')';
   }
 
   function setText(id, text) {
-    var el = document.getElementById(id);
+    const el = document.getElementById(id);
     if (el) el.textContent = text;
   }
 
   function setDelta(id, value, formatter) {
     if (value == null || isNaN(value)) return;
-    var el = document.getElementById(id);
+    const el = document.getElementById(id);
     if (!el) return;
-    var prev = deltaValues[id];
+    const prev = deltaValues[id];
     deltaValues[id] = value;
     if (prev == null || prev === value) return;
-    var diff = value - prev;
-    var parent = el.parentElement || el;
-    var delta = parent.querySelector('.metric-delta[data-for="' + id + '"]');
+    const diff = value - prev;
+    const parent = el.parentElement || el;
+    let delta = parent.querySelector('.metric-delta[data-for="' + id + '"]');
     if (!delta) {
       delta = document.createElement('span');
       delta.className = 'metric-delta';
       delta.setAttribute('data-for', id);
       parent.appendChild(delta);
     }
-    var cls = diff > 0 ? 'delta-up' : 'delta-down';
-    var arrow = diff > 0 ? '↑' : '↓';
-    var fmt = formatter || fmtCompact;
+    const cls = diff > 0 ? 'delta-up' : 'delta-down';
+    const arrow = diff > 0 ? '↑' : '↓';
+    const fmt = formatter || fmtCompact;
     delta.className = 'metric-delta ' + cls;
     delta.textContent = arrow + ' ' + fmt(Math.abs(diff));
     setTimeout(function () { delta.classList.add('fade'); }, 5000);
@@ -269,10 +269,10 @@
   }
 
   function renderHeroSpark(id) {
-    var el = document.getElementById(id);
+    const el = document.getElementById(id);
     if (!el || !el.parentElement) return;
-    var values = heroSparkData[id] || [];
-    var spark = el.parentElement.querySelector('.hero-sparkline');
+    const values = heroSparkData[id] || [];
+    let spark = el.parentElement.querySelector('.hero-sparkline');
     if (!spark) {
       spark = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
       spark.setAttribute('class', 'hero-sparkline');
@@ -284,20 +284,20 @@
       spark.innerHTML = '';
       return;
     }
-    var min = Math.min.apply(null, values);
-    var max = Math.max.apply(null, values);
-    var span = max - min || 1;
-    var pts = [];
-    for (var i = 0; i < values.length; i++) {
-      var x = values.length === 1 ? 0 : (i / (values.length - 1)) * 60;
-      var y = 18 - ((values[i] - min) / span) * 16;
+    const min = Math.min.apply(null, values);
+    const max = Math.max.apply(null, values);
+    const span = max - min || 1;
+    const pts = [];
+    for (let i = 0; i < values.length; i++) {
+      const x = values.length === 1 ? 0 : (i / (values.length - 1)) * 60;
+      const y = 18 - ((values[i] - min) / span) * 16;
       pts.push(x.toFixed(1) + ',' + y.toFixed(1));
     }
     spark.innerHTML = '<polyline points="' + pts.join(' ') + '" fill="none" stroke="' + COLORS.primary + '" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />';
   }
 
   function wireHeroClickThrough() {
-    var targets = {
+    const targets = {
       'hero-pg-disk': ['storage', 'storage-chart-card'],
       'hero-dt-disk': ['storage', 'cache-card'],
       'hero-keys': ['storage', 'keyspace-card'],
@@ -325,11 +325,11 @@
       'kpi-storage-pending': ['storage', 'compaction-card'],
       'kpi-storage-cache': ['storage', 'cache-card'],
     };
-    var ids = Object.keys(targets);
-    for (var i = 0; i < ids.length; i++) {
+    const ids = Object.keys(targets);
+    for (let i = 0; i < ids.length; i++) {
       (function (id) {
-        var value = document.getElementById(id);
-        var stat = value ? value.parentElement : null;
+        const value = document.getElementById(id);
+        const stat = value ? value.parentElement : null;
         if (!stat) return;
         stat.setAttribute('role', 'button');
         stat.setAttribute('tabindex', '0');
@@ -349,9 +349,9 @@
     switchTab(target[0]);
     window.location.hash = target[0];
     setTimeout(function () {
-      var card = document.getElementById(target[1]);
+      const card = document.getElementById(target[1]);
       if (!card) return;
-      var group = card.closest('details');
+      const group = card.closest('details');
       if (group) group.open = true;
       card.scrollIntoView({ behavior: 'smooth', block: 'center' });
       card.classList.remove('glow-highlight');
@@ -362,59 +362,59 @@
   }
 
   function markCardUpdated(cardId) {
-    var card = document.getElementById(cardId);
+    const card = document.getElementById(cardId);
     if (!card) return;
     card.classList.remove('loading');
-    var header = card.querySelector('.card-header');
+    const header = card.querySelector('.card-header');
     if (!header) return;
-    var stamp = header.querySelector('.card-updated');
+    let stamp = header.querySelector('.card-updated');
     if (!stamp) {
       stamp = document.createElement('span');
       stamp.className = 'card-updated';
-      var badge = header.querySelector('.card-badge');
+      const badge = header.querySelector('.card-badge');
       header.insertBefore(stamp, badge || null);
     }
     stamp.textContent = 'updated ' + fmtTime(new Date());
   }
 
   function initializeSkeletons() {
-    var cards = document.querySelectorAll('.card');
-    for (var i = 0; i < cards.length; i++) cards[i].classList.add('loading');
+    const cards = document.querySelectorAll('.card');
+    for (let i = 0; i < cards.length; i++) cards[i].classList.add('loading');
   }
 
   function setDataFresh() {
     lastSuccessfulFetchAt = Date.now();
-    var banner = document.getElementById('stale-banner');
+    const banner = document.getElementById('stale-banner');
     if (banner) banner.classList.add('hidden');
-    var dot = document.querySelector('.header .status-dot');
+    const dot = document.querySelector('.header .status-dot');
     if (dot) dot.classList.remove('stale');
   }
 
   function checkStaleData() {
     if (!lastSuccessfulFetchAt) return;
-    var stale = Date.now() - lastSuccessfulFetchAt > STALE_AFTER_MS;
-    var banner = document.getElementById('stale-banner');
+    const stale = Date.now() - lastSuccessfulFetchAt > STALE_AFTER_MS;
+    const banner = document.getElementById('stale-banner');
     if (banner) banner.classList.toggle('hidden', !stale);
-    var dot = document.querySelector('.header .status-dot');
+    const dot = document.querySelector('.header .status-dot');
     if (dot) dot.classList.toggle('stale', stale);
     updateSystemHealth();
   }
 
   function setFavicon(color) {
-    var link = document.querySelector('link[rel="icon"]');
+    const link = document.querySelector('link[rel="icon"]');
     if (!link) return;
-    var svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="' + color + '"/></svg>';
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="' + color + '"/></svg>';
     link.href = 'data:image/svg+xml,' + encodeURIComponent(svg);
   }
 
   function updateSystemHealth() {
-    var reasons = [];
-    var severity = 0;
+    const reasons = [];
+    let severity = 0;
     if (lastSuccessfulFetchAt && Date.now() - lastSuccessfulFetchAt > STALE_AFTER_MS) {
       severity = Math.max(severity, 2);
       reasons.push('metrics stale');
     }
-    var m = latestHealthInputs.metrics || {};
+    const m = latestHealthInputs.metrics || {};
     if (m.watch && ((m.watch.delivery_errors || 0) > 0 || (m.watch.events_dropped || 0) > 0)) {
       severity = Math.max(severity, 1);
       reasons.push('watch delivery issues');
@@ -423,19 +423,19 @@
       severity = Math.max(severity, 2);
       reasons.push('compaction stalled');
     }
-    var pg = latestHealthInputs.pg || {};
-    var overview = unwrap(pg.pg_overview);
+    const pg = latestHealthInputs.pg || {};
+    const overview = unwrap(pg.pg_overview);
     if (overview && overview.max_connections > 0 && overview.total_connections / overview.max_connections >= 0.85) {
       severity = Math.max(severity, 1);
       reasons.push('Postgres connections high');
     }
-    var locks = unwrap(pg.pg_locks);
+    const locks = unwrap(pg.pg_locks);
     if (locks && (locks.waiting_backends || 0) > 0) {
       severity = Math.max(severity, 1);
       reasons.push('lock waiters present');
     }
 
-    var dot = document.getElementById('health-dot');
+    const dot = document.getElementById('health-dot');
     if (!dot) return;
     dot.className = 'health-dot ' + (severity === 0 ? 'health-ok' : (severity === 1 ? 'health-warn' : 'health-error'));
     dot.setAttribute('data-tip', reasons.length ? reasons.join(' · ') : 'All monitored signals healthy');
@@ -444,13 +444,13 @@
 
   function shortMethod(method) {
     // "/etcdserverpb.KV/Range" -> "Range"
-    var parts = method.split('/');
+    const parts = method.split('/');
     return parts[parts.length - 1] || method;
   }
 
   function hashString(s) {
-    var h = 0;
-    for (var i = 0; i < (s || '').length; i++) {
+    let h = 0;
+    for (let i = 0; i < (s || '').length; i++) {
       h = ((h << 5) - h + s.charCodeAt(i)) | 0;
     }
     return Math.abs(h);
@@ -497,15 +497,15 @@
     setText('rev-compact-pending', fmtNum(data.compaction_pending));
     setText('rev-compact-pending-rows', fmtCompact(data.compaction_pending_rows || 0));
     setText('rev-watcher-cap', data.watcher_cap_revision > 0 ? fmtNum(data.watcher_cap_revision) : 'None');
-    var phaseNames = ['Idle', 'Tombstones', 'Watch Index', 'Events'];
+    const phaseNames = ['Idle', 'Tombstones', 'Watch Index', 'Events'];
     setText('rev-compact-phase', phaseNames[data.compaction_phase] || 'Unknown');
     setText('rev-compact-deleted', fmtCompact(data.compaction_deleted || 0));
 
     // Compaction health badge
-    var pending = data.compaction_pending || 0;
-    var pendingRows = data.compaction_pending_rows || 0;
-    var phase = data.compaction_phase || 0;
-    var badge = document.getElementById('compact-badge');
+    const pending = data.compaction_pending || 0;
+    const pendingRows = data.compaction_pending_rows || 0;
+    const phase = data.compaction_phase || 0;
+    const badge = document.getElementById('compact-badge');
     if (badge) {
       if (pending === 0 && pendingRows === 0) {
         badge.textContent = 'Caught Up';
@@ -522,7 +522,7 @@
       }
     }
     // Compaction summary
-    var summary = document.getElementById('compact-summary');
+    const summary = document.getElementById('compact-summary');
     if (summary) {
       if (pending === 0 && pendingRows === 0) {
         summary.textContent = 'Fully caught up. No revisions or rows pending deletion.';
@@ -537,7 +537,7 @@
     }
 
     // Storage — accumulate history for time-series chart
-    var prevTotal = storageHistory.length > 0 ? storageHistory[storageHistory.length - 1].totalEvents : 0;
+    const prevTotal = storageHistory.length > 0 ? storageHistory[storageHistory.length - 1].totalEvents : 0;
     storageHistory.push({
       time: data.ts ? new Date(data.ts) : new Date(),
       activeKeys: data.active_keys || 0,
@@ -548,7 +548,7 @@
     renderStorageChart();
 
     // Leader badge
-    var leaderBadge = document.getElementById('rev-leader-badge');
+    const leaderBadge = document.getElementById('rev-leader-badge');
     if (leaderBadge) {
       if (data.is_leader) {
         leaderBadge.style.display = '';
@@ -571,10 +571,10 @@
       if (!storageChart) return;
     }
 
-    var activeKeys = [], allKeys = [], dbSize = [];
-    for (var i = 0; i < storageHistory.length; i++) {
-      var entry = storageHistory[i];
-      var t = entry.time.getTime();
+    const activeKeys = [], allKeys = [], dbSize = [];
+    for (let i = 0; i < storageHistory.length; i++) {
+      const entry = storageHistory[i];
+      const t = entry.time.getTime();
       activeKeys.push([t, entry.activeKeys]);
       allKeys.push([t, entry.totalEvents]);
       dbSize.push([t, entry.dataSize]);
@@ -594,14 +594,14 @@
         textStyle: { color: COLORS.text, fontSize: 12 },
         formatter: function (params) {
           if (!params || !params.length) return '';
-          var d = new Date(params[0].value[0]);
-          var html = '<b>' + fmtTime(d) + '</b>';
-          var seen = {};
-          for (var i = 0; i < params.length; i++) {
+          const d = new Date(params[0].value[0]);
+          let html = '<b>' + fmtTime(d) + '</b>';
+          const seen = {};
+          for (let i = 0; i < params.length; i++) {
             if (seen[params[i].seriesName]) continue;
             seen[params[i].seriesName] = true;
-            var v = params[i].value[1];
-            var formatted = params[i].seriesName === 'DB Size' ? fmtBytes(v) : fmtCompact(v);
+            const v = params[i].value[1];
+            const formatted = params[i].seriesName === 'DB Size' ? fmtBytes(v) : fmtCompact(v);
             html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + formatted;
           }
           return html;
@@ -667,9 +667,9 @@
       storageWaterfallChart = initChart('storage-waterfall-chart');
       if (!storageWaterfallChart) return;
     }
-    var times = [], events = [], latest = [], watch = [];
-    for (var i = 0; i < pgSizeHistory.length; i++) {
-      var e = pgSizeHistory[i];
+    const times = [], events = [], latest = [], watch = [];
+    for (let i = 0; i < pgSizeHistory.length; i++) {
+      const e = pgSizeHistory[i];
       times.push(fmtTime(e.time));
       events.push(e.kvEvents || 0);
       latest.push(e.kvLatest || 0);
@@ -684,8 +684,8 @@
         trigger: 'axis', backgroundColor: COLORS.surface, borderColor: COLORS.border,
         textStyle: { color: COLORS.text, fontSize: 12 },
         formatter: function (params) {
-          var html = '<b>' + params[0].axisValue + '</b>';
-          for (var i = 0; i < params.length; i++) html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value);
+          let html = '<b>' + params[0].axisValue + '</b>';
+          for (let i = 0; i < params.length; i++) html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value);
           return html;
         },
       },
@@ -714,7 +714,7 @@
     pushHeroSpark('kpi-watch-watchers', data.active_watchers || 0);
 
     // Streams badge
-    var streamBadge = document.getElementById('watch-streams-badge');
+    const streamBadge = document.getElementById('watch-streams-badge');
     if (streamBadge) streamBadge.textContent = fmtNum(data.active_streams) + ' streams';
 
     // Cumulative counters — show totals (not deltas) for delivery
@@ -722,14 +722,14 @@
     setText('watch-delivery-errors', fmtCompact(data.delivery_errors));
     setText('watch-replay-errors', fmtCompact(data.replay_errors));
     setText('watch-events-dropped', fmtCompact(data.events_dropped));
-    var watchErrors = (data.delivery_errors || 0) + (data.replay_errors || 0) + (data.events_dropped || 0);
+    const watchErrors = (data.delivery_errors || 0) + (data.replay_errors || 0) + (data.events_dropped || 0);
     setText('kpi-watch-errors', fmtCompact(watchErrors));
     pushHeroSpark('kpi-watch-errors', watchErrors);
 
     // Compute events/sec delta for the chart
-    var now = new Date();
-    var intervalSec = POLL_INTERVAL / 1000;
-    var eventsSec = 0;
+    const now = new Date();
+    const intervalSec = POLL_INTERVAL / 1000;
+    let eventsSec = 0;
     if (prevWatch && data.events_delivered >= prevWatch.events_delivered) {
       eventsSec = (data.events_delivered - prevWatch.events_delivered) / intervalSec;
     }
@@ -760,7 +760,7 @@
   // Column definitions for the watcher detail table.
   // Each entry: { label, comparator(a, b) -> number }
   // comparator always sorts ascending; sortDir flips it for descending.
-  var WATCHER_COLS = [
+  const WATCHER_COLS = [
     { label: 'Watch ID',  cmp: function (a, b) { return a.watch_id - b.watch_id; } },
     { label: 'Client IP', cmp: function (a, b) { return (a.client_addr || '').localeCompare(b.client_addr || ''); } },
     { label: 'Key',       cmp: function (a, b) { return (a.key || '').localeCompare(b.key || ''); } },
@@ -779,69 +779,69 @@
   ];
 
   // Sort state: default lag descending (col 6, dir -1)
-  var watcherSortCol = 6;
-  var watcherSortDir = -1; // -1 = descending, 1 = ascending
+  let watcherSortCol = 6;
+  let watcherSortDir = -1; // -1 = descending, 1 = ascending
 
   // Last received watchers array — retained so header clicks can re-sort without a new fetch.
-  var lastWatchers = null;
+  let lastWatchers = null;
 
   // renderWatcherTable builds and injects the table HTML from the current sort state.
   function renderWatcherTable() {
-    var container = document.getElementById('watcher-detail');
+    const container = document.getElementById('watcher-detail');
     if (!container) return;
 
-    var watchers = lastWatchers;
+    const watchers = lastWatchers;
     if (!watchers || watchers.length === 0) {
       container.innerHTML = '';
       return;
     }
 
-    var col = watcherSortCol;
-    var dir = watcherSortDir;
-    var sorted = watchers.slice().sort(function (a, b) {
+    const col = watcherSortCol;
+    const dir = watcherSortDir;
+    const sorted = watchers.slice().sort(function (a, b) {
       return dir * WATCHER_COLS[col].cmp(a, b);
     });
 
-    var total = sorted.length;
-    var shown = sorted.slice(0, 50);
-    var countNote = total > 50 ? 'top 50 of ' + total : total + ' watcher' + (total === 1 ? '' : 's');
+    const total = sorted.length;
+    const shown = sorted.slice(0, 50);
+    const countNote = total > 50 ? 'top 50 of ' + total : total + ' watcher' + (total === 1 ? '' : 's');
 
     // Build header with sort indicators
-    var headerHtml = '';
-    for (var i = 0; i < WATCHER_COLS.length; i++) {
-      var arrow = '';
+    let headerHtml = '';
+    for (let i = 0; i < WATCHER_COLS.length; i++) {
+      let arrow = '';
       if (i === col) arrow = dir === 1 ? ' ▲' : ' ▼';
       headerHtml += '<th class="sortable-th" data-col="' + i + '">' +
         WATCHER_COLS[i].label + '<span class="sort-arrow">' + arrow + '</span></th>';
     }
 
-    var now = Date.now();
-    var rowsHtml = '';
-    for (var i = 0; i < shown.length; i++) {
-      var w = shown[i];
+    const now = Date.now();
+    let rowsHtml = '';
+    for (let i = 0; i < shown.length; i++) {
+      const w = shown[i];
 
       // Lag colouring
-      var lagClass = w.lag < 100 ? 'lag-ok' : (w.lag < 1000 ? 'lag-warn' : 'lag-critical');
+      const lagClass = w.lag < 100 ? 'lag-ok' : (w.lag < 1000 ? 'lag-warn' : 'lag-critical');
       // Channel utilisation colouring
-      var chPct = w.channel_utilization != null ? w.channel_utilization.toFixed(1) : '0.0';
-      var chClass = (w.channel_utilization || 0) < 50 ? 'channel-ok' : ((w.channel_utilization || 0) < 80 ? 'channel-warn' : 'channel-critical');
+      const chPct = w.channel_utilization != null ? w.channel_utilization.toFixed(1) : '0.0';
+      const chClass = (w.channel_utilization || 0) < 50 ? 'channel-ok' : ((w.channel_utilization || 0) < 80 ? 'channel-warn' : 'channel-critical');
       // Status badge
-      var statusHtml = w.replaying
+      const statusHtml = w.replaying
         ? '<span class="watcher-status watcher-status-replaying">Replaying</span>'
         : '<span class="watcher-status watcher-status-live">Live</span>';
       // Age
-      var ageStr = '—';
+      let ageStr = '—';
       if (w.created_at) {
-        var created = new Date(w.created_at);
-        var ageSec = Math.floor((now - created.getTime()) / 1000);
+        const created = new Date(w.created_at);
+        const ageSec = Math.floor((now - created.getTime()) / 1000);
         if (ageSec < 60) ageStr = ageSec + 's';
         else if (ageSec < 3600) ageStr = Math.floor(ageSec / 60) + 'm';
         else ageStr = Math.floor(ageSec / 3600) + 'h';
       }
-      var keyDisplay = w.key || '';
-      var keyTitle = w.range_end ? w.key + ' → ' + w.range_end : w.key;
-      var rangeEndDisplay = w.range_end || '—';
-      var avgBatch = w.avg_batch_size != null ? w.avg_batch_size.toFixed(1) : '—';
+      const keyDisplay = w.key || '';
+      const keyTitle = w.range_end ? w.key + ' → ' + w.range_end : w.key;
+      const rangeEndDisplay = w.range_end || '—';
+      const avgBatch = w.avg_batch_size != null ? w.avg_batch_size.toFixed(1) : '—';
 
       rowsHtml += '<tr>' +
         '<td>' + w.watch_id + '</td>' +
@@ -869,21 +869,26 @@
       '<tbody>' + rowsHtml + '</tbody>' +
       '</table></div>';
 
-    // Wire sort click handlers onto the freshly rendered headers
-    var ths = container.querySelectorAll('.sortable-th');
-    for (var i = 0; i < ths.length; i++) {
-      (function (th) {
-        th.addEventListener('click', function () {
-          var c = parseInt(th.getAttribute('data-col'), 10);
-          if (watcherSortCol === c) {
-            watcherSortDir = -watcherSortDir;
-          } else {
-            watcherSortCol = c;
-            watcherSortDir = -1; // new column always starts descending
-          }
-          renderWatcherTable();
-        });
-      })(ths[i]);
+    // Wire sort click handlers onto the freshly rendered headers. With a
+    // block-scoped loop variable each iteration captures its own `th`, so no
+    // IIFE wrapper is needed.
+    const ths = container.querySelectorAll('.sortable-th');
+    for (let i = 0; i < ths.length; i++) {
+      const th = ths[i];
+      // th is block-scoped per iteration (no loop-variable capture); the handler
+      // intentionally reads the module-level watcherSortCol/watcherSortDir at
+      // click time, so the no-loop-func warning here is a false positive.
+      // eslint-disable-next-line no-loop-func
+      th.addEventListener('click', function () {
+        const c = parseInt(th.getAttribute('data-col'), 10);
+        if (watcherSortCol === c) {
+          watcherSortDir = -watcherSortDir;
+        } else {
+          watcherSortCol = c;
+          watcherSortDir = -1; // new column always starts descending
+        }
+        renderWatcherTable();
+      });
     }
   }
 
@@ -894,8 +899,8 @@
   }
 
   function updateRPC(data) {
-    var tbody = document.getElementById('rpc-tbody');
-    var badge = document.getElementById('rpc-method-count');
+    const tbody = document.getElementById('rpc-tbody');
+    const badge = document.getElementById('rpc-method-count');
     if (!tbody) return;
 
     if (!data || !data.methods || data.methods.length === 0) {
@@ -904,23 +909,23 @@
       return;
     }
 
-    var methods = data.methods;
+    const methods = data.methods;
     if (badge) badge.textContent = methods.length + (methods.length === 1 ? ' method' : ' methods');
     setText('kpi-rpc-methods', fmtCompact(methods.length));
     pushHeroSpark('kpi-rpc-methods', methods.length);
-    var rpcTotal = 0, rpcErrors = 0, worstP99 = 0;
-    for (var ri = 0; ri < methods.length; ri++) {
+    let rpcTotal = 0, rpcErrors = 0, worstP99 = 0;
+    for (let ri = 0; ri < methods.length; ri++) {
       rpcTotal += methods[ri].count || 0;
       rpcErrors += methods[ri].errors || 0;
       worstP99 = Math.max(worstP99, methods[ri].p99_ms || 0);
     }
-    var rpcErrorRate = rpcTotal > 0 ? (rpcErrors / rpcTotal) * 100 : 0;
+    const rpcErrorRate = rpcTotal > 0 ? (rpcErrors / rpcTotal) * 100 : 0;
     setText('kpi-rpc-error-rate', fmtPct(rpcErrorRate));
     setText('kpi-rpc-p99', fmtMs(worstP99));
     pushHeroSpark('kpi-rpc-error-rate', rpcErrorRate);
     pushHeroSpark('kpi-rpc-p99', worstP99);
     renderRPCTreemap(methods);
-    var cols = [
+    const cols = [
       { label: 'Method', tip: 'gRPC method name (e.g., Range, Put, Txn, LeaseGrant).', cmp: function (a, b) { return shortMethod(a.method).localeCompare(shortMethod(b.method)); } },
       { label: 'Count', tip: 'Total invocations since dovetail started.', cmp: function (a, b) { return (a.count || 0) - (b.count || 0); }, defaultDir: -1 },
       { label: 'Errors', tip: 'Requests that returned a non-OK gRPC status code.', cmp: function (a, b) { return (a.errors || 0) - (b.errors || 0); }, defaultDir: -1 },
@@ -930,7 +935,7 @@
       { label: 'Avg', tip: 'Mean (average) latency across all requests for this method.', cmp: function (a, b) { return (a.avg_ms || 0) - (b.avg_ms || 0); }, defaultDir: -1 },
     ];
     makeSortable('rpc-table', cols, methods, function (m) {
-      var errorClass = m.errors > 0 ? ' class="error"' : '';
+      const errorClass = m.errors > 0 ? ' class="error"' : '';
       return '<tr>' +
         '<td class="method-name">' + escapeHTML(shortMethod(m.method)) + '</td>' +
         '<td>' + fmtNum(m.count) + '</td>' +
@@ -948,11 +953,11 @@
     if (!window.echarts) return;
     if (!rpcTreemapChart) rpcTreemapChart = initChart('rpc-treemap-chart');
     if (!rpcTreemapChart) return;
-    var data = [];
-    for (var i = 0; i < (methods || []).length; i++) {
-      var m = methods[i];
-      var count = m.count || 0;
-      var errRate = count > 0 ? (m.errors || 0) / count : 0;
+    const data = [];
+    for (let i = 0; i < (methods || []).length; i++) {
+      const m = methods[i];
+      const count = m.count || 0;
+      const errRate = count > 0 ? (m.errors || 0) / count : 0;
       data.push({
         name: shortMethod(m.method),
         value: Math.max(1, count),
@@ -971,7 +976,7 @@
         borderColor: COLORS.border,
         textStyle: { color: COLORS.text, fontSize: 12 },
         formatter: function (info) {
-          var d = info.data || {};
+          const d = info.data || {};
           return '<b>' + escapeHTML(d.name || '') + '</b><br/>Calls: ' + fmtCompact(d.count || 0) +
             '<br/>Errors: ' + fmtCompact(d.errors || 0) + '<br/>Error rate: ' + fmtPct((d.errRate || 0) * 100);
         },
@@ -990,8 +995,8 @@
     rpcTreemapChart.off('click');
     rpcTreemapChart.on('click', function (params) {
       if (!params || !params.data) return;
-      var id = methodDomId(params.data.method || '');
-      var section = document.getElementById('rpc-section-' + id);
+      const id = methodDomId(params.data.method || '');
+      const section = document.getElementById('rpc-section-' + id);
       if (section) {
         section.scrollIntoView({ behavior: 'smooth', block: 'center' });
         section.classList.remove('glow-highlight');
@@ -1005,14 +1010,14 @@
   function updateCommandQueue(data) {
     if (!data) return;
 
-    var now = new Date();
-    var intervalSec = POLL_INTERVAL / 1000;
+    const now = new Date();
+    const intervalSec = POLL_INTERVAL / 1000;
 
     if (prevCmdq) {
-      var deltaBatches = data.batches_executed - prevCmdq.batches_executed;
-      var deltaCommands = data.commands_processed - prevCmdq.commands_processed;
-      var deltaExecNs = data.total_exec_time_ns - prevCmdq.total_exec_time_ns;
-      var deltaOverlaps = data.key_overlap_waits - prevCmdq.key_overlap_waits;
+      let deltaBatches = data.batches_executed - prevCmdq.batches_executed;
+      let deltaCommands = data.commands_processed - prevCmdq.commands_processed;
+      let deltaExecNs = data.total_exec_time_ns - prevCmdq.total_exec_time_ns;
+      let deltaOverlaps = data.key_overlap_waits - prevCmdq.key_overlap_waits;
 
       deltaBatches = Math.max(0, deltaBatches);
       deltaCommands = Math.max(0, deltaCommands);
@@ -1020,9 +1025,9 @@
       deltaOverlaps = Math.max(0, deltaOverlaps);
 
       // Derived metrics
-      var writesSec = deltaCommands / intervalSec;
-      var avgBatch = deltaBatches > 0 ? (deltaCommands / deltaBatches) : 0;
-      var avgLatencyMs = deltaBatches > 0 ? (deltaExecNs / deltaBatches / 1e6) : 0;
+      const writesSec = deltaCommands / intervalSec;
+      const avgBatch = deltaBatches > 0 ? (deltaCommands / deltaBatches) : 0;
+      const avgLatencyMs = deltaBatches > 0 ? (deltaExecNs / deltaBatches / 1e6) : 0;
 
       // Update stat cards
       setText('cmdq-writes-sec', writesSec < 0.1 ? '0' : writesSec.toFixed(1));
@@ -1083,10 +1088,10 @@
     if (poolHistory.length > MAX_HISTORY_POINTS) poolHistory.shift();
 
     renderPoolCharts();
-    var peakUtil = 0;
-    var poolList = [data.write, data.read, data.watch, data.lease];
-    for (var pi = 0; pi < poolList.length; pi++) {
-      var p = poolList[pi];
+    let peakUtil = 0;
+    const poolList = [data.write, data.read, data.watch, data.lease];
+    for (let pi = 0; pi < poolList.length; pi++) {
+      const p = poolList[pi];
       if (p && p.max_conns > 0) peakUtil = Math.max(peakUtil, (p.acquired_conns || 0) / p.max_conns);
     }
     setText('kpi-infra-pool', fmtPct(peakUtil * 100));
@@ -1102,12 +1107,12 @@
     setText('kpi-infra-conns', fmtCompact(data.active_conns || 0));
     pushHeroSpark('kpi-infra-conns', data.active_conns || 0);
 
-    var intervalSec = POLL_INTERVAL / 1000;
-    var acceptsSec = 0;
-    var closesSec = 0;
+    const intervalSec = POLL_INTERVAL / 1000;
+    let acceptsSec = 0;
+    let closesSec = 0;
     if (prevGRPCConn) {
-      var da = data.total_accepts - prevGRPCConn.total_accepts;
-      var dc = data.total_closes - prevGRPCConn.total_closes;
+      const da = data.total_accepts - prevGRPCConn.total_accepts;
+      const dc = data.total_closes - prevGRPCConn.total_closes;
       if (da >= 0) acceptsSec = da / intervalSec;
       if (dc >= 0) closesSec = dc / intervalSec;
     }
@@ -1131,7 +1136,7 @@
 
   function updateCache(data) {
     if (!data) return;
-    var badge = document.getElementById('cache-status');
+    const badge = document.getElementById('cache-status');
     if (badge) {
       badge.textContent = data.enabled ? 'Enabled' : 'Disabled';
       badge.style.color = data.enabled ? COLORS.success : COLORS.textMuted;
@@ -1142,9 +1147,9 @@
     setDelta('cache-hits', data.hits, fmtCompact);
     setText('cache-misses', fmtCompact(data.misses));
     setDelta('cache-misses', data.misses, fmtCompact);
-    var hitRateEl = document.getElementById('cache-hit-rate');
+    const hitRateEl = document.getElementById('cache-hit-rate');
     if (hitRateEl) {
-      var hr = data.hit_rate != null ? (data.hit_rate * 100).toFixed(1) + '%' : '—';
+      const hr = data.hit_rate != null ? (data.hit_rate * 100).toFixed(1) + '%' : '—';
       hitRateEl.textContent = hr;
     }
 
@@ -1152,9 +1157,9 @@
     setText('cache-entries', fmtCompact(data.entries));
     setText('cache-memory-used', fmtBytes(data.memory_used));
     setText('cache-memory-limit', fmtBytes(data.memory_limit));
-    var utilEl = document.getElementById('cache-utilization');
+    const utilEl = document.getElementById('cache-utilization');
     if (utilEl) {
-      var util = data.utilization != null ? (data.utilization * 100).toFixed(1) + '%' : '—';
+      const util = data.utilization != null ? (data.utilization * 100).toFixed(1) + '%' : '—';
       utilEl.textContent = util;
       setText('kpi-storage-cache', util);
       if (data.utilization != null) pushHeroSpark('kpi-storage-cache', data.utilization * 100);
@@ -1170,7 +1175,7 @@
     setText('cache-evictions', fmtCompact(data.forced_evictions));
     setText('cache-skipped-writes', fmtCompact(data.skipped_writes));
     setText('cache-flushed', fmtCompact(data.flushed_entries));
-    var flushErrEl = document.getElementById('cache-flush-errors');
+    const flushErrEl = document.getElementById('cache-flush-errors');
     if (flushErrEl) {
       flushErrEl.textContent = fmtCompact(data.flush_errors);
       // Highlight in red if there are any flush errors
@@ -1182,25 +1187,25 @@
 
   function updateKeySpace(data) {
     if (!data) return;
-    var badge = document.getElementById('keyspace-total');
+    const badge = document.getElementById('keyspace-total');
     if (badge) badge.textContent = fmtNum(data.total_keys) + ' keys';
 
-    var barsContainer = document.getElementById('keyspace-bars');
+    const barsContainer = document.getElementById('keyspace-bars');
     if (!barsContainer || !data.resource_types) return;
 
-    var types = data.resource_types;
+    const types = data.resource_types;
     if (types.length === 0) {
       barsContainer.innerHTML = '<div class="empty-state">No key space data yet</div>';
       return;
     }
 
     // Render horizontal bar chart for top resource types
-    var maxCount = types[0].count;
-    var html = '<table class="resource-bar-table">';
-    var limit = Math.min(types.length, 12);
-    for (var i = 0; i < limit; i++) {
-      var t = types[i];
-      var pct = maxCount > 0 ? (t.count / maxCount * 100) : 0;
+    const maxCount = types[0].count;
+    let html = '<table class="resource-bar-table">';
+    const limit = Math.min(types.length, 12);
+    for (let i = 0; i < limit; i++) {
+      const t = types[i];
+      const pct = maxCount > 0 ? (t.count / maxCount * 100) : 0;
       html += '<tr>' +
         '<td class="rbt-label">' + escapeHTML(t.resource_type || '') + '</td>' +
         '<td class="rbt-track">' +
@@ -1224,37 +1229,37 @@
   function updateReadPipeline(data) {
     if (!data) return;
 
-    var intervalSec = POLL_INTERVAL / 1000;
-    var now = new Date();
+    const intervalSec = POLL_INTERVAL / 1000;
+    const now = new Date();
 
     // Derived metrics displayed in the stats grid
-    var klbBatchesSec = 0, klbAvgBatch = 0, klbAvgLatencyMs = 0;
-    var rbBatchesSec = 0, rbAvgBatch = 0, rbAvgLatencyMs = 0;
-    var rmBatchesSec = 0, rmAvgBatch = 0, rmAvgLatencyMs = 0;
+    let klbBatchesSec = 0, klbAvgBatch = 0, klbAvgLatencyMs = 0;
+    let rbBatchesSec = 0, rbAvgBatch = 0, rbAvgLatencyMs = 0;
+    let rmBatchesSec = 0, rmAvgBatch = 0, rmAvgLatencyMs = 0;
 
     if (prevReadPipeline) {
-      var p = prevReadPipeline;
+      const p = prevReadPipeline;
 
       // Key Lookup Batcher deltas
-      var dKlbBatches = Math.max(0, data.klb_batches_executed - p.klb_batches_executed);
-      var dKlbKeys    = Math.max(0, data.klb_keys_processed - p.klb_keys_processed);
-      var dKlbNs      = Math.max(0, data.klb_total_query_ns - p.klb_total_query_ns);
+      const dKlbBatches = Math.max(0, data.klb_batches_executed - p.klb_batches_executed);
+      const dKlbKeys    = Math.max(0, data.klb_keys_processed - p.klb_keys_processed);
+      const dKlbNs      = Math.max(0, data.klb_total_query_ns - p.klb_total_query_ns);
       klbBatchesSec   = dKlbBatches / intervalSec;
       klbAvgBatch     = dKlbBatches > 0 ? dKlbKeys / dKlbBatches : 0;
       klbAvgLatencyMs = dKlbBatches > 0 ? (dKlbNs / dKlbBatches / 1e6) : 0;
 
       // Read Batcher deltas
-      var dRbBatches = Math.max(0, data.rb_batches_executed - p.rb_batches_executed);
-      var dRbQueries = Math.max(0, data.rb_queries_processed - p.rb_queries_processed);
-      var dRbNs      = Math.max(0, data.rb_total_query_ns - p.rb_total_query_ns);
+      const dRbBatches = Math.max(0, data.rb_batches_executed - p.rb_batches_executed);
+      const dRbQueries = Math.max(0, data.rb_queries_processed - p.rb_queries_processed);
+      const dRbNs      = Math.max(0, data.rb_total_query_ns - p.rb_total_query_ns);
       rbBatchesSec   = dRbBatches / intervalSec;
       rbAvgBatch     = dRbBatches > 0 ? dRbQueries / dRbBatches : 0;
       rbAvgLatencyMs = dRbBatches > 0 ? (dRbNs / dRbBatches / 1e6) : 0;
 
       // Range Multiplexer deltas
-      var dRmBatches  = Math.max(0, data.rm_batches_executed - p.rm_batches_executed);
-      var dRmQueries  = Math.max(0, data.rm_queries_processed - p.rm_queries_processed);
-      var dRmNs       = Math.max(0, data.rm_total_query_ns - p.rm_total_query_ns);
+      const dRmBatches  = Math.max(0, data.rm_batches_executed - p.rm_batches_executed);
+      const dRmQueries  = Math.max(0, data.rm_queries_processed - p.rm_queries_processed);
+      const dRmNs       = Math.max(0, data.rm_total_query_ns - p.rm_total_query_ns);
       rmBatchesSec    = dRmBatches / intervalSec;
       rmAvgBatch      = dRmBatches > 0 ? dRmQueries / dRmBatches : 0;
       rmAvgLatencyMs  = dRmBatches > 0 ? (dRmNs / dRmBatches / 1e6) : 0;
@@ -1288,7 +1293,7 @@
     setText('rp-rm-avg-latency',  rmAvgLatencyMs > 0 ? fmtMs(rmAvgLatencyMs) : '—');
     setText('rp-rm-errors',       fmtCompact(data.rm_errors));
     setText('rp-rm-reconnects',   fmtCompact(data.rm_reconnects));
-    var readBatchesSec = klbBatchesSec + rbBatchesSec + rmBatchesSec;
+    const readBatchesSec = klbBatchesSec + rbBatchesSec + rmBatchesSec;
     setText('kpi-infra-read', fmtCompact(Math.round(readBatchesSec)));
     pushHeroSpark('kpi-infra-read', readBatchesSec);
 
@@ -1314,12 +1319,12 @@
     setText('proc-gc-pause',   fmtNs(data.gc_pause_ns));
     setText('proc-gc-cpu-frac', fmtPct(data.gc_cpu_frac * 100));
 
-    var goroutinesBadge = document.getElementById('process-goroutines-badge');
+    const goroutinesBadge = document.getElementById('process-goroutines-badge');
     if (goroutinesBadge) goroutinesBadge.textContent = fmtNum(data.goroutines) + ' goroutines';
 
     // Compute I/O deltas (cumulative counters)
-    var intervalSec = POLL_INTERVAL / 1000;
-    var diskReadSec = 0, diskWriteSec = 0, netRecvSec = 0, netSentSec = 0;
+    const intervalSec = POLL_INTERVAL / 1000;
+    let diskReadSec = 0, diskWriteSec = 0, netRecvSec = 0, netSentSec = 0;
     if (prevProcess) {
       diskReadSec  = Math.max(0, data.disk_read_bytes  - prevProcess.disk_read_bytes)  / intervalSec;
       diskWriteSec = Math.max(0, data.disk_write_bytes - prevProcess.disk_write_bytes) / intervalSec;
@@ -1360,10 +1365,10 @@
   // ---------------------------------------------------------------------------
 
   function initChart(containerId) {
-    var el = document.getElementById(containerId);
+    const el = document.getElementById(containerId);
     if (!el) return null;
-    var chart = echarts.init(el, null, { renderer: 'canvas' });
-    var panel = el.closest('.tab-panel');
+    const chart = echarts.init(el, null, { renderer: 'canvas' });
+    const panel = el.closest('.tab-panel');
     if (panel && chart.group == null) {
       chart.group = panel.id;
     }
@@ -1372,7 +1377,7 @@
 
   function connectChartGroups() {
     if (!window.echarts || !echarts.connect) return;
-    for (var i = 0; i < TAB_IDS.length; i++) {
+    for (let i = 0; i < TAB_IDS.length; i++) {
       echarts.connect('tab-' + TAB_IDS[i]);
     }
   }
@@ -1384,10 +1389,10 @@
       if (!cmdqChart) return;
     }
 
-    var times = [];
-    var writesSec = [];
-    var avgLatency = [];
-    for (var i = 0; i < cmdqHistory.length; i++) {
+    const times = [];
+    const writesSec = [];
+    const avgLatency = [];
+    for (let i = 0; i < cmdqHistory.length; i++) {
       times.push(fmtTime(cmdqHistory[i].time));
       writesSec.push(cmdqHistory[i].writesSec);
       avgLatency.push(cmdqHistory[i].avgLatencyMs);
@@ -1403,9 +1408,9 @@
         borderColor: COLORS.border,
         textStyle: { color: COLORS.text, fontSize: 12 },
         formatter: function (params) {
-          var html = '<b>' + params[0].axisValue + '</b>';
-          for (var i = 0; i < params.length; i++) {
-            var v = params[i].seriesName === 'Avg Latency'
+          let html = '<b>' + params[0].axisValue + '</b>';
+          for (let i = 0; i < params.length; i++) {
+            const v = params[i].seriesName === 'Avg Latency'
               ? fmtMs(params[i].value)
               : params[i].value.toFixed(1) + '/s';
             html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + v;
@@ -1472,10 +1477,10 @@
   function renderPoolCharts() {
     if (poolHistory.length < 2) return;
 
-    var times = [];
-    var writeBusy = [], readBusy = [], watchBusy = [], leaseBusy = [];
-    var writeTotal = [], readTotal = [], watchTotal = [], leaseTotal = [];
-    for (var i = 0; i < poolHistory.length; i++) {
+    const times = [];
+    const writeBusy = [], readBusy = [], watchBusy = [], leaseBusy = [];
+    const writeTotal = [], readTotal = [], watchTotal = [], leaseTotal = [];
+    for (let i = 0; i < poolHistory.length; i++) {
       times.push(fmtTime(poolHistory[i].time));
       writeBusy.push(poolHistory[i].writeBusy);
       writeTotal.push(poolHistory[i].writeTotal || 0);
@@ -1487,15 +1492,15 @@
       leaseTotal.push(poolHistory[i].leaseTotal || 0);
     }
 
-    var last = poolHistory[poolHistory.length - 1];
+    const last = poolHistory[poolHistory.length - 1];
 
     function renderOnePool(chartRef, chartId, busyData, totalData, maxConns, minConns, color) {
     if (!chartRef) {
         chartRef = initChart(chartId);
         if (!chartRef) return null;
       }
-      var yMax = Math.max(maxConns || 1, Math.max.apply(null, busyData) + 1);
-      var warnLine = (maxConns || 0) * 0.85;
+      const yMax = Math.max(maxConns || 1, Math.max.apply(null, busyData) + 1);
+      const warnLine = (maxConns || 0) * 0.85;
       chartRef.setOption({
         animation: false,
         backgroundColor: CHART_DEFAULTS.backgroundColor,
@@ -1576,13 +1581,13 @@
       if (!grpcConnChart) return;
     }
 
-    var times = [];
-    var active = [];
-    var watchStreams = [];
-    var acceptsSec = [];
-    var closesSec = [];
+    const times = [];
+    const active = [];
+    const watchStreams = [];
+    const acceptsSec = [];
+    const closesSec = [];
 
-    for (var i = 0; i < grpcConnHistory.length; i++) {
+    for (let i = 0; i < grpcConnHistory.length; i++) {
       times.push(fmtTime(grpcConnHistory[i].time));
       active.push(grpcConnHistory[i].active);
       watchStreams.push(grpcConnHistory[i].watchStreams);
@@ -1674,9 +1679,9 @@
     }
 
     // Build treemap data
-    var treeData = [];
-    var palette = [COLORS.primary, COLORS.primaryDim, COLORS.success, COLORS.warning, '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16', '#f97316', '#6366f1', '#14b8a6', '#e879f9'];
-    for (var i = 0; i < types.length; i++) {
+    const treeData = [];
+    const palette = [COLORS.primary, COLORS.primaryDim, COLORS.success, COLORS.warning, '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16', '#f97316', '#6366f1', '#14b8a6', '#e879f9'];
+    for (let i = 0; i < types.length; i++) {
       treeData.push({
         name: types[i].resource_type,
         value: types[i].count,
@@ -1725,8 +1730,8 @@
       if (!watchDeliveryChart) return;
     }
 
-    var times = [], eventsSec = [], activeWatchers = [];
-    for (var i = 0; i < watchDeliveryHistory.length; i++) {
+    const times = [], eventsSec = [], activeWatchers = [];
+    for (let i = 0; i < watchDeliveryHistory.length; i++) {
       times.push(fmtTime(watchDeliveryHistory[i].time));
       eventsSec.push(watchDeliveryHistory[i].eventsSec);
       activeWatchers.push(watchDeliveryHistory[i].activeWatchers);
@@ -1737,9 +1742,9 @@
       textStyle: CHART_DEFAULTS.textStyle,
       grid: CHART_DEFAULTS.grid,
       tooltip: tsTooltip(function (params) {
-        var html = '<b>' + params[0].axisValue + '</b>';
-        for (var i = 0; i < params.length; i++) {
-          var v = params[i].seriesName === 'Active Watchers'
+        let html = '<b>' + params[0].axisValue + '</b>';
+        for (let i = 0; i < params.length; i++) {
+          const v = params[i].seriesName === 'Active Watchers'
             ? fmtNum(params[i].value)
             : params[i].value.toFixed(1) + '/s';
           html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + v;
@@ -1786,8 +1791,8 @@
       if (!readPipelineChart) return;
     }
 
-    var times = [], klb = [], rb = [], rm = [];
-    for (var i = 0; i < readPipelineHistory.length; i++) {
+    const times = [], klb = [], rb = [], rm = [];
+    for (let i = 0; i < readPipelineHistory.length; i++) {
       times.push(fmtTime(readPipelineHistory[i].time));
       klb.push(readPipelineHistory[i].klbBatchesSec);
       rb.push(readPipelineHistory[i].rbBatchesSec);
@@ -1799,8 +1804,8 @@
       textStyle: CHART_DEFAULTS.textStyle,
       grid: CHART_DEFAULTS.grid,
       tooltip: tsTooltip(function (params) {
-        var html = '<b>' + params[0].axisValue + '</b>';
-        for (var i = 0; i < params.length; i++) {
+        let html = '<b>' + params[0].axisValue + '</b>';
+        for (let i = 0; i < params.length; i++) {
           html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + params[i].value.toFixed(1) + '/s';
         }
         return html;
@@ -1844,8 +1849,8 @@
       if (!processCpuChart) return;
     }
 
-    var times = [], cpu = [];
-    for (var i = 0; i < processHistory.length; i++) {
+    const times = [], cpu = [];
+    for (let i = 0; i < processHistory.length; i++) {
       times.push(fmtTime(processHistory[i].time));
       cpu.push(processHistory[i].cpuCores);
     }
@@ -1888,18 +1893,18 @@
       if (!processMemChart) return;
     }
 
-    var heapAlloc = [], heapInUse = [], heapSys = [], rss = [];
+    const heapAlloc = [], heapInUse = [], heapSys = [], rss = [];
     // Collect GC event timestamps (ms epoch) for scatter markers.
-    var gcScatter = [];
-    for (var i = 0; i < processHistory.length; i++) {
-      var entry = processHistory[i];
-      var t = entry.time.getTime();
+    const gcScatter = [];
+    for (let i = 0; i < processHistory.length; i++) {
+      const entry = processHistory[i];
+      const t = entry.time.getTime();
       heapAlloc.push([t, entry.heapAllocBytes]);
       heapInUse.push([t, entry.heapInUseBytes]);
       heapSys.push([t, entry.heapSysBytes]);
       rss.push([t, entry.rssBytes]);
-      var evts = entry.gcEvents;
-      for (var j = 0; j < evts.length; j++) {
+      const evts = entry.gcEvents;
+      for (let j = 0; j < evts.length; j++) {
         gcScatter.push([evts[j], 0]);
       }
     }
@@ -1909,9 +1914,9 @@
       textStyle: CHART_DEFAULTS.textStyle,
       grid: { top: 28, right: 12, bottom: 24, left: 8, containLabel: true },
       tooltip: tsTooltip(function (params) {
-        var d = new Date(params[0].value[0]);
-        var html = '<b>' + fmtTime(d) + '</b>';
-        for (var i = 0; i < params.length; i++) {
+        const d = new Date(params[0].value[0]);
+        let html = '<b>' + fmtTime(d) + '</b>';
+        for (let i = 0; i < params.length; i++) {
           if (params[i].seriesName === 'GC') {
             html += '<br/>' + params[i].marker + ' GC';
           } else {
@@ -1977,8 +1982,8 @@
       if (!processNetChart) return;
     }
 
-    var times = [], netRecv = [], netSent = [];
-    for (var i = 0; i < processHistory.length; i++) {
+    const times = [], netRecv = [], netSent = [];
+    for (let i = 0; i < processHistory.length; i++) {
       times.push(fmtTime(processHistory[i].time));
       netRecv.push(processHistory[i].netRecvSec);
       netSent.push(processHistory[i].netSentSec);
@@ -1989,8 +1994,8 @@
       textStyle: CHART_DEFAULTS.textStyle,
       grid: { top: 28, right: 12, bottom: 24, left: 8, containLabel: true },
       tooltip: tsTooltip(function (params) {
-        var html = '<b>' + params[0].axisValue + '</b>';
-        for (var i = 0; i < params.length; i++) {
+        let html = '<b>' + params[0].axisValue + '</b>';
+        for (let i = 0; i < params.length; i++) {
           html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value) + '/s';
         }
         return html;
@@ -2030,8 +2035,8 @@
       if (!processDiskChart) return;
     }
 
-    var times = [], diskRead = [], diskWrite = [];
-    for (var i = 0; i < processHistory.length; i++) {
+    const times = [], diskRead = [], diskWrite = [];
+    for (let i = 0; i < processHistory.length; i++) {
       times.push(fmtTime(processHistory[i].time));
       diskRead.push(processHistory[i].diskReadSec);
       diskWrite.push(processHistory[i].diskWriteSec);
@@ -2042,8 +2047,8 @@
       textStyle: CHART_DEFAULTS.textStyle,
       grid: { top: 28, right: 12, bottom: 24, left: 8, containLabel: true },
       tooltip: tsTooltip(function (params) {
-        var html = '<b>' + params[0].axisValue + '</b>';
-        for (var i = 0; i < params.length; i++) {
+        let html = '<b>' + params[0].axisValue + '</b>';
+        for (let i = 0; i < params.length; i++) {
           html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value) + '/s';
         }
         return html;
@@ -2079,10 +2084,10 @@
   // RPC per-method latency charts + heatmaps
   // ---------------------------------------------------------------------------
 
-  var MAX_RPC_METHODS = 8; // Limit charts to top N methods by request count
+  const MAX_RPC_METHODS = 8; // Limit charts to top N methods by request count
 
   // Bucket labels for heatmap Y-axis (matching HistogramBucketsMs from Go)
-  var HEATMAP_BUCKET_LABELS = ['0-1ms', '1-5ms', '5-10ms', '10-50ms', '50-100ms', '100-500ms', '500ms-1s', '1s+'];
+  const HEATMAP_BUCKET_LABELS = ['0-1ms', '1-5ms', '5-10ms', '10-50ms', '50-100ms', '100-500ms', '500ms-1s', '1s+'];
 
   function fetchRPCHistory() {
     fetch('api/metrics/history?category=rpc&duration=' + HISTORY_DURATION)
@@ -2102,25 +2107,25 @@
   function renderRPCCharts(entries) {
     // entries: [{ts, data: {ts, methods: [...], histogram_buckets: [...]}}]
     // Build per-method time series from history entries
-    var methodData = {}; // method -> { times: [], p50: [], p95: [], p99: [], histograms: [], counts: [], errorCounts: [] }
-    var latestCounts = {}; // method -> latest count (for sorting)
+    const methodData = {}; // method -> { times: [], p50: [], p95: [], p99: [], histograms: [], counts: [], errorCounts: [] }
+    const latestCounts = {}; // method -> latest count (for sorting)
 
-    for (var i = 0; i < entries.length; i++) {
-      var entry = entries[i];
-      var data = entry.data;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const data = entry.data;
       if (!data || !data.methods) continue;
 
-      var ts = entry.ts || data.ts;
+      const ts = entry.ts || data.ts;
 
-      for (var j = 0; j < data.methods.length; j++) {
-        var m = data.methods[j];
-        var name = m.method;
+      for (let j = 0; j < data.methods.length; j++) {
+        const m = data.methods[j];
+        const name = m.method;
 
         if (!methodData[name]) {
           methodData[name] = { times: [], p50: [], p95: [], p99: [], histograms: [], counts: [], errorCounts: [] };
         }
 
-        var md = methodData[name];
+        const md = methodData[name];
         md.times.push(ts);
         md.p50.push(m.p50_ms);
         md.p95.push(m.p95_ms);
@@ -2133,24 +2138,24 @@
     }
 
     // Sort methods by latest count (descending), take top N
-    var methodNames = Object.keys(methodData);
+    let methodNames = Object.keys(methodData);
     methodNames.sort(function (a, b) { return (latestCounts[b] || 0) - (latestCounts[a] || 0); });
     methodNames = methodNames.slice(0, MAX_RPC_METHODS);
 
-    var container = document.getElementById('rpc-charts');
+    const container = document.getElementById('rpc-charts');
     if (!container) return;
 
     // Hide the card entirely if no data
-    var card = document.getElementById('rpc-charts-card');
+    const card = document.getElementById('rpc-charts-card');
     if (card) card.style.display = methodNames.length > 0 ? '' : 'none';
 
     // Ensure DOM containers exist for each method
     ensureRPCContainers(container, methodNames);
 
     // Render each method's charts
-    for (var k = 0; k < methodNames.length; k++) {
-      var method = methodNames[k];
-      var md = methodData[method];
+    for (let k = 0; k < methodNames.length; k++) {
+      const method = methodNames[k];
+      const md = methodData[method];
       renderMethodThroughputChart(method, md);
       renderMethodLineChart(method, md);
       renderMethodHeatChart(method, md);
@@ -2159,15 +2164,15 @@
 
   function ensureRPCContainers(parent, methodNames) {
     // Build a set of desired method IDs
-    var desiredIds = {};
-    for (var i = 0; i < methodNames.length; i++) {
+    const desiredIds = {};
+    for (let i = 0; i < methodNames.length; i++) {
       desiredIds[methodDomId(methodNames[i])] = true;
     }
 
     // Remove containers for methods no longer in top N
-    var existing = parent.querySelectorAll('.rpc-method-section');
-    for (var i = 0; i < existing.length; i++) {
-      var secId = existing[i].getAttribute('data-method-id');
+    const existing = parent.querySelectorAll('.rpc-method-section');
+    for (let i = 0; i < existing.length; i++) {
+      const secId = existing[i].getAttribute('data-method-id');
       if (!desiredIds[secId]) {
         // Dispose charts before removing DOM
         disposeMethodCharts(secId);
@@ -2176,33 +2181,33 @@
     }
 
     // Create containers for new methods (in order)
-    for (var i = 0; i < methodNames.length; i++) {
-      var id = methodDomId(methodNames[i]);
+    for (let i = 0; i < methodNames.length; i++) {
+      const id = methodDomId(methodNames[i]);
       if (!document.getElementById('rpc-section-' + id)) {
-        var section = document.createElement('div');
+        const section = document.createElement('div');
         section.className = 'rpc-method-section';
         section.id = 'rpc-section-' + id;
         section.setAttribute('data-method-id', id);
 
-        var label = document.createElement('div');
+        const label = document.createElement('div');
         label.className = 'rpc-method-name';
         label.textContent = shortMethod(methodNames[i]);
         section.appendChild(label);
 
-        var pair = document.createElement('div');
+        const pair = document.createElement('div');
         pair.className = 'rpc-chart-pair';
 
-        var throughputDiv = document.createElement('div');
+        const throughputDiv = document.createElement('div');
         throughputDiv.className = 'rpc-throughput-chart';
         throughputDiv.id = 'rpc-throughput-' + id;
         pair.appendChild(throughputDiv);
 
-        var lineDiv = document.createElement('div');
+        const lineDiv = document.createElement('div');
         lineDiv.className = 'rpc-line-chart';
         lineDiv.id = 'rpc-line-' + id;
         pair.appendChild(lineDiv);
 
-        var heatDiv = document.createElement('div');
+        const heatDiv = document.createElement('div');
         heatDiv.className = 'rpc-heat-chart';
         heatDiv.id = 'rpc-heat-' + id;
         pair.appendChild(heatDiv);
@@ -2228,11 +2233,11 @@
   }
 
   function getOrCreateRPCChart(method, type) {
-    var id = methodDomId(method);
+    const id = methodDomId(method);
     if (!rpcCharts[id]) rpcCharts[id] = {};
 
     if (!rpcCharts[id][type]) {
-      var elId;
+      let elId;
       if (type === 'throughput') {
         elId = 'rpc-throughput-' + id;
       } else if (type === 'line') {
@@ -2240,9 +2245,9 @@
       } else {
         elId = 'rpc-heat-' + id;
       }
-      var el = document.getElementById(elId);
+      const el = document.getElementById(elId);
       if (!el) return null;
-      var chart = echarts.init(el, null, { renderer: 'canvas' });
+      const chart = echarts.init(el, null, { renderer: 'canvas' });
       chart.group = 'tab-rpc';
       rpcCharts[id][type] = chart;
     }
@@ -2250,24 +2255,24 @@
   }
 
   function renderMethodThroughputChart(method, md) {
-    var chart = getOrCreateRPCChart(method, 'throughput');
+    const chart = getOrCreateRPCChart(method, 'throughput');
     if (!chart) return;
 
-    var times = [];
-    for (var i = 0; i < md.times.length; i++) {
+    const times = [];
+    for (let i = 0; i < md.times.length; i++) {
       times.push(fmtTime(md.times[i]));
     }
 
     // Compute per-second rates from cumulative counters (delta between consecutive samples).
     // dt is derived from actual entry timestamps to handle variable spacing
     // (e.g. time-bucket granularity differs from poll interval, or gaps after restart).
-    var reqSec = [], errSec = [];
-    for (var i = 0; i < md.counts.length; i++) {
+    const reqSec = [], errSec = [];
+    for (let i = 0; i < md.counts.length; i++) {
       if (i === 0) {
         reqSec.push(null);
         errSec.push(null);
       } else {
-        var dt = (new Date(md.times[i]) - new Date(md.times[i - 1])) / 1000;
+        let dt = (new Date(md.times[i]) - new Date(md.times[i - 1])) / 1000;
         if (dt <= 0 || isNaN(dt)) dt = POLL_INTERVAL / 1000;
         reqSec.push(Math.max(0, md.counts[i] - md.counts[i - 1]) / dt);
         errSec.push(Math.max(0, md.errorCounts[i] - md.errorCounts[i - 1]) / dt);
@@ -2284,9 +2289,9 @@
         borderColor: COLORS.border,
         textStyle: { color: COLORS.text, fontSize: 12 },
         formatter: function (params) {
-          var html = '<b>' + params[0].axisValue + '</b>';
-          for (var i = 0; i < params.length; i++) {
-            var v = params[i].value == null ? '—' : params[i].value.toFixed(1) + '/s';
+          let html = '<b>' + params[0].axisValue + '</b>';
+          for (let i = 0; i < params.length; i++) {
+            const v = params[i].value == null ? '—' : params[i].value.toFixed(1) + '/s';
             html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + v;
           }
           return html;
@@ -2340,11 +2345,11 @@
   }
 
   function renderMethodLineChart(method, md) {
-    var chart = getOrCreateRPCChart(method, 'line');
+    const chart = getOrCreateRPCChart(method, 'line');
     if (!chart) return;
 
-    var times = [];
-    for (var i = 0; i < md.times.length; i++) {
+    const times = [];
+    for (let i = 0; i < md.times.length; i++) {
       times.push(fmtTime(md.times[i]));
     }
 
@@ -2358,8 +2363,8 @@
         borderColor: COLORS.border,
         textStyle: { color: COLORS.text, fontSize: 12 },
         formatter: function (params) {
-          var html = '<b>' + params[0].axisValue + '</b>';
-          for (var i = 0; i < params.length; i++) {
+          let html = '<b>' + params[0].axisValue + '</b>';
+          for (let i = 0; i < params.length; i++) {
             html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtMs(params[i].value);
           }
           return html;
@@ -2423,24 +2428,24 @@
   }
 
   function renderMethodHeatChart(method, md) {
-    var chart = getOrCreateRPCChart(method, 'heat');
+    const chart = getOrCreateRPCChart(method, 'heat');
     if (!chart) return;
 
     // Build time labels for X-axis
-    var times = [];
-    for (var i = 0; i < md.times.length; i++) {
+    const times = [];
+    for (let i = 0; i < md.times.length; i++) {
       times.push(fmtTime(md.times[i]));
     }
 
     // Build heatmap data: [xIndex, yIndex, value]
-    var heatData = [];
-    var maxVal = 0;
+    const heatData = [];
+    let maxVal = 0;
 
-    for (var xi = 0; xi < md.histograms.length; xi++) {
-      var hist = md.histograms[xi];
+    for (let xi = 0; xi < md.histograms.length; xi++) {
+      const hist = md.histograms[xi];
       if (!hist || hist.length === 0) continue;
-      for (var yi = 0; yi < hist.length && yi < HEATMAP_BUCKET_LABELS.length; yi++) {
-        var val = hist[yi] || 0;
+      for (let yi = 0; yi < hist.length && yi < HEATMAP_BUCKET_LABELS.length; yi++) {
+        const val = hist[yi] || 0;
         heatData.push([xi, yi, val]);
         if (val > maxVal) maxVal = val;
       }
@@ -2519,7 +2524,7 @@
       pushHeroSpark('hero-pg-disk', data.revision.data_size);
     }
     // Dovetail disk (bitcache + adminstore)
-    var dtDisk = 0;
+    let dtDisk = 0;
     if (data.cache) {
       dtDisk += (data.cache.data_size || 0) + (data.cache.adminstore_disk_size || 0);
     }
@@ -2546,15 +2551,15 @@
     }
     // Requests/sec (delta of total RPC count / elapsed seconds)
     if (data.rpc && data.rpc.methods && data.rpc.methods.length > 0) {
-      var totalCount = 0;
-      for (var i = 0; i < data.rpc.methods.length; i++) {
+      let totalCount = 0;
+      for (let i = 0; i < data.rpc.methods.length; i++) {
         totalCount += (data.rpc.methods[i].count || 0);
       }
-      var now = Date.now();
+      const now = Date.now();
       if (prevTotalRPCCount !== null && prevRPCTimestamp !== null) {
-        var elapsed = (now - prevRPCTimestamp) / 1000;
+        const elapsed = (now - prevRPCTimestamp) / 1000;
         if (elapsed > 0) {
-          var rps = (totalCount - prevTotalRPCCount) / elapsed;
+          const rps = (totalCount - prevTotalRPCCount) / elapsed;
           setText('hero-rps', rps < 10 ? rps.toFixed(1) : Math.round(rps).toLocaleString());
           setText('kpi-rpc-rps', rps < 10 ? rps.toFixed(1) : fmtCompact(Math.round(rps)));
           setDelta('hero-rps', rps, function (v) { return v.toFixed(1) + '/s'; });
@@ -2608,11 +2613,11 @@
   // Postgres health (Database tab)
   // ---------------------------------------------------------------------------
 
-  var pgCacheChart = null;
-  var pgConnStateChart = null;
-  var pgStorageBreakdownChart = null;
-  var pgCacheHistory = []; // [{ts:Date, ratio:Number}]
-  var PG_CACHE_HISTORY_MAX = 750; // 1h at 5s polling (matches MAX_HISTORY_POINTS)
+  let pgCacheChart = null;
+  let pgConnStateChart = null;
+  let pgStorageBreakdownChart = null;
+  const pgCacheHistory = []; // [{ts:Date, ratio:Number}]
+  const PG_CACHE_HISTORY_MAX = 750; // 1h at 5s polling (matches MAX_HISTORY_POINTS)
 
   function unwrap(env) {
     if (!env) return null;
@@ -2627,8 +2632,8 @@
   }
 
   function highlightSQL(escapedText) {
-    var keywords = 'SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|LEFT|RIGHT|INNER|OUTER|CROSS|ON|AND|OR|NOT|IN|AS|SET|VALUES|GROUP|ORDER|BY|LIMIT|OFFSET|HAVING|UNION|WITH|RETURNING|CREATE|ALTER|DROP|INDEX|TABLE|INTO|DISTINCT|BETWEEN|LIKE|ILIKE|IS|NULL|TRUE|FALSE|CASE|WHEN|THEN|ELSE|END|EXISTS|COALESCE|CAST|ASC|DESC';
-    var tokenRe = new RegExp('(/\\*[\\s\\S]*?\\*/|--[^\\n]*|&#39;[\\s\\S]*?&#39;|\\$\\d+\\b|\\b\\d+(?:\\.\\d+)?\\b|\\b(?:' + keywords + ')\\b)', 'gi');
+    const keywords = 'SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|LEFT|RIGHT|INNER|OUTER|CROSS|ON|AND|OR|NOT|IN|AS|SET|VALUES|GROUP|ORDER|BY|LIMIT|OFFSET|HAVING|UNION|WITH|RETURNING|CREATE|ALTER|DROP|INDEX|TABLE|INTO|DISTINCT|BETWEEN|LIKE|ILIKE|IS|NULL|TRUE|FALSE|CASE|WHEN|THEN|ELSE|END|EXISTS|COALESCE|CAST|ASC|DESC';
+    const tokenRe = new RegExp('(/\\*[\\s\\S]*?\\*/|--[^\\n]*|&#39;[\\s\\S]*?&#39;|\\$\\d+\\b|\\b\\d+(?:\\.\\d+)?\\b|\\b(?:' + keywords + ')\\b)', 'gi');
 
     return String(escapedText).replace(tokenRe, function (token) {
       if (token.indexOf('--') === 0 || token.indexOf('/*') === 0) {
@@ -2647,46 +2652,46 @@
     });
   }
 
-  var sortableState = {};
+  const sortableState = {};
 
   function makeSortable(tableId, cols, rows, renderRow, emptyText, defaultCol, defaultDir) {
-    var table = document.getElementById(tableId);
+    const table = document.getElementById(tableId);
     if (!table) return;
-    var theadRow = table.querySelector('thead tr');
-    var tbody = table.querySelector('tbody');
+    const theadRow = table.querySelector('thead tr');
+    const tbody = table.querySelector('tbody');
     if (!theadRow || !tbody) return;
 
-    var state = sortableState[tableId];
+    let state = sortableState[tableId];
     if (!state) {
       state = sortableState[tableId] = { col: defaultCol || 0, dir: defaultDir || 1 };
     }
 
-    var header = '';
-    for (var i = 0; i < cols.length; i++) {
-      var tip = cols[i].tip ? ' data-tip="' + escapeHTML(cols[i].tip) + '"' : '';
-      var arrow = i === state.col ? (state.dir === 1 ? ' ▲' : ' ▼') : '';
+    let header = '';
+    for (let i = 0; i < cols.length; i++) {
+      const tip = cols[i].tip ? ' data-tip="' + escapeHTML(cols[i].tip) + '"' : '';
+      const arrow = i === state.col ? (state.dir === 1 ? ' ▲' : ' ▼') : '';
       header += '<th class="sortable-th" data-sort-col="' + i + '"' + tip + '>' +
         escapeHTML(cols[i].label) + '<span class="sort-arrow">' + arrow + '</span></th>';
     }
     theadRow.innerHTML = header;
 
-    var data = (rows || []).slice();
+    const data = (rows || []).slice();
     if (cols[state.col] && cols[state.col].cmp) {
       data.sort(function (a, b) { return state.dir * cols[state.col].cmp(a, b); });
     }
     if (!data.length) {
       tbody.innerHTML = '<tr><td colspan="' + cols.length + '" class="muted">' + escapeHTML(emptyText || 'No data.') + '</td></tr>';
     } else {
-      var body = '';
-      for (var j = 0; j < data.length; j++) body += renderRow(data[j]);
+      let body = '';
+      for (let j = 0; j < data.length; j++) body += renderRow(data[j]);
       tbody.innerHTML = body;
     }
 
-    var ths = theadRow.querySelectorAll('.sortable-th');
-    for (var k = 0; k < ths.length; k++) {
+    const ths = theadRow.querySelectorAll('.sortable-th');
+    for (let k = 0; k < ths.length; k++) {
       (function (th) {
         th.addEventListener('click', function () {
-          var col = parseInt(th.getAttribute('data-sort-col'), 10);
+          const col = parseInt(th.getAttribute('data-sort-col'), 10);
           if (state.col === col) state.dir = -state.dir;
           else { state.col = col; state.dir = cols[col].defaultDir || 1; }
           makeSortable(tableId, cols, rows, renderRow, emptyText, defaultCol, defaultDir);
@@ -2696,11 +2701,11 @@
   }
 
   function renderPGFeatures(features) {
-    var f = unwrap(features) || {};
+    const f = unwrap(features) || {};
     // Parse version string: prefer "PostgreSQL X.Y" from server_version_string.
-    var version = '—';
+    let version = '—';
     if (typeof f.server_version_string === 'string' && f.server_version_string) {
-      var m = f.server_version_string.match(/PostgreSQL\s+([0-9.]+)/i);
+      const m = f.server_version_string.match(/PostgreSQL\s+([0-9.]+)/i);
       version = m ? ('PostgreSQL ' + m[1]) : f.server_version_string.split(/\s+on\s+/i)[0];
     } else if (f.server_version) {
       version = f.server_version;
@@ -2708,9 +2713,9 @@
       version = String(f.server_version_num);
     }
 
-    var flavor = f.flavor || 'unknown';
+    const flavor = f.flavor || 'unknown';
 
-    var feats = [
+    const feats = [
       { key: 'has_pg_stat_statements', label: 'pg_stat_statements' },
       { key: 'has_pg_stat_io',         label: 'pg_stat_io' },
       { key: 'has_pg_stat_checkpointer', label: 'pg_stat_checkpointer' },
@@ -2718,9 +2723,9 @@
       { key: 'has_system_stats',       label: 'system_stats' },
       { key: 'has_read_all_stats',     label: 'pg_read_all_stats' },
     ];
-    var pillsHtml = '';
-    for (var i = 0; i < feats.length; i++) {
-      var present = !!f[feats[i].key];
+    let pillsHtml = '';
+    for (let i = 0; i < feats.length; i++) {
+      const present = !!f[feats[i].key];
       pillsHtml +=
         '<span class="pg-feat ' + (present ? 'on' : 'off') + '" title="' +
         (present ? 'detected' : 'not detected') + '">' +
@@ -2728,9 +2733,9 @@
     }
 
     // Build the strip: version · flavor · feature pills [ · non-vanilla warning ]
-    var strip = document.getElementById('pg-server-strip');
+    const strip = document.getElementById('pg-server-strip');
     if (strip) {
-      var nonVanilla = flavor && flavor !== 'vanilla'
+      const nonVanilla = flavor && flavor !== 'vanilla'
         ? ' <span class="pg-strip-warn">⚠ ' + escapeHTML(flavor) + ' — metrics are best-effort</span>'
         : '';
       strip.innerHTML =
@@ -2744,7 +2749,7 @@
   }
 
   function renderPGOverview(overview) {
-    var o = unwrap(overview);
+    const o = unwrap(overview);
     if (!o) return;
     setText('pg-active', fmtNum(o.active_connections));
     setText('pg-idle', fmtNum(o.idle_connections));
@@ -2756,7 +2761,7 @@
     setText('kpi-db-active', fmtCompact(o.active_connections || 0));
     pushHeroSpark('kpi-db-active', o.active_connections || 0);
 
-    var ratio = o.cache_hit_ratio || 0;
+    const ratio = o.cache_hit_ratio || 0;
     setText('pg-cache-ratio', fmtPct(ratio * 100));
     setText('kpi-db-cache', fmtPct(ratio * 100));
     pushHeroSpark('kpi-db-cache', ratio * 100);
@@ -2769,16 +2774,16 @@
   }
 
   function updateConnectionStateChart(o) {
-    var el = document.getElementById('pg-conn-state-chart');
+    const el = document.getElementById('pg-conn-state-chart');
     if (!el || !window.echarts) return;
     if (!pgConnStateChart) pgConnStateChart = initChart('pg-conn-state-chart');
     if (!pgConnStateChart) return;
 
-    var waiting = o.waiting || 0;
-    var active = Math.max(0, (o.active_connections || 0) - waiting);
-    var idleInTxn = o.idle_in_txn || 0;
-    var idle = o.idle_connections || 0;
-    var total = active + idle + idleInTxn + waiting;
+    const waiting = o.waiting || 0;
+    const active = Math.max(0, (o.active_connections || 0) - waiting);
+    const idleInTxn = o.idle_in_txn || 0;
+    const idle = o.idle_connections || 0;
+    const total = active + idle + idleInTxn + waiting;
 
     setText('pg-conn-state-badge', fmtNum(total) + ' conn');
     pgConnStateChart.setOption(buildDonutOption(
@@ -2804,7 +2809,7 @@
         borderColor: COLORS.border,
         textStyle: { color: COLORS.text, fontSize: 12 },
         formatter: function (params) {
-          var value = valueFormatter ? valueFormatter(params.value || 0) : fmtNum(params.value || 0);
+          const value = valueFormatter ? valueFormatter(params.value || 0) : fmtNum(params.value || 0);
           return params.marker + escapeHTML(params.name) + '<br/>' + value + ' (' + params.percent + '%)';
         },
       },
@@ -2841,12 +2846,12 @@
   }
 
   function updateCacheChart() {
-    var el = document.getElementById('pg-cache-chart');
+    const el = document.getElementById('pg-cache-chart');
     if (!el || !window.echarts) return;
     if (!pgCacheChart) pgCacheChart = initChart('pg-cache-chart');
     if (!pgCacheChart) return;
-    var x = [], y = [];
-    for (var i = 0; i < pgCacheHistory.length; i++) {
+    const x = [], y = [];
+    for (let i = 0; i < pgCacheHistory.length; i++) {
       x.push(fmtTime(pgCacheHistory[i].ts));
       y.push((pgCacheHistory[i].ratio * 100).toFixed(2));
     }
@@ -2870,7 +2875,7 @@
   }
 
   function renderPGLocks(locks) {
-    var l = unwrap(locks);
+    const l = unwrap(locks);
     if (!l) return;
     setText('pg-locks-waiters', fmtNum(l.waiting_backends));
     setText('kpi-db-locks', fmtCompact(l.waiting_backends || 0));
@@ -2882,35 +2887,35 @@
   }
 
   function renderPGSizes(sizes) {
-    var s = unwrap(sizes);
+    const s = unwrap(sizes);
     if (!s) return;
     setText('pg-sizes-db', fmtBytes(s.database_size_bytes || 0));
     setText('kpi-db-size', fmtBytes(s.database_size_bytes || 0));
     pushHeroSpark('kpi-db-size', s.database_size_bytes || 0);
-    var tbody = document.querySelector('#pg-sizes-table tbody');
+    const tbody = document.querySelector('#pg-sizes-table tbody');
     if (!tbody) return;
-    var tables = s.tables || [];
+    const tables = s.tables || [];
     updateStorageBreakdownChart(tables);
     if (!tables.length) { tbody.innerHTML = '<tr><td colspan="3" class="muted">No table data.</td></tr>'; return; }
-    var maxTotal = 0;
-    for (var i = 0; i < tables.length; i++) { if ((tables[i].total_bytes || 0) > maxTotal) maxTotal = tables[i].total_bytes; }
-    var cols = [
+    let maxTotal = 0;
+    for (let i = 0; i < tables.length; i++) { if ((tables[i].total_bytes || 0) > maxTotal) maxTotal = tables[i].total_bytes; }
+    const cols = [
       { label: 'Table', tip: 'Postgres table name.', cmp: function (a, b) { return (a.table_name || '').localeCompare(b.table_name || ''); } },
       { label: 'Size', tip: 'Total on-disk table footprint, shown as heap + indexes + TOAST + other.', cmp: function (a, b) { return (a.total_bytes || 0) - (b.total_bytes || 0); }, defaultDir: -1 },
       { label: 'Rows', tip: 'Estimated row count from pg_class.reltuples (updated by ANALYZE).', cmp: function (a, b) { return (a.row_estimate || 0) - (b.row_estimate || 0); }, defaultDir: -1 },
     ];
     makeSortable('pg-sizes-table', cols, tables, function (t) {
-      var total = t.total_bytes || 0;
-      var heap  = t.heap_bytes  || 0;
-      var idx   = t.index_bytes || 0;
-      var toast = t.toast_bytes || 0;
-      var other = Math.max(0, total - heap - idx - toast);
-      var barW  = maxTotal > 0 ? (total / maxTotal * 100).toFixed(1) : 0;
-      var heapPct  = total > 0 ? (heap  / total * 100).toFixed(1) : 0;
-      var idxPct   = total > 0 ? (idx   / total * 100).toFixed(1) : 0;
-      var toastPct = total > 0 ? (toast / total * 100).toFixed(1) : 0;
-      var otherPct = total > 0 ? (other / total * 100).toFixed(1) : 0;
-      var tip = 'Total: ' + fmtBytes(total) + ' | Heap: ' + fmtBytes(heap) + ' | Indexes: ' + fmtBytes(idx) + ' | Toast: ' + fmtBytes(toast) + (other > 0 ? ' | Other: ' + fmtBytes(other) : '');
+      const total = t.total_bytes || 0;
+      const heap  = t.heap_bytes  || 0;
+      const idx   = t.index_bytes || 0;
+      const toast = t.toast_bytes || 0;
+      const other = Math.max(0, total - heap - idx - toast);
+      const barW  = maxTotal > 0 ? (total / maxTotal * 100).toFixed(1) : 0;
+      const heapPct  = total > 0 ? (heap  / total * 100).toFixed(1) : 0;
+      const idxPct   = total > 0 ? (idx   / total * 100).toFixed(1) : 0;
+      const toastPct = total > 0 ? (toast / total * 100).toFixed(1) : 0;
+      const otherPct = total > 0 ? (other / total * 100).toFixed(1) : 0;
+      const tip = 'Total: ' + fmtBytes(total) + ' | Heap: ' + fmtBytes(heap) + ' | Indexes: ' + fmtBytes(idx) + ' | Toast: ' + fmtBytes(toast) + (other > 0 ? ' | Other: ' + fmtBytes(other) : '');
       return '<tr>' +
         '<td>' + escapeHTML(t.table_name || '') + '</td>' +
         '<td class="size-bar-cell" data-tip="' + tip + '">' +
@@ -2931,23 +2936,23 @@
   }
 
   function updateStorageBreakdownChart(tables) {
-    var el = document.getElementById('pg-storage-breakdown-chart');
+    const el = document.getElementById('pg-storage-breakdown-chart');
     if (!el || !window.echarts) return;
     if (!pgStorageBreakdownChart) pgStorageBreakdownChart = initChart('pg-storage-breakdown-chart');
     if (!pgStorageBreakdownChart) return;
 
-    var heap = 0;
-    var idx = 0;
-    var toast = 0;
-    var total = 0;
-    for (var i = 0; i < tables.length; i++) {
-      var t = tables[i];
+    let heap = 0;
+    let idx = 0;
+    let toast = 0;
+    let total = 0;
+    for (let i = 0; i < tables.length; i++) {
+      const t = tables[i];
       total += t.total_bytes || 0;
       heap += t.heap_bytes || 0;
       idx += t.index_bytes || 0;
       toast += t.toast_bytes || 0;
     }
-    var other = Math.max(0, total - heap - idx - toast);
+    const other = Math.max(0, total - heap - idx - toast);
 
     pgStorageBreakdownChart.setOption(buildDonutOption(
       [
@@ -2964,11 +2969,11 @@
   }
 
   function recordPGSizeHistory(sizes) {
-    var s = unwrap(sizes);
+    const s = unwrap(sizes);
     if (!s || !Array.isArray(s.tables)) return;
-    var sample = { time: new Date(), kvEvents: 0, kvLatest: 0, kvWatchIndex: 0 };
-    for (var i = 0; i < s.tables.length; i++) {
-      var t = s.tables[i];
+    const sample = { time: new Date(), kvEvents: 0, kvLatest: 0, kvWatchIndex: 0 };
+    for (let i = 0; i < s.tables.length; i++) {
+      const t = s.tables[i];
       if (t.table_name === 'kv_events') sample.kvEvents = t.total_bytes || 0;
       else if (t.table_name === 'kv_latest') sample.kvLatest = t.total_bytes || 0;
       else if (t.table_name === 'kv_watch_index') sample.kvWatchIndex = t.total_bytes || 0;
@@ -2979,13 +2984,13 @@
   }
 
   function renderPGVacuum(vacuum) {
-    var v = unwrap(vacuum);
+    const v = unwrap(vacuum);
     if (!v) return;
     setText('pg-vacuum-xid', 'xid age ' + fmtCompact(v.database_xid_age || 0));
-    var tbody = document.querySelector('#pg-vacuum-table tbody');
+    const tbody = document.querySelector('#pg-vacuum-table tbody');
     if (!tbody) return;
-    var tables = v.tables || [];
-    var cols = [
+    const tables = v.tables || [];
+    const cols = [
       { label: 'Table', tip: 'Postgres table name.', cmp: function (a, b) { return (a.table_name || '').localeCompare(b.table_name || ''); } },
       { label: 'Live', tip: 'Estimated live (visible) tuples.', cmp: function (a, b) { return (a.live_tuples || 0) - (b.live_tuples || 0); }, defaultDir: -1 },
       { label: 'Dead', tip: 'Dead tuples not yet reclaimed by VACUUM.', cmp: function (a, b) { return (a.dead_tuples || 0) - (b.dead_tuples || 0); }, defaultDir: -1 },
@@ -2995,14 +3000,14 @@
       { label: 'xid age', tip: 'Age of the oldest unfrozen transaction ID. At 2 billion, Postgres forces a shutdown. Healthy: < 500M.', cmp: function (a, b) { return (a.xid_age || 0) - (b.xid_age || 0); }, defaultDir: -1 },
     ];
     makeSortable('pg-vacuum-table', cols, tables, function (t) {
-      var deadRatio = t.dead_tuple_ratio || 0;
-      var recencyScore = 0;
-      var lastVac = t.last_autovacuum || t.last_vacuum;
+      const deadRatio = t.dead_tuple_ratio || 0;
+      let recencyScore = 0;
+      const lastVac = t.last_autovacuum || t.last_vacuum;
       if (lastVac) {
-        var ageHours = (Date.now() - new Date(lastVac).getTime()) / 3600000;
+        const ageHours = (Date.now() - new Date(lastVac).getTime()) / 3600000;
         recencyScore = isNaN(ageHours) ? 0 : Math.min(1, ageHours / (24 * 7));
       }
-      var xidScore = Math.min(1, (t.xid_age || 0) / 1000000000);
+      const xidScore = Math.min(1, (t.xid_age || 0) / 1000000000);
       return '<tr>' +
         '<td>' + escapeHTML(t.table_name || '') + '</td>' +
         '<td>' + fmtCompact(t.live_tuples || 0) + '</td>' +
@@ -3017,12 +3022,12 @@
   }
 
   function renderPGBloat(bloatRaw, featuresRaw) {
-    var empty = document.getElementById('pg-bloat-empty');
-    var table = document.getElementById('pg-bloat-table');
-    var tbody = table ? table.querySelector('tbody') : null;
+    const empty = document.getElementById('pg-bloat-empty');
+    const table = document.getElementById('pg-bloat-table');
+    const tbody = table ? table.querySelector('tbody') : null;
     if (!empty || !table || !tbody) return;
 
-    var bloat = unwrap(bloatRaw);
+    const bloat = unwrap(bloatRaw);
     if (!bloat || !Array.isArray(bloat) || bloat.length === 0) {
       empty.classList.remove('hidden');
       table.classList.add('hidden');
@@ -3031,10 +3036,10 @@
     empty.classList.add('hidden');
     table.classList.remove('hidden');
 
-    var feats = featuresRaw || {};
-    var hasRepack = feats.has_pg_repack || false;
+    const feats = featuresRaw || {};
+    const hasRepack = feats.has_pg_repack || false;
 
-    var cols = [
+    const cols = [
       { label: 'Table', tip: 'Postgres table name.', cmp: function (a, b) { return (a.table_name || '').localeCompare(b.table_name || ''); } },
       { label: 'Total Size', tip: 'Current total on-disk size of the table.', cmp: function (a, b) { return (a.total_bytes || 0) - (b.total_bytes || 0); }, defaultDir: -1 },
       { label: 'Reclaimable', tip: 'Bytes that could be recovered by VACUUM FULL or pg_repack. Measured via pgstattuple_approx.', cmp: function (a, b) { return (a.reclaimable_bytes || 0) - (b.reclaimable_bytes || 0); }, defaultDir: -1 },
@@ -3042,7 +3047,7 @@
       { label: 'Auto-Repack', tip: 'pg_repack rebuilds the table online without an ACCESS EXCLUSIVE lock. VACUUM FULL reclaims space but blocks all access.', cmp: function () { return 0; } },
     ];
     makeSortable('pg-bloat-table', cols, bloat, function (b) {
-      var repackStatus = hasRepack ? '<span class="pg-feat on">Auto</span>' : '<span class="pg-feat off">No</span>';
+      const repackStatus = hasRepack ? '<span class="pg-feat on">Auto</span>' : '<span class="pg-feat off">No</span>';
       return '<tr>' +
         '<td>' + escapeHTML(b.table_name || '') + '</td>' +
         '<td>' + fmtBytes(b.total_bytes || 0) + '</td>' +
@@ -3055,10 +3060,10 @@
   }
 
   function renderPGSlowQueries(slowQ) {
-    var q = unwrap(slowQ);
-    var empty = document.getElementById('pg-slowq-empty');
-    var tbody = document.querySelector('#pg-slowq-table tbody');
-    var table = document.getElementById('pg-slowq-table');
+    const q = unwrap(slowQ);
+    const empty = document.getElementById('pg-slowq-empty');
+    const tbody = document.querySelector('#pg-slowq-table tbody');
+    const table = document.getElementById('pg-slowq-table');
     if (!tbody || !empty || !table) return;
     if (!q || q.available === false) {
       empty.textContent = (q && q.feature_hint) ||
@@ -3070,9 +3075,9 @@
     }
     empty.classList.add('hidden');
     table.classList.remove('hidden');
-    var queries = q.queries || [];
+    const queries = q.queries || [];
     setText('pg-slowq-count', String(queries.length));
-    var slowCols = [
+    const slowCols = [
       { label: 'Query', tip: 'Normalized query text. Internal dovetail health probes are filtered out.', cmp: function (a, b) { return (a.query_text || '').localeCompare(b.query_text || ''); } },
       { label: 'Calls', tip: 'Total invocations since pg_stat_statements reset.', cmp: function (a, b) { return (a.calls || 0) - (b.calls || 0); }, defaultDir: -1 },
       { label: 'Mean (ms)', tip: 'Average execution time per call.', cmp: function (a, b) { return (a.mean_exec_time_ms || 0) - (b.mean_exec_time_ms || 0); }, defaultDir: -1 },
@@ -3092,9 +3097,9 @@
     }, 'No queries recorded yet.', 2, -1);
 
     // Most frequent statements
-    var tcTable = document.getElementById('pg-topcalls-table');
-    var tcTbody = tcTable ? tcTable.querySelector('tbody') : null;
-    var topCalls = q.top_calls || [];
+    const tcTable = document.getElementById('pg-topcalls-table');
+    const tcTbody = tcTable ? tcTable.querySelector('tbody') : null;
+    const topCalls = q.top_calls || [];
     setText('pg-topcalls-count', String(topCalls.length));
     if (tcTbody) {
       if (topCalls.length > 0) {
@@ -3117,18 +3122,18 @@
   }
 
   function renderPGMemoryTuning(slowQ) {
-    var q = unwrap(slowQ);
+    const q = unwrap(slowQ);
     if (!q) return;
     // Muted annotation: shared_buffers under Blocks read
-    var sharedHint = document.getElementById('pg-io-shared-hint');
+    const sharedHint = document.getElementById('pg-io-shared-hint');
     if (sharedHint) {
       sharedHint.textContent = q.shared_buffers_bytes ? 'shared_buffers: ' + fmtBytes(q.shared_buffers_bytes) : '';
     }
     // Muted annotation: work_mem (+ hint) under Temp bytes
-    var wmHint = document.getElementById('pg-io-workmem-hint');
+    const wmHint = document.getElementById('pg-io-workmem-hint');
     if (wmHint) {
       if (q.work_mem_bytes) {
-        var txt = 'work_mem: ' + fmtBytes(q.work_mem_bytes);
+        let txt = 'work_mem: ' + fmtBytes(q.work_mem_bytes);
         if ((q.temp_spillers || []).length > 0) {
           txt += ' — may need to be increased';
         }
@@ -3138,13 +3143,13 @@
       }
     }
     // Temp spillers table
-    var table = document.getElementById('pg-tempspill-table');
-    var tbody = table ? table.querySelector('tbody') : null;
+    const table = document.getElementById('pg-tempspill-table');
+    const tbody = table ? table.querySelector('tbody') : null;
     if (!tbody) return;
-    var spillers = q.temp_spillers || [];
+    const spillers = q.temp_spillers || [];
     if (spillers.length > 0) {
       table.classList.remove('hidden');
-      var spillCols = [
+      const spillCols = [
         { label: 'Top Temp Spillers', tip: 'Normalized query text that spilled to temp files.', cmp: function (a, b) { return (a.query_text || '').localeCompare(b.query_text || ''); } },
         { label: 'Calls', tip: 'Total invocations.', cmp: function (a, b) { return (a.calls || 0) - (b.calls || 0); }, defaultDir: -1 },
         { label: 'Total Temp', tip: 'Cumulative bytes written to temp files across all calls.', cmp: function (a, b) { return (a.temp_bytes_written || 0) - (b.temp_bytes_written || 0); }, defaultDir: -1 },
@@ -3165,7 +3170,7 @@
   }
 
   function renderPGBGWriter(bgw) {
-    var b = unwrap(bgw);
+    const b = unwrap(bgw);
     if (!b) return;
     setText('pg-cp-timed', fmtCompact(b.checkpoints_timed));
     setText('pg-cp-req', fmtCompact(b.checkpoints_req));
@@ -3180,18 +3185,18 @@
   }
 
   function renderPGReplication(repl) {
-    var r = unwrap(repl);
-    var card = document.getElementById('pg-replication-card');
-    var tbody = document.querySelector('#pg-repl-table tbody');
+    const r = unwrap(repl);
+    const card = document.getElementById('pg-replication-card');
+    const tbody = document.querySelector('#pg-repl-table tbody');
     if (!card || !tbody) return;
-    var replicas = (r && r.replicas) || [];
+    const replicas = (r && r.replicas) || [];
     if (!replicas.length) {
       card.classList.add('hidden');
       return;
     }
     card.classList.remove('hidden');
     setText('pg-repl-count', String(replicas.length));
-    var cols = [
+    const cols = [
       { label: 'Client', tip: 'Client address or application_name of the replica.', cmp: function (a, b) { return (a.client_addr || '').localeCompare(b.client_addr || ''); } },
       { label: 'State', tip: 'Replication state (streaming, startup, catchup, backup).', cmp: function (a, b) { return (a.state || '').localeCompare(b.state || ''); } },
       { label: 'Sync', tip: 'Synchronous replication mode (sync, async, potential, quorum).', cmp: function (a, b) { return (a.sync_state || '').localeCompare(b.sync_state || ''); } },
@@ -3215,10 +3220,10 @@
   }
 
   function renderPGHost(host) {
-    var h = unwrap(host);
-    var banner = document.getElementById('pg-host-banner');
-    var card = document.getElementById('pg-host-card');
-    var ioCard = document.getElementById('pg-host-io-card');
+    const h = unwrap(host);
+    const banner = document.getElementById('pg-host-banner');
+    const card = document.getElementById('pg-host-card');
+    const ioCard = document.getElementById('pg-host-io-card');
     if (!card || !ioCard || !banner) return;
     if (!h || h.available !== true) {
       card.classList.add('hidden');
@@ -3240,25 +3245,25 @@
     card.classList.remove('hidden');
     ioCard.classList.remove('hidden');
 
-    var cpu = h.cpu || {};
-    var mem = h.memory || {};
-    var disk = h.disk || {};
-    var net = h.network || {};
-    var load1 = h.load_avg_1 || 0;
+    const cpu = h.cpu || {};
+    const mem = h.memory || {};
+    const disk = h.disk || {};
+    const net = h.network || {};
+    const load1 = h.load_avg_1 || 0;
 
     setText('pg-host-load', 'load ' + load1.toFixed(2));
     setText('pg-host-cpu-usr', fmtPct(cpu.usr_pct || 0));
     setText('pg-host-cpu-sys', fmtPct(cpu.sys_pct || 0));
     setText('pg-host-cpu-iowait', fmtPct(cpu.iowait_pct || 0));
 
-    var used = mem.used_bytes || 0;
-    var total = mem.total_bytes || 0;
-    var memText = fmtBytes(used) + ' / ' + fmtBytes(total);
+    const used = mem.used_bytes || 0;
+    const total = mem.total_bytes || 0;
+    let memText = fmtBytes(used) + ' / ' + fmtBytes(total);
     if (total > 0) memText += ' (' + fmtPct((used / total) * 100) + ')';
     setText('pg-host-mem-used', memText);
     setText('pg-host-mem-cached', fmtBytes(mem.cached_bytes || 0));
-    var swapUsed = mem.swap_used_bytes || 0;
-    var swapTotal = mem.swap_total_bytes || 0;
+    const swapUsed = mem.swap_used_bytes || 0;
+    const swapTotal = mem.swap_total_bytes || 0;
     setText('pg-host-swap', fmtBytes(swapUsed) + ' / ' + fmtBytes(swapTotal));
 
     setText('pg-host-load1', (h.load_avg_1 || 0).toFixed(2));
@@ -3269,8 +3274,8 @@
       fmtBytes(disk.read_bytes_per_sec || 0) + '/s read');
     setText('pg-host-disk-r', fmtBytes(disk.read_bytes_per_sec || 0) + '/s');
     setText('pg-host-disk-w', fmtBytes(disk.write_bytes_per_sec || 0) + '/s');
-    var rIops = disk.read_iops || 0;
-    var wIops = disk.write_iops || 0;
+    const rIops = disk.read_iops || 0;
+    const wIops = disk.write_iops || 0;
     setText('pg-host-iops', rIops.toFixed(0) + ' / ' + wIops.toFixed(0));
     setText('pg-host-net-rx', fmtBytes(net.rx_bytes_per_sec || 0) + '/s');
     setText('pg-host-net-tx', fmtBytes(net.tx_bytes_per_sec || 0) + '/s');
@@ -3279,10 +3284,10 @@
   }
 
   function renderPGIO(io) {
-    var s = unwrap(io);
+    const s = unwrap(io);
     if (!s) return;
-    var commits = s.xact_commit || 0;
-    var rollbacks = s.xact_rollback || 0;
+    const commits = s.xact_commit || 0;
+    const rollbacks = s.xact_rollback || 0;
     setText('pg-io-badge', fmtNum(commits) + ' commits');
     setText('pg-io-hit', fmtNum(s.database_hit || 0));
     setText('pg-io-read', fmtNum(s.database_read || 0));
@@ -3292,19 +3297,19 @@
     setText('pg-io-deadlocks', fmtNum(s.deadlocks || 0));
     setText('pg-io-wal', fmtBytes(s.wal_bytes || 0));
     setText('pg-io-wal-buf', fmtNum(s.wal_buffers_full || 0));
-    var writeMs = s.wal_write_time_ms || 0;
-    var syncMs = s.wal_sync_time_ms || 0;
+    const writeMs = s.wal_write_time_ms || 0;
+    const syncMs = s.wal_sync_time_ms || 0;
     setText('pg-io-wal-ms', writeMs.toFixed(1) + ' / ' + syncMs.toFixed(1));
 
-    var byBackend = s.by_backend || [];
-    var tbl = document.getElementById('pg-io-backend-table');
+    const byBackend = s.by_backend || [];
+    const tbl = document.getElementById('pg-io-backend-table');
     if (!tbl) return;
     if (!byBackend.length) {
       tbl.classList.add('hidden');
       return;
     }
     tbl.classList.remove('hidden');
-    var backendTips = {
+    const backendTips = {
       'autovacuum launcher': 'Coordinates autovacuum workers; decides which tables need vacuuming. Minimal direct I/O.',
       'autovacuum worker': 'Performs VACUUM and ANALYZE on tables with stale statistics or dead tuples.',
       'background worker': 'Generic slot used by extensions and logical replication apply workers.',
@@ -3319,7 +3324,7 @@
       'walsender': 'Streams WAL to a physical replica or logical replication consumer.',
       'walwriter': 'Writes WAL buffers to the WAL files on disk; active on every transaction commit.'
     };
-    var backendCols = [
+    const backendCols = [
       { label: 'Backend type', tip: 'Postgres backend process category from pg_stat_io.', cmp: function (a, b) { return (a.backend_type || '').localeCompare(b.backend_type || ''); } },
       { label: 'Reads', tip: 'Number of shared/local blocks read from disk by this backend type.', cmp: function (a, b) { return (a.reads || 0) - (b.reads || 0); }, defaultDir: -1 },
       { label: 'Writes', tip: 'Number of shared/local blocks written by this backend type.', cmp: function (a, b) { return (a.writes || 0) - (b.writes || 0); }, defaultDir: -1 },
@@ -3329,9 +3334,9 @@
       { label: 'Write bytes', tip: 'Approximate bytes written to disk by this backend type.', cmp: function (a, b) { return (a.write_bytes || 0) - (b.write_bytes || 0); }, defaultDir: -1 },
     ];
     makeSortable('pg-io-backend-table', backendCols, byBackend, function (b) {
-      var btype = b.backend_type || '—';
-      var tip = backendTips[btype];
-      var btypeCell = tip
+      const btype = b.backend_type || '—';
+      const tip = backendTips[btype];
+      const btypeCell = tip
         ? '<span class="tip-right" data-tip="' + escapeHTML(tip) + '">' + escapeHTML(btype) + '</span>'
         : escapeHTML(btype);
       return '<tr>' +
@@ -3382,7 +3387,7 @@
   // Window resize handling for ECharts
   // ---------------------------------------------------------------------------
 
-  var resizeTimer = null;
+  let resizeTimer = null;
   // Guarded so the module can be require()'d under Node (no `window`) by the
   // test harness. In the browser `window` is always defined, so this registers
   // exactly as before.
@@ -3399,7 +3404,7 @@
 
   // Map from tab id to the chart instances that need a resize when shown.
   // Populated lazily on first switch so chart instances are already created.
-  var TAB_IDS = ['overview', 'watch', 'rpc', 'infrastructure', 'database', 'storage'];
+  const TAB_IDS = ['overview', 'watch', 'rpc', 'infrastructure', 'database', 'storage'];
 
   // resizeAllCharts calls resize() on every known ECharts instance.
   // Called after the target tab panel becomes visible so charts render
@@ -3424,9 +3429,9 @@
     if (pgCacheChart) pgCacheChart.resize();
     if (pgConnStateChart) pgConnStateChart.resize();
     if (pgStorageBreakdownChart) pgStorageBreakdownChart.resize();
-    var ids = Object.keys(rpcCharts);
-    for (var i = 0; i < ids.length; i++) {
-      var pair = rpcCharts[ids[i]];
+    const ids = Object.keys(rpcCharts);
+    for (let i = 0; i < ids.length; i++) {
+      const pair = rpcCharts[ids[i]];
       if (pair.throughput) pair.throughput.resize();
       if (pair.line) pair.line.resize();
       if (pair.heat) pair.heat.resize();
@@ -3437,15 +3442,15 @@
   // Updates the active class on the nav links and resizes charts.
   function switchTab(tabId) {
     // Validate — fall back to 'overview' for unknown ids
-    var valid = false;
-    for (var i = 0; i < TAB_IDS.length; i++) {
+    let valid = false;
+    for (let i = 0; i < TAB_IDS.length; i++) {
       if (TAB_IDS[i] === tabId) { valid = true; break; }
     }
     if (!valid) tabId = 'overview';
 
     // Show/hide panels
-    for (var i = 0; i < TAB_IDS.length; i++) {
-      var panel = document.getElementById('tab-' + TAB_IDS[i]);
+    for (let i = 0; i < TAB_IDS.length; i++) {
+      const panel = document.getElementById('tab-' + TAB_IDS[i]);
       if (panel) {
         if (TAB_IDS[i] === tabId) {
           panel.classList.remove('hidden');
@@ -3456,9 +3461,9 @@
     }
 
     // Update active link
-    var links = document.querySelectorAll('.sidebar-nav a');
-    for (var i = 0; i < links.length; i++) {
-      var link = links[i];
+    const links = document.querySelectorAll('.sidebar-nav a');
+    for (let i = 0; i < links.length; i++) {
+      const link = links[i];
       if (link.getAttribute('data-tab') === tabId) {
         link.classList.add('active');
       } else {
@@ -3470,7 +3475,7 @@
     // (rather than setTimeout 0) waits for the browser to lay out the
     // now-visible panel, so ECharts measures the real container size
     // instead of the stale 0x0 from when the panel was display:none.
-    var afterLayout = function () {
+    const afterLayout = function () {
       resizeAllCharts();
       // If switching to the RPC tab, re-fetch history so charts repaint
       // at the now-correct size. ECharts charts initialized while their
@@ -3495,24 +3500,24 @@
   function initKeyboardNav() {
     window.addEventListener('keydown', function (e) {
       if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-      var tag = document.activeElement && document.activeElement.tagName;
+      const tag = document.activeElement && document.activeElement.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      var n = parseInt(e.key, 10);
+      const n = parseInt(e.key, 10);
       if (!n || n < 1 || n > TAB_IDS.length) return;
       e.preventDefault();
-      var tabId = TAB_IDS[n - 1];
+      const tabId = TAB_IDS[n - 1];
       window.location.hash = tabId;
       switchTab(tabId);
     });
   }
 
   function initSidebarToggle() {
-    var sidebar = document.querySelector('.sidebar');
-    var toggle = document.getElementById('sidebar-toggle');
+    const sidebar = document.querySelector('.sidebar');
+    const toggle = document.getElementById('sidebar-toggle');
     if (!sidebar || !toggle) return;
 
     toggle.addEventListener('click', function () {
-      var expanded = sidebar.classList.toggle('expanded');
+      const expanded = sidebar.classList.toggle('expanded');
       toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
       toggle.setAttribute('aria-label', expanded ? 'Collapse navigation' : 'Expand navigation');
       resizeAllCharts();
@@ -3521,7 +3526,7 @@
 
   // tabIdFromHash extracts the tab id from location.hash (e.g. "#watch" -> "watch").
   function tabIdFromHash() {
-    var hash = window.location.hash;
+    const hash = window.location.hash;
     if (hash && hash.charAt(0) === '#') {
       return hash.slice(1);
     }
@@ -3530,8 +3535,8 @@
 
   // initTabs wires up click handlers and activates the initial tab from the hash.
   function initTabs() {
-    var links = document.querySelectorAll('.sidebar-nav a');
-    for (var i = 0; i < links.length; i++) {
+    const links = document.querySelectorAll('.sidebar-nav a');
+    for (let i = 0; i < links.length; i++) {
       (function (link) {
         link.addEventListener('click', function (e) {
           // Let the browser update location.hash naturally (href="#xxx"),
@@ -3582,9 +3587,9 @@
   // Date field; preloaded items must use the same field name.
   function mergePreload(arr, preloaded, cap) {
     if (preloaded.length === 0) return;
-    var cutoff = arr.length > 0 ? arr[0].time.getTime() : Infinity;
-    var prefix = [];
-    for (var i = 0; i < preloaded.length; i++) {
+    const cutoff = arr.length > 0 ? arr[0].time.getTime() : Infinity;
+    const prefix = [];
+    for (let i = 0; i < preloaded.length; i++) {
       if (preloaded[i].time.getTime() < cutoff) prefix.push(preloaded[i]);
     }
     if (prefix.length > 0) {
@@ -3595,31 +3600,31 @@
 
   function preloadRevisionHistory() {
     return Promise.all([fetchHistory('revision'), fetchHistory('keyspace')]).then(function (results) {
-      var revEntries = results[0];
-      var ksEntries = results[1];
+      const revEntries = results[0];
+      const ksEntries = results[1];
       if (revEntries.length === 0) return;
       // Build a time-indexed lookup for keyspace total_keys
-      var ksMap = {};
-      for (var k = 0; k < ksEntries.length; k++) {
-        var kts = new Date(ksEntries[k].ts).getTime();
+      const ksMap = {};
+      for (let k = 0; k < ksEntries.length; k++) {
+        const kts = new Date(ksEntries[k].ts).getTime();
         ksMap[kts] = ksEntries[k].data.total_keys || 0;
       }
       // Find closest keyspace entry for each revision entry
-      var ksTimes = Object.keys(ksMap).map(Number).sort(function(a,b){return a-b;});
+      const ksTimes = Object.keys(ksMap).map(Number).sort(function(a,b){return a-b;});
       function closestKS(t) {
         if (ksTimes.length === 0) return 0;
-        var best = ksTimes[0], bestDist = Math.abs(t - best);
-        for (var i = 1; i < ksTimes.length; i++) {
-          var dist = Math.abs(t - ksTimes[i]);
+        let best = ksTimes[0], bestDist = Math.abs(t - best);
+        for (let i = 1; i < ksTimes.length; i++) {
+          const dist = Math.abs(t - ksTimes[i]);
           if (dist < bestDist) { best = ksTimes[i]; bestDist = dist; }
           else break;
         }
         return ksMap[best] || 0;
       }
-      var preloaded = [];
-      for (var i = 0; i < revEntries.length; i++) {
-        var d = revEntries[i].data;
-        var ts = revEntries[i].ts ? new Date(revEntries[i].ts) : new Date();
+      const preloaded = [];
+      for (let i = 0; i < revEntries.length; i++) {
+        const d = revEntries[i].data;
+        const ts = revEntries[i].ts ? new Date(revEntries[i].ts) : new Date();
         preloaded.push({
           time: ts,
           activeKeys: d.active_keys || 0,
@@ -3635,18 +3640,18 @@
   function preloadCmdqHistory() {
     return fetchHistory('cmdq').then(function (entries) {
       if (entries.length === 0) return;
-      var preloaded = [];
-      var prev = null;
-      var intervalSec = POLL_INTERVAL / 1000;
-      for (var i = 0; i < entries.length; i++) {
-        var d = entries[i].data;
-        var ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
+      const preloaded = [];
+      let prev = null;
+      const intervalSec = POLL_INTERVAL / 1000;
+      for (let i = 0; i < entries.length; i++) {
+        const d = entries[i].data;
+        const ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
         if (prev) {
-          var dBatches = Math.max(0, d.batches_executed - prev.batches_executed);
-          var dCommands = Math.max(0, d.commands_processed - prev.commands_processed);
-          var dExecNs = Math.max(0, d.total_exec_time_ns - prev.total_exec_time_ns);
-          var writesSec = dCommands / intervalSec;
-          var avgLatencyMs = dBatches > 0 ? (dExecNs / dBatches / 1e6) : 0;
+          const dBatches = Math.max(0, d.batches_executed - prev.batches_executed);
+          const dCommands = Math.max(0, d.commands_processed - prev.commands_processed);
+          const dExecNs = Math.max(0, d.total_exec_time_ns - prev.total_exec_time_ns);
+          const writesSec = dCommands / intervalSec;
+          const avgLatencyMs = dBatches > 0 ? (dExecNs / dBatches / 1e6) : 0;
           preloaded.push({ time: ts, writesSec: writesSec, avgLatencyMs: avgLatencyMs });
         }
         prev = {
@@ -3664,10 +3669,10 @@
   function preloadPoolHistory() {
     return fetchHistory('pool').then(function (entries) {
       if (entries.length === 0) return;
-      var preloaded = [];
-      for (var i = 0; i < entries.length; i++) {
-        var d = entries[i].data;
-        var ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
+      const preloaded = [];
+      for (let i = 0; i < entries.length; i++) {
+        const d = entries[i].data;
+        const ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
         if (!d || !d.write || !d.read) continue;
         preloaded.push({
           time: ts,
@@ -3697,16 +3702,16 @@
   function preloadGRPCConnHistory() {
     return fetchHistory('grpcconn').then(function (entries) {
       if (entries.length === 0) return;
-      var preloaded = [];
-      var prev = null;
-      var intervalSec = POLL_INTERVAL / 1000;
-      for (var i = 0; i < entries.length; i++) {
-        var d = entries[i].data;
-        var ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
-        var acceptsSec = 0, closesSec = 0;
+      const preloaded = [];
+      let prev = null;
+      const intervalSec = POLL_INTERVAL / 1000;
+      for (let i = 0; i < entries.length; i++) {
+        const d = entries[i].data;
+        const ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
+        let acceptsSec = 0, closesSec = 0;
         if (prev) {
-          var da = d.total_accepts - prev.total_accepts;
-          var dc = d.total_closes - prev.total_closes;
+          const da = d.total_accepts - prev.total_accepts;
+          const dc = d.total_closes - prev.total_closes;
           if (da >= 0) acceptsSec = da / intervalSec;
           if (dc >= 0) closesSec = dc / intervalSec;
         }
@@ -3727,13 +3732,13 @@
   function preloadWatchHistory() {
     return fetchHistory('watch').then(function (entries) {
       if (entries.length === 0) return;
-      var preloaded = [];
-      var prev = null;
-      var intervalSec = POLL_INTERVAL / 1000;
-      for (var i = 0; i < entries.length; i++) {
-        var d = entries[i].data;
-        var ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
-        var eventsSec = 0;
+      const preloaded = [];
+      let prev = null;
+      const intervalSec = POLL_INTERVAL / 1000;
+      for (let i = 0; i < entries.length; i++) {
+        const d = entries[i].data;
+        const ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
+        let eventsSec = 0;
         if (prev && d.events_delivered >= prev.events_delivered) {
           eventsSec = (d.events_delivered - prev.events_delivered) / intervalSec;
         }
@@ -3752,13 +3757,13 @@
   function preloadReadPipelineHistory() {
     return fetchHistory('readpipeline').then(function (entries) {
       if (entries.length === 0) return;
-      var preloaded = [];
-      var prev = null;
-      var intervalSec = POLL_INTERVAL / 1000;
-      for (var i = 0; i < entries.length; i++) {
-        var d = entries[i].data;
-        var ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
-        var klbBatchesSec = 0, rbBatchesSec = 0, rmBatchesSec = 0;
+      const preloaded = [];
+      let prev = null;
+      const intervalSec = POLL_INTERVAL / 1000;
+      for (let i = 0; i < entries.length; i++) {
+        const d = entries[i].data;
+        const ts = entries[i].ts ? new Date(entries[i].ts) : new Date();
+        let klbBatchesSec = 0, rbBatchesSec = 0, rmBatchesSec = 0;
         if (prev) {
           klbBatchesSec = Math.max(0, d.klb_batches_executed - prev.klb_batches_executed) / intervalSec;
           rbBatchesSec  = Math.max(0, d.rb_batches_executed  - prev.rb_batches_executed)  / intervalSec;
@@ -3784,13 +3789,13 @@
   function preloadProcessHistory() {
     return fetchHistory('process').then(function (entries) {
       if (entries.length === 0) return;
-      var preloaded = [];
-      var prev = null;
-      var intervalSec = POLL_INTERVAL / 1000;
-      for (var i = 0; i < entries.length; i++) {
-        var d = entries[i].data;
-        var ts = d.ts ? new Date(d.ts) : (entries[i].ts ? new Date(entries[i].ts) : new Date());
-        var diskReadSec = 0, diskWriteSec = 0, netRecvSec = 0, netSentSec = 0;
+      const preloaded = [];
+      let prev = null;
+      const intervalSec = POLL_INTERVAL / 1000;
+      for (let i = 0; i < entries.length; i++) {
+        const d = entries[i].data;
+        const ts = d.ts ? new Date(d.ts) : (entries[i].ts ? new Date(entries[i].ts) : new Date());
+        let diskReadSec = 0, diskWriteSec = 0, netRecvSec = 0, netSentSec = 0;
         if (prev) {
           diskReadSec  = Math.max(0, d.disk_read_bytes  - prev.disk_read_bytes)  / intervalSec;
           diskWriteSec = Math.max(0, d.disk_write_bytes - prev.disk_write_bytes) / intervalSec;
@@ -3832,19 +3837,19 @@
     return fetchHistory('pg_overview').then(function (entries) {
       if (entries.length === 0) return;
       // pgCacheHistory uses field name `ts` (not `time`), so merge manually.
-      var preloaded = [];
-      for (var i = 0; i < entries.length; i++) {
-        var wrapper = entries[i].data;
+      const preloaded = [];
+      for (let i = 0; i < entries.length; i++) {
+        const wrapper = entries[i].data;
         if (!wrapper) continue;
-        var snap = wrapper.snapshot || wrapper;
+        const snap = wrapper.snapshot || wrapper;
         if (!snap) continue;
-        var ts = wrapper.ts ? new Date(wrapper.ts) : (entries[i].ts ? new Date(entries[i].ts) : new Date());
+        const ts = wrapper.ts ? new Date(wrapper.ts) : (entries[i].ts ? new Date(entries[i].ts) : new Date());
         preloaded.push({ ts: ts, ratio: snap.cache_hit_ratio || 0 });
       }
       if (preloaded.length === 0) return;
-      var cutoff = pgCacheHistory.length > 0 ? pgCacheHistory[0].ts.getTime() : Infinity;
-      var prefix = [];
-      for (var j = 0; j < preloaded.length; j++) {
+      const cutoff = pgCacheHistory.length > 0 ? pgCacheHistory[0].ts.getTime() : Infinity;
+      const prefix = [];
+      for (let j = 0; j < preloaded.length; j++) {
         if (preloaded[j].ts.getTime() < cutoff) prefix.push(preloaded[j]);
       }
       if (prefix.length > 0) Array.prototype.unshift.apply(pgCacheHistory, prefix);
@@ -3875,7 +3880,7 @@
   function seedHeroStats() {
     // PG disk + keys from revision history
     if (storageHistory.length > 0) {
-      var last = storageHistory[storageHistory.length - 1];
+      const last = storageHistory[storageHistory.length - 1];
       if (last.dataSize) setText('hero-pg-disk', fmtBytes(last.dataSize));
       if (last.activeKeys) setText('hero-keys', fmtCompact(last.activeKeys));
     }
@@ -3884,25 +3889,25 @@
 
     // Watchers from watch history
     if (watchDeliveryHistory.length > 0) {
-      var lastW = watchDeliveryHistory[watchDeliveryHistory.length - 1];
+      const lastW = watchDeliveryHistory[watchDeliveryHistory.length - 1];
       if (lastW.activeWatchers != null) setText('hero-watchers', String(lastW.activeWatchers));
     }
 
     // RPS: use last two RPC history entries if available
     fetchHistory('rpc').then(function (entries) {
       if (entries.length < 2) return;
-      var prev = entries[entries.length - 2];
-      var curr = entries[entries.length - 1];
-      var prevCount = 0, currCount = 0;
+      const prev = entries[entries.length - 2];
+      const curr = entries[entries.length - 1];
+      let prevCount = 0, currCount = 0;
       if (prev.data && prev.data.methods) {
-        for (var i = 0; i < prev.data.methods.length; i++) prevCount += (prev.data.methods[i].count || 0);
+        for (let i = 0; i < prev.data.methods.length; i++) prevCount += (prev.data.methods[i].count || 0);
       }
       if (curr.data && curr.data.methods) {
-        for (var i = 0; i < curr.data.methods.length; i++) currCount += (curr.data.methods[i].count || 0);
+        for (let i = 0; i < curr.data.methods.length; i++) currCount += (curr.data.methods[i].count || 0);
       }
-      var elapsed = (new Date(curr.ts) - new Date(prev.ts)) / 1000;
+      const elapsed = (new Date(curr.ts) - new Date(prev.ts)) / 1000;
       if (elapsed > 0 && currCount >= prevCount) {
-        var rps = (currCount - prevCount) / elapsed;
+        const rps = (currCount - prevCount) / elapsed;
         setText('hero-rps', rps < 10 ? rps.toFixed(1) : Math.round(rps).toLocaleString());
       }
       // Seed prevTotalRPCCount so next live poll can compute delta immediately
