@@ -24,20 +24,56 @@
   const heroSparkData = {};
   const latestHealthInputs = { metrics: null, pg: null };
 
-  // ECharts theme colors matching style.css
-  const COLORS = {
-    primary: '#3385ff',
-    primaryDim: '#0066ff',
-    success: '#22c55e',
-    warning: '#f59e0b',
-    error: '#ef4444',
-    text: '#e4e4e7',
-    textSecondary: '#a1a1aa',
-    textMuted: '#71717a',
-    bg: '#0f1117',
-    surface: '#16181d',
-    border: '#2a2d35',
+  // Theme palette for ECharts. The canonical source of truth is the CSS custom
+  // properties in style.css (:root). readPalette() resolves each token from the
+  // live stylesheet at startup so charts always track the CSS theme; the hex
+  // literals here are fallbacks used only if a property is missing/empty or when
+  // there is no DOM (e.g. the Node test harness). Keep these fallbacks in sync
+  // with style.css as a safety net — readPalette() prefers the CSS value.
+  const COLOR_TOKENS = {
+    primary: ['--color-primary-light', '#3385ff'],
+    primaryDim: ['--color-primary', '#0066ff'],
+    success: ['--color-success', '#22c55e'],
+    warning: ['--color-warning', '#f59e0b'],
+    error: ['--color-error', '#ef4444'],
+    text: ['--text-primary', '#e4e4e7'],
+    textSecondary: ['--text-secondary', '#a1a1aa'],
+    textMuted: ['--text-muted', '#71717a'],
+    bg: ['--bg-primary', '#0f1117'],
+    surface: ['--bg-surface', '#16181d'],
+    border: ['--border-color', '#2a2d35'],
   };
+
+  // readPalette resolves COLOR_TOKENS from the document's CSS custom properties,
+  // falling back to the bundled literal when the property is absent/empty or no
+  // DOM is available. Returns { colors, unresolved } so the caller can warn if a
+  // token failed to resolve from CSS (a sign of a renamed/removed --var).
+  function readPalette() {
+    const colors = {};
+    const unresolved = [];
+    let cs = null;
+    if (typeof window !== 'undefined' && window.getComputedStyle && typeof document !== 'undefined') {
+      cs = window.getComputedStyle(document.documentElement);
+    }
+    for (const key in COLOR_TOKENS) {
+      const varName = COLOR_TOKENS[key][0];
+      const fallback = COLOR_TOKENS[key][1];
+      let value = '';
+      if (cs) value = cs.getPropertyValue(varName).trim();
+      if (!value) {
+        value = fallback;
+        if (cs) unresolved.push(varName); // had a DOM but the var didn't resolve
+      }
+      colors[key] = value;
+    }
+    return { colors, unresolved };
+  }
+
+  const _palette = readPalette();
+  const COLORS = _palette.colors;
+  if (typeof console !== 'undefined' && _palette.unresolved.length > 0) {
+    console.warn('admin: unresolved CSS color tokens (using fallbacks):', _palette.unresolved.join(', '));
+  }
   const RPC_TREEMAP_COLORS = [
     COLORS.primary, COLORS.primaryDim, COLORS.success, COLORS.warning,
     '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16', '#f97316', '#6366f1',
@@ -3937,6 +3973,9 @@
       legendCompact: legendCompact,
       tsTooltip: tsTooltip,
       categoryTimeAxis: categoryTimeAxis,
+      readPalette: readPalette,
+      COLOR_TOKENS: COLOR_TOKENS,
+      COLORS: COLORS,
     };
     return;
   }
