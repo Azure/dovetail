@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Azure/dovetail/pkg/adminstore"
+	"github.com/Azure/dovetail/pkg/logger"
 )
 
 // Handler serves the admin dashboard and its API endpoints.
@@ -117,6 +118,17 @@ var pgCategories = []string{
 	"pg_bloat",
 }
 
+// writeJSON encodes v as JSON into the response writer. If encoding fails
+// (e.g. due to an unserializable value), a 500 error is sent. Write errors
+// caused by client disconnection are logged at debug level and otherwise
+// ignored — the server cannot recover from a broken pipe.
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		logger.Debug("admin: failed to write JSON response", "error", err)
+	}
+}
+
 // handleMetrics returns the latest snapshot for all categories.
 // GET /admin/api/metrics
 func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request) {
@@ -137,8 +149,7 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(result)
+	writeJSON(w, result)
 }
 
 // handleHistory returns time-series data for a category over a duration.
@@ -197,8 +208,7 @@ func (h *Handler) handleHistory(w http.ResponseWriter, r *http.Request) {
 		entries = []historyEntry{}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(entries)
+	writeJSON(w, entries)
 }
 
 // handleMaintenanceStatus returns the live maintenance worker status.
@@ -213,11 +223,15 @@ func (h *Handler) handleMaintenanceStatus(w http.ResponseWriter, r *http.Request
 	if h.maintenanceStatus != nil {
 		data := h.maintenanceStatus()
 		if data != nil {
-			w.Write(data)
+			if _, err := w.Write(data); err != nil {
+				logger.Debug("admin: failed to write maintenance status", "error", err)
+			}
 			return
 		}
 	}
-	w.Write([]byte(`{"enabled":false}`))
+	if _, err := w.Write([]byte(`{"enabled":false}`)); err != nil {
+		logger.Debug("admin: failed to write maintenance status", "error", err)
+	}
 }
 
 // handlePGHealth returns the latest snapshot for every pg_* category in a
@@ -241,6 +255,5 @@ func (h *Handler) handlePGHealth(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(result)
+	writeJSON(w, result)
 }

@@ -353,3 +353,60 @@ func TestHandlePGHealth_MethodNotAllowed(t *testing.T) {
 
 	assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
 }
+
+func TestHandleMaintenanceStatus_NoCallback(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandler(nil)
+	req := httptest.NewRequest(http.MethodGet, "/admin/api/maintenance/status", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+	assert.JSONEq(t, `{"enabled":false}`, w.Body.String())
+}
+
+func TestHandleMaintenanceStatus_WithCallback(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandler(nil)
+	h.SetMaintenanceStatusFunc(func() json.RawMessage {
+		return json.RawMessage(`{"enabled":true,"workers":4}`)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/api/maintenance/status", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+	assert.JSONEq(t, `{"enabled":true,"workers":4}`, w.Body.String())
+}
+
+func TestHandleMaintenanceStatus_NilData(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandler(nil)
+	h.SetMaintenanceStatusFunc(func() json.RawMessage {
+		return nil // callback returns nil → fallback to {"enabled":false}
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/api/maintenance/status", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.JSONEq(t, `{"enabled":false}`, w.Body.String())
+}
+
+func TestHandleMaintenanceStatus_MethodNotAllowed(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandler(nil)
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/maintenance/status", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
+}
