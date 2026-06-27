@@ -13,6 +13,32 @@
   --color-success: #22c55e;
   --color-warning: #f59e0b;
   --color-error: #ef4444;
+
+  /* Semantic status badges/pills — dark-theme tints (translucent fill +
+     light text on the dark surface). Replaces the former light-theme
+     #d4edda/#155724-style values that washed out on the dark cards. */
+  --status-ok-bg: rgba(34, 197, 94, 0.15);
+  --status-ok-fg: #4ade80;
+  --status-warn-bg: rgba(245, 158, 11, 0.15);
+  --status-warn-fg: #fbbf24;
+  --status-danger-bg: rgba(239, 68, 68, 0.15);
+  --status-danger-fg: #f87171;
+  --status-off-bg: rgba(113, 113, 122, 0.12);
+  --status-off-fg: #9ca3af;
+
+  /* SQL syntax highlighting palette (Database tab slow-query view). */
+  --sql-kw: #60a5fa;
+  --sql-str: #86efac;
+  --sql-num: #c4b5fd;
+  --sql-comment: #64748b;
+  --sql-param: #67e8f9;
+
+  /* Storage breakdown segment colors. */
+  --seg-heap: #3b82f6;
+  --seg-index: #8b5cf6;
+  --seg-toast: #f97316;
+  --seg-other: #6b7280;
+
   --font-mono: 'JetBrains Mono', 'Fira Code', 'SF Mono', 'Menlo', monospace;
   --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --radius: 8px;
@@ -312,8 +338,8 @@ html, body {
   padding: 10px 14px;
   border: 1px solid rgba(245, 158, 11, 0.45);
   border-radius: var(--radius);
-  background: rgba(245, 158, 11, 0.12);
-  color: #fbbf24;
+  background: var(--status-warn-bg);
+  color: var(--status-warn-fg);
   font-size: 12px;
 }
 
@@ -456,9 +482,9 @@ html, body {
   background: var(--bg-elevated);
   color: var(--text-muted);
 }
-.badge-ok { background: #d4edda; color: #155724; }
-.badge-warn { background: #fff3cd; color: #856404; }
-.badge-danger { background: #f8d7da; color: #721c24; }
+.badge-ok { background: var(--status-ok-bg); color: var(--status-ok-fg); }
+.badge-warn { background: var(--status-warn-bg); color: var(--status-warn-fg); }
+.badge-danger { background: var(--status-danger-bg); color: var(--status-danger-fg); }
 
 /* Card subtitle / description */
 .card-subtitle {
@@ -575,11 +601,11 @@ html, body {
   line-height: 1.4;
 }
 
-.sql-kw { color: #60a5fa; }
-.sql-str { color: #86efac; }
-.sql-num { color: #c4b5fd; }
-.sql-comment { color: #64748b; }
-.sql-param { color: #67e8f9; }
+.sql-kw { color: var(--sql-kw); }
+.sql-str { color: var(--sql-str); }
+.sql-num { color: var(--sql-num); }
+.sql-comment { color: var(--sql-comment); }
+.sql-param { color: var(--sql-param); }
 
 .data-table td.heat-cell {
   border-radius: 4px;
@@ -1017,8 +1043,8 @@ html, body {
   margin-top: 8px;
   padding: 8px 12px;
   border-radius: 4px;
-  background: var(--warning-bg, #fff8e1);
-  color: var(--warning-fg, #8a6d3b);
+  background: var(--status-warn-bg);
+  color: var(--status-warn-fg);
   font-size: 12px;
 }
 
@@ -1045,8 +1071,8 @@ html, body {
   border: 1px solid transparent;
 }
 
-.pg-feat.on  { background: rgba(76, 175, 80, 0.15); color: #2e7d32; border-color: rgba(76, 175, 80, 0.4); }
-.pg-feat.off { background: rgba(158, 158, 158, 0.12); color: #757575; border-color: rgba(158, 158, 158, 0.3); }
+.pg-feat.on  { background: var(--status-ok-bg); color: var(--status-ok-fg); border-color: rgba(34, 197, 94, 0.4); }
+.pg-feat.off { background: var(--status-off-bg); color: var(--status-off-fg); border-color: rgba(113, 113, 122, 0.3); }
 
 /* Thin server info strip at top of Database tab */
 .pg-server-strip {
@@ -1073,13 +1099,13 @@ html, body {
 }
 
 .pg-strip-sep {
-  color: var(--border);
+  color: var(--border-color);
   user-select: none;
 }
 
 .pg-strip-warn {
-  color: #92400e;
-  background: rgba(251, 191, 36, 0.15);
+  color: var(--status-warn-fg);
+  background: var(--status-warn-bg);
   border: 1px solid rgba(251, 191, 36, 0.4);
   border-radius: 10px;
   padding: 1px 8px;
@@ -1211,7 +1237,7 @@ td:last-child[data-tip]::after {
 .muted-annotation {
   display: block;
   font-size: 10px;
-  color: #888;
+  color: var(--text-muted);
   margin-top: 2px;
   font-weight: normal;
 }
@@ -1318,7 +1344,7 @@ td:last-child[data-tip]::after {
   color: var(--text-secondary);
   margin-top: 2px;
 }
-.seg-heap  { background: #3b82f6; }
-.seg-index { background: #8b5cf6; }
-.seg-toast { background: #f97316; }
-.seg-other { background: #6b7280; }
+.seg-heap  { background: var(--seg-heap); }
+.seg-index { background: var(--seg-index); }
+.seg-toast { background: var(--seg-toast); }
+.seg-other { background: var(--seg-other); }
