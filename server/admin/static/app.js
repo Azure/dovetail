@@ -804,9 +804,9 @@
 
       rowsHtml += '<tr>' +
         '<td>' + w.watch_id + '</td>' +
-        '<td>' + escapeHtml(w.client_addr || '—') + '</td>' +
-        '<td class="watcher-key" title="' + escapeHtml(keyTitle) + '">' + escapeHtml(keyDisplay) + '</td>' +
-        '<td class="watcher-key">' + escapeHtml(rangeEndDisplay) + '</td>' +
+        '<td>' + escapeHTML(w.client_addr || '—') + '</td>' +
+        '<td class="watcher-key" title="' + escapeHTML(keyTitle || '') + '">' + escapeHTML(keyDisplay) + '</td>' +
+        '<td class="watcher-key">' + escapeHTML(rangeEndDisplay) + '</td>' +
         '<td>' + fmtNum(w.start_revision) + '</td>' +
         '<td>' + fmtNum(w.last_delivered_revision) + '</td>' +
         '<td class="' + lagClass + '">' + fmtNum(w.lag) + '</td>' +
@@ -891,7 +891,7 @@
     makeSortable('rpc-table', cols, methods, function (m) {
       var errorClass = m.errors > 0 ? ' class="error"' : '';
       return '<tr>' +
-        '<td class="method-name">' + escapeHtml(shortMethod(m.method)) + '</td>' +
+        '<td class="method-name">' + escapeHTML(shortMethod(m.method)) + '</td>' +
         '<td>' + fmtNum(m.count) + '</td>' +
         '<td' + errorClass + '>' + fmtNum(m.errors) + '</td>' +
         '<td>' + fmtMs(m.p50_ms) + '</td>' +
@@ -1161,7 +1161,7 @@
       var t = types[i];
       var pct = maxCount > 0 ? (t.count / maxCount * 100) : 0;
       html += '<tr>' +
-        '<td class="rbt-label">' + escapeHtml(t.resource_type) + '</td>' +
+        '<td class="rbt-label">' + escapeHTML(t.resource_type || '') + '</td>' +
         '<td class="rbt-track">' +
           '<div style="background:' + COLORS.border + ';border-radius:3px;height:6px">' +
             '<div class="resource-bar-fill" style="width:' + pct.toFixed(1) + '%"></div>' +
@@ -1650,7 +1650,7 @@
         borderColor: COLORS.border,
         textStyle: { color: COLORS.text, fontSize: 12 },
         formatter: function (info) {
-          return '<b>' + escapeHtml(info.name) + '</b><br/>' + fmtNum(info.value) + ' keys';
+          return '<b>' + escapeHTML(info.name || '') + '</b><br/>' + fmtNum(info.value) + ' keys';
         },
       },
       series: [{
@@ -2545,16 +2545,11 @@
   // HTML escaping
   // ---------------------------------------------------------------------------
 
-  // Lazily created so this module can be require()'d by the Node test harness
-  // without a DOM present. In the browser this is behavior-identical to eager
-  // creation (a single reused element); the element is just made on first call
-  // instead of at load. escapeHtml itself still needs a live document.
-  var escapeEl = null;
-  function escapeHtml(str) {
-    if (!escapeEl) escapeEl = document.createElement('div');
-    escapeEl.textContent = str;
-    return escapeEl.innerHTML;
-  }
+  // escapeHTML is the single canonical escaper (defined below in the Postgres
+  // section). It escapes &, <, >, ", and ' — the quote encoding is required by
+  // highlightSQL to detect SQL string literals. Note: unlike a DOM textContent
+  // escaper, escapeHTML stringifies nullish input (null -> "null"), so callers
+  // must guard nullish values with `|| ''`.
 
   // ---------------------------------------------------------------------------
   // Hero stats (top of Overview)
@@ -3976,7 +3971,6 @@
       fmtMs: fmtMs,
       fmtNs: fmtNs,
       fmtPct: fmtPct,
-      escapeHtml: escapeHtml,
       escapeHTML: escapeHTML,
       highlightSQL: highlightSQL,
     };

@@ -2,20 +2,21 @@
 // Licensed under the MIT License.
 
 // Characterization tests for the admin dashboard HTML-escaping and SQL syntax
-// highlighting helpers. These are the HIGHEST-VALUE tests in this harness: a
-// planned cleanup will merge the two escape functions (escapeHtml, escapeHTML)
-// into one, and highlightSQL depends on the entity-encoding of single quotes
-// (&#39;) to detect SQL string literals. These golden assertions guarantee that
-// merge cannot silently change output.
+// highlighting helpers.
 //
-// Golden values were captured from the unmodified app.js before any refactor.
+// As of the escape-fn consolidation, escapeHTML (regex-based) is the single
+// canonical escaper; the old DOM-based escapeHtml was removed. escapeHTML is a
+// pure function, so this harness needs no DOM shim.
 //
-// `escapeHtml` is DOM-based (document.createElement('div') + textContent ->
-// innerHTML). Node has no DOM, so we install a minimal `global.document` shim
-// that reproduces the browser's text-node serialization: it entity-encodes
-// &, <, and > but NOT quotes. This must be set before app.js is required's
-// escapeHtml is first called; app.js creates the element lazily, so setting it
-// here at module top is sufficient.
+// These goldens guard two things the consolidation depends on:
+//   1. escapeHTML escapes &, <, >, ", and ' — the quote encoding (&#39;) is
+//      what highlightSQL keys off to detect SQL string literals.
+//   2. escapeHTML's nullish handling: String(null) -> "null", not "". This is a
+//      SHARP EDGE — unlike the removed DOM escapeHtml (which yielded ""), call
+//      sites must guard nullish inputs with `|| ''`. Documenting it here so the
+//      requirement is explicit and regression-tested.
+//
+// Golden values captured from the unmodified app.js before the consolidation.
 
 'use strict';
 
@@ -23,48 +24,14 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 
-// Minimal DOM shim: mimic an element whose innerHTML getter returns the
-// HTML-serialized form of its textContent. Browsers escape &, <, > in text
-// content but leave " and ' untouched — which is exactly why escapeHtml and
-// escapeHTML differ on quotes.
-global.document = {
-  createElement() {
-    let text = '';
-    return {
-      set textContent(v) { text = v == null ? '' : String(v); },
-      get innerHTML() {
-        return text
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;');
-      },
-    };
-  },
-};
-
 const app = require(path.join(__dirname, '..', 'static', 'app.js'));
 
-// --- escapeHtml (DOM-based): does NOT escape quotes ------------------------
-test('escapeHtml matches baseline (escapes &<> only, not quotes)', () => {
-  const table = [
-    ['<', '&lt;'],
-    ['>', '&gt;'],
-    ['&', '&amp;'],
-    ['"', '"'],
-    ["'", "'"],
-    ['<a href="x">', '&lt;a href="x"&gt;'],
-    ["O'Brien & co <b>", "O'Brien &amp; co &lt;b&gt;"],
-    ['plain', 'plain'],
-  ];
-  for (const [input, expected] of table) {
-    assert.equal(app.escapeHtml(input), expected,
-      `escapeHtml(${JSON.stringify(input)})`);
-  }
+test('escapeHtml (DOM-based) is removed; escapeHTML is the sole escaper', () => {
+  assert.equal(app.escapeHtml, undefined, 'escapeHtml should no longer be exported');
+  assert.equal(typeof app.escapeHTML, 'function', 'escapeHTML should be exported');
 });
 
-// --- escapeHTML (regex-based): DOES escape quotes (&quot; / &#39;) ---------
-// This is the canonical impl the cleanup will keep, because highlightSQL needs
-// &#39; for string-literal detection.
+// escapeHTML: escapes &<>"' including quotes (the canonical impl highlightSQL needs).
 test('escapeHTML matches baseline (escapes &<>"\' including quotes)', () => {
   const table = [
     ['<', '&lt;'],
@@ -75,11 +42,28 @@ test('escapeHTML matches baseline (escapes &<>"\' including quotes)', () => {
     ['<a href="x">', '&lt;a href=&quot;x&quot;&gt;'],
     ["O'Brien & co <b>", 'O&#39;Brien &amp; co &lt;b&gt;'],
     ['plain', 'plain'],
+    // Representative inputs that used to flow through the DOM escapeHtml at the
+    // migrated call sites (addresses, keys, method names, resource types). They
+    // contain no quotes, so output is byte-identical to the old escaper.
+    ['10.0.0.1:54321', '10.0.0.1:54321'],
+    ['/registry/pods/default/nginx', '/registry/pods/default/nginx'],
+    ['Range', 'Range'],
   ];
   for (const [input, expected] of table) {
     assert.equal(app.escapeHTML(input), expected,
       `escapeHTML(${JSON.stringify(input)})`);
   }
+});
+
+// Nullish sharp edge: escapeHTML stringifies null/undefined. Call sites that
+// previously relied on the DOM escaper's null->'' behavior must add `|| ''`.
+test('escapeHTML stringifies nullish input (call sites must guard with || "")', () => {
+  assert.equal(app.escapeHTML(null), 'null');
+  assert.equal(app.escapeHTML(undefined), 'undefined');
+  assert.equal(app.escapeHTML(''), '');
+  // The guard pattern used at the migrated call sites:
+  assert.equal(app.escapeHTML(undefined || ''), '');
+  assert.equal(app.escapeHTML(null || ''), '');
 });
 
 // --- highlightSQL: spans keyed off escaped input ---------------------------
@@ -115,7 +99,7 @@ test('highlightSQL matches baseline on an UPDATE with numbers/block comment', ()
 });
 
 // Guard the property that makes the escape-merge safe: highlightSQL must detect
-// string literals via the &#39; produced by escapeHTML. If a future merge makes
+// string literals via the &#39; produced by escapeHTML. If a future change makes
 // escapeHTML stop emitting &#39;, this assertion fails loudly.
 test('highlightSQL wraps single-quoted literals in sql-str (the merge guard)', () => {
   const out = app.highlightSQL(app.escapeHTML("WHERE k = 'v'"));
