@@ -57,6 +57,47 @@
     },
   };
 
+  // Shared ECharts option-fragment builders. These replace boilerplate that was
+  // duplicated verbatim across the time-series render*Chart functions.
+  //
+  // IMPORTANT: each returns a FRESH object every call. ECharts may mutate the
+  // option object handed to setOption, and the original code built a new literal
+  // per render — sharing a single constant across charts would let one chart's
+  // internal mutation leak into another. Do not hoist these into constants.
+
+  // legendCompact is the small top-right legend used by the multi-series
+  // time-series charts (cpu/mem/net/disk/watch/read-pipeline).
+  function legendCompact() {
+    return {
+      show: true, top: 0, right: 0,
+      textStyle: { color: COLORS.textSecondary, fontSize: 11 },
+      itemWidth: 12, itemHeight: 8,
+    };
+  }
+
+  // tsTooltip is the axis-trigger tooltip shell shared by the time-series
+  // charts. The per-chart formatter is supplied by the caller.
+  function tsTooltip(formatter) {
+    return {
+      trigger: 'axis',
+      backgroundColor: COLORS.surface,
+      borderColor: COLORS.border,
+      textStyle: { color: COLORS.text, fontSize: 12 },
+      formatter: formatter,
+    };
+  }
+
+  // categoryTimeAxis is the category x-axis (time labels) shared by the
+  // time-series charts. `times` is the array of formatted time strings.
+  function categoryTimeAxis(times) {
+    return {
+      type: 'category', data: times, boundaryGap: false,
+      axisLine: { lineStyle: { color: COLORS.border } },
+      axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
+      axisTick: { show: false },
+    };
+  }
+
   // ---------------------------------------------------------------------------
   // Chart instances (lazy-initialized)
   // ---------------------------------------------------------------------------
@@ -648,7 +689,7 @@
           return html;
         },
       },
-      legend: { show: true, top: 0, right: 0, textStyle: { color: COLORS.textSecondary, fontSize: 11 }, itemWidth: 12, itemHeight: 8 },
+      legend: legendCompact(),
       xAxis: { type: 'category', data: times, boundaryGap: false, axisLine: { lineStyle: { color: COLORS.border } }, axisLabel: { color: COLORS.textMuted, fontSize: 10 }, axisTick: { show: false } },
       yAxis: { type: 'value', min: 0, splitLine: { lineStyle: { color: COLORS.border, opacity: 0.3 } }, axisLabel: { color: COLORS.textMuted, fontSize: 10, formatter: function (v) { return fmtBytes(v); } } },
       series: [
@@ -1695,33 +1736,18 @@
       backgroundColor: CHART_DEFAULTS.backgroundColor,
       textStyle: CHART_DEFAULTS.textStyle,
       grid: CHART_DEFAULTS.grid,
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: COLORS.surface,
-        borderColor: COLORS.border,
-        textStyle: { color: COLORS.text, fontSize: 12 },
-        formatter: function (params) {
-          var html = '<b>' + params[0].axisValue + '</b>';
-          for (var i = 0; i < params.length; i++) {
-            var v = params[i].seriesName === 'Active Watchers'
-              ? fmtNum(params[i].value)
-              : params[i].value.toFixed(1) + '/s';
-            html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + v;
-          }
-          return html;
-        },
-      },
-      legend: {
-        show: true, top: 0, right: 0,
-        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
-        itemWidth: 12, itemHeight: 8,
-      },
-      xAxis: {
-        type: 'category', data: times, boundaryGap: false,
-        axisLine: { lineStyle: { color: COLORS.border } },
-        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
-        axisTick: { show: false },
-      },
+      tooltip: tsTooltip(function (params) {
+        var html = '<b>' + params[0].axisValue + '</b>';
+        for (var i = 0; i < params.length; i++) {
+          var v = params[i].seriesName === 'Active Watchers'
+            ? fmtNum(params[i].value)
+            : params[i].value.toFixed(1) + '/s';
+          html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + v;
+        }
+        return html;
+      }),
+      legend: legendCompact(),
+      xAxis: categoryTimeAxis(times),
       yAxis: [
         {
           type: 'value', name: 'events/s',
@@ -1772,30 +1798,15 @@
       backgroundColor: CHART_DEFAULTS.backgroundColor,
       textStyle: CHART_DEFAULTS.textStyle,
       grid: CHART_DEFAULTS.grid,
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: COLORS.surface,
-        borderColor: COLORS.border,
-        textStyle: { color: COLORS.text, fontSize: 12 },
-        formatter: function (params) {
-          var html = '<b>' + params[0].axisValue + '</b>';
-          for (var i = 0; i < params.length; i++) {
-            html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + params[i].value.toFixed(1) + '/s';
-          }
-          return html;
-        },
-      },
-      legend: {
-        show: true, top: 0, right: 0,
-        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
-        itemWidth: 12, itemHeight: 8,
-      },
-      xAxis: {
-        type: 'category', data: times, boundaryGap: false,
-        axisLine: { lineStyle: { color: COLORS.border } },
-        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
-        axisTick: { show: false },
-      },
+      tooltip: tsTooltip(function (params) {
+        var html = '<b>' + params[0].axisValue + '</b>';
+        for (var i = 0; i < params.length; i++) {
+          html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + params[i].value.toFixed(1) + '/s';
+        }
+        return html;
+      }),
+      legend: legendCompact(),
+      xAxis: categoryTimeAxis(times),
       yAxis: {
         type: 'value', name: 'batches/s',
         nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
@@ -1843,27 +1854,12 @@
       backgroundColor: CHART_DEFAULTS.backgroundColor,
       textStyle: CHART_DEFAULTS.textStyle,
       grid: { top: 28, right: 12, bottom: 24, left: 8, containLabel: true },
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: COLORS.surface,
-        borderColor: COLORS.border,
-        textStyle: { color: COLORS.text, fontSize: 12 },
-        formatter: function (params) {
-          return '<b>' + params[0].axisValue + '</b><br/>' +
-            params[0].marker + ' CPU: ' + params[0].value.toFixed(2) + ' / ' + processNumCPU + ' cores';
-        },
-      },
-      legend: {
-        show: true, top: 0, right: 0,
-        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
-        itemWidth: 12, itemHeight: 8,
-      },
-      xAxis: {
-        type: 'category', data: times, boundaryGap: false,
-        axisLine: { lineStyle: { color: COLORS.border } },
-        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
-        axisTick: { show: false },
-      },
+      tooltip: tsTooltip(function (params) {
+        return '<b>' + params[0].axisValue + '</b><br/>' +
+          params[0].marker + ' CPU: ' + params[0].value.toFixed(2) + ' / ' + processNumCPU + ' cores';
+      }),
+      legend: legendCompact(),
+      xAxis: categoryTimeAxis(times),
       yAxis: {
         type: 'value', name: 'Cores', min: 0, max: processNumCPU,
         nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
@@ -1912,29 +1908,19 @@
       backgroundColor: CHART_DEFAULTS.backgroundColor,
       textStyle: CHART_DEFAULTS.textStyle,
       grid: { top: 28, right: 12, bottom: 24, left: 8, containLabel: true },
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: COLORS.surface,
-        borderColor: COLORS.border,
-        textStyle: { color: COLORS.text, fontSize: 12 },
-        formatter: function (params) {
-          var d = new Date(params[0].value[0]);
-          var html = '<b>' + fmtTime(d) + '</b>';
-          for (var i = 0; i < params.length; i++) {
-            if (params[i].seriesName === 'GC') {
-              html += '<br/>' + params[i].marker + ' GC';
-            } else {
-              html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value[1]);
-            }
+      tooltip: tsTooltip(function (params) {
+        var d = new Date(params[0].value[0]);
+        var html = '<b>' + fmtTime(d) + '</b>';
+        for (var i = 0; i < params.length; i++) {
+          if (params[i].seriesName === 'GC') {
+            html += '<br/>' + params[i].marker + ' GC';
+          } else {
+            html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value[1]);
           }
-          return html;
-        },
-      },
-      legend: {
-        show: true, top: 0, right: 0,
-        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
-        itemWidth: 12, itemHeight: 8,
-      },
+        }
+        return html;
+      }),
+      legend: legendCompact(),
       xAxis: {
         type: 'time',
         axisLine: { lineStyle: { color: COLORS.border } },
@@ -2002,30 +1988,15 @@
       backgroundColor: CHART_DEFAULTS.backgroundColor,
       textStyle: CHART_DEFAULTS.textStyle,
       grid: { top: 28, right: 12, bottom: 24, left: 8, containLabel: true },
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: COLORS.surface,
-        borderColor: COLORS.border,
-        textStyle: { color: COLORS.text, fontSize: 12 },
-        formatter: function (params) {
-          var html = '<b>' + params[0].axisValue + '</b>';
-          for (var i = 0; i < params.length; i++) {
-            html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value) + '/s';
-          }
-          return html;
-        },
-      },
-      legend: {
-        show: true, top: 0, right: 0,
-        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
-        itemWidth: 12, itemHeight: 8,
-      },
-      xAxis: {
-        type: 'category', data: times, boundaryGap: false,
-        axisLine: { lineStyle: { color: COLORS.border } },
-        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
-        axisTick: { show: false },
-      },
+      tooltip: tsTooltip(function (params) {
+        var html = '<b>' + params[0].axisValue + '</b>';
+        for (var i = 0; i < params.length; i++) {
+          html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value) + '/s';
+        }
+        return html;
+      }),
+      legend: legendCompact(),
+      xAxis: categoryTimeAxis(times),
       yAxis: {
         type: 'value', name: 'bytes/s',
         nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
@@ -2070,30 +2041,15 @@
       backgroundColor: CHART_DEFAULTS.backgroundColor,
       textStyle: CHART_DEFAULTS.textStyle,
       grid: { top: 28, right: 12, bottom: 24, left: 8, containLabel: true },
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: COLORS.surface,
-        borderColor: COLORS.border,
-        textStyle: { color: COLORS.text, fontSize: 12 },
-        formatter: function (params) {
-          var html = '<b>' + params[0].axisValue + '</b>';
-          for (var i = 0; i < params.length; i++) {
-            html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value) + '/s';
-          }
-          return html;
-        },
-      },
-      legend: {
-        show: true, top: 0, right: 0,
-        textStyle: { color: COLORS.textSecondary, fontSize: 11 },
-        itemWidth: 12, itemHeight: 8,
-      },
-      xAxis: {
-        type: 'category', data: times, boundaryGap: false,
-        axisLine: { lineStyle: { color: COLORS.border } },
-        axisLabel: { color: COLORS.textMuted, fontSize: 10, interval: 'auto' },
-        axisTick: { show: false },
-      },
+      tooltip: tsTooltip(function (params) {
+        var html = '<b>' + params[0].axisValue + '</b>';
+        for (var i = 0; i < params.length; i++) {
+          html += '<br/>' + params[i].marker + ' ' + params[i].seriesName + ': ' + fmtBytes(params[i].value) + '/s';
+        }
+        return html;
+      }),
+      legend: legendCompact(),
+      xAxis: categoryTimeAxis(times),
       yAxis: {
         type: 'value', name: 'bytes/s',
         nameTextStyle: { color: COLORS.textMuted, fontSize: 10 },
@@ -3973,6 +3929,9 @@
       fmtPct: fmtPct,
       escapeHTML: escapeHTML,
       highlightSQL: highlightSQL,
+      legendCompact: legendCompact,
+      tsTooltip: tsTooltip,
+      categoryTimeAxis: categoryTimeAxis,
     };
     return;
   }
