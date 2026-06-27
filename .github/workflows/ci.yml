@@ -168,3 +168,6 @@ jobs:
       # preinstalled on ubuntu-latest runners.
       - name: Run admin UI JS tests
         run: make test-js
+
+      - name: Lint admin UI JS
+        run: make lint-js

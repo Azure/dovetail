@@ -19,7 +19,7 @@ GO_BUILD := CGO_ENABLED=$(CGO_ENABLED) go build
 # Platforms for cross-compilation
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-race test-int test-etcd test-multi test-js test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s e2e-kubeadm-yugabyte e2e-kubeadm-cockroach e2e-kubeadm-citus e2e-k3s-yugabyte e2e-k3s-cockroach e2e-k3s-citus docs-site
+.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-race test-int test-etcd test-multi test-js lint-js test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s e2e-kubeadm-yugabyte e2e-kubeadm-cockroach e2e-kubeadm-citus e2e-k3s-yugabyte e2e-k3s-cockroach e2e-k3s-citus docs-site
 
 # Default target
 all: build
@@ -104,6 +104,11 @@ test-multi:
 # Override the image with ADMIN_NODE_IMG=...
 test-js:
 	@./scripts/test-admin-js.sh
+
+# Lint the admin-UI JavaScript (ESLint, no-var/prefer-const/no-loop-func) in an
+# ephemeral Node container. Same Docker-only requirement as test-js.
+lint-js:
+	@./scripts/lint-admin-js.sh
 
 # Run all tests (unit + integration without etcd)
 test-all: test test-int
