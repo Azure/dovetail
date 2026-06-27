@@ -1,0 +1,9 @@
+{
+  "name": "dovetail-admin-ui",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Tests for the Dovetail admin dashboard (optional component). Runs in an ephemeral node:22-alpine container via `make test-js` — no host Node/npm and no dependencies required.",
+  "scripts": {
+    "test": "node --test"
+  }
+}

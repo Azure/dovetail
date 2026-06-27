@@ -49,3 +49,6 @@ dist
 docs-site/node_modules/
 docs-site/build/
 docs-site/.docusaurus/
+
+# Admin-UI JS tooling (tests run in Docker; deps only appear if run on host)
+server/admin/node_modules/

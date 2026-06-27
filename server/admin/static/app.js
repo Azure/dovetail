@@ -2545,8 +2545,13 @@
   // HTML escaping
   // ---------------------------------------------------------------------------
 
-  var escapeEl = document.createElement('div');
+  // Lazily created so this module can be require()'d by the Node test harness
+  // without a DOM present. In the browser this is behavior-identical to eager
+  // creation (a single reused element); the element is just made on first call
+  // instead of at load. escapeHtml itself still needs a live document.
+  var escapeEl = null;
   function escapeHtml(str) {
+    if (!escapeEl) escapeEl = document.createElement('div');
     escapeEl.textContent = str;
     return escapeEl.innerHTML;
   }
@@ -3427,10 +3432,15 @@
   // ---------------------------------------------------------------------------
 
   var resizeTimer = null;
-  window.addEventListener('resize', function () {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(resizeAllCharts, 150);
-  });
+  // Guarded so the module can be require()'d under Node (no `window`) by the
+  // test harness. In the browser `window` is always defined, so this registers
+  // exactly as before.
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', function () {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(resizeAllCharts, 150);
+    });
+  }
 
   // ---------------------------------------------------------------------------
   // Tab navigation
@@ -3953,6 +3963,25 @@
   }
 
   // ---------------------------------------------------------------------------
+
+  // Test seam: when loaded under Node's CommonJS loader (the JS test harness),
+  // export the pure helpers and skip browser bootstrap. `module` is undefined
+  // in a <script> context, so this whole block is dead code in the browser and
+  // the dashboard boots exactly as before.
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      fmtNum: fmtNum,
+      fmtCompact: fmtCompact,
+      fmtBytes: fmtBytes,
+      fmtMs: fmtMs,
+      fmtNs: fmtNs,
+      fmtPct: fmtPct,
+      escapeHtml: escapeHtml,
+      escapeHTML: escapeHTML,
+      highlightSQL: highlightSQL,
+    };
+    return;
+  }
 
   // Initialise tabs before first fetch so the correct panel is visible
   initTabs();

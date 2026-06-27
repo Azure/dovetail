@@ -152,3 +152,19 @@ jobs:
 
       - name: Run multi-instance integration tests
         run: DOVETAIL_INSTANCES=2 go test -v -count=1 ./test
+
+  test-admin-js:
+    name: Admin UI JS Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      # No setup-node: tests run in a pinned node:22-alpine container via
+      # `make test-js`, keeping local and CI execution identical. Docker is
+      # preinstalled on ubuntu-latest runners.
+      - name: Run admin UI JS tests
+        run: make test-js
