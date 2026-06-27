@@ -880,7 +880,7 @@
       const avgBatch = w.avg_batch_size != null ? w.avg_batch_size.toFixed(1) : '—';
 
       rowsHtml += '<tr>' +
-        '<td>' + w.watch_id + '</td>' +
+        '<td>' + escapeHTML(w.watch_id) + '</td>' +
         '<td>' + escapeHTML(w.client_addr || '—') + '</td>' +
         '<td class="watcher-key" title="' + escapeHTML(keyTitle || '') + '">' + escapeHTML(keyDisplay) + '</td>' +
         '<td class="watcher-key">' + escapeHTML(rangeEndDisplay) + '</td>' +

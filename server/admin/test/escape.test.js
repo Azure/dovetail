@@ -66,6 +66,16 @@ test('escapeHTML stringifies nullish input (call sites must guard with || "")', 
   assert.equal(app.escapeHTML(null || ''), '');
 });
 
+// Numeric input is stringified with no entity changes. The watcher table's
+// watch_id flows through escapeHTML defensively; since it is numeric in
+// practice, escaping must be visually identical to raw interpolation.
+test('escapeHTML stringifies numbers without altering them', () => {
+  assert.equal(app.escapeHTML(0), '0');
+  assert.equal(app.escapeHTML(123), '123');
+  assert.equal(app.escapeHTML(1782569787799556436), '1782569787799556400'); // JS number precision, but no entities
+  assert.equal(app.escapeHTML(42.5), '42.5');
+});
+
 // --- highlightSQL: spans keyed off escaped input ---------------------------
 // Input to highlightSQL is already escapeHTML'd in production (see app.js
 // callers), so single quotes arrive as &#39; — the marker the string-literal
