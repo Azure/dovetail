@@ -1489,26 +1489,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 	}
 
 	// Compute minimum cursor across all live watchers.
-	var minRev, minSeq int64
-	minRev = math.MaxInt64
-	for _, w := range watchers {
-		if w.ctx.Err() != nil {
-			continue // skip cancelled watchers
-		}
-		lastRev, lastSeq := w.LastDeliveredCursor()
-
-		// Defense-in-depth: clamp to startRev
-		if lastRev < w.startRev-1 {
-			lastRev = w.startRev - 1
-			lastSeq = 0
-		}
-
-		if lastRev < minRev || (lastRev == minRev && lastSeq < minSeq) {
-			minRev = lastRev
-			minSeq = lastSeq
-		}
-	}
-
+	minRev, minSeq := minWatcherCursor(watchers)
 	if minRev == math.MaxInt64 {
 		return patternPollResult{}, nil // all watchers cancelled
 	}
@@ -1530,22 +1511,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 			}
 		}
 		// Recompute minRev from remaining watchers
-		minRev = math.MaxInt64
-		minSeq = 0
-		for _, w := range watchers {
-			if w.ctx.Err() != nil {
-				continue
-			}
-			lastRev, lastSeq := w.LastDeliveredCursor()
-			if lastRev < w.startRev-1 {
-				lastRev = w.startRev - 1
-				lastSeq = 0
-			}
-			if lastRev < minRev || (lastRev == minRev && lastSeq < minSeq) {
-				minRev = lastRev
-				minSeq = lastSeq
-			}
-		}
+		minRev, minSeq = minWatcherCursor(watchers)
 		if minRev == math.MaxInt64 {
 			return patternPollResult{}, nil
 		}
@@ -2636,6 +2602,32 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// minWatcherCursor computes the minimum (revision, sequence) cursor across all
+// live (non-cancelled) watchers. If no live watchers remain, it returns
+// (math.MaxInt64, 0). Each watcher's cursor is clamped to startRev-1 as a
+// defense-in-depth measure.
+func minWatcherCursor(watchers []*WatcherInfo) (minRev, minSeq int64) {
+	minRev = math.MaxInt64
+	for _, w := range watchers {
+		if w.ctx.Err() != nil {
+			continue
+		}
+		lastRev, lastSeq := w.LastDeliveredCursor()
+
+		// Defense-in-depth: clamp to startRev
+		if lastRev < w.startRev-1 {
+			lastRev = w.startRev - 1
+			lastSeq = 0
+		}
+
+		if lastRev < minRev || (lastRev == minRev && lastSeq < minSeq) {
+			minRev = lastRev
+			minSeq = lastSeq
+		}
+	}
+	return minRev, minSeq
 }
 
 // Note: encodeRangePattern is defined in watch_registry.go
