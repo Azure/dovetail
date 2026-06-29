@@ -60,10 +60,9 @@ test('escapeHTML matches baseline (escapes &<>"\' including quotes)', () => {
 test('escapeHTML stringifies nullish input (call sites must guard with || "")', () => {
   assert.equal(app.escapeHTML(null), 'null');
   assert.equal(app.escapeHTML(undefined), 'undefined');
+  // Call sites guard nullish values with `value || ''`, so the empty string is
+  // what actually reaches escapeHTML once guarded — it must pass through as ''.
   assert.equal(app.escapeHTML(''), '');
-  // The guard pattern used at the migrated call sites:
-  assert.equal(app.escapeHTML(undefined || ''), '');
-  assert.equal(app.escapeHTML(null || ''), '');
 });
 
 // Numeric input is stringified with no entity changes. The watcher table's
