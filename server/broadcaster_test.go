@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -5470,5 +5471,92 @@ func BenchmarkRegisterWithFilter_ReaderLatency(b *testing.B) {
 	b.StopTimer()
 	close(done)
 	bgWg.Wait()
-	broadcaster.Close()
+}
+
+func TestMinWatcherCursor(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		setup   func() []*WatcherInfo
+		wantRev int64
+		wantSeq int64
+	}{
+		{
+			name: "empty slice returns MaxInt64",
+			setup: func() []*WatcherInfo {
+				return nil
+			},
+			wantRev: math.MaxInt64,
+			wantSeq: 0,
+		},
+		{
+			name: "all cancelled returns MaxInt64",
+			setup: func() []*WatcherInfo {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				w := &WatcherInfo{ctx: ctx, startRev: 1}
+				w.SetLastDeliveredCursor(10, 0)
+				return []*WatcherInfo{w}
+			},
+			wantRev: math.MaxInt64,
+			wantSeq: 0,
+		},
+		{
+			name: "single watcher returns its cursor",
+			setup: func() []*WatcherInfo {
+				w := &WatcherInfo{ctx: context.Background(), startRev: 1}
+				w.SetLastDeliveredCursor(5, 3)
+				return []*WatcherInfo{w}
+			},
+			wantRev: 5,
+			wantSeq: 3,
+		},
+		{
+			name: "multiple watchers returns minimum",
+			setup: func() []*WatcherInfo {
+				w1 := &WatcherInfo{ctx: context.Background(), startRev: 1}
+				w1.SetLastDeliveredCursor(10, 2)
+				w2 := &WatcherInfo{ctx: context.Background(), startRev: 1}
+				w2.SetLastDeliveredCursor(5, 1)
+				w3 := &WatcherInfo{ctx: context.Background(), startRev: 1}
+				w3.SetLastDeliveredCursor(5, 4)
+				return []*WatcherInfo{w1, w2, w3}
+			},
+			wantRev: 5,
+			wantSeq: 1,
+		},
+		{
+			name: "same rev picks minimum seq",
+			setup: func() []*WatcherInfo {
+				w1 := &WatcherInfo{ctx: context.Background(), startRev: 1}
+				w1.SetLastDeliveredCursor(7, 5)
+				w2 := &WatcherInfo{ctx: context.Background(), startRev: 1}
+				w2.SetLastDeliveredCursor(7, 2)
+				return []*WatcherInfo{w1, w2}
+			},
+			wantRev: 7,
+			wantSeq: 2,
+		},
+		{
+			name: "clamps to startRev minus 1",
+			setup: func() []*WatcherInfo {
+				w := &WatcherInfo{ctx: context.Background(), startRev: 10}
+				w.SetLastDeliveredCursor(3, 5) // below startRev-1
+				return []*WatcherInfo{w}
+			},
+			wantRev: 9, // startRev - 1
+			wantSeq: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			watchers := tt.setup()
+			gotRev, gotSeq := minWatcherCursor(watchers)
+			assert.Equal(t, tt.wantRev, gotRev, "revision mismatch")
+			assert.Equal(t, tt.wantSeq, gotSeq, "sequence mismatch")
+		})
+	}
 }
