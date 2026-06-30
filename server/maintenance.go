@@ -12,8 +12,7 @@ import (
 	"github.com/Azure/dovetail/pkg/logger"
 	"github.com/Azure/dovetail/pkg/snapshot"
 
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/version"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -22,6 +21,8 @@ import (
 const snapshotChunkSize = 64 * 1024 // 64KB
 
 type maintenanceHandler struct {
+	etcdserverpb.UnimplementedMaintenanceServer
+
 	clusterInfo    clusterInfo
 	store          Storer
 	snapshotChSize int   // Snapshot streaming chunk size (0 = use package default)
@@ -56,7 +57,7 @@ func (s *maintenanceHandler) Status(ctx context.Context, _ *etcdserverpb.StatusR
 
 	return &etcdserverpb.StatusResponse{
 		Header:           newResponseHeaderRevision(s.clusterInfo, revision),
-		Version:          version.Version,
+		Version:          "3.6.12",
 		DbSize:           dbSize,
 		Leader:           s.clusterInfo.memberId,
 		RaftIndex:        uint64(revision),

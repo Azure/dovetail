@@ -18,9 +18,9 @@ import (
 
 	"github.com/Azure/dovetail/backend"
 
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/mvccpb"
-	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"github.com/Azure/dovetail/pkg/etcderrors"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -727,7 +727,7 @@ func (m *mockWatchStream) SendMsg(msg interface{}) error {
 		resp = v
 	case *preEncodedMessage:
 		resp = &etcdserverpb.WatchResponse{}
-		if err := resp.Unmarshal(v.data); err != nil {
+		if err := resp.UnmarshalVT(v.data); err != nil {
 			return err
 		}
 	default:
@@ -793,7 +793,7 @@ func TestStreamBatchesPendingEvents(t *testing.T) {
 	// Fill channel with events before stream() starts — simulating burst load
 	for i := 0; i < numEvents; i++ {
 		key := fmt.Sprintf("/test/key-%03d", i)
-		watcherInfo.ch <- watchEvent{event: mvccpb.Event{
+		watcherInfo.ch <- watchEvent{event: &mvccpb.Event{
 			Type: mvccpb.PUT,
 			Kv: &mvccpb.KeyValue{
 				Key:            []byte(key),
@@ -934,7 +934,7 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 	// Send events one at a time with delays to ensure no batching opportunity
 	for i := 0; i < numEvents; i++ {
 		key := fmt.Sprintf("/test/key-%03d", i)
-		watcherInfo.ch <- watchEvent{event: mvccpb.Event{
+		watcherInfo.ch <- watchEvent{event: &mvccpb.Event{
 			Type: mvccpb.PUT,
 			Kv: &mvccpb.KeyValue{
 				Key:            []byte(key),
@@ -1258,7 +1258,7 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 	}{
 		{
 			name:                "compaction cancel includes CompactRevision",
-			cancelErr:           rpctypes.ErrGRPCCompacted,
+			cancelErr:           etcderrors.ErrGRPCCompacted,
 			compactedRev:        500,
 			wantCanceled:        true,
 			wantCompactRevision: 500,
@@ -1266,7 +1266,7 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 		},
 		{
 			name:                "wrapped compaction error includes CompactRevision",
-			cancelErr:           fmt.Errorf("poll detected gap: %w", rpctypes.ErrGRPCCompacted),
+			cancelErr:           fmt.Errorf("poll detected gap: %w", etcderrors.ErrGRPCCompacted),
 			compactedRev:        300,
 			wantCanceled:        true,
 			wantCompactRevision: 300,

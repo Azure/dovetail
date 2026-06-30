@@ -8,11 +8,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Azure/dovetail/proto/etcd/leasepb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/bbolt"
-	"go.etcd.io/etcd/api/v3/mvccpb"
-	"go.etcd.io/etcd/server/v3/lease/leasepb"
 )
 
 func TestWriterCreateAndClose(t *testing.T) {

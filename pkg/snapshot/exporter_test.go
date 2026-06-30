@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.etcd.io/etcd/api/v3/mvccpb"
 
 	"github.com/Azure/dovetail/backend"
 )

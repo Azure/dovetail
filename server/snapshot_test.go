@@ -14,7 +14,7 @@ import (
 
 	"github.com/Azure/dovetail/backend"
 
-	"go.etcd.io/etcd/api/v3/mvccpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 // testEvents returns a set of backend.Event fixtures covering various shapes

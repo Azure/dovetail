@@ -4,8 +4,8 @@
 package server
 
 import (
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/mvccpb"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 // Wire-format helpers for pre-marshalling watch events once and sharing the
@@ -43,7 +43,7 @@ func appendUvarint(dst []byte, v uint64) []byte {
 // per-watcher shape (PrevKv stripped / DELETE-zeroed) before framing, because
 // the resulting bytes are shared across all watchers with that shape.
 func appendEventFrame(dst []byte, ev *mvccpb.Event) ([]byte, error) {
-	payload, err := ev.Marshal()
+	payload, err := ev.MarshalVT()
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +62,7 @@ func appendEventFrame(dst []byte, ev *mvccpb.Event) ([]byte, error) {
 // is byte-identical to building an etcdserverpb.WatchResponse{Header, WatchId,
 // Events} and calling Marshal.
 func assembleWatchResponseBytes(hdr *etcdserverpb.ResponseHeader, watchID int64, eventsBytes []byte) ([]byte, error) {
-	hdrBytes, err := hdr.Marshal()
+	hdrBytes, err := hdr.MarshalVT()
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +97,7 @@ func appendWatchResponseEnvelope(dst, hdrBytes []byte, watchID int64) []byte {
 // (which takes a pre-concatenated Events section). The result is byte-identical
 // because the envelope is identical and the frames are appended in order.
 func assembleWatchResponseBytesFromFrames(hdr *etcdserverpb.ResponseHeader, watchID int64, frames [][]byte) ([]byte, error) {
-	hdrBytes, err := hdr.Marshal()
+	hdrBytes, err := hdr.MarshalVT()
 	if err != nil {
 		return nil, err
 	}

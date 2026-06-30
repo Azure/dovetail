@@ -6,7 +6,7 @@ package server
 import (
 	"testing"
 
-	"go.etcd.io/etcd/api/v3/mvccpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 // FuzzPackedRevisionEntryUnpack feeds arbitrary bytes into Unpack and UnpackPooled

@@ -5,7 +5,7 @@
 // versions:
 // 	protoc-gen-go v1.36.11
 // 	protoc        v3.21.12
-// source: proto/restore.proto
+// source: restore.proto
 
 package proto
 
@@ -37,7 +37,7 @@ type RestoreRequest struct {
 
 func (x *RestoreRequest) Reset() {
 	*x = RestoreRequest{}
-	mi := &file_proto_restore_proto_msgTypes[0]
+	mi := &file_restore_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -49,7 +49,7 @@ func (x *RestoreRequest) String() string {
 func (*RestoreRequest) ProtoMessage() {}
 
 func (x *RestoreRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_restore_proto_msgTypes[0]
+	mi := &file_restore_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -62,7 +62,7 @@ func (x *RestoreRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreRequest.ProtoReflect.Descriptor instead.
 func (*RestoreRequest) Descriptor() ([]byte, []int) {
-	return file_proto_restore_proto_rawDescGZIP(), []int{0}
+	return file_restore_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *RestoreRequest) GetPayload() isRestoreRequest_Payload {
@@ -116,7 +116,7 @@ type RestoreMetadata struct {
 
 func (x *RestoreMetadata) Reset() {
 	*x = RestoreMetadata{}
-	mi := &file_proto_restore_proto_msgTypes[1]
+	mi := &file_restore_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -128,7 +128,7 @@ func (x *RestoreMetadata) String() string {
 func (*RestoreMetadata) ProtoMessage() {}
 
 func (x *RestoreMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_restore_proto_msgTypes[1]
+	mi := &file_restore_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -141,7 +141,7 @@ func (x *RestoreMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreMetadata.ProtoReflect.Descriptor instead.
 func (*RestoreMetadata) Descriptor() ([]byte, []int) {
-	return file_proto_restore_proto_rawDescGZIP(), []int{1}
+	return file_restore_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *RestoreMetadata) GetForce() bool {
@@ -164,7 +164,7 @@ type RestoreResponse struct {
 
 func (x *RestoreResponse) Reset() {
 	*x = RestoreResponse{}
-	mi := &file_proto_restore_proto_msgTypes[2]
+	mi := &file_restore_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -176,7 +176,7 @@ func (x *RestoreResponse) String() string {
 func (*RestoreResponse) ProtoMessage() {}
 
 func (x *RestoreResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_restore_proto_msgTypes[2]
+	mi := &file_restore_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -189,7 +189,7 @@ func (x *RestoreResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreResponse.ProtoReflect.Descriptor instead.
 func (*RestoreResponse) Descriptor() ([]byte, []int) {
-	return file_proto_restore_proto_rawDescGZIP(), []int{2}
+	return file_restore_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *RestoreResponse) GetKeyCount() int64 {
@@ -227,11 +227,11 @@ func (x *RestoreResponse) GetMessage() string {
 	return ""
 }
 
-var File_proto_restore_proto protoreflect.FileDescriptor
+var File_restore_proto protoreflect.FileDescriptor
 
-const file_proto_restore_proto_rawDesc = "" +
+const file_restore_proto_rawDesc = "" +
 	"\n" +
-	"\x13proto/restore.proto\x12\bdovetail\"l\n" +
+	"\rrestore.proto\x12\bdovetail\"l\n" +
 	"\x0eRestoreRequest\x127\n" +
 	"\bmetadata\x18\x01 \x01(\v2\x19.dovetail.RestoreMetadataH\x00R\bmetadata\x12\x16\n" +
 	"\x05chunk\x18\x02 \x01(\fH\x00R\x05chunkB\t\n" +
@@ -249,24 +249,24 @@ const file_proto_restore_proto_rawDesc = "" +
 	"\aRestore\x12\x18.dovetail.RestoreRequest\x1a\x19.dovetail.RestoreResponse(\x01B!Z\x1fgithub.com/Azure/dovetail/protob\x06proto3"
 
 var (
-	file_proto_restore_proto_rawDescOnce sync.Once
-	file_proto_restore_proto_rawDescData []byte
+	file_restore_proto_rawDescOnce sync.Once
+	file_restore_proto_rawDescData []byte
 )
 
-func file_proto_restore_proto_rawDescGZIP() []byte {
-	file_proto_restore_proto_rawDescOnce.Do(func() {
-		file_proto_restore_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_proto_restore_proto_rawDesc), len(file_proto_restore_proto_rawDesc)))
+func file_restore_proto_rawDescGZIP() []byte {
+	file_restore_proto_rawDescOnce.Do(func() {
+		file_restore_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_restore_proto_rawDesc), len(file_restore_proto_rawDesc)))
 	})
-	return file_proto_restore_proto_rawDescData
+	return file_restore_proto_rawDescData
 }
 
-var file_proto_restore_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
-var file_proto_restore_proto_goTypes = []any{
+var file_restore_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_restore_proto_goTypes = []any{
 	(*RestoreRequest)(nil),  // 0: dovetail.RestoreRequest
 	(*RestoreMetadata)(nil), // 1: dovetail.RestoreMetadata
 	(*RestoreResponse)(nil), // 2: dovetail.RestoreResponse
 }
-var file_proto_restore_proto_depIdxs = []int32{
+var file_restore_proto_depIdxs = []int32{
 	1, // 0: dovetail.RestoreRequest.metadata:type_name -> dovetail.RestoreMetadata
 	0, // 1: dovetail.RestoreService.Restore:input_type -> dovetail.RestoreRequest
 	2, // 2: dovetail.RestoreService.Restore:output_type -> dovetail.RestoreResponse
@@ -277,12 +277,12 @@ var file_proto_restore_proto_depIdxs = []int32{
 	0, // [0:1] is the sub-list for field type_name
 }
 
-func init() { file_proto_restore_proto_init() }
-func file_proto_restore_proto_init() {
-	if File_proto_restore_proto != nil {
+func init() { file_restore_proto_init() }
+func file_restore_proto_init() {
+	if File_restore_proto != nil {
 		return
 	}
-	file_proto_restore_proto_msgTypes[0].OneofWrappers = []any{
+	file_restore_proto_msgTypes[0].OneofWrappers = []any{
 		(*RestoreRequest_Metadata)(nil),
 		(*RestoreRequest_Chunk)(nil),
 	}
@@ -290,17 +290,17 @@ func file_proto_restore_proto_init() {
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_restore_proto_rawDesc), len(file_proto_restore_proto_rawDesc)),
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_restore_proto_rawDesc), len(file_restore_proto_rawDesc)),
 			NumEnums:      0,
 			NumMessages:   3,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
-		GoTypes:           file_proto_restore_proto_goTypes,
-		DependencyIndexes: file_proto_restore_proto_depIdxs,
-		MessageInfos:      file_proto_restore_proto_msgTypes,
+		GoTypes:           file_restore_proto_goTypes,
+		DependencyIndexes: file_restore_proto_depIdxs,
+		MessageInfos:      file_restore_proto_msgTypes,
 	}.Build()
-	File_proto_restore_proto = out.File
-	file_proto_restore_proto_goTypes = nil
-	file_proto_restore_proto_depIdxs = nil
+	File_restore_proto = out.File
+	file_restore_proto_goTypes = nil
+	file_restore_proto_depIdxs = nil
 }

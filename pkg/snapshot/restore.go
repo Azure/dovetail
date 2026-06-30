@@ -9,9 +9,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Azure/dovetail/proto/etcd/leasepb"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"go.etcd.io/etcd/server/v3/lease/leasepb"
 )
 
 // RestoreOptions contains options for restoring a snapshot.

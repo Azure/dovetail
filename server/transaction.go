@@ -12,7 +12,7 @@ import (
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
 
-	"go.etcd.io/etcd/api/v3/mvccpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 // Pools for reducing allocations during transaction commit.

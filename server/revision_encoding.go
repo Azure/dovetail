@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"sync"
 
-	"go.etcd.io/etcd/api/v3/mvccpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 const (

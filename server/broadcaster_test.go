@@ -17,7 +17,7 @@ import (
 
 	"github.com/Azure/dovetail/backend"
 
-	"go.etcd.io/etcd/api/v3/mvccpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 // ============================================================
@@ -4256,7 +4256,7 @@ func TestDefaultBroadcaster_ChannelFullEscalation(t *testing.T) {
 	// Fill the channel completely so the next progress notification is skipped
 	ch := w.EventCh()
 	for i := 0; i < cap(ch); i++ {
-		ch <- watchEvent{event: mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte("k")}}}
+		ch <- watchEvent{event: &mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte("k")}}}
 	}
 	require.Equal(t, cap(ch), len(ch), "channel should be full")
 
@@ -4342,7 +4342,7 @@ func TestSendPeriodicProgress_KillsStuckWatcher(t *testing.T) {
 	// Fill the channel so the progress notification path takes the "default" branch.
 	ch := w.EventCh()
 	for i := 0; i < cap(ch); i++ {
-		ch <- watchEvent{event: mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte("k")}}}
+		ch <- watchEvent{event: &mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte("k")}}}
 	}
 	require.Equal(t, cap(ch), len(ch), "channel should be full")
 

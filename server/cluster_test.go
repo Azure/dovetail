@@ -9,7 +9,7 @@ import (
 
 	"github.com/Azure/dovetail/backend"
 
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
