@@ -7,14 +7,14 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewTLSCommand(t *testing.T) {
 	cmd := NewTLSCommand()
 
-	if cmd == nil {
-		t.Fatal("NewTLSCommand returned nil")
-	}
+	require.NotNil(t, cmd, "NewTLSCommand returned nil")
 
 	if cmd.Use != "tls" {
 		t.Errorf("Use = %q, want %q", cmd.Use, "tls")
@@ -47,9 +47,7 @@ func TestNewTLSCommand(t *testing.T) {
 func TestNewCreateCACommand(t *testing.T) {
 	cmd := NewCreateCACommand()
 
-	if cmd == nil {
-		t.Fatal("NewCreateCACommand returned nil")
-	}
+	require.NotNil(t, cmd, "NewCreateCACommand returned nil")
 
 	if cmd.Use != "create-ca" {
 		t.Errorf("Use = %q, want %q", cmd.Use, "create-ca")
@@ -67,9 +65,7 @@ func TestNewCreateCACommand(t *testing.T) {
 func TestNewCreateServerCertCommand(t *testing.T) {
 	cmd := NewCreateServerCertCommand()
 
-	if cmd == nil {
-		t.Fatal("NewCreateServerCertCommand returned nil")
-	}
+	require.NotNil(t, cmd, "NewCreateServerCertCommand returned nil")
 
 	if cmd.Use != "create-server-cert" {
 		t.Errorf("Use = %q, want %q", cmd.Use, "create-server-cert")
@@ -87,9 +83,7 @@ func TestNewCreateServerCertCommand(t *testing.T) {
 func TestNewCreateClientCertCommand(t *testing.T) {
 	cmd := NewCreateClientCertCommand()
 
-	if cmd == nil {
-		t.Fatal("NewCreateClientCertCommand returned nil")
-	}
+	require.NotNil(t, cmd, "NewCreateClientCertCommand returned nil")
 
 	if cmd.Use != "create-client-cert" {
 		t.Errorf("Use = %q, want %q", cmd.Use, "create-client-cert")
@@ -235,9 +229,7 @@ func TestLoadCA(t *testing.T) {
 		t.Fatalf("loadCA() error = %v", err)
 	}
 
-	if cert == nil {
-		t.Fatal("loadCA() returned nil certificate")
-	}
+	require.NotNil(t, cert, "loadCA() returned nil certificate")
 
 	if key == nil {
 		t.Error("loadCA() returned nil key")

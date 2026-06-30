@@ -192,15 +192,11 @@ func TestSerializeDeserializeEvent(t *testing.T) {
 
 			// Serialize
 			data := serializeEvent(tt.event)
-			if data == nil {
-				t.Fatal("serializeEvent() returned nil")
-			}
+			require.NotNil(t, data, "serializeEvent() returned nil")
 
 			// Deserialize
 			result := deserializeEvent(data)
-			if result == nil {
-				t.Fatal("deserializeEvent() returned nil")
-			}
+			require.NotNil(t, result, "deserializeEvent() returned nil")
 			defer returnBackendEvent(result)
 
 			// Verify all fields match

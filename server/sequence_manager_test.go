@@ -6,6 +6,8 @@ package server
 import (
 	"sync"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewSequenceManager(t *testing.T) {
@@ -15,9 +17,7 @@ func TestNewSequenceManager(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSequenceManager() error = %v", err)
 	}
-	if sm == nil {
-		t.Fatal("NewSequenceManager() returned nil")
-	}
+	require.NotNil(t, sm, "NewSequenceManager() returned nil")
 
 	// Verify internal state is initialized
 	if sm.patternSequencers == nil {

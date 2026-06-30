@@ -6,6 +6,8 @@ package server
 import (
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/Azure/dovetail/backend"
 )
 
@@ -135,9 +137,7 @@ func FuzzEventSerializationRoundTrip(f *testing.F) {
 
 		// Deserialize
 		result := deserializeEvent(data)
-		if result == nil {
-			t.Fatal("deserializeEvent returned nil for data produced by serializeEvent")
-		}
+		require.NotNil(t, result, "deserializeEvent returned nil for data produced by serializeEvent")
 		defer returnBackendEvent(result)
 
 		// Verify round-trip

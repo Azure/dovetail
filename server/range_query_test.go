@@ -6,6 +6,8 @@ package server
 import (
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/Azure/dovetail/backend"
 
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
@@ -164,9 +166,7 @@ func TestBuildRangeQueryOptions(t *testing.T) {
 
 			opts := buildRangeQueryOptions(tt.request)
 
-			if opts == nil {
-				t.Fatal("buildRangeQueryOptions returned nil")
-			}
+			require.NotNil(t, opts, "buildRangeQueryOptions returned nil")
 
 			if string(opts.StartKey) != string(tt.wantStartKey) {
 				t.Errorf("StartKey = %q, want %q", opts.StartKey, tt.wantStartKey)

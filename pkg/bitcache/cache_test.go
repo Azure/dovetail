@@ -5,6 +5,8 @@ package bitcache
 
 import (
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestByteSliceMarshaler_Marshal(t *testing.T) {
@@ -230,9 +232,7 @@ func TestNewBufferPool(t *testing.T) {
 	t.Parallel()
 
 	pool := NewBufferPool(1024)
-	if pool == nil {
-		t.Fatal("NewBufferPool returned nil")
-	}
+	require.NotNil(t, pool, "NewBufferPool returned nil")
 	if pool.initialSize != 1024 {
 		t.Errorf("initialSize = %d, want 1024", pool.initialSize)
 	}
@@ -245,9 +245,7 @@ func TestBufferPool_GetPut(t *testing.T) {
 
 	// Get a buffer
 	buf := pool.Get()
-	if buf == nil {
-		t.Fatal("Get() returned nil")
-	}
+	require.NotNil(t, buf, "Get() returned nil")
 	if len(buf) != 0 {
 		t.Errorf("len(buf) = %d, want 0", len(buf))
 	}
