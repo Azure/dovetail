@@ -581,7 +581,9 @@ proto:
 		--go_out=proto/etcd --go_opt=paths=source_relative \
 		--go-grpc_out=proto/etcd --go-grpc_opt=paths=source_relative \
 		--go-vtproto_out=proto/etcd --go-vtproto_opt=paths=source_relative \
-		--go-vtproto_opt=features=marshal+unmarshal+size+pool \
+		--go-vtproto_opt=features=marshal+unmarshal+size+clone+pool \
+		--go-vtproto_opt=pool=github.com/Azure/dovetail/proto/etcd/mvccpb.Event \
+		--go-vtproto_opt=pool=github.com/Azure/dovetail/proto/etcd/mvccpb.KeyValue \
 		proto/etcd/mvccpb/kv.proto \
 		proto/etcd/authpb/auth.proto \
 		proto/etcd/leasepb/lease.proto \
@@ -593,5 +595,7 @@ proto:
 		--go_out=proto --go_opt=paths=source_relative \
 		--go-grpc_out=proto --go-grpc_opt=paths=source_relative \
 		--go-vtproto_out=proto --go-vtproto_opt=paths=source_relative \
-		--go-vtproto_opt=features=marshal+unmarshal+size+pool \
+		--go-vtproto_opt=features=marshal+unmarshal+size+clone+pool \
+		--go-vtproto_opt=pool=github.com/Azure/dovetail/proto/etcd/mvccpb.Event \
+		--go-vtproto_opt=pool=github.com/Azure/dovetail/proto/etcd/mvccpb.KeyValue \
 		proto/revision.proto proto/restore.proto
