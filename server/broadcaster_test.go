@@ -1273,9 +1273,7 @@ func TestBuildEventFromWatchIndexEntry_Put(t *testing.T) {
 
 	event := b.buildEventFromWatchIndexEntry(context.Background(), snap, entry, nil)
 
-	if event == nil {
-		t.Fatal("buildEventFromWatchIndexEntry returned nil")
-	}
+	require.NotNil(t, event, "buildEventFromWatchIndexEntry returned nil")
 
 	if event.Type != mvccpb.PUT {
 		t.Errorf("event.Type = %v, want PUT", event.Type)
@@ -1326,9 +1324,7 @@ func TestBuildEventFromWatchIndexEntry_Delete(t *testing.T) {
 
 	event := b.buildEventFromWatchIndexEntry(context.Background(), snap, entry, nil)
 
-	if event == nil {
-		t.Fatal("buildEventFromWatchIndexEntry returned nil")
-	}
+	require.NotNil(t, event, "buildEventFromWatchIndexEntry returned nil")
 
 	if event.Type != mvccpb.DELETE {
 		t.Errorf("event.Type = %v, want DELETE", event.Type)
@@ -1372,13 +1368,9 @@ func TestBuildEventFromWatchIndexEntry_WithPrevKv(t *testing.T) {
 
 	event := b.buildEventFromWatchIndexEntry(context.Background(), snap, entry, nil)
 
-	if event == nil {
-		t.Fatal("buildEventFromWatchIndexEntry returned nil")
-	}
+	require.NotNil(t, event, "buildEventFromWatchIndexEntry returned nil")
 
-	if event.PrevKv == nil {
-		t.Fatal("event.PrevKv is nil, want populated")
-	}
+	require.NotNil(t, event.PrevKv, "event.PrevKv is nil, want populated")
 
 	if string(event.PrevKv.Value) != "prev-value" {
 		t.Errorf("event.PrevKv.Value = %s, want prev-value", event.PrevKv.Value)
@@ -1411,14 +1403,10 @@ func TestBuildEventFromWatchIndexEntry_DeleteFallback(t *testing.T) {
 
 	event := b.buildEventFromWatchIndexEntry(context.Background(), snap, entry, nil)
 
-	if event == nil {
-		t.Fatal("buildEventFromWatchIndexEntry returned nil")
-	}
+	require.NotNil(t, event, "buildEventFromWatchIndexEntry returned nil")
 
 	// Should use fallback PrevKv from stored value
-	if event.PrevKv == nil {
-		t.Fatal("event.PrevKv is nil, want fallback from EventValue")
-	}
+	require.NotNil(t, event.PrevKv, "event.PrevKv is nil, want fallback from EventValue")
 
 	if string(event.PrevKv.Value) != "deleted-value" {
 		t.Errorf("event.PrevKv.Value = %s, want deleted-value", event.PrevKv.Value)
