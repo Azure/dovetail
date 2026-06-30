@@ -21,8 +21,8 @@ import (
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
 
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"github.com/Azure/dovetail/pkg/etcderrors"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 )
 
 const (
@@ -1343,7 +1343,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 
 	// Check if we exhausted all retries without success
 	if !commitSucceeded {
-		broadcastError(batch, rpctypes.ErrTooManyRequests)
+		broadcastError(batch, etcderrors.ErrTooManyRequests)
 		return nil // defer marks allocated revisions complete
 	}
 

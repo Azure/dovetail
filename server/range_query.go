@@ -10,9 +10,9 @@ import (
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
 
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/mvccpb"
-	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"github.com/Azure/dovetail/pkg/etcderrors"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.RangeRequest, responseRevision int64) (*etcdserverpb.RangeResponse, error) {
@@ -88,7 +88,7 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 	// Single-key lookups at specific revision
 	if request.Revision != 0 && len(request.RangeEnd) == 0 {
 		if request.Revision < s.store.CompactedRevision() {
-			return nil, rpctypes.ErrGRPCCompacted
+			return nil, etcderrors.ErrGRPCCompacted
 		}
 		entry, err := txnSnapshot.GetAtRevision(ctx, request.Key, request.Revision)
 		if err != nil {

@@ -12,8 +12,8 @@ import (
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
 
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/mvccpb"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -365,7 +365,7 @@ func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, snapshot
 	}
 
 	var keysToDelete [][]byte
-	var kvsToDelete []mvccpb.KeyValue
+	var kvsToDelete []*mvccpb.KeyValue
 	var entriesToDelete []PackedRevisionEntry
 
 	// Check each key to see if it should be deleted
@@ -396,7 +396,7 @@ func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, snapshot
 		}
 
 		// Build KeyValue from packed entry and store it for deletion
-		kv := mvccpb.KeyValue{
+		kv := &mvccpb.KeyValue{
 			Key:            packed.Key(),
 			Value:          packed.Value(),
 			CreateRevision: packed.CreateRevision(),
@@ -516,7 +516,7 @@ func (s *Server) expireLeaseKeysBatch(ctx context.Context, txn *Transaction, sna
 			}
 
 			// Build KeyValue from packed entry and create DELETE event
-			kv := mvccpb.KeyValue{
+			kv := &mvccpb.KeyValue{
 				Key:            packed.Key(),
 				Value:          packed.Value(),
 				CreateRevision: packed.CreateRevision(),

@@ -9,8 +9,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/mvccpb"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 // frameEvents pre-frames a batch of events the way the broadcaster/stream send
@@ -159,7 +159,7 @@ func TestAssembleWatchResponseBytes_GoldenParity(t *testing.T) {
 				Header:  tt.header,
 				WatchId: tt.watchID,
 				Events:  tt.events,
-			}).Marshal()
+			}).MarshalVT()
 			require.NoError(t, err)
 
 			// Under test: pre-frame events, then assemble.
@@ -202,7 +202,7 @@ func TestAppendUvarint_MatchesProtoWire(t *testing.T) {
 		t.Run("", func(t *testing.T) {
 			t.Parallel()
 			// WatchId-only response isolates the varint encoding of v.
-			want, err := (&etcdserverpb.WatchResponse{WatchId: v}).Marshal()
+			want, err := (&etcdserverpb.WatchResponse{WatchId: v}).MarshalVT()
 			require.NoError(t, err)
 
 			var got []byte

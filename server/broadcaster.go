@@ -16,8 +16,8 @@ import (
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
 
-	"go.etcd.io/etcd/api/v3/mvccpb"
-	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"github.com/Azure/dovetail/pkg/etcderrors"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 const (
@@ -325,7 +325,7 @@ type WatcherHealthSnap struct {
 // send path falls back to marshalling event the usual way — identical to the
 // pre-optimization behavior.
 type watchEvent struct {
-	event  mvccpb.Event
+	event  *mvccpb.Event
 	framed []byte
 }
 
@@ -1113,7 +1113,7 @@ func (b *DefaultBroadcaster) Cancel(rev int64) {
 		}
 		if watcher.StartRevision() <= rev {
 			select {
-			case watcher.CancelCh() <- rpctypes.ErrGRPCWatchCanceled:
+			case watcher.CancelCh() <- etcderrors.ErrGRPCWatchCanceled:
 			default:
 			}
 		}
@@ -1303,7 +1303,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 					"watchID", w.WatchID(), "lastDeliveredRevision", lastRev,
 					"compactedRevision", compactedRev)
 				select {
-				case w.CancelCh() <- rpctypes.ErrGRPCCompacted:
+				case w.CancelCh() <- etcderrors.ErrGRPCCompacted:
 				default:
 				}
 			}
@@ -1396,7 +1396,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 	// actually needed by some watcher are produced) and shared read-only across
 	// every watcher with the matching shape. A nil entry means "not built yet".
 	type indexedEvent struct {
-		event        mvccpb.Event
+		event        *mvccpb.Event
 		revision     int64 // from WatchIndexEntry.Revision
 		sequence     int64 // from WatchIndexEntry.Sequence
 		framedNoPrev []byte
@@ -1407,7 +1407,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 		event := b.buildEventFromWatchIndexEntry(ctx, snap, entry, prevKvMap)
 		if event != nil {
 			events = append(events, indexedEvent{
-				event:    *event,
+				event:    event,
 				revision: entry.Revision,
 				sequence: entry.Sequence,
 			})
@@ -1454,13 +1454,17 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 			}
 
 			// Apply per-watcher filters.
-			if !b.eventMatchesWatcher(&ie.event, w) {
+			if !b.eventMatchesWatcher(ie.event, w) {
 				continue
 			}
 
 			eventToSend := ie.event
-			if !w.prevKv {
-				eventToSend.PrevKv = nil
+			if !w.prevKv && ie.event.PrevKv != nil {
+				// Construct a new Event without PrevKv to avoid mutating the shared event.
+				eventToSend = &mvccpb.Event{
+					Type: ie.event.Type,
+					Kv:   ie.event.Kv,
+				}
 			}
 
 			// Resolve the shared, pre-marshalled wire bytes for this event in
@@ -1471,12 +1475,12 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 			var framed []byte
 			if w.prevKv {
 				if ie.framedPrev == nil {
-					ie.framedPrev = buildFramedEventVariant(&ie.event, true)
+					ie.framedPrev = buildFramedEventVariant(ie.event, true)
 				}
 				framed = ie.framedPrev
 			} else {
 				if ie.framedNoPrev == nil {
-					ie.framedNoPrev = buildFramedEventVariant(&ie.event, false)
+					ie.framedNoPrev = buildFramedEventVariant(ie.event, false)
 				}
 				framed = ie.framedNoPrev
 			}
@@ -1532,18 +1536,21 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 // On marshal error it returns nil, which signals the send path to fall back to
 // per-watcher marshalling.
 func buildFramedEventVariant(src *mvccpb.Event, includePrevKv bool) []byte {
-	ev := *src
-	if !includePrevKv {
-		ev.PrevKv = nil
+	ev := &mvccpb.Event{
+		Type: src.Type,
+		Kv:   src.Kv,
+	}
+	if includePrevKv {
+		ev.PrevKv = src.PrevKv
 	}
 	if ev.Type == mvccpb.DELETE && ev.Kv != nil {
-		kvCopy := *ev.Kv
-		kvCopy.Value = nil
-		kvCopy.CreateRevision = 0
-		kvCopy.Version = 0
-		ev.Kv = &kvCopy
+		ev.Kv = &mvccpb.KeyValue{
+			Key:         ev.Kv.Key,
+			Lease:       ev.Kv.Lease,
+			ModRevision: ev.Kv.ModRevision,
+		}
 	}
-	framed, err := appendEventFrame(nil, &ev)
+	framed, err := appendEventFrame(nil, ev)
 	if err != nil {
 		return nil
 	}
@@ -1606,7 +1613,7 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 			// in-order delivery when stream() drains the channel.
 			if w.ProgressNotify() {
 				select {
-				case w.ch <- watchEvent{event: mvccpb.Event{Type: mvccpb.PUT, Kv: nil}}:
+				case w.ch <- watchEvent{event: &mvccpb.Event{Type: mvccpb.PUT, Kv: nil}}:
 				case <-w.ctx.Done():
 				case <-ctx.Done():
 				}
@@ -1760,7 +1767,7 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 			type eventInfo struct {
 				revision int64
 				eventID  int64
-				event    mvccpb.Event
+				event    *mvccpb.Event
 			}
 			var pageEvents []eventInfo
 			var scannedCount int
@@ -1842,7 +1849,7 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 					pageEvents = append(pageEvents, eventInfo{
 						revision: event.Kv.ModRevision,
 						eventID:  entry.EventID(),
-						event:    *event,
+						event:    event,
 					})
 				}
 
@@ -2296,7 +2303,7 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case watcherInfo.EventCh() <- watchEvent{event: mvccpb.Event{
+			case watcherInfo.EventCh() <- watchEvent{event: &mvccpb.Event{
 				Type: mvccpb.PUT, // Use PUT type but with nil Kv to indicate progress
 				Kv:   nil,        // Nil Kv indicates this is a progress notification
 			}}:

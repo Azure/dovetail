@@ -1,0 +1,10 @@
+syntax = "proto3";
+package leasepb;
+
+option go_package = "github.com/Azure/dovetail/proto/etcd/leasepb";
+
+message Lease {
+  int64 ID = 1;
+  int64 TTL = 2;
+  int64 RemainingTTL = 3;
+}

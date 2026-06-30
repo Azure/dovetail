@@ -6,8 +6,8 @@ package server
 import (
 	"testing"
 
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/mvccpb"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 func TestCompareValues(t *testing.T) {
@@ -296,7 +296,7 @@ func TestKeyValueFromPacked(t *testing.T) {
 	tests := []struct {
 		name  string
 		entry *RevisionEntry
-		want  mvccpb.KeyValue
+		want  *mvccpb.KeyValue
 	}{
 		{
 			name: "all fields populated",
@@ -309,7 +309,7 @@ func TestKeyValueFromPacked(t *testing.T) {
 				Lease:          12345,
 				Type:           mvccpb.PUT,
 			},
-			want: mvccpb.KeyValue{
+			want: &mvccpb.KeyValue{
 				Key:            []byte("test-key"),
 				Value:          []byte("test-value"),
 				CreateRevision: 100,
@@ -329,7 +329,7 @@ func TestKeyValueFromPacked(t *testing.T) {
 				Lease:          0,
 				Type:           mvccpb.PUT,
 			},
-			want: mvccpb.KeyValue{
+			want: &mvccpb.KeyValue{
 				Key:            []byte{},
 				Value:          []byte{},
 				CreateRevision: 0,
@@ -349,7 +349,7 @@ func TestKeyValueFromPacked(t *testing.T) {
 				Lease:          0,
 				Type:           mvccpb.DELETE,
 			},
-			want: mvccpb.KeyValue{
+			want: &mvccpb.KeyValue{
 				Key:            []byte("deleted-key"),
 				Value:          nil,
 				CreateRevision: 1,

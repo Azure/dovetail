@@ -16,10 +16,16 @@ ETCDBENCH_BIN := $(BINARY_DIR)/etcdbench
 CGO_ENABLED := 0
 GO_BUILD := CGO_ENABLED=$(CGO_ENABLED) go build
 
+# dovetail-ctl and test binaries link both locally-generated proto types
+# (proto/etcd/*) and upstream etcd client protos. Both register the same
+# message names which is safe (identical wire format) but triggers a panic
+# by default. Export warn globally so all targets inherit it.
+export GOLANG_PROTOBUF_REGISTRATION_CONFLICT := warn
+
 # Platforms for cross-compilation
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-race test-int test-etcd test-multi test-js lint-js test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s e2e-kubeadm-yugabyte e2e-kubeadm-cockroach e2e-kubeadm-citus e2e-k3s-yugabyte e2e-k3s-cockroach e2e-k3s-citus docs-site
+.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-race test-int test-etcd test-multi test-js lint-js test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s e2e-kubeadm-yugabyte e2e-kubeadm-cockroach e2e-kubeadm-citus e2e-k3s-yugabyte e2e-k3s-cockroach e2e-k3s-citus docs-site proto
 
 # Default target
 all: build
@@ -567,3 +573,25 @@ help:
 	@echo "  vet            Run go vet"
 	@echo "  help           Show this help message"
 	@echo "  docs-site      Run docs site locally (dev server with hot reload)"
+
+# Generate protobuf Go code (requires protoc, protoc-gen-go, protoc-gen-go-grpc, protoc-gen-go-vtproto)
+proto:
+	protoc \
+		--proto_path=proto/etcd \
+		--go_out=proto/etcd --go_opt=paths=source_relative \
+		--go-grpc_out=proto/etcd --go-grpc_opt=paths=source_relative \
+		--go-vtproto_out=proto/etcd --go-vtproto_opt=paths=source_relative \
+		--go-vtproto_opt=features=marshal+unmarshal+size+pool \
+		proto/etcd/mvccpb/kv.proto \
+		proto/etcd/authpb/auth.proto \
+		proto/etcd/leasepb/lease.proto \
+		proto/etcd/raftpb/confstate.proto \
+		proto/etcd/etcdserverpb/rpc.proto
+	protoc \
+		--proto_path=proto \
+		--proto_path=proto/etcd \
+		--go_out=proto --go_opt=paths=source_relative \
+		--go-grpc_out=proto --go-grpc_opt=paths=source_relative \
+		--go-vtproto_out=proto --go-vtproto_opt=paths=source_relative \
+		--go-vtproto_opt=features=marshal+unmarshal+size+pool \
+		proto/revision.proto proto/restore.proto

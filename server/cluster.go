@@ -6,12 +6,14 @@ package server
 import (
 	"context"
 
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 type clusterHandler struct {
+	etcdserverpb.UnimplementedClusterServer
+
 	opts        *Options
 	clusterInfo clusterInfo
 	store       Storer

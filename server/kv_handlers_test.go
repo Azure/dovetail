@@ -8,8 +8,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"github.com/Azure/dovetail/pkg/etcderrors"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 )
 
 func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
@@ -197,7 +197,7 @@ func TestRange_ExactRevisionCompactedRejection(t *testing.T) {
 			name:              "revision below compacted returns ErrGRPCCompacted",
 			requestRevision:   50,
 			compactedRevision: 100,
-			wantErr:           rpctypes.ErrGRPCCompacted,
+			wantErr:           etcderrors.ErrGRPCCompacted,
 		},
 		{
 			name:              "revision at compacted boundary succeeds",
@@ -220,7 +220,7 @@ func TestRange_ExactRevisionCompactedRejection(t *testing.T) {
 			// Simulate the early compaction check in Range handler
 			var err error
 			if tt.requestRevision != 0 && tt.requestRevision < tt.compactedRevision {
-				err = rpctypes.ErrGRPCCompacted
+				err = etcderrors.ErrGRPCCompacted
 			}
 
 			if tt.wantErr != nil {

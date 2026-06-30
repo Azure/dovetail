@@ -6,10 +6,9 @@ package snapshot
 import (
 	"fmt"
 
-	"github.com/gogo/protobuf/proto"
+	"github.com/Azure/dovetail/proto/etcd/leasepb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 	"go.etcd.io/bbolt"
-	"go.etcd.io/etcd/api/v3/mvccpb"
-	"go.etcd.io/etcd/server/v3/lease/leasepb"
 )
 
 // SnapshotMetadata contains cluster metadata stored in the meta bucket.
@@ -104,7 +103,7 @@ func (w *Writer) WriteKey(revision int64, kv *mvccpb.KeyValue, isTombstone bool)
 	}
 
 	// Marshal the KeyValue protobuf
-	data, err := proto.Marshal(kv)
+	data, err := kv.MarshalVT()
 	if err != nil {
 		return fmt.Errorf("failed to marshal KeyValue: %w", err)
 	}
@@ -129,7 +128,7 @@ func (w *Writer) WriteKeyWithSubRev(mainRev, subRev int64, kv *mvccpb.KeyValue, 
 	}
 
 	// Marshal the KeyValue protobuf
-	data, err := proto.Marshal(kv)
+	data, err := kv.MarshalVT()
 	if err != nil {
 		return fmt.Errorf("failed to marshal KeyValue: %w", err)
 	}
@@ -145,7 +144,7 @@ func (w *Writer) WriteKeyWithSubRev(mainRev, subRev int64, kv *mvccpb.KeyValue, 
 // WriteLease writes a lease entry to the lease bucket.
 func (w *Writer) WriteLease(lease *leasepb.Lease) error {
 	// Marshal the Lease protobuf
-	data, err := proto.Marshal(lease)
+	data, err := lease.MarshalVT()
 	if err != nil {
 		return fmt.Errorf("failed to marshal Lease: %w", err)
 	}

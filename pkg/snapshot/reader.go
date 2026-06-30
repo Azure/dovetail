@@ -6,10 +6,9 @@ package snapshot
 import (
 	"fmt"
 
-	"github.com/gogo/protobuf/proto"
+	"github.com/Azure/dovetail/proto/etcd/leasepb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 	"go.etcd.io/bbolt"
-	"go.etcd.io/etcd/api/v3/mvccpb"
-	"go.etcd.io/etcd/server/v3/lease/leasepb"
 )
 
 // KeyValueEntry represents a key-value entry from the snapshot
@@ -57,7 +56,7 @@ func (r *Reader) ForEachKey(fn func(entry *KeyValueEntry) error) error {
 			}
 
 			kv := &mvccpb.KeyValue{}
-			if err := proto.Unmarshal(v, kv); err != nil {
+			if err := kv.UnmarshalVT(v); err != nil {
 				return fmt.Errorf("failed to unmarshal KeyValue: %w", err)
 			}
 
@@ -90,7 +89,7 @@ func (r *Reader) ForEachLease(fn func(lease *leasepb.Lease) error) error {
 		cursor := leaseBkt.Cursor()
 		for k, v := cursor.First(); k != nil; k, v = cursor.Next() {
 			lease := &leasepb.Lease{}
-			if err := proto.Unmarshal(v, lease); err != nil {
+			if err := lease.UnmarshalVT(v); err != nil {
 				return fmt.Errorf("failed to unmarshal Lease: %w", err)
 			}
 

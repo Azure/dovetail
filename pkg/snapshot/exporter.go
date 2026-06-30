@@ -7,9 +7,9 @@ import (
 	"context"
 	"fmt"
 
-	"go.etcd.io/etcd/api/v3/mvccpb"
-	"go.etcd.io/etcd/server/v3/lease/leasepb"
-	"go.etcd.io/raft/v3/raftpb"
+	"github.com/Azure/dovetail/proto/etcd/leasepb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
+	"github.com/Azure/dovetail/proto/etcd/raftpb"
 
 	"github.com/Azure/dovetail/backend"
 )
@@ -131,7 +131,7 @@ func Export(ctx context.Context, source SnapshotSource, path string, opts Export
 	confState := &raftpb.ConfState{
 		Voters: []uint64{opts.MemberID},
 	}
-	confStateData, err := confState.Marshal()
+	confStateData, err := confState.MarshalVT()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal confState: %w", err)
 	}

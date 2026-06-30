@@ -27,8 +27,8 @@ import (
 	"github.com/Azure/dovetail/pkg/logger"
 	pb "github.com/Azure/dovetail/proto"
 
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 	"github.com/soheilhy/cmux"
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/keepalive"
@@ -239,6 +239,10 @@ type clusterInfo struct {
 }
 
 type Server struct {
+	etcdserverpb.UnimplementedKVServer
+	etcdserverpb.UnimplementedWatchServer
+	etcdserverpb.UnimplementedLeaseServer
+
 	opts       *Options
 	cancelFn   context.CancelFunc
 	mux        cmux.CMux

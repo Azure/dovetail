@@ -8,7 +8,7 @@ import (
 
 	"github.com/Azure/dovetail/backend"
 
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 )
 
 func TestBuildRangeQueryOptions(t *testing.T) {

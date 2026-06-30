@@ -13,9 +13,9 @@ import (
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
 
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/mvccpb"
-	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"github.com/Azure/dovetail/pkg/etcderrors"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -363,12 +363,12 @@ func (s *Server) executeTxnInTxn(ctx context.Context, txn *Transaction, req *etc
 func (s *Server) executePutInTxn(ctx context.Context, txn *Transaction, request *etcdserverpb.PutRequest, revision int64) (*etcdserverpb.PutResponse, error) {
 	hdr := newResponseHeaderRevision(s.clusterInfo, revision)
 	if request.Lease != 0 && request.IgnoreLease {
-		err := rpctypes.ErrGRPCLeaseProvided
+		err := etcderrors.ErrGRPCLeaseProvided
 		return &etcdserverpb.PutResponse{Header: hdr}, err
 	}
 
 	if len(request.Value) > 0 && request.IgnoreValue {
-		err := rpctypes.ErrGRPCValueProvided
+		err := etcderrors.ErrGRPCValueProvided
 		return &etcdserverpb.PutResponse{Header: hdr}, err
 	}
 
@@ -380,8 +380,8 @@ func (s *Server) executePutInTxn(ctx context.Context, txn *Transaction, request 
 }
 
 // keyValueFromPacked creates a KeyValue from a PackedRevisionEntry.
-func keyValueFromPacked(packed PackedRevisionEntry) mvccpb.KeyValue {
-	return mvccpb.KeyValue{
+func keyValueFromPacked(packed PackedRevisionEntry) *mvccpb.KeyValue {
+	return &mvccpb.KeyValue{
 		Key:            packed.Key(),
 		Value:          packed.Value(),
 		CreateRevision: packed.CreateRevision(),

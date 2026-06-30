@@ -22,7 +22,7 @@ import (
 	pb "github.com/Azure/dovetail/proto"
 	"github.com/Azure/dovetail/server"
 
-	"go.etcd.io/etcd/api/v3/mvccpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 // TestSnapshotRoundTrip_DovetailToDovetail tests the full cycle:

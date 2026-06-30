@@ -10,9 +10,9 @@ import (
 
 	"github.com/Azure/dovetail/pkg/logger"
 
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/mvccpb"
-	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"github.com/Azure/dovetail/pkg/etcderrors"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -30,7 +30,7 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 
 	// Check if the requested revision has been compacted
 	if request.Revision != 0 && request.Revision < s.store.CompactedRevision() {
-		err = rpctypes.ErrGRPCCompacted
+		err = etcderrors.ErrGRPCCompacted
 		return nil, err
 	}
 
@@ -99,11 +99,11 @@ func (s *Server) Put(ctx context.Context, request *etcdserverpb.PutRequest) (res
 	// Early validation - create header inline only if needed for error returns
 	if request.Lease != 0 && request.IgnoreLease {
 		hdr := newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store))
-		return &etcdserverpb.PutResponse{Header: hdr}, rpctypes.ErrGRPCLeaseProvided
+		return &etcdserverpb.PutResponse{Header: hdr}, etcderrors.ErrGRPCLeaseProvided
 	}
 	if len(request.Value) > 0 && request.IgnoreValue {
 		hdr := newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store))
-		return &etcdserverpb.PutResponse{Header: hdr}, rpctypes.ErrGRPCValueProvided
+		return &etcdserverpb.PutResponse{Header: hdr}, etcderrors.ErrGRPCValueProvided
 	}
 
 	// Submit command to queue for batched execution (use pooled command)
@@ -248,7 +248,7 @@ func (s *Server) DeleteRange(ctx context.Context, request *etcdserverpb.DeleteRa
 	return resp, nil
 }
 
-func (s *Server) deleteKey(ctx context.Context, prev mvccpb.KeyValue, prevEventID int64, revision int64, txn *Transaction) (*mvccpb.KeyValue, error) {
+func (s *Server) deleteKey(ctx context.Context, prev *mvccpb.KeyValue, prevEventID int64, revision int64, txn *Transaction) (*mvccpb.KeyValue, error) {
 	if len(prev.Key) > 0 {
 		// Create PackedRevisionEntry for the DELETE event (use pool to reduce allocations)
 		// For DELETE events, we store the previous value in the entry and PrevEventID
@@ -283,7 +283,7 @@ func (s *Server) deleteKey(ctx context.Context, prev mvccpb.KeyValue, prevEventI
 		// so it's safe to release the pooled buffer now.
 		releasePackBuf()
 
-		return &prev, nil
+		return prev, nil
 	}
 	return nil, nil
 }
@@ -297,16 +297,16 @@ func (s *Server) Compact(ctx context.Context, request *etcdserverpb.CompactionRe
 
 	// Validate the revision
 	if compactRevision <= 0 || compactRevision == currentCompacted {
-		return nil, rpctypes.ErrGRPCCompacted
+		return nil, etcderrors.ErrGRPCCompacted
 	}
 
 	logger.InfoContext(ctx, "Compact request received", "revision", compactRevision, "currentRevision", currentRevision, "compactedRevision", currentCompacted)
 	if compactRevision > currentRevision {
-		return nil, rpctypes.ErrGRPCFutureRev
+		return nil, etcderrors.ErrGRPCFutureRev
 	}
 
 	if compactRevision <= currentCompacted {
-		return nil, rpctypes.ErrGRPCCompacted
+		return nil, etcderrors.ErrGRPCCompacted
 	}
 
 	// Use async compaction - updates compacted revision immediately and queues background deletion
@@ -315,7 +315,7 @@ func (s *Server) Compact(ctx context.Context, request *etcdserverpb.CompactionRe
 	// their own capping via minActiveRevisionFn to protect active watchers.
 	if err := s.store.CompactEvents(ctx, compactRevision); err != nil {
 		if errors.Is(err, errAlreadyCompacted) {
-			return nil, rpctypes.ErrGRPCCompacted
+			return nil, etcderrors.ErrGRPCCompacted
 		}
 		return nil, err
 	}

@@ -14,10 +14,10 @@ import (
 
 	"github.com/Azure/dovetail/pkg/logger"
 
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/mvccpb"
-	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
-	clientv3 "go.etcd.io/etcd/client/v3"
+	"github.com/Azure/dovetail/pkg/etcderrors"
+	"github.com/Azure/dovetail/pkg/etcdutil"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
@@ -96,13 +96,10 @@ func releaseWatchResponse(resp *etcdserverpb.WatchResponse) {
 		return
 	}
 	hdr := resp.Header
-	resp.Events = nil
-	resp.Header = nil
-	resp.CancelReason = ""
-	resp.XXX_unrecognized = nil
+	resp.Reset()
 	watchResponsePool.Put(resp)
 	if hdr != nil {
-		hdr.XXX_unrecognized = nil
+		hdr.Reset()
 		responseHeaderPool.Put(hdr)
 	}
 }
@@ -239,7 +236,7 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 		var watchID int64
 		switch t := req.RequestUnion.(type) {
 		case *etcdserverpb.WatchRequest_CreateRequest:
-			if t.CreateRequest.WatchId != clientv3.AutoWatchID {
+			if t.CreateRequest.WatchId != etcdutil.AutoWatchID {
 				return
 			}
 
@@ -338,7 +335,7 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 					response.WatchId = watchID
 					response.CompactRevision = s.store.CompactedRevision()
 					response.Canceled = true
-					response.CancelReason = rpctypes.ErrGRPCCompacted.Error()
+					response.CancelReason = etcderrors.ErrGRPCCompacted.Error()
 					s.setCommonHeaders(response.Header)
 					if err := sendVia(streamCtx, sendCh, response); err != nil {
 						logger.ErrorContext(w.Context(), "Failed watch setup", "watchID", watchID, "error", err)
@@ -367,7 +364,7 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 			cancelResp, cancelHdr := acquireWatchResponse()
 			cancelHdr.Revision = s.store.SafeRevision()
 			cancelResp.Canceled = true
-			cancelResp.CancelReason = rpctypes.ErrGRPCWatchCanceled.Error()
+			cancelResp.CancelReason = etcderrors.ErrGRPCWatchCanceled.Error()
 			cancelResp.WatchId = t.CancelRequest.WatchId
 			s.setCommonHeaders(cancelResp.Header)
 			trySendVia(streamCtx, sendCh, cancelResp)
@@ -388,8 +385,8 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 			progressRev := s.minLastDeliveredRevision(activeWatches, &activeWatchesMu)
 			progResp, progHdr := acquireWatchResponse()
 			progHdr.Revision = progressRev
-			progResp.WatchId = int64(clientv3.InvalidWatchID)
-			if err := sendVia(streamCtx, sendCh, progResp); err != nil && !clientv3.IsConnCanceled(err) {
+			progResp.WatchId = int64(etcdutil.InvalidWatchID)
+			if err := sendVia(streamCtx, sendCh, progResp); err != nil && !etcdutil.IsConnCanceled(err) {
 				logger.ErrorContext(w.Context(), "Failed watch progress", "watchID", watchID, "error", err)
 				return
 			}
@@ -802,7 +799,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 			}
 
 			// Process the first event
-			if evt := s.processWatchEvent(ctx, &msg.event, watchID, watcherInfo, t.CreateRequest.PrevKv, &maxRev); evt != nil {
+			if evt := s.processWatchEvent(ctx, msg.event, watchID, watcherInfo, t.CreateRequest.PrevKv, &maxRev); evt != nil {
 				batch = append(batch, evt)
 				framedBatch = append(framedBatch, msg.framed)
 			}
@@ -859,7 +856,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 						break drainLoop
 					}
 
-					if evt := s.processWatchEvent(ctx, &nextMsg.event, watchID, watcherInfo, t.CreateRequest.PrevKv, &maxRev); evt != nil {
+					if evt := s.processWatchEvent(ctx, nextMsg.event, watchID, watcherInfo, t.CreateRequest.PrevKv, &maxRev); evt != nil {
 						batch = append(batch, evt)
 						framedBatch = append(framedBatch, nextMsg.framed)
 					}
@@ -914,7 +911,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 			cancelResponse.WatchId = watchID
 			cancelResponse.Canceled = true
 			cancelResponse.CancelReason = reason.Error()
-			if errors.Is(reason, rpctypes.ErrGRPCCompacted) {
+			if errors.Is(reason, etcderrors.ErrGRPCCompacted) {
 				cancelResponse.CompactRevision = s.store.CompactedRevision()
 			}
 			s.setCommonHeaders(cancelResponse.Header)
@@ -982,25 +979,28 @@ func (s *Server) processWatchEvent(
 		logger.DebugContext(ctx, "Received event", "watchID", watchID, "key", string(msg.Kv.Key), "modRev", msg.Kv.ModRevision, "type", msg.Type, "maxRev", *maxRev)
 	}
 
-	// The event received from the watcher channel is already a per-watcher
-	// value copy built by pollEvents (eventToSend := *event) or
-	// replayHistoricalEvents (event: *event). The Kv pointer references a
-	// KeyValue allocated specifically for this watcher — no other goroutine
-	// holds a reference. We can mutate it in-place without a deep copy.
+	// The event pointer may be shared across multiple watcher goroutines
+	// (all prevKv watchers on the same pattern share the same *Event from
+	// the broadcaster). We must not mutate it — use CloneVT for an
+	// efficient deep copy when field stripping is needed.
+	needStrip := (!prevKv && msg.PrevKv != nil) || (msg.Type == mvccpb.DELETE && msg.Kv != nil)
+	if !needStrip {
+		return msg
+	}
 
-	// Strip PrevKv if the watcher did not request it
+	// Deep-clone via vtprotobuf's generated code (avoids reflection,
+	// reuses the same allocation patterns as MarshalVT).
+	out := msg.CloneVT()
 	if !prevKv {
-		msg.PrevKv = nil
+		out.PrevKv = nil
+	}
+	if msg.Type == mvccpb.DELETE && out.Kv != nil {
+		out.Kv.Value = nil
+		out.Kv.CreateRevision = 0
+		out.Kv.Version = 0
 	}
 
-	// For delete events, ensure the value is nil but preserve the key and metadata
-	if msg.Type == mvccpb.DELETE {
-		msg.Kv.Value = nil
-		msg.Kv.CreateRevision = 0
-		msg.Kv.Version = 0
-	}
-
-	return msg
+	return out
 }
 
 // unregisterWatchPattern removes the watch pattern registration from the store.

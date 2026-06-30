@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/dovetail/proto/etcd/leasepb"
 	"go.etcd.io/bbolt"
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"go.etcd.io/etcd/server/v3/lease/leasepb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 

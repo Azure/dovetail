@@ -5,7 +5,7 @@
 // versions:
 // 	protoc-gen-go v1.36.11
 // 	protoc        v3.21.12
-// source: proto/revision.proto
+// source: revision.proto
 
 package proto
 
@@ -34,7 +34,7 @@ type AllocateRevisionsRequest struct {
 
 func (x *AllocateRevisionsRequest) Reset() {
 	*x = AllocateRevisionsRequest{}
-	mi := &file_proto_revision_proto_msgTypes[0]
+	mi := &file_revision_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -46,7 +46,7 @@ func (x *AllocateRevisionsRequest) String() string {
 func (*AllocateRevisionsRequest) ProtoMessage() {}
 
 func (x *AllocateRevisionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_revision_proto_msgTypes[0]
+	mi := &file_revision_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -59,7 +59,7 @@ func (x *AllocateRevisionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AllocateRevisionsRequest.ProtoReflect.Descriptor instead.
 func (*AllocateRevisionsRequest) Descriptor() ([]byte, []int) {
-	return file_proto_revision_proto_rawDescGZIP(), []int{0}
+	return file_revision_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *AllocateRevisionsRequest) GetCount() int32 {
@@ -81,7 +81,7 @@ type AllocateRevisionsResponse struct {
 
 func (x *AllocateRevisionsResponse) Reset() {
 	*x = AllocateRevisionsResponse{}
-	mi := &file_proto_revision_proto_msgTypes[1]
+	mi := &file_revision_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -93,7 +93,7 @@ func (x *AllocateRevisionsResponse) String() string {
 func (*AllocateRevisionsResponse) ProtoMessage() {}
 
 func (x *AllocateRevisionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_revision_proto_msgTypes[1]
+	mi := &file_revision_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -106,7 +106,7 @@ func (x *AllocateRevisionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AllocateRevisionsResponse.ProtoReflect.Descriptor instead.
 func (*AllocateRevisionsResponse) Descriptor() ([]byte, []int) {
-	return file_proto_revision_proto_rawDescGZIP(), []int{1}
+	return file_revision_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *AllocateRevisionsResponse) GetStart() int64 {
@@ -133,7 +133,7 @@ type MarkCompleteRequest struct {
 
 func (x *MarkCompleteRequest) Reset() {
 	*x = MarkCompleteRequest{}
-	mi := &file_proto_revision_proto_msgTypes[2]
+	mi := &file_revision_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -145,7 +145,7 @@ func (x *MarkCompleteRequest) String() string {
 func (*MarkCompleteRequest) ProtoMessage() {}
 
 func (x *MarkCompleteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_revision_proto_msgTypes[2]
+	mi := &file_revision_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -158,7 +158,7 @@ func (x *MarkCompleteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MarkCompleteRequest.ProtoReflect.Descriptor instead.
 func (*MarkCompleteRequest) Descriptor() ([]byte, []int) {
-	return file_proto_revision_proto_rawDescGZIP(), []int{2}
+	return file_revision_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *MarkCompleteRequest) GetRevisions() []int64 {
@@ -178,7 +178,7 @@ type MarkCompleteResponse struct {
 
 func (x *MarkCompleteResponse) Reset() {
 	*x = MarkCompleteResponse{}
-	mi := &file_proto_revision_proto_msgTypes[3]
+	mi := &file_revision_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -190,7 +190,7 @@ func (x *MarkCompleteResponse) String() string {
 func (*MarkCompleteResponse) ProtoMessage() {}
 
 func (x *MarkCompleteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_revision_proto_msgTypes[3]
+	mi := &file_revision_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -203,7 +203,7 @@ func (x *MarkCompleteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MarkCompleteResponse.ProtoReflect.Descriptor instead.
 func (*MarkCompleteResponse) Descriptor() ([]byte, []int) {
-	return file_proto_revision_proto_rawDescGZIP(), []int{3}
+	return file_revision_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *MarkCompleteResponse) GetWatermark() int64 {
@@ -221,7 +221,7 @@ type GetWatermarkRequest struct {
 
 func (x *GetWatermarkRequest) Reset() {
 	*x = GetWatermarkRequest{}
-	mi := &file_proto_revision_proto_msgTypes[4]
+	mi := &file_revision_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -233,7 +233,7 @@ func (x *GetWatermarkRequest) String() string {
 func (*GetWatermarkRequest) ProtoMessage() {}
 
 func (x *GetWatermarkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_revision_proto_msgTypes[4]
+	mi := &file_revision_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -246,7 +246,7 @@ func (x *GetWatermarkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetWatermarkRequest.ProtoReflect.Descriptor instead.
 func (*GetWatermarkRequest) Descriptor() ([]byte, []int) {
-	return file_proto_revision_proto_rawDescGZIP(), []int{4}
+	return file_revision_proto_rawDescGZIP(), []int{4}
 }
 
 type GetWatermarkResponse struct {
@@ -259,7 +259,7 @@ type GetWatermarkResponse struct {
 
 func (x *GetWatermarkResponse) Reset() {
 	*x = GetWatermarkResponse{}
-	mi := &file_proto_revision_proto_msgTypes[5]
+	mi := &file_revision_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -271,7 +271,7 @@ func (x *GetWatermarkResponse) String() string {
 func (*GetWatermarkResponse) ProtoMessage() {}
 
 func (x *GetWatermarkResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_revision_proto_msgTypes[5]
+	mi := &file_revision_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -284,7 +284,7 @@ func (x *GetWatermarkResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetWatermarkResponse.ProtoReflect.Descriptor instead.
 func (*GetWatermarkResponse) Descriptor() ([]byte, []int) {
-	return file_proto_revision_proto_rawDescGZIP(), []int{5}
+	return file_revision_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *GetWatermarkResponse) GetWatermark() int64 {
@@ -294,11 +294,11 @@ func (x *GetWatermarkResponse) GetWatermark() int64 {
 	return 0
 }
 
-var File_proto_revision_proto protoreflect.FileDescriptor
+var File_revision_proto protoreflect.FileDescriptor
 
-const file_proto_revision_proto_rawDesc = "" +
+const file_revision_proto_rawDesc = "" +
 	"\n" +
-	"\x14proto/revision.proto\x12\bdovetail\"0\n" +
+	"\x0erevision.proto\x12\bdovetail\"0\n" +
 	"\x18AllocateRevisionsRequest\x12\x14\n" +
 	"\x05count\x18\x01 \x01(\x05R\x05count\"C\n" +
 	"\x19AllocateRevisionsResponse\x12\x14\n" +
@@ -314,22 +314,22 @@ const file_proto_revision_proto_rawDesc = "" +
 	"\x0fRevisionService\x12\\\n" +
 	"\x11AllocateRevisions\x12\".dovetail.AllocateRevisionsRequest\x1a#.dovetail.AllocateRevisionsResponse\x12M\n" +
 	"\fMarkComplete\x12\x1d.dovetail.MarkCompleteRequest\x1a\x1e.dovetail.MarkCompleteResponse\x12M\n" +
-	"\fGetWatermark\x12\x1d.dovetail.GetWatermarkRequest\x1a\x1e.dovetail.GetWatermarkResponseB\x10Z\x0edovetail/protob\x06proto3"
+	"\fGetWatermark\x12\x1d.dovetail.GetWatermarkRequest\x1a\x1e.dovetail.GetWatermarkResponseB!Z\x1fgithub.com/Azure/dovetail/protob\x06proto3"
 
 var (
-	file_proto_revision_proto_rawDescOnce sync.Once
-	file_proto_revision_proto_rawDescData []byte
+	file_revision_proto_rawDescOnce sync.Once
+	file_revision_proto_rawDescData []byte
 )
 
-func file_proto_revision_proto_rawDescGZIP() []byte {
-	file_proto_revision_proto_rawDescOnce.Do(func() {
-		file_proto_revision_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_proto_revision_proto_rawDesc), len(file_proto_revision_proto_rawDesc)))
+func file_revision_proto_rawDescGZIP() []byte {
+	file_revision_proto_rawDescOnce.Do(func() {
+		file_revision_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_revision_proto_rawDesc), len(file_revision_proto_rawDesc)))
 	})
-	return file_proto_revision_proto_rawDescData
+	return file_revision_proto_rawDescData
 }
 
-var file_proto_revision_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
-var file_proto_revision_proto_goTypes = []any{
+var file_revision_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
+var file_revision_proto_goTypes = []any{
 	(*AllocateRevisionsRequest)(nil),  // 0: dovetail.AllocateRevisionsRequest
 	(*AllocateRevisionsResponse)(nil), // 1: dovetail.AllocateRevisionsResponse
 	(*MarkCompleteRequest)(nil),       // 2: dovetail.MarkCompleteRequest
@@ -337,7 +337,7 @@ var file_proto_revision_proto_goTypes = []any{
 	(*GetWatermarkRequest)(nil),       // 4: dovetail.GetWatermarkRequest
 	(*GetWatermarkResponse)(nil),      // 5: dovetail.GetWatermarkResponse
 }
-var file_proto_revision_proto_depIdxs = []int32{
+var file_revision_proto_depIdxs = []int32{
 	0, // 0: dovetail.RevisionService.AllocateRevisions:input_type -> dovetail.AllocateRevisionsRequest
 	2, // 1: dovetail.RevisionService.MarkComplete:input_type -> dovetail.MarkCompleteRequest
 	4, // 2: dovetail.RevisionService.GetWatermark:input_type -> dovetail.GetWatermarkRequest
@@ -351,26 +351,26 @@ var file_proto_revision_proto_depIdxs = []int32{
 	0, // [0:0] is the sub-list for field type_name
 }
 
-func init() { file_proto_revision_proto_init() }
-func file_proto_revision_proto_init() {
-	if File_proto_revision_proto != nil {
+func init() { file_revision_proto_init() }
+func file_revision_proto_init() {
+	if File_revision_proto != nil {
 		return
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_revision_proto_rawDesc), len(file_proto_revision_proto_rawDesc)),
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_revision_proto_rawDesc), len(file_revision_proto_rawDesc)),
 			NumEnums:      0,
 			NumMessages:   6,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
-		GoTypes:           file_proto_revision_proto_goTypes,
-		DependencyIndexes: file_proto_revision_proto_depIdxs,
-		MessageInfos:      file_proto_revision_proto_msgTypes,
+		GoTypes:           file_revision_proto_goTypes,
+		DependencyIndexes: file_revision_proto_depIdxs,
+		MessageInfos:      file_revision_proto_msgTypes,
 	}.Build()
-	File_proto_revision_proto = out.File
-	file_proto_revision_proto_goTypes = nil
-	file_proto_revision_proto_depIdxs = nil
+	File_revision_proto = out.File
+	file_revision_proto_goTypes = nil
+	file_revision_proto_depIdxs = nil
 }

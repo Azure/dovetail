@@ -8,7 +8,7 @@ import (
 	"math"
 	"testing"
 
-	"go.etcd.io/etcd/api/v3/mvccpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 // TestPackInt64UnpackInt64 tests round-trip serialization of int64 values
