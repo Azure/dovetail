@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewCacheManager(t *testing.T) {
@@ -37,9 +39,7 @@ func TestNewCacheManager(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			cm := NewCacheManager(tt.cacheDir, tt.memorySize, tt.segmentSize, 0, 0)
-			if cm == nil {
-				t.Fatal("NewCacheManager returned nil")
-			}
+			require.NotNil(t, cm, "NewCacheManager returned nil")
 			if cm.cacheDir != tt.cacheDir {
 				t.Errorf("cacheDir = %q, want %q", cm.cacheDir, tt.cacheDir)
 			}

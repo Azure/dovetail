@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 	"time"
 )
 
@@ -913,9 +915,7 @@ func TestNewRevisionSequencer(t *testing.T) {
 		t.Parallel()
 		// Can't test with nil pool in production, but we can verify struct is created
 		seq := NewRevisionSequencer(nil, "my-instance")
-		if seq == nil {
-			t.Fatal("NewRevisionSequencer returned nil")
-		}
+		require.NotNil(t, seq, "NewRevisionSequencer returned nil")
 		if seq.instanceID != "my-instance" {
 			t.Errorf("instanceID = %s, want my-instance", seq.instanceID)
 		}
