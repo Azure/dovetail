@@ -40,6 +40,11 @@ type WatchPattern struct {
 	// refCount > 0 means local watchers exist
 	// refCount = 0 means this is a cluster pattern discovered from other instances
 	refCount int
+
+	// indexKey is a pre-computed WatchIndexKey for this pattern.
+	// Avoids per-Match allocations for SeqKey and PatternKey string concat.
+	// Populated at registration time; Key and SeqValue remain nil (set at write time).
+	indexKey WatchIndexKey
 }
 
 // WatchPatternType identifies the type of watch pattern
@@ -112,6 +117,7 @@ type WatchRegistry struct {
 	// Local watch patterns
 	exactWatches  map[string]*WatchPattern
 	prefixWatches map[string]*WatchPattern
+	prefixTrie    *prefixTrie // O(len(key)) prefix matching
 	rangeWatches  map[string]*WatchPattern
 
 	// Per-pattern mutexes for serializing sequence allocation
@@ -163,6 +169,7 @@ func NewWatchRegistry(store *Store, pool *pgxpool.Pool, instanceID string) *Watc
 	return &WatchRegistry{
 		exactWatches:              make(map[string]*WatchPattern),
 		prefixWatches:             make(map[string]*WatchPattern),
+		prefixTrie:                newPrefixTrie(),
 		rangeWatches:              make(map[string]*WatchPattern),
 		patternLocks:              make(map[string]*sync.Mutex),
 		store:                     store,
@@ -287,6 +294,7 @@ func (wr *WatchRegistry) Reset() {
 
 	wr.exactWatches = make(map[string]*WatchPattern)
 	wr.prefixWatches = make(map[string]*WatchPattern)
+	wr.prefixTrie = newPrefixTrie()
 	wr.rangeWatches = make(map[string]*WatchPattern)
 
 	wr.patternLocksMu.Lock()
@@ -309,10 +317,15 @@ func (wr *WatchRegistry) RegisterExact(key []byte) int64 {
 		return 0 // Refcount increment, peers already know this pattern
 	} else {
 		// Create new pattern with ref count of 1
+		keyCopy := append([]byte{}, key...)
 		pattern := &WatchPattern{
 			Type:     WatchPatternExact,
-			Key:      append([]byte{}, key...),
+			Key:      keyCopy,
 			refCount: 1,
+		}
+		pattern.indexKey = WatchIndexKey{
+			SeqKey:     wr.buildSequenceKey(WatchPatternExact, keyCopy, nil, nil),
+			PatternKey: string(keyCopy),
 		}
 		wr.exactWatches[keyStr] = pattern
 		wr.mu.Unlock()
@@ -341,12 +354,18 @@ func (wr *WatchRegistry) RegisterPrefix(prefix []byte) int64 {
 		return 0 // Refcount increment, peers already know this pattern
 	} else {
 		// Create new pattern with ref count of 1
+		prefixCopy := append([]byte{}, prefix...)
 		pattern := &WatchPattern{
 			Type:     WatchPatternPrefix,
-			Prefix:   append([]byte{}, prefix...),
+			Prefix:   prefixCopy,
 			refCount: 1,
 		}
+		pattern.indexKey = WatchIndexKey{
+			SeqKey:     wr.buildSequenceKey(WatchPatternPrefix, nil, prefixCopy, nil),
+			PatternKey: "prefix:" + string(prefixCopy),
+		}
 		wr.prefixWatches[prefixStr] = pattern
+		wr.prefixTrie.Insert(pattern.Prefix, pattern)
 		wr.mu.Unlock()
 
 		// Register in the backend synchronously for cluster visibility.
@@ -372,11 +391,17 @@ func (wr *WatchRegistry) RegisterRange(start, end []byte) int64 {
 		return 0 // Refcount increment, peers already know this pattern
 	} else {
 		// Create new pattern with ref count of 1
+		startCopy := append([]byte{}, start...)
+		endCopy := append([]byte{}, end...)
 		pattern := &WatchPattern{
 			Type:       WatchPatternRange,
-			RangeStart: append([]byte{}, start...),
-			RangeEnd:   append([]byte{}, end...),
+			RangeStart: startCopy,
+			RangeEnd:   endCopy,
 			refCount:   1,
+		}
+		pattern.indexKey = WatchIndexKey{
+			SeqKey:     wr.buildSequenceKey(WatchPatternRange, nil, nil, pattern),
+			PatternKey: "range:" + string(encodeRangePattern(startCopy, endCopy)),
 		}
 		wr.rangeWatches[rangeKey] = pattern
 		wr.mu.Unlock()
@@ -429,6 +454,7 @@ func (wr *WatchRegistry) UnregisterPrefix(prefix []byte) {
 		pattern.refCount--
 		if pattern.refCount <= 0 {
 			delete(wr.prefixWatches, prefixStr)
+			wr.prefixTrie.Remove([]byte(prefixStr))
 
 			// Clean up pattern lock to prevent memory leak
 			wr.patternLocksMu.Lock()
@@ -503,51 +529,21 @@ func (wr *WatchRegistry) Match(key []byte) []WatchIndexKey {
 	wr.mu.RLock()
 	defer wr.mu.RUnlock()
 
-	result := make([]WatchIndexKey, 0)
+	// Pre-allocate for typical case: 1 exact + 1-2 prefix + 0 range
+	result := make([]WatchIndexKey, 0, 4)
 
 	// Check exact match (O(1) lookup)
 	if pattern, exists := wr.exactWatches[string(key)]; exists {
-		// Use the registered pattern key, not the write key
-		// This ensures the seqKey matches what was registered
-		seqKey := wr.buildSequenceKey(WatchPatternExact, pattern.Key, nil, nil)
-		patternKey := string(pattern.Key)
-
-		result = append(result, WatchIndexKey{
-			Key:        nil, // Will be set during writeWatchIndexes after sequence is allocated
-			SeqKey:     seqKey,
-			SeqValue:   nil, // Will be set during writeWatchIndexes
-			PatternKey: patternKey,
-		})
+		result = append(result, pattern.indexKey)
 	}
 
-	// Check prefix matches - iterate through all prefix patterns
-	for _, pattern := range wr.prefixWatches {
-		if bytes.HasPrefix(key, pattern.Prefix) {
-			seqKey := wr.buildSequenceKey(WatchPatternPrefix, nil, pattern.Prefix, nil)
-			patternKey := "prefix:" + string(pattern.Prefix)
-
-			result = append(result, WatchIndexKey{
-				Key:        nil, // Will be set during writeWatchIndexes
-				SeqKey:     seqKey,
-				SeqValue:   nil, // Will be set during writeWatchIndexes
-				PatternKey: patternKey,
-			})
-		}
-	}
+	// Check prefix matches - O(len(key)) trie traversal, appends directly to result
+	wr.prefixTrie.MatchAll(key, &result)
 
 	// Check range matches - iterate through all range patterns
 	for _, pattern := range wr.rangeWatches {
 		if bytes.Compare(key, pattern.RangeStart) >= 0 && bytes.Compare(key, pattern.RangeEnd) < 0 {
-			seqKey := wr.buildSequenceKey(WatchPatternRange, nil, nil, pattern)
-			// Use length-prefixed encoding to handle keys with special characters
-			patternKey := "range:" + string(encodeRangePattern(pattern.RangeStart, pattern.RangeEnd))
-
-			result = append(result, WatchIndexKey{
-				Key:        nil, // Will be set during writeWatchIndexes
-				SeqKey:     seqKey,
-				SeqValue:   nil, // Will be set during writeWatchIndexes
-				PatternKey: patternKey,
-			})
+			result = append(result, pattern.indexKey)
 		}
 	}
 
@@ -1165,34 +1161,50 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 		case WatchPatternExact:
 			_, exists = wr.exactWatches[patternKey]
 			if !exists {
-				wr.exactWatches[patternKey] = &WatchPattern{
+				p := &WatchPattern{
 					Type:     WatchPatternExact,
 					Key:      pattern.Key,
 					refCount: 0, // Cluster pattern, not local
 				}
+				p.indexKey = WatchIndexKey{
+					SeqKey:     wr.buildSequenceKey(WatchPatternExact, pattern.Key, nil, nil),
+					PatternKey: string(pattern.Key),
+				}
+				wr.exactWatches[patternKey] = p
 				logger.Info("WatchRegistry: Added cluster exact pattern", "key", patternKey)
 			}
 
 		case WatchPatternPrefix:
 			_, exists = wr.prefixWatches[patternKey]
 			if !exists {
-				wr.prefixWatches[patternKey] = &WatchPattern{
+				p := &WatchPattern{
 					Type:     WatchPatternPrefix,
 					Prefix:   pattern.Prefix,
 					refCount: 0, // Cluster pattern, not local
 				}
+				p.indexKey = WatchIndexKey{
+					SeqKey:     wr.buildSequenceKey(WatchPatternPrefix, nil, pattern.Prefix, nil),
+					PatternKey: "prefix:" + string(pattern.Prefix),
+				}
+				wr.prefixWatches[patternKey] = p
+				wr.prefixTrie.Insert(pattern.Prefix, p)
 				logger.Info("WatchRegistry: Added cluster prefix pattern", "prefix", patternKey)
 			}
 
 		case WatchPatternRange:
 			_, exists = wr.rangeWatches[patternKey]
 			if !exists {
-				wr.rangeWatches[patternKey] = &WatchPattern{
+				p := &WatchPattern{
 					Type:       WatchPatternRange,
 					RangeStart: pattern.RangeStart,
 					RangeEnd:   pattern.RangeEnd,
 					refCount:   0, // Cluster pattern, not local
 				}
+				p.indexKey = WatchIndexKey{
+					SeqKey:     wr.buildSequenceKey(WatchPatternRange, nil, nil, p),
+					PatternKey: "range:" + string(encodeRangePattern(pattern.RangeStart, pattern.RangeEnd)),
+				}
+				wr.rangeWatches[patternKey] = p
 				logger.Info("WatchRegistry: Added cluster range pattern", "range", patternKey)
 			}
 		}
