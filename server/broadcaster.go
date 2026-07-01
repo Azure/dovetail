@@ -392,6 +392,8 @@ type WatcherInfo struct {
 	cancelFn context.CancelFunc
 
 	// watchID is the unique identifier for this watcher.
+	// Assigned once under b.mu in RegisterWithFilter before the struct
+	// becomes visible to other goroutines; immutable after that.
 	watchID int64
 
 	// notifyCh is used to signal watermark advances to the watcher goroutine.
@@ -805,11 +807,11 @@ func (p *patternPoller) snapshotWatchers() ([]*WatcherInfo, bool) {
 // Thread Safety: All public methods are thread-safe. Internal state is protected
 // by mu.
 type DefaultBroadcaster struct {
-	// mu protects watchers and watchID.
+	// mu protects watchers, watchID, and patternPollers.
 	mu sync.RWMutex
 
 	// watchID is the counter for generating unique watch IDs.
-	// Incremented under mu lock.
+	// Incremented under mu write lock in RegisterWithFilter.
 	watchID int64
 
 	// watchers maps watch IDs to their WatcherInfo.
@@ -929,47 +931,58 @@ func (b *DefaultBroadcaster) Open(ctx context.Context) error {
 }
 
 func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rangeEnd []byte, prevKv bool, progressNotify bool, filters []mvccpb.Event_EventType) int64 {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	// Pre-allocate watcher outside the lock — pure constructor, no shared state.
+	// watchID is assigned below under the lock before the struct becomes visible.
+	watcherInfo := NewWatcherInfo(0, startRev, key, rangeEnd, prevKv, progressNotify, filters)
 
-	b.watchID++
-	watcherInfo := NewWatcherInfo(b.watchID, startRev, key, rangeEnd, prevKv, progressNotify, filters)
-
-	// Override the default channel buffer size with the broadcaster's configured value
+	// Override the default channel buffer size with the broadcaster's configured value.
+	// watcherEventBufSize is immutable after construction, safe to read without lock.
 	if b.watcherEventBufSize > 0 && b.watcherEventBufSize != watcherEventChannelBufferSize {
 		watcherInfo.ch = make(chan watchEvent, b.watcherEventBufSize)
 	}
 
-	b.watchers[b.watchID] = watcherInfo
-
-	safeRev := b.store.SafeRevision()
-
-	// If startRev > 0, start a replay goroutine for historical events.
-	// The watcher is marked as replaying; after replay completes the defer in
-	// replayHistoricalEvents adds the watcher to the live patternPoller.
-	if startRev > 0 {
+	// Mark replaying before inserting into the map so concurrent readers
+	// (e.g., pollLoop) never observe the watcher in a live state prematurely.
+	needsReplay := startRev > 0
+	if needsReplay {
 		watcherInfo.setReplaying(true)
+	}
+
+	// === Critical section: assign ID, insert into map, wire up poller ===
+	b.mu.Lock()
+	b.watchID++
+	id := b.watchID
+	watcherInfo.watchID = id
+	b.watchers[id] = watcherInfo
+
+	if needsReplay {
 		b.wg.Add(1)
-		go b.replayHistoricalEvents(b.ctx, watcherInfo)
 	} else {
 		// No historical replay needed — add to pattern poller for live polling.
 		b.addToPatternPoller(watcherInfo)
 	}
+	b.mu.Unlock()
 
+	// Spawn replay goroutine outside the lock — wg.Add(1) already done.
+	if needsReplay {
+		go b.replayHistoricalEvents(b.ctx, watcherInfo)
+	}
+
+	// Logging and store reads are lock-free (atomic reads).
 	logger.Info("Watcher registered",
-		"watchID", b.watchID,
+		"watchID", id,
 		"startRev", startRev,
 		"key", string(key),
 		"rangeEnd", string(rangeEnd),
 		"prevKv", prevKv,
 		"progressNotify", progressNotify,
 		"filters", len(filters),
-		"safeRevision", safeRev,
+		"safeRevision", b.store.SafeRevision(),
 		"maxCommittedRevision", b.store.Revision(),
-		"needsReplay", startRev > 0,
+		"needsReplay", needsReplay,
 	)
 
-	return b.watchID
+	return id
 }
 
 func (b *DefaultBroadcaster) Get(watchID int64) *WatcherInfo {

@@ -5019,3 +5019,186 @@ func TestPollEvents_HitLimit_AdvancesCursorToScanFrontier(t *testing.T) {
 		})
 	}
 }
+
+// ============================================================
+// Benchmarks
+// ============================================================
+
+// BenchmarkRegisterWithFilter_Contention measures registration throughput under
+// concurrent pressure. Multiple goroutines register watchers simultaneously,
+// exercising the lock contention path. Lower ns/op = less time holding the lock.
+func BenchmarkRegisterWithFilter_Contention(b *testing.B) {
+	newBroadcaster := func(b *testing.B) (*DefaultBroadcaster, context.CancelFunc) {
+		b.Helper()
+		store := &mockBroadcasterStorer{
+			safeRevisionFn: func() int64 { return 0 },
+			revisionFn:     func() int64 { return 0 },
+			snapshotFn: func(ctx context.Context) (*Snapshot, error) {
+				return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			},
+		}
+		bc := NewBroadcaster(store).(*DefaultBroadcaster)
+		ctx, cancel := context.WithCancel(context.Background())
+		if err := bc.Open(ctx); err != nil {
+			b.Fatalf("Open: %v", err)
+		}
+		b.Cleanup(func() {
+			bc.Close()
+			cancel()
+		})
+		return bc, cancel
+	}
+
+	b.Run("parallel_no_replay", func(b *testing.B) {
+		bc, _ := newBroadcaster(b)
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				id := bc.RegisterWithFilter(0, []byte("/registry/pods/default/pod-x"), []byte("/registry/pods/default/pod-y"), false, false, nil)
+				bc.Unregister(id)
+			}
+		})
+	})
+
+	b.Run("parallel_with_replay", func(b *testing.B) {
+		bc, _ := newBroadcaster(b)
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				id := bc.RegisterWithFilter(5, []byte("/registry/pods/default/pod-x"), []byte("/registry/pods/default/pod-y"), false, false, nil)
+				bc.Unregister(id)
+			}
+		})
+	})
+
+	b.Run("parallel_mixed", func(b *testing.B) {
+		bc, _ := newBroadcaster(b)
+		var counter atomic.Int64
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				n := counter.Add(1)
+				var startRev int64
+				if n%3 == 0 {
+					startRev = 5 // 1/3 need replay
+				}
+				id := bc.RegisterWithFilter(startRev, []byte("/registry/pods/default/pod-x"), []byte("/registry/pods/default/pod-y"), false, false, nil)
+				bc.Unregister(id)
+			}
+		})
+	})
+}
+
+// BenchmarkRegisterWithFilter_ContentionWithReaders measures registration
+// throughput when concurrent readers (Get, WatcherHealthStats) compete for
+// RLock. This demonstrates the improvement from holding the write lock for
+// less time — readers are blocked for a shorter window.
+func BenchmarkRegisterWithFilter_ContentionWithReaders(b *testing.B) {
+	store := &mockBroadcasterStorer{
+		safeRevisionFn: func() int64 { return 0 },
+		revisionFn:     func() int64 { return 0 },
+		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
+			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+		},
+	}
+
+	broadcaster := NewBroadcaster(store).(*DefaultBroadcaster)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := broadcaster.Open(ctx); err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+
+	// Pre-populate some watchers so readers have work to do.
+	for i := 0; i < 100; i++ {
+		broadcaster.RegisterWithFilter(0, []byte("/registry/pods/default/pod-preload"), nil, false, false, nil)
+	}
+
+	done := make(chan struct{})
+	var bgWg sync.WaitGroup
+
+	// Background reader goroutines competing for RLock.
+	for i := 0; i < 4; i++ {
+		bgWg.Add(1)
+		go func() {
+			defer bgWg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					broadcaster.Get(1)
+					broadcaster.WatcherHealthStats()
+				}
+			}
+		}()
+	}
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			id := broadcaster.RegisterWithFilter(0, []byte("/registry/pods/default/pod-x"), nil, false, false, nil)
+			broadcaster.Unregister(id)
+		}
+	})
+	b.StopTimer()
+	close(done)
+	bgWg.Wait()
+	broadcaster.Close()
+}
+
+// BenchmarkRegisterWithFilter_ReaderLatency measures how quickly readers (Get)
+// can complete while writers are continuously registering watchers. This directly
+// demonstrates the benefit of reduced lock hold time: lower reader tail latency.
+func BenchmarkRegisterWithFilter_ReaderLatency(b *testing.B) {
+	store := &mockBroadcasterStorer{
+		safeRevisionFn: func() int64 { return 0 },
+		revisionFn:     func() int64 { return 0 },
+		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
+			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+		},
+	}
+
+	broadcaster := NewBroadcaster(store).(*DefaultBroadcaster)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := broadcaster.Open(ctx); err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+
+	// Pre-populate watchers.
+	for i := 0; i < 50; i++ {
+		broadcaster.RegisterWithFilter(0, []byte("/registry/pods/default/pod-preload"), nil, false, false, nil)
+	}
+
+	done := make(chan struct{})
+	var bgWg sync.WaitGroup
+
+	// Background writers creating continuous lock pressure.
+	for i := 0; i < 8; i++ {
+		bgWg.Add(1)
+		go func() {
+			defer bgWg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					id := broadcaster.RegisterWithFilter(0, []byte("/registry/pods/default/pod-writer"), nil, false, false, nil)
+					broadcaster.Unregister(id)
+				}
+			}
+		}()
+	}
+
+	// Measure reader throughput — each b.N iteration is one Get() call.
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			broadcaster.Get(1)
+		}
+	})
+	b.StopTimer()
+	close(done)
+	bgWg.Wait()
+	broadcaster.Close()
+}
