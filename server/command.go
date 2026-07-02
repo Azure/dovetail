@@ -411,9 +411,10 @@ type CommandQueue struct {
 	nextExecutor uint64
 
 	// Batch processing configuration
-	maxBatchSize   int
-	maxBatchWaitMs int
-	batchTimeout   time.Duration // Context timeout for executing a single batch group
+	maxBatchSize    int
+	maxBatchWaitMs  int
+	timerFlushMode  bool          // If true, use timer-based flushing instead of drain-then-flush
+	batchTimeout    time.Duration // Context timeout for executing a single batch group
 
 	// Background cache processing
 	cacheCh chan []struct {
@@ -459,7 +460,7 @@ type inFlightBatch struct {
 }
 
 // NewCommandQueue creates a new command queue with round-robin distribution
-func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue {
+func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int, timerFlushMode bool) *CommandQueue {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	// Use defaults if not specified
@@ -495,6 +496,7 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 		maxRetries:     maxRetries,
 		maxBatchSize:   maxBatchSize,
 		maxBatchWaitMs: maxBatchWaitMs,
+		timerFlushMode: timerFlushMode,
 		ctx:            ctx,
 		cancel:         cancel,
 		nextExecutor:   0,
@@ -516,11 +518,16 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 	numExecutors := getCommandQueueNumExecutors(s.opts)
 	cq.executors = make([]*Executor, numExecutors)
 
+	flushMode := "drain-then-flush"
+	if cq.timerFlushMode {
+		flushMode = "timer"
+	}
+
 	logger.Info("CommandQueue initialized",
 		"executors", numExecutors,
 		"maxBatchSize", cq.maxBatchSize,
 		"maxBatchWaitMs", cq.maxBatchWaitMs,
-		"flushMode", "drain-then-flush")
+		"flushMode", flushMode)
 
 	// Limit concurrent in-flight batches per executor to prevent connection pool exhaustion.
 	// With 4 executors and 5 in-flight batches each, max concurrent batches = 20,
@@ -675,6 +682,11 @@ func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (interface{}, e
 func (e *Executor) run() {
 	defer e.queue.executorWg.Done()
 
+	if e.queue.timerFlushMode {
+		e.runTimerFlush()
+		return
+	}
+
 	// Safety-net timer — prevents theoretical infinite accumulation if commands
 	// arrive at exactly the rate that the drain loop always finds one more.
 	// This is a backstop, not the primary flush mechanism.
@@ -800,6 +812,61 @@ func (e *Executor) run() {
 
 		// Reset safety timer after each flush cycle.
 		resetTimer(safetyTimer, safetyInterval)
+	}
+}
+
+// runTimerFlush implements timer-based batching: collect commands for up to
+// maxBatchWaitMs, then flush the entire accumulated batch. This trades latency
+// (each command waits up to maxBatchWaitMs) for throughput (larger batches
+// amortize PG round-trip and WaitForRevision costs).
+func (e *Executor) runTimerFlush() {
+	interval := time.Duration(e.queue.maxBatchWaitMs) * time.Millisecond
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-e.ctx.Done():
+			e.flushAndShutdown()
+			return
+
+		case <-ticker.C:
+			// Timer fired — flush whatever has accumulated.
+			e.batchMu.Lock()
+			hasBatch := len(e.batch.commands) > 0
+			e.batchMu.Unlock()
+			if hasBatch {
+				e.executeBatch()
+				e.queue.metrics.timerFlushes.Add(1)
+			}
+
+		case cmd, ok := <-e.inputCh:
+			if !ok {
+				e.flushAndShutdown()
+				return
+			}
+
+			e.batchMu.Lock()
+			if e.canAddToBatchLocked(cmd) {
+				e.addToBatchLocked(cmd)
+			} else {
+				// Key conflict — must flush current batch before adding.
+				e.batchMu.Unlock()
+				e.executeBatch()
+				e.queue.metrics.conflictFlushes.Add(1)
+				e.batchMu.Lock()
+				e.addToBatchLocked(cmd)
+			}
+			batchLen := len(e.batch.commands)
+			e.batchMu.Unlock()
+
+			// Flush immediately if batch is full (don't wait for timer).
+			if batchLen >= e.queue.maxBatchSize {
+				e.executeBatch()
+				e.queue.metrics.sizeFlushes.Add(1)
+				ticker.Reset(interval)
+			}
+		}
 	}
 }
 

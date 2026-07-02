@@ -113,10 +113,11 @@ var (
 	leasePoolMaxConns int32
 	leasePoolMinConns int32
 	// Batching configuration
-	writeBatchSize   int
-	writeBatchWaitMs int
-	readBatchSize    int
-	readBatchWaitMs  int
+	writeBatchSize      int
+	writeBatchWaitMs    int
+	writeTimerFlushMode bool
+	readBatchSize       int
+	readBatchWaitMs     int
 	// Leader election configuration
 	leaderHeartbeatInterval string
 	leaderLeaseTimeout      string
@@ -296,6 +297,7 @@ var envVarBindings = []envVarBinding{
 	// Batching
 	{flag: "write-batch-size", envVar: "DOVETAIL_WRITE_BATCH_SIZE"},
 	{flag: "write-batch-wait-ms", envVar: "DOVETAIL_WRITE_BATCH_WAIT_MS"},
+	{flag: "write-flush-mode-timer", envVar: "DOVETAIL_WRITE_FLUSH_MODE_TIMER"},
 	{flag: "read-batch-size", envVar: "DOVETAIL_READ_BATCH_SIZE"},
 	{flag: "read-batch-wait-ms", envVar: "DOVETAIL_READ_BATCH_WAIT_MS"},
 
@@ -632,6 +634,7 @@ func main() {
 	// Batching configuration flags
 	rootCmd.Flags().IntVar(&writeBatchSize, "write-batch-size", 1000, "Maximum commands per write batch")
 	rootCmd.Flags().IntVar(&writeBatchWaitMs, "write-batch-wait-ms", 10, "Maximum wait time (ms) before flushing write batch")
+	rootCmd.Flags().BoolVar(&writeTimerFlushMode, "write-flush-mode-timer", false, "Use timer-based batching (collect for batch-wait-ms then flush) instead of drain-then-flush")
 	rootCmd.Flags().IntVar(&readBatchSize, "read-batch-size", 500, "Maximum queries per read batch")
 	rootCmd.Flags().IntVar(&readBatchWaitMs, "read-batch-wait-ms", 5, "Maximum wait time (ms) before flushing read batch")
 
@@ -1166,10 +1169,11 @@ func runServer(cmd *cobra.Command, args []string) error {
 		CacheMemorySize:  cacheMemorySize,
 		CacheSegmentSize: cacheSegmentSize,
 		// Batching configuration (resolved by PreRunE hook)
-		WriteBatchSize:   writeBatchSize,
-		WriteBatchWaitMs: writeBatchWaitMs,
-		ReadBatchSize:    readBatchSize,
-		ReadBatchWaitMs:  readBatchWaitMs,
+		WriteBatchSize:      writeBatchSize,
+		WriteBatchWaitMs:    writeBatchWaitMs,
+		WriteTimerFlushMode: writeTimerFlushMode,
+		ReadBatchSize:       readBatchSize,
+		ReadBatchWaitMs:     readBatchWaitMs,
 		// Request limits
 		MaxRequestBytes: maxRequestBytes,
 		MaxDeleteRange:  maxDeleteRange,

@@ -80,8 +80,9 @@ type Options struct {
 	CacheSegmentSize int64  // Segment size for cache in bytes
 
 	// Batching configuration
-	WriteBatchSize   int // Maximum commands per write batch
-	WriteBatchWaitMs int // Maximum wait time (ms) before flushing write batch
+	WriteBatchSize      int  // Maximum commands per write batch
+	WriteBatchWaitMs    int  // Maximum wait time (ms) before flushing write batch
+	WriteTimerFlushMode bool // If true, use timer-based batching (collect-then-flush) instead of drain-then-flush
 	ReadBatchSize    int // Maximum queries per read batch
 	ReadBatchWaitMs  int // Maximum wait time (ms) before flushing read batch
 
@@ -364,7 +365,7 @@ func NewServer(opts *Options) (*Server, error) {
 	}
 
 	// Initialize command queue for batching operations
-	s.commandQueue = NewCommandQueue(s, opts.WriteBatchSize, opts.WriteBatchWaitMs)
+	s.commandQueue = NewCommandQueue(s, opts.WriteBatchSize, opts.WriteBatchWaitMs, opts.WriteTimerFlushMode)
 
 	// Initialize lease batcher to coalesce concurrent lease ops onto few connections
 	s.leaseBatcher = newLeaseBatcher(s)
