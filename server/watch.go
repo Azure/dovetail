@@ -1520,29 +1520,46 @@ func (s *Server) eventMatchesWatcher(evt *mvccpb.Event, watcher *WatcherInfo) bo
 		return false
 	}
 
+	return eventMatchesKeyAndFilters(evt, watcher.key, watcher.rangeEnd, watcher.filters)
+}
+
+// eventMatchesKeyAndFilters checks whether an event's key and type match a
+// watcher's key range and type filter configuration. This is the shared core
+// logic used by both (*Server).eventMatchesWatcher and
+// (*DefaultBroadcaster).eventMatchesWatcher.
+//
+// Key matching:
+//   - If key is empty: matches all keys
+//   - If rangeEnd is empty: exact key match
+//   - If rangeEnd is non-empty: range match [key, rangeEnd)
+//
+// Type matching:
+//   - If filters is empty: matches all types
+//   - If filters is non-empty: event type must be in the list
+func eventMatchesKeyAndFilters(evt *mvccpb.Event, key, rangeEnd []byte, filters []mvccpb.Event_EventType) bool {
 	// Check key matching
-	if len(watcher.key) > 0 {
-		if len(watcher.rangeEnd) == 0 {
+	if len(key) > 0 {
+		if len(rangeEnd) == 0 {
 			// Single key watch
-			if !bytes.Equal(watcher.key, evt.Kv.Key) {
+			if !bytes.Equal(key, evt.Kv.Key) {
 				return false
 			}
 		} else {
 			// Range watch: [key, rangeEnd)
-			// Key must be >= watcher.key AND < watcher.rangeEnd
-			if bytes.Compare(evt.Kv.Key, watcher.key) < 0 {
+			// Key must be >= key AND < rangeEnd
+			if bytes.Compare(evt.Kv.Key, key) < 0 {
 				return false
 			}
-			if bytes.Compare(evt.Kv.Key, watcher.rangeEnd) >= 0 {
+			if bytes.Compare(evt.Kv.Key, rangeEnd) >= 0 {
 				return false
 			}
 		}
 	}
 
 	// Check event type filters
-	if len(watcher.filters) > 0 {
+	if len(filters) > 0 {
 		matched := false
-		for _, filter := range watcher.filters {
+		for _, filter := range filters {
 			if evt.Type == filter {
 				matched = true
 				break
