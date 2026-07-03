@@ -2483,40 +2483,7 @@ func (b *DefaultBroadcaster) NotifyKeys(matchedPatternKeys map[string]struct{}) 
 //   - If watcher.filters is empty: matches all types
 //   - If watcher.filters is non-empty: event type must be in the list
 func (b *DefaultBroadcaster) eventMatchesWatcher(evt *mvccpb.Event, watcher *WatcherInfo) bool {
-	// Check key matching
-	if len(watcher.Key()) > 0 {
-		if len(watcher.RangeEnd()) == 0 {
-			// Single key watch
-			if !bytes.Equal(watcher.Key(), evt.Kv.Key) {
-				return false
-			}
-		} else {
-			// Range watch: [key, rangeEnd)
-			// Key must be >= watcher.key AND < watcher.rangeEnd
-			if bytes.Compare(evt.Kv.Key, watcher.Key()) < 0 {
-				return false
-			}
-			if bytes.Compare(evt.Kv.Key, watcher.RangeEnd()) >= 0 {
-				return false
-			}
-		}
-	}
-
-	// Check event type filters
-	if len(watcher.Filters()) > 0 {
-		matched := false
-		for _, filter := range watcher.Filters() {
-			if evt.Type == filter {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
-	}
-
-	return true
+	return eventMatchesKeyAndFilters(evt, watcher.Key(), watcher.RangeEnd(), watcher.Filters())
 }
 
 // sendPeriodicProgress sends periodic progress notifications to eligible watchers.
