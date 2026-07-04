@@ -17,24 +17,26 @@ import (
 //
 // Timeline:
 //
-//	Phase 1 (warm-up):     Create initial keys + start watches
-//	Phase 2 (ramp-up):     Bulk create keys to target count
+//	Phase 1 (seed):        Bulk create initial keys with NO watches attached
+//	Phase 2 (watch attach):Start watches after seed data exists
 //	Phase 3 (steady-state): Concurrent updates + reads + lease keepalive
 //	Phase 4 (cooldown):    Delete keys, measure watch delivery
 type Runner struct {
-	clients      []*clientv3.Client
-	watchClients []*clientv3.Client
-	cfg          Config
-	reporter     *Reporter
+	clients       []*clientv3.Client
+	watchClients  []*clientv3.Client
+	readerClients []*clientv3.Client
+	cfg           Config
+	reporter      *Reporter
 }
 
 // NewRunner creates a Runner.
-func NewRunner(clients []*clientv3.Client, watchClients []*clientv3.Client, cfg Config, reporter *Reporter) *Runner {
+func NewRunner(clients []*clientv3.Client, watchClients []*clientv3.Client, readerClients []*clientv3.Client, cfg Config, reporter *Reporter) *Runner {
 	return &Runner{
-		clients:      clients,
-		watchClients: watchClients,
-		cfg:          cfg,
-		reporter:     reporter,
+		clients:       clients,
+		watchClients:  watchClients,
+		readerClients: readerClients,
+		cfg:           cfg,
+		reporter:      reporter,
 	}
 }
 
@@ -52,21 +54,10 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	start := time.Now()
 
-	// Phase 1: Start watches (they need to be active before writes begin)
-	fmt.Println("[phase 1] Starting watch streams...")
-	watcher := NewWatcher(r.watchClients, r.cfg, r.reporter)
-	cancelWatches, watchWg := watcher.Start(ctx)
-	defer func() {
-		cancelWatches()
-		watchWg.Wait()
-	}()
-
-	// Give watches a moment to establish
-	time.Sleep(2 * time.Second)
-	fmt.Printf("[phase 1] %d watches active\n", watcher.Active())
-
-	// Phase 2: Ramp-up — bulk create keys across multiple resource type prefixes
-	fmt.Printf("[phase 2] Creating %d keys (ramp-up)...\n", totalKeys)
+	// Phase 1: Seed — bulk create keys across multiple resource type prefixes
+	// with NO watches attached. This avoids benchmarking a watch-fanout storm
+	// during initial population and better reflects steady-state behavior.
+	fmt.Printf("[phase 1] Creating %d keys (seed)...\n", totalKeys)
 	phaseStart := time.Now()
 	writer := NewWriter(r.clients, r.cfg, r.reporter)
 
@@ -83,7 +74,20 @@ func (r *Runner) Run(ctx context.Context) error {
 		keys := writer.CreateKeys(ctx, b.count, b.prefix)
 		allKeys = append(allKeys, keys...)
 	}
-	fmt.Printf("[phase 2] Created %d keys total in %s\n", len(allKeys), time.Since(phaseStart).Round(time.Second))
+	fmt.Printf("[phase 1] Created %d keys total in %s\n", len(allKeys), time.Since(phaseStart).Round(time.Second))
+
+	// Phase 2: Start watches after seed data exists
+	fmt.Println("[phase 2] Starting watch streams...")
+	watcher := NewWatcher(r.watchClients, r.cfg, r.reporter)
+	cancelWatches, watchWg := watcher.Start(ctx)
+	defer func() {
+		cancelWatches()
+		watchWg.Wait()
+	}()
+
+	// Give watches a moment to establish
+	time.Sleep(2 * time.Second)
+	fmt.Printf("[phase 2] %d watches active\n", watcher.Active())
 
 	// Phase 3: Steady state — concurrent updates, reads, and leases
 	fmt.Printf("[phase 3] Steady state (%s): updates + reads + leases\n", r.cfg.SteadyDuration)
@@ -107,7 +111,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	}()
 
 	// Start reader (simulates LIST/GET cache misses)
-	reader := NewReader(r.clients, r.cfg, r.reporter)
+	reader := NewReader(r.readerClients, r.cfg, r.reporter)
 	steadyWg.Add(1)
 	go func() {
 		defer steadyWg.Done()

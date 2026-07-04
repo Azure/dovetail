@@ -23,8 +23,9 @@ type Config struct {
 	LeaseCount   int // Number of leases to maintain (default 5000)
 	LeaseTTL     int // Lease TTL in seconds (default 10)
 	ChurnRatio   int // Update-to-create ratio (default 4, meaning 4 updates per create)
-	RangeQPS     int // Range/list queries per second (default 500)
-	RangePrefixN int // Number of prefixes to list (default 10)
+	RangeQPS          int // Range/list queries per second (default 500)
+	RangePrefixN      int // Number of prefixes to list (default 10)
+	ReaderConcurrency int // Max concurrent reader goroutines (default 10)
 
 	// Dataset shape controls (additive; defaults preserve legacy behavior).
 	KeyLength    int    // If >0, pad keys to this byte length. 0 = natural length.
@@ -59,8 +60,9 @@ func DefaultConfig() Config {
 		LeaseCount:       5000,
 		LeaseTTL:         10,
 		ChurnRatio:       4,
-		RangeQPS:         500,
-		RangePrefixN:     10,
+		RangeQPS:          500,
+		RangePrefixN:      10,
+		ReaderConcurrency: 10,
 		KeyLength:        0,
 		ValueEntropy:     entropyRandom,
 		Resources:        "",
