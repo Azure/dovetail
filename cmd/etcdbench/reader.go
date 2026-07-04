@@ -44,7 +44,7 @@ func (r *Reader) Run(ctx context.Context, keys []string, duration time.Duration)
 
 	limiter := rate.NewLimiter(rate.Limit(r.cfg.RangeQPS), r.cfg.RangeQPS)
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, r.cfg.Concurrency/4)
+	sem := make(chan struct{}, r.cfg.ReaderConcurrency)
 
 	deadline := time.After(duration)
 	startTime := time.Now()

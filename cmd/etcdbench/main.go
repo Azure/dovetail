@@ -60,6 +60,7 @@ func main() {
 	flag.IntVar(&cfg.LeaseTTL, "lease-ttl", cfg.LeaseTTL, "Lease TTL in seconds")
 	flag.IntVar(&cfg.ChurnRatio, "churn-ratio", cfg.ChurnRatio, "Update-to-create QPS ratio during steady state")
 	flag.IntVar(&cfg.RangeQPS, "range-qps", cfg.RangeQPS, "Range/list query rate")
+	flag.IntVar(&cfg.ReaderConcurrency, "reader-concurrency", cfg.ReaderConcurrency, "Maximum concurrent reader goroutines")
 
 	// Dataset shape flags
 	flag.IntVar(&cfg.KeyLength, "key-length", cfg.KeyLength, "If >0, pad keys to this byte length (default 0 = natural length)")
@@ -154,6 +155,20 @@ func main() {
 	}()
 	fmt.Printf("Created %d watch client connections\n", numClients)
 
+	// Create separate client pool for readers to isolate range/list traffic from
+	// write and watch traffic. This avoids benchmark-induced queueing artifacts.
+	readerClients, err := createClients(cfg, 10)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to create reader clients: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() {
+		for _, c := range readerClients {
+			c.Close()
+		}
+	}()
+	fmt.Printf("Created %d reader client connections\n", 10)
+
 	// Setup context with signal handling
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -176,7 +191,7 @@ func main() {
 			os.Exit(1)
 		}
 	case "full":
-		runner := NewRunner(clients, watchClients, cfg, reporter)
+		runner := NewRunner(clients, watchClients, readerClients, cfg, reporter)
 		if err := runner.Run(ctx); err != nil && err != context.Canceled {
 			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
 			os.Exit(1)
