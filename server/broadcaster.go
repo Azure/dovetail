@@ -1353,7 +1353,12 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 	}
 
 	// Query watch index with LIMIT.
-	iter, err := snap.snapshot.ScanWatchIndex(ctx, p.backendPatternType, p.backendPatternKey,
+	backendSnap := snap.snapshot
+	if backendSnap == nil {
+		snap.Close()
+		return false, fmt.Errorf("watch snapshot backend is nil")
+	}
+	iter, err := backendSnap.ScanWatchIndex(ctx, p.backendPatternType, p.backendPatternKey,
 		minRevision, safeRev, minSequence, b.watchIndexScanLimit)
 	if err != nil {
 		snap.Close()

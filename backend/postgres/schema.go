@@ -346,8 +346,10 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 		return fmt.Errorf("failed to create kv_latest table: %w", err)
 	}
 
-	// Migration: Add denormalized columns to kv_latest for range query optimization.
-	// These columns eliminate the need to JOIN kv_events for filtering and sorting.
+	// kv_latest is intentionally metadata-only. Latest value bytes live only in
+	// kv_events and must be materialized via joins/event fetch on read paths that
+	// need them. Denormalized metadata columns below keep range filtering/sorting
+	// off the hot value path.
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS mod_revision BIGINT`)
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS create_revision BIGINT`)
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS lease_id BIGINT DEFAULT 0`)
@@ -360,7 +362,10 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS prev_event_id BIGINT DEFAULT 0`)
 
 	// Backfill migration: populate new columns from kv_events for existing data.
-	// Only updates rows where mod_revision IS NULL (not yet backfilled).
+	// NOTE: This branch assumes fresh schema creation for benchmarking and tests,
+	// so these legacy backfills are retained only for defensive no-op compatibility.
+	// They can be removed entirely in a future schema cleanup once old layouts are
+	// no longer supported.
 	_, _ = pool.Exec(ddlCtx, `
 		UPDATE kv_latest l
 		SET mod_revision = e.mod_revision,

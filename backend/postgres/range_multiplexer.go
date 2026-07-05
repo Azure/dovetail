@@ -440,7 +440,8 @@ func (w *rangeWorker) executeBatch() {
 }
 
 // buildRangeQuery builds a dynamic SQL query for a range request.
-// The query reads from kv_latest directly (denormalized columns).
+// The query reads metadata only from kv_latest; value materialization happens
+// later via kv_events/event-fetch paths for requests that need full values.
 // Lease expiration is NOT filtered — expired-lease keys remain visible until
 // the background expiration worker generates a DELETE event, matching etcd semantics.
 func buildRangeQuery(req *RangeRequest) (string, []interface{}) {
