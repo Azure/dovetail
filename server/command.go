@@ -1766,7 +1766,8 @@ type CacheEntry struct {
 	Value []byte
 }
 
-// prefetchKeysFromEvents uses split queries with event_id caching for efficient prefetch.
+// prefetchKeysFromEvents uses kv_latest event IDs plus kv_events materialization for
+// efficient prefetch. kv_latest remains metadata-only; value bytes come from kv_events.
 // This works with any backend that supports event-based storage (kv_events/kv_latest tables).
 // Step 1: Batch check bitcache for all event_ids
 // Step 2: Query kv_events only for cache misses

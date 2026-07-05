@@ -1199,7 +1199,8 @@ func (b *Backend) BatchGetEventsByIDsDirect(ctx context.Context, eventIDs []int6
 
 // GetLatestEventDirect fetches the latest event for a key using a direct pool query.
 // This avoids acquiring a dedicated connection, reducing pool contention under high load.
-// The pool internally manages connection checkout/return for the single query.
+// The query joins kv_latest to kv_events because kv_latest is metadata-only and
+// does not denormalize value bytes.
 func (b *Backend) GetLatestEventDirect(ctx context.Context, key []byte) (*backend.Event, bool, error) {
 	// Use the key lookup batcher - batches multiple concurrent lookups into single query
 	if b.keyLookupBatcher != nil {

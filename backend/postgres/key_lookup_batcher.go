@@ -446,8 +446,8 @@ func (w *keyLookupWorker) executeBatch() {
 
 	w.batcher.metrics.keysProcessed.Add(int64(len(w.keys)))
 
-	// Execute single batch query: SELECT ... WHERE key = ANY($1)
-	// This fetches all requested keys in one round-trip
+	// Execute single batch query by joining kv_latest metadata to kv_events values.
+	// kv_latest is metadata-only, so value bytes always come from kv_events.
 	queryStart := time.Now()
 	rows, err := w.conn.Query(w.ctx, `
 		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
