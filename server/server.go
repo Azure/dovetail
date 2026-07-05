@@ -123,6 +123,8 @@ type Options struct {
 	WriteMaxRetries         int           // Max retries for write conflicts (default 10)
 	WriteMaxInflightBatches int           // Max concurrent in-flight batches per executor (default 5)
 	WriteBatchTimeout       time.Duration // Context timeout for executing a single batch group (default 30s)
+	WriteCommitSkewWindow   int64         // Max revision lead allowed before completion briefly waits (default 128)
+	WriteCommitSkewMaxWait  time.Duration // Max delay before publishing a far-ahead completion (default 2ms)
 	CacheChannelBufferSize  int           // Capacity of the async cache write channel (default 10000)
 
 	// Watch system tuning (C3)

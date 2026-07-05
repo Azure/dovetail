@@ -45,6 +45,15 @@ const (
 	// each, max concurrent batches = 20, well within pool limits.
 	maxInFlightBatchesPerExecutor = 5
 
+	// commitSkewRevisionWindow limits how far ahead a completed batch may publish
+	// revisions beyond the current visible revision before briefly waiting for older
+	// batches to catch up. This reduces large prefix holes without serializing execution.
+	commitSkewRevisionWindow = int64(128)
+
+	// commitSkewMaxWait bounds how long a completed batch may wait for the visible
+	// revision to advance before publishing anyway.
+	commitSkewMaxWait = 2 * time.Millisecond
+
 	// goSchedThreshold is the batch size below which the drain loop yields the CPU
 	// once via runtime.Gosched() before flushing. This gives in-flight Submit() calls
 	// a chance to enqueue their commands, improving batch sizes under moderate load.
@@ -421,6 +430,8 @@ type CommandQueue struct {
 		Value []byte
 	}
 
+	commitSkew commitSkewControl
+
 	// Metrics tracking
 	metrics *CommandQueueMetrics
 
@@ -430,6 +441,11 @@ type CommandQueue struct {
 	executorWg sync.WaitGroup // WaitGroup for executors only
 	cacheWg    sync.WaitGroup // WaitGroup for cache worker only
 	metricsWg  sync.WaitGroup // WaitGroup for metrics logger
+}
+
+type commitSkewControl struct {
+	window  int64
+	maxWait time.Duration
 }
 
 // Executor represents one independent executor with its own batch
@@ -475,6 +491,8 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 	cacheChBufSize := cacheChannelBufferSize
 	maxInflight := maxInFlightBatchesPerExecutor
 	batchTimeout := batchExecutionTimeout
+	commitSkewWindow := commitSkewRevisionWindow
+	commitSkewMaxWaitDuration := commitSkewMaxWait
 	if s.opts != nil {
 		if s.opts.WriteMaxRetries > 0 {
 			maxRetries = s.opts.WriteMaxRetries
@@ -487,6 +505,12 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 		}
 		if s.opts.WriteBatchTimeout > 0 {
 			batchTimeout = s.opts.WriteBatchTimeout
+		}
+		if s.opts.WriteCommitSkewWindow > 0 {
+			commitSkewWindow = s.opts.WriteCommitSkewWindow
+		}
+		if s.opts.WriteCommitSkewMaxWait > 0 {
+			commitSkewMaxWaitDuration = s.opts.WriteCommitSkewMaxWait
 		}
 	}
 
@@ -506,6 +530,10 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 			lastTime: time.Now(),
 		},
 		batchTimeout: batchTimeout,
+		commitSkew: commitSkewControl{
+			window:  commitSkewWindow,
+			maxWait: commitSkewMaxWaitDuration,
+		},
 	}
 
 	// With WatermarkManager, transactions commit independently and visibility
@@ -1120,6 +1148,27 @@ func releaseAllocatedRange(client RevisionClient, start, end int64) {
 	revisionRangeSlicePool.Put(w)
 }
 
+func waitForCommitSkewWindow(ctx context.Context, store *Store, control commitSkewControl, maxAllocated int64) {
+	if store == nil {
+		return
+	}
+	window := control.window
+	maxWait := control.maxWait
+	if window <= 0 || maxWait <= 0 {
+		return
+	}
+	targetVisible := maxAllocated - window
+	if targetVisible <= 0 {
+		return
+	}
+	if store.SafeRevision() >= targetVisible {
+		return
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, maxWait)
+	defer cancel()
+	_ = store.WaitForRevision(waitCtx, targetVisible)
+}
+
 // cacheEventEntries collects and writes event cache entries after successful commit.
 func (cq *CommandQueue) cacheEventEntries(store *Store, txn *Transaction, prefetchCacheWrites []CacheEntry) {
 	if !store.IsCacheOpen() {
@@ -1368,6 +1417,8 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 	// markRevisionsComplete triggers notifySubscribers → watermarkSubscriber,
 	// but watermarkSubscriber will skip the broadcast Notify() for this
 	// advance because NotifyKeys (below) stores the safe revision first.
+	maxAllocated := allocEnd
+	waitForCommitSkewWindow(ctx, store, cq.commitSkew, maxAllocated)
 	releaseAllocatedRange(revisionClient, allocStart, allocEnd)
 	revisionsCompleted = true
 
@@ -1376,7 +1427,6 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 	// before batch A (rev 99), leaving SafeRevision at 98. The read path
 	// caps results at SafeRevision, so without this wait the client's
 	// immediate follow-up Get could miss its own write.
-	maxAllocated := allocEnd
 	if err := store.WaitForRevision(ctx, maxAllocated); err != nil {
 		// Context cancelled (shutdown or batch timeout) — still send
 		// results since the DB commit already succeeded.

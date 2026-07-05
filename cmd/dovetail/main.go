@@ -149,6 +149,8 @@ var (
 	writeMaxRetries         int
 	writeMaxInflightBatches int
 	writeBatchTimeout       string
+	writeCommitSkewWindow   int64
+	writeCommitSkewMaxWait  string
 	cacheChannelBufferSize  int
 	// Watch system tuning (C3)
 	watcherEventBufferSize       int
@@ -335,6 +337,8 @@ var envVarBindings = []envVarBinding{
 	{flag: "write-max-retries", envVar: "DOVETAIL_WRITE_MAX_RETRIES"},
 	{flag: "write-max-inflight-batches", envVar: "DOVETAIL_WRITE_MAX_INFLIGHT_BATCHES"},
 	{flag: "write-batch-timeout", envVar: "DOVETAIL_WRITE_BATCH_TIMEOUT"},
+	{flag: "write-commit-skew-window", envVar: "DOVETAIL_WRITE_COMMIT_SKEW_WINDOW"},
+	{flag: "write-commit-skew-max-wait", envVar: "DOVETAIL_WRITE_COMMIT_SKEW_MAX_WAIT"},
 	{flag: "cache-channel-buffer-size", envVar: "DOVETAIL_CACHE_CHANNEL_BUFFER_SIZE"},
 
 	// Watch system tuning (C3)
@@ -671,6 +675,8 @@ func main() {
 	rootCmd.Flags().IntVar(&writeMaxRetries, "write-max-retries", 10, "Max retries for write conflicts (default: 10)")
 	rootCmd.Flags().IntVar(&writeMaxInflightBatches, "write-max-inflight-batches", 5, "Max concurrent in-flight batches per executor (default: 5)")
 	rootCmd.Flags().StringVar(&writeBatchTimeout, "write-batch-timeout", "30s", "Context timeout for executing a single batch group (default: 30s)")
+	rootCmd.Flags().Int64Var(&writeCommitSkewWindow, "write-commit-skew-window", 128, "Max revision lead allowed before completion briefly waits (default: 128)")
+	rootCmd.Flags().StringVar(&writeCommitSkewMaxWait, "write-commit-skew-max-wait", "2ms", "Max delay before publishing a far-ahead completion (default: 2ms)")
 	rootCmd.Flags().IntVar(&cacheChannelBufferSize, "cache-channel-buffer-size", 10000, "Capacity of the async cache write channel (default: 10000)")
 
 	// Watch system tuning flags (C3)
@@ -888,6 +894,10 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	writeBatchTimeoutDuration, err := parseDuration("write-batch-timeout", writeBatchTimeout)
+	if err != nil {
+		return err
+	}
+	writeCommitSkewMaxWaitDuration, err := parseDuration("write-commit-skew-max-wait", writeCommitSkewMaxWait)
 	if err != nil {
 		return err
 	}
@@ -1201,6 +1211,8 @@ func runServer(cmd *cobra.Command, args []string) error {
 		WriteMaxRetries:         writeMaxRetries,
 		WriteMaxInflightBatches: writeMaxInflightBatches,
 		WriteBatchTimeout:       writeBatchTimeoutDuration,
+		WriteCommitSkewWindow:   writeCommitSkewWindow,
+		WriteCommitSkewMaxWait:  writeCommitSkewMaxWaitDuration,
 		CacheChannelBufferSize:  cacheChannelBufferSize,
 		// Watch system tuning (C3)
 		WatcherEventBufferSize:       watcherEventBufferSize,

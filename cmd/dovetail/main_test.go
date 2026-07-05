@@ -80,6 +80,8 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&writeMaxRetries, "write-max-retries", 10, "")
 	cmd.Flags().IntVar(&writeMaxInflightBatches, "write-max-inflight-batches", 5, "")
 	cmd.Flags().StringVar(&writeBatchTimeout, "write-batch-timeout", "30s", "")
+	cmd.Flags().Int64Var(&writeCommitSkewWindow, "write-commit-skew-window", 128, "")
+	cmd.Flags().StringVar(&writeCommitSkewMaxWait, "write-commit-skew-max-wait", "2ms", "")
 	cmd.Flags().IntVar(&cacheChannelBufferSize, "cache-channel-buffer-size", 10000, "")
 
 	// Watch system tuning (C3)
