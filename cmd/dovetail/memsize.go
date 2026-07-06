@@ -45,20 +45,6 @@ const (
 	memLimitFractionSmall  = 0.70 // budget <= 8 GiB
 	memLimitFractionMedium = 0.75 // 8 GiB < budget <= 32 GiB
 	memLimitFractionLarge  = 0.80 // budget > 32 GiB
-
-	// blockCacheFraction is the share of the resolved GOMEMLIMIT budgeted for
-	// the Pebble L2 block cache. Deriving from the limit (not raw host RAM)
-	// makes cgroup-correctness propagate to the cache budget.
-	blockCacheFraction = 0.20
-
-	// blockCacheFloor is the minimum auto-derived block cache size and matches
-	// the historical Pebble block-cache default.
-	blockCacheFloor int64 = 256 * 1024 * 1024 // 256 MiB
-
-	// blockCacheCap bounds the auto-derived block cache so very large hosts do
-	// not dedicate an absurd amount of heap to SST blocks. It comfortably
-	// covers the observed Range/LIST working set.
-	blockCacheCap int64 = 8 * 1024 * 1024 * 1024 // 8 GiB
 )
 
 // Go runtime environment variables. These are read by the Go runtime itself at
@@ -240,19 +226,6 @@ func deriveMemLimit(budget int64) int64 {
 	return derived
 }
 
-// deriveBlockCacheSize computes the Pebble block cache size from the resolved
-// GOMEMLIMIT: a fraction of the limit, clamped to [floor, cap]. Pure.
-func deriveBlockCacheSize(memLimit int64) int64 {
-	derived := int64(float64(memLimit) * blockCacheFraction)
-	if derived < blockCacheFloor {
-		return blockCacheFloor
-	}
-	if derived > blockCacheCap {
-		return blockCacheCap
-	}
-	return derived
-}
-
 // resolveGCPercent determines the effective GOGC value honoring precedence:
 //
 //   - flagSet (explicit --gc-percent or DOVETAIL_GC_PERCENT): use the flag value.
@@ -282,12 +255,9 @@ func resolveGCPercent(gcPercentFlag int, flagSet bool) (gcPercent int, source st
 //   - otherwise: auto-derive from the detected budget (tiered fraction, capped
 //     at 64 GiB, floored at 6 GiB).
 //
-// The cache size resolves independently: cacheSizeFlag 0 derives (from the
-// resolved limit, or the floor when the limit is disabled); >0 is used verbatim.
-//
 // It never fails: if host/cgroup detection is unavailable it falls back to the
 // historical static defaults and logs a warning.
-func resolveMemoryDefaults(memLimitFlag int64, memLimitFlagSet bool, cacheSizeFlag int64) (resolvedMemLimit, resolvedCacheSize int64) {
+func resolveMemoryDefaults(memLimitFlag int64, memLimitFlagSet bool) (resolvedMemLimit int64) {
 	envLimit, envOK := readGoEnvMemLimit()
 
 	switch {
@@ -324,22 +294,5 @@ func resolveMemoryDefaults(memLimitFlag int64, memLimitFlagSet bool, cacheSizeFl
 		}
 	}
 
-	if cacheSizeFlag > 0 {
-		resolvedCacheSize = cacheSizeFlag
-		return resolvedMemLimit, resolvedCacheSize
-	}
-
-	// Auto cache size: derive from the resolved limit, or the floor when the
-	// limit is disabled (0) and thus carries no budget signal.
-	limitForCache := resolvedMemLimit
-	if limitForCache <= 0 {
-		limitForCache = memLimitFloor
-	}
-	resolvedCacheSize = deriveBlockCacheSize(limitForCache)
-	logger.Info("memory auto-sizing: derived Pebble block cache size",
-		"cache-disk-cache-size", resolvedCacheSize,
-		"mem-limit", resolvedMemLimit,
-		"fraction", blockCacheFraction)
-
-	return resolvedMemLimit, resolvedCacheSize
+	return resolvedMemLimit
 }

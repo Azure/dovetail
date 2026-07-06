@@ -206,34 +206,6 @@ func TestDeriveMemLimit(t *testing.T) {
 	}
 }
 
-func TestDeriveBlockCacheSize(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name     string
-		memLimit int64
-		want     int64
-	}{
-		{name: "small limit floors at 256 MiB", memLimit: 1 * gib, want: blockCacheFloor}, // 0.2*1GiB=205 MiB < 256 MiB
-		{name: "6 GiB -> 1.2 GiB mid-range", memLimit: 6 * gib, want: int64(float64(6*gib) * blockCacheFraction)},
-		{name: "16 GiB -> 3.2 GiB mid-range", memLimit: 16 * gib, want: int64(float64(16*gib) * blockCacheFraction)},
-		{name: "20 GiB -> 4 GiB mid-range (below cap)", memLimit: 20 * gib, want: int64(float64(20*gib) * blockCacheFraction)}, // 0.2*20=4 GiB
-		{name: "40 GiB -> 8 GiB exactly at cap", memLimit: 40 * gib, want: blockCacheCap},                                      // 0.2*40=8 GiB
-		{name: "100 GiB caps at 8 GiB", memLimit: 100 * gib, want: blockCacheCap},
-	}
-
-	for _, tt := range tests {
-		tt := tt
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			got := deriveBlockCacheSize(tt.memLimit)
-			assert.Equal(t, tt.want, got)
-			assert.GreaterOrEqual(t, got, blockCacheFloor, "must never drop below floor")
-			assert.LessOrEqual(t, got, blockCacheCap, "must never exceed cap")
-		})
-	}
-}
-
 // TestDeriveChainComposition validates the exact math the auto branch of
 // resolveMemoryDefaults performs, without invoking the impure host-memory seam.
 func TestDeriveChainComposition(t *testing.T) {
@@ -242,28 +214,22 @@ func TestDeriveChainComposition(t *testing.T) {
 	// 125 GiB host, no cgroup: limit caps at 64 GiB; cache caps at 8 GiB.
 	budget := detectMemoryBudget(125*gib, 0, false)
 	limit := deriveMemLimit(budget)
-	cache := deriveBlockCacheSize(limit)
 	assert.Equal(t, 125*gib, budget)
 	assert.Equal(t, memLimitCap, limit)
-	assert.Equal(t, blockCacheCap, cache)
 
 	// 48 GiB host, no cgroup: large tier below cap. limit=0.80*48=38.4 GiB;
 	// cache=0.2*limit=7.68 GiB (below the 8 GiB cap).
 	budget = detectMemoryBudget(48*gib, 0, false)
 	limit = deriveMemLimit(budget)
-	cache = deriveBlockCacheSize(limit)
 	assert.Equal(t, 48*gib, budget)
 	assert.Equal(t, int64(float64(48*gib)*memLimitFractionLarge), limit)
-	assert.Equal(t, int64(float64(limit)*blockCacheFraction), cache)
 
 	// 8 GiB cgroup-capped host: small tier 0.70*8=5.6 GiB floors to 6 GiB;
 	// cache=0.2*6 GiB=1.2 GiB (mid-range).
 	budget = detectMemoryBudget(125*gib, 8*gib, true)
 	limit = deriveMemLimit(budget)
-	cache = deriveBlockCacheSize(limit)
 	assert.Equal(t, 8*gib, budget)
 	assert.Equal(t, memLimitFloor, limit)
-	assert.Equal(t, deriveBlockCacheSize(limit), cache)
 }
 
 // TestResolveMemoryDefaults_NonAutoPaths covers the branches that do NOT call
@@ -275,56 +241,20 @@ func TestResolveMemoryDefaults_NonAutoPaths(t *testing.T) {
 	t.Setenv(goEnvGCPercent, "")
 
 	tests := []struct {
-		name          string
-		memLimitFlag  int64
-		cacheFlag     int64
-		wantMemLimit  int64
-		wantCacheSize int64
+		name         string
+		memLimitFlag int64
+		wantMemLimit int64
 	}{
-		{
-			name:          "explicit mem-limit, explicit cache pass through",
-			memLimitFlag:  16 * gib,
-			cacheFlag:     3 * gib,
-			wantMemLimit:  16 * gib,
-			wantCacheSize: 3 * gib,
-		},
-		{
-			name:          "explicit mem-limit, auto cache derives from it",
-			memLimitFlag:  16 * gib,
-			cacheFlag:     0,
-			wantMemLimit:  16 * gib,
-			wantCacheSize: deriveBlockCacheSize(16 * gib),
-		},
-		{
-			name:          "disabled mem-limit, auto cache uses floor budget",
-			memLimitFlag:  0,
-			cacheFlag:     0,
-			wantMemLimit:  0,
-			wantCacheSize: deriveBlockCacheSize(memLimitFloor),
-		},
-		{
-			name:          "disabled mem-limit, explicit cache pass through",
-			memLimitFlag:  0,
-			cacheFlag:     512 * mib,
-			wantMemLimit:  0,
-			wantCacheSize: 512 * mib,
-		},
-		{
-			name:          "explicit small mem-limit, auto cache floors",
-			memLimitFlag:  1 * gib,
-			cacheFlag:     0,
-			wantMemLimit:  1 * gib,
-			wantCacheSize: blockCacheFloor,
-		},
+		{name: "explicit mem-limit passes through", memLimitFlag: 16 * gib, wantMemLimit: 16 * gib},
+		{name: "disabled mem-limit passes through", memLimitFlag: 0, wantMemLimit: 0},
+		{name: "explicit small mem-limit passes through", memLimitFlag: 1 * gib, wantMemLimit: 1 * gib},
 	}
 
 	for _, tt := range tests {
 		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
-			// memLimitFlagSet=true: an explicit, non-auto flag value.
-			gotMem, gotCache := resolveMemoryDefaults(tt.memLimitFlag, true, tt.cacheFlag)
+			gotMem := resolveMemoryDefaults(tt.memLimitFlag, true)
 			assert.Equal(t, tt.wantMemLimit, gotMem, "mem-limit")
-			assert.Equal(t, tt.wantCacheSize, gotCache, "cache size")
 		})
 	}
 }
@@ -334,28 +264,26 @@ func TestResolveMemoryDefaults_NonAutoPaths(t *testing.T) {
 func TestResolveMemoryDefaults_GoEnvPrecedence(t *testing.T) {
 	t.Run("explicit flag overrides GOMEMLIMIT env", func(t *testing.T) {
 		t.Setenv(goEnvMemLimit, "32GiB")
-		gotMem, _ := resolveMemoryDefaults(16*gib, true, 0)
+		gotMem := resolveMemoryDefaults(16*gib, true)
 		assert.Equal(t, 16*gib, gotMem)
 	})
 
 	t.Run("GOMEMLIMIT env used when flag not set", func(t *testing.T) {
 		t.Setenv(goEnvMemLimit, "10GiB")
-		gotMem, gotCache := resolveMemoryDefaults(memLimitAuto, false, 0)
+		gotMem := resolveMemoryDefaults(memLimitAuto, false)
 		assert.Equal(t, 10*gib, gotMem)
-		assert.Equal(t, deriveBlockCacheSize(10*gib), gotCache)
 	})
 
 	t.Run("GOMEMLIMIT off disables when flag not set", func(t *testing.T) {
 		t.Setenv(goEnvMemLimit, "off")
-		gotMem, gotCache := resolveMemoryDefaults(memLimitAuto, false, 0)
+		gotMem := resolveMemoryDefaults(memLimitAuto, false)
 		assert.Equal(t, int64(0), gotMem)
-		assert.Equal(t, deriveBlockCacheSize(memLimitFloor), gotCache)
 	})
 
 	t.Run("explicit auto flag (-1) ignores GOMEMLIMIT env and derives", func(t *testing.T) {
 		t.Setenv(goEnvMemLimit, "10GiB")
 		// memLimitFlagSet=true with value memLimitAuto forces derivation.
-		gotMem, _ := resolveMemoryDefaults(memLimitAuto, true, 0)
+		gotMem := resolveMemoryDefaults(memLimitAuto, true)
 		assert.NotEqual(t, 10*gib, gotMem, "must derive, not honor env")
 		assert.GreaterOrEqual(t, gotMem, memLimitFloor)
 		assert.LessOrEqual(t, gotMem, memLimitCap)
@@ -363,7 +291,7 @@ func TestResolveMemoryDefaults_GoEnvPrecedence(t *testing.T) {
 
 	t.Run("no flag, no env, derives from host", func(t *testing.T) {
 		t.Setenv(goEnvMemLimit, "")
-		gotMem, _ := resolveMemoryDefaults(memLimitAuto, false, 0)
+		gotMem := resolveMemoryDefaults(memLimitAuto, false)
 		assert.GreaterOrEqual(t, gotMem, memLimitFloor)
 		assert.LessOrEqual(t, gotMem, memLimitCap)
 	})
@@ -414,9 +342,7 @@ func TestResolveGCPercent(t *testing.T) {
 func TestResolveMemoryDefaults_AutoNeverPanics(t *testing.T) {
 	t.Setenv(goEnvMemLimit, "") // ensure derivation, not env path
 
-	gotMem, gotCache := resolveMemoryDefaults(memLimitAuto, false, 0)
+	gotMem := resolveMemoryDefaults(memLimitAuto, false)
 	require.GreaterOrEqual(t, gotMem, memLimitFloor, "auto mem-limit must be >= floor")
 	require.LessOrEqual(t, gotMem, memLimitCap, "auto mem-limit must be <= cap")
-	require.GreaterOrEqual(t, gotCache, blockCacheFloor, "auto cache must be >= floor")
-	require.LessOrEqual(t, gotCache, blockCacheCap, "auto cache must be <= cap")
 }

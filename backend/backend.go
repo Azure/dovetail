@@ -561,7 +561,7 @@ type Snapshot interface {
 
 	// RangeLatestWithOptions performs a range query with SQL-pushed filtering, sorting, and limiting.
 	// Returns LatestEntry (key, event_id) pairs - NOT full events with values.
-	// The caller uses EventCache to fetch actual values by event_id, preserving the cache optimization.
+	// The caller materializes values by event_id from kv_events as needed.
 	// Returns (entries, totalCount, hasMore, error).
 	// totalCount is the count of all matching entries before limit is applied.
 	// hasMore indicates if there are more results beyond the limit.

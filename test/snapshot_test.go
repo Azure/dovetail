@@ -53,7 +53,6 @@ func TestSnapshotRoundTrip_DovetailToDovetail(t *testing.T) {
 		Port:                 "3379",
 		Backend:              backend,
 		MaxWatchBatchSize:    1,
-		CacheDir:             "",
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		LeaderElection: &server.LeaderElectionConfig{
@@ -156,7 +155,6 @@ func TestSnapshotRoundTrip_DovetailToDovetail(t *testing.T) {
 		Port:                 "3379",
 		Backend:              backend2,
 		MaxWatchBatchSize:    1,
-		CacheDir:             "",
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		LeaderElection: &server.LeaderElectionConfig{
@@ -600,7 +598,6 @@ func TestSnapshotRestore_GRPC(t *testing.T) {
 		Port:                 "3379",
 		Backend:              backend,
 		MaxWatchBatchSize:    1,
-		CacheDir:             "",
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		LeaderElection: &server.LeaderElectionConfig{
@@ -730,7 +727,6 @@ func TestSnapshotRestore_GRPC_NonEmpty_Fails(t *testing.T) {
 		Port:                 "3379",
 		Backend:              backend,
 		MaxWatchBatchSize:    1,
-		CacheDir:             "",
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		LeaderElection: &server.LeaderElectionConfig{
@@ -799,7 +795,6 @@ func TestSnapshotRestore_GRPC_WithTombstonesAndLeases(t *testing.T) {
 		Port:                 "3379",
 		Backend:              backend,
 		MaxWatchBatchSize:    1,
-		CacheDir:             "",
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		LeaderElection: &server.LeaderElectionConfig{
@@ -862,7 +857,6 @@ func TestSnapshotRestore_GRPC_WithTombstonesAndLeases(t *testing.T) {
 		Port:                 "3379",
 		Backend:              backend2,
 		MaxWatchBatchSize:    1,
-		CacheDir:             "",
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		LeaderElection: &server.LeaderElectionConfig{
@@ -958,7 +952,6 @@ func TestSnapshotRestore_GRPC_NoMetadata(t *testing.T) {
 		Port:                 "3379",
 		Backend:              backend,
 		MaxWatchBatchSize:    1,
-		CacheDir:             "",
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		LeaderElection: &server.LeaderElectionConfig{

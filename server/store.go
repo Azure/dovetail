@@ -15,7 +15,6 @@ import (
 
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/backend/postgres"
-	"github.com/Azure/dovetail/pkg/bitcache"
 	"github.com/Azure/dovetail/pkg/logger"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -138,9 +137,6 @@ type Store struct {
 	// test hook: if non-nil, used to persist compacted revision instead of real txn logic
 	setCompactedRevisionFn func(ctx context.Context, revision int64) error
 
-	// CacheManager for disk-backed caching with in-memory layer
-	cacheManager *CacheManager
-
 	// ReadBatcher for batching range queries
 	readBatcher *ReadBatcher
 
@@ -202,10 +198,6 @@ type Store struct {
 	stuckWatermarkThreshold int64         // Stuck watermark pending heap threshold (0 = use package default)
 	stuckWatermarkTimeout   time.Duration // Stuck watermark timeout (0 = use package default)
 
-	// Configurable cache parameters (set from Server.opts before Open, threaded to CacheManager)
-	cacheMaxDiskUsage int64 // Maximum disk space for the on-disk cache (0 = use package default)
-	cacheShardCount   int   // Number of shards in the in-memory cache (0 = use package default)
-
 	// Configurable sequencer parameters (set from Server.opts before Open, threaded to SequenceManager)
 	sequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (0 = use package default)
 
@@ -216,7 +208,7 @@ type Store struct {
 
 // NewStore creates a new Store with a provided index implementation.
 // This allows using either MemoryIndex or DiskIndex based on configuration.
-func NewStore(be backend.Backend, cacheDir string, cacheMemorySize, cacheSegmentSize int64) Storer {
+func NewStore(be backend.Backend) Storer {
 	// Generate unique instance ID (hostname + process ID + timestamp)
 	hostname, _ := os.Hostname()
 	instanceID := fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), time.Now().UnixNano())
@@ -230,7 +222,6 @@ func NewStore(be backend.Backend, cacheDir string, cacheMemorySize, cacheSegment
 		backend:         be,
 		instanceID:      instanceID,
 		sequenceManager: sequenceManager,
-		cacheManager:    NewCacheManager(cacheDir, cacheMemorySize, cacheSegmentSize, 0, 0), // cache params set later via Store config
 	}
 
 	// Create watch registry with cluster coordination
@@ -350,12 +341,6 @@ func (s *Store) Open(ctx context.Context) error {
 	// Propagate configurable parameters to sub-components before they are used.
 	// These values are set on the Store struct from Server.opts in NewServer()
 	// after NewStore() returns, so we push them here in Open() before first use.
-	if s.cacheMaxDiskUsage > 0 {
-		s.cacheManager.maxDiskUsage = s.cacheMaxDiskUsage
-	}
-	if s.cacheShardCount > 0 {
-		s.cacheManager.shardCount = s.cacheShardCount
-	}
 	if s.sequencerBatchSize > 0 {
 		s.sequenceManager.sequencerBatchSize = s.sequencerBatchSize
 	}
@@ -406,15 +391,6 @@ func (s *Store) Open(ctx context.Context) error {
 		// by the OnBecomeLeader callback in startCompactionWorker.
 
 		logger.InfoContext(ctx, "Store opened", "section", "revision_sequencer", "duration", time.Since(revisionSequencerStart))
-	}
-
-	// Initialize cache manager if cache directory is configured
-	if s.cacheManager.IsEnabled() {
-		cacheStart := time.Now()
-		if err := s.cacheManager.Open(ctx); err != nil {
-			return fmt.Errorf("failed to open cache manager: %w", err)
-		}
-		logger.InfoContext(ctx, "Store opened", "section", "cache_manager", "duration", time.Since(cacheStart))
 	}
 
 	// Note: WatchRegistry.Start() is called later in server.go after callbacks are set
@@ -499,11 +475,6 @@ func (s *Store) Close() error {
 
 	// Wait for background workers to finish
 	s.wg.Wait()
-
-	// Close cache manager
-	if err := s.cacheManager.Close(); err != nil {
-		logger.Error("Failed to close cache manager", "error", err)
-	}
 
 	return nil
 }
@@ -810,43 +781,6 @@ func (s *Store) MatchWatchPatternKeys(keys []string) map[string]struct{} {
 		return nil
 	}
 	return matched
-}
-
-// Cache helper methods
-
-// GetFromCache attempts to retrieve a value from the cache using int64 event ID as key
-// Returns the value and a boolean indicating if it was found
-func (s *Store) GetFromCache(eventID int64) ([]byte, bool) {
-	return s.cacheManager.Get(eventID)
-}
-
-// SetInCache stores a value in the cache using int64 event ID as key
-func (s *Store) SetInCache(eventID int64, value []byte) error {
-	return s.cacheManager.Set(eventID, value)
-}
-
-// BatchGetFromCache retrieves multiple values from the cache in a single batch operation
-// Returns values and found flags for each event ID
-func (s *Store) BatchGetFromCache(eventIDs []int64) ([][]byte, []bool) {
-	return s.cacheManager.BatchGet(eventIDs)
-}
-
-// CacheStats returns statistics about the cache
-func (s *Store) CacheStats() bitcache.Stats {
-	return s.cacheManager.Stats()
-}
-
-// IsCacheOpen returns true if the cache is open and ready for use.
-func (s *Store) IsCacheOpen() bool {
-	return s.cacheManager.IsOpen()
-}
-
-// BatchSetInCache stores multiple values in the cache in a single batch operation.
-func (s *Store) BatchSetInCache(entries []struct {
-	Key   int64
-	Value []byte
-}) error {
-	return s.cacheManager.BatchSet(entries)
 }
 
 // GetLatestStateless fetches the latest value for a key using direct pool queries.

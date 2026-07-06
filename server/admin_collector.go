@@ -33,7 +33,6 @@ const (
 	categoryCommandQ     = "cmdq"
 	categoryPool         = "pool"
 	categoryWatch        = "watch"
-	categoryCache        = "cache"
 	categoryRevision     = "revision"
 	categoryKeySpace     = "keyspace"
 	categoryReadPipeline = "readpipeline"
@@ -119,7 +118,6 @@ func (c *AdminCollector) collectMetrics(ctx context.Context) {
 	c.collectCommandQueueMetrics()
 	c.collectPoolStats()
 	c.collectWatchStats()
-	c.collectCacheStats()
 	c.collectRevisionStats(ctx)
 	c.collectReadPipelineStats()
 	c.collectProcessStats()
@@ -400,85 +398,6 @@ func extractResourceType(key string) string {
 	}
 
 	return "(other)"
-}
-
-// ---------- Cache stats ----------
-
-// CacheSnapshot is the JSON-serializable cache metrics.
-type CacheSnapshot struct {
-	Timestamp time.Time `json:"ts"`
-	Enabled   bool      `json:"enabled"`
-	// Disk layer stats (from bitcache.Stats)
-	Keys      int64 `json:"keys"`
-	DataSize  int64 `json:"data_size"`
-	IndexSize int64 `json:"index_size"`
-	Reads     int64 `json:"reads"`
-	Writes    int64 `json:"writes"`
-	Deletes   int64 `json:"deletes"`
-	Segments  int64 `json:"segments"`
-	// Memory layer stats (from bitcache.MemStats)
-	Entries         int64   `json:"entries"`
-	MemoryUsed      int64   `json:"memory_used"`
-	MemoryLimit     int64   `json:"memory_limit"`
-	Hits            int64   `json:"hits"`
-	Misses          int64   `json:"misses"`
-	HitRate         float64 `json:"hit_rate"`
-	Utilization     float64 `json:"utilization"`
-	ForcedEvictions int64   `json:"forced_evictions"`
-	SkippedWrites   int64   `json:"skipped_writes"`
-	FlushedEntries  int64   `json:"flushed_entries"`
-	FlushErrors     int64   `json:"flush_errors"`
-	PendingFlushes  int64   `json:"pending_flushes"`
-	// AdminStore disk usage
-	AdminStoreDiskSize int64 `json:"adminstore_disk_size"`
-}
-
-func (c *AdminCollector) collectCacheStats() {
-	store, ok := c.server.store.(*Store)
-	if !ok {
-		return
-	}
-
-	snap := CacheSnapshot{
-		Timestamp: time.Now(),
-		Enabled:   store.cacheManager.IsEnabled(),
-	}
-
-	if store.cacheManager.IsOpen() {
-		ds := store.cacheManager.Stats()
-		snap.Keys = ds.Keys
-		snap.DataSize = ds.DataSize
-		snap.IndexSize = ds.IndexSize
-		snap.Reads = ds.Reads
-		snap.Writes = ds.Writes
-		snap.Deletes = ds.Deletes
-		snap.Segments = ds.Segments
-
-		ms := store.cacheManager.MemStats()
-		snap.Entries = ms.Entries
-		snap.MemoryUsed = ms.MemoryUsed
-		snap.MemoryLimit = ms.MemoryLimit
-		snap.Hits = ms.Hits
-		snap.Misses = ms.Misses
-		snap.HitRate = ms.HitRate
-		snap.Utilization = ms.Utilization
-		snap.ForcedEvictions = ms.ForcedEvictions
-		snap.SkippedWrites = ms.SkippedWrites
-		snap.FlushedEntries = ms.FlushedEntries
-		snap.FlushErrors = ms.FlushErrors
-		snap.PendingFlushes = ms.PendingFlushes
-	}
-
-	snap.AdminStoreDiskSize = c.store.DiskUsage()
-
-	data, err := json.Marshal(snap)
-	if err != nil {
-		return
-	}
-
-	if err := c.store.WriteSnapshot(categoryCache, data); err != nil {
-		logger.Debug("admin collector: failed to write cache stats", "error", err)
-	}
 }
 
 // ---------- Read pipeline stats ----------

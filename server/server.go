@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -73,11 +72,6 @@ type Options struct {
 	ClientCertAuth   bool   // Enable client certificate authentication
 	TrustedCAFile    string // Path to trusted CA certificate for client cert verification
 	TrustedCAKeyFile string // Path to trusted CA private key (used to issue intra-cluster peer certs)
-
-	// Cache configuration
-	CacheDir         string // Directory for cache storage
-	CacheMemorySize  int64  // Maximum memory size for cache in bytes
-	CacheSegmentSize int64  // Segment size for cache in bytes
 
 	// Batching configuration
 	WriteBatchSize   int // Maximum commands per write batch
@@ -204,19 +198,6 @@ type Options struct {
 	// Sequencer tuning (C12)
 	SequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (default 1000)
 
-	// Cache tuning (C13)
-	CacheMaxDiskUsage int64 // Maximum disk space for on-disk cache in bytes (default 10 GB)
-	CacheShardCount   int   // Number of shards in in-memory cache (default 128, must be power of 2)
-
-	// Cache toggle + Pebble disk cache tuning (C18)
-	CacheEnabled                         *bool // Enable event cache (both memory and disk). nil = default (true)
-	CacheDiskMemTableSize                int   // Pebble memtable size in bytes (default 32 MB)
-	CacheDiskMemTableStopWritesThreshold int   // Memtables allowed before write stall (default 4)
-	CacheDiskMaxConcurrentCompactions    int   // Max concurrent Pebble compactions (default 2)
-	CacheDiskL0CompactionThreshold       int   // L0 files triggering compaction (default 8)
-	CacheDiskL0StopWritesThreshold       int   // L0 files triggering write stall (default 24, i.e. 8*3)
-	CacheDiskCacheSize                   int64 // Pebble block cache size in bytes (default 256 MB)
-
 	// PostgreSQL maintenance (C20)
 	PGMaintenance PGMaintenanceConfig
 
@@ -317,7 +298,7 @@ func NewServer(opts *Options) (*Server, error) {
 		raftTerm:  1,
 	}
 
-	store := NewStore(opts.Backend, opts.CacheDir, opts.CacheMemorySize, opts.CacheSegmentSize)
+	store := NewStore(opts.Backend)
 
 	// Wire configurable tuning parameters to the concrete Store before Open() is called.
 	if concreteStore, ok := store.(*Store); ok {
@@ -328,21 +309,10 @@ func NewServer(opts *Options) (*Server, error) {
 		concreteStore.watermarkSyncInterval = opts.WatermarkSyncInterval
 		concreteStore.stuckWatermarkThreshold = opts.StuckWatermarkThreshold
 		concreteStore.stuckWatermarkTimeout = opts.StuckWatermarkTimeout
-		concreteStore.cacheMaxDiskUsage = opts.CacheMaxDiskUsage
-		concreteStore.cacheShardCount = opts.CacheShardCount
 		concreteStore.sequencerBatchSize = opts.SequencerBatchSize
 		concreteStore.compactionBatchSize = opts.CompactionBatchSize
 		concreteStore.compactionWorkMem = opts.CompactionWorkMem
 		concreteStore.pgMaintenanceConfig = opts.PGMaintenance
-
-		// Wire cache toggle and Pebble disk cache tuning parameters to the CacheManager
-		concreteStore.cacheManager.enabled = opts.CacheEnabled
-		concreteStore.cacheManager.diskMemTableSize = opts.CacheDiskMemTableSize
-		concreteStore.cacheManager.diskMemTableStopWritesThreshold = opts.CacheDiskMemTableStopWritesThreshold
-		concreteStore.cacheManager.diskMaxConcurrentCompactions = opts.CacheDiskMaxConcurrentCompactions
-		concreteStore.cacheManager.diskL0CompactionThreshold = opts.CacheDiskL0CompactionThreshold
-		concreteStore.cacheManager.diskL0StopWritesThreshold = opts.CacheDiskL0StopWritesThreshold
-		concreteStore.cacheManager.diskCacheSize = opts.CacheDiskCacheSize
 	}
 
 	// Generate instance ID for multi-instance lease expiration tracking
@@ -693,15 +663,14 @@ func (s *Server) Open(ctx context.Context) error {
 		// world-writable /tmp. The directory is created lazily by the
 		// handler so a missing cache root surfaces as a clear error on
 		// the failing RPC rather than as a startup crash.
-		var restoreTempDir string
-		if s.opts.CacheDir != "" {
-			restoreTempDir = filepath.Join(s.opts.CacheDir, "restore-tmp")
-		}
+		// The restore handler creates its temp file under the OS temp dir
+		// (os.CreateTemp with an empty dir), created lazily so a failure
+		// surfaces on the failing RPC rather than as a startup crash.
 		pb.RegisterRestoreServiceServer(grpcServer, &restoreHandler{
 			store:    concreteStore,
 			pool:     concreteStore.pool,
 			maxBytes: s.opts.MaxRestoreBytes,
-			tempDir:  restoreTempDir,
+			tempDir:  "",
 		})
 	}
 

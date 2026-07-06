@@ -95,10 +95,6 @@ var (
 	backendType     string
 	postgresDSN     string
 	postgresDSNFile string
-	// Bitcache configuration
-	cacheDir         string
-	cacheMemorySize  int64
-	cacheSegmentSize int64
 	// Logging configuration
 	jsonLogs bool
 	// Request limits
@@ -222,17 +218,6 @@ var (
 	poolAcquireTimeout string
 	// Sequencer tuning (C12)
 	sequencerBatchSize uint64
-	// Cache tuning (C13)
-	cacheMaxDiskUsage int64
-	cacheShardCount   int
-	// Cache toggle + Pebble disk cache tuning (C18)
-	cacheEnabled                         bool
-	cacheDiskMemTableSize                int
-	cacheDiskMemTableStopWritesThreshold int
-	cacheDiskMaxConcurrentCompactions    int
-	cacheDiskL0CompactionThreshold       int
-	cacheDiskL0StopWritesThreshold       int
-	cacheDiskCacheSize                   int64
 	// Maintenance tuning (C14)
 	dbSizeQuota       int64
 	snapshotChunkSize int
@@ -273,10 +258,6 @@ var envVarBindings = []envVarBinding{
 	// Backend
 	{flag: "backend", envVar: "DOVETAIL_BACKEND"},
 
-	// Cache
-	{flag: "cache-dir", envVar: "DOVETAIL_CACHE_DIR"},
-	{flag: "cache-memory-size", envVar: "DOVETAIL_CACHE_MEMORY_SIZE"},
-	{flag: "cache-segment-size", envVar: "DOVETAIL_CACHE_SEGMENT_SIZE"},
 
 	// Logging
 	{flag: "json-logs", envVar: "DOVETAIL_JSON_LOGS"},
@@ -424,18 +405,7 @@ var envVarBindings = []envVarBinding{
 	// Sequencer tuning (C12)
 	{flag: "sequencer-batch-size", envVar: "DOVETAIL_SEQUENCER_BATCH_SIZE"},
 
-	// Cache tuning (C13)
-	{flag: "cache-max-disk-usage", envVar: "DOVETAIL_CACHE_MAX_DISK_USAGE"},
-	{flag: "cache-shard-count", envVar: "DOVETAIL_CACHE_SHARD_COUNT"},
 
-	// Cache toggle + Pebble disk cache tuning (C18)
-	{flag: "cache-enabled", envVar: "DOVETAIL_CACHE_ENABLED"},
-	{flag: "cache-disk-memtable-size", envVar: "DOVETAIL_CACHE_DISK_MEMTABLE_SIZE"},
-	{flag: "cache-disk-memtable-stop-writes-threshold", envVar: "DOVETAIL_CACHE_DISK_MEMTABLE_STOP_WRITES_THRESHOLD"},
-	{flag: "cache-disk-max-concurrent-compactions", envVar: "DOVETAIL_CACHE_DISK_MAX_CONCURRENT_COMPACTIONS"},
-	{flag: "cache-disk-l0-compaction-threshold", envVar: "DOVETAIL_CACHE_DISK_L0_COMPACTION_THRESHOLD"},
-	{flag: "cache-disk-l0-stop-writes-threshold", envVar: "DOVETAIL_CACHE_DISK_L0_STOP_WRITES_THRESHOLD"},
-	{flag: "cache-disk-cache-size", envVar: "DOVETAIL_CACHE_DISK_CACHE_SIZE"},
 
 	// Maintenance tuning (C14)
 	{flag: "db-size-quota", envVar: "DOVETAIL_DB_SIZE_QUOTA"},
@@ -609,10 +579,6 @@ func main() {
 	rootCmd.Flags().StringVar(&postgresDSN, "postgres-dsn", "", "PostgreSQL connection string (insecure: visible in ps)")
 	rootCmd.Flags().StringVar(&postgresDSNFile, "postgres-dsn-file", "", "Path to file containing PostgreSQL connection string")
 
-	// Bitcache flags
-	rootCmd.Flags().StringVar(&cacheDir, "cache-dir", "/tmp/dovetail-cache", "Directory for bitcache storage")
-	rootCmd.Flags().Int64Var(&cacheMemorySize, "cache-memory-size", 0, "Maximum in-memory cache size in bytes (0 = use default 8 GB; limit is enforced, not unlimited)")
-	rootCmd.Flags().Int64Var(&cacheSegmentSize, "cache-segment-size", 64*1024*1024, "Segment size for cache in bytes (default: 64MB)")
 
 	// Logging flags
 	rootCmd.PersistentFlags().BoolVar(&jsonLogs, "json-logs", false, "Output logs as JSON instead of human-readable format")
@@ -761,18 +727,7 @@ func main() {
 	// Sequencer tuning flags (C12)
 	rootCmd.Flags().Uint64Var(&sequencerBatchSize, "sequencer-batch-size", 10000, "Sequence IDs allocated per batch from PostgreSQL (default: 10000)")
 
-	// Cache tuning flags (C13)
-	rootCmd.Flags().Int64Var(&cacheMaxDiskUsage, "cache-max-disk-usage", 10737418240, "Maximum disk space for on-disk cache in bytes (default: 10 GB)")
-	rootCmd.Flags().IntVar(&cacheShardCount, "cache-shard-count", 128, "Number of shards in in-memory cache (default: 128, must be power of 2)")
 
-	// Cache toggle + Pebble disk cache tuning flags (C18)
-	rootCmd.Flags().BoolVar(&cacheEnabled, "cache-enabled", true, "Enable event cache (both memory and disk layers). Set to false to disable caching entirely and serve all reads from the database.")
-	rootCmd.Flags().IntVar(&cacheDiskMemTableSize, "cache-disk-memtable-size", 0, "Pebble memtable size in bytes (default: 32 MB, 0 = use default)")
-	rootCmd.Flags().IntVar(&cacheDiskMemTableStopWritesThreshold, "cache-disk-memtable-stop-writes-threshold", 0, "Memtables allowed before Pebble stalls writes (default: 4, 0 = use default)")
-	rootCmd.Flags().IntVar(&cacheDiskMaxConcurrentCompactions, "cache-disk-max-concurrent-compactions", 0, "Max concurrent Pebble compactions (default: 2, 0 = use default)")
-	rootCmd.Flags().IntVar(&cacheDiskL0CompactionThreshold, "cache-disk-l0-compaction-threshold", 0, "L0 files that trigger Pebble compaction (default: 8, 0 = use default)")
-	rootCmd.Flags().IntVar(&cacheDiskL0StopWritesThreshold, "cache-disk-l0-stop-writes-threshold", 0, "L0 files that trigger Pebble write stall (default: 24, 0 = use default)")
-	rootCmd.Flags().Int64Var(&cacheDiskCacheSize, "cache-disk-cache-size", 0, "Pebble block cache size in bytes (0 = auto-derive ~20% of mem-limit, clamped to [256 MiB, 8 GiB]; >0 = explicit)")
 
 	// Maintenance tuning flags (C14)
 	rootCmd.Flags().Int64Var(&dbSizeQuota, "db-size-quota", 8589934592, "Database size quota reported in Status RPC in bytes (default: 8 GB)")
@@ -850,7 +805,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 	// both flag variables in place: an auto (-1) mem-limit becomes a derived
 	// value; a 0 cache size becomes a derived value. Explicit operator values
 	// (mem-limit 0/>0, cache size >0) pass through unchanged.
-	memLimit, cacheDiskCacheSize = resolveMemoryDefaults(memLimit, lookupFlag(cmd, "mem-limit").Changed, cacheDiskCacheSize)
+	memLimit = resolveMemoryDefaults(memLimit, lookupFlag(cmd, "mem-limit").Changed)
 
 	if memLimit > 0 {
 		prevLimit := debug.SetMemoryLimit(memLimit)
@@ -1044,9 +999,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 	if compactionBatchSize < 100 {
 		return fmt.Errorf("--compaction-batch-size (%d) must be at least 100", compactionBatchSize)
 	}
-	if cacheShardCount > 0 && (cacheShardCount&(cacheShardCount-1)) != 0 {
-		return fmt.Errorf("--cache-shard-count (%d) must be a power of 2", cacheShardCount)
-	}
 
 	switch backendType {
 	case "postgres":
@@ -1168,10 +1120,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 		ClientCertAuth:   clientCertAuth,
 		TrustedCAFile:    trustedCAFile,
 		TrustedCAKeyFile: trustedCAKeyFile,
-		// Cache configuration
-		CacheDir:         cacheDir,
-		CacheMemorySize:  cacheMemorySize,
-		CacheSegmentSize: cacheSegmentSize,
 		// Batching configuration (resolved by PreRunE hook)
 		WriteBatchSize:   writeBatchSize,
 		WriteBatchWaitMs: writeBatchWaitMs,
@@ -1274,17 +1222,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 		PoolAcquireTimeout: poolAcquireTimeoutDuration,
 		// Sequencer tuning (C12)
 		SequencerBatchSize: sequencerBatchSize,
-		// Cache tuning (C13)
-		CacheMaxDiskUsage: cacheMaxDiskUsage,
-		CacheShardCount:   cacheShardCount,
-		// Cache toggle + Pebble disk cache tuning (C18)
-		CacheEnabled:                         &cacheEnabled,
-		CacheDiskMemTableSize:                cacheDiskMemTableSize,
-		CacheDiskMemTableStopWritesThreshold: cacheDiskMemTableStopWritesThreshold,
-		CacheDiskMaxConcurrentCompactions:    cacheDiskMaxConcurrentCompactions,
-		CacheDiskL0CompactionThreshold:       cacheDiskL0CompactionThreshold,
-		CacheDiskL0StopWritesThreshold:       cacheDiskL0StopWritesThreshold,
-		CacheDiskCacheSize:                   cacheDiskCacheSize,
 		// Maintenance tuning (C14)
 		DbSizeQuota:       dbSizeQuota,
 		SnapshotChunkSize: snapshotChunkSize,

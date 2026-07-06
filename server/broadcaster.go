@@ -2022,18 +2022,14 @@ func (b *DefaultBroadcaster) buildEventFromWatchIndexEntry(ctx context.Context, 
 
 	// Try to populate PrevKv if PrevEventID is available.
 	// When prevKvMap is provided, use the pre-fetched batch result (avoids N+1 queries).
-	// Otherwise fall back to individual lookup via EventCache.
+	// Otherwise fall back to an individual lookup from kv_events.
 	if entry.PrevEventID > 0 {
 		var prevEvent *backend.Event
 		if prevKvMap != nil {
 			prevEvent = prevKvMap[entry.PrevEventID]
 		} else {
 			var err error
-			if snap.eventCache != nil {
-				prevEvent, err = snap.eventCache.GetEventByID(ctx, snap.snapshot, entry.PrevEventID)
-			} else {
-				prevEvent, err = snap.GetEventByID(ctx, entry.PrevEventID)
-			}
+			prevEvent, err = snap.GetEventByID(ctx, entry.PrevEventID)
 			if err != nil {
 				prevEvent = nil
 			}
@@ -2067,7 +2063,7 @@ func (b *DefaultBroadcaster) buildEventFromWatchIndexEntry(ctx context.Context, 
 }
 
 // batchFetchPrevKvEvents collects all PrevEventIDs from the given entries and
-// fetches them in a single batch query via the EventCache. Returns a map of
+// fetches them in a single batch query against kv_events. Returns a map of
 // event_id -> *backend.Event. This converts O(N) individual DB round-trips
 // into a single batch query, eliminating the N+1 problem for PrevKv lookups.
 func (b *DefaultBroadcaster) batchFetchPrevKvEvents(ctx context.Context, snap *Snapshot, entries []*backend.WatchIndexEntry) map[int64]*backend.Event {
@@ -2087,14 +2083,8 @@ func (b *DefaultBroadcaster) batchFetchPrevKvEvents(ctx context.Context, snap *S
 		return nil
 	}
 
-	// Batch fetch via EventCache (checks cache first, fetches misses in one query).
-	var prevKvMap map[int64]*backend.Event
-	var err error
-	if snap.eventCache != nil {
-		prevKvMap, err = snap.eventCache.GetEventsByIDs(ctx, snap.snapshot, prevIDs)
-	} else {
-		prevKvMap, err = snap.snapshot.BatchGetEventsByIDs(ctx, prevIDs)
-	}
+	// Batch fetch prev-version events directly from kv_events in one query.
+	prevKvMap, err := snap.snapshot.BatchGetEventsByIDs(ctx, prevIDs)
 	if err != nil {
 		logger.WarnContext(ctx, "batch PrevKv fetch failed, events will have nil PrevKv",
 			"error", err,

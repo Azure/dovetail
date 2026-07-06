@@ -2456,7 +2456,6 @@ func TestCompact_PrevKvPreservation(t *testing.T) {
 		Port:                 "3379",
 		Backend:              be,
 		MaxWatchBatchSize:    1,
-		CacheDir:             "",
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		CompactionInterval:   100 * time.Millisecond,
@@ -2691,7 +2690,6 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 		Port:                 "3379",
 		Backend:              backend,
 		MaxWatchBatchSize:    1,
-		CacheDir:             "",      // Empty CacheDir skips disk-based bitcache for faster tests
 		SkipInitialDiscovery: true,    // Skip initial WatchRegistry discovery for faster startup
 		MaxRequestBytes:      1572864, // 1.5 MiB, matches etcd default
 		LeaderElection: &server.LeaderElectionConfig{
@@ -2810,7 +2808,6 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 			Port:                 strconv.Itoa(etcdPort),
 			Backend:              be,
 			MaxWatchBatchSize:    1,
-			CacheDir:             "",
 			SkipInitialDiscovery: true,
 			MaxRequestBytes:      1572864,
 			LeaderElection: &server.LeaderElectionConfig{

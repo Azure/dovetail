@@ -6,7 +6,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -60,9 +59,6 @@ const (
 	// Prevents infinite retries under sustained contention.
 	batchExecutionTimeout = 30 * time.Second
 
-	// eventSerializeBufferCap is the initial capacity for event serialization buffers
-	// in the pool. 1024 bytes covers most events while keeping memory overhead reasonable.
-	eventSerializeBufferCap = 1024
 
 	// maxPoolBufferSizeThreshold is the maximum capacity of a serialization buffer
 	// that will be returned to the pool. Buffers larger than this are left for GC
@@ -1135,49 +1131,6 @@ func waitForCommitSkewWindow(ctx context.Context, store *Store, control commitSk
 	_ = store.WaitForRevision(waitCtx, targetVisible)
 }
 
-// cacheEventEntries writes newly-created events to the cache after a successful
-// commit, keeping the cache warm for the watch PrevKv path. The prefetch path no
-// longer populates the cache (it reads prior state directly from kv_latest).
-func (cq *CommandQueue) cacheEventEntries(store *Store, txn *Transaction) {
-	if !store.IsCacheOpen() {
-		return
-	}
-
-	// Collect event_id cache entries queued by Transaction.Commit()
-	eventEntries := make([]struct {
-		Key   int64
-		Value []byte
-	}, 0, len(txn.pendingCacheWrites))
-
-	// Add event_id cache entries queued by Transaction.Commit()
-	// These were previously written synchronously, causing lock contention
-	for _, entry := range txn.pendingCacheWrites {
-		eventEntries = append(eventEntries, struct {
-			Key   int64
-			Value []byte
-		}{
-			Key:   entry.Key,   // event ID
-			Value: entry.Value, // Already serialized in Transaction.Commit
-		})
-	}
-
-	// Write to cache synchronously to ensure cache hits on subsequent batches
-	if len(eventEntries) > 0 {
-		if err := store.BatchSetInCache(eventEntries); err != nil {
-			logger.Warn("Failed to cache events",
-				"count", len(eventEntries),
-				"error", err)
-		} else {
-			logger.Debug("Cached events",
-				"txnEntries", len(txn.pendingCacheWrites))
-		}
-		// MemCache is configured to copy values on Set, so we can safely return buffers to the pool.
-		for _, entry := range eventEntries {
-			returnSerializeBuffer(entry.Value)
-		}
-	}
-}
-
 // executeBatchGroup executes a group of non-conflicting commands in a single backend transaction
 func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 	if len(batch.commands) == 0 {
@@ -1406,13 +1359,11 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 	}
 
 	// Return post-commit work to be executed after the in-flight semaphore is released.
-	// NotifyKeys wakes watchers (~1.5s with 10K watchers) and cacheEventEntries writes
-	// to the event cache (~330ms). Neither needs the in-flight slot.
+	// NotifyKeys wakes watchers (~1.5s with 10K watchers); it doesn't need the in-flight slot.
 	return func() {
 		if len(matchedPatterns) > 0 {
 			cq.server.broadcaster.NotifyKeys(matchedPatterns)
 		}
-		cq.cacheEventEntries(store, txn)
 	}
 }
 
@@ -1574,30 +1525,6 @@ func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Tx
 	return prefetched, nil
 }
 
-// serializeEventHeaderSize is the fixed header size for serialized events
-const serializeEventHeaderSize = 8 + 8 + 2 + 8 + 8 + 8 + 8 + 4 + 4 // 54 bytes
-
-// serializeBuffer wraps a byte slice for proper pooling.
-// Using a wrapper struct avoids the heap escape that occurs when returning *[]byte
-// (pointer to local slice variable).
-type serializeBuffer struct {
-	data []byte
-}
-
-// serializeEventPool provides reusable buffers for event serialization.
-// MemCache is configured to copy values on Set, so we can safely return buffers to the pool.
-var serializeEventPool = sync.Pool{
-	New: func() interface{} {
-		// Allocate buffer with capacity of 1024 bytes to reduce pool misses.
-		// Profile data shows many events exceed the previous 374 byte capacity,
-		// causing new buffer allocations. 1024 covers most events while keeping
-		// memory overhead reasonable.
-		return &serializeBuffer{
-			data: make([]byte, 0, eventSerializeBufferCap),
-		}
-	},
-}
-
 // backendEventPool provides reusable backend.Event structs to reduce allocations.
 // The Key and Value slices are allocated fresh each time, but the struct shell is reused.
 var backendEventPool = sync.Pool{
@@ -1607,7 +1534,7 @@ var backendEventPool = sync.Pool{
 }
 
 // byteBufPools provides size-class bucketed pools for byte buffers used by
-// deserializeEvent. Bucket sizes: 1KB, 4KB, 16KB, 64KB, 256KB, 1MB.
+// event pool buffers. Bucket sizes: 1KB, 4KB, 16KB, 64KB, 256KB, 1MB.
 // Buffers larger than 1MB are not pooled.
 var byteBufPools [6]sync.Pool
 
@@ -1667,135 +1594,6 @@ func returnBackendEvent(e *backend.Event) {
 	e.Value = nil
 	e.PoolBuf = nil
 	backendEventPool.Put(e)
-}
-
-// serializeEvent converts a backend.Event to a byte slice for caching.
-// Format: [EventID:8][Revision:8][EventType:2][LeaseID:8][CreateRev:8][ModRev:8][Version:8][KeyLen:4][Key:...][ValueLen:4][Value:...]
-// The returned buffer is from a pool and will be reused after SetInCache copies it.
-// Caller must call returnSerializeBuffer after the data has been copied.
-func serializeEvent(e *backend.Event) []byte {
-	keyLen := len(e.Key)
-	valueLen := len(e.Value)
-	totalLen := serializeEventHeaderSize + keyLen + valueLen
-
-	// Get buffer from pool via wrapper struct (avoids heap escape from *[]byte)
-	sb := serializeEventPool.Get().(*serializeBuffer)
-	buf := sb.data
-	if cap(buf) < totalLen {
-		// Need larger buffer - allocate new one
-		buf = make([]byte, totalLen)
-	} else {
-		buf = buf[:totalLen]
-	}
-	// Wrapper is discarded here. The buffer is returned to caller, who will
-	// call returnSerializeBuffer to create a new wrapper and return to pool.
-	// This design handles buffer resizing correctly - the wrapper is just a
-	// carrier to get/put buffers from the pool without *[]byte heap escape.
-
-	var offset int
-	binary.BigEndian.PutUint64(buf[offset:], uint64(e.EventID))
-	offset += 8
-	binary.BigEndian.PutUint64(buf[offset:], uint64(e.Revision))
-	offset += 8
-	binary.BigEndian.PutUint16(buf[offset:], uint16(e.EventType))
-	offset += 2
-	binary.BigEndian.PutUint64(buf[offset:], uint64(e.LeaseID))
-	offset += 8
-	binary.BigEndian.PutUint64(buf[offset:], uint64(e.CreateRevision))
-	offset += 8
-	binary.BigEndian.PutUint64(buf[offset:], uint64(e.ModRevision))
-	offset += 8
-	binary.BigEndian.PutUint64(buf[offset:], uint64(e.Version))
-	offset += 8
-	binary.BigEndian.PutUint32(buf[offset:], uint32(keyLen))
-	offset += 4
-	copy(buf[offset:], e.Key)
-	offset += keyLen
-	binary.BigEndian.PutUint32(buf[offset:], uint32(valueLen))
-	offset += 4
-	copy(buf[offset:], e.Value)
-
-	return buf
-}
-
-// returnSerializeBuffer returns a serialization buffer to the pool.
-// Call this after the data has been copied (e.g., after SetInCache).
-// Note: serializeEvent already returns the wrapper to the pool after use,
-// so this function creates a new wrapper for the buffer. This is safe because
-// MemCache copies values on Set, so the original wrapper is no longer needed.
-func returnSerializeBuffer(buf []byte) {
-	if cap(buf) <= maxPoolBufferSizeThreshold { // Don't pool very large buffers
-		sb := &serializeBuffer{data: buf[:0]}
-		serializeEventPool.Put(sb)
-	}
-}
-
-// deserializeEvent converts a byte slice back to a backend.Event.
-// The returned event is from a pool. Callers should call returnBackendEvent()
-// when done to return it to the pool for reuse.
-// Allocates a single buffer for Key+Value to reduce allocations from 2 to 1.
-func deserializeEvent(data []byte) *backend.Event {
-	if len(data) < 54 { // minimum header size
-		return nil
-	}
-
-	var offset int
-	e := backendEventPool.Get().(*backend.Event)
-
-	e.EventID = int64(binary.BigEndian.Uint64(data[offset:]))
-	offset += 8
-	e.Revision = int64(binary.BigEndian.Uint64(data[offset:]))
-	offset += 8
-	e.EventType = backend.EventType(binary.BigEndian.Uint16(data[offset:]))
-	offset += 2
-	e.LeaseID = int64(binary.BigEndian.Uint64(data[offset:]))
-	offset += 8
-	e.CreateRevision = int64(binary.BigEndian.Uint64(data[offset:]))
-	offset += 8
-	e.ModRevision = int64(binary.BigEndian.Uint64(data[offset:]))
-	offset += 8
-	e.Version = int64(binary.BigEndian.Uint64(data[offset:]))
-	offset += 8
-
-	keyLen := int(binary.BigEndian.Uint32(data[offset:]))
-	offset += 4
-	if offset+keyLen > len(data) {
-		backendEventPool.Put(e)
-		return nil
-	}
-
-	// Read valueLen before allocating to get total size needed
-	valueOffset := offset + keyLen
-	if valueOffset+4 > len(data) {
-		backendEventPool.Put(e)
-		return nil
-	}
-	valueLen := int(binary.BigEndian.Uint32(data[valueOffset:]))
-	if valueOffset+4+valueLen > len(data) {
-		backendEventPool.Put(e)
-		return nil
-	}
-
-	// Use pooled buffer for both Key and Value to reduce GC pressure
-	totalLen := keyLen + valueLen
-	if totalLen > 0 {
-		combined := getBuf(totalLen)
-		copy(combined[:keyLen], data[offset:offset+keyLen])
-		e.Key = combined[:keyLen]
-
-		if valueLen > 0 {
-			copy(combined[keyLen:totalLen], data[valueOffset+4:valueOffset+4+valueLen])
-			e.Value = combined[keyLen:totalLen]
-		} else {
-			e.Value = nil
-		}
-		e.PoolBuf = combined[:totalLen]
-	} else {
-		e.Key = nil
-		e.Value = nil
-	}
-
-	return e
 }
 
 // metricsLogger periodically logs command queue metrics
