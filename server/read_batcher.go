@@ -56,10 +56,11 @@ type RangeQuery struct {
 
 // RangeResult holds the result of a range query
 type RangeResult struct {
-	Entries []backend.LatestEntry
-	Count   int64
-	HasMore bool
-	Error   error
+	Entries    []backend.LatestEntry
+	DirectRows []postgres.DirectLatestRow // populated when the direct-latest path is used
+	Count      int64
+	HasMore    bool
+	Error      error
 }
 
 // QueuedRangeQuery wraps a range query with its context and result channel
@@ -221,6 +222,42 @@ func (rb *ReadBatcher) Submit(ctx context.Context, query RangeQuery) ([]backend.
 	}
 }
 
+// SubmitDirect queues a Range query for batched execution and waits for the
+// result, returning direct-latest rows when the multiplexer served the request
+// from kv_latest in a single hop. Returns (directRows, entries, count, hasMore, error).
+// When directRows is non-nil, the caller can build the response without an
+// event-fetch second hop. When directRows is nil, entries carry the legacy
+// metadata-only result and the caller must materialize values from kv_events.
+func (rb *ReadBatcher) SubmitDirect(ctx context.Context, query RangeQuery) ([]postgres.DirectLatestRow, []backend.LatestEntry, int64, bool, error) {
+	resultCh := make(chan RangeResult, 1)
+
+	queuedQuery := &QueuedRangeQuery{
+		Ctx:      ctx,
+		Query:    query,
+		ResultCh: resultCh,
+	}
+
+	// Round-robin to workers
+	workerIdx := atomic.AddUint64(&rb.nextWorker, 1) % uint64(len(rb.workers))
+
+	select {
+	case rb.workers[workerIdx].inputCh <- queuedQuery:
+	case <-ctx.Done():
+		return nil, nil, 0, false, ctx.Err()
+	case <-rb.ctx.Done():
+		return nil, nil, 0, false, rb.ctx.Err()
+	}
+
+	select {
+	case result := <-resultCh:
+		return result.DirectRows, result.Entries, result.Count, result.HasMore, result.Error
+	case <-ctx.Done():
+		return nil, nil, 0, false, ctx.Err()
+	case <-rb.ctx.Done():
+		return nil, nil, 0, false, rb.ctx.Err()
+	}
+}
+
 // run is the main loop for a ReadBatchWorker
 func (w *ReadBatchWorker) run() {
 	defer w.batcher.wg.Done()
@@ -356,10 +393,11 @@ func (w *ReadBatchWorker) executeBatchViaMultiplexer(batchToExecute []*QueuedRan
 		select {
 		case resp := <-p.resultCh:
 			p.query.ResultCh <- RangeResult{
-				Entries: resp.Entries,
-				Count:   resp.Count,
-				HasMore: resp.HasMore,
-				Error:   resp.Error,
+				Entries:    resp.Entries,
+				DirectRows: resp.DirectRows,
+				Count:      resp.Count,
+				HasMore:    resp.HasMore,
+				Error:      resp.Error,
 			}
 		case <-p.query.Ctx.Done():
 			p.query.ResultCh <- RangeResult{Error: p.query.Ctx.Err()}

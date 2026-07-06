@@ -46,16 +46,21 @@ const (
 	// Update this whenever a new CREATE SEQUENCE is added to createSchema.
 	expectedSequenceCount = 1
 
-	// expectedMigrationColumnCount is the number of ADD COLUMN IF NOT EXISTS
-	// migration columns createSchema adds. Update this whenever a new migration
-	// column is added to createSchema.
+	// expectedMigrationColumnCount is the minimum number of matching attname
+	// occurrences across kv_events, kv_latest, kv_leases used to detect a fully
+	// migrated schema. The check uses `columns >= expectedMigrationColumnCount`.
+	// Update this whenever a new migration column is added to createSchema.
 	//
-	// Breakdown (counted as occurrences across kv_events, kv_latest, kv_leases):
-	//   kv_events:  prev_event_id, mod_revision, create_revision, lease_id, version, event_type = 6
-	//   kv_latest:  prev_event_id, mod_revision, create_revision, lease_id, version, event_type = 6
-	//   kv_leases:  expired, expired_by, expired_at                                             = 3
-	//   Total = 15
-	expectedMigrationColumnCount = 15
+	// Breakdown (attname occurrences across kv_events, kv_latest, kv_leases):
+	//   kv_events:  prev_event_id, mod_revision, create_revision, lease_id, version, event_type, value = 7
+	//   kv_latest:  prev_event_id, mod_revision, create_revision, lease_id, version, event_type, value = 7
+	//   kv_leases:  lease_id, expired, expired_by, expired_at                                          = 4
+	//   Total = 18
+	//
+	// Note: 'value' is an original column of kv_events and a migration column of
+	// kv_latest, so the count is 17 until kv_latest.value has been added (18 after),
+	// which forces the value-column migration to run on upgrade.
+	expectedMigrationColumnCount = 18
 )
 
 // missingNewTablesOnly checks whether the database has the original 11-table
@@ -140,6 +145,7 @@ func schemaIsComplete(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 			   AND a.attname IN (
 			     'prev_event_id',
 			     'mod_revision','create_revision','lease_id','version','event_type',
+			     'value',
 			     'expired','expired_by','expired_at'
 			   )
 			   AND a.attnum > 0
@@ -346,10 +352,10 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 		return fmt.Errorf("failed to create kv_latest table: %w", err)
 	}
 
-	// kv_latest is intentionally metadata-only. Latest value bytes live only in
-	// kv_events and must be materialized via joins/event fetch on read paths that
-	// need them. Denormalized metadata columns below keep range filtering/sorting
-	// off the hot value path.
+	// kv_latest stores denormalized metadata columns to keep range filtering/sorting
+	// efficient, plus the current value (see the value column migration below) so
+	// latest range/get reads can be served in a single hop without fetching from
+	// kv_events. Historical/revisioned reads still materialize values from kv_events.
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS mod_revision BIGINT`)
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS create_revision BIGINT`)
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS lease_id BIGINT DEFAULT 0`)
@@ -360,6 +366,11 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// deleting kv_events rows still referenced as the previous version of a live key.
 	// DEFAULT 0 means "no predecessor" — the same sentinel used in kv_events.
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS prev_event_id BIGINT DEFAULT 0`)
+
+	// Migration: Add value column to kv_latest so latest range/get reads can be
+	// served in a single hop directly from kv_latest, without a second fetch from
+	// kv_events. Nullable: delete tombstones store NULL.
+	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS value BYTEA`)
 
 	// Backfill migration: populate new columns from kv_events for existing data.
 	// NOTE: This branch assumes fresh schema creation for benchmarking and tests,
@@ -389,6 +400,17 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 		WHERE l.event_id = e.event_id
 		  AND l.prev_event_id = 0
 		  AND e.prev_event_id > 0
+	`)
+
+	// Backfill migration: populate value from kv_events for existing rows written
+	// before the value column existed. Only touches NULL-valued non-tombstone rows.
+	_, _ = pool.Exec(ddlCtx, `
+		UPDATE kv_latest l
+		SET value = e.value
+		FROM kv_events e
+		WHERE l.event_id = e.event_id
+		  AND l.value IS NULL
+		  AND l.event_type = 0
 	`)
 	logger.Debug("Schema: created kv_latest", "duration", time.Since(start))
 

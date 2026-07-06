@@ -1229,6 +1229,34 @@ func (s *Store) RangeLatestMultiplexed(ctx context.Context, opts *backend.RangeQ
 	return s.readBatcher.Submit(ctx, query)
 }
 
+// RangeLatestDirect submits a latest range query through the ReadBatcher/multiplexer
+// and returns full serving rows directly from kv_latest when the request is eligible
+// for the single-hop direct-latest path. When directRows is non-nil, the caller can
+// build the gRPC response without a second hop to kv_events. When directRows is nil,
+// entries carry the legacy metadata-only result for value materialization.
+func (s *Store) RangeLatestDirect(ctx context.Context, opts *backend.RangeQueryOptions) ([]postgres.DirectLatestRow, []backend.LatestEntry, int64, bool, error) {
+	if s.readBatcher == nil {
+		// Snapshot fallback path cannot serve direct rows; return legacy entries.
+		entries, count, hasMore, err := s.rangeLatestViaSnapshot(ctx, opts)
+		return nil, entries, count, hasMore, err
+	}
+
+	query := RangeQuery{
+		StartKey:          opts.StartKey,
+		EndKey:            opts.EndKey,
+		Limit:             opts.Limit,
+		MinModRevision:    opts.MinModRevision,
+		MaxModRevision:    opts.MaxModRevision,
+		MinCreateRevision: opts.MinCreateRevision,
+		MaxCreateRevision: opts.MaxCreateRevision,
+		SortTarget:        opts.SortTarget,
+		SortOrder:         opts.SortOrder,
+		CountOnly:         opts.CountOnly,
+	}
+
+	return s.readBatcher.SubmitDirect(ctx, query)
+}
+
 // rangeLatestViaSnapshot performs a range query using a snapshot (fallback path).
 func (s *Store) rangeLatestViaSnapshot(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
 	snapshot, err := s.backend.GetSnapshot(ctx)

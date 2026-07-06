@@ -53,10 +53,25 @@ type RangeRequest struct {
 
 // RangeResponse holds the result of a range query.
 type RangeResponse struct {
-	Entries []LatestEntry
-	Count   int64
-	HasMore bool
-	Error   error
+	Entries    []LatestEntry
+	DirectRows []DirectLatestRow // populated when the direct-latest path is used
+	Count      int64
+	HasMore    bool
+	Error      error
+}
+
+// DirectLatestRow contains all fields needed to serve a latest Range response
+// directly from kv_latest without fetching from kv_events.
+type DirectLatestRow struct {
+	Key            []byte
+	Value          []byte
+	EventID        int64
+	Revision       int64
+	ModRevision    int64
+	CreateRevision int64
+	LeaseID        int64
+	Version        int64
+	EventType      int16
 }
 
 // RangeMultiplexerStats holds performance counters for the RangeQueryMultiplexer.
@@ -308,8 +323,14 @@ func (w *rangeWorker) executeBatch() {
 
 	// Build pgx.Batch with dynamic SQL for each request
 	batch := &pgx.Batch{}
-	for _, req := range activeRequests {
-		if req.CountOnly {
+	directFlags := make([]bool, len(activeRequests))
+	for i, req := range activeRequests {
+		if isDirectLatestEligible(req) {
+			// Single-hop direct-latest path: full serving data from kv_latest.
+			query, args := buildDirectLatestQuery(req)
+			batch.Queue(query, args...)
+			directFlags[i] = true
+		} else if req.CountOnly {
 			// Count-only mode: use COUNT(*) query
 			query, args := buildCountQuery(req)
 			batch.Queue(query, args...)
@@ -327,7 +348,7 @@ func (w *rangeWorker) executeBatch() {
 	var needsReconnect bool
 
 	// Distribute results to callers (results come back in Queue() order)
-	for _, req := range activeRequests {
+	for i, req := range activeRequests {
 		// Check context before reading results
 		select {
 		case <-req.Ctx.Done():
@@ -341,7 +362,64 @@ func (w *rangeWorker) executeBatch() {
 		default:
 		}
 
-		if req.CountOnly {
+		if directFlags[i] {
+			// Direct-latest mode: scan full serving rows from kv_latest.
+			rows, err := results.Query()
+			if err != nil {
+				if isConnectionError(err) {
+					needsReconnect = true
+				}
+				m.errors.Add(1)
+				req.ResultCh <- RangeResponse{Error: err}
+				continue
+			}
+
+			directRows, err := scanDirectLatestRows(rows)
+			rows.Close()
+
+			if err != nil && isConnectionError(err) {
+				needsReconnect = true
+			}
+			if err != nil {
+				m.errors.Add(1)
+			}
+
+			// Determine hasMore and trim results
+			hasMore := false
+			if req.Limit > 0 && int64(len(directRows)) > req.Limit {
+				hasMore = true
+				directRows = directRows[:req.Limit]
+			}
+
+			// When paginating, get the total count of matching keys to satisfy
+			// the etcd RangeResponse.Count contract.
+			totalCount := int64(len(directRows))
+			if hasMore && err == nil {
+				countQuery, countArgs := buildCountQuery(req)
+				var count int64
+				if countErr := w.conn.Conn().QueryRow(w.ctx, countQuery, countArgs...).Scan(&count); countErr != nil {
+					if isConnectionError(countErr) {
+						needsReconnect = true
+					}
+					totalCount = int64(len(directRows))
+				} else {
+					totalCount = count
+				}
+			}
+
+			// Ensure DirectRows is non-nil so the caller can distinguish the
+			// direct path from the legacy metadata path even for empty results.
+			if directRows == nil {
+				directRows = []DirectLatestRow{}
+			}
+
+			req.ResultCh <- RangeResponse{
+				DirectRows: directRows,
+				Count:      totalCount,
+				HasMore:    hasMore,
+				Error:      err,
+			}
+		} else if req.CountOnly {
 			// Count-only mode: scan count
 			rows, err := results.Query()
 			if err != nil {
@@ -437,6 +515,65 @@ func (w *rangeWorker) executeBatch() {
 	if needsReconnect {
 		w.reconnect()
 	}
+}
+
+// isDirectLatestEligible reports whether a request can be served entirely from
+// kv_latest via the single-hop direct-latest path (default latest-range shape:
+// ascending key sort, no revision filters, not count-only).
+func isDirectLatestEligible(req *RangeRequest) bool {
+	return !req.CountOnly &&
+		req.MinModRevision == 0 &&
+		req.MaxModRevision == 0 &&
+		req.MinCreateRevision == 0 &&
+		req.MaxCreateRevision == 0 &&
+		req.SortTarget == backend.SortByKey &&
+		req.SortOrder == backend.SortAscend
+}
+
+// buildDirectLatestQuery builds a query that returns full serving data directly
+// from kv_latest, eliminating the second hop to kv_events for latest reads.
+func buildDirectLatestQuery(req *RangeRequest) (string, []interface{}) {
+	args := []interface{}{req.StartKey}
+	argNum := 2
+	whereClause := "key >= $1 AND event_type = 0"
+	if len(req.EndKey) > 0 {
+		whereClause += fmt.Sprintf(" AND key < $%d", argNum)
+		args = append(args, req.EndKey)
+		argNum++
+	}
+	limitClause := ""
+	if req.Limit > 0 {
+		limitClause = fmt.Sprintf(" LIMIT $%d", argNum)
+		args = append(args, req.Limit+1)
+	}
+	query := fmt.Sprintf(`
+		SELECT key, value, event_id, revision, mod_revision, create_revision,
+		       COALESCE(lease_id, 0), COALESCE(version, 1), event_type
+		FROM kv_latest
+		WHERE %s
+		ORDER BY key%s
+	`, whereClause, limitClause)
+	return query, args
+}
+
+// scanDirectLatestRows scans pgx.Rows into a slice of DirectLatestRow.
+func scanDirectLatestRows(rows pgx.Rows) ([]DirectLatestRow, error) {
+	result := make([]DirectLatestRow, 0, initialLatestEntryCapacity)
+	for rows.Next() {
+		var row DirectLatestRow
+		if err := rows.Scan(
+			&row.Key, &row.Value, &row.EventID, &row.Revision,
+			&row.ModRevision, &row.CreateRevision, &row.LeaseID,
+			&row.Version, &row.EventType,
+		); err != nil {
+			return nil, err
+		}
+		result = append(result, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // buildRangeQuery builds a dynamic SQL query for a range request.

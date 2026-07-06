@@ -483,16 +483,12 @@ func (c *AdminCollector) collectCacheStats() {
 
 // ---------- Read pipeline stats ----------
 
-// ReadPipelineSnapshot is the combined JSON-serializable snapshot for the full
-// read pipeline: KeyLookupBatcher (klb), ReadBatcher (rb), RangeQueryMultiplexer (rm),
-// and EventFetchBatcher (efb).
+// ReadPipelineSnapshot is the combined JSON-serializable snapshot for the
+// read pipeline: ReadBatcher (rb), RangeQueryMultiplexer (rm), and
+// EventFetchBatcher (efb). Single-key gets are served directly from kv_latest
+// and no longer use a key-lookup batcher.
 type ReadPipelineSnapshot struct {
 	Timestamp time.Time `json:"ts"`
-	// KeyLookupBatcher counters
-	KlbBatchesExecuted int64 `json:"klb_batches_executed"`
-	KlbKeysProcessed   int64 `json:"klb_keys_processed"`
-	KlbTotalQueryNs    int64 `json:"klb_total_query_ns"`
-	KlbErrors          int64 `json:"klb_errors"`
 	// ReadBatcher counters
 	RbBatchesExecuted  int64 `json:"rb_batches_executed"`
 	RbQueriesProcessed int64 `json:"rb_queries_processed"`
@@ -522,7 +518,6 @@ func (c *AdminCollector) collectReadPipelineStats() {
 		return
 	}
 
-	klb := pgBackend.KeyLookupBatcherStats()
 	var rb ReadBatcherStats
 	if store.readBatcher != nil {
 		rb = store.readBatcher.Stats()
@@ -532,10 +527,6 @@ func (c *AdminCollector) collectReadPipelineStats() {
 
 	snap := ReadPipelineSnapshot{
 		Timestamp:            time.Now(),
-		KlbBatchesExecuted:   klb.BatchesExecuted,
-		KlbKeysProcessed:     klb.KeysProcessed,
-		KlbTotalQueryNs:      klb.TotalQueryNs,
-		KlbErrors:            klb.Errors,
 		RbBatchesExecuted:    rb.BatchesExecuted,
 		RbQueriesProcessed:   rb.QueriesProcessed,
 		RbTotalQueryNs:       rb.TotalQueryNs,
