@@ -151,7 +151,6 @@ var (
 	writeBatchTimeout       string
 	writeCommitSkewWindow   int64
 	writeCommitSkewMaxWait  string
-	cacheChannelBufferSize  int
 	// Watch system tuning (C3)
 	watcherEventBufferSize       int
 	watcherPollInterval          string
@@ -339,7 +338,6 @@ var envVarBindings = []envVarBinding{
 	{flag: "write-batch-timeout", envVar: "DOVETAIL_WRITE_BATCH_TIMEOUT"},
 	{flag: "write-commit-skew-window", envVar: "DOVETAIL_WRITE_COMMIT_SKEW_WINDOW"},
 	{flag: "write-commit-skew-max-wait", envVar: "DOVETAIL_WRITE_COMMIT_SKEW_MAX_WAIT"},
-	{flag: "cache-channel-buffer-size", envVar: "DOVETAIL_CACHE_CHANNEL_BUFFER_SIZE"},
 
 	// Watch system tuning (C3)
 	{flag: "watcher-event-buffer-size", envVar: "DOVETAIL_WATCHER_EVENT_BUFFER_SIZE"},
@@ -677,7 +675,6 @@ func main() {
 	rootCmd.Flags().StringVar(&writeBatchTimeout, "write-batch-timeout", "30s", "Context timeout for executing a single batch group (default: 30s)")
 	rootCmd.Flags().Int64Var(&writeCommitSkewWindow, "write-commit-skew-window", 128, "Max revision lead allowed before completion briefly waits (default: 128)")
 	rootCmd.Flags().StringVar(&writeCommitSkewMaxWait, "write-commit-skew-max-wait", "2ms", "Max delay before publishing a far-ahead completion (default: 2ms)")
-	rootCmd.Flags().IntVar(&cacheChannelBufferSize, "cache-channel-buffer-size", 10000, "Capacity of the async cache write channel (default: 10000)")
 
 	// Watch system tuning flags (C3)
 	rootCmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", defaultWatcherEventBufferSize, "Capacity of each watcher's event channel (default: 512)")
@@ -1213,7 +1210,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 		WriteBatchTimeout:       writeBatchTimeoutDuration,
 		WriteCommitSkewWindow:   writeCommitSkewWindow,
 		WriteCommitSkewMaxWait:  writeCommitSkewMaxWaitDuration,
-		CacheChannelBufferSize:  cacheChannelBufferSize,
 		// Watch system tuning (C3)
 		WatcherEventBufferSize:       watcherEventBufferSize,
 		WatcherPollInterval:          watcherPollDuration,

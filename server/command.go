@@ -36,10 +36,6 @@ const (
 	// Metrics logging interval
 	commandQueueMetricsIntervalSec = 10
 
-	// cacheChannelBufferSize is the capacity of the async cache write channel.
-	// Large buffer allows high throughput with multiple cache workers.
-	cacheChannelBufferSize = 10000
-
 	// maxInFlightBatchesPerExecutor limits concurrent in-flight batches per executor
 	// to prevent connection pool exhaustion. With 4 executors and 5 in-flight batches
 	// each, max concurrent batches = 20, well within pool limits.
@@ -424,12 +420,6 @@ type CommandQueue struct {
 	maxBatchWaitMs int
 	batchTimeout   time.Duration // Context timeout for executing a single batch group
 
-	// Background cache processing
-	cacheCh chan []struct {
-		Key   int64
-		Value []byte
-	}
-
 	commitSkew commitSkewControl
 
 	// Metrics tracking
@@ -439,7 +429,6 @@ type CommandQueue struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	executorWg sync.WaitGroup // WaitGroup for executors only
-	cacheWg    sync.WaitGroup // WaitGroup for cache worker only
 	metricsWg  sync.WaitGroup // WaitGroup for metrics logger
 }
 
@@ -488,7 +477,6 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 
 	// Resolve configurable values from opts, falling back to package-level defaults
 	maxRetries := commandQueueMaxRetries
-	cacheChBufSize := cacheChannelBufferSize
 	maxInflight := maxInFlightBatchesPerExecutor
 	batchTimeout := batchExecutionTimeout
 	commitSkewWindow := commitSkewRevisionWindow
@@ -496,9 +484,6 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 	if s.opts != nil {
 		if s.opts.WriteMaxRetries > 0 {
 			maxRetries = s.opts.WriteMaxRetries
-		}
-		if s.opts.CacheChannelBufferSize > 0 {
-			cacheChBufSize = s.opts.CacheChannelBufferSize
 		}
 		if s.opts.WriteMaxInflightBatches > 0 {
 			maxInflight = s.opts.WriteMaxInflightBatches
@@ -522,10 +507,6 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 		ctx:            ctx,
 		cancel:         cancel,
 		nextExecutor:   0,
-		cacheCh: make(chan []struct {
-			Key   int64
-			Value []byte
-		}, cacheChBufSize), // Large buffer for high throughput with multiple cache workers
 		metrics: &CommandQueueMetrics{
 			lastTime: time.Now(),
 		},
@@ -579,22 +560,11 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 		go executor.run()
 	}
 
-	// Note: Cache worker is started separately via StartCacheWorker() after store.Open()
-	// to ensure bitcache is initialized
-
 	// Start metrics logger
 	cq.metricsWg.Add(1)
 	go cq.metricsLogger()
 
 	return cq
-}
-
-// StartCacheWorker starts the background cache worker goroutine.
-// This must be called after store.Open() to ensure bitcache is initialized.
-func (cq *CommandQueue) StartCacheWorker() {
-	logger.Info("Starting cache worker")
-	cq.cacheWg.Add(1)
-	go cq.cacheWorker()
 }
 
 // Close shuts down the command queue
@@ -606,12 +576,8 @@ func (cq *CommandQueue) Close() {
 	// with the send case — if the scheduler picks the send case after the channel
 	// is closed, it panics. Context cancellation is the sole shutdown signal.
 
-	// Wait for all executors to finish first - they may still be sending to cacheCh
+	// Wait for all executors to finish.
 	cq.executorWg.Wait()
-	// Now safe to close cache channel since no executors are sending to it
-	close(cq.cacheCh)
-	// Wait for cache worker to finish
-	cq.cacheWg.Wait()
 	// Wait for metrics logger to finish
 	cq.metricsWg.Wait()
 }
@@ -1169,8 +1135,10 @@ func waitForCommitSkewWindow(ctx context.Context, store *Store, control commitSk
 	_ = store.WaitForRevision(waitCtx, targetVisible)
 }
 
-// cacheEventEntries collects and writes event cache entries after successful commit.
-func (cq *CommandQueue) cacheEventEntries(store *Store, txn *Transaction, prefetchCacheWrites []CacheEntry) {
+// cacheEventEntries writes newly-created events to the cache after a successful
+// commit, keeping the cache warm for the watch PrevKv path. The prefetch path no
+// longer populates the cache (it reads prior state directly from kv_latest).
+func (cq *CommandQueue) cacheEventEntries(store *Store, txn *Transaction) {
 	if !store.IsCacheOpen() {
 		return
 	}
@@ -1179,7 +1147,7 @@ func (cq *CommandQueue) cacheEventEntries(store *Store, txn *Transaction, prefet
 	eventEntries := make([]struct {
 		Key   int64
 		Value []byte
-	}, 0, len(txn.pendingCacheWrites)+len(prefetchCacheWrites))
+	}, 0, len(txn.pendingCacheWrites))
 
 	// Add event_id cache entries queued by Transaction.Commit()
 	// These were previously written synchronously, causing lock contention
@@ -1193,18 +1161,6 @@ func (cq *CommandQueue) cacheEventEntries(store *Store, txn *Transaction, prefet
 		})
 	}
 
-	// Add prefetch cache entries (event_id -> serialized event)
-	// These were previously written synchronously in prefetchKeysFromEvents
-	for _, entry := range prefetchCacheWrites {
-		eventEntries = append(eventEntries, struct {
-			Key   int64
-			Value []byte
-		}{
-			Key:   entry.Key,   // event ID
-			Value: entry.Value, // Already serialized in prefetchKeysFromEvents
-		})
-	}
-
 	// Write to cache synchronously to ensure cache hits on subsequent batches
 	if len(eventEntries) > 0 {
 		if err := store.BatchSetInCache(eventEntries); err != nil {
@@ -1213,9 +1169,7 @@ func (cq *CommandQueue) cacheEventEntries(store *Store, txn *Transaction, prefet
 				"error", err)
 		} else {
 			logger.Debug("Cached events",
-				"txnEntries", len(txn.pendingCacheWrites),
-				"prefetchEntries", len(prefetchCacheWrites),
-				"totalEntries", len(eventEntries))
+				"txnEntries", len(txn.pendingCacheWrites))
 		}
 		// MemCache is configured to copy values on Set, so we can safely return buffers to the pool.
 		for _, entry := range eventEntries {
@@ -1254,7 +1208,6 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 	// doesn't change during retries, so we can safely reuse it.
 	// Declared before defer so the closure can capture it.
 	var prefetched map[string]*PrefetchedData
-	var prefetchCacheWrites []CacheEntry
 	var prefetchDone bool
 
 	defer func() {
@@ -1308,7 +1261,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 		// Also pre-computes version data to eliminate per-command GetLatest() calls
 		// Only do this once - reuse cached results on retries
 		if !prefetchDone {
-			prefetched, prefetchCacheWrites, err = cq.prefetchKeysIntoCache(ctx, store, txn, batch)
+			prefetched, err = cq.prefetchKeysIntoCache(ctx, store, txn, batch)
 			if err != nil {
 				// Rollback and send error to all commands in batch
 				txn.Rollback(ctx)
@@ -1459,7 +1412,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 		if len(matchedPatterns) > 0 {
 			cq.server.broadcaster.NotifyKeys(matchedPatterns)
 		}
-		cq.cacheEventEntries(store, txn, prefetchCacheWrites)
+		cq.cacheEventEntries(store, txn)
 	}
 }
 
@@ -1476,7 +1429,7 @@ type PrefetchedData struct {
 // prefetchKeysIntoCache performs a batch get of all keys in the batch and populates the transaction cache.
 // It also returns pre-computed version data for each key to eliminate GetLatest() calls during execution.
 // Returns: prefetched data, pending cache writes, error
-func (cq *CommandQueue) prefetchKeysIntoCache(ctx context.Context, store *Store, txn *Transaction, batch *BatchGroup) (map[string]*PrefetchedData, []CacheEntry, error) {
+func (cq *CommandQueue) prefetchKeysIntoCache(ctx context.Context, store *Store, txn *Transaction, batch *BatchGroup) (map[string]*PrefetchedData, error) {
 	// Collect all unique user keys from the batch and check if any command needs PrevKv
 	// Use pooled map to reduce allocations
 	userKeys := acquireUserKeysMap()
@@ -1512,7 +1465,7 @@ func (cq *CommandQueue) prefetchKeysIntoCache(ctx context.Context, store *Store,
 	}
 
 	if len(userKeys) == 0 {
-		return make(map[string]*PrefetchedData), nil, nil
+		return make(map[string]*PrefetchedData), nil
 	}
 
 	// Convert userKeys map to slice for batch query (use pooled slice)
@@ -1528,25 +1481,60 @@ func (cq *CommandQueue) prefetchKeysIntoCache(ctx context.Context, store *Store,
 		return cq.prefetchMetadataOnly(ctx, txn.backendTxn, userKeys, keysList)
 	}
 
-	// Slow path: At least one command needs PrevKv, use full event fetch with caching
-	// Call BatchGetLatestEventIDs - if it returns results, use event-based path
-	eventIDs, err := txn.backendTxn.BatchGetLatestEventIDs(ctx, keysList)
+	// Slow path: at least one command needs PrevKv/value. Read the full prior
+	// version (value + metadata) directly from kv_latest — no event cache, no
+	// second hop to kv_events.
+	return cq.prefetchWithValues(ctx, txn.backendTxn, userKeys, keysList)
+}
+
+// prefetchWithValues fetches each key's current (prior) version — including the
+// value — directly from kv_latest and builds PrefetchedData. This is the PrevKv
+// path; it does not touch the event cache or kv_events.
+func (cq *CommandQueue) prefetchWithValues(ctx context.Context, txn backend.Txn, userKeys map[string][]byte, keysList [][]byte) (map[string]*PrefetchedData, error) {
+	events, err := txn.BatchGetLatestEvents(ctx, keysList)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	// Use the event-based path (kv_events/kv_latest tables)
-	return cq.prefetchKeysFromEvents(ctx, txn.backendTxn, userKeys, eventIDs)
+	prefetched := make(map[string]*PrefetchedData, len(userKeys))
+	for keyStr, event := range events {
+		// BatchGetLatestEvents already filters tombstones.
+		pd := prefetchedDataPool.Get().(*PrefetchedData)
+		pd.Version = event.Version
+		pd.CreateRevision = event.CreateRevision
+		pd.ModRevision = event.ModRevision
+		pd.Lease = event.LeaseID
+		pd.EventID = event.EventID
+		pd.Value = append([]byte(nil), event.Value...)
+		prefetched[keyStr] = pd
+	}
+
+	// Add "not found" markers for keys that weren't found (new keys), so
+	// putWithLock never needs a fallback GetLatest().
+	for keyStr := range userKeys {
+		if _, found := prefetched[keyStr]; !found {
+			pd := prefetchedDataPool.Get().(*PrefetchedData)
+			pd.Version = 0
+			pd.CreateRevision = 0
+			pd.ModRevision = 0
+			pd.Lease = 0
+			pd.EventID = 0
+			pd.Value = nil
+			prefetched[keyStr] = pd
+		}
+	}
+
+	return prefetched, nil
 }
 
 // prefetchMetadataOnly uses a single join query to fetch only metadata (no values).
 // This is the fast path when no commands in the batch need PrevKv.
 // Returns: prefetched data, nil cache writes (metadata-only bypasses cache), error
-func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Txn, userKeys map[string][]byte, keysList [][]byte) (map[string]*PrefetchedData, []CacheEntry, error) {
+func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Txn, userKeys map[string][]byte, keysList [][]byte) (map[string]*PrefetchedData, error) {
 	// Use BatchGetLatestMetadata for a single query returning only metadata
 	metadata, err := txn.BatchGetLatestMetadata(ctx, keysList)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	// Convert metadata to PrefetchedData (using pool to reduce allocations)
@@ -1583,7 +1571,7 @@ func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Tx
 	}
 
 	// No cache writes for metadata-only path (we didn't fetch full events)
-	return prefetched, nil, nil
+	return prefetched, nil
 }
 
 // serializeEventHeaderSize is the fixed header size for serialized events
@@ -1808,196 +1796,6 @@ func deserializeEvent(data []byte) *backend.Event {
 	}
 
 	return e
-}
-
-// CacheEntry holds a key-value pair for async cache writes
-type CacheEntry struct {
-	Key   int64 // event ID
-	Value []byte
-}
-
-// prefetchKeysFromEvents uses kv_latest event IDs plus kv_events materialization for
-// efficient prefetch. kv_latest remains metadata-only; value bytes come from kv_events.
-// This works with any backend that supports event-based storage (kv_events/kv_latest tables).
-// Step 1: Batch check bitcache for all event_ids
-// Step 2: Query kv_events only for cache misses
-// Step 3: Queue cache writes for async processing and build PrefetchedData
-// Returns: prefetched data, pending cache writes, error
-func (cq *CommandQueue) prefetchKeysFromEvents(ctx context.Context, txn backend.Txn, userKeys map[string][]byte, keyToEventID map[string]int64) (map[string]*PrefetchedData, []CacheEntry, error) {
-	// Step 1: Batch check bitcache for all event_ids
-	store := cq.server.store.(*Store)
-	events := make(map[string]*backend.Event, len(keyToEventID))
-	missingEventIDs := make([]int64, 0, len(keyToEventID))
-	eventIDToKey := make(map[int64]string, len(keyToEventID)) // To map results back to keys
-
-	// Collect all event IDs for batch lookup
-	// Pre-allocate with exact size to avoid append reallocation
-	n := len(keyToEventID)
-	eventIDs := make([]int64, n)
-	keyStrings := make([]string, n)
-	i := 0
-	for keyStr, eventID := range keyToEventID {
-		eventIDs[i] = eventID
-		keyStrings[i] = keyStr
-		i++
-	}
-
-	// Single batch cache lookup instead of individual Get() calls
-	cachedValues, found := store.BatchGetFromCache(eventIDs)
-
-	cacheHits := 0
-	for i, eventID := range eventIDs {
-		keyStr := keyStrings[i]
-		if found[i] {
-			// Deserialize cached event
-			event := deserializeEvent(cachedValues[i])
-			if event != nil {
-				events[keyStr] = event
-				cacheHits++
-				continue
-			}
-		}
-		// Cache miss - need to fetch from DB
-		missingEventIDs = append(missingEventIDs, eventID)
-		eventIDToKey[eventID] = keyStr
-	}
-
-	// Step 2: Batch fetch missing events from kv_events
-	// Queue cache writes for async processing (instead of sync SetInCache)
-	var pendingCacheWrites []CacheEntry
-	if len(missingEventIDs) > 0 {
-		fetchedEvents, err := txn.BatchGetEventsByIDs(ctx, missingEventIDs)
-		if err != nil {
-			logger.Debug("prefetch events: BatchGetEventsByIDs error",
-				"error", err)
-			return nil, nil, err
-		}
-
-		// Pre-allocate pending cache writes if we have a cache
-		if store.IsCacheOpen() {
-			pendingCacheWrites = make([]CacheEntry, 0, len(fetchedEvents))
-		}
-
-		// Add to events map and queue cache writes
-		for eventID, event := range fetchedEvents {
-			keyStr := eventIDToKey[eventID]
-			events[keyStr] = event
-
-			// Queue for async caching (instead of sync SetInCache)
-			if store.IsCacheOpen() {
-				pendingCacheWrites = append(pendingCacheWrites, CacheEntry{
-					Key:   eventID,
-					Value: serializeEvent(event),
-				})
-			}
-		}
-	}
-
-	// Step 3: Convert backend.Event to PrefetchedData (using pool to reduce allocations)
-	// We must copy event.Value because returnBackendEvent returns the pooled byte buffer.
-	prefetched := make(map[string]*PrefetchedData, len(events))
-	for keyStr, event := range events {
-		// Skip tombstones (deleted keys) but still return event to pool
-		if event.EventType == backend.EventTypeDelete {
-			returnBackendEvent(event)
-			continue
-		}
-		pd := prefetchedDataPool.Get().(*PrefetchedData)
-		pd.Version = event.Version
-		pd.CreateRevision = event.CreateRevision
-		pd.ModRevision = event.ModRevision
-		pd.Lease = event.LeaseID
-		pd.EventID = event.EventID // Use EventID for PrevEventID
-		pd.Value = append([]byte(nil), event.Value...)
-		prefetched[keyStr] = pd
-		// Return event to pool after extracting data
-		returnBackendEvent(event)
-	}
-
-	// Add "not found" markers for keys that weren't found (new keys)
-	// This eliminates fallback GetLatest() calls in putWithLock
-	notFoundCount := 0
-	for keyStr := range userKeys {
-		if _, found := prefetched[keyStr]; !found {
-			// Mark as "not found" - Version=0, CreateRevision=0 means new key
-			pd := prefetchedDataPool.Get().(*PrefetchedData)
-			pd.Version = 0
-			pd.CreateRevision = 0
-			pd.ModRevision = 0
-			pd.Lease = 0
-			pd.EventID = 0
-			pd.Value = nil
-			prefetched[keyStr] = pd
-			notFoundCount++
-		}
-	}
-
-	return prefetched, pendingCacheWrites, nil
-}
-
-// cacheWorker processes cache operations in the background
-func (cq *CommandQueue) cacheWorker() {
-	defer cq.cacheWg.Done()
-
-	store, ok := cq.server.store.(*Store)
-	if !ok {
-		logger.Warn("Cache worker: store type assertion failed, draining channel")
-		for range cq.cacheCh {
-			// Discard
-		}
-		return
-	}
-	if !store.IsCacheOpen() {
-		logger.Warn("Cache worker: cache is not open, draining channel")
-		for range cq.cacheCh {
-			// Discard
-		}
-		return
-	}
-
-	// Reusable buffer for batching multiple channel reads
-	batchBuffer := make([]struct {
-		Key   int64
-		Value []byte
-	}, 0, 10000) // Pre-allocate for large batches
-
-	for eventEntries := range cq.cacheCh {
-		if len(eventEntries) == 0 {
-			continue
-		}
-
-		// Start with the first batch
-		batchBuffer = append(batchBuffer[:0], eventEntries...)
-
-		// Drain up to current channel length to batch writes
-		// Snapshot length to avoid infinite loop as channel is constantly filled
-		toDrain := len(cq.cacheCh)
-	drainLoop:
-		for i := 0; i < toDrain; i++ {
-			select {
-			case moreEntries := <-cq.cacheCh:
-				if len(moreEntries) > 0 {
-					batchBuffer = append(batchBuffer, moreEntries...)
-				}
-			default:
-				// Fewer items than expected, stop
-				break drainLoop
-			}
-		}
-
-		// Batch cache all accumulated events in one operation
-		if len(batchBuffer) > 0 {
-			if err := store.BatchSetInCache(batchBuffer); err != nil {
-				// Log error but don't fail - caching is best-effort
-				logger.Warn("Failed to batch cache events in cache worker",
-					"count", len(batchBuffer),
-					"error", err)
-			} else {
-				logger.Info("Cache worker wrote events",
-					"count", len(batchBuffer))
-			}
-		}
-	}
 }
 
 // metricsLogger periodically logs command queue metrics
