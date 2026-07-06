@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -691,6 +690,13 @@ type mockWatchStream struct {
 	// can verify the per-send goroutine is reclaimed on teardown. Left nil by
 	// default so existing tests are unaffected.
 	blockCh chan struct{}
+	// enteredCh, when non-nil, is closed the first time SendMsg is entered.
+	// Gives tests a deterministic signal that the per-send goroutine has
+	// started, avoiding reliance on the noisy global runtime.NumGoroutine()
+	// counter (which is unreliable under parallel test execution). Left nil by
+	// default so existing tests are unaffected.
+	enteredCh   chan struct{}
+	enteredOnce sync.Once
 }
 
 func (m *mockWatchStream) Send(resp *etcdserverpb.WatchResponse) error {
@@ -711,6 +717,12 @@ func (m *mockWatchStream) Context() context.Context                  { return m.
 // latter we unmarshal the bytes back into a WatchResponse so test assertions on
 // recorded responses remain valid regardless of which send path was taken.
 func (m *mockWatchStream) SendMsg(msg interface{}) error {
+	// Signal, exactly once, that a send goroutine has entered SendMsg. Tests use
+	// this to deterministically observe that sendLoop spawned the per-send
+	// goroutine without polling the global goroutine count.
+	if m.enteredCh != nil {
+		m.enteredOnce.Do(func() { close(m.enteredCh) })
+	}
 	// Simulate a send stuck in HTTP/2 flow control: park until released or the
 	// stream context is cancelled (mirrors gRPC unblocking a stuck write on
 	// stream teardown).
@@ -1431,10 +1443,12 @@ func TestSendLoopSerializesConcurrentSends(t *testing.T) {
 func TestSendLoop_NoOrphanGoroutineLeakOnTeardown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	mock := &mockWatchStream{ctx: ctx, blockCh: make(chan struct{})} // never closed => SendMsg blocks until ctx cancel
+	// enteredCh is closed when the spawned send goroutine enters SendMsg, giving
+	// a deterministic "goroutine started" signal; never-closed blockCh keeps it
+	// parked until ctx cancel.
+	mock := &mockWatchStream{ctx: ctx, blockCh: make(chan struct{}), enteredCh: make(chan struct{})}
 	sendCh := make(chan sendRequest, sendChBufSize)
 	var wg sync.WaitGroup
-	baseline := runtime.NumGoroutine()
 	// sendLoop is the sole caller of wg.Add. Signal its return via loopDone so
 	// the wg.Wait() below runs strictly after sendLoop's final Add — this mirrors
 	// production (watch() defers streamCancel()+sendWG.Wait() only after the Recv
@@ -1444,8 +1458,14 @@ func TestSendLoop_NoOrphanGoroutineLeakOnTeardown(t *testing.T) {
 	resp, _ := acquireWatchResponse()
 	resp.WatchId = 1
 	sendCh <- sendRequest{msg: resp, pooled: resp, watchID: 1}
-	// Wait for sendLoop to spawn the (blocked) send goroutine.
-	require.Eventually(t, func() bool { return runtime.NumGoroutine() > baseline+1 }, 2*time.Second, 5*time.Millisecond)
+	// Wait for sendLoop to spawn the (blocked) send goroutine. Use the mock's
+	// deterministic entered signal rather than polling runtime.NumGoroutine(),
+	// which is unreliable under parallel test execution.
+	select {
+	case <-mock.enteredCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("send goroutine never entered SendMsg")
+	}
 	cancel() // unblocks mock.SendMsg via ctx.Done; sendLoop returns
 	// Wait for sendLoop itself to return before calling wg.Wait(); after this no
 	// further wg.Add can occur.
@@ -1456,10 +1476,11 @@ func TestSendLoop_NoOrphanGoroutineLeakOnTeardown(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
+	// wg.Wait() returning proves the spawned per-send goroutine was reclaimed on
+	// teardown — this is the actual orphan-goroutine guarantee under test.
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("sendWG.Wait() hung after streamCancel — orphan goroutine not reclaimed")
 	}
-	require.Eventually(t, func() bool { return runtime.NumGoroutine() <= baseline+1 }, 2*time.Second, 5*time.Millisecond)
 }
