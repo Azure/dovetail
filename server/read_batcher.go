@@ -223,12 +223,9 @@ func (rb *ReadBatcher) Submit(ctx context.Context, query RangeQuery) ([]backend.
 }
 
 // SubmitDirect queues a Range query for batched execution and waits for the
-// result, returning direct-latest rows when the multiplexer served the request
-// from kv_latest in a single hop. Returns (directRows, entries, count, hasMore, error).
-// When directRows is non-nil, the caller can build the response without an
-// event-fetch second hop. When directRows is nil, entries carry the legacy
-// metadata-only result and the caller must materialize values from kv_events.
-func (rb *ReadBatcher) SubmitDirect(ctx context.Context, query RangeQuery) ([]postgres.DirectLatestRow, []backend.LatestEntry, int64, bool, error) {
+// result, returning full serving rows directly from kv_latest (single hop, no
+// second fetch from kv_events). Returns (directRows, count, hasMore, error).
+func (rb *ReadBatcher) SubmitDirect(ctx context.Context, query RangeQuery) ([]postgres.DirectLatestRow, int64, bool, error) {
 	resultCh := make(chan RangeResult, 1)
 
 	queuedQuery := &QueuedRangeQuery{
@@ -243,18 +240,18 @@ func (rb *ReadBatcher) SubmitDirect(ctx context.Context, query RangeQuery) ([]po
 	select {
 	case rb.workers[workerIdx].inputCh <- queuedQuery:
 	case <-ctx.Done():
-		return nil, nil, 0, false, ctx.Err()
+		return nil, 0, false, ctx.Err()
 	case <-rb.ctx.Done():
-		return nil, nil, 0, false, rb.ctx.Err()
+		return nil, 0, false, rb.ctx.Err()
 	}
 
 	select {
 	case result := <-resultCh:
-		return result.DirectRows, result.Entries, result.Count, result.HasMore, result.Error
+		return result.DirectRows, result.Count, result.HasMore, result.Error
 	case <-ctx.Done():
-		return nil, nil, 0, false, ctx.Err()
+		return nil, 0, false, ctx.Err()
 	case <-rb.ctx.Done():
-		return nil, nil, 0, false, rb.ctx.Err()
+		return nil, 0, false, rb.ctx.Err()
 	}
 }
 

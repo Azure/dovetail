@@ -484,9 +484,9 @@ func (c *AdminCollector) collectCacheStats() {
 // ---------- Read pipeline stats ----------
 
 // ReadPipelineSnapshot is the combined JSON-serializable snapshot for the
-// read pipeline: ReadBatcher (rb), RangeQueryMultiplexer (rm), and
-// EventFetchBatcher (efb). Single-key gets are served directly from kv_latest
-// and no longer use a key-lookup batcher.
+// read pipeline: ReadBatcher (rb) and RangeQueryMultiplexer (rm). Single-key
+// gets and latest ranges are served directly from kv_latest, so there is no
+// longer a key-lookup batcher or event-fetch batcher.
 type ReadPipelineSnapshot struct {
 	Timestamp time.Time `json:"ts"`
 	// ReadBatcher counters
@@ -500,11 +500,6 @@ type ReadPipelineSnapshot struct {
 	RmTotalQueryNs     int64 `json:"rm_total_query_ns"`
 	RmErrors           int64 `json:"rm_errors"`
 	RmReconnects       int64 `json:"rm_reconnects"`
-	// EventFetchBatcher counters
-	EfbBatchesExecuted   int64 `json:"efb_batches_executed"`
-	EfbEventIDsProcessed int64 `json:"efb_event_ids_processed"`
-	EfbTotalQueryNs      int64 `json:"efb_total_query_ns"`
-	EfbErrors            int64 `json:"efb_errors"`
 }
 
 func (c *AdminCollector) collectReadPipelineStats() {
@@ -523,23 +518,18 @@ func (c *AdminCollector) collectReadPipelineStats() {
 		rb = store.readBatcher.Stats()
 	}
 	rm := pgBackend.RangeMultiplexerStats()
-	efb := pgBackend.EventFetchBatcherStats()
 
 	snap := ReadPipelineSnapshot{
-		Timestamp:            time.Now(),
-		RbBatchesExecuted:    rb.BatchesExecuted,
-		RbQueriesProcessed:   rb.QueriesProcessed,
-		RbTotalQueryNs:       rb.TotalQueryNs,
-		RbErrors:             rb.Errors,
-		RmBatchesExecuted:    rm.BatchesExecuted,
-		RmQueriesProcessed:   rm.QueriesProcessed,
-		RmTotalQueryNs:       rm.TotalQueryNs,
-		RmErrors:             rm.Errors,
-		RmReconnects:         rm.Reconnects,
-		EfbBatchesExecuted:   efb.BatchesExecuted,
-		EfbEventIDsProcessed: efb.EventIDsProcessed,
-		EfbTotalQueryNs:      efb.TotalQueryNs,
-		EfbErrors:            efb.Errors,
+		Timestamp:          time.Now(),
+		RbBatchesExecuted:  rb.BatchesExecuted,
+		RbQueriesProcessed: rb.QueriesProcessed,
+		RbTotalQueryNs:     rb.TotalQueryNs,
+		RbErrors:           rb.Errors,
+		RmBatchesExecuted:  rm.BatchesExecuted,
+		RmQueriesProcessed: rm.QueriesProcessed,
+		RmTotalQueryNs:     rm.TotalQueryNs,
+		RmErrors:           rm.Errors,
+		RmReconnects:       rm.Reconnects,
 	}
 
 	data, err := json.Marshal(snap)
