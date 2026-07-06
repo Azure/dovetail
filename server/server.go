@@ -125,7 +125,6 @@ type Options struct {
 	WriteBatchTimeout       time.Duration // Context timeout for executing a single batch group (default 30s)
 	WriteCommitSkewWindow   int64         // Max revision lead allowed before completion briefly waits (default 128)
 	WriteCommitSkewMaxWait  time.Duration // Max delay before publishing a far-ahead completion (default 2ms)
-	CacheChannelBufferSize  int           // Capacity of the async cache write channel (default 10000)
 
 	// Watch system tuning (C3)
 	WatcherEventBufferSize       int           // Capacity of each watcher's event channel (default 2048)
@@ -767,9 +766,6 @@ func (s *Server) Open(ctx context.Context) error {
 			logger.InfoContext(ctx, "Server opened", "section", "admin_metrics", "duration", time.Since(adminStart))
 		}
 	}
-
-	// Start cache worker now that bitcache is initialized
-	s.commandQueue.StartCacheWorker()
 
 	// Initialize ReadBatcher for postgres backend
 	// This is a postgres-specific optimization that uses connection pool access.

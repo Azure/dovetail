@@ -95,11 +95,10 @@ func (t *PipelinedTxn) BatchGetLatestEvents(ctx context.Context, keys [][]byte) 
 	}
 
 	rows, err := t.conn.Query(ctx, `
-		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
-		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
-		FROM kv_latest l
-		JOIN kv_events e ON l.event_id = e.event_id
-		WHERE l.key = ANY($1::bytea[])
+		SELECT event_id, revision, key, value, event_type,
+		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
+		FROM kv_latest
+		WHERE key = ANY($1::bytea[]) AND event_type = 0
 	`, byteaArray(keys))
 	if err != nil {
 		return nil, fmt.Errorf("failed to batch get latest events: %w", err)
@@ -114,9 +113,7 @@ func (t *PipelinedTxn) BatchGetLatestEvents(ctx context.Context, keys [][]byte) 
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan event row: %w", err)
 		}
-		if event.EventType != EventTypeDelete {
-			result[string(event.Key)] = event
-		}
+		result[string(event.Key)] = event
 	}
 
 	if err := rows.Err(); err != nil {
