@@ -165,11 +165,15 @@ type PoolConfig struct {
 	RangeMuxBatchWait   time.Duration // Max time to wait before flush (default: 2ms)
 	RangeMuxInputBuffer int           // Input channel buffer size per worker (default: 1000)
 
-	// Key lookup batcher config (0 = use compiled default)
-	KeyLookupWorkers     int           // Number of dedicated key lookup workers (default: 8)
-	KeyLookupBatchSize   int           // Max keys per batch before flush (default: 500)
-	KeyLookupBatchWait   time.Duration // Max time to wait before flush (default: 2ms)
-	KeyLookupInputBuffer int           // Input channel buffer size per worker (default: 10000)
+	// Retained read-pool sizing knobs (formerly the key-lookup batcher config).
+	// Single-key gets are now served directly from kv_latest with no batcher, but
+	// KeyLookupWorkers still contributes to read-pool budget sizing so the pool has
+	// enough connections for the direct point-get path. The batch/wait/buffer knobs
+	// are no longer used and kept only for config/flag compatibility.
+	KeyLookupWorkers     int           // Read-pool budget contribution for point-get connections
+	KeyLookupBatchSize   int           // Unused (retained for compatibility)
+	KeyLookupBatchWait   time.Duration // Unused (retained for compatibility)
+	KeyLookupInputBuffer int           // Unused (retained for compatibility)
 
 	// Event fetch batcher config (0 = use compiled default)
 	EventFetchWorkers     int           // Number of dedicated event fetch workers (default: 8)
@@ -302,7 +306,6 @@ type Backend struct {
 	watchPool          *pgxpool.Pool          // Watch pool - dedicated for watch snapshot queries (nil if not configured)
 	leasePool          *pgxpool.Pool          // Lease pool - dedicated for lease write operations (nil if not configured)
 	rangeMultiplexer   *RangeQueryMultiplexer // Multiplexer for range queries (reduces connection overhead)
-	keyLookupBatcher   *KeyLookupBatcher      // Batcher for single-key lookups (reduces connection overhead)
 	eventFetchBatcher  *EventFetchBatcher     // Batcher for event-by-ID lookups (reduces connection overhead)
 	clusterID          uint64
 	ctx                context.Context    // Backend-level context for cancellation
@@ -712,28 +715,6 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		"workers", rmConfig.NumWorkers,
 		"maxBatchSize", rmConfig.MaxBatchSize,
 		"maxBatchWaitMs", rmConfig.MaxBatchWait.Milliseconds())
-
-	// Initialize the key lookup batcher for single-key Get operations.
-	// Batches multiple single-key lookups into single WHERE key = ANY($1) queries.
-	klbConfig := DefaultKeyLookupBatcherConfig()
-	if cfg.KeyLookupWorkers > 0 {
-		klbConfig.NumWorkers = cfg.KeyLookupWorkers
-	}
-	if cfg.KeyLookupBatchSize > 0 {
-		klbConfig.MaxBatchSize = cfg.KeyLookupBatchSize
-	}
-	if cfg.KeyLookupBatchWait > 0 {
-		klbConfig.MaxBatchWait = cfg.KeyLookupBatchWait
-	}
-	if cfg.KeyLookupInputBuffer > 0 {
-		klbConfig.InputBufferSize = cfg.KeyLookupInputBuffer
-	}
-	b.keyLookupBatcher = NewKeyLookupBatcher(readPool, klbConfig)
-
-	logger.Info("KeyLookupBatcher initialized",
-		"workers", klbConfig.NumWorkers,
-		"maxBatchSize", klbConfig.MaxBatchSize,
-		"maxBatchWaitMs", klbConfig.MaxBatchWait.Milliseconds())
 
 	// Initialize the event fetch batcher for Range RPC event-by-ID lookups.
 	// Batches multiple event fetch requests into single WHERE event_id = ANY($1) queries.
@@ -1163,15 +1144,6 @@ func (b *Backend) RangeMultiplexerStats() RangeMultiplexerStats {
 	return b.rangeMultiplexer.Stats()
 }
 
-// KeyLookupBatcherStats returns a snapshot of performance counters for the key
-// lookup batcher. Returns zero-value stats if the batcher is not initialized.
-func (b *Backend) KeyLookupBatcherStats() KeyLookupBatcherStats {
-	if b.keyLookupBatcher == nil {
-		return KeyLookupBatcherStats{}
-	}
-	return b.keyLookupBatcher.Stats()
-}
-
 // EventFetchBatcherStats returns a snapshot of performance counters for the event
 // fetch batcher. Returns zero-value stats if the batcher is not initialized.
 func (b *Backend) EventFetchBatcherStats() EventFetchBatcherStats {
@@ -1197,24 +1169,21 @@ func (b *Backend) BatchGetEventsByIDsDirect(ctx context.Context, eventIDs []int6
 	return snap.BatchGetEventsByIDs(ctx, eventIDs)
 }
 
-// GetLatestEventDirect fetches the latest event for a key using a direct pool query.
-// This avoids acquiring a dedicated connection, reducing pool contention under high load.
-// The query joins kv_latest to kv_events because kv_latest is metadata-only and
-// does not denormalize value bytes.
+// GetLatestEventDirect fetches the latest event for a key with a single-hop pool
+// query against kv_latest, which stores the current value inline. It does not use
+// the key-lookup batcher or any event cache — the value comes directly from
+// kv_latest in one round-trip, with no second hop to kv_events.
 func (b *Backend) GetLatestEventDirect(ctx context.Context, key []byte) (*backend.Event, bool, error) {
-	// Use the key lookup batcher - batches multiple concurrent lookups into single query
-	if b.keyLookupBatcher != nil {
-		return b.keyLookupBatcher.Lookup(ctx, key)
-	}
-
-	// Fallback to direct query if batcher not available
+	// Single-hop read: serve the latest value directly from kv_latest, which now
+	// stores the current value inline. No key-lookup batcher and no event cache
+	// are used on this path — it is a single PK lookup against kv_latest returning
+	// full serving data, with no second hop to kv_events.
 	var event backend.Event
 	err := b.readPool.QueryRow(ctx, `
-		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
-		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
-		FROM kv_latest l
-		JOIN kv_events e ON l.event_id = e.event_id
-		WHERE l.key = $1
+		SELECT event_id, revision, key, value, event_type,
+		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
+		FROM kv_latest
+		WHERE key = $1
 	`, key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
 		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
 
@@ -1270,11 +1239,6 @@ func (b *Backend) Close() error {
 	// back to the pool before we close the pools
 	if b.rangeMultiplexer != nil {
 		b.rangeMultiplexer.Close()
-	}
-
-	// Close the key lookup batcher
-	if b.keyLookupBatcher != nil {
-		b.keyLookupBatcher.Close()
 	}
 
 	// Close the event fetch batcher

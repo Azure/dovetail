@@ -323,14 +323,14 @@ func (t *PipelinedTxn) PutEvent(ctx context.Context, revision int64, key, value 
 	// On UPDATE (existing key): prev_event_id = the event_id that was current before
 	// this write, so the compaction query can preserve it for PrevKv lookups.
 	_, err = t.conn.Exec(ctx, `
-		INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0)
+		INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id, value)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9)
 		ON CONFLICT (key)
 		DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision,
 		              mod_revision = EXCLUDED.mod_revision, create_revision = EXCLUDED.create_revision,
 		              lease_id = EXCLUDED.lease_id, version = EXCLUDED.version, event_type = EXCLUDED.event_type,
-		              prev_event_id = kv_latest.event_id
-	`, key, eventID, revision, modRevision, createRevision, leaseID, version, EventTypePut)
+		              prev_event_id = kv_latest.event_id, value = EXCLUDED.value
+	`, key, eventID, revision, modRevision, createRevision, leaseID, version, EventTypePut, value)
 	if err != nil {
 		return 0, fmt.Errorf("failed to upsert kv_latest: %w", err)
 	}
@@ -370,13 +370,13 @@ func (t *PipelinedTxn) DeleteEvent(ctx context.Context, revision int64, key []by
 	// current before this delete, preserving it for PrevKv lookups during compaction.
 	// On INSERT (key never existed, defensive): prev_event_id = 0.
 	_, err = t.conn.Exec(ctx, `
-		INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0)
+		INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id, value)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, NULL)
 		ON CONFLICT (key)
 		DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision,
 		              mod_revision = EXCLUDED.mod_revision, create_revision = EXCLUDED.create_revision,
 		              lease_id = EXCLUDED.lease_id, version = EXCLUDED.version, event_type = EXCLUDED.event_type,
-		              prev_event_id = kv_latest.event_id
+		              prev_event_id = kv_latest.event_id, value = NULL
 	`, key, eventID, revision, modRevision, createRevision, leaseID, version, EventTypeDelete)
 	if err != nil {
 		return 0, fmt.Errorf("failed to update kv_latest for delete: %w", err)
@@ -823,12 +823,12 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 				RETURNING event_id
 			)
-			INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id)
-			SELECT $2, event_id, $1, $7, $6, $5, $8, $4, $9 FROM inserted
+			INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id, value)
+			SELECT $2, event_id, $1, $7, $6, $5, $8, $4, $9, $3 FROM inserted
 			ON CONFLICT (key) DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision,
 			                                mod_revision = EXCLUDED.mod_revision, create_revision = EXCLUDED.create_revision,
 			                                lease_id = EXCLUDED.lease_id, version = EXCLUDED.version, event_type = EXCLUDED.event_type,
-			                                prev_event_id = EXCLUDED.prev_event_id
+			                                prev_event_id = EXCLUDED.prev_event_id, value = EXCLUDED.value
 			RETURNING event_id
 		`, ev.Revision, ev.Key, ev.Value, eventType,
 			ev.LeaseID, ev.CreateRevision, ev.ModRevision, ev.Version, ev.PrevEventID)

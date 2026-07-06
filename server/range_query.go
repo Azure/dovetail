@@ -207,8 +207,10 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 func (s *Server) executeRangeViaMultiplexer(ctx context.Context, request *etcdserverpb.RangeRequest, resp *etcdserverpb.RangeResponse, store *Store, responseRevision int64) (*etcdserverpb.RangeResponse, error) {
 	opts := buildRangeQueryOptions(request)
 
-	// Use multiplexed path for latest range queries
-	entries, count, hasMore, err := store.RangeLatestMultiplexed(ctx, opts)
+	// Try the single-hop direct-latest path first. Eligible requests return full
+	// serving data directly from kv_latest, bypassing EventCache/EventFetchBatcher
+	// and the GetEventsOrderedStateless pipeline.
+	directRows, entries, count, hasMore, err := store.RangeLatestDirect(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -221,6 +223,61 @@ func (s *Server) executeRangeViaMultiplexer(ctx context.Context, request *etcdse
 		return resp, nil
 	}
 
+	if directRows != nil {
+		// Direct-latest path: build the response straight from kv_latest rows.
+		kvs := make([]*mvccpb.KeyValue, 0, len(directRows))
+		for _, row := range directRows {
+			if !s.isFollower() && responseRevision > 0 && row.ModRevision > responseRevision {
+				// kv_latest was updated beyond SafeRevision by a concurrent batch.
+				// Fall back to kv_events for the version at or before SafeRevision.
+				fallback, fbErr := store.GetEventAtRevisionStateless(ctx, row.Key, responseRevision)
+				if fbErr != nil {
+					return nil, fbErr
+				}
+				if fallback == nil || fallback.EventType == backend.EventTypeDelete {
+					continue // Key did not exist at SafeRevision
+				}
+				kv := &mvccpb.KeyValue{
+					Key:            fallback.Key,
+					CreateRevision: fallback.CreateRevision,
+					ModRevision:    fallback.ModRevision,
+					Version:        fallback.Version,
+					Lease:          fallback.LeaseID,
+					Value:          fallback.Value,
+				}
+				if request.KeysOnly {
+					kv.Value = nil
+				}
+				kvs = append(kvs, kv)
+				continue
+			}
+
+			kv := &mvccpb.KeyValue{
+				Key:            row.Key,
+				CreateRevision: row.CreateRevision,
+				ModRevision:    row.ModRevision,
+				Version:        row.Version,
+				Lease:          row.LeaseID,
+				Value:          row.Value,
+			}
+			if request.KeysOnly {
+				kv.Value = nil
+			}
+			kvs = append(kvs, kv)
+		}
+
+		resp.Kvs = kvs
+
+		if logger.IsDebug() {
+			for _, kv := range resp.Kvs {
+				logger.DebugContext(ctx, "Range Found (direct)", "key", string(kv.Key), "modRev", kv.ModRevision, "createRev", kv.CreateRevision, "version", kv.Version, "lease", kv.Lease)
+			}
+		}
+
+		return resp, nil
+	}
+
+	// Legacy path: metadata entries + event fetch for non-eligible requests.
 	// Fetch actual values using stateless event fetcher
 	events, err := store.GetEventsOrderedStateless(ctx, entries)
 	if err != nil {
