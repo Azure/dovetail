@@ -110,14 +110,7 @@ func (s *Store) reinitializeAfterRestore(ctx context.Context, maxRevision int64)
 		atomic.StoreInt64(&s.compactedRevision, compactedRev)
 	}
 
-	// 4. Reset cache (close + reopen)
-	if s.cacheManager != nil {
-		if err := s.cacheManager.Reset(ctx); err != nil {
-			return fmt.Errorf("failed to reset cache: %w", err)
-		}
-	}
-
-	// 5. Reset watch registry (clear all in-memory patterns)
+	// 4. Reset watch registry (clear all in-memory patterns)
 	if s.watchRegistry != nil {
 		s.watchRegistry.Reset()
 	}

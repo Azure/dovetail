@@ -210,7 +210,7 @@ func (s *Server) executeRangeViaMultiplexer(ctx context.Context, request *etcdse
 	opts := buildRangeQueryOptions(request)
 
 	// Single-hop direct-latest path: full serving data (including value) comes
-	// straight from kv_latest, bypassing EventCache / EventFetchBatcher entirely.
+	// straight from kv_latest in a single hop (no second fetch from kv_events).
 	directRows, count, hasMore, err := store.RangeLatestDirect(ctx, opts)
 	if err != nil {
 		return nil, err

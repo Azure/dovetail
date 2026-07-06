@@ -829,7 +829,7 @@ func (s *Snapshot) GetCompactedRevision(ctx context.Context) (int64, error) {
 
 // RangeLatestWithOptions performs a range query with SQL-pushed filtering, sorting, and limiting.
 // Returns LatestEntry (key, event_id) pairs - NOT full events with values.
-// The caller uses EventCache to fetch actual values by event_id, preserving the cache optimization.
+// The caller materializes values by event_id from kv_events as needed.
 // Returns (entries, totalCount, hasMore, error).
 func (s *Snapshot) RangeLatestWithOptions(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
 	if s.closed {

@@ -4,6 +4,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -172,17 +173,15 @@ var eventPool = sync.Pool{
 // Note: revisionEntryPool is defined in revision_encoding.go alongside RevisionEntry
 
 type Snapshot struct {
-	snapshot   backend.Snapshot
-	store      *Store      // Reference to store for cache access
-	eventCache *EventCache // Event cache for split-query optimization
+	snapshot backend.Snapshot
+	store    *Store // Reference to store (kept for snapshot helpers)
 }
 
 // NewSnapshot creates a new Snapshot with the given backend snapshot and store.
 func NewSnapshot(backendSnapshot backend.Snapshot, store *Store) *Snapshot {
 	return &Snapshot{
-		snapshot:   backendSnapshot,
-		eventCache: NewEventCache(store),
-		store:      store,
+		snapshot: backendSnapshot,
+		store:    store,
 	}
 }
 
@@ -292,9 +291,8 @@ func (s *Snapshot) processEntriesBatchWithContinue(ctx context.Context, entries 
 		return true, nil
 	}
 
-	// Fetch events from cache (with batch fallback to database)
-	// GetEventsOrdered also filters out tombstones (deletes)
-	events, err := s.eventCache.GetEventsOrdered(ctx, s.snapshot, entries)
+	// Fetch event values directly from kv_events, ordered and tombstone-filtered.
+	events, err := s.GetEventsOrdered(ctx, entries)
 	if err != nil {
 		return false, err
 	}
@@ -353,8 +351,8 @@ func (s *Snapshot) GetLatest(ctx context.Context, key []byte) (PackedRevisionEnt
 		return nil, nil
 	}
 
-	// Fetch event from cache (with fallback to database)
-	event, err := s.eventCache.GetEventByID(ctx, s.snapshot, eventID)
+	// Fetch the event directly from kv_events by its event_id.
+	event, err := s.snapshot.GetEventByID(ctx, eventID)
 	if err != nil {
 		return nil, err
 	}
@@ -367,7 +365,7 @@ func (s *Snapshot) GetLatest(ctx context.Context, key []byte) (PackedRevisionEnt
 }
 
 // BatchGetLatest fetches the latest PackedRevisionEntry for multiple keys in bulk.
-// This uses BatchGetLatestEventIDs (1 query) + EventCache.GetEventsByIDs (cache + 1 query
+// This uses BatchGetLatestEventIDs (1 query)
 // for misses) instead of N individual GetLatest calls, reducing SQL round-trips from 2N to 1-2.
 func (s *Snapshot) BatchGetLatest(ctx context.Context, keys [][]byte) (map[string]PackedRevisionEntry, error) {
 	if len(keys) == 0 {
@@ -390,8 +388,8 @@ func (s *Snapshot) BatchGetLatest(ctx context.Context, keys [][]byte) (map[strin
 		eventIDs = append(eventIDs, eventID)
 	}
 
-	// Step 3: Batch fetch events from cache + database (cache check + 1 query for misses)
-	events, err := s.eventCache.GetEventsByIDs(ctx, s.snapshot, eventIDs)
+	// Step 3: Batch fetch events directly from kv_events (1 query for misses).
+	events, err := s.snapshot.BatchGetEventsByIDs(ctx, eventIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -574,9 +572,41 @@ func (s *Snapshot) RangeAtRevisionWithOptions(ctx context.Context, revision int6
 	return s.snapshot.RangeAtRevisionWithOptions(ctx, revision, opts)
 }
 
-// GetEventsOrdered fetches events by their IDs from the cache, returning them in input order.
+// GetEventsOrdered fetches events by their IDs directly from kv_events, returning
+// them in input (key) order and filtering out tombstones.
 func (s *Snapshot) GetEventsOrdered(ctx context.Context, entries []backend.LatestEntry) ([]*backend.Event, error) {
-	return s.eventCache.GetEventsOrdered(ctx, s.snapshot, entries)
+	if len(entries) == 0 {
+		return nil, nil
+	}
+
+	eventIDs := make([]int64, len(entries))
+	for i, entry := range entries {
+		eventIDs[i] = entry.EventID
+	}
+
+	eventsMap, err := s.snapshot.BatchGetEventsByIDs(ctx, eventIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	// Build result in original key order, filtering out tombstones.
+	result := make([]*backend.Event, 0, len(entries))
+	for _, entry := range entries {
+		event, ok := eventsMap[entry.EventID]
+		if !ok {
+			continue // Event not found
+		}
+		// Defensive: ensure the fetched event matches the expected key.
+		if !bytes.Equal(event.Key, entry.Key) {
+			continue
+		}
+		if event.EventType == backend.EventTypeDelete {
+			continue
+		}
+		result = append(result, event)
+	}
+
+	return result, nil
 }
 
 // NOTE: LeaseKeyMappingIterator has been removed. Lease-key mappings are now

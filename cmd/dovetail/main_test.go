@@ -31,9 +31,6 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&backendType, "backend", "postgres", "")
 	cmd.Flags().StringVar(&postgresDSN, "postgres-dsn", "", "")
 	cmd.Flags().StringVar(&postgresDSNFile, "postgres-dsn-file", "", "")
-	cmd.Flags().StringVar(&cacheDir, "cache-dir", "/tmp/dovetail-cache", "")
-	cmd.Flags().Int64Var(&cacheMemorySize, "cache-memory-size", 0, "")
-	cmd.Flags().Int64Var(&cacheSegmentSize, "cache-segment-size", 64*1024*1024, "")
 	cmd.PersistentFlags().BoolVar(&jsonLogs, "json-logs", false, "")
 	cmd.Flags().Int64Var(&maxRequestBytes, "max-request-bytes", defaultMaxRequestBytes, "")
 	cmd.Flags().Int64Var(&maxDeleteRange, "max-delete-range", defaultMaxDeleteRange, "")
@@ -82,7 +79,6 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&writeBatchTimeout, "write-batch-timeout", "30s", "")
 	cmd.Flags().Int64Var(&writeCommitSkewWindow, "write-commit-skew-window", 128, "")
 	cmd.Flags().StringVar(&writeCommitSkewMaxWait, "write-commit-skew-max-wait", "2ms", "")
-	cmd.Flags().IntVar(&cacheChannelBufferSize, "cache-channel-buffer-size", 10000, "")
 
 	// Watch system tuning (C3)
 	cmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", 10*1024, "")
@@ -169,17 +165,8 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().Uint64Var(&sequencerBatchSize, "sequencer-batch-size", 10000, "")
 
 	// Cache tuning (C13)
-	cmd.Flags().Int64Var(&cacheMaxDiskUsage, "cache-max-disk-usage", 10737418240, "")
-	cmd.Flags().IntVar(&cacheShardCount, "cache-shard-count", 128, "")
 
 	// Cache toggle + Pebble disk cache tuning (C18)
-	cmd.Flags().BoolVar(&cacheEnabled, "cache-enabled", true, "")
-	cmd.Flags().IntVar(&cacheDiskMemTableSize, "cache-disk-memtable-size", 0, "")
-	cmd.Flags().IntVar(&cacheDiskMemTableStopWritesThreshold, "cache-disk-memtable-stop-writes-threshold", 0, "")
-	cmd.Flags().IntVar(&cacheDiskMaxConcurrentCompactions, "cache-disk-max-concurrent-compactions", 0, "")
-	cmd.Flags().IntVar(&cacheDiskL0CompactionThreshold, "cache-disk-l0-compaction-threshold", 0, "")
-	cmd.Flags().IntVar(&cacheDiskL0StopWritesThreshold, "cache-disk-l0-stop-writes-threshold", 0, "")
-	cmd.Flags().Int64Var(&cacheDiskCacheSize, "cache-disk-cache-size", 0, "")
 
 	// Maintenance tuning (C14)
 	cmd.Flags().Int64Var(&dbSizeQuota, "db-size-quota", 8589934592, "")
@@ -219,9 +206,6 @@ func resetFlags() {
 	backendType = ""
 	postgresDSN = ""
 	postgresDSNFile = ""
-	cacheDir = ""
-	cacheMemorySize = 0
-	cacheSegmentSize = 0
 	jsonLogs = false
 	maxRequestBytes = 0
 	maxDeleteRange = 0
@@ -262,7 +246,6 @@ func resetFlags() {
 	writeMaxRetries = 0
 	writeMaxInflightBatches = 0
 	writeBatchTimeout = ""
-	cacheChannelBufferSize = 0
 	// Watch system tuning (C3)
 	watcherEventBufferSize = 0
 	watcherPollInterval = ""
@@ -331,16 +314,7 @@ func resetFlags() {
 	// Sequencer tuning (C12)
 	sequencerBatchSize = 0
 	// Cache tuning (C13)
-	cacheMaxDiskUsage = 0
-	cacheShardCount = 0
 	// Cache toggle + Pebble disk cache tuning (C18)
-	cacheEnabled = false
-	cacheDiskMemTableSize = 0
-	cacheDiskMemTableStopWritesThreshold = 0
-	cacheDiskMaxConcurrentCompactions = 0
-	cacheDiskL0CompactionThreshold = 0
-	cacheDiskL0StopWritesThreshold = 0
-	cacheDiskCacheSize = 0
 	// Maintenance tuning (C14)
 	dbSizeQuota = 0
 	snapshotChunkSize = 0
@@ -408,12 +382,6 @@ func TestResolveEnvVars(t *testing.T) {
 			envVars:   map[string]string{"DOVETAIL_WRITE_BATCH_SIZE": "2000"},
 			checkFlag: "write-batch-size",
 			want:      "2000",
-		},
-		{
-			name:      "cache-dir env var",
-			envVars:   map[string]string{"DOVETAIL_CACHE_DIR": "/var/lib/dovetail/cache"},
-			checkFlag: "cache-dir",
-			want:      "/var/lib/dovetail/cache",
 		},
 		{
 			name:      "grpc-address env var",
