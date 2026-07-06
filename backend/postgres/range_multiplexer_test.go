@@ -108,11 +108,9 @@ func TestRangeResponse_WithError(t *testing.T) {
 	}
 }
 
-func TestScanLatestEntriesFromRows_Empty(t *testing.T) {
-	// This test verifies the scan function handles empty results correctly
-	// We can't test with actual pgx.Rows without a real DB, but we verify
-	// the function exists and has the right signature.
-	_ = scanLatestEntriesFromRows
+func TestScanDirectLatestRows_Exists(t *testing.T) {
+	// Verify the direct-latest scan function exists with the right signature.
+	_ = scanDirectLatestRows
 }
 
 // Integration tests require a real PostgreSQL connection

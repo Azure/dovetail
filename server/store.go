@@ -849,59 +849,6 @@ func (s *Store) BatchSetInCache(entries []struct {
 	return s.cacheManager.BatchSet(entries)
 }
 
-// StatelessEventFetcher wraps a backend.StatelessSnapshot to implement EventFetcher.
-// This allows using stateless snapshots for event cache lookups.
-type StatelessEventFetcher struct {
-	snap backend.StatelessSnapshot
-}
-
-// BatchGetEventsByIDs implements EventFetcher.
-func (f *StatelessEventFetcher) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error) {
-	return f.snap.BatchGetEventsByIDs(ctx, eventIDs)
-}
-
-// GetLatestEventID returns the event_id for a key from the latest table.
-func (f *StatelessEventFetcher) GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error) {
-	return f.snap.GetLatestEventID(ctx, key)
-}
-
-// Close releases the underlying snapshot connection.
-func (f *StatelessEventFetcher) Close() error {
-	return f.snap.Close()
-}
-
-// BatcherEventFetcher wraps a backend.EventBatchBackend to implement EventFetcher.
-// Unlike StatelessEventFetcher, this does NOT hold a dedicated connection —
-// it submits requests to the EventFetchBatcher which batches them across
-// dedicated worker connections.
-type BatcherEventFetcher struct {
-	batchBackend backend.EventBatchBackend
-}
-
-// BatchGetEventsByIDs implements EventFetcher via the batched path.
-func (f *BatcherEventFetcher) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error) {
-	return f.batchBackend.BatchGetEventsByIDsDirect(ctx, eventIDs)
-}
-
-// Close is a no-op — the BatcherEventFetcher holds no connection.
-func (f *BatcherEventFetcher) Close() error {
-	return nil
-}
-
-// GetStatelessEventFetcher returns a stateless event fetcher for non-transactional reads.
-// Returns nil if the backend doesn't support stateless snapshots. The caller MUST call Close() when done.
-func (s *Store) GetStatelessEventFetcher(ctx context.Context) (*StatelessEventFetcher, error) {
-	statelessBackend, ok := s.backend.(backend.StatelessSnapshotBackend)
-	if !ok {
-		return nil, nil
-	}
-	snap, err := statelessBackend.GetStatelessSnapshot(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &StatelessEventFetcher{snap: snap}, nil
-}
-
 // GetLatestStateless fetches the latest value for a key using direct pool queries.
 // This avoids connection pool contention by using pool.QueryRow() directly instead
 // of acquiring a dedicated connection. The pool manages connection lifecycle internally.
@@ -1204,43 +1151,11 @@ func (s *Store) listenForCompactionUpdates(ctx context.Context) {
 	}
 }
 
-// RangeLatestMultiplexed performs a range query using the ReadBatcher for reduced connection overhead.
-// If the ReadBatcher is not available, falls back to the snapshot path.
-// Returns (entries, count, hasMore, error).
-func (s *Store) RangeLatestMultiplexed(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
-	if s.readBatcher == nil {
-		// Fallback to snapshot path
-		return s.rangeLatestViaSnapshot(ctx, opts)
-	}
-
-	query := RangeQuery{
-		StartKey:          opts.StartKey,
-		EndKey:            opts.EndKey,
-		Limit:             opts.Limit,
-		MinModRevision:    opts.MinModRevision,
-		MaxModRevision:    opts.MaxModRevision,
-		MinCreateRevision: opts.MinCreateRevision,
-		MaxCreateRevision: opts.MaxCreateRevision,
-		SortTarget:        opts.SortTarget,
-		SortOrder:         opts.SortOrder,
-		CountOnly:         opts.CountOnly,
-	}
-
-	return s.readBatcher.Submit(ctx, query)
-}
-
 // RangeLatestDirect submits a latest range query through the ReadBatcher/multiplexer
-// and returns full serving rows directly from kv_latest when the request is eligible
-// for the single-hop direct-latest path. When directRows is non-nil, the caller can
-// build the gRPC response without a second hop to kv_events. When directRows is nil,
-// entries carry the legacy metadata-only result for value materialization.
-func (s *Store) RangeLatestDirect(ctx context.Context, opts *backend.RangeQueryOptions) ([]postgres.DirectLatestRow, []backend.LatestEntry, int64, bool, error) {
-	if s.readBatcher == nil {
-		// Snapshot fallback path cannot serve direct rows; return legacy entries.
-		entries, count, hasMore, err := s.rangeLatestViaSnapshot(ctx, opts)
-		return nil, entries, count, hasMore, err
-	}
-
+// and returns full serving rows directly from kv_latest — the single-hop path with
+// no second hop to kv_events. The caller must ensure the ReadBatcher is initialized
+// (postgres backend); non-postgres backends use the snapshot path in range_query.go.
+func (s *Store) RangeLatestDirect(ctx context.Context, opts *backend.RangeQueryOptions) ([]postgres.DirectLatestRow, int64, bool, error) {
 	query := RangeQuery{
 		StartKey:          opts.StartKey,
 		EndKey:            opts.EndKey,
@@ -1257,48 +1172,3 @@ func (s *Store) RangeLatestDirect(ctx context.Context, opts *backend.RangeQueryO
 	return s.readBatcher.SubmitDirect(ctx, query)
 }
 
-// rangeLatestViaSnapshot performs a range query using a snapshot (fallback path).
-func (s *Store) rangeLatestViaSnapshot(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
-	snapshot, err := s.backend.GetSnapshot(ctx)
-	if err != nil {
-		return nil, 0, false, err
-	}
-	defer snapshot.Close()
-
-	return snapshot.RangeLatestWithOptions(ctx, opts)
-}
-
-// GetEventsOrderedStateless fetches events by their IDs using the event fetch batcher or
-// a stateless snapshot, with the event cache layer.
-// This is used for the multiplexed range query path where we don't have a transaction snapshot.
-// Returns events in the same order as the input entries (filtered for tombstones).
-func (s *Store) GetEventsOrderedStateless(ctx context.Context, entries []backend.LatestEntry) ([]*backend.Event, error) {
-	// Prefer the batched path — submits to EventFetchBatcher, no connection acquired per call.
-	if batchBackend, ok := s.backend.(backend.EventBatchBackend); ok {
-		fetcher := &BatcherEventFetcher{batchBackend: batchBackend}
-		cache := NewEventCache(s)
-		return cache.GetEventsOrdered(ctx, fetcher, entries)
-	}
-
-	// Fallback to stateless snapshot path (acquires a connection per call).
-	fetcher, err := s.GetStatelessEventFetcher(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if fetcher == nil {
-		// Stateless snapshots not supported - fallback to regular snapshot
-		snapshot, err := s.backend.GetSnapshot(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer snapshot.Close()
-
-		serverSnapshot := NewSnapshot(snapshot, s)
-		return serverSnapshot.GetEventsOrdered(ctx, entries)
-	}
-	defer fetcher.Close()
-
-	// Use the EventCache with the stateless fetcher
-	cache := NewEventCache(s)
-	return cache.GetEventsOrdered(ctx, fetcher, entries)
-}

@@ -175,11 +175,14 @@ type PoolConfig struct {
 	KeyLookupBatchWait   time.Duration // Unused (retained for compatibility)
 	KeyLookupInputBuffer int           // Unused (retained for compatibility)
 
-	// Event fetch batcher config (0 = use compiled default)
-	EventFetchWorkers     int           // Number of dedicated event fetch workers (default: 8)
-	EventFetchBatchSize   int           // Max event IDs per batch before flush (default: 2000)
-	EventFetchBatchWait   time.Duration // Max time to wait before flush (default: 2ms)
-	EventFetchInputBuffer int           // Input channel buffer size per worker (default: 10000)
+	// Retained read-pool sizing knobs (formerly the event-fetch batcher config).
+	// The event-fetch batcher was removed now that latest reads are served directly
+	// from kv_latest; EventFetchWorkers still contributes to read-pool budget sizing.
+	// The batch/wait/buffer knobs are unused, kept only for config/flag compatibility.
+	EventFetchWorkers     int           // Read-pool budget contribution (formerly EFB workers)
+	EventFetchBatchSize   int           // Unused (retained for compatibility)
+	EventFetchBatchWait   time.Duration // Unused (retained for compatibility)
+	EventFetchInputBuffer int           // Unused (retained for compatibility)
 
 	// Pool acquire timeout (0 = use context timeout only, no pool-level deadline)
 	AcquireTimeout time.Duration // Max time to wait for a connection from the pool (default: 30s)
@@ -306,7 +309,6 @@ type Backend struct {
 	watchPool          *pgxpool.Pool          // Watch pool - dedicated for watch snapshot queries (nil if not configured)
 	leasePool          *pgxpool.Pool          // Lease pool - dedicated for lease write operations (nil if not configured)
 	rangeMultiplexer   *RangeQueryMultiplexer // Multiplexer for range queries (reduces connection overhead)
-	eventFetchBatcher  *EventFetchBatcher     // Batcher for event-by-ID lookups (reduces connection overhead)
 	clusterID          uint64
 	ctx                context.Context    // Backend-level context for cancellation
 	cancel             context.CancelFunc // Cancel function to stop pending operations
@@ -335,7 +337,6 @@ type cleanupItem struct {
 // Ensure Backend implements backend.PipelinedBackend and backend.StatelessSnapshotBackend
 var _ backend.PipelinedBackend = (*Backend)(nil)
 var _ backend.StatelessSnapshotBackend = (*Backend)(nil)
-var _ backend.EventBatchBackend = (*Backend)(nil)
 var _ backend.WatchSnapshotBackend = (*Backend)(nil)
 var _ backend.LeasePoolBackend = (*Backend)(nil)
 
@@ -715,28 +716,6 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		"workers", rmConfig.NumWorkers,
 		"maxBatchSize", rmConfig.MaxBatchSize,
 		"maxBatchWaitMs", rmConfig.MaxBatchWait.Milliseconds())
-
-	// Initialize the event fetch batcher for Range RPC event-by-ID lookups.
-	// Batches multiple event fetch requests into single WHERE event_id = ANY($1) queries.
-	efbConfig := DefaultEventFetchBatcherConfig()
-	if cfg.EventFetchWorkers > 0 {
-		efbConfig.NumWorkers = cfg.EventFetchWorkers
-	}
-	if cfg.EventFetchBatchSize > 0 {
-		efbConfig.MaxBatchSize = cfg.EventFetchBatchSize
-	}
-	if cfg.EventFetchBatchWait > 0 {
-		efbConfig.MaxBatchWait = cfg.EventFetchBatchWait
-	}
-	if cfg.EventFetchInputBuffer > 0 {
-		efbConfig.InputBufferSize = cfg.EventFetchInputBuffer
-	}
-	b.eventFetchBatcher = NewEventFetchBatcher(readPool, efbConfig)
-
-	logger.Info("EventFetchBatcher initialized",
-		"workers", efbConfig.NumWorkers,
-		"maxBatchSize", efbConfig.MaxBatchSize,
-		"maxBatchWaitMs", efbConfig.MaxBatchWait.Milliseconds())
 
 	// Start cleanup workers to handle async snapshot cleanup.
 	for i := 0; i < defaultCleanupWorkers; i++ {
@@ -1144,31 +1123,6 @@ func (b *Backend) RangeMultiplexerStats() RangeMultiplexerStats {
 	return b.rangeMultiplexer.Stats()
 }
 
-// EventFetchBatcherStats returns a snapshot of performance counters for the event
-// fetch batcher. Returns zero-value stats if the batcher is not initialized.
-func (b *Backend) EventFetchBatcherStats() EventFetchBatcherStats {
-	if b.eventFetchBatcher == nil {
-		return EventFetchBatcherStats{}
-	}
-	return b.eventFetchBatcher.Stats()
-}
-
-// BatchGetEventsByIDsDirect fetches events by their IDs using the event fetch batcher.
-// This avoids acquiring a dedicated connection per Range RPC, reducing pool contention.
-func (b *Backend) BatchGetEventsByIDsDirect(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error) {
-	if b.eventFetchBatcher != nil {
-		return b.eventFetchBatcher.Lookup(ctx, eventIDs)
-	}
-
-	// Fallback to direct query if batcher not available
-	snap, err := b.GetStatelessSnapshot(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get stateless snapshot for event fetch: %w", err)
-	}
-	defer snap.Close()
-	return snap.BatchGetEventsByIDs(ctx, eventIDs)
-}
-
 // GetLatestEventDirect fetches the latest event for a key with a single-hop pool
 // query against kv_latest, which stores the current value inline. It does not use
 // the key-lookup batcher or any event cache — the value comes directly from
@@ -1239,11 +1193,6 @@ func (b *Backend) Close() error {
 	// back to the pool before we close the pools
 	if b.rangeMultiplexer != nil {
 		b.rangeMultiplexer.Close()
-	}
-
-	// Close the event fetch batcher
-	if b.eventFetchBatcher != nil {
-		b.eventFetchBatcher.Close()
 	}
 
 	// Close cleanup channel and wait for workers to finish draining.

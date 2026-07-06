@@ -18,10 +18,12 @@ import (
 func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.RangeRequest, responseRevision int64) (*etcdserverpb.RangeResponse, error) {
 	resp := &etcdserverpb.RangeResponse{Header: newResponseHeaderRevision(s.clusterInfo, responseRevision)}
 
-	// For latest Range queries (not historical, not single-key), try the multiplexed path.
-	// This avoids per-query connection pool acquisition which is the main bottleneck.
+	// For latest Range queries (not historical, not single-key), use the single-hop
+	// direct-latest multiplexer path when the ReadBatcher is available. Otherwise we
+	// fall through to the snapshot path below (which materializes values via the
+	// event cache) — only reachable for non-postgres backends in tests.
 	if request.Revision == 0 && len(request.RangeEnd) > 0 {
-		if store, ok := s.store.(*Store); ok {
+		if store, ok := s.store.(*Store); ok && store.readBatcher != nil {
 			return s.executeRangeViaMultiplexer(ctx, request, resp, store, responseRevision)
 		}
 	}
@@ -207,10 +209,9 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 func (s *Server) executeRangeViaMultiplexer(ctx context.Context, request *etcdserverpb.RangeRequest, resp *etcdserverpb.RangeResponse, store *Store, responseRevision int64) (*etcdserverpb.RangeResponse, error) {
 	opts := buildRangeQueryOptions(request)
 
-	// Try the single-hop direct-latest path first. Eligible requests return full
-	// serving data directly from kv_latest, bypassing EventCache/EventFetchBatcher
-	// and the GetEventsOrderedStateless pipeline.
-	directRows, entries, count, hasMore, err := store.RangeLatestDirect(ctx, opts)
+	// Single-hop direct-latest path: full serving data (including value) comes
+	// straight from kv_latest, bypassing EventCache / EventFetchBatcher entirely.
+	directRows, count, hasMore, err := store.RangeLatestDirect(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -223,100 +224,44 @@ func (s *Server) executeRangeViaMultiplexer(ctx context.Context, request *etcdse
 		return resp, nil
 	}
 
-	if directRows != nil {
-		// Direct-latest path: build the response straight from kv_latest rows.
-		kvs := make([]*mvccpb.KeyValue, 0, len(directRows))
-		for _, row := range directRows {
-			if !s.isFollower() && responseRevision > 0 && row.ModRevision > responseRevision {
-				// kv_latest was updated beyond SafeRevision by a concurrent batch.
-				// Fall back to kv_events for the version at or before SafeRevision.
-				fallback, fbErr := store.GetEventAtRevisionStateless(ctx, row.Key, responseRevision)
-				if fbErr != nil {
-					return nil, fbErr
-				}
-				if fallback == nil || fallback.EventType == backend.EventTypeDelete {
-					continue // Key did not exist at SafeRevision
-				}
-				kv := &mvccpb.KeyValue{
-					Key:            fallback.Key,
-					CreateRevision: fallback.CreateRevision,
-					ModRevision:    fallback.ModRevision,
-					Version:        fallback.Version,
-					Lease:          fallback.LeaseID,
-					Value:          fallback.Value,
-				}
-				if request.KeysOnly {
-					kv.Value = nil
-				}
-				kvs = append(kvs, kv)
-				continue
-			}
-
-			kv := &mvccpb.KeyValue{
-				Key:            row.Key,
-				CreateRevision: row.CreateRevision,
-				ModRevision:    row.ModRevision,
-				Version:        row.Version,
-				Lease:          row.LeaseID,
-				Value:          row.Value,
-			}
-			if request.KeysOnly {
-				kv.Value = nil
-			}
-			kvs = append(kvs, kv)
-		}
-
-		resp.Kvs = kvs
-
-		if logger.IsDebug() {
-			for _, kv := range resp.Kvs {
-				logger.DebugContext(ctx, "Range Found (direct)", "key", string(kv.Key), "modRev", kv.ModRevision, "createRev", kv.CreateRevision, "version", kv.Version, "lease", kv.Lease)
-			}
-		}
-
-		return resp, nil
-	}
-
-	// Legacy path: metadata entries + event fetch for non-eligible requests.
-	// Fetch actual values using stateless event fetcher
-	events, err := store.GetEventsOrderedStateless(ctx, entries)
-	if err != nil {
-		return nil, err
-	}
-
-	// Build KeyValue slice from events.
-	// On the leader, when responseRevision == SafeRevision, keys whose
-	// kv_latest has been updated beyond SafeRevision need a fallback to
-	// kv_events. This is skipped on followers where the local watermark
-	// lags behind PostgreSQL due to pg_notify propagation latency.
-	kvs := make([]*mvccpb.KeyValue, 0, len(events))
-	for _, event := range events {
-		if !s.isFollower() && responseRevision > 0 && event.ModRevision > responseRevision {
+	kvs := make([]*mvccpb.KeyValue, 0, len(directRows))
+	for _, row := range directRows {
+		if !s.isFollower() && responseRevision > 0 && row.ModRevision > responseRevision {
 			// kv_latest was updated beyond SafeRevision by a concurrent batch.
 			// Fall back to kv_events for the version at or before SafeRevision.
-			fallback, fbErr := store.GetEventAtRevisionStateless(ctx, event.Key, responseRevision)
+			fallback, fbErr := store.GetEventAtRevisionStateless(ctx, row.Key, responseRevision)
 			if fbErr != nil {
 				return nil, fbErr
 			}
 			if fallback == nil || fallback.EventType == backend.EventTypeDelete {
 				continue // Key did not exist at SafeRevision
 			}
-			event = fallback
+			kv := &mvccpb.KeyValue{
+				Key:            fallback.Key,
+				CreateRevision: fallback.CreateRevision,
+				ModRevision:    fallback.ModRevision,
+				Version:        fallback.Version,
+				Lease:          fallback.LeaseID,
+				Value:          fallback.Value,
+			}
+			if request.KeysOnly {
+				kv.Value = nil
+			}
+			kvs = append(kvs, kv)
+			continue
 		}
 
 		kv := &mvccpb.KeyValue{
-			Key:            event.Key,
-			CreateRevision: event.CreateRevision,
-			ModRevision:    event.ModRevision,
-			Version:        event.Version,
-			Lease:          event.LeaseID,
-			Value:          event.Value,
+			Key:            row.Key,
+			CreateRevision: row.CreateRevision,
+			ModRevision:    row.ModRevision,
+			Version:        row.Version,
+			Lease:          row.LeaseID,
+			Value:          row.Value,
 		}
-
 		if request.KeysOnly {
 			kv.Value = nil
 		}
-
 		kvs = append(kvs, kv)
 	}
 
@@ -324,7 +269,7 @@ func (s *Server) executeRangeViaMultiplexer(ctx context.Context, request *etcdse
 
 	if logger.IsDebug() {
 		for _, kv := range resp.Kvs {
-			logger.DebugContext(ctx, "Range Found (multiplexed)", "key", string(kv.Key), "modRev", kv.ModRevision, "createRev", kv.CreateRevision, "version", kv.Version, "lease", kv.Lease)
+			logger.DebugContext(ctx, "Range Found (direct)", "key", string(kv.Key), "modRev", kv.ModRevision, "createRev", kv.CreateRevision, "version", kv.Version, "lease", kv.Lease)
 		}
 	}
 
