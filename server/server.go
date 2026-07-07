@@ -742,7 +742,7 @@ func (s *Server) Open(ctx context.Context) error {
 	readBatcherStart := time.Now()
 	if store, ok := s.store.(*Store); ok {
 		if pgBackend, ok := store.backend.(*postgres.Backend); ok {
-			store.readBatcher = NewReadBatcher(pgBackend.GetReadPool(), s.opts.ReadBatchSize, s.opts.ReadBatchWaitMs, s.opts.ReadWorkers)
+			store.readBatcher = NewReadBatcher(s.opts.ReadBatchSize, s.opts.ReadBatchWaitMs, s.opts.ReadWorkers)
 			// Wire the range query multiplexer for reduced connection overhead
 			// This routes range queries through dedicated long-lived connections
 			if multiplexer := pgBackend.GetRangeMultiplexer(); multiplexer != nil {

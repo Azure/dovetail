@@ -250,10 +250,6 @@ func (m *mockBackendSnapshot) BatchGetEventsByIDs(ctx context.Context, eventIDs 
 	return nil, nil
 }
 
-func (m *mockBackendSnapshot) BatchGetLatestMetadata(ctx context.Context, keys [][]byte) (map[string]*backend.EventMetadata, error) {
-	return nil, nil
-}
-
 func (m *mockBackendSnapshot) GetEventByID(ctx context.Context, eventID int64) (*backend.Event, error) {
 	if m.getEventByIDFn != nil {
 		return m.getEventByIDFn(ctx, eventID)
@@ -291,10 +287,6 @@ func (m *mockBackendSnapshot) ScanWatchIndex(ctx context.Context, patternType ba
 
 func (m *mockBackendSnapshot) GetCompactedRevision(ctx context.Context) (int64, error) {
 	return 0, nil
-}
-
-func (m *mockBackendSnapshot) RangeLatestWithOptions(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
-	return nil, 0, false, nil
 }
 
 func (m *mockBackendSnapshot) RangeAtRevisionWithOptions(ctx context.Context, revision int64, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
@@ -621,7 +613,7 @@ func TestDefaultBroadcaster_RegisterWithFilter(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -661,7 +653,7 @@ func TestDefaultBroadcaster_Get(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -722,7 +714,7 @@ func TestDefaultBroadcaster_Unregister(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -786,7 +778,7 @@ func TestDefaultBroadcaster_Cancel(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -854,7 +846,7 @@ func TestDefaultBroadcaster_Cancel_FullChannel(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -886,7 +878,7 @@ func TestDefaultBroadcaster_Close(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -924,7 +916,7 @@ func TestDefaultBroadcaster_Notify(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -972,7 +964,7 @@ func TestDefaultBroadcaster_Notify_FullChannel(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -1243,7 +1235,7 @@ func TestBuildEventFromWatchIndexEntry_Put(t *testing.T) {
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
 	mockSnap := &mockBackendSnapshot{}
-	snap := NewSnapshot(mockSnap, nil)
+	snap := NewSnapshot(mockSnap)
 
 	entry := &backend.WatchIndexEntry{
 		EventType:      backend.EventTypePut,
@@ -1295,7 +1287,7 @@ func TestBuildEventFromWatchIndexEntry_Delete(t *testing.T) {
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
 	mockSnap := &mockBackendSnapshot{}
-	snap := NewSnapshot(mockSnap, nil)
+	snap := NewSnapshot(mockSnap)
 
 	entry := &backend.WatchIndexEntry{
 		EventType:      backend.EventTypeDelete,
@@ -1338,7 +1330,7 @@ func TestBuildEventFromWatchIndexEntry_WithPrevKv(t *testing.T) {
 			}, nil
 		},
 	}
-	snap := NewSnapshot(mockSnap, nil)
+	snap := NewSnapshot(mockSnap)
 
 	entry := &backend.WatchIndexEntry{
 		EventType:      backend.EventTypePut,
@@ -1372,7 +1364,7 @@ func TestBuildEventFromWatchIndexEntry_DeleteFallback(t *testing.T) {
 			return nil, errors.New("not found")
 		},
 	}
-	snap := NewSnapshot(mockSnap, nil)
+	snap := NewSnapshot(mockSnap)
 
 	// DELETE event with stored value but no PrevEventID lookup success
 	entry := &backend.WatchIndexEntry{
@@ -1430,7 +1422,7 @@ func TestSendHistoricalEvents(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return safeRev },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -1484,7 +1476,7 @@ func TestSendHistoricalEvents_NoEvents(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -1543,7 +1535,7 @@ func TestSendHistoricalEvents_ChannelFull(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -1617,7 +1609,7 @@ func TestSendHistoricalEvents_ContextCancelled(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -1654,7 +1646,7 @@ func TestPollEvents_NoNewEvents(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 50 }, // safeRev < minRev
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -1737,7 +1729,7 @@ func TestPollEvents_IteratorError(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -1791,7 +1783,7 @@ func TestPollEvents(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -1839,7 +1831,7 @@ func TestWatcherLoop_ContextCancelled(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -1885,7 +1877,7 @@ func TestWatcherLoop_WatcherCancelled(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -1928,7 +1920,7 @@ func TestSendPeriodicProgress(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -1996,7 +1988,7 @@ func TestSendPeriodicProgress_ProgressNotifyDisabled(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -2032,7 +2024,7 @@ func TestSendPeriodicProgress_CustomInterval(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -2134,7 +2126,7 @@ func TestConcurrentRegisterUnregister(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -2174,7 +2166,7 @@ func TestConcurrentNotify(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -2285,7 +2277,7 @@ func TestPollEvents_EmptyEntries(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -2374,7 +2366,7 @@ func TestSendHistoricalEvents_WithPrevKv(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -2439,7 +2431,7 @@ func TestSendHistoricalEvents_PrevKvDisabled(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -2515,7 +2507,7 @@ func TestPollEvents_AlreadyDelivered(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -2576,7 +2568,7 @@ func TestPollEvents_FilteredOut(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -2651,7 +2643,7 @@ func TestPollEvents_WithPrevKv(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -2720,7 +2712,7 @@ func TestPollEvents_NonBlockingDelivery(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -2782,7 +2774,7 @@ func TestPollEvents_ContextCancelled(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -2863,7 +2855,7 @@ func TestSendHistoricalEvents_DeleteEventPrevKv(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -2923,7 +2915,7 @@ func TestSendHistoricalEvents_FilteredEvents(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -2974,7 +2966,7 @@ func TestWatcherLoop_NotifyChannel(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -3031,7 +3023,7 @@ func TestWatcherLoop_HistoricalThenLive(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -3070,7 +3062,7 @@ func TestSendPeriodicProgress_ChannelFull(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -3109,7 +3101,7 @@ func TestSendPeriodicProgress_SkipsReplayingWatcher(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -3187,7 +3179,7 @@ func TestPollEvents_WatcherContextCancelled(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -3266,7 +3258,7 @@ func TestWatcherLoop_PollEventsError(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -3325,7 +3317,7 @@ func TestSendHistoricalEvents_WatcherContextCancelled(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -3366,7 +3358,7 @@ func TestWatcherLoop_TickerFallback(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -3415,7 +3407,7 @@ func TestWatcherLoop_DrainNotifications(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -3460,7 +3452,7 @@ func TestSendPeriodicProgress_ContextCancelledInLoop(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -3529,7 +3521,7 @@ func TestPollEvents_NoPrevKvStrip(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -3593,7 +3585,7 @@ func TestSendHistoricalEvents_EventsSort(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -3653,7 +3645,7 @@ func TestPollEvents_ScanWatchIndexError(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -3801,7 +3793,7 @@ func TestSendHistoricalEvents_ReplayDeliveryTimeout(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -3889,7 +3881,7 @@ func TestSendHistoricalEvents_BlockingDeliverySucceeds(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -3999,7 +3991,7 @@ func TestReplayHistoricalEvents_ConcurrencyLimit(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(mockBackend, nil), nil
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -4426,7 +4418,7 @@ func TestDefaultBroadcaster_NotifyKeys_TargetedWake(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -4515,7 +4507,7 @@ func TestDefaultBroadcaster_NotifyKeys_PrefixMatch(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -4659,7 +4651,7 @@ func TestWatermarkSubscriber_SuppressesRedundantNotify(t *testing.T) {
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -4854,7 +4846,7 @@ func TestBatchFetchPrevKvEvents(t *testing.T) {
 				},
 			}
 
-			snap := NewSnapshot(mock, nil)
+			snap := NewSnapshot(mock)
 			b := &DefaultBroadcaster{}
 			ctx := context.Background()
 
@@ -4958,7 +4950,7 @@ func TestPollEvents_HitLimit_AdvancesCursorToScanFrontier(t *testing.T) {
 				revisionFn:     func() int64 { return tt.safeRevision },
 				safeRevisionFn: func() int64 { return tt.safeRevision },
 				snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-					return NewSnapshot(mockBackend, nil), nil
+					return NewSnapshot(mockBackend), nil
 				},
 			}
 
@@ -5006,7 +4998,7 @@ func BenchmarkRegisterWithFilter_Contention(b *testing.B) {
 			safeRevisionFn: func() int64 { return 0 },
 			revisionFn:     func() int64 { return 0 },
 			snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-				return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+				return NewSnapshot(&mockBackendSnapshot{}), nil
 			},
 		}
 		bc := NewBroadcaster(store).(*DefaultBroadcaster)
@@ -5067,7 +5059,7 @@ func BenchmarkRegisterWithFilter_ContentionWithReaders(b *testing.B) {
 		safeRevisionFn: func() int64 { return 0 },
 		revisionFn:     func() int64 { return 0 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 
@@ -5125,7 +5117,7 @@ func BenchmarkRegisterWithFilter_ReaderLatency(b *testing.B) {
 		safeRevisionFn: func() int64 { return 0 },
 		revisionFn:     func() int64 { return 0 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return NewSnapshot(&mockBackendSnapshot{}, nil), nil
+			return NewSnapshot(&mockBackendSnapshot{}), nil
 		},
 	}
 

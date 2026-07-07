@@ -14,7 +14,6 @@ import (
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Default read batch configuration (used when Options doesn't specify values)
@@ -76,7 +75,6 @@ type ReadBatcherStats struct {
 // ReadBatcher batches multiple Range queries together for efficient execution.
 // It follows the same pattern as CommandQueue for write batching.
 type ReadBatcher struct {
-	readPool    *pgxpool.Pool
 	multiplexer *postgres.RangeQueryMultiplexer // Optional multiplexer for reduced connection overhead
 	workers     []*ReadBatchWorker
 	nextWorker  uint64
@@ -106,7 +104,7 @@ type ReadBatchWorker struct {
 }
 
 // NewReadBatcher creates a new ReadBatcher
-func NewReadBatcher(readPool *pgxpool.Pool, maxBatchSize, maxBatchWaitMs, readWorkers int) *ReadBatcher {
+func NewReadBatcher(maxBatchSize, maxBatchWaitMs, readWorkers int) *ReadBatcher {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	// Use defaults if not specified
@@ -118,7 +116,6 @@ func NewReadBatcher(readPool *pgxpool.Pool, maxBatchSize, maxBatchWaitMs, readWo
 	}
 
 	rb := &ReadBatcher{
-		readPool:       readPool,
 		maxBatchSize:   maxBatchSize,
 		maxBatchWaitMs: maxBatchWaitMs,
 		ctx:            ctx,
