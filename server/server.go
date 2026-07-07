@@ -1100,7 +1100,13 @@ func (s *Server) errorLoggingUnaryInterceptor(
 			!strings.Contains(err.Error(), "context canceled") {
 			// Only extract client info when we're going to log
 			clientAddr, userAgent, _ := getCallerInfo(ctx)
-			logger.ErrorContext(ctx, "gRPC unary error",
+			// Expected client-caused codes are normal RPC outcomes, not server
+			// faults — log at debug to avoid polluting error metrics.
+			logFn := logger.ErrorContext
+			if isExpectedClientCode(grpcStatus.Code()) {
+				logFn = logger.DebugContext
+			}
+			logFn(ctx, "gRPC unary error",
 				"method", info.FullMethod,
 				"client", clientAddr,
 				"user-agent", userAgent,
@@ -1130,6 +1136,25 @@ func (s *Server) errorLoggingUnaryInterceptor(
 	return resp, err
 }
 
+// isExpectedClientCode reports whether a gRPC status code represents a normal,
+// client-caused outcome (e.g. keepalive on an expired lease -> NotFound) rather
+// than a server fault. These are surfaced to the client as the RPC status and
+// should be logged at debug level, not error, to avoid polluting error metrics.
+func isExpectedClientCode(code codes.Code) bool {
+	switch code {
+	case codes.NotFound,
+		codes.AlreadyExists,
+		codes.InvalidArgument,
+		codes.FailedPrecondition,
+		codes.OutOfRange,
+		codes.Unauthenticated,
+		codes.PermissionDenied:
+		return true
+	default:
+		return false
+	}
+}
+
 // errorLoggingStreamInterceptor logs all errors returned from streaming RPC handlers
 func (s *Server) errorLoggingStreamInterceptor(
 	srv interface{},
@@ -1154,8 +1179,13 @@ func (s *Server) errorLoggingStreamInterceptor(
 		}
 		// Only extract client info when we're going to log
 		clientAddr, userAgent, _ := getCallerInfo(ctx)
-		// Always log other errors
-		logger.ErrorContext(ctx, "gRPC stream error",
+		// Expected client-caused codes (e.g. keepalive on an expired lease) are
+		// normal RPC outcomes, not server faults — log at debug to avoid noise.
+		logFn := logger.ErrorContext
+		if isExpectedClientCode(grpcStatus.Code()) {
+			logFn = logger.DebugContext
+		}
+		logFn(ctx, "gRPC stream error",
 			"method", info.FullMethod,
 			"client", clientAddr,
 			"user-agent", userAgent,
