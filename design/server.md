@@ -34,7 +34,7 @@ After a successful commit, the executor notifies the cache and broadcaster so th
 
 ## The Read Path
 
-Range queries take a point-in-time snapshot defined by a revision number. The store first checks the in-memory cache, then the on-disk cache, and finally PostgreSQL. Because revisions are immutable once committed, any cached result for a given revision is permanently valid.
+Latest-revision reads (the common case) — single-key `Get` and latest `Range`/`List` — are served in a single index lookup on the `kv_latest` table, which stores each key's current value inline alongside its metadata. There is no application-side cache; PostgreSQL's shared buffers keep the hot working set in memory. Historical (point-in-time) range queries take a snapshot defined by a revision number and materialize older versions from the append-only `kv_events` table.
 
 For latest-revision reads (the common case), the store uses the current watermark — the highest revision the leader has confirmed as fully committed. This ensures clients never read a revision that is still in the process of being written.
 

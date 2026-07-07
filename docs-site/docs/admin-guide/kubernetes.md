@@ -187,13 +187,6 @@ spec:
         resources:
           requests: { cpu: 100m, memory: 256Mi }
           limits:   { cpu: 1000m, memory: 1Gi }
-        volumeMounts:
-        - name: cache
-          mountPath: /var/lib/dovetail/cache
-      volumes:
-      - name: cache
-        emptyDir:
-          sizeLimit: 10Gi
 ```
 
 ### Service

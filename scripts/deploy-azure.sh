@@ -345,7 +345,6 @@ write_files:
   - path: /etc/default/dovetail
     content: |
       DOVETAIL_POSTGRES_DSN=${pg_dsn}
-      DOVETAIL_CACHE_DIR=/var/lib/dovetail/cache
       DOVETAIL_ADMIN_METRICS_DIR=/var/lib/dovetail/metrics
 EOF
 }

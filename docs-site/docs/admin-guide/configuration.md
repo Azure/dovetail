@@ -48,14 +48,6 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | `--trusted-ca-key` | `DOVETAIL_TRUSTED_CA_KEY` | | Path to the trusted CA private key (PEM, PKCS8) used to issue intra-cluster peer certificates. |
 | `--client-cert-auth` | `DOVETAIL_CLIENT_CERT_AUTH` | `false` | Enable client certificate authentication. |
 
-### Cache Flags
-
-| Flag | Environment Variable | Default | Description |
-|:---|:---|:---|:---|
-| `--cache-dir` | `DOVETAIL_CACHE_DIR` | `/tmp/dovetail-cache` | Directory for disk cache storage. |
-| `--cache-memory-size` | `DOVETAIL_CACHE_MEMORY_SIZE` | `0` | Maximum memory for cache in bytes (0 = unlimited). |
-| `--cache-segment-size` | `DOVETAIL_CACHE_SEGMENT_SIZE` | `67108864` | Cache segment size in bytes (64 MB). |
-
 ### Admin Dashboard Flags
 
 | Flag | Environment Variable | Default | Description |
@@ -140,7 +132,6 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | `--write-max-retries` | `DOVETAIL_WRITE_MAX_RETRIES` | `10` | Max retries for write conflicts. |
 | `--write-max-inflight-batches` | `DOVETAIL_WRITE_MAX_INFLIGHT_BATCHES` | `5` | Max concurrent in-flight batches per executor. |
 | `--write-batch-timeout` | `DOVETAIL_WRITE_BATCH_TIMEOUT` | `30s` | Context timeout for executing a single batch group. |
-| `--cache-channel-buffer-size` | `DOVETAIL_CACHE_CHANNEL_BUFFER_SIZE` | `10000` | Capacity of the async cache write channel. |
 
 ### Watch System Tuning Flags
 
@@ -246,48 +237,24 @@ Controls how Dovetail propagates cross-instance wake-up signals (leader changes,
 | `--range-mux-batch-wait` | `DOVETAIL_RANGE_MUX_BATCH_WAIT` | `2ms` | Max time to wait before flushing range mux batch. |
 | `--range-mux-input-buffer` | `DOVETAIL_RANGE_MUX_INPUT_BUFFER` | `1000` | Input channel buffer size per range mux worker. |
 
-### Key Lookup Batcher Tuning Flags
+### Legacy Read-Pool Budget Knobs
+
+The key-lookup and event-fetch batchers were removed; latest reads (single-key
+and range) are served in a single hop directly from `kv_latest`. Only the
+`*-workers` flags remain, and solely as read-pool connection-budget
+contributions. The `*-batch-size`, `*-batch-wait`, and `*-input-buffer` flags
+are accepted for backward compatibility but ignored.
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--key-lookup-workers` | `DOVETAIL_KEY_LOOKUP_WORKERS` | `0` | Number of dedicated key lookup workers (0 = auto-size from read pool). |
-| `--key-lookup-batch-size` | `DOVETAIL_KEY_LOOKUP_BATCH_SIZE` | `500` | Max keys per key lookup batch. |
-| `--key-lookup-batch-wait` | `DOVETAIL_KEY_LOOKUP_BATCH_WAIT` | `2ms` | Max time to wait before flushing key lookup batch. |
-| `--key-lookup-input-buffer` | `DOVETAIL_KEY_LOOKUP_INPUT_BUFFER` | `10000` | Input channel buffer size per key lookup worker. |
-
-### Event Fetch Batcher Tuning Flags
-
-| Flag | Environment Variable | Default | Description |
-|:---|:---|:---|:---|
-| `--event-fetch-workers` | `DOVETAIL_EVENT_FETCH_WORKERS` | `0` | Number of dedicated event fetch workers (0 = auto-size from read pool). |
-| `--event-fetch-batch-size` | `DOVETAIL_EVENT_FETCH_BATCH_SIZE` | `2000` | Max event IDs per event fetch batch before flush. |
-| `--event-fetch-batch-wait` | `DOVETAIL_EVENT_FETCH_BATCH_WAIT` | `2ms` | Max time to wait before flushing event fetch batch. |
-| `--event-fetch-input-buffer` | `DOVETAIL_EVENT_FETCH_INPUT_BUFFER` | `10000` | Input channel buffer size per event fetch worker. |
+| `--key-lookup-workers` | `DOVETAIL_KEY_LOOKUP_WORKERS` | `0` | Read-pool budget contribution (0 = auto). |
+| `--event-fetch-workers` | `DOVETAIL_EVENT_FETCH_WORKERS` | `0` | Read-pool budget contribution (0 = auto). |
 
 ### Sequencer Tuning Flags
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
 | `--sequencer-batch-size` | `DOVETAIL_SEQUENCER_BATCH_SIZE` | `1000` | Sequence IDs allocated per batch from PostgreSQL. |
-
-### Cache Tuning Flags
-
-| Flag | Environment Variable | Default | Description |
-|:---|:---|:---|:---|
-| `--cache-max-disk-usage` | `DOVETAIL_CACHE_MAX_DISK_USAGE` | `10737418240` | Maximum disk space for on-disk cache in bytes (10 GB). |
-| `--cache-shard-count` | `DOVETAIL_CACHE_SHARD_COUNT` | `128` | Shards in in-memory cache (must be power of 2). |
-
-### Cache Toggle + Pebble Disk Cache Tuning Flags
-
-| Flag | Environment Variable | Default | Description |
-|:---|:---|:---|:---|
-| `--cache-enabled` | `DOVETAIL_CACHE_ENABLED` | `true` | Enable event cache (both memory and disk layers). Set to `false` to disable caching entirely. |
-| `--cache-disk-memtable-size` | `DOVETAIL_CACHE_DISK_MEMTABLE_SIZE` | `33554432` | Pebble memtable size in bytes (32 MB). |
-| `--cache-disk-memtable-stop-writes-threshold` | `DOVETAIL_CACHE_DISK_MEMTABLE_STOP_WRITES_THRESHOLD` | `4` | Memtables before Pebble stalls writes (must be ≥ 2). |
-| `--cache-disk-max-concurrent-compactions` | `DOVETAIL_CACHE_DISK_MAX_CONCURRENT_COMPACTIONS` | `2` | Max concurrent Pebble compaction operations. |
-| `--cache-disk-l0-compaction-threshold` | `DOVETAIL_CACHE_DISK_L0_COMPACTION_THRESHOLD` | `8` | L0 file count triggering Pebble compaction. |
-| `--cache-disk-l0-stop-writes-threshold` | `DOVETAIL_CACHE_DISK_L0_STOP_WRITES_THRESHOLD` | `0` | L0 file count triggering write stall (0 = auto: L0CompactionThreshold × 3). |
-| `--cache-disk-cache-size` | `DOVETAIL_CACHE_DISK_CACHE_SIZE` | `268435456` | Pebble block cache size in bytes (256 MB). |
 
 ### PostgreSQL Maintenance Flags
 
@@ -325,7 +292,6 @@ Dovetail validates flag combinations at startup and rejects invalid configuratio
 | Watch registry | `--registry-ttl` must be greater than `--registry-heartbeat-interval` |
 | Revision block size | `--revision-block-size` must be &ge; 100 |
 | Compaction batch size | `--compaction-batch-size` must be &ge; 100 |
-| Cache shards | `--cache-shard-count` must be a power of 2 |
 | DSN exclusivity | `--postgres-dsn` and `--postgres-dsn-file` are mutually exclusive |
 
 ### DSN Validation
@@ -373,35 +339,6 @@ postgres://user:password@localhost:5432/dovetail?pool_max_conns=50&pool_min_conn
 | `pool_max_conns` | Maximum connections in the pool. |
 | `pool_min_conns` | Minimum connections in the pool. |
 
-## Cache Configuration
-
-### Cache Directory
-
-The cache directory stores the Pebble-backed disk cache:
-
-```
-/var/lib/dovetail/cache/
-└── (Pebble LSM data files)
-```
-
-### Cache Sizing
-
-| Workload | Memory Size | Disk Size | Segment Size |
-|:---|:---|:---|:---|
-| Small | 256 MB | 1 GB | 32 MB |
-| Medium | 1 GB | 5 GB | 64 MB |
-| Large | 4 GB | 20 GB | 128 MB |
-
-### Cache Memory Limit
-
-```bash
-# Limit to 1 GB
---cache-memory-size=1073741824
-
-# Unlimited (default)
---cache-memory-size=0
-```
-
 ## Performance Tuning
 
 ### Write Executors
@@ -431,8 +368,7 @@ dovetail --read-workers=8 ...
 ```bash
 dovetail \
   --port=3379 \
-  --postgres-dsn="postgres://postgres:postgres@localhost:5432/dovetail?sslmode=disable" \
-  --cache-dir=/tmp/dovetail-cache
+  --postgres-dsn="postgres://postgres:postgres@localhost:5432/dovetail?sslmode=disable"
 ```
 
 ### Production (Single Instance)
@@ -442,9 +378,7 @@ dovetail \
   --port=3379 \
   --postgres-dsn="postgres://dovetail:secret@db.internal:5432/dovetail?sslmode=require" \
   --cert-file=/etc/dovetail/server.crt \
-  --key-file=/etc/dovetail/server.key \
-  --cache-dir=/var/lib/dovetail/cache \
-  --cache-memory-size=4294967296
+  --key-file=/etc/dovetail/server.key
 ```
 
 ### K3s Datastore
@@ -452,8 +386,7 @@ dovetail \
 ```bash
 dovetail \
   --port=3379 \
-  --postgres-dsn="postgres://dovetail:secret@localhost:5432/dovetail?sslmode=disable" \
-  --cache-dir=/var/lib/dovetail/cache
+  --postgres-dsn="postgres://dovetail:secret@localhost:5432/dovetail?sslmode=disable"
 ```
 
 ## Runtime Signals

@@ -8,4 +8,3 @@ Internal design documents for Dovetail. These describe the architecture and key 
 | [Server Internals](server.md) | Write path, read path, watch delivery, and request flow |
 | [Data Model](data-model.md) | PostgreSQL schema, revision sequence, and binary encoding |
 | [Consistency](consistency.md) | Watermark protocol and multi-instance coordination |
-| [Caching](caching.md) | Two-tier cache design and eviction strategy |

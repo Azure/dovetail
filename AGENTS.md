@@ -49,7 +49,7 @@ ETCD=1 go test -v -count=1 ./test      # Against real etcd (validates test asser
 **Run a single test:**
 ```bash
 go test ./server/... -run TestEventMatchesWatcher_RevisionFilter -v -count=1
-go test ./pkg/bitcache/... -run TestMemCache -v -short -count=1
+go test ./backend/postgres/... -run TestSchema -v -short -count=1
 # Pattern: go test ./<package>/... -run <TestName> -v [-short] -count=1
 ```
 
@@ -107,7 +107,7 @@ Use the full module path for internal imports. No dot imports.
 
 ### Naming
 
-- Interfaces: descriptive noun or `-er` suffix (`Storer`, `Backend`, `Sequencer`, `EventFetcher`)
+- Interfaces: descriptive noun or `-er` suffix (`Storer`, `Backend`, `Sequencer`, `Broadcaster`)
 - Exported types/functions: `PascalCase`; unexported: `camelCase`
 - Acronyms follow Go convention: `EventID`, `instanceID`, `leaseID`, `clusterID`
 - Test files: `_test.go` suffix, same package for white-box tests (e.g. `package server`), separate package for black-box where needed

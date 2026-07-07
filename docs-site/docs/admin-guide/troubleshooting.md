@@ -99,7 +99,6 @@ This happens when you request a revision that has been removed during a compacti
 **Symptom**: The Dovetail process is killed by the operating system.
 
 *   **Increase Limits**: Give the container or instance more RAM.
-*   **Limit Cache**: Use the `--cache-memory-size` flag to cap memory usage by the cache index.
 *   **Check Leaks**: Use `pprof` to analyze heap usage and find potential leaks.
 
 ### High CPU Usage

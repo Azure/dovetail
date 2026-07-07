@@ -81,7 +81,6 @@ services:
       - --pprof-address=0.0.0.0
       - --backend=postgres
       - --postgres-dsn=postgres://root@cockroach:26257/dovetail?sslmode=disable
-      - --cache-memory-size=4294967296
       - --grpc-address=dovetail-crdb-server:50051
       - --cert-file=/etc/dovetail/certs/server.crt
       - --key-file=/etc/dovetail/certs/server.key

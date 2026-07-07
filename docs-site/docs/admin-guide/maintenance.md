@@ -128,26 +128,6 @@ Configure `logrotate` to prevent logs from filling up your disk.
 ### Retention
 We recommend keeping application logs for at least 7 days and audit logs for 1 year, depending on your compliance needs.
 
-## Cache Maintenance
-
-### Cache Cleanup
-
-Each Dovetail instance maintains its own on-disk L2 cache at the path given by `--cache-dir` (default `/var/lib/dovetail/cache`). The cache holds immutable event payloads keyed by event ID, so clearing it is safe — Dovetail will rehydrate on demand from PostgreSQL.
-
-```bash
-# Check cache size for this instance
-du -sh /var/lib/dovetail/cache
-
-# Clear the cache (stop Dovetail first, then delete and restart)
-systemctl stop dovetail
-rm -rf /var/lib/dovetail/cache/*
-systemctl start dovetail
-```
-
-When running multiple Dovetail instances for different tenants, each instance has its own `--cache-dir` — there is no shared per-namespace subdirectory layout. Repeat the procedure on each instance whose cache you want to clear.
-
-Clearing the cache won't lose data, but read latency will be elevated briefly while the working set is repopulated from PostgreSQL.
-
 ## Upgrades
 
 ### Dovetail Upgrades

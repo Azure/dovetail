@@ -76,8 +76,7 @@ Type=simple
 User=dovetail
 Group=dovetail
 ExecStart=/usr/local/bin/dovetail \
-    --postgres-dsn=postgres://dovetail:password@localhost:5432/dovetail?sslmode=disable \
-    --cache-dir=/var/lib/dovetail/cache
+    --postgres-dsn=postgres://dovetail:password@localhost:5432/dovetail?sslmode=disable
 Restart=always
 RestartSec=5
 LimitNOFILE=65536
