@@ -401,7 +401,6 @@ type CommandQueue struct {
 	// Slice of independent executors
 	executors []*Executor
 
-
 	// Batch processing configuration
 	maxBatchSize   int
 	maxBatchWaitMs int

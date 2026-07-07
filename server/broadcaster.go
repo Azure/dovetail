@@ -6,6 +6,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -1356,7 +1357,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 	backendSnap := snap.snapshot
 	if backendSnap == nil {
 		snap.Close()
-		return false, fmt.Errorf("watch snapshot backend is nil")
+		return false, errors.New("watch snapshot backend is nil")
 	}
 	iter, err := backendSnap.ScanWatchIndex(ctx, p.backendPatternType, p.backendPatternKey,
 		minRevision, safeRev, minSequence, b.watchIndexScanLimit)
