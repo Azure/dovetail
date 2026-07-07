@@ -18,14 +18,6 @@ import (
 // Pools for reducing allocations during transaction commit.
 // These pools hold slices that are allocated on every commit and can be reused.
 var (
-	// eventDataPool holds []*backend.Event slices for collecting event data
-	eventDataPool = sync.Pool{
-		New: func() interface{} {
-			s := make([]*backend.Event, 0, 64)
-			return &s
-		},
-	}
-
 	// watchIndexWritesPool holds []*backend.WatchIndexEntry slices for watch index operations
 	watchIndexWritesPool = sync.Pool{
 		New: func() interface{} {
@@ -268,12 +260,12 @@ func (t *Transaction) Commit(ctx context.Context) error {
 	pipelinedTxn, isPipelined := t.backendTxn.(backend.PipelinedTxn)
 
 	// Build the commit request
-	req, eventData := t.buildCommitRequest()
+	req := t.buildCommitRequest()
 
 	// Nothing to commit?
 	if req.IsEmpty() {
 		t.releaseConnection(isPipelined, pipelinedTxn)
-		return t.postCommit(nil, eventData)
+		return t.postCommit(nil)
 	}
 
 	// Execute the batch commit through the backend
@@ -283,20 +275,12 @@ func (t *Transaction) Commit(ctx context.Context) error {
 		return err
 	}
 
-	// Update event IDs in eventData for cache writes
-	for i, eventID := range result.EventIDs {
-		if i < len(eventData) && eventData[i] != nil {
-			eventData[i].EventID = eventID
-		}
-	}
-
 	t.releaseConnection(isPipelined, pipelinedTxn)
-	return t.postCommit(result, eventData)
+	return t.postCommit(result)
 }
 
 // buildCommitRequest converts queued entries into a CommitBatchRequest.
-// Returns the request and a slice of event data for cache writes.
-func (t *Transaction) buildCommitRequest() (*backend.CommitBatchRequest, []*backend.Event) {
+func (t *Transaction) buildCommitRequest() *backend.CommitBatchRequest {
 	// Get watch index writes from pool
 	watchIndexWritesPtr := watchIndexWritesPool.Get().(*[]*backend.WatchIndexEntry)
 	watchIndexWrites := (*watchIndexWritesPtr)[:0]
@@ -307,11 +291,6 @@ func (t *Transaction) buildCommitRequest() (*backend.CommitBatchRequest, []*back
 		*watchIndexWritesPtr = watchIndexWrites[:0]
 		watchIndexWritesPool.Put(watchIndexWritesPtr)
 	}()
-
-	// Get event data from pool
-	eventDataPtr := eventDataPool.Get().(*[]*backend.Event)
-	eventData := (*eventDataPtr)[:0]
-	// Note: eventData ownership transfers to caller, so we don't defer put it back
 
 	// Build events
 	events := make([]backend.EventWrite, 0, len(t.queuedEntries))
@@ -328,29 +307,6 @@ func (t *Transaction) buildCommitRequest() (*backend.CommitBatchRequest, []*back
 			IsDelete:       qe.entry.Type == mvccpb.DELETE,
 		}
 		events = append(events, ev)
-
-		// Build event data for cache writes
-		// We use references (not copies) since:
-		// - queuedEntry owns the data until transaction completes
-		// - CommitBatch processes synchronously and doesn't retain references
-		// - eventData is used for cache writes which serialize immediately
-		var eventType backend.EventType
-		if qe.entry.Type == mvccpb.DELETE {
-			eventType = backend.EventTypeDelete
-		} else {
-			eventType = backend.EventTypePut
-		}
-		eventData = append(eventData, &backend.Event{
-			Revision:       qe.entry.Revision,
-			PrevEventID:    qe.entry.PrevEventID,
-			Key:            qe.key,         // Reference, not copy (owned by queuedEntry)
-			Value:          qe.entry.Value, // Reference, not copy
-			EventType:      eventType,
-			LeaseID:        qe.entry.Lease,
-			CreateRevision: qe.entry.CreateRevision,
-			ModRevision:    qe.entry.ModRevision,
-			Version:        qe.entry.Version,
-		})
 
 		// Collect watch index writes
 		if t.watchRegistry != nil {
@@ -375,7 +331,7 @@ func (t *Transaction) buildCommitRequest() (*backend.CommitBatchRequest, []*back
 		LeaseKeepalives:    t.pendingLeaseKeepalives,
 		LeaseDeletes:       t.pendingLeaseDeletes,
 		LeaseExpiryDeletes: t.pendingLeaseExpiryDeletes,
-	}, eventData
+	}
 }
 
 // releaseConnection releases the backend connection if needed.
@@ -385,8 +341,8 @@ func (t *Transaction) releaseConnection(isPipelined bool, pipelinedTxn backend.P
 	}
 }
 
-// postCommit performs post-commit operations: update maxCommittedRevision, queue cache writes, etc.
-func (t *Transaction) postCommit(result *backend.CommitBatchResult, eventData []*backend.Event) error {
+// postCommit performs post-commit operations: update maxCommittedRevision, release pooled entries, etc.
+func (t *Transaction) postCommit(result *backend.CommitBatchResult) error {
 	// Determine max revision
 	var maxRevision int64
 	if result != nil {
@@ -399,7 +355,7 @@ func (t *Transaction) postCommit(result *backend.CommitBatchResult, eventData []
 			logger.Debug("SetMaxCommittedRevision",
 				"maxRevision", maxRevision,
 				"txnRevision", t.revision,
-				"eventCount", len(eventData))
+				"eventCount", len(t.queuedEntries))
 		}
 		t.transactionManager.SetMaxCommittedRevision(maxRevision)
 	} else {
@@ -408,15 +364,6 @@ func (t *Transaction) postCommit(result *backend.CommitBatchResult, eventData []
 				"revision", t.revision)
 		}
 		t.transactionManager.SetMaxCommittedRevision(t.revision)
-	}
-
-	// Return eventData to pool
-	if eventData != nil {
-		for i := range eventData {
-			eventData[i] = nil
-		}
-		eventDataSlice := eventData[:0]
-		eventDataPool.Put(&eventDataSlice)
 	}
 
 	// Return RevisionEntry structs to pool after commit

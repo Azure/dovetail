@@ -40,8 +40,6 @@ func (r *CommitBatchRequest) IsEmpty() bool {
 
 // CommitBatchResult contains the results of a batch commit.
 type CommitBatchResult struct {
-	// EventIDs contains the event IDs in the same order as the request.Events.
-	EventIDs []int64
 	// MaxRevision is the highest revision in the batch.
 	MaxRevision int64
 }

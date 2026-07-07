@@ -52,7 +52,6 @@ func newTestRevisionSequencer() *RevisionSequencer {
 		bumpCh:                  make(chan struct{}, 1),
 		pendingHeap:             make(int64Heap, 0),
 		subscribers:             make([]chan int64, 0),
-		watermarkWake:           make(chan struct{}),
 		watermarkSyncInterval:   WatermarkSyncInterval,
 		stuckWatermarkThreshold: StuckWatermarkThreshold,
 		stuckWatermarkTimeout:   StuckWatermarkTimeout,
