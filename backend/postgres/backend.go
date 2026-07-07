@@ -146,6 +146,11 @@ type PoolConfig struct {
 	// Valid values: "on" (default), "off", "local". Empty string means no override.
 	SyncCommit string
 
+	// LeaseSyncCommit controls PostgreSQL synchronous_commit for the lease pool.
+	// Defaults to "off" (relaxed durability) because lease writes are self-healing
+	// and the WAL fsync dominates keepalive latency. Set to "on"/"local" to override.
+	LeaseSyncCommit string
+
 	// RangeMuxWorkers is the number of range query multiplexer workers.
 	// 0 means use the compiled default (4).
 	RangeMuxWorkers int
@@ -588,10 +593,21 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		}
 		leasePoolConfig.ConnConfig.RuntimeParams["application_name"] = "dovetail-lease"
 
-		// Use same sync_commit setting as write pool
-		if cfg.SyncCommit != "" {
-			leasePoolConfig.ConnConfig.RuntimeParams["synchronous_commit"] = cfg.SyncCommit
+		// Lease operations (grant/keepalive/revoke/expiry) use asynchronous commit.
+		// The dominant cost of a durable lease commit is the WAL fsync (~5ms), which
+		// serializes keepalives under load and can starve renewals below the TTL
+		// refresh rate, triggering lease-expiration herds. Lease state is
+		// self-healing and safe to relax: a keepalive lost in a crash (within
+		// wal_writer_delay) just reverts expires_at and is re-extended by the
+		// client's next renewal; a lost grant surfaces as NotFound and the client
+		// re-grants. This trades at-most-~200ms of lease-write durability for a
+		// ~180x reduction in per-commit cost. Overridable via Config.LeaseSyncCommit.
+		leaseSync := "off"
+		if cfg.LeaseSyncCommit != "" {
+			leaseSync = cfg.LeaseSyncCommit
 		}
+		leasePoolConfig.ConnConfig.RuntimeParams["synchronous_commit"] = leaseSync
+		logger.Info("PostgreSQL lease pool synchronous_commit", "value", leaseSync)
 
 		disableAcquirePing(leasePoolConfig)
 		leasePool, err = pgxpool.NewWithConfig(context.Background(), leasePoolConfig)
