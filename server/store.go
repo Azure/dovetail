@@ -589,7 +589,7 @@ func (s *Store) Snapshot(ctx context.Context) (*Snapshot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get snapshot: %w", err)
 	}
-	return NewSnapshot(snapshot, s), nil
+	return NewSnapshot(snapshot), nil
 }
 
 // GetBackendSnapshot returns a raw backend snapshot for direct database access.
@@ -597,21 +597,6 @@ func (s *Store) Snapshot(ctx context.Context) (*Snapshot, error) {
 // Callers MUST call Close() on the returned snapshot when done.
 func (s *Store) GetBackendSnapshot(ctx context.Context) (backend.Snapshot, error) {
 	return s.backend.GetSnapshot(ctx)
-}
-
-// StatelessSnapshot returns a stateless snapshot for transaction-free reads.
-// This is faster than Snapshot() as it doesn't start a transaction (no BEGIN/COMMIT overhead).
-// Use for simple Range queries that don't need multi-statement consistency.
-//
-// Returns nil, nil if the backend doesn't support stateless snapshots.
-// Callers MUST call Close() on the returned snapshot when done.
-func (s *Store) StatelessSnapshot(ctx context.Context) (backend.StatelessSnapshot, error) {
-	statelessBackend, ok := s.backend.(backend.StatelessSnapshotBackend)
-	if !ok {
-		// Backend doesn't support stateless snapshots
-		return nil, nil
-	}
-	return statelessBackend.GetStatelessSnapshot(ctx)
 }
 
 // WatchSnapshot returns a snapshot from the dedicated watch pool.
@@ -623,7 +608,7 @@ func (s *Store) WatchSnapshot(ctx context.Context) (*Snapshot, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to get watch snapshot: %w", err)
 		}
-		return NewSnapshot(snapshot, s), nil
+		return NewSnapshot(snapshot), nil
 	}
 	return s.Snapshot(ctx)
 }

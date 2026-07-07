@@ -15,7 +15,7 @@ import (
 // TestNewReadBatcher tests structure creation and configuration
 func TestNewReadBatcher(t *testing.T) {
 	// Create with nil pool (allowed for unit testing structure)
-	rb := NewReadBatcher(nil, 0, 0, 0) // Use defaults
+	rb := NewReadBatcher(0, 0, 0) // Use defaults
 	defer rb.Close()
 
 	// Verify worker count (configurable via --read-workers flag)
@@ -59,7 +59,7 @@ func TestNewReadBatcher(t *testing.T) {
 
 // TestReadBatcherClose tests graceful shutdown
 func TestReadBatcherClose(t *testing.T) {
-	rb := NewReadBatcher(nil, 0, 0, 0)
+	rb := NewReadBatcher(0, 0, 0)
 
 	// Close should complete within a reasonable timeout
 	done := make(chan struct{})
@@ -78,7 +78,7 @@ func TestReadBatcherClose(t *testing.T) {
 
 // TestReadBatcherSetMultiplexer tests the setter functionality
 func TestReadBatcherSetMultiplexer(t *testing.T) {
-	rb := NewReadBatcher(nil, 0, 0, 0)
+	rb := NewReadBatcher(0, 0, 0)
 	defer rb.Close()
 
 	// Initially nil
@@ -148,7 +148,7 @@ func TestQueuedRangeQueryStruct(t *testing.T) {
 
 // TestReadBatchWorkerStruct tests worker field verification
 func TestReadBatchWorkerStruct(t *testing.T) {
-	rb := NewReadBatcher(nil, 0, 0, 0)
+	rb := NewReadBatcher(0, 0, 0)
 	defer rb.Close()
 
 	for i, worker := range rb.workers {
@@ -172,7 +172,7 @@ func TestReadBatchWorkerStruct(t *testing.T) {
 
 // TestReadBatcherRoundRobin tests that queries are distributed across workers
 func TestReadBatcherRoundRobin(t *testing.T) {
-	rb := NewReadBatcher(nil, 0, 0, 0)
+	rb := NewReadBatcher(0, 0, 0)
 	defer rb.Close()
 
 	// Track which workers receive queries
@@ -211,7 +211,7 @@ func TestReadBatcherConstants(t *testing.T) {
 
 // TestReadBatcherMultipleClose tests that Close can be called safely
 func TestReadBatcherMultipleClose(t *testing.T) {
-	rb := NewReadBatcher(nil, 0, 0, 0)
+	rb := NewReadBatcher(0, 0, 0)
 
 	// First close should work
 	done := make(chan struct{})

@@ -15,31 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// PostgresTxn extends backend.Txn with postgres-specific optimizations for the
-// kv_events/kv_latest tables. Server layer can type-assert to this interface
-// to use postgres-native operations that bypass the legacy kv table.
-type PostgresTxn interface {
-	backend.Txn
-
-	// Write path - inserts into kv_events and updates kv_latest
-	PutEvent(ctx context.Context, revision int64, key, value []byte,
-		leaseID int64, createRev, modRev, version int64) (int64, error)
-	DeleteEvent(ctx context.Context, revision int64, key []byte,
-		createRev, modRev, version int64, leaseID int64) (int64, error)
-
-	// Read path - single-hop reads value inline from kv_latest
-	GetLatestEvent(ctx context.Context, key []byte) (*Event, error)
-	BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map[string]*Event, error)
-
-	// Event fetch by ID for historical/PrevKv reads
-	BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error)
-
-	// Batch operations - sends multiple queries in a single round-trip
-	SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults
-}
-
-// Ensure Transaction implements PostgresTxn
-var _ PostgresTxn = (*Transaction)(nil)
+// Ensure Transaction implements backend.Txn
 var _ backend.Txn = (*Transaction)(nil)
 
 // Transaction implements the backend.Txn interface
@@ -77,12 +53,6 @@ func (t *Transaction) Rollback() error {
 	}
 
 	return t.tx.Rollback(t.ctx)
-}
-
-// SendBatch sends a batch of queries to the database in a single round-trip.
-// This is used for high-throughput scenarios where many events need to be written.
-func (t *Transaction) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults {
-	return t.tx.SendBatch(ctx, batch)
 }
 
 // GetLatestEvent retrieves the latest event for a key by joining kv_latest with kv_events.

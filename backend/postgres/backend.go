@@ -339,9 +339,8 @@ type cleanupItem struct {
 	conn *pgxpool.Conn
 }
 
-// Ensure Backend implements backend.PipelinedBackend and backend.StatelessSnapshotBackend
+// Ensure Backend implements backend.PipelinedBackend
 var _ backend.PipelinedBackend = (*Backend)(nil)
-var _ backend.StatelessSnapshotBackend = (*Backend)(nil)
 var _ backend.WatchSnapshotBackend = (*Backend)(nil)
 var _ backend.LeasePoolBackend = (*Backend)(nil)
 
@@ -977,52 +976,6 @@ func (b *Backend) getSnapshotFromPool(ctx context.Context, pool *pgxpool.Pool, l
 		conn:    conn,
 		tx:      tx,
 		ctx:     b.ctx, // Use backend context for ongoing operations
-	}, nil
-}
-
-// GetStatelessSnapshot creates a read-only snapshot WITHOUT transaction overhead.
-//
-// Unlike GetSnapshot which starts a REPEATABLE READ transaction (adding 1-2ms overhead),
-// this acquires only a connection and runs queries directly. This is ideal for:
-// - Simple Range queries that don't need multi-statement consistency
-// - Single-key Gets
-// - Count queries
-// - Any read that completes in a single query
-//
-// TRADEOFFS:
-// - No transaction isolation: reads may see changes from concurrent commits
-// - Faster: eliminates BEGIN/COMMIT round-trips
-// - Higher throughput: no transaction state on the server
-//
-// IMPORTANT: Callers MUST call Close() when done to release the connection.
-func (b *Backend) GetStatelessSnapshot(ctx context.Context) (backend.StatelessSnapshot, error) {
-	// Check if backend context is already cancelled
-	select {
-	case <-b.ctx.Done():
-		return nil, fmt.Errorf("backend is closing: %w", b.ctx.Err())
-	default:
-	}
-
-	// Check if caller's context is already cancelled
-	select {
-	case <-ctx.Done():
-		return nil, fmt.Errorf("context cancelled: %w", ctx.Err())
-	default:
-	}
-
-	// Acquire a dedicated connection from the READ pool.
-	// acquireCtx adds a safety-net deadline if the caller's context has none.
-	acquireCtx, acquireCancel := b.acquireCtx(ctx)
-	defer acquireCancel()
-	conn, err := b.readPool.Acquire(acquireCtx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to acquire connection for stateless snapshot: %w", err)
-	}
-
-	return &StatelessSnapshot{
-		backend: b,
-		conn:    conn,
-		ctx:     b.ctx,
 	}, nil
 }
 

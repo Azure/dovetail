@@ -148,10 +148,6 @@ func (m *mockSnapshotExporter) BatchGetEventsByIDs(ctx context.Context, eventIDs
 	return nil, nil
 }
 
-func (m *mockSnapshotExporter) BatchGetLatestMetadata(ctx context.Context, keys [][]byte) (map[string]*backend.EventMetadata, error) {
-	return nil, nil
-}
-
 func (m *mockSnapshotExporter) GetEventByID(ctx context.Context, eventID int64) (*backend.Event, error) {
 	return nil, nil
 }
@@ -170,10 +166,6 @@ func (m *mockSnapshotExporter) GetKeysForLeases(ctx context.Context, leaseIDs []
 
 func (m *mockSnapshotExporter) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (backend.WatchIndexIterator, error) {
 	return nil, nil
-}
-
-func (m *mockSnapshotExporter) RangeLatestWithOptions(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
-	return nil, 0, false, nil
 }
 
 func (m *mockSnapshotExporter) RangeAtRevisionWithOptions(ctx context.Context, revision int64, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {

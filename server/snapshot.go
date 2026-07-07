@@ -6,141 +6,12 @@ package server
 import (
 	"bytes"
 	"context"
-	"errors"
 	"sync"
 
 	"github.com/Azure/dovetail/backend"
 
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
-
-// TxnSnapshotAdapter wraps a backend.Txn to implement the backend.Snapshot interface.
-// This allows reusing the Snapshot wrapper for transaction-based reads, eliminating
-// the need for a separate snapshot connection. The write transaction already provides
-// REPEATABLE READ isolation for reads within the transaction.
-type TxnSnapshotAdapter struct {
-	txn backend.Txn
-}
-
-// NewTxnSnapshotAdapter creates a new adapter that wraps a backend transaction.
-func NewTxnSnapshotAdapter(txn backend.Txn) *TxnSnapshotAdapter {
-	return &TxnSnapshotAdapter{txn: txn}
-}
-
-// Close is a no-op for transaction-based snapshots.
-// The transaction owns the connection and will be closed by Commit/Rollback.
-func (a *TxnSnapshotAdapter) Close() error {
-	return nil
-}
-
-// GetLatestEvent delegates to the underlying transaction.
-func (a *TxnSnapshotAdapter) GetLatestEvent(ctx context.Context, key []byte) (*backend.Event, error) {
-	return a.txn.GetLatestEvent(ctx, key)
-}
-
-// BatchGetLatestEvents delegates to the underlying transaction.
-func (a *TxnSnapshotAdapter) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map[string]*backend.Event, error) {
-	return a.txn.BatchGetLatestEvents(ctx, keys)
-}
-
-// GetEventAtRevision is not supported for transaction-based snapshots.
-// This method requires snapshot-level access and is not available through transactions.
-func (a *TxnSnapshotAdapter) GetEventAtRevision(ctx context.Context, key []byte, revision int64) (*backend.Event, error) {
-	return nil, nil
-}
-
-// ForEachEventInRevisionRange is not supported for transaction-based snapshots.
-// This method requires snapshot-level access and is not available through transactions.
-func (a *TxnSnapshotAdapter) ForEachEventInRevisionRange(ctx context.Context, minRevision, maxRevision int64, limit int, fn func(*backend.Event) bool) error {
-	return nil
-}
-
-// ForEachEventInRevisionRangeFiltered is not supported for transaction-based snapshots.
-// This method requires snapshot-level access and is not available through transactions.
-func (a *TxnSnapshotAdapter) ForEachEventInRevisionRangeFiltered(ctx context.Context, minRevision, maxRevision int64, limit int, key, rangeEnd []byte, fn func(*backend.Event) bool) error {
-	return nil
-}
-
-// BatchGetEventsByIDs delegates to the underlying transaction.
-func (a *TxnSnapshotAdapter) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error) {
-	return a.txn.BatchGetEventsByIDs(ctx, eventIDs)
-}
-
-// BatchGetLatestMetadata delegates to the underlying transaction.
-func (a *TxnSnapshotAdapter) BatchGetLatestMetadata(ctx context.Context, keys [][]byte) (map[string]*backend.EventMetadata, error) {
-	return a.txn.BatchGetLatestMetadata(ctx, keys)
-}
-
-// GetEventByID fetches a single event by its event_id using batch lookup.
-func (a *TxnSnapshotAdapter) GetEventByID(ctx context.Context, eventID int64) (*backend.Event, error) {
-	if eventID == 0 {
-		return nil, nil
-	}
-	events, err := a.txn.BatchGetEventsByIDs(ctx, []int64{eventID})
-	if err != nil {
-		return nil, err
-	}
-	return events[eventID], nil
-}
-
-// ListAllLeases is not supported for transaction-based snapshots.
-// Lease listing requires snapshot-level access and is not available through transactions.
-func (a *TxnSnapshotAdapter) ListAllLeases(ctx context.Context) ([]*backend.LeaseEntry, error) {
-	return nil, errors.New("ListAllLeases not supported on TxnSnapshotAdapter")
-}
-
-// GetExpiredLeases is not supported for transaction-based snapshots.
-// Expired lease queries require snapshot-level access and are not available through transactions.
-func (a *TxnSnapshotAdapter) GetExpiredLeases(ctx context.Context, limit int) ([]*backend.LeaseEntry, error) {
-	return nil, errors.New("GetExpiredLeases not supported on TxnSnapshotAdapter")
-}
-
-// GetLeaseNew retrieves lease information. Delegates to the underlying transaction.
-func (a *TxnSnapshotAdapter) GetLeaseNew(ctx context.Context, leaseID int64) (*backend.LeaseEntry, error) {
-	return a.txn.GetLeaseNew(ctx, leaseID)
-}
-
-// GetKeysForLease returns all keys attached to a lease. Delegates to the underlying transaction.
-func (a *TxnSnapshotAdapter) GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte, error) {
-	return a.txn.GetKeysForLease(ctx, leaseID)
-}
-
-// GetKeysForLeases delegates to the underlying transaction.
-func (a *TxnSnapshotAdapter) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[int64][][]byte, error) {
-	return a.txn.GetKeysForLeases(ctx, leaseIDs)
-}
-
-// ScanWatchIndex is not supported for transaction-based snapshots.
-// Watch index scanning requires snapshot-level access.
-func (a *TxnSnapshotAdapter) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (backend.WatchIndexIterator, error) {
-	return nil, errors.New("ScanWatchIndex not supported on TxnSnapshotAdapter")
-}
-
-// GetCompactedRevision delegates to the underlying transaction.
-func (a *TxnSnapshotAdapter) GetCompactedRevision(ctx context.Context) (int64, error) {
-	return a.txn.GetCompactedRevision(ctx)
-}
-
-// RangeLatestWithOptions is not supported for transaction-based snapshots.
-// Use RangeLatestEventIDs instead with manual filtering.
-func (a *TxnSnapshotAdapter) RangeLatestWithOptions(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
-	return nil, 0, false, errors.New("RangeLatestWithOptions not supported on TxnSnapshotAdapter")
-}
-
-// RangeAtRevisionWithOptions is not supported for transaction-based snapshots.
-func (a *TxnSnapshotAdapter) RangeAtRevisionWithOptions(ctx context.Context, revision int64, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
-	return nil, 0, false, errors.New("RangeAtRevisionWithOptions not supported on TxnSnapshotAdapter")
-}
-
-// QueryDeleteCandidates delegates to the underlying transaction.
-func (a *TxnSnapshotAdapter) QueryDeleteCandidates(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64) ([]backend.DeleteCandidate, bool, error) {
-	return a.txn.QueryDeleteCandidates(ctx, startKey, endKey, needPrevKv, limit)
-}
-
-// ForEachDeleteCandidate delegates to the underlying transaction.
-func (a *TxnSnapshotAdapter) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
-	return a.txn.ForEachDeleteCandidate(ctx, startKey, endKey, needPrevKv, limit, fn)
-}
 
 // eventPool is a pool of mvccpb.Event objects to reduce allocations
 var eventPool = sync.Pool{
@@ -153,14 +24,12 @@ var eventPool = sync.Pool{
 
 type Snapshot struct {
 	snapshot backend.Snapshot
-	store    *Store // Reference to store (kept for snapshot helpers)
 }
 
-// NewSnapshot creates a new Snapshot with the given backend snapshot and store.
-func NewSnapshot(backendSnapshot backend.Snapshot, store *Store) *Snapshot {
+// NewSnapshot creates a new Snapshot with the given backend snapshot.
+func NewSnapshot(backendSnapshot backend.Snapshot) *Snapshot {
 	return &Snapshot{
 		snapshot: backendSnapshot,
-		store:    store,
 	}
 }
 
@@ -360,12 +229,6 @@ func (s *Snapshot) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[
 	return s.snapshot.GetKeysForLeases(ctx, leaseIDs)
 }
 
-// RangeLatestWithOptions performs a range query with SQL-pushed filtering, sorting, and limiting.
-// Returns LatestEntry (key, event_id) pairs; values are materialized separately by the caller.
-func (s *Snapshot) RangeLatestWithOptions(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
-	return s.snapshot.RangeLatestWithOptions(ctx, opts)
-}
-
 // RangeAtRevisionWithOptions performs a historical range query with SQL pushdown.
 // Returns LatestEntry pairs; values are materialized separately by the caller.
 func (s *Snapshot) RangeAtRevisionWithOptions(ctx context.Context, revision int64, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
@@ -419,34 +282,6 @@ func (s *Snapshot) GetEventByID(ctx context.Context, eventID int64) (*backend.Ev
 		return nil, nil
 	}
 	return s.snapshot.GetEventByID(ctx, eventID)
-}
-
-// Revisions iterates over all events in the revision range [minRevision, maxRevision].
-// IMPORTANT: The entry passed to fn is only valid for the duration of the callback.
-// If you need to retain the entry after the callback returns, you must make a copy.
-//
-// This uses a streaming 3-stage pipeline to avoid buffering all data in memory:
-// Stage 1: Iterator reads event keys and batches them
-// Stage 2: Parallel fetchers check cache and BatchGet from backend
-// Stage 3: Processor reorders results and invokes callback
-func (s *Snapshot) Revisions(ctx context.Context, minRevision, maxRevision int64, limit int, fn func(key []byte, entry PackedRevisionEntry) (bool, error)) error {
-	// Use streaming to avoid loading all events into memory at once.
-	// This is critical for large revision ranges (e.g., compaction).
-	var iterErr error
-	err := s.snapshot.ForEachEventInRevisionRange(ctx, minRevision, maxRevision, limit, func(event *backend.Event) bool {
-		packed, releasePacked := snapshotEventToPackedEntryPooled(event)
-		cont, err := fn(event.Key, packed)
-		releasePacked()
-		if err != nil {
-			iterErr = err
-			return false
-		}
-		return cont
-	})
-	if err != nil {
-		return err
-	}
-	return iterErr
 }
 
 // RevisionsFiltered is like Revisions but applies a key filter at the SQL level for dramatically

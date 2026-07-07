@@ -114,11 +114,6 @@ func (t *Transaction) GetRevision() int64 {
 	return t.revision
 }
 
-func (t *Transaction) GetAtRevision(ctx context.Context, key []byte, revision int64) (*mvccpb.Event, error) {
-	snapshot := NewSnapshot(NewTxnSnapshotAdapter(t.backendTxn), t.store)
-	return snapshot.GetAtRevision(ctx, key, revision)
-}
-
 // QueryDeleteCandidates returns metadata for keys in a range that can be deleted.
 // This uses SQL pushdown to efficiently query only the metadata needed for deletes.
 func (t *Transaction) QueryDeleteCandidates(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64) ([]backend.DeleteCandidate, bool, error) {

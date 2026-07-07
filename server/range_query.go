@@ -6,6 +6,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
@@ -145,19 +146,17 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 		return resp, nil
 	}
 
-	// Range queries - use SQL pushdown (fallback path for historical queries)
+	// Range queries via SQL pushdown. Latest (non-historical) ranges are always
+	// served by the direct-latest multiplexer above; only historical (revisioned)
+	// ranges reach this snapshot path.
+	if request.Revision == 0 {
+		return nil, errors.New("latest range queries must be served by the read multiplexer")
+	}
 	opts := buildRangeQueryOptions(request)
 
 	var entries []backend.LatestEntry
 	var hasMore bool
-
-	if request.Revision != 0 {
-		// Historical range query
-		entries, resp.Count, hasMore, err = txnSnapshot.RangeAtRevisionWithOptions(ctx, request.Revision, opts)
-	} else {
-		// Latest range query (fallback when multiplexer not available)
-		entries, resp.Count, hasMore, err = txnSnapshot.RangeLatestWithOptions(ctx, opts)
-	}
+	entries, resp.Count, hasMore, err = txnSnapshot.RangeAtRevisionWithOptions(ctx, request.Revision, opts)
 	if err != nil {
 		return nil, err
 	}

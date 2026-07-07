@@ -26,8 +26,7 @@ type PipelinedTxn struct {
 	committed bool
 }
 
-// Ensure PipelinedTxn implements PostgresTxn and backend.PipelinedTxn
-var _ PostgresTxn = (*PipelinedTxn)(nil)
+// Ensure PipelinedTxn implements backend.PipelinedTxn
 var _ backend.PipelinedTxn = (*PipelinedTxn)(nil)
 
 // Commit is a no-op for PipelinedTxn - the caller handles COMMIT in the batch.
@@ -55,11 +54,6 @@ func (t *PipelinedTxn) Rollback() error {
 // Release returns the connection to the pool.
 func (t *PipelinedTxn) Release() {
 	t.conn.Release()
-}
-
-// SendBatch sends a batch of queries to the database in a single round-trip.
-func (t *PipelinedTxn) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults {
-	return t.conn.SendBatch(ctx, batch)
 }
 
 // GetLatestEvent retrieves the latest event for a key.

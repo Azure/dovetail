@@ -534,14 +534,6 @@ type Snapshot interface {
 	//   - key != nil && rangeEnd != nil: range match (WHERE e.key >= key AND e.key < rangeEnd)
 	ForEachEventInRevisionRangeFiltered(ctx context.Context, minRevision, maxRevision int64, limit int, key, rangeEnd []byte, fn func(*Event) bool) error
 
-	// RangeLatestWithOptions performs a range query with SQL-pushed filtering, sorting, and limiting.
-	// Returns LatestEntry (key, event_id) pairs - NOT full events with values.
-	// The caller materializes values by event_id from kv_events as needed.
-	// Returns (entries, totalCount, hasMore, error).
-	// totalCount is the count of all matching entries before limit is applied.
-	// hasMore indicates if there are more results beyond the limit.
-	RangeLatestWithOptions(ctx context.Context, opts *RangeQueryOptions) ([]LatestEntry, int64, bool, error)
-
 	// RangeAtRevisionWithOptions performs a historical range query with SQL pushdown.
 	// Returns LatestEntry pairs; values are materialized separately by the caller.
 	// Returns (entries, totalCount, hasMore, error).
@@ -550,12 +542,6 @@ type Snapshot interface {
 	// BatchGetEventsByIDs fetches events by their event_ids.
 	// Returns empty map if events aren't supported.
 	BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error)
-
-	// BatchGetLatestMetadata retrieves metadata (without values) for multiple keys
-	// using a single join query. This is the fast path for prefetch when PrevKv is
-	// not needed, avoiding the overhead of transferring large values.
-	// Returns empty map if events aren't supported.
-	BatchGetLatestMetadata(ctx context.Context, keys [][]byte) (map[string]*EventMetadata, error)
 
 	// GetEventByID fetches a single event by its event_id.
 	// Returns nil if the event doesn't exist or events aren't supported.
@@ -629,70 +615,6 @@ type Snapshot interface {
 	Close() error
 }
 
-// Iterator provides sequential access to key-value pairs in sorted order.
-//
-// Iterators are created by Txn.Iter or Snapshot.Iter and traverse keys
-// in ascending byte order within the specified range. The iterator is
-// initially positioned before the first key - Next must be called to
-// advance to the first element.
-//
-// Example usage:
-//
-//	iter, err := snapshot.Iter(startKey, endKey)
-//	if err != nil {
-//	    return err
-//	}
-//	defer iter.Close()
-//
-//	for iter.Valid() {
-//	    key := iter.Key()
-//	    value := iter.Value()
-//	    // Process key and value...
-//	    if err := iter.Next(); err != nil {
-//	        return err
-//	    }
-//	}
-//
-// Important: Key() and Value() return slices that may be invalidated by
-// the next call to Next(). Callers must copy the data if they need to
-// retain it beyond the next iteration.
-type Iterator interface {
-	// Valid returns true if the iterator is positioned at a valid key-value pair.
-	//
-	// Returns false if the iterator has reached the end of the range or
-	// encountered an error. After Valid returns false, calling Key() or Value()
-	// returns undefined results (typically nil or the last valid values).
-	Valid() bool
-
-	// Next advances the iterator to the next key-value pair.
-	//
-	// Returns nil on success or an error if advancing fails. After Next
-	// returns an error, Valid will return false and the iterator is invalid.
-	// Calling Next when Valid is already false is safe but returns an error.
-	Next() error
-
-	// Key returns the current key.
-	//
-	// The returned slice is only valid until the next call to Next() or Close().
-	// Callers must copy the slice if they need to retain it. Returns nil or
-	// undefined data if Valid is false.
-	Key() []byte
-
-	// Value returns the current value.
-	//
-	// The returned slice is only valid until the next call to Next() or Close().
-	// Callers must copy the slice if they need to retain it. Returns nil or
-	// undefined data if Valid is false.
-	Value() []byte
-
-	// Close releases resources associated with the iterator.
-	//
-	// After Close is called, all methods on the iterator will return undefined
-	// results. Close is idempotent and safe to call multiple times. Close does
-	// not return an error but implementations should log any cleanup failures.
-	Close()
-}
-
 // ============================================================
 // Optional Capability Interfaces
 // ============================================================
@@ -724,34 +646,6 @@ type PipelinedBackend interface {
 	//     may block waiting for available connections, so callers should use appropriate
 	//     timeouts to prevent deadlocks.
 	BeginPipelined(ctx context.Context) (PipelinedTxn, error)
-}
-
-// StatelessSnapshot is a read-only view without transaction overhead.
-// Unlike regular Snapshot which starts a transaction, this runs queries
-// directly for higher throughput at the cost of no isolation guarantees.
-// It only supports event-based queries, not general key-value operations.
-type StatelessSnapshot interface {
-	// Close releases resources associated with the snapshot.
-	Close() error
-
-	// Event-based operations
-	BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error)
-	GetLatestEvent(ctx context.Context, key []byte) (*Event, error)
-
-	// RangeLatestWithOptions performs a range query with SQL-pushed filtering, sorting, and limiting.
-	// Returns LatestEntry (key, event_id) pairs - NOT full events with values.
-	// Returns (entries, totalCount, hasMore, error).
-	RangeLatestWithOptions(ctx context.Context, opts *RangeQueryOptions) ([]LatestEntry, int64, bool, error)
-}
-
-// StatelessSnapshotBackend is implemented by backends that support
-// stateless (transaction-free) snapshots for simple reads.
-type StatelessSnapshotBackend interface {
-	Backend
-
-	// GetStatelessSnapshot creates a read-only snapshot without transaction overhead.
-	// Use for simple reads that don't need multi-statement consistency.
-	GetStatelessSnapshot(ctx context.Context) (StatelessSnapshot, error)
 }
 
 // DirectQueryBackend is implemented by backends that support direct pool queries
