@@ -61,27 +61,6 @@ func (a *TxnSnapshotAdapter) ForEachEventInRevisionRangeFiltered(ctx context.Con
 	return nil
 }
 
-// GetLatestEventID delegates to the underlying transaction.
-func (a *TxnSnapshotAdapter) GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error) {
-	return a.txn.GetLatestEventID(ctx, key)
-}
-
-// RangeLatestEventIDs delegates to the underlying transaction.
-func (a *TxnSnapshotAdapter) RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]backend.LatestEntry, error) {
-	return a.txn.RangeLatestEventIDs(ctx, startKey, endKey, limit)
-}
-
-// RangeLatestEventIDsIter is not supported for transaction-based snapshots.
-// Transactions don't support streaming iterators - use RangeLatestEventIDs instead.
-func (a *TxnSnapshotAdapter) RangeLatestEventIDsIter(ctx context.Context, startKey, endKey []byte) (backend.LatestEntryIterator, error) {
-	return nil, nil
-}
-
-// BatchGetLatestEventIDs delegates to the underlying transaction.
-func (a *TxnSnapshotAdapter) BatchGetLatestEventIDs(ctx context.Context, keys [][]byte) (map[string]int64, error) {
-	return a.txn.BatchGetLatestEventIDs(ctx, keys)
-}
-
 // BatchGetEventsByIDs delegates to the underlying transaction.
 func (a *TxnSnapshotAdapter) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error) {
 	return a.txn.BatchGetEventsByIDs(ctx, eventIDs)
@@ -191,168 +170,9 @@ func (s *Snapshot) Close() error {
 	return s.snapshot.Close()
 }
 
-// Range iterates over keys in the range [minKey, maxKey).
-// IMPORTANT: The entry passed to fn is only valid for the duration of the callback.
-// If you need to retain the entry after the callback returns, you must make a copy.
-func (s *Snapshot) Range(ctx context.Context, minKey, maxKey []byte, fn func(key []byte, entry PackedRevisionEntry) (bool, error)) error {
-	// Query kv_events/kv_latest tables
-	entries, err := s.snapshot.RangeLatestEventIDs(ctx, minKey, maxKey, 0)
-	if err != nil {
-		return err
-	}
-	return s.rangeFromEvents(ctx, minKey, maxKey, entries, fn)
-}
-
-// latestEntryBatchSize is the number of entries to process at a time for streaming queries.
-// This provides a balance between memory usage (smaller batches) and efficiency (fewer DB round-trips).
-const latestEntryBatchSize = 10000
-
-// rangeFromEvents uses split-query + cache for efficient range queries.
-// This works with any backend that supports event-based storage (kv_events/kv_latest tables).
-// Step 1: Query kv_latest to get event_ids (either pre-fetched or via streaming iterator)
-// Step 2: Fetch events from cache with batch fallback to database
-func (s *Snapshot) rangeFromEvents(ctx context.Context, minKey, maxKey []byte, entries []backend.LatestEntry, fn func(key []byte, entry PackedRevisionEntry) (bool, error)) error {
-	// If entries were pre-fetched, process them directly
-	if len(entries) > 0 {
-		return s.processEntriesBatch(ctx, entries, fn)
-	}
-
-	// Try streaming iterator for memory-efficient processing of large ranges
-	iter, err := s.snapshot.RangeLatestEventIDsIter(ctx, minKey, maxKey)
-	if err != nil {
-		return err
-	}
-
-	// If streaming is supported, process in batches
-	if iter != nil {
-		defer iter.Close()
-		return s.processEntriesStreaming(ctx, iter, fn)
-	}
-
-	// Fallback: streaming not supported, use buffered query
-	entries, err = s.snapshot.RangeLatestEventIDs(ctx, minKey, maxKey, 0)
-	if err != nil {
-		return err
-	}
-	if len(entries) == 0 {
-		return nil
-	}
-	return s.processEntriesBatch(ctx, entries, fn)
-}
-
-// processEntriesStreaming processes LatestEntry results from a streaming iterator in batches.
-// This avoids loading all entries into memory at once.
-func (s *Snapshot) processEntriesStreaming(ctx context.Context, iter backend.LatestEntryIterator, fn func(key []byte, entry PackedRevisionEntry) (bool, error)) error {
-	batch := make([]backend.LatestEntry, 0, latestEntryBatchSize)
-
-	for iter.Valid() {
-		// Collect a batch
-		batch = batch[:0] // Reset slice, keep capacity
-		for i := 0; i < latestEntryBatchSize && iter.Valid(); i++ {
-			entry := iter.Entry()
-			// Copy key to avoid pgx buffer reuse issues
-			keyCopy := make([]byte, len(entry.Key))
-			copy(keyCopy, entry.Key)
-			batch = append(batch, backend.LatestEntry{
-				Key:     keyCopy,
-				EventID: entry.EventID,
-			})
-			if err := iter.Next(); err != nil {
-				return err
-			}
-		}
-
-		if len(batch) == 0 {
-			break
-		}
-
-		// Process batch
-		shouldContinue, err := s.processEntriesBatchWithContinue(ctx, batch, fn)
-		if err != nil {
-			return err
-		}
-		if !shouldContinue {
-			return nil
-		}
-	}
-
-	return nil
-}
-
-// processEntriesBatch processes a batch of LatestEntry results.
-func (s *Snapshot) processEntriesBatch(ctx context.Context, entries []backend.LatestEntry, fn func(key []byte, entry PackedRevisionEntry) (bool, error)) error {
-	_, err := s.processEntriesBatchWithContinue(ctx, entries, fn)
-	return err
-}
-
-// processEntriesBatchWithContinue processes entries and returns (shouldContinue, error).
-func (s *Snapshot) processEntriesBatchWithContinue(ctx context.Context, entries []backend.LatestEntry, fn func(key []byte, entry PackedRevisionEntry) (bool, error)) (bool, error) {
-	if len(entries) == 0 {
-		return true, nil
-	}
-
-	// Fetch event values directly from kv_events, ordered and tombstone-filtered.
-	events, err := s.GetEventsOrdered(ctx, entries)
-	if err != nil {
-		return false, err
-	}
-
-	// Process events and return them to pool when done
-	for _, event := range events {
-		// Convert backend.Event to PackedRevisionEntry using pooled buffer
-		packed, releasePacked := snapshotEventToPackedEntryPooled(event)
-
-		// Use event.Key directly - it's already safe:
-		// - Streaming path copies keys in processEntriesStreaming (line 235)
-		// - Non-streaming path gets keys from backend which are safe to use
-		cont, err := fn(event.Key, packed)
-
-		// Release pooled buffer and return event to pool now that we're done
-		releasePacked()
-		returnBackendEvent(event)
-
-		if err != nil {
-			return false, err
-		}
-		if !cont {
-			return false, nil
-		}
-	}
-
-	return true, nil
-}
-
-// RangePrefix iterates over all keys with the given prefix.
-// IMPORTANT: The packed entry passed to fn is only valid for the duration of the callback.
-// If you need to retain the entry after the callback returns, you must make a copy.
-func (s *Snapshot) RangePrefix(ctx context.Context, key []byte, fn func(key []byte, packed PackedRevisionEntry) (bool, error)) error {
-	// Create the end key by incrementing the last byte of the prefix
-	endPrefix := make([]byte, len(key))
-	copy(endPrefix, key)
-	if len(endPrefix) > 0 {
-		endPrefix[len(endPrefix)-1]++
-	}
-
-	// Query kv_events/kv_latest tables
-	entries, err := s.snapshot.RangeLatestEventIDs(ctx, key, endPrefix, 0)
-	if err != nil {
-		return err
-	}
-	return s.rangeFromEvents(ctx, key, endPrefix, entries, fn)
-}
-
 func (s *Snapshot) GetLatest(ctx context.Context, key []byte) (PackedRevisionEntry, error) {
-	// Query kv_latest to get event_id
-	eventID, found, err := s.snapshot.GetLatestEventID(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		return nil, nil
-	}
-
-	// Fetch the event directly from kv_events by its event_id.
-	event, err := s.snapshot.GetEventByID(ctx, eventID)
+	// Single-hop read: kv_latest holds the current value inline (tombstones excluded).
+	event, err := s.snapshot.GetLatestEvent(ctx, key)
 	if err != nil {
 		return nil, err
 	}
@@ -364,41 +184,21 @@ func (s *Snapshot) GetLatest(ctx context.Context, key []byte) (PackedRevisionEnt
 	return snapshotEventToPackedEntry(event), nil
 }
 
-// BatchGetLatest fetches the latest PackedRevisionEntry for multiple keys in bulk.
-// This uses BatchGetLatestEventIDs (1 query)
-// for misses) instead of N individual GetLatest calls, reducing SQL round-trips from 2N to 1-2.
+// BatchGetLatest fetches the latest PackedRevisionEntry for multiple keys in a
+// single-hop bulk query against kv_latest (value inline, tombstones excluded).
 func (s *Snapshot) BatchGetLatest(ctx context.Context, keys [][]byte) (map[string]PackedRevisionEntry, error) {
 	if len(keys) == 0 {
 		return make(map[string]PackedRevisionEntry), nil
 	}
 
-	// Step 1: Batch fetch event IDs from kv_latest (1 query)
-	eventIDMap, err := s.snapshot.BatchGetLatestEventIDs(ctx, keys)
+	events, err := s.snapshot.BatchGetLatestEvents(ctx, keys)
 	if err != nil {
 		return nil, err
 	}
 
-	if len(eventIDMap) == 0 {
-		return make(map[string]PackedRevisionEntry), nil
-	}
-
-	// Step 2: Collect unique event IDs
-	eventIDs := make([]int64, 0, len(eventIDMap))
-	for _, eventID := range eventIDMap {
-		eventIDs = append(eventIDs, eventID)
-	}
-
-	// Step 3: Batch fetch events directly from kv_events (1 query for misses).
-	events, err := s.snapshot.BatchGetEventsByIDs(ctx, eventIDs)
-	if err != nil {
-		return nil, err
-	}
-
-	// Step 4: Build result map keyed by key string
-	result := make(map[string]PackedRevisionEntry, len(eventIDMap))
-	for keyStr, eventID := range eventIDMap {
-		event, ok := events[eventID]
-		if !ok || event == nil {
+	result := make(map[string]PackedRevisionEntry, len(events))
+	for keyStr, event := range events {
+		if event == nil {
 			continue
 		}
 		result[keyStr] = snapshotEventToPackedEntry(event)
@@ -561,13 +361,13 @@ func (s *Snapshot) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[
 }
 
 // RangeLatestWithOptions performs a range query with SQL-pushed filtering, sorting, and limiting.
-// Returns LatestEntry (key, event_id) pairs for cache-based value fetching.
+// Returns LatestEntry (key, event_id) pairs; values are materialized separately by the caller.
 func (s *Snapshot) RangeLatestWithOptions(ctx context.Context, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
 	return s.snapshot.RangeLatestWithOptions(ctx, opts)
 }
 
 // RangeAtRevisionWithOptions performs a historical range query with SQL pushdown.
-// Returns LatestEntry pairs for cache-based value fetching.
+// Returns LatestEntry pairs; values are materialized separately by the caller.
 func (s *Snapshot) RangeAtRevisionWithOptions(ctx context.Context, revision int64, opts *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
 	return s.snapshot.RangeAtRevisionWithOptions(ctx, revision, opts)
 }

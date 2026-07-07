@@ -38,109 +38,6 @@ func (s *StatelessSnapshot) Close() error {
 	return nil
 }
 
-// RangeLatestEventIDs returns key/event_id pairs from kv_latest for the given range.
-// This is the core method for Range queries - it doesn't join with kv_events.
-func (s *StatelessSnapshot) RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]LatestEntry, error) {
-	if s.closed {
-		return nil, errors.New("snapshot is closed")
-	}
-
-	var rows pgx.Rows
-	var err error
-
-	// Pre-allocate for typical result size
-	entries := make([]LatestEntry, 0, 1000)
-
-	if len(endKey) == 0 {
-		if limit > 0 {
-			rows, err = s.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1
-				ORDER BY key
-				LIMIT $2
-			`, startKey, limit)
-		} else {
-			rows, err = s.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1
-				ORDER BY key
-			`, startKey)
-		}
-	} else {
-		if limit > 0 {
-			rows, err = s.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1 AND key < $2
-				ORDER BY key
-				LIMIT $3
-			`, startKey, endKey, limit)
-		} else {
-			rows, err = s.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1 AND key < $2
-				ORDER BY key
-			`, startKey, endKey)
-		}
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to range latest event IDs: %w", err)
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var entry LatestEntry
-		if err := rows.Scan(&entry.Key, &entry.EventID); err != nil {
-			return nil, fmt.Errorf("failed to scan latest entry: %w", err)
-		}
-		entries = append(entries, entry)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("range latest event IDs row iteration error: %w", err)
-	}
-
-	return entries, nil
-}
-
-// RangeLatestEventIDsIter returns a streaming iterator over LatestEntry results.
-// This is more memory-efficient than RangeLatestEventIDs for large result sets.
-// Caller must call Close() when done.
-func (s *StatelessSnapshot) RangeLatestEventIDsIter(ctx context.Context, startKey, endKey []byte) (backend.LatestEntryIterator, error) {
-	if s.closed {
-		return nil, errors.New("snapshot is closed")
-	}
-
-	var rows pgx.Rows
-	var err error
-
-	if len(endKey) == 0 {
-		rows, err = s.conn.Query(ctx, `
-			SELECT key, event_id FROM kv_latest
-			WHERE key >= $1
-			ORDER BY key
-		`, startKey)
-	} else {
-		rows, err = s.conn.Query(ctx, `
-			SELECT key, event_id FROM kv_latest
-			WHERE key >= $1 AND key < $2
-			ORDER BY key
-		`, startKey, endKey)
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to create latest entry iterator: %w", err)
-	}
-
-	iter := &StreamingLatestEntryIterator{
-		rows: rows,
-		ctx:  ctx,
-	}
-	iter.advance() // Prime first entry
-
-	return iter, nil
-}
-
 // BatchGetEventsByIDs fetches events by their event_ids from kv_events.
 func (s *StatelessSnapshot) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error) {
 	if s.closed {
@@ -177,25 +74,6 @@ func (s *StatelessSnapshot) BatchGetEventsByIDs(ctx context.Context, eventIDs []
 	}
 
 	return result, nil
-}
-
-// GetLatestEventID returns the event_id for a key from kv_latest only.
-func (s *StatelessSnapshot) GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error) {
-	if s.closed {
-		return 0, false, errors.New("snapshot is closed")
-	}
-
-	var eventID int64
-	err := s.conn.QueryRow(ctx, `
-		SELECT event_id FROM kv_latest WHERE key = $1
-	`, key).Scan(&eventID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, fmt.Errorf("failed to get latest event ID: %w", err)
-	}
-	return eventID, true, nil
 }
 
 // GetEventByID retrieves a single event by its event_id.

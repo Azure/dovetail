@@ -153,10 +153,6 @@ func (m *mockBackendSnapshot) ForEachEventInRevisionRangeFiltered(ctx context.Co
 	})
 }
 
-func (m *mockBackendSnapshot) GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error) {
-	return 0, false, nil
-}
-
 // pollEventsForWatcher is a test helper that wraps a single watcher in a
 // temporary patternPoller and calls pollEventsForPattern. This allows existing
 // tests that used to call pollEvents(ctx, w) directly to work with the new
@@ -231,18 +227,6 @@ func TestMinActiveRevision(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
-}
-
-func (m *mockBackendSnapshot) RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]backend.LatestEntry, error) {
-	return nil, nil
-}
-
-func (m *mockBackendSnapshot) RangeLatestEventIDsIter(ctx context.Context, startKey, endKey []byte) (backend.LatestEntryIterator, error) {
-	return nil, nil
-}
-
-func (m *mockBackendSnapshot) BatchGetLatestEventIDs(ctx context.Context, keys [][]byte) (map[string]int64, error) {
-	return nil, nil
 }
 
 func (m *mockBackendSnapshot) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error) {

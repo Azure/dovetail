@@ -349,13 +349,8 @@ type Txn interface {
 	// Returns empty map if events aren't supported.
 	BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map[string]*Event, error)
 
-	// BatchGetLatestEventIDs returns event_ids for keys from the latest table.
-	// This is used for split-query patterns where events can be cached by ID.
-	// Returns empty map if events aren't supported.
-	BatchGetLatestEventIDs(ctx context.Context, keys [][]byte) (map[string]int64, error)
-
 	// BatchGetEventsByIDs fetches events by their event_ids.
-	// This is used for cache-based event fetching.
+	// This is used for historical and PrevKv event fetching.
 	// Returns empty map if events aren't supported.
 	BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error)
 
@@ -376,14 +371,6 @@ type Txn interface {
 	// Returns 0, nil if events aren't supported (caller should use Delete instead).
 	DeleteEvent(ctx context.Context, revision int64, key []byte,
 		createRevision, modRevision, version int64, leaseID int64) (int64, error)
-
-	// GetLatestEventID returns the event_id for a key from the latest table.
-	// Returns (event_id, found, error). Returns (0, false, nil) if events aren't supported.
-	GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error)
-
-	// RangeLatestEventIDs returns key/event_id pairs for a key range.
-	// Returns entries in key order. Returns nil if events aren't supported.
-	RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]LatestEntry, error)
 
 	// QueryDeleteCandidates returns metadata for keys in a range that can be deleted.
 	// This is used for efficient range deletes by pushing filtering to SQL.
@@ -547,18 +534,6 @@ type Snapshot interface {
 	//   - key != nil && rangeEnd != nil: range match (WHERE e.key >= key AND e.key < rangeEnd)
 	ForEachEventInRevisionRangeFiltered(ctx context.Context, minRevision, maxRevision int64, limit int, key, rangeEnd []byte, fn func(*Event) bool) error
 
-	// GetLatestEventID returns the event_id for a key from the latest table.
-	// Returns (event_id, found, error). Returns (0, false, nil) if events aren't supported.
-	GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error)
-
-	// RangeLatestEventIDs returns key/event_id pairs for a key range.
-	// Returns entries in key order. Returns nil if events aren't supported.
-	RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]LatestEntry, error)
-
-	// RangeLatestEventIDsIter returns a streaming iterator for memory-efficient range queries.
-	// Caller must call Close() when done. Returns nil, nil if streaming isn't supported.
-	RangeLatestEventIDsIter(ctx context.Context, startKey, endKey []byte) (LatestEntryIterator, error)
-
 	// RangeLatestWithOptions performs a range query with SQL-pushed filtering, sorting, and limiting.
 	// Returns LatestEntry (key, event_id) pairs - NOT full events with values.
 	// The caller materializes values by event_id from kv_events as needed.
@@ -568,13 +543,9 @@ type Snapshot interface {
 	RangeLatestWithOptions(ctx context.Context, opts *RangeQueryOptions) ([]LatestEntry, int64, bool, error)
 
 	// RangeAtRevisionWithOptions performs a historical range query with SQL pushdown.
-	// Returns LatestEntry pairs for cache-based value fetching.
+	// Returns LatestEntry pairs; values are materialized separately by the caller.
 	// Returns (entries, totalCount, hasMore, error).
 	RangeAtRevisionWithOptions(ctx context.Context, revision int64, opts *RangeQueryOptions) ([]LatestEntry, int64, bool, error)
-
-	// BatchGetLatestEventIDs returns event_ids for keys from the latest table.
-	// Returns empty map if events aren't supported.
-	BatchGetLatestEventIDs(ctx context.Context, keys [][]byte) (map[string]int64, error)
 
 	// BatchGetEventsByIDs fetches events by their event_ids.
 	// Returns empty map if events aren't supported.
@@ -764,8 +735,6 @@ type StatelessSnapshot interface {
 	Close() error
 
 	// Event-based operations
-	GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error)
-	RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]LatestEntry, error)
 	BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error)
 	GetLatestEvent(ctx context.Context, key []byte) (*Event, error)
 
@@ -831,27 +800,6 @@ type LeasePoolBackend interface {
 	// BeginLease creates a pipelined transaction from the dedicated lease pool.
 	// Falls back to BeginPipelined on the write pool if no lease pool is configured.
 	BeginLease(ctx context.Context) (PipelinedTxn, error)
-}
-
-// EventFetcher is implemented by types that can fetch events by ID.
-// This is used by the event cache to load events from the database.
-type EventFetcher interface {
-	// BatchGetEventsByIDs fetches events by their event_ids.
-	BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error)
-}
-
-// LatestEntryIterator provides streaming access to LatestEntry results.
-// This is used for memory-efficient range queries that process entries in batches
-// instead of loading all entries into memory at once.
-type LatestEntryIterator interface {
-	// Valid returns true if the iterator is positioned at a valid entry.
-	Valid() bool
-	// Next advances to the next entry.
-	Next() error
-	// Entry returns the current LatestEntry (only valid when Valid() returns true).
-	Entry() LatestEntry
-	// Close releases resources associated with the iterator.
-	Close()
 }
 
 // ============================================================

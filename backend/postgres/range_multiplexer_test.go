@@ -76,18 +76,18 @@ func TestRangeRequest_ContextCancellation(t *testing.T) {
 }
 
 func TestRangeResponse_WithEntries(t *testing.T) {
-	entries := []LatestEntry{
+	rows := []DirectLatestRow{
 		{Key: []byte("key1"), EventID: 1, Revision: 100},
 		{Key: []byte("key2"), EventID: 2, Revision: 101},
 	}
 
 	resp := RangeResponse{
-		Entries: entries,
-		Error:   nil,
+		DirectRows: rows,
+		Error:      nil,
 	}
 
-	if len(resp.Entries) != 2 {
-		t.Errorf("expected 2 entries, got %d", len(resp.Entries))
+	if len(resp.DirectRows) != 2 {
+		t.Errorf("expected 2 rows, got %d", len(resp.DirectRows))
 	}
 	if resp.Error != nil {
 		t.Errorf("expected no error, got %v", resp.Error)
@@ -96,12 +96,12 @@ func TestRangeResponse_WithEntries(t *testing.T) {
 
 func TestRangeResponse_WithError(t *testing.T) {
 	resp := RangeResponse{
-		Entries: nil,
-		Error:   context.DeadlineExceeded,
+		DirectRows: nil,
+		Error:      context.DeadlineExceeded,
 	}
 
-	if resp.Entries != nil {
-		t.Error("expected nil entries")
+	if resp.DirectRows != nil {
+		t.Error("expected nil rows")
 	}
 	if resp.Error != context.DeadlineExceeded {
 		t.Errorf("expected DeadlineExceeded, got %v", resp.Error)
@@ -131,7 +131,7 @@ func TestRangeMultiplexer_ConcurrentSubmit(t *testing.T) {
 			defer wg.Done()
 			// Simulate request/response
 			results[idx] = RangeResponse{
-				Entries: []LatestEntry{
+				DirectRows: []DirectLatestRow{
 					{Key: []byte("key"), EventID: int64(idx), Revision: int64(idx)},
 				},
 			}
@@ -142,8 +142,8 @@ func TestRangeMultiplexer_ConcurrentSubmit(t *testing.T) {
 
 	// Verify all results were set
 	for i, resp := range results {
-		if len(resp.Entries) != 1 {
-			t.Errorf("request %d: expected 1 entry, got %d", i, len(resp.Entries))
+		if len(resp.DirectRows) != 1 {
+			t.Errorf("request %d: expected 1 row, got %d", i, len(resp.DirectRows))
 		}
 	}
 }

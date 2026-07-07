@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,7 +14,6 @@ import (
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -25,10 +25,6 @@ const (
 	// defaultReadWorkers is the number of read batcher workers when DOVETAIL_READ_WORKERS
 	// is not set. Set to 1 to serialize reads for debugging.
 	defaultReadWorkers = 4
-
-	// scanLatestEntriesInitialCapacity is the initial slice capacity when
-	// scanning kv_latest rows in the direct batch execution path.
-	scanLatestEntriesInitialCapacity = 100
 )
 
 // getReadBatcherNumWorkers returns the number of read batcher workers from the configured value.
@@ -56,8 +52,7 @@ type RangeQuery struct {
 
 // RangeResult holds the result of a range query
 type RangeResult struct {
-	Entries    []backend.LatestEntry
-	DirectRows []postgres.DirectLatestRow // populated when the direct-latest path is used
+	DirectRows []postgres.DirectLatestRow // full serving rows from kv_latest (single hop)
 	Count      int64
 	HasMore    bool
 	Error      error
@@ -188,40 +183,6 @@ func (rb *ReadBatcher) Stats() ReadBatcherStats {
 	}
 }
 
-// Submit queues a Range query for batched execution and waits for the result.
-// Returns (entries, count, hasMore, error).
-func (rb *ReadBatcher) Submit(ctx context.Context, query RangeQuery) ([]backend.LatestEntry, int64, bool, error) {
-	resultCh := make(chan RangeResult, 1)
-
-	queuedQuery := &QueuedRangeQuery{
-		Ctx:      ctx,
-		Query:    query,
-		ResultCh: resultCh,
-	}
-
-	// Round-robin to workers
-	workerIdx := atomic.AddUint64(&rb.nextWorker, 1) % uint64(len(rb.workers))
-
-	select {
-	case rb.workers[workerIdx].inputCh <- queuedQuery:
-		// Query queued successfully
-	case <-ctx.Done():
-		return nil, 0, false, ctx.Err()
-	case <-rb.ctx.Done():
-		return nil, 0, false, rb.ctx.Err()
-	}
-
-	// Wait for result
-	select {
-	case result := <-resultCh:
-		return result.Entries, result.Count, result.HasMore, result.Error
-	case <-ctx.Done():
-		return nil, 0, false, ctx.Err()
-	case <-rb.ctx.Done():
-		return nil, 0, false, rb.ctx.Err()
-	}
-}
-
 // SubmitDirect queues a Range query for batched execution and waits for the
 // result, returning full serving rows directly from kv_latest (single hop, no
 // second fetch from kv_events). Returns (directRows, count, hasMore, error).
@@ -338,16 +299,15 @@ func (w *ReadBatchWorker) executeBatch() {
 	w.batcher.batchesExecuted.Add(1)
 	w.batcher.queriesProcessed.Add(int64(len(batchToExecute)))
 
-	// Use multiplexer if available - routes queries through dedicated connections
-	// with better connection pooling and statement cache hit rates
-	if w.batcher.multiplexer != nil {
-		w.executeBatchViaMultiplexer(batchToExecute)
-		w.batcher.totalQueryNs.Add(time.Since(start).Nanoseconds())
+	// Range queries are always served through the multiplexer's dedicated
+	// connections. The multiplexer is wired at startup for the postgres backend.
+	if w.batcher.multiplexer == nil {
+		for _, q := range batchToExecute {
+			q.ResultCh <- RangeResult{Error: errors.New("read batcher: range multiplexer not configured")}
+		}
 		return
 	}
-
-	// Fallback: acquire connection from pool for this batch
-	w.executeBatchDirect(batchToExecute)
+	w.executeBatchViaMultiplexer(batchToExecute)
 	w.batcher.totalQueryNs.Add(time.Since(start).Nanoseconds())
 }
 
@@ -390,7 +350,6 @@ func (w *ReadBatchWorker) executeBatchViaMultiplexer(batchToExecute []*QueuedRan
 		select {
 		case resp := <-p.resultCh:
 			p.query.ResultCh <- RangeResult{
-				Entries:    resp.Entries,
 				DirectRows: resp.DirectRows,
 				Count:      resp.Count,
 				HasMore:    resp.HasMore,
@@ -402,183 +361,4 @@ func (w *ReadBatchWorker) executeBatchViaMultiplexer(batchToExecute []*QueuedRan
 			p.query.ResultCh <- RangeResult{Error: w.ctx.Err()}
 		}
 	}
-}
-
-// executeBatchDirect executes queries by acquiring a connection from the pool.
-// This is the fallback path when no multiplexer is configured.
-// NOTE: This simplified path only supports basic queries (no revision filters, sorting defaults to key ASC).
-// For full options support, use the multiplexer path.
-func (w *ReadBatchWorker) executeBatchDirect(batchToExecute []*QueuedRangeQuery) {
-	// Check if pool is available (nil pool used in unit tests)
-	if w.batcher.readPool == nil {
-		for _, q := range batchToExecute {
-			q.ResultCh <- RangeResult{Error: context.Canceled}
-		}
-		return
-	}
-
-	// Get ONE connection for the entire batch
-	conn, err := w.batcher.readPool.Acquire(w.ctx)
-	if err != nil {
-		w.batcher.errors.Add(1)
-		// Send error to all callers
-		for _, q := range batchToExecute {
-			q.ResultCh <- RangeResult{Error: err}
-		}
-		return
-	}
-	defer conn.Release()
-
-	// Queue all queries into pgx.Batch
-	batch := &pgx.Batch{}
-	for _, q := range batchToExecute {
-		// Determine fetch limit (limit + 1 to detect hasMore)
-		fetchLimit := q.Query.Limit
-		if q.Query.Limit > 0 {
-			fetchLimit = q.Query.Limit + 1
-		}
-
-		maxRev := q.Query.MaxModRevision
-
-		if len(q.Query.EndKey) == 0 {
-			// Unbounded range (WithFromKey)
-			if maxRev > 0 {
-				if fetchLimit > 0 {
-					batch.Queue(`
-						SELECT key, event_id, revision FROM kv_latest
-						WHERE key >= $1 AND event_type = 0 AND revision <= $2
-						ORDER BY key LIMIT $3
-					`, q.Query.StartKey, maxRev, fetchLimit)
-				} else {
-					batch.Queue(`
-						SELECT key, event_id, revision FROM kv_latest
-						WHERE key >= $1 AND event_type = 0 AND revision <= $2
-						ORDER BY key
-					`, q.Query.StartKey, maxRev)
-				}
-			} else {
-				if fetchLimit > 0 {
-					batch.Queue(`
-						SELECT key, event_id, revision FROM kv_latest
-						WHERE key >= $1 AND event_type = 0
-						ORDER BY key LIMIT $2
-					`, q.Query.StartKey, fetchLimit)
-				} else {
-					batch.Queue(`
-						SELECT key, event_id, revision FROM kv_latest
-						WHERE key >= $1 AND event_type = 0
-						ORDER BY key
-					`, q.Query.StartKey)
-				}
-			}
-		} else if maxRev > 0 {
-			if fetchLimit > 0 {
-				batch.Queue(`
-					SELECT key, event_id, revision FROM kv_latest
-					WHERE key >= $1 AND key < $2 AND event_type = 0 AND revision <= $3
-					ORDER BY key LIMIT $4
-				`, q.Query.StartKey, q.Query.EndKey, maxRev, fetchLimit)
-			} else {
-				batch.Queue(`
-					SELECT key, event_id, revision FROM kv_latest
-					WHERE key >= $1 AND key < $2 AND event_type = 0 AND revision <= $3
-					ORDER BY key
-				`, q.Query.StartKey, q.Query.EndKey, maxRev)
-			}
-		} else if fetchLimit > 0 {
-			batch.Queue(`
-				SELECT key, event_id, revision FROM kv_latest
-				WHERE key >= $1 AND key < $2 AND event_type = 0
-				ORDER BY key LIMIT $3
-			`, q.Query.StartKey, q.Query.EndKey, fetchLimit)
-		} else {
-			batch.Queue(`
-				SELECT key, event_id, revision FROM kv_latest
-				WHERE key >= $1 AND key < $2 AND event_type = 0
-				ORDER BY key
-			`, q.Query.StartKey, q.Query.EndKey)
-		}
-	}
-
-	// Single round-trip to PostgreSQL
-	results := conn.Conn().SendBatch(w.ctx, batch)
-	defer results.Close()
-
-	// Distribute results to callers
-	for _, q := range batchToExecute {
-		rows, err := results.Query()
-		if err != nil {
-			w.batcher.errors.Add(1)
-			q.ResultCh <- RangeResult{Error: err}
-			continue
-		}
-
-		entries, err := scanLatestEntries(rows)
-		rows.Close()
-
-		// Determine hasMore and trim results
-		hasMore := false
-		if q.Query.Limit > 0 && int64(len(entries)) > q.Query.Limit {
-			hasMore = true
-			entries = entries[:q.Query.Limit]
-		}
-
-		// When paginating, get the total count of matching keys.
-		// The etcd API contract requires RangeResponse.Count to be the total number
-		// of keys matching the range, not just the page size.
-		totalCount := int64(len(entries))
-		if hasMore && err == nil {
-			var count int64
-			var countErr error
-			maxRev := q.Query.MaxModRevision
-			if len(q.Query.EndKey) == 0 {
-				if maxRev > 0 {
-					countErr = conn.Conn().QueryRow(w.ctx,
-						`SELECT COUNT(*) FROM kv_latest WHERE key >= $1 AND event_type = 0 AND revision <= $2`,
-						q.Query.StartKey, maxRev).Scan(&count)
-				} else {
-					countErr = conn.Conn().QueryRow(w.ctx,
-						`SELECT COUNT(*) FROM kv_latest WHERE key >= $1 AND event_type = 0`,
-						q.Query.StartKey).Scan(&count)
-				}
-			} else {
-				if maxRev > 0 {
-					countErr = conn.Conn().QueryRow(w.ctx,
-						`SELECT COUNT(*) FROM kv_latest WHERE key >= $1 AND key < $2 AND event_type = 0 AND revision <= $3`,
-						q.Query.StartKey, q.Query.EndKey, maxRev).Scan(&count)
-				} else {
-					countErr = conn.Conn().QueryRow(w.ctx,
-						`SELECT COUNT(*) FROM kv_latest WHERE key >= $1 AND key < $2 AND event_type = 0`,
-						q.Query.StartKey, q.Query.EndKey).Scan(&count)
-				}
-			}
-			if countErr == nil {
-				totalCount = count
-			}
-			// On count error, fall back to page count — better than failing the request
-		}
-
-		q.ResultCh <- RangeResult{
-			Entries: entries,
-			Count:   totalCount,
-			HasMore: hasMore,
-			Error:   err,
-		}
-	}
-}
-
-// scanLatestEntries scans rows into a slice of LatestEntry
-func scanLatestEntries(rows pgx.Rows) ([]backend.LatestEntry, error) {
-	entries := make([]backend.LatestEntry, 0, scanLatestEntriesInitialCapacity)
-	for rows.Next() {
-		var entry backend.LatestEntry
-		if err := rows.Scan(&entry.Key, &entry.EventID, &entry.Revision); err != nil {
-			return nil, err
-		}
-		entries = append(entries, entry)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return entries, nil
 }
