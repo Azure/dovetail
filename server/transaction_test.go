@@ -177,9 +177,8 @@ func TestBuildCommitRequest_WatchIndexesSurvivePoolReturn(t *testing.T) {
 		Type:           mvccpb.PUT,
 	}
 	txn.queuedEntries = append(txn.queuedEntries, queuedEntry{
-		key:    key,
-		keyStr: string(key),
-		entry:  entry,
+		key:   key,
+		entry: entry,
 	})
 
 	req, eventData := txn.buildCommitRequest()

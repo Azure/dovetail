@@ -4,7 +4,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -58,12 +57,6 @@ const (
 	// batchExecutionTimeout is the context timeout for executing a single batch group.
 	// Prevents infinite retries under sustained contention.
 	batchExecutionTimeout = 30 * time.Second
-
-
-	// maxPoolBufferSizeThreshold is the maximum capacity of a serialization buffer
-	// that will be returned to the pool. Buffers larger than this are left for GC
-	// to avoid holding oversized allocations in the pool.
-	maxPoolBufferSizeThreshold = 8192
 
 	// seenMapPreSize is the initial capacity hint for the dependency deduplication map
 	// in executeBatch. Sized for the common case of few inter-batch dependencies.
@@ -408,8 +401,6 @@ type CommandQueue struct {
 	// Slice of independent executors
 	executors []*Executor
 
-	// Round-robin counter for distribution
-	nextExecutor uint64
 
 	// Batch processing configuration
 	maxBatchSize   int
@@ -502,7 +493,6 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 		maxBatchWaitMs: maxBatchWaitMs,
 		ctx:            ctx,
 		cancel:         cancel,
-		nextExecutor:   0,
 		metrics: &CommandQueueMetrics{
 			lastTime: time.Now(),
 		},
@@ -1533,66 +1523,15 @@ var backendEventPool = sync.Pool{
 	},
 }
 
-// byteBufPools provides size-class bucketed pools for byte buffers used by
-// event pool buffers. Bucket sizes: 1KB, 4KB, 16KB, 64KB, 256KB, 1MB.
-// Buffers larger than 1MB are not pooled.
-var byteBufPools [6]sync.Pool
-
-// byteBufSizes defines the size classes for the bucketed byte buffer pool.
-var byteBufSizes = [6]int{1024, 4096, 16384, 65536, 262144, 1048576}
-
-func init() {
-	for i := range byteBufPools {
-		size := byteBufSizes[i]
-		byteBufPools[i].New = func() interface{} {
-			buf := make([]byte, size)
-			return &buf
-		}
-	}
-}
-
-// getBuf returns a byte buffer of at least the requested size from the pool.
-// Returns nil if size exceeds the maximum pool bucket (1MB).
-func getBuf(size int) []byte {
-	for i, bucketSize := range byteBufSizes {
-		if size <= bucketSize {
-			bp := byteBufPools[i].Get().(*[]byte)
-			return (*bp)[:size]
-		}
-	}
-	// Too large to pool
-	return make([]byte, size)
-}
-
-// putBuf returns a byte buffer to the appropriate pool bucket.
-// Buffers larger than 1MB or nil buffers are ignored.
-func putBuf(buf []byte) {
-	if buf == nil {
-		return
-	}
-	c := cap(buf)
-	for i, bucketSize := range byteBufSizes {
-		if c == bucketSize {
-			buf = buf[:c]
-			byteBufPools[i].Put(&buf)
-			return
-		}
-	}
-	// Not from our pool (wrong size or too large) — let GC handle it
-}
-
 // returnBackendEvent returns a backend.Event to the pool for reuse.
 // The caller MUST NOT use the event after calling this function.
 func returnBackendEvent(e *backend.Event) {
 	if e == nil {
 		return
 	}
-	// Return pooled byte buffer if present
-	putBuf(e.PoolBuf)
 	// Clear references to allow Key/Value to be GC'd
 	e.Key = nil
 	e.Value = nil
-	e.PoolBuf = nil
 	backendEventPool.Put(e)
 }
 
@@ -2045,18 +1984,6 @@ func (c *TxnCommand) checkPrevKvInOperations(operations []*etcdserverpb.RequestO
 		case *etcdserverpb.RequestOp_RequestTxn:
 			// Check nested transaction recursively
 			if c.checkPrevKvInOperations(req.RequestTxn.Success) || c.checkPrevKvInOperations(req.RequestTxn.Failure) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// Helper function to check if keys overlap (for range operations)
-func keysOverlap(keys1, keys2 [][]byte) bool {
-	for _, k1 := range keys1 {
-		for _, k2 := range keys2 {
-			if bytes.Equal(k1, k2) {
 				return true
 			}
 		}

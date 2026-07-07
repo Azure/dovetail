@@ -514,7 +514,6 @@ func (s *Store) BeginLease(ctx context.Context) (*Transaction, error) {
 	t := &Transaction{
 		backendTxn:         backendTxn,
 		watchRegistry:      s.watchRegistry,
-		committed:          make(chan struct{}),
 		transactionManager: s,
 		store:              s,
 		pendingLatest:      make(map[string]*pendingEntry, pendingLatestMapPreSize),
@@ -558,7 +557,6 @@ func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transac
 		backendTxn:         backendTxn,
 		revision:           revision,
 		watchRegistry:      s.watchRegistry,
-		committed:          make(chan struct{}),
 		transactionManager: s,
 		store:              s,
 		pendingLatest:      make(map[string]*pendingEntry, pendingLatestMapPreSize), // Pre-size to reduce rehashing

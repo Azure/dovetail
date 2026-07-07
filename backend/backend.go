@@ -91,7 +91,6 @@ type Event struct {
 	CreateRevision int64
 	ModRevision    int64
 	Version        int64
-	EventKey       []byte // Legacy EventKey from kv table (for PrevKv in watches)
 
 	// PrevKv fields - populated by queries that JOIN with the previous event
 	PrevKvValue          []byte
@@ -99,20 +98,13 @@ type Event struct {
 	PrevKvModRevision    int64
 	PrevKvVersion        int64
 	PrevKvLease          int64
-
-	// PoolBuf holds the pooled byte buffer backing Key and Value slices.
-	// When non-nil, this buffer must be returned to the byte buffer pool
-	// when the Event is no longer needed. Do not access Key or Value after
-	// the buffer is returned.
-	PoolBuf []byte
 }
 
 // LatestEntry represents an entry mapping a key to its latest event.
 // Used by backends that support the kv_latest table optimization.
 type LatestEntry struct {
-	Key      []byte
-	EventID  int64
-	Revision int64
+	Key     []byte
+	EventID int64
 }
 
 // EventMetadata holds only the metadata fields from an event, without the value.
@@ -372,15 +364,6 @@ type Txn interface {
 	DeleteEvent(ctx context.Context, revision int64, key []byte,
 		createRevision, modRevision, version int64, leaseID int64) (int64, error)
 
-	// QueryDeleteCandidates returns metadata for keys in a range that can be deleted.
-	// This is used for efficient range deletes by pushing filtering to SQL.
-	// Parameters:
-	//   - startKey, endKey: the key range (endKey is exclusive)
-	//   - needPrevKv: if true, includes Value in results for PrevKv support
-	//   - limit: maximum number of results (0 = unlimited)
-	// Returns (candidates, hasMore, error).
-	QueryDeleteCandidates(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64) ([]DeleteCandidate, bool, error)
-
 	// ForEachDeleteCandidate streams delete candidates via callback to avoid loading all into memory.
 	// The callback returns false to stop iteration early.
 	// If limit > 0, at most limit candidates are returned from the database. Pass 0 for unlimited.
@@ -585,16 +568,6 @@ type Snapshot interface {
 
 	// GetCompactedRevision retrieves the compacted revision from storage.
 	GetCompactedRevision(ctx context.Context) (int64, error)
-
-	// QueryDeleteCandidates returns metadata for keys in a range that can be deleted.
-	// This is used for efficient range deletes by pushing filtering to SQL.
-	// Parameters:
-	//   - startKey, endKey: the key range (endKey is exclusive)
-	//   - needPrevKv: if true, includes Value in results for PrevKv support
-	//   - limit: maximum number of results (0 = unlimited)
-	// Returns (candidates, hasMore, error).
-	// hasMore indicates if there are more results beyond the limit.
-	QueryDeleteCandidates(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64) ([]DeleteCandidate, bool, error)
 
 	// ForEachDeleteCandidate streams delete candidates via callback to avoid loading all into memory.
 	// The callback returns false to stop iteration early.

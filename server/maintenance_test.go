@@ -172,10 +172,6 @@ func (m *mockSnapshotExporter) RangeAtRevisionWithOptions(ctx context.Context, r
 	return nil, 0, false, nil
 }
 
-func (m *mockSnapshotExporter) QueryDeleteCandidates(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64) ([]backend.DeleteCandidate, bool, error) {
-	return nil, false, nil
-}
-
 func (m *mockSnapshotExporter) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
 	return 0, nil
 }

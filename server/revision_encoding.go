@@ -504,13 +504,3 @@ func packUint32(buf []byte, val uint32) {
 func unpackUint32(buf []byte) uint32 {
 	return uint32(buf[0]) | uint32(buf[1])<<8 | uint32(buf[2])<<16 | uint32(buf[3])<<24
 }
-
-func PackMetaKey(b []byte, key string) []byte {
-	// compacted key format: /meta/<key>
-	var i int
-	b = append(b[:0], []byte("/meta/")...)
-	i += 6
-	b = append(b[:i], []byte(key)...)
-	i += len(key)
-	return b[:i]
-}

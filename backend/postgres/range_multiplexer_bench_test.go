@@ -40,7 +40,7 @@ func scanLatestEntriesInline(scanner *fakeLatestScanner) ([]backend.LatestEntry,
 		if err := scanner.Scan(&key, &eventID, &revision); err != nil {
 			return nil, err
 		}
-		entries = append(entries, backend.LatestEntry{Key: key, EventID: eventID, Revision: revision})
+		entries = append(entries, backend.LatestEntry{Key: key, EventID: eventID})
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err

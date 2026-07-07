@@ -90,9 +90,6 @@ func (m *mockSnapshotSource) GetKeysForLeases(context.Context, []int64) (map[int
 func (m *mockSnapshotSource) ScanWatchIndex(context.Context, backend.WatchPatternType, []byte, int64, int64, int64, int) (backend.WatchIndexIterator, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) QueryDeleteCandidates(context.Context, []byte, []byte, bool, int64) ([]backend.DeleteCandidate, bool, error) {
-	panic("unused")
-}
 func (m *mockSnapshotSource) ForEachDeleteCandidate(context.Context, []byte, []byte, bool, int64, func(*backend.DeleteCandidate) bool) (int64, error) {
 	panic("unused")
 }
