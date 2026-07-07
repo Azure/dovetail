@@ -6,19 +6,11 @@ package server
 import (
 	"bytes"
 	"context"
-	"sync"
 
 	"github.com/Azure/dovetail/backend"
 
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
-
-// eventPool is a pool of mvccpb.Event objects to reduce allocations
-var eventPool = sync.Pool{
-	New: func() interface{} {
-		return &mvccpb.Event{}
-	},
-}
 
 // Note: revisionEntryPool is defined in revision_encoding.go alongside RevisionEntry
 
@@ -174,8 +166,7 @@ func (s *Snapshot) GetAtRevision(ctx context.Context, key []byte, revision int64
 	}
 
 	// Convert backend.Event to mvccpb.Event
-	event := eventPool.Get().(*mvccpb.Event)
-	event.Reset()
+	event := &mvccpb.Event{}
 	if backendEvent.EventType == backend.EventTypeDelete {
 		event.Type = mvccpb.DELETE
 	} else {

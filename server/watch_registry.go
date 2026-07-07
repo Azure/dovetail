@@ -43,7 +43,7 @@ type WatchPattern struct {
 
 	// indexKey is a pre-computed WatchIndexKey for this pattern.
 	// Avoids per-Match allocations for SeqKey and PatternKey string concat.
-	// Populated at registration time; Key and SeqValue remain nil (set at write time).
+	// Populated at registration time.
 	indexKey WatchIndexKey
 }
 
@@ -511,9 +511,7 @@ func (wr *WatchRegistry) UnregisterRange(start, end []byte) {
 // WatchIndexKey represents a pre-computed watch index key ready to be written
 // It includes both the watch event key and the sequence counter key that must be incremented
 type WatchIndexKey struct {
-	Key        []byte // The watch index key to write
 	SeqKey     []byte // The sequence counter key to increment
-	SeqValue   []byte // The new sequence value to write
 	PatternKey string // Unique identifier for this pattern (for locking)
 }
 

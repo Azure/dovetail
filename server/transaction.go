@@ -37,9 +37,8 @@ var (
 
 // queuedEntry represents an entry that will be converted to operations during commit
 type queuedEntry struct {
-	key    []byte         // The key this entry belongs to
-	keyStr string         // Pre-converted string representation to avoid repeated allocations
-	entry  *RevisionEntry // The revision entry (unpacked)
+	key   []byte         // The key this entry belongs to
+	entry *RevisionEntry // The revision entry (unpacked)
 }
 
 // pendingEntry represents a pending write for same-key tracking within a batch
@@ -64,8 +63,6 @@ type Transaction struct {
 
 	// Watch registry for matching watch patterns and writing watch indexes
 	watchRegistry *WatchRegistry
-
-	committed chan struct{}
 
 	// finalized indicates commit or rollback has been called
 	finalized int64
@@ -114,12 +111,6 @@ func (t *Transaction) GetRevision() int64 {
 	return t.revision
 }
 
-// QueryDeleteCandidates returns metadata for keys in a range that can be deleted.
-// This uses SQL pushdown to efficiently query only the metadata needed for deletes.
-func (t *Transaction) QueryDeleteCandidates(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64) ([]backend.DeleteCandidate, bool, error) {
-	return t.backendTxn.QueryDeleteCandidates(ctx, startKey, endKey, needPrevKv, limit)
-}
-
 // ForEachDeleteCandidate streams delete candidates via callback to avoid loading all into memory.
 func (t *Transaction) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
 	return t.backendTxn.ForEachDeleteCandidate(ctx, startKey, endKey, needPrevKv, limit, fn)
@@ -143,9 +134,8 @@ func (t *Transaction) SetEventDirect(key []byte, re *RevisionEntry, revision int
 	// Convert to string once and reuse to avoid repeated allocations
 	keyStr := string(keyCopy)
 	t.queuedEntries = append(t.queuedEntries, queuedEntry{
-		key:    keyCopy,
-		keyStr: keyStr,
-		entry:  re,
+		key:   keyCopy,
+		entry: re,
 	})
 
 	// Track this write in pendingLatest so subsequent same-key writes in this batch

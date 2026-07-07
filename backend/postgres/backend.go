@@ -278,7 +278,6 @@ func returnPooledEvent(e *Event) {
 	e.CreateRevision = 0
 	e.ModRevision = 0
 	e.Version = 0
-	e.EventKey = nil
 	e.PrevKvValue = nil
 	e.PrevKvCreateRevision = 0
 	e.PrevKvModRevision = 0
