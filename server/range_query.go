@@ -20,8 +20,8 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 
 	// For latest Range queries (not historical, not single-key), use the single-hop
 	// direct-latest multiplexer path when the ReadBatcher is available. Otherwise we
-	// fall through to the snapshot path below (which materializes values via the
-	// event cache) — only reachable for non-postgres backends in tests.
+	// fall through to the snapshot path below (which materializes values from
+	// kv_events) — only reachable for non-postgres backends in tests.
 	if request.Revision == 0 && len(request.RangeEnd) > 0 {
 		if store, ok := s.store.(*Store); ok && store.readBatcher != nil {
 			return s.executeRangeViaMultiplexer(ctx, request, resp, store, responseRevision)

@@ -144,22 +144,6 @@ func (m *mockSnapshotExporter) GetEventAtRevision(ctx context.Context, key []byt
 	return nil, nil
 }
 
-func (m *mockSnapshotExporter) GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error) {
-	return 0, false, nil
-}
-
-func (m *mockSnapshotExporter) RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]backend.LatestEntry, error) {
-	return nil, nil
-}
-
-func (m *mockSnapshotExporter) RangeLatestEventIDsIter(ctx context.Context, startKey, endKey []byte) (backend.LatestEntryIterator, error) {
-	return nil, nil
-}
-
-func (m *mockSnapshotExporter) BatchGetLatestEventIDs(ctx context.Context, keys [][]byte) (map[string]int64, error) {
-	return nil, nil
-}
-
 func (m *mockSnapshotExporter) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error) {
 	return nil, nil
 }

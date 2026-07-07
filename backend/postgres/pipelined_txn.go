@@ -123,37 +123,6 @@ func (t *PipelinedTxn) BatchGetLatestEvents(ctx context.Context, keys [][]byte) 
 	return result, nil
 }
 
-// BatchGetLatestEventIDs returns event_ids for keys from kv_latest only.
-func (t *PipelinedTxn) BatchGetLatestEventIDs(ctx context.Context, keys [][]byte) (map[string]int64, error) {
-	if len(keys) == 0 {
-		return make(map[string]int64), nil
-	}
-
-	rows, err := t.conn.Query(ctx, `
-		SELECT key, event_id FROM kv_latest WHERE key = ANY($1::bytea[])
-	`, byteaArray(keys))
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get latest event IDs: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[string]int64, len(keys))
-	for rows.Next() {
-		var key []byte
-		var eventID int64
-		if err := rows.Scan(&key, &eventID); err != nil {
-			return nil, fmt.Errorf("failed to scan latest event ID row: %w", err)
-		}
-		result[string(key)] = eventID
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get latest event IDs row iteration error: %w", err)
-	}
-
-	return result, nil
-}
-
 // BatchGetEventsByIDs fetches events by their event_ids from kv_events.
 func (t *PipelinedTxn) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error) {
 	if len(eventIDs) == 0 {
@@ -223,81 +192,6 @@ func (t *PipelinedTxn) BatchGetLatestMetadata(ctx context.Context, keys [][]byte
 	}
 
 	return result, nil
-}
-
-// GetLatestEventID returns the event_id for a key from kv_latest only (no JOIN).
-// Returns event_id, found, error.
-func (t *PipelinedTxn) GetLatestEventID(ctx context.Context, key []byte) (int64, bool, error) {
-	var eventID int64
-	err := t.conn.QueryRow(ctx, `
-		SELECT event_id FROM kv_latest WHERE key = $1
-	`, key).Scan(&eventID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, fmt.Errorf("failed to get latest event ID: %w", err)
-	}
-	return eventID, true, nil
-}
-
-// RangeLatestEventIDs returns key/event_id pairs from kv_latest for the given range (no JOIN).
-// Returns entries in key order.
-func (t *PipelinedTxn) RangeLatestEventIDs(ctx context.Context, startKey, endKey []byte, limit int) ([]LatestEntry, error) {
-	var rows pgx.Rows
-	var err error
-
-	if len(endKey) == 0 {
-		if limit > 0 {
-			rows, err = t.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1
-				ORDER BY key
-				LIMIT $2
-			`, startKey, limit)
-		} else {
-			rows, err = t.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1
-				ORDER BY key
-			`, startKey)
-		}
-	} else {
-		if limit > 0 {
-			rows, err = t.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1 AND key < $2
-				ORDER BY key
-				LIMIT $3
-			`, startKey, endKey, limit)
-		} else {
-			rows, err = t.conn.Query(ctx, `
-				SELECT key, event_id FROM kv_latest
-				WHERE key >= $1 AND key < $2
-				ORDER BY key
-			`, startKey, endKey)
-		}
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to range latest event IDs: %w", err)
-	}
-	defer rows.Close()
-
-	var entries []LatestEntry
-	for rows.Next() {
-		var entry LatestEntry
-		if err := rows.Scan(&entry.Key, &entry.EventID); err != nil {
-			return nil, fmt.Errorf("failed to scan latest entry: %w", err)
-		}
-		entries = append(entries, entry)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("range latest event IDs row iteration error: %w", err)
-	}
-
-	return entries, nil
 }
 
 // PutEvent inserts a put event into kv_events and updates kv_latest.

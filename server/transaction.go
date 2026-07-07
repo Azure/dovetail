@@ -114,16 +114,6 @@ func (t *Transaction) GetRevision() int64 {
 	return t.revision
 }
 
-func (t *Transaction) RangePrefix(ctx context.Context, key []byte, fn func(key []byte, packed PackedRevisionEntry) (bool, error)) error {
-	snapshot := NewSnapshot(NewTxnSnapshotAdapter(t.backendTxn), t.store)
-	return snapshot.RangePrefix(ctx, key, fn)
-}
-
-func (t *Transaction) Range(ctx context.Context, minKey, maxKey []byte, fn func(key []byte, entry PackedRevisionEntry) (bool, error)) error {
-	snapshot := NewSnapshot(NewTxnSnapshotAdapter(t.backendTxn), t.store)
-	return snapshot.Range(ctx, minKey, maxKey, fn)
-}
-
 func (t *Transaction) GetAtRevision(ctx context.Context, key []byte, revision int64) (*mvccpb.Event, error) {
 	snapshot := NewSnapshot(NewTxnSnapshotAdapter(t.backendTxn), t.store)
 	return snapshot.GetAtRevision(ctx, key, revision)

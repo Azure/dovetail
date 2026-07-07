@@ -795,7 +795,7 @@ func (s *Store) GetLatestStateless(ctx context.Context, key []byte) (*backend.Ev
 		return nil, false, nil
 	}
 
-	// Single direct query that joins kv_latest with kv_events
+	// Single-hop direct query against kv_latest (value stored inline)
 	// No connection acquisition - pool manages it internally
 	return directBackend.GetLatestEventDirect(ctx, key)
 }

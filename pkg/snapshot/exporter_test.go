@@ -66,22 +66,10 @@ func (m *mockSnapshotSource) GetEventAtRevision(context.Context, []byte, int64) 
 func (m *mockSnapshotSource) ForEachEventInRevisionRangeFiltered(context.Context, int64, int64, int, []byte, []byte, func(*backend.Event) bool) error {
 	panic("unused")
 }
-func (m *mockSnapshotSource) GetLatestEventID(context.Context, []byte) (int64, bool, error) {
-	panic("unused")
-}
-func (m *mockSnapshotSource) RangeLatestEventIDs(context.Context, []byte, []byte, int) ([]backend.LatestEntry, error) {
-	panic("unused")
-}
-func (m *mockSnapshotSource) RangeLatestEventIDsIter(context.Context, []byte, []byte) (backend.LatestEntryIterator, error) {
-	panic("unused")
-}
 func (m *mockSnapshotSource) RangeLatestWithOptions(context.Context, *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
 	panic("unused")
 }
 func (m *mockSnapshotSource) RangeAtRevisionWithOptions(context.Context, int64, *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
-	panic("unused")
-}
-func (m *mockSnapshotSource) BatchGetLatestEventIDs(context.Context, [][]byte) (map[string]int64, error) {
 	panic("unused")
 }
 func (m *mockSnapshotSource) BatchGetEventsByIDs(context.Context, []int64) (map[int64]*backend.Event, error) {

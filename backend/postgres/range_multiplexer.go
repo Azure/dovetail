@@ -53,8 +53,7 @@ type RangeRequest struct {
 
 // RangeResponse holds the result of a range query.
 type RangeResponse struct {
-	Entries    []LatestEntry
-	DirectRows []DirectLatestRow // populated when the direct-latest path is used
+	DirectRows []DirectLatestRow // full serving rows from kv_latest (single hop)
 	Count      int64
 	HasMore    bool
 	Error      error
