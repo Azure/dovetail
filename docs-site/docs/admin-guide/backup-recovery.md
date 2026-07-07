@@ -102,7 +102,7 @@ This streams the snapshot file to the server via gRPC. The server:
 1. Pauses all client transactions (Put/Delete/Txn return `UNAVAILABLE`)
 2. Clears all existing data
 3. Restores keys, leases, and metadata from the snapshot
-4. Reinitializes in-memory state (revision sequencer, caches, watch registry)
+4. Reinitializes in-memory state (revision sequencer, watch registry)
 5. Resumes normal operations
 
 **Flags:**
@@ -137,7 +137,7 @@ When restoring via gRPC to a running server:
 3. **Data clear** — All tables are truncated: `kv_events`, `kv_latest`, `kv_leases`, `kv_key_leases`, `kv_compaction`, watch tables.
 4. **Data insert** — Keys, leases, and metadata are inserted from the snapshot in a single transaction.
 5. **Sequence reset** — PostgreSQL sequences and `revision_watermark` are set to match the restored max revision.
-6. **State reinit** — The revision sequencer, cache, watch registry, and sequence manager are reinitialized from the new database state.
+6. **State reinit** — The revision sequencer, watch registry, and sequence manager are reinitialized from the new database state.
 7. **Resume** — The `restoring` flag is cleared. Normal operations resume.
 
 **Important:** Existing watch streams will be disrupted. Clients should handle disconnects and reconnect.
@@ -392,10 +392,6 @@ dropdb dovetail_test
 5. **Monitor backup completion** — Alert on backup job failures.
 6. **Document recovery procedures** — Step-by-step runbooks for your team.
 7. **Verify after restore** — Always run basic queries (`kubectl get nodes`, key counts, revision checks) after any restore operation.
-
-### Cache Recovery
-
-Dovetail's disk cache is ephemeral and rebuilt from PostgreSQL on demand. You do not need to back up `--cache-dir` contents. Performance may be temporarily reduced after a restore until the cache warms up.
 
 ### Namespace Data
 

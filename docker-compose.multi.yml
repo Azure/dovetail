@@ -76,7 +76,6 @@ services:
       - --pprof-address=0.0.0.0
       - --backend=postgres
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
-      - --cache-memory-size=4294967296
       - --grpc-address=dovetail-1:50051
       - --client-cert-auth
       - --trusted-ca-file=/etc/dovetail/certs/ca.crt
@@ -106,7 +105,6 @@ services:
       - --pprof-address=0.0.0.0
       - --backend=postgres
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
-      - --cache-memory-size=4294967296
       - --grpc-address=dovetail-2:50051
       - --client-cert-auth
       - --trusted-ca-file=/etc/dovetail/certs/ca.crt

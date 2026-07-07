@@ -21,13 +21,18 @@ Range queries that read the current state of keys would be expensive if they had
 
 For point lookups, Dovetail joins `kv_latest` with `kv_events` to fetch the full event in a single query. For range scans, it queries `kv_latest` first to collect matching key pointers, then batch-fetches the full events from `kv_events` by their IDs.
 
-## Local Value Cache
+## Single-Hop Latest Reads
 
-Since events in `kv_events` are immutable once written, their values never change. Dovetail takes advantage of this by maintaining a local value cache on each instance. When a range query runs, `kv_latest` returns event IDs for the matching keys — these are small, fast lookups. The actual event data (including the value payload, which is typically much larger) is then loaded from the local cache. On a cache miss, Dovetail falls back to PostgreSQL and caches the result for future reads.
+`kv_latest` stores the current value inline alongside its metadata (revision,
+create/mod revision, version, lease, event type). This lets Dovetail serve the
+dominant read paths — single-key `Get` and latest `Range`/`List` — from a single
+index lookup on `kv_latest`, returning complete serving data in one query with no
+second hop to `kv_events` and no application-side cache. PostgreSQL's own shared
+buffers keep the hot working set in memory.
 
-This avoids transferring large values over the network from PostgreSQL on every read. Since values can be significantly larger than the keys and metadata that `kv_latest` stores, the cache saves substantial disk I/O and network bandwidth.
-
-The cache has two tiers: an in-memory layer for hot data, and an optional on-disk layer for larger working sets that can be enabled with `--cache-enabled` and tuned via the `--cache-disk-*` flags (see [Configuration Reference](/admin-guide/configuration)). New events are written into the cache at commit time, so subsequent reads for recently written data are served locally without a database round-trip. The cache is keyed by event ID, which is safe because events are append-only — an event ID always maps to the same data.
+`kv_events` remains the append-only history and is consulted only for
+historical/revisioned reads and for materializing a watch event's `PrevKv`
+(the previous version of a key, looked up by `prev_event_id`).
 
 ## Compaction
 
@@ -79,7 +84,7 @@ The defaults below work well for most workloads. For sizing guidance, PgBouncer 
 
 Client write requests (Put, Delete, Txn) are not executed one at a time. Instead, they are routed to a pool of write executors (default: 4) based on a hash of the key. Each executor accumulates incoming requests into batches — up to 1,000 commands or 10ms of wait time, whichever comes first — and then executes the entire batch in a single PostgreSQL transaction.
 
-Before executing a batch, all keys in the batch are prefetched in a single query to populate the cache. This eliminates per-command database lookups during execution.
+Before executing a batch, the prior version of every key in the batch is prefetched in a single query against `kv_latest`. This eliminates per-command database lookups during execution.
 
 ### Read Multiplexing
 

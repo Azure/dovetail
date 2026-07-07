@@ -58,7 +58,7 @@ The Restore RPC includes multiple safeguards:
 |---|---|
 | Concurrent request rejection | Only one restore may execute at a time; concurrent callers receive `FailedPrecondition`. |
 | Upload size cap | `--max-restore-bytes` (default 100 GiB) aborts uploads exceeding the limit with `ResourceExhausted`. |
-| Isolated temp directory | Uploads are staged under `<--cache-dir>/restore-tmp/` (mode 0700), not the system temp directory. |
+| Isolated temp directory | Snapshot uploads are staged as a mode-0600 temp file created via the OS temp directory, then atomically applied. |
 
 ## RevisionService Rate Limiting
 

@@ -28,7 +28,7 @@ Dovetail is a drop-in replacement for etcd that stores all state in PostgreSQL. 
 
 The server is structured around three cooperating subsystems. The **command queue** serializes all writes through a set of parallel executors, each owning a hash-partitioned slice of keyspace. This gives strong ordering guarantees per key while allowing concurrent writes across different keys. Writes land in PostgreSQL inside a single transaction that allocates a revision, persists events, and updates the latest-value index atomically.
 
-The **store** serves reads by consulting a two-tier cache — an in-process memory cache backed by an on-disk cache — before falling back to PostgreSQL. Because revisions are append-only, cached data never becomes stale in the traditional sense; eviction is the only reason a key leaves the cache.
+The **store** serves the dominant reads — single-key `Get` and latest `Range`/`List` — in a single index lookup on the `kv_latest` table, which holds each key's current value inline. There is no application-side cache; PostgreSQL's shared buffers keep the hot working set resident. Historical/revisioned reads and watch `PrevKv` lookups fall back to the append-only `kv_events` table.
 
 The **broadcaster** powers the watch API. It picks up committed revisions and fans them out to connected watchers. A watch registry coordinates across multiple Dovetail instances so that every watcher — regardless of which instance it connects to — sees a consistent, ordered stream of events.
 
