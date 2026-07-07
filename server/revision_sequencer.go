@@ -118,8 +118,10 @@ type RevisionSequencer struct {
 
 	// Wake channel for high-frequency WaitForRevision callers.
 	// Closed and replaced on every watermark advance so waiters can select on ctx.Done().
-	watermarkWakeMu sync.RWMutex
-	watermarkWake   chan struct{}
+	// Stored as an atomic pointer so the hot read path (revisionWaitChannel, hit by
+	// every WaitForRevision loop under high write concurrency) is lock-free; the
+	// notifier swaps in a fresh channel and closes the old one atomically.
+	watermarkWake atomic.Pointer[chan struct{}]
 
 	// Multi-instance mode: leader broadcasts watermark via pg_notify, follower listens
 	isLeader atomic.Bool
@@ -173,7 +175,6 @@ func NewRevisionSequencer(pool *pgxpool.Pool, instanceID string) *RevisionSequen
 		bumpCh:                  make(chan struct{}, 1),
 		pendingHeap:             make(int64Heap, 0),
 		subscribers:             make([]chan int64, 0),
-		watermarkWake:           make(chan struct{}),
 		broadcastCh:             make(chan int64, broadcastChannelBufferSize), // Buffered to avoid blocking writers
 		watermarkSyncInterval:   WatermarkSyncInterval,
 		stuckWatermarkThreshold: StuckWatermarkThreshold,
@@ -530,34 +531,29 @@ func (s *RevisionSequencer) WaitForRevision(ctx context.Context, rev int64) erro
 }
 
 // revisionWaitChannel returns the current wake channel for WaitForRevision.
-// The channel is closed and replaced on every watermark advance.
+// The channel is closed and replaced on every watermark advance. Lock-free:
+// readers atomically load the current generation; the channel is lazily created
+// on first use via CompareAndSwap.
 func (s *RevisionSequencer) revisionWaitChannel() <-chan struct{} {
-	s.watermarkWakeMu.RLock()
-	ch := s.watermarkWake
-	s.watermarkWakeMu.RUnlock()
-	if ch != nil {
+	if p := s.watermarkWake.Load(); p != nil {
+		return *p
+	}
+	ch := make(chan struct{})
+	if s.watermarkWake.CompareAndSwap(nil, &ch) {
 		return ch
 	}
-
-	s.watermarkWakeMu.Lock()
-	defer s.watermarkWakeMu.Unlock()
-	if s.watermarkWake == nil {
-		s.watermarkWake = make(chan struct{})
-	}
-	return s.watermarkWake
+	// Lost the race; another goroutine installed the channel.
+	return *s.watermarkWake.Load()
 }
 
 // notifyRevisionWaiters wakes high-frequency WaitForRevision callers by
 // closing the current generation channel and replacing it with a fresh one.
 func (s *RevisionSequencer) notifyRevisionWaiters() {
-	s.watermarkWakeMu.Lock()
-	ch := s.watermarkWake
-	s.watermarkWake = make(chan struct{})
-	s.watermarkWakeMu.Unlock()
-	if ch == nil {
-		return
+	newCh := make(chan struct{})
+	old := s.watermarkWake.Swap(&newCh)
+	if old != nil {
+		close(*old)
 	}
-	close(ch)
 }
 
 // SequencerSnapshot holds a point-in-time view of the sequencer's key counters.
@@ -997,7 +993,6 @@ func NewRevisionSequencerForTest(pool *pgxpool.Pool, instanceID string) *Revisio
 		bumpCh:                  make(chan struct{}, 1),
 		pendingHeap:             make(int64Heap, 0),
 		subscribers:             make([]chan int64, 0),
-		watermarkWake:           make(chan struct{}),
 		broadcastCh:             make(chan int64, 1000),
 		watermarkSyncInterval:   WatermarkSyncInterval,
 		stuckWatermarkThreshold: StuckWatermarkThreshold,

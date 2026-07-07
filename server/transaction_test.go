@@ -181,14 +181,13 @@ func TestBuildCommitRequest_WatchIndexesSurvivePoolReturn(t *testing.T) {
 		entry: entry,
 	})
 
-	req, eventData := txn.buildCommitRequest()
+	req := txn.buildCommitRequest()
 
 	// The critical assertion: WatchIndexes must be non-empty and entries must not be nil.
 	// Before the fix, the pooled slice was returned and zeroed by the defer, leaving
 	// req.WatchIndexes populated with nil pointers.
 	require.NotEmpty(t, req.WatchIndexes, "WatchIndexes should contain entries for matching prefix watch")
 	require.Len(t, req.Events, 1)
-	require.Len(t, eventData, 1)
 
 	for i, wi := range req.WatchIndexes {
 		require.NotNilf(t, wi, "WatchIndexes[%d] should not be nil (pool corruption)", i)

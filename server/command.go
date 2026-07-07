@@ -984,9 +984,9 @@ func (e *Executor) executeBatch() {
 
 		postCommit := e.queue.executeBatchGroup(batchToExecute)
 
-		// Release semaphore BEFORE post-commit work (NotifyKeys, cacheEventEntries).
+		// Release semaphore BEFORE post-commit work (NotifyKeys).
 		// These operations don't need the in-flight slot and would otherwise block
-		// new batches from starting (~1.5s for NotifyKeys + 330ms for cache writes).
+		// new batches from starting (~1.5s for NotifyKeys).
 		<-e.inFlightSem
 
 		// Execute post-commit work outside the semaphore
@@ -1145,7 +1145,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 	var allocated bool
 	var revisionsCompleted bool
 
-	// Cache prefetch results across retries to avoid redundant work.
+	// Reuse prefetch results across retries to avoid redundant work.
 	// Prefetch data is read-only metadata (version, create_revision, etc.) that
 	// doesn't change during retries, so we can safely reuse it.
 	// Declared before defer so the closure can capture it.
@@ -1198,12 +1198,12 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 			return nil // defer marks allocated revisions complete
 		}
 
-		// Prime the transaction cache with a batch get of all keys
+		// Prefetch current versions/values for all keys in the batch
 		// This reduces N individual Get queries to 1 BatchGet query
 		// Also pre-computes version data to eliminate per-command GetLatest() calls
 		// Only do this once - reuse cached results on retries
 		if !prefetchDone {
-			prefetched, err = cq.prefetchKeysIntoCache(ctx, store, txn, batch)
+			prefetched, err = cq.prefetchBatchKeys(ctx, store, txn, batch)
 			if err != nil {
 				// Rollback and send error to all commands in batch
 				txn.Rollback(ctx)
@@ -1366,10 +1366,9 @@ type PrefetchedData struct {
 	Value          []byte // Current value (for PrevKv)
 }
 
-// prefetchKeysIntoCache performs a batch get of all keys in the batch and populates the transaction cache.
-// It also returns pre-computed version data for each key to eliminate GetLatest() calls during execution.
-// Returns: prefetched data, pending cache writes, error
-func (cq *CommandQueue) prefetchKeysIntoCache(ctx context.Context, store *Store, txn *Transaction, batch *BatchGroup) (map[string]*PrefetchedData, error) {
+// prefetchBatchKeys performs a batch get of all keys in the batch and returns
+// pre-computed version data for each key to eliminate GetLatest() calls during execution.
+func (cq *CommandQueue) prefetchBatchKeys(ctx context.Context, store *Store, txn *Transaction, batch *BatchGroup) (map[string]*PrefetchedData, error) {
 	// Collect all unique user keys from the batch and check if any command needs PrevKv
 	// Use pooled map to reduce allocations
 	userKeys := acquireUserKeysMap()
@@ -1469,7 +1468,6 @@ func (cq *CommandQueue) prefetchWithValues(ctx context.Context, txn backend.Txn,
 
 // prefetchMetadataOnly uses a single join query to fetch only metadata (no values).
 // This is the fast path when no commands in the batch need PrevKv.
-// Returns: prefetched data, nil cache writes (metadata-only bypasses cache), error
 func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Txn, userKeys map[string][]byte, keysList [][]byte) (map[string]*PrefetchedData, error) {
 	// Use BatchGetLatestMetadata for a single query returning only metadata
 	metadata, err := txn.BatchGetLatestMetadata(ctx, keysList)
@@ -1510,7 +1508,6 @@ func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Tx
 		}
 	}
 
-	// No cache writes for metadata-only path (we didn't fetch full events)
 	return prefetched, nil
 }
 

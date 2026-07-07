@@ -634,7 +634,6 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 			                                mod_revision = EXCLUDED.mod_revision, create_revision = EXCLUDED.create_revision,
 			                                lease_id = EXCLUDED.lease_id, version = EXCLUDED.version, event_type = EXCLUDED.event_type,
 			                                prev_event_id = EXCLUDED.prev_event_id, value = EXCLUDED.value
-			RETURNING event_id
 		`, ev.Revision, ev.Key, ev.Value, eventType,
 			ev.LeaseID, ev.CreateRevision, ev.ModRevision, ev.Version, ev.PrevEventID)
 
@@ -699,25 +698,13 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 		return nil, fmt.Errorf("BEGIN failed: %w", err)
 	}
 
-	// Process results and collect event IDs
-	eventIDs := make([]int64, 0, len(req.Events))
-
+	// Process results in queue order.
 	for _, ev := range req.Events {
-		rows, err := results.Query()
-		if err != nil {
+		// kv_events insert + kv_latest upsert (CTE, no RETURNING)
+		if _, err := results.Exec(); err != nil {
 			results.Close()
 			return nil, fmt.Errorf("failed to execute batched event: %w", err)
 		}
-		if rows.Next() {
-			var eventID int64
-			if err := rows.Scan(&eventID); err != nil {
-				rows.Close()
-				results.Close()
-				return nil, fmt.Errorf("failed to scan event_id: %w", err)
-			}
-			eventIDs = append(eventIDs, eventID)
-		}
-		rows.Close()
 
 		// Process lease mapping insert result if lease was attached
 		if ev.LeaseID != 0 {
@@ -778,7 +765,6 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 	t.committed = true
 
 	return &backend.CommitBatchResult{
-		EventIDs:    eventIDs,
 		MaxRevision: maxRevision,
 	}, nil
 }
