@@ -5,11 +5,8 @@ package server
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // TestNewReadBatcher tests structure creation and configuration
@@ -229,103 +226,4 @@ func TestReadBatcherMultipleClose(t *testing.T) {
 
 	// Second close on already closed channels should not panic
 	// (the channels are already closed, but the cancel function can be called multiple times)
-}
-
-// ============================================================================
-// Integration Tests (require PostgreSQL)
-// ============================================================================
-
-// testPool returns a connection pool for integration tests, or skips the test
-func testPool(t *testing.T) *pgxpool.Pool {
-	t.Helper()
-
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
-
-	// Check for test database URL
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		// Try default local postgres
-		dbURL = "postgres://postgres:postgres@localhost:5432/dovetail_test?sslmode=disable"
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Skipf("Skipping integration test: could not connect to database: %v", err)
-		return nil
-	}
-
-	// Verify connection works
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		t.Skipf("Skipping integration test: could not ping database: %v", err)
-		return nil
-	}
-
-	return pool
-}
-
-// setupTestTable creates the kv_latest table for testing
-func setupTestTable(t *testing.T, pool *pgxpool.Pool) {
-	t.Helper()
-
-	ctx := context.Background()
-	_, err := pool.Exec(ctx, `
-		CREATE TABLE IF NOT EXISTS kv_latest (
-			key BYTEA PRIMARY KEY,
-			event_id BIGINT NOT NULL,
-			revision BIGINT NOT NULL
-		)
-	`)
-	if err != nil {
-		t.Fatalf("Failed to create test table: %v", err)
-	}
-}
-
-// setupTestData inserts test data into kv_latest
-func setupTestData(t *testing.T, pool *pgxpool.Pool) {
-	t.Helper()
-
-	ctx := context.Background()
-
-	// Clear existing data
-	_, err := pool.Exec(ctx, "DELETE FROM kv_latest")
-	if err != nil {
-		t.Fatalf("Failed to clear test data: %v", err)
-	}
-
-	// Insert test data
-	testData := []struct {
-		key      []byte
-		eventID  int64
-		revision int64
-	}{
-		{[]byte("key1"), 1, 100},
-		{[]byte("key2"), 2, 101},
-		{[]byte("key3"), 3, 102},
-		{[]byte("prefix/a"), 4, 103},
-		{[]byte("prefix/b"), 5, 104},
-		{[]byte("prefix/c"), 6, 105},
-	}
-
-	for _, d := range testData {
-		_, err := pool.Exec(ctx,
-			"INSERT INTO kv_latest (key, event_id, revision) VALUES ($1, $2, $3)",
-			d.key, d.eventID, d.revision)
-		if err != nil {
-			t.Fatalf("Failed to insert test data: %v", err)
-		}
-	}
-}
-
-// cleanupTestData removes test data
-func cleanupTestData(t *testing.T, pool *pgxpool.Pool) {
-	t.Helper()
-
-	ctx := context.Background()
-	_, _ = pool.Exec(ctx, "DELETE FROM kv_latest")
 }

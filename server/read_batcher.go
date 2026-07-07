@@ -13,7 +13,6 @@ import (
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
-
 )
 
 // Default read batch configuration (used when Options doesn't specify values)

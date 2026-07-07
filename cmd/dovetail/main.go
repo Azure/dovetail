@@ -258,7 +258,6 @@ var envVarBindings = []envVarBinding{
 	// Backend
 	{flag: "backend", envVar: "DOVETAIL_BACKEND"},
 
-
 	// Logging
 	{flag: "json-logs", envVar: "DOVETAIL_JSON_LOGS"},
 
@@ -404,8 +403,6 @@ var envVarBindings = []envVarBinding{
 
 	// Sequencer tuning (C12)
 	{flag: "sequencer-batch-size", envVar: "DOVETAIL_SEQUENCER_BATCH_SIZE"},
-
-
 
 	// Maintenance tuning (C14)
 	{flag: "db-size-quota", envVar: "DOVETAIL_DB_SIZE_QUOTA"},
@@ -579,7 +576,6 @@ func main() {
 	rootCmd.Flags().StringVar(&postgresDSN, "postgres-dsn", "", "PostgreSQL connection string (insecure: visible in ps)")
 	rootCmd.Flags().StringVar(&postgresDSNFile, "postgres-dsn-file", "", "Path to file containing PostgreSQL connection string")
 
-
 	// Logging flags
 	rootCmd.PersistentFlags().BoolVar(&jsonLogs, "json-logs", false, "Output logs as JSON instead of human-readable format")
 
@@ -726,8 +722,6 @@ func main() {
 
 	// Sequencer tuning flags (C12)
 	rootCmd.Flags().Uint64Var(&sequencerBatchSize, "sequencer-batch-size", 10000, "Sequence IDs allocated per batch from PostgreSQL (default: 10000)")
-
-
 
 	// Maintenance tuning flags (C14)
 	rootCmd.Flags().Int64Var(&dbSizeQuota, "db-size-quota", 8589934592, "Database size quota reported in Status RPC in bytes (default: 8 GB)")

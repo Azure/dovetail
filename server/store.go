@@ -1088,4 +1088,3 @@ func (s *Store) RangeLatestDirect(ctx context.Context, opts *backend.RangeQueryO
 
 	return s.readBatcher.SubmitDirect(ctx, query)
 }
-
