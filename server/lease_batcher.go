@@ -221,26 +221,33 @@ func (w *leaseBatchWorker) executeBatch() {
 
 	s := w.batcher.s
 
-	// Separate revokes (own-transaction) from grants+keepalives (shared txn).
-	shared := batch[:0:0]
+	// Separate revokes (own transaction, need a revision) from grants (shared
+	// txn) and keepalives (a single batched UPDATE).
+	var grants, keepalives []*leaseRequest
 	for _, req := range batch {
-		if req.op == leaseOpRevoke {
+		switch req.op {
+		case leaseOpRevoke:
 			w.processRevoke(req)
-			continue
+		case leaseOpGrant:
+			grants = append(grants, req)
+		case leaseOpKeepalive:
+			keepalives = append(keepalives, req)
 		}
-		shared = append(shared, req)
 	}
 
-	if len(shared) == 0 {
+	if len(grants) == 0 && len(keepalives) == 0 {
 		return
 	}
 
 	// Use the batcher's own context so a single caller cancelling cannot abort
-	// the shared transaction that serves the whole batch.
+	// the transaction that serves the whole batch.
 	txn, err := s.store.BeginLease(w.ctx)
 	if err != nil {
 		err = fmt.Errorf("lease batch: begin transaction: %w", err)
-		for _, req := range shared {
+		for _, req := range grants {
+			req.resultCh <- leaseResult{err: err}
+		}
+		for _, req := range keepalives {
 			req.resultCh <- leaseResult{err: err}
 		}
 		return
@@ -251,41 +258,53 @@ func (w *leaseBatchWorker) executeBatch() {
 		}
 	}()
 
-	// Build up the transaction. Track which requests were actually applied so we
-	// only deliver commit results to those (keepalives for missing leases are
-	// answered NotFound here and excluded from the commit fan-out).
-	applied := shared[:0:0]
-	for _, req := range shared {
-		switch req.op {
-		case leaseOpGrant:
-			leaseID := rand.Int63()
-			expires := time.Now().UTC().Unix() + req.ttl
-			if serr := txn.SetLease(leaseID, expires, req.ttl); serr != nil {
-				req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: set lease: %w", serr)}
-				continue
+	// Keepalives: renew all of them in ONE statement. This runs as an autocommit
+	// UPDATE (the pipelined txn's BEGIN is not sent until commit), so renewals are
+	// durably visible immediately — replacing the previous per-lease
+	// GetLease SELECT + UPDATE round-trips (the dominant lease-burst DB cost) with
+	// a single round-trip for the whole batch. Leases missing from the result are
+	// answered NotFound.
+	if len(keepalives) > 0 {
+		ids := make([]int64, 0, len(keepalives))
+		seen := make(map[int64]struct{}, len(keepalives))
+		for _, req := range keepalives {
+			if _, ok := seen[req.leaseID]; !ok {
+				seen[req.leaseID] = struct{}{}
+				ids = append(ids, req.leaseID)
 			}
-			req.leaseID = leaseID
-			applied = append(applied, req)
-		case leaseOpKeepalive:
-			expires, ttl, gerr := txn.GetLease(w.ctx, req.leaseID)
-			if gerr != nil {
-				req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: get lease: %w", gerr)}
-				continue
+		}
+		renewed, kerr := txn.KeepaliveLeasesBatch(w.ctx, ids)
+		if kerr != nil {
+			kerr = fmt.Errorf("lease batch: keepalive: %w", kerr)
+			for _, req := range keepalives {
+				req.resultCh <- leaseResult{err: kerr}
 			}
-			if (expires == -1 && ttl == -1) || (expires == 0 && ttl == 0) {
-				req.resultCh <- leaseResult{err: errLeaseNotFound}
-				continue
+		} else {
+			for _, req := range keepalives {
+				if ttl, ok := renewed[req.leaseID]; ok {
+					req.resultCh <- leaseResult{leaseID: req.leaseID, ttl: int64(ttl)}
+				} else {
+					req.resultCh <- leaseResult{err: errLeaseNotFound}
+				}
 			}
-			if kerr := txn.KeepaliveLeaseNew(req.leaseID); kerr != nil {
-				req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: keepalive: %w", kerr)}
-				continue
-			}
-			req.ttl = ttl
-			applied = append(applied, req)
 		}
 	}
 
+	// Grants: queue the INSERTs and commit them in the shared pipelined txn.
+	applied := grants[:0:0]
+	for _, req := range grants {
+		leaseID := rand.Int63()
+		expires := time.Now().UTC().Unix() + req.ttl
+		if serr := txn.SetLease(leaseID, expires, req.ttl); serr != nil {
+			req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: set lease: %w", serr)}
+			continue
+		}
+		req.leaseID = leaseID
+		applied = append(applied, req)
+	}
+
 	if len(applied) == 0 {
+		// Only keepalives (already answered above); nothing to commit.
 		return
 	}
 
@@ -297,12 +316,7 @@ func (w *leaseBatchWorker) executeBatch() {
 	}
 
 	for _, req := range applied {
-		switch req.op {
-		case leaseOpGrant:
-			req.resultCh <- leaseResult{leaseID: req.leaseID, ttl: req.ttl}
-		case leaseOpKeepalive:
-			req.resultCh <- leaseResult{leaseID: req.leaseID, ttl: req.ttl}
-		}
+		req.resultCh <- leaseResult{leaseID: req.leaseID, ttl: req.ttl}
 	}
 }
 

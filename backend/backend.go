@@ -431,6 +431,12 @@ type Txn interface {
 	// KeepaliveLeaseNew extends a lease by updating its expires_at.
 	KeepaliveLeaseNew(ctx context.Context, leaseID int64) error
 
+	// KeepaliveLeasesBatch renews multiple leases in a single statement and
+	// returns the ttl (seconds) of each lease that existed and was renewed, keyed
+	// by lease ID. Lease IDs absent from the returned map did not exist (NotFound).
+	// This replaces N per-lease GetLease+Keepalive round-trips with one query.
+	KeepaliveLeasesBatch(ctx context.Context, leaseIDs []int64) (map[int64]int32, error)
+
 	// DeleteLease deletes a lease from kv_leases.
 	DeleteLease(ctx context.Context, leaseID int64) error
 

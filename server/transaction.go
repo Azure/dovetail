@@ -424,6 +424,14 @@ func (t *Transaction) KeepaliveLeaseNew(id int64) error {
 	return nil
 }
 
+// KeepaliveLeasesBatch renews all of the given leases with a single statement,
+// returning the ttl (seconds) of each lease that existed, keyed by lease ID.
+// Lease IDs absent from the map did not exist (NotFound). This avoids a
+// per-lease GetLease SELECT round-trip on the hot keepalive path.
+func (t *Transaction) KeepaliveLeasesBatch(ctx context.Context, ids []int64) (map[int64]int32, error) {
+	return t.backendTxn.KeepaliveLeasesBatch(ctx, ids)
+}
+
 func (t *Transaction) GetLease(ctx context.Context, id int64) (int64, int64, error) {
 	lease, err := t.backendTxn.GetLeaseNew(ctx, id)
 	if err != nil {
