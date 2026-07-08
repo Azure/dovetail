@@ -16,10 +16,16 @@ import (
 
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
+	"github.com/Azure/dovetail/pkg/partmap"
 
 	"github.com/Azure/dovetail/pkg/etcderrors"
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
+
+// patternPollerPartitions is the shard count for the broadcaster's
+// patternPollers map. Fixed and generous; the win is decoupling registration
+// from the write-path NotifyKeys, not per-key spread.
+const patternPollerPartitions = 32
 
 const (
 	// watcherEventChannelBufferSize is the in-code fallback capacity of each
@@ -393,7 +399,7 @@ type WatcherInfo struct {
 	cancelFn context.CancelFunc
 
 	// watchID is the unique identifier for this watcher.
-	// Assigned once under b.mu in RegisterWithFilter before the struct
+	// Assigned once (atomic) in RegisterWithFilter before the struct
 	// becomes visible to other goroutines; immutable after that.
 	watchID int64
 
@@ -729,7 +735,7 @@ type patternPoller struct {
 	// Non-blocking sends ensure writers never block.
 	notifyCh chan struct{}
 
-	// mu protects watchers and needsPrevKv.
+	// mu protects watchers, needsPrevKv, and closed.
 	mu sync.RWMutex
 
 	// watchers are all registered watchers on this pattern.
@@ -738,16 +744,34 @@ type patternPoller struct {
 	// needsPrevKv is true if any watcher in this poller has prevKv enabled.
 	// Recomputed on add/remove to avoid per-poll iteration.
 	needsPrevKv bool
+
+	// closed is set true once the poller becomes empty (its pollLoop then exits).
+	// A closed poller is never reused; the next registration for the pattern
+	// creates a fresh poller in its place. Guarded by mu.
+	closed bool
 }
 
-// addWatcher adds a watcher to this poller. Thread-safe.
-func (p *patternPoller) addWatcher(w *WatcherInfo) {
+// addWatcherIfOpen adds a watcher to this poller unless it has been closed
+// (emptied). Returns false if the poller was closed, in which case the caller
+// must obtain/create a fresh poller for the pattern. Thread-safe.
+func (p *patternPoller) addWatcherIfOpen(w *WatcherInfo) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
 	p.watchers = append(p.watchers, w)
 	if w.prevKv {
 		p.needsPrevKv = true
 	}
+	return true
+}
+
+// isClosed reports whether the poller has been emptied/closed. Thread-safe.
+func (p *patternPoller) isClosed() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.closed
 }
 
 // removeWatcher removes a watcher from this poller. Returns true if the poller
@@ -771,7 +795,14 @@ func (p *patternPoller) removeWatcher(w *WatcherInfo) bool {
 			break
 		}
 	}
-	return len(p.watchers) == 0
+	if len(p.watchers) == 0 {
+		// Mark closed so a concurrent addWatcherIfOpen fails and the caller
+		// creates a fresh poller instead of adding to this one (whose pollLoop
+		// is about to exit).
+		p.closed = true
+		return true
+	}
+	return false
 }
 
 // snapshotWatchers returns a snapshot of the current watchers and whether any
@@ -808,21 +839,21 @@ func (p *patternPoller) snapshotWatchers() ([]*WatcherInfo, bool) {
 // Thread Safety: All public methods are thread-safe. Internal state is protected
 // by mu.
 type DefaultBroadcaster struct {
-	// mu protects watchers, watchID, and patternPollers.
-	mu sync.RWMutex
+	// watchID is the monotonic counter for generating unique watch IDs.
+	// Assigned via atomic increment (no lock) in RegisterWithFilter.
+	watchID atomic.Int64
 
-	// watchID is the counter for generating unique watch IDs.
-	// Incremented under mu write lock in RegisterWithFilter.
-	watchID int64
-
-	// watchers maps watch IDs to their WatcherInfo.
-	// Protected by mu.
-	watchers map[int64]*WatcherInfo
+	// watchers maps watch IDs (int64) to their *WatcherInfo. Concurrent,
+	// lock-free for the register/lookup hot paths.
+	watchers sync.Map
 
 	// patternPollers maps pattern keys to their shared poller. Each poller
 	// runs a single goroutine that polls kv_watch_index and fans out results
-	// to all watchers on that pattern. Protected by mu.
-	patternPollers map[string]*patternPoller
+	// to all watchers on that pattern. Partitioned (sharded) map so registration
+	// and the write-path NotifyKeys never serialize on a single global lock.
+	// Empty pollers are marked closed (their pollLoop exits) and lazily replaced
+	// on the next registration for that pattern; entries are not eagerly deleted.
+	patternPollers *partmap.Map[*patternPoller]
 
 	// store is the underlying storage backend being monitored for events.
 	store Storer
@@ -897,8 +928,7 @@ type DefaultBroadcaster struct {
 func NewBroadcaster(store Storer) Broadcaster {
 	b := &DefaultBroadcaster{
 		store:                           store,
-		watchers:                        make(map[int64]*WatcherInfo),
-		patternPollers:                  make(map[string]*patternPoller),
+		patternPollers:                  partmap.NewMap[*patternPoller](patternPollerPartitions),
 		progressInterval:                progressNotificationInterval,
 		watcherEventBufSize:             watcherEventChannelBufferSize,
 		watcherPollDuration:             watcherPollInterval,
@@ -949,12 +979,9 @@ func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rang
 		watcherInfo.setReplaying(true)
 	}
 
-	// === Critical section: assign ID, insert into map, wire up poller ===
-	b.mu.Lock()
-	b.watchID++
-	id := b.watchID
+	// Assign ID (atomic) and wire up the watcher — no global lock.
+	id := b.watchID.Add(1)
 	watcherInfo.watchID = id
-	b.watchers[id] = watcherInfo
 
 	if needsReplay {
 		b.wg.Add(1)
@@ -962,7 +989,9 @@ func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rang
 		// No historical replay needed — add to pattern poller for live polling.
 		b.addToPatternPoller(watcherInfo)
 	}
-	b.mu.Unlock()
+	// Publish the watcher last, after it is fully wired, so lookups never see a
+	// half-constructed watcher.
+	b.watchers.Store(id, watcherInfo)
 
 	// Spawn replay goroutine outside the lock — wg.Add(1) already done.
 	if needsReplay {
@@ -987,9 +1016,22 @@ func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rang
 }
 
 func (b *DefaultBroadcaster) Get(watchID int64) *WatcherInfo {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.watchers[watchID]
+	v, ok := b.watchers.Load(watchID)
+	if !ok {
+		return nil
+	}
+	return v.(*WatcherInfo)
+}
+
+// watcherCount returns the number of registered watchers. O(n); for tests and
+// diagnostics, not the hot path.
+func (b *DefaultBroadcaster) watcherCount() int {
+	n := 0
+	b.watchers.Range(func(_, _ any) bool {
+		n++
+		return true
+	})
+	return n
 }
 
 // WatcherHealthStats returns a point-in-time health snapshot for all registered watchers.
@@ -999,9 +1041,9 @@ func (b *DefaultBroadcaster) WatcherHealthStats() []WatcherHealthSnap {
 	nowNano := now.UnixNano()
 	safeRev := b.store.SafeRevision()
 
-	b.mu.RLock()
-	snaps := make([]WatcherHealthSnap, 0, len(b.watchers))
-	for _, w := range b.watchers {
+	var snaps []WatcherHealthSnap
+	b.watchers.Range(func(_, v any) bool {
+		w := v.(*WatcherInfo)
 		lastDrain := atomic.LoadInt64(&w.lastDrainNano)
 		var lastDrainAgo time.Duration
 		if lastDrain > 0 {
@@ -1061,8 +1103,8 @@ func (b *DefaultBroadcaster) WatcherHealthStats() []WatcherHealthSnap {
 			Replaying:             w.isReplaying(),
 			ChannelFullFor:        channelFullFor,
 		})
-	}
-	b.mu.RUnlock()
+		return true
+	})
 
 	return snaps
 }
@@ -1073,18 +1115,16 @@ func (b *DefaultBroadcaster) WatcherHealthStats() []WatcherHealthSnap {
 // which would cause PrevKv=nil errors when watch index entries and their
 // referenced events are deleted before the watcher processes them.
 func (b *DefaultBroadcaster) MinActiveRevision() int64 {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-
 	var minRev int64
 	first := true
-	for _, w := range b.watchers {
-		rev := w.LastDeliveredRevision()
+	b.watchers.Range(func(_, v any) bool {
+		rev := v.(*WatcherInfo).LastDeliveredRevision()
 		if first || rev < minRev {
 			minRev = rev
 			first = false
 		}
-	}
+		return true
+	})
 	if first {
 		return 0 // no watchers
 	}
@@ -1102,13 +1142,11 @@ func (b *DefaultBroadcaster) MinActiveRevision() int64 {
 // Parameters:
 //   - rev: All watchers with startRev <= rev will receive cancellation
 func (b *DefaultBroadcaster) Cancel(rev int64) {
-	// Use full Lock instead of RLock to prevent race with Unregister().
-	// Go maps are NOT safe for concurrent iteration + modification,
-	// even with RLock/Lock separation. Cancel is rare (only during compaction),
-	// so the stricter locking is acceptable.
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for id, watcher := range b.watchers {
+	// sync.Map.Range is safe for concurrent iteration + modification, so no lock
+	// is needed (previously a full Lock guarded map iteration vs Unregister).
+	b.watchers.Range(func(key, v any) bool {
+		id := key.(int64)
+		watcher := v.(*WatcherInfo)
 		if logger.IsDebug() {
 			logger.Debug("DefaultBroadcaster canceling watcher", "watchID", id, "startRev", watcher.StartRevision(), "cancelRev", rev)
 		}
@@ -1118,62 +1156,73 @@ func (b *DefaultBroadcaster) Cancel(rev int64) {
 			default:
 			}
 		}
-	}
+		return true
+	})
 }
 
 func (b *DefaultBroadcaster) Unregister(id int64) {
-	// Use anonymous function with defer to ensure lock is released even on panic.
-	// The lock is released before calling wi.Cancel() to avoid holding it
-	// during potentially blocking operations.
-	var wi *WatcherInfo
-	var ok bool
-	func() {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		wi, ok = b.watchers[id]
-		if ok {
-			delete(b.watchers, id)
-			b.removeFromPatternPoller(wi)
-		}
-	}()
-
+	// LoadAndDelete atomically removes the watcher; removeFromPatternPoller uses
+	// the poller's own lock. wi.Cancel() is called outside to avoid holding any
+	// lock during a potentially blocking operation.
+	v, ok := b.watchers.LoadAndDelete(id)
 	if ok {
+		wi := v.(*WatcherInfo)
+		b.removeFromPatternPoller(wi)
 		wi.Cancel()
 	}
 }
 
-// addToPatternPoller adds a watcher to an existing patternPoller or creates a
-// new one. Must be called with b.mu held for writing.
+// addToPatternPoller adds a watcher to the poller for its pattern, creating (or
+// replacing a closed) poller as needed. Lock-free on the common path: an
+// existing open poller is fetched with a shard RLock; only creation/replacement
+// takes a shard write lock. No global lock is held, so the write-path
+// NotifyKeys never serializes behind registration.
 func (b *DefaultBroadcaster) addToPatternPoller(w *WatcherInfo) {
+	for {
+		poller := b.getOrCreatePoller(w)
+		if poller.addWatcherIfOpen(w) {
+			return
+		}
+		// The poller was closed (emptied) between fetch and add; loop to create
+		// a fresh one. getOrCreatePoller replaces closed pollers.
+	}
+}
+
+// getOrCreatePoller returns an open poller for the watcher's pattern, creating
+// one (or replacing a closed one) if necessary.
+func (b *DefaultBroadcaster) getOrCreatePoller(w *WatcherInfo) *patternPoller {
 	key := w.patternKey
-	poller, ok := b.patternPollers[key]
-	if !ok {
+	if poller, ok := b.patternPollers.Get(key); ok && poller != nil && !poller.isClosed() {
+		return poller
+	}
+	// Create or replace under the shard write lock (rare: once per pattern).
+	_ = b.patternPollers.Mutate(key, func(cur *patternPoller) (*patternPoller, error) {
+		if cur != nil && !cur.isClosed() {
+			return cur, nil // another goroutine created it first
+		}
 		backendPatternType, backendPatternKey := b.getWatchPatternInfo(w)
-		poller = &patternPoller{
+		np := &patternPoller{
 			patternKey:         key,
 			backendPatternType: backendPatternType,
 			backendPatternKey:  backendPatternKey,
 			notifyCh:           make(chan struct{}, 1),
 		}
-		b.patternPollers[key] = poller
 		b.wg.Add(1)
-		go b.pollLoop(b.ctx, poller)
-	}
-	poller.addWatcher(w)
+		go b.pollLoop(b.ctx, np)
+		return np, nil
+	})
+	poller, _ := b.patternPollers.Get(key)
+	return poller
 }
 
-// removeFromPatternPoller removes a watcher from its patternPoller. If the
-// poller becomes empty, it is deleted from the map (the pollLoop goroutine will
-// exit on its next iteration when it sees an empty watcher list).
-// Must be called with b.mu held for writing.
+// removeFromPatternPoller removes a watcher from its patternPoller. If the poller
+// becomes empty it is marked closed (its pollLoop exits on the next iteration);
+// the map entry is left in place and lazily replaced on the next registration
+// for the same pattern (patterns are bounded, so lingering closed entries are
+// negligible). No global lock.
 func (b *DefaultBroadcaster) removeFromPatternPoller(w *WatcherInfo) {
-	key := w.patternKey
-	poller, ok := b.patternPollers[key]
-	if !ok {
-		return
-	}
-	if empty := poller.removeWatcher(w); empty {
-		delete(b.patternPollers, key)
+	if poller, ok := b.patternPollers.Get(w.patternKey); ok && poller != nil {
+		poller.removeWatcher(w)
 	}
 }
 
@@ -1625,9 +1674,8 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 				}
 			}
 
-			b.mu.Lock()
+			// Add to pattern poller for live polling now that replay is done.
 			b.addToPatternPoller(w)
-			b.mu.Unlock()
 		}
 	}()
 
@@ -2101,12 +2149,14 @@ func (b *DefaultBroadcaster) Close() {
 	// Send watch cancellation to all watchers
 	b.Cancel(math.MaxInt64)
 
-	b.mu.Lock()
-	for k := range b.watchers {
-		delete(b.watchers, k)
-	}
-	b.patternPollers = make(map[string]*patternPoller)
-	b.mu.Unlock()
+	// Drop watcher references for GC. patternPollers is not cleared here: its
+	// pollLoop goroutines exit on ctx cancellation below, and the map is
+	// released with the broadcaster (reassigning it would race with concurrent
+	// readers such as NotifyKeys).
+	b.watchers.Range(func(k, _ any) bool {
+		b.watchers.Delete(k)
+		return true
+	})
 
 	// Cancel broadcaster context (will stop all goroutines)
 	b.cancelFn()
@@ -2147,14 +2197,15 @@ func (b *DefaultBroadcaster) watermarkSubscriber(ctx context.Context, ws Waterma
 // Notify fans out a notification to all pattern pollers so they poll
 // immediately without waiting for the next ticker tick.
 func (b *DefaultBroadcaster) Notify() {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	for _, p := range b.patternPollers {
-		select {
-		case p.notifyCh <- struct{}{}:
-		default:
+	_ = b.patternPollers.Each(func(_ string, p *patternPoller) error {
+		if p != nil {
+			select {
+			case p.notifyCh <- struct{}{}:
+			default:
+			}
 		}
-	}
+		return nil
+	})
 }
 
 // NotifyKeys wakes only the pattern pollers whose patternKey is present in the
@@ -2174,10 +2225,8 @@ func (b *DefaultBroadcaster) NotifyKeys(matchedPatternKeys map[string]struct{}) 
 	// can detect that this advance was already handled by targeted notification.
 	b.lastNotifiedRev.Store(b.store.SafeRevision())
 
-	b.mu.RLock()
-	defer b.mu.RUnlock()
 	for key := range matchedPatternKeys {
-		if p, ok := b.patternPollers[key]; ok {
+		if p, ok := b.patternPollers.Get(key); ok && p != nil {
 			select {
 			case p.notifyCh <- struct{}{}:
 			default:
@@ -2272,12 +2321,11 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 
 		// Make a copy of watchers to iterate over to prevent deadlock
 		// when sending to channels while holding the lock
-		b.mu.RLock()
-		watchersCopy := make(map[int64]*WatcherInfo, len(b.watchers))
-		for id, watcher := range b.watchers {
-			watchersCopy[id] = watcher
-		}
-		b.mu.RUnlock()
+		watchersCopy := make(map[int64]*WatcherInfo)
+		b.watchers.Range(func(key, v any) bool {
+			watchersCopy[key.(int64)] = v.(*WatcherInfo)
+			return true
+		})
 
 		currentRevision := b.store.Revision()
 		for watchID, watcherInfo := range watchersCopy {
