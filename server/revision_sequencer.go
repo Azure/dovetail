@@ -994,7 +994,8 @@ func (s *RevisionSequencer) detectAndRecoverStuckWatermark() {
 		"visibleRevision", currentVisible,
 		"firstCompleted", firstCompleted,
 		"gapSize", gapSize,
-		"watermarkGap", gap)
+		"watermarkGap", gap,
+		"stuckFor", time.Since(s.lastAdvanceTime))
 
 	// Force-complete the hole [visibleRevision+1, firstCompleted-1] directly
 	// (bypassing markSlot's overflow guard, which could otherwise deadlock when
