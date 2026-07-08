@@ -675,23 +675,30 @@ func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (interface{}, e
 func (e *Executor) run() {
 	defer e.queue.executorWg.Done()
 
-	// Safety-net timer — prevents theoretical infinite accumulation if commands
-	// arrive at exactly the rate that the drain loop always finds one more.
-	// This is a backstop, not the primary flush mechanism.
+	// Safety-net timer — a backstop that flushes an accumulating batch if the
+	// drain phase somehow stalls. It is armed ONLY while a batch is accumulating
+	// and stopped whenever the executor goes idle. Arming it while idle would
+	// wake every executor every maxBatchWaitMs (e.g. 128 executors × 2ms ≈ 64k
+	// needless wakeups/s), and since every path flushes its batch before looping
+	// back to Phase 1, the idle batch is always empty and the timer has nothing
+	// to flush there anyway.
 	safetyInterval := time.Duration(e.queue.maxBatchWaitMs) * time.Millisecond
 	safetyTimer := time.NewTimer(safetyInterval)
+	stopTimer(safetyTimer) // start idle
 	defer safetyTimer.Stop()
 
 	for {
-		// Phase 1: Block waiting for the first command (or shutdown/safety timer).
-		// When idle, the executor consumes zero CPU here.
+		// Phase 1: Block waiting for the first command. The batch is always empty
+		// here, and the timer is stopped, so an idle executor blocks purely on
+		// inputCh/ctx and consumes zero CPU (no periodic wakeups).
 		select {
 		case <-e.ctx.Done():
 			e.flushAndShutdown()
 			return
 
 		case <-safetyTimer.C:
-			// Safety-net timer fired — flush any accumulated commands.
+			// A batch armed during a prior drain phase timed out (rare). Flush any
+			// pending batch, then leave the timer stopped so we don't churn.
 			e.batchMu.Lock()
 			hasBatch := len(e.batch.commands) > 0
 			e.batchMu.Unlock()
@@ -699,7 +706,7 @@ func (e *Executor) run() {
 				e.executeBatch()
 				e.queue.metrics.timerFlushes.Add(1)
 			}
-			safetyTimer.Reset(safetyInterval)
+			stopTimer(safetyTimer)
 			continue
 
 		case cmd, ok := <-e.inputCh:
@@ -723,11 +730,14 @@ func (e *Executor) run() {
 			batchLen := len(e.batch.commands)
 			e.batchMu.Unlock()
 
+			// A batch is now accumulating; arm the backstop timer for Phase 2.
+			resetTimer(safetyTimer, safetyInterval)
+
 			// Check if batch is already full after adding the first command.
 			if batchLen >= e.queue.maxBatchSize {
 				e.executeBatch()
 				e.queue.metrics.sizeFlushes.Add(1)
-				resetTimer(safetyTimer, safetyInterval)
+				stopTimer(safetyTimer)
 				continue
 			}
 		}
@@ -746,7 +756,7 @@ func (e *Executor) run() {
 			if batchLen >= e.queue.maxBatchSize {
 				e.executeBatch()
 				e.queue.metrics.sizeFlushes.Add(1)
-				resetTimer(safetyTimer, safetyInterval)
+				stopTimer(safetyTimer)
 				break draining
 			}
 
@@ -798,8 +808,9 @@ func (e *Executor) run() {
 			e.queue.metrics.drainFlushes.Add(1)
 		}
 
-		// Reset safety timer after each flush cycle.
-		resetTimer(safetyTimer, safetyInterval)
+		// Batch is flushed and empty; go idle with the timer stopped so we don't
+		// wake until the next command arrives.
+		stopTimer(safetyTimer)
 	}
 }
 
@@ -823,6 +834,17 @@ func resetTimer(t *time.Timer, d time.Duration) {
 		}
 	}
 	t.Reset(d)
+}
+
+// stopTimer stops a timer and drains its channel if it had already fired, so a
+// subsequent select does not observe a stale tick.
+func stopTimer(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
 }
 
 // canAddToBatchLocked checks if a command can be added (must be called with batchMu held)
