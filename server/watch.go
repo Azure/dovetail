@@ -711,8 +711,17 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 	if s.opts.WatchFlushInterval > 0 {
 		flushInterval = s.opts.WatchFlushInterval
 	}
-	flushTicker := time.NewTicker(flushInterval)
-	defer flushTicker.Stop()
+	// Per-watcher flush timer, used only as a backstop. The event path below
+	// flushes its batch immediately, so the batch is normally empty between
+	// events; arming a periodic ticker here would wake every idle watcher every
+	// flushInterval (e.g. 10k watchers × 250ms ≈ 40k needless wakeups/s of
+	// scheduler churn, which starves the KV write goroutines and inflates their
+	// commit latency). Start it stopped and arm it only if a batch is ever left
+	// pending after processing; an idle watcher then blocks purely on its event
+	// channel / ctx with zero periodic wakeups.
+	flushTimer := time.NewTimer(flushInterval)
+	stopTimer(flushTimer)
+	defer flushTimer.Stop()
 
 	watcherInfo := s.broadcaster.Get(watchID)
 	if watcherInfo == nil {
@@ -727,7 +736,10 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 				s.trySendEventBatch(ctx, sendCh, watchID, watchHeaderRevision(batch), batch, framedBatch)
 			}
 			return
-		case <-flushTicker.C:
+		case <-flushTimer.C:
+			// Backstop flush for any batch left pending (normally none, since the
+			// event path flushes immediately). Leave the timer stopped afterward
+			// so an idle watcher does not keep waking.
 			if logger.IsDebug() {
 				for _, event := range batch {
 					logger.DebugContext(ctx, "Sending event", "watchID", watchID, "key", string(event.Kv.Key), "modRev", event.Kv.ModRevision, "type", event.Type, "maxRev", maxRev)
@@ -895,6 +907,13 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 				}
 				batch = batch[:0]
 				framedBatch = framedBatch[:0]
+			}
+
+			// Defensive backstop: the block above flushes everything, so the batch
+			// is normally empty here. If any events remain, arm the timer so they
+			// still get flushed even if no further events arrive.
+			if len(batch) > 0 {
+				resetTimer(flushTimer, flushInterval)
 			}
 
 		case reason := <-watcherInfo.cancelCh:
