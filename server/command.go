@@ -153,35 +153,11 @@ func releaseCommandResults(w *commandResultsWrapper) {
 	commandResultsPool.Put(w)
 }
 
-// userKeysMapPool provides reusable maps for prefetch userKeys to reduce allocations.
-// Maps are cleared before returning to pool.
-var userKeysMapPool = sync.Pool{
-	New: func() interface{} {
-		return make(map[string][]byte, defaultWriteBatchSize)
-	},
-}
-
-// acquireUserKeysMap gets a userKeys map from the pool.
-func acquireUserKeysMap() map[string][]byte {
-	return userKeysMapPool.Get().(map[string][]byte)
-}
-
-// releaseUserKeysMap returns a userKeys map to the pool after clearing it.
-func releaseUserKeysMap(m map[string][]byte) {
-	if m == nil {
-		return
-	}
-	// Clear the map for reuse
-	for k := range m {
-		delete(m, k)
-	}
-	userKeysMapPool.Put(m)
-}
-
 // keysListWrapper provides reusable [][]byte slices for prefetch keysList to reduce allocations.
 // Using a wrapper struct ensures proper pooling (avoids pointer-to-local-slice issues).
 type keysListWrapper struct {
 	keys [][]byte
+	strs []string // parallel key strings (same order as keys), for not-found markers
 }
 
 // keysListPool provides reusable keysListWrapper structs.
@@ -189,6 +165,7 @@ var keysListPool = sync.Pool{
 	New: func() interface{} {
 		return &keysListWrapper{
 			keys: make([][]byte, 0, defaultWriteBatchSize),
+			strs: make([]string, 0, defaultWriteBatchSize),
 		}
 	},
 }
@@ -200,6 +177,11 @@ func acquireKeysList(capacity int) *keysListWrapper {
 		w.keys = make([][]byte, 0, capacity)
 	} else {
 		w.keys = w.keys[:0]
+	}
+	if cap(w.strs) < capacity {
+		w.strs = make([]string, 0, capacity)
+	} else {
+		w.strs = w.strs[:0]
 	}
 	return w
 }
@@ -213,15 +195,37 @@ func releaseKeysList(w *keysListWrapper) {
 	for i := range w.keys {
 		w.keys[i] = nil
 	}
+	for i := range w.strs {
+		w.strs[i] = ""
+	}
 	w.keys = w.keys[:0]
+	w.strs = w.strs[:0]
 	keysListPool.Put(w)
 }
 
 // returnPrefetchedDataMap returns all PrefetchedData in a map to the pool.
 func returnPrefetchedDataMap(m map[string]*PrefetchedData) {
+	if m == nil {
+		return
+	}
 	for _, pd := range m {
 		returnPrefetchedData(pd)
 	}
+	clear(m)
+	prefetchedMapPool.Put(m)
+}
+
+// prefetchedMapPool reuses the per-batch prefetched result map to reduce
+// allocation/GC on the write hot path.
+var prefetchedMapPool = sync.Pool{
+	New: func() interface{} {
+		return make(map[string]*PrefetchedData, defaultWriteBatchSize)
+	},
+}
+
+// acquirePrefetchedMap returns a cleared prefetched map from the pool.
+func acquirePrefetchedMap() map[string]*PrefetchedData {
+	return prefetchedMapPool.Get().(map[string]*PrefetchedData)
 }
 
 // putCommandPool provides reusable PutCommand structs to reduce allocations.
@@ -1174,6 +1178,12 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 	var results []CommandResult
 	var commitSucceeded bool
 
+	// Return the (final) transaction to the pool on exit. Intermediate retry
+	// transactions are released at the top of each retry iteration below. Placed
+	// after the prefetch-return defer above so txn is released first (it no
+	// longer references the prefetched map by then).
+	defer func() { releaseTransaction(txn); txn = nil }()
+
 	// Retry loop for handling retriable errors (e.g., serialization conflicts)
 	for retries := 0; retries < cq.maxRetries; retries++ {
 		// Mark previous retry's revisions as complete before allocating new ones.
@@ -1187,6 +1197,10 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 			}
 			// Release previous results wrapper before acquiring new one
 			releaseCommandResults(resultsWrapper)
+			// Release the previous iteration's transaction (already finalized;
+			// its Revision() was logged before the retry).
+			releaseTransaction(txn)
+			txn = nil
 		}
 
 		// Create transaction without a fixed revision.
@@ -1369,73 +1383,69 @@ type PrefetchedData struct {
 // prefetchBatchKeys performs a batch get of all keys in the batch and returns
 // pre-computed version data for each key to eliminate GetLatest() calls during execution.
 func (cq *CommandQueue) prefetchBatchKeys(ctx context.Context, store *Store, txn *Transaction, batch *BatchGroup) (map[string]*PrefetchedData, error) {
-	// Collect all unique user keys from the batch and check if any command needs PrevKv
-	// Use pooled map to reduce allocations
-	userKeys := acquireUserKeysMap()
-	defer releaseUserKeysMap(userKeys)
+	// Collect the batch's keys into a pooled parallel (bytes, string) list and
+	// check whether any command needs PrevKv/value. A command batch never
+	// contains duplicate keys across commands (the command queue flushes on key
+	// overlap) and each command's keyStrings are already de-duplicated, so the
+	// union is unique — no dedup map is needed.
+	keysListWrapper := acquireKeysList(len(batch.commands))
+	defer releaseKeysList(keysListWrapper)
 
 	needsPrevKv := false
 	needsValue := false
 	for _, qc := range batch.commands {
-		// Check if this command needs PrevKv (requires value data)
 		if qc.Command.NeedsPrevKv() {
 			needsPrevKv = true
 		}
-		// Check if this command needs current value for comparison (e.g., Compare_VALUE)
 		if qc.Command.NeedsValue() {
 			needsValue = true
 		}
 		cmdKeys := qc.Command.Keys()
-		// Use pre-converted keyStrings to avoid allocation per key when available
 		for i, key := range cmdKeys {
 			if len(key) == 0 {
 				continue // Skip empty keys
 			}
 			// Use cached keyStrings if available (normal Submit path),
-			// otherwise fall back to string conversion (direct test/internal use)
+			// otherwise fall back to string conversion (direct test/internal use).
 			var keyStr string
 			if i < len(qc.keyStrings) {
 				keyStr = qc.keyStrings[i]
 			} else {
 				keyStr = string(key)
 			}
-			userKeys[keyStr] = key
+			keysListWrapper.keys = append(keysListWrapper.keys, key)
+			keysListWrapper.strs = append(keysListWrapper.strs, keyStr)
 		}
 	}
 
-	if len(userKeys) == 0 {
-		return make(map[string]*PrefetchedData), nil
+	if len(keysListWrapper.keys) == 0 {
+		return acquirePrefetchedMap(), nil
 	}
 
-	// Convert userKeys map to slice for batch query (use pooled slice)
-	keysListWrapper := acquireKeysList(len(userKeys))
-	defer releaseKeysList(keysListWrapper)
-	for _, key := range userKeys {
-		keysListWrapper.keys = append(keysListWrapper.keys, key)
-	}
 	keysList := keysListWrapper.keys
+	keyStrs := keysListWrapper.strs
 
 	// Fast path: If no commands need PrevKv or current values, use metadata-only query (no value transfer)
 	if !needsPrevKv && !needsValue {
-		return cq.prefetchMetadataOnly(ctx, txn.backendTxn, userKeys, keysList)
+		return cq.prefetchMetadataOnly(ctx, txn.backendTxn, keyStrs, keysList)
 	}
 
 	// Slow path: at least one command needs PrevKv/value. Read the full prior
 	// version (value + metadata) directly from kv_latest — no event cache, no
 	// second hop to kv_events.
-	return cq.prefetchWithValues(ctx, txn.backendTxn, userKeys, keysList)
+	return cq.prefetchWithValues(ctx, txn.backendTxn, keyStrs, keysList)
 }
 
 // prefetchWithValues fetches each key's current (prior) version — including the
 // value — directly from kv_latest and builds PrefetchedData. This is the PrevKv
 // path; it does not touch the event cache or kv_events.
-func (cq *CommandQueue) prefetchWithValues(ctx context.Context, txn backend.Txn, userKeys map[string][]byte, keysList [][]byte) (map[string]*PrefetchedData, error) {
+func (cq *CommandQueue) prefetchWithValues(ctx context.Context, txn backend.Txn, keyStrs []string, keysList [][]byte) (map[string]*PrefetchedData, error) {
 	events, err := txn.BatchGetLatestEvents(ctx, keysList)
 	if err != nil {
 		return nil, err
 	}
 
-	prefetched := make(map[string]*PrefetchedData, len(userKeys))
+	prefetched := acquirePrefetchedMap()
 	for keyStr, event := range events {
 		// BatchGetLatestEvents already filters tombstones.
 		pd := prefetchedDataPool.Get().(*PrefetchedData)
@@ -1450,7 +1460,7 @@ func (cq *CommandQueue) prefetchWithValues(ctx context.Context, txn backend.Txn,
 
 	// Add "not found" markers for keys that weren't found (new keys), so
 	// putWithLock never needs a fallback GetLatest().
-	for keyStr := range userKeys {
+	for _, keyStr := range keyStrs {
 		if _, found := prefetched[keyStr]; !found {
 			pd := prefetchedDataPool.Get().(*PrefetchedData)
 			pd.Version = 0
@@ -1468,7 +1478,7 @@ func (cq *CommandQueue) prefetchWithValues(ctx context.Context, txn backend.Txn,
 
 // prefetchMetadataOnly uses a single join query to fetch only metadata (no values).
 // This is the fast path when no commands in the batch need PrevKv.
-func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Txn, userKeys map[string][]byte, keysList [][]byte) (map[string]*PrefetchedData, error) {
+func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Txn, keyStrs []string, keysList [][]byte) (map[string]*PrefetchedData, error) {
 	// Use BatchGetLatestMetadata for a single query returning only metadata
 	metadata, err := txn.BatchGetLatestMetadata(ctx, keysList)
 	if err != nil {
@@ -1476,7 +1486,7 @@ func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Tx
 	}
 
 	// Convert metadata to PrefetchedData (using pool to reduce allocations)
-	prefetched := make(map[string]*PrefetchedData, len(metadata))
+	prefetched := acquirePrefetchedMap()
 	for keyStr, meta := range metadata {
 		// Skip tombstones (deleted keys)
 		if meta.EventType == backend.EventTypeDelete {
@@ -1494,7 +1504,7 @@ func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Tx
 
 	// Add "not found" markers for keys that weren't found (new keys)
 	// This eliminates fallback GetLatest() calls in putWithLock
-	for keyStr := range userKeys {
+	for _, keyStr := range keyStrs {
 		if _, found := prefetched[keyStr]; !found {
 			// Mark as "not found" - Version=0, CreateRevision=0 means new key
 			pd := prefetchedDataPool.Get().(*PrefetchedData)
