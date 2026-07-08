@@ -36,10 +36,12 @@ type WatchPattern struct {
 	RangeStart []byte
 	RangeEnd   []byte
 
-	// Reference count - number of watchers using this pattern
-	// refCount > 0 means local watchers exist
-	// refCount = 0 means this is a cluster pattern discovered from other instances
-	refCount int
+	// Reference count - number of watchers using this pattern.
+	// refCount > 0 means local watchers exist; 0 means a cluster pattern
+	// discovered from other instances. Atomic so the register fast path can
+	// bump it under wr.mu.RLock (concurrent with Match) without taking the write
+	// lock; create/delete-at-zero still happen under wr.mu.Lock.
+	refCount atomic.Int64
 
 	// indexKey is a pre-computed WatchIndexKey for this pattern.
 	// Avoids per-Match allocations for SeqKey and PatternKey string concat.
@@ -306,111 +308,132 @@ func (wr *WatchRegistry) Reset() {
 // Returns the new watch registry version if a new pattern was created (> 0),
 // or 0 if this was a refcount increment on an existing pattern.
 func (wr *WatchRegistry) RegisterExact(key []byte) int64 {
-	wr.mu.Lock()
-
 	keyStr := string(key)
-	if pattern, exists := wr.exactWatches[keyStr]; exists {
-		// Pattern already exists, just increment ref count
-		pattern.refCount++
-		logger.Debug("WatchRegistry: Incremented refCount for exact watch", "key", keyStr, "refCount", pattern.refCount)
-		wr.mu.Unlock()
-		return 0 // Refcount increment, peers already know this pattern
-	} else {
-		// Create new pattern with ref count of 1
-		keyCopy := append([]byte{}, key...)
-		pattern := &WatchPattern{
-			Type:     WatchPatternExact,
-			Key:      keyCopy,
-			refCount: 1,
-		}
-		pattern.indexKey = WatchIndexKey{
-			SeqKey:     wr.buildSequenceKey(WatchPatternExact, keyCopy, nil, nil),
-			PatternKey: string(keyCopy),
-		}
-		wr.exactWatches[keyStr] = pattern
-		wr.mu.Unlock()
 
-		// Register in the backend synchronously for cluster visibility.
-		// Synchronous registration ensures the pattern is in the DB (and pg_notify sent)
-		// before the watch response is sent to the client, preventing a race where
-		// a Put arrives at the leader before the pattern is discovered.
-		// bumpVersion=true because this is a new pattern that peers need to discover.
-		version, _ := wr.registerPatternInBackend(key, nil, true)
-		return version
+	// Fast path: pattern already exists — bump refcount under RLock (concurrent
+	// with Match and other registrations; excludes only the create/delete Lock).
+	wr.mu.RLock()
+	if pattern, exists := wr.exactWatches[keyStr]; exists {
+		pattern.refCount.Add(1)
+		wr.mu.RUnlock()
+		return 0
 	}
+	wr.mu.RUnlock()
+
+	// Slow path: create the pattern under the write lock (rare: once per key).
+	wr.mu.Lock()
+	if pattern, exists := wr.exactWatches[keyStr]; exists {
+		pattern.refCount.Add(1) // created concurrently
+		wr.mu.Unlock()
+		return 0
+	}
+	keyCopy := append([]byte{}, key...)
+	pattern := &WatchPattern{
+		Type: WatchPatternExact,
+		Key:  keyCopy,
+	}
+	pattern.refCount.Store(1)
+	pattern.indexKey = WatchIndexKey{
+		SeqKey:     wr.buildSequenceKey(WatchPatternExact, keyCopy, nil, nil),
+		PatternKey: string(keyCopy),
+	}
+	wr.exactWatches[keyStr] = pattern
+	wr.mu.Unlock()
+
+	// Register in the backend synchronously for cluster visibility.
+	// Synchronous registration ensures the pattern is in the DB (and pg_notify sent)
+	// before the watch response is sent to the client, preventing a race where
+	// a Put arrives at the leader before the pattern is discovered.
+	// bumpVersion=true because this is a new pattern that peers need to discover.
+	version, _ := wr.registerPatternInBackend(key, nil, true)
+	return version
 }
 
 // RegisterPrefix registers a prefix watch locally and in the cluster.
 // Returns the new watch registry version if a new pattern was created (> 0),
 // or 0 if this was a refcount increment on an existing pattern.
 func (wr *WatchRegistry) RegisterPrefix(prefix []byte) int64 {
-	wr.mu.Lock()
-
 	prefixStr := string(prefix)
-	if pattern, exists := wr.prefixWatches[prefixStr]; exists {
-		// Pattern already exists, just increment ref count
-		pattern.refCount++
-		wr.mu.Unlock()
-		return 0 // Refcount increment, peers already know this pattern
-	} else {
-		// Create new pattern with ref count of 1
-		prefixCopy := append([]byte{}, prefix...)
-		pattern := &WatchPattern{
-			Type:     WatchPatternPrefix,
-			Prefix:   prefixCopy,
-			refCount: 1,
-		}
-		pattern.indexKey = WatchIndexKey{
-			SeqKey:     wr.buildSequenceKey(WatchPatternPrefix, nil, prefixCopy, nil),
-			PatternKey: "prefix:" + string(prefixCopy),
-		}
-		wr.prefixWatches[prefixStr] = pattern
-		wr.prefixTrie.Insert(pattern.Prefix, pattern)
-		wr.mu.Unlock()
 
-		// Register in the backend synchronously for cluster visibility.
-		// bumpVersion=true because this is a new pattern that peers need to discover.
-		rangeEnd := incrementLastByte(append([]byte{}, prefix...))
-		version, _ := wr.registerPatternInBackend(prefix, rangeEnd, true)
-		return version
+	// Fast path: existing pattern — bump refcount under RLock.
+	wr.mu.RLock()
+	if pattern, exists := wr.prefixWatches[prefixStr]; exists {
+		pattern.refCount.Add(1)
+		wr.mu.RUnlock()
+		return 0
 	}
+	wr.mu.RUnlock()
+
+	// Slow path: create under the write lock (rare: once per prefix).
+	wr.mu.Lock()
+	if pattern, exists := wr.prefixWatches[prefixStr]; exists {
+		pattern.refCount.Add(1)
+		wr.mu.Unlock()
+		return 0
+	}
+	prefixCopy := append([]byte{}, prefix...)
+	pattern := &WatchPattern{
+		Type:   WatchPatternPrefix,
+		Prefix: prefixCopy,
+	}
+	pattern.refCount.Store(1)
+	pattern.indexKey = WatchIndexKey{
+		SeqKey:     wr.buildSequenceKey(WatchPatternPrefix, nil, prefixCopy, nil),
+		PatternKey: "prefix:" + string(prefixCopy),
+	}
+	wr.prefixWatches[prefixStr] = pattern
+	wr.prefixTrie.Insert(pattern.Prefix, pattern)
+	wr.mu.Unlock()
+
+	// Register in the backend synchronously for cluster visibility.
+	// bumpVersion=true because this is a new pattern that peers need to discover.
+	rangeEnd := incrementLastByte(append([]byte{}, prefix...))
+	version, _ := wr.registerPatternInBackend(prefix, rangeEnd, true)
+	return version
 }
 
 // RegisterRange registers a range watch locally and in the cluster.
 // Returns the new watch registry version if a new pattern was created (> 0),
 // or 0 if this was a refcount increment on an existing pattern.
 func (wr *WatchRegistry) RegisterRange(start, end []byte) int64 {
-	wr.mu.Lock()
-
 	// Create a stable key for the range
 	rangeKey := string(start) + "\x00" + string(end)
-	if pattern, exists := wr.rangeWatches[rangeKey]; exists {
-		// Pattern already exists, just increment ref count
-		pattern.refCount++
-		wr.mu.Unlock()
-		return 0 // Refcount increment, peers already know this pattern
-	} else {
-		// Create new pattern with ref count of 1
-		startCopy := append([]byte{}, start...)
-		endCopy := append([]byte{}, end...)
-		pattern := &WatchPattern{
-			Type:       WatchPatternRange,
-			RangeStart: startCopy,
-			RangeEnd:   endCopy,
-			refCount:   1,
-		}
-		pattern.indexKey = WatchIndexKey{
-			SeqKey:     wr.buildSequenceKey(WatchPatternRange, nil, nil, pattern),
-			PatternKey: "range:" + string(encodeRangePattern(startCopy, endCopy)),
-		}
-		wr.rangeWatches[rangeKey] = pattern
-		wr.mu.Unlock()
 
-		// Register in the backend synchronously for cluster visibility.
-		// bumpVersion=true because this is a new pattern that peers need to discover.
-		version, _ := wr.registerPatternInBackend(start, end, true)
-		return version
+	// Fast path: existing pattern — bump refcount under RLock.
+	wr.mu.RLock()
+	if pattern, exists := wr.rangeWatches[rangeKey]; exists {
+		pattern.refCount.Add(1)
+		wr.mu.RUnlock()
+		return 0
 	}
+	wr.mu.RUnlock()
+
+	// Slow path: create under the write lock (rare: once per range).
+	wr.mu.Lock()
+	if pattern, exists := wr.rangeWatches[rangeKey]; exists {
+		pattern.refCount.Add(1)
+		wr.mu.Unlock()
+		return 0
+	}
+	startCopy := append([]byte{}, start...)
+	endCopy := append([]byte{}, end...)
+	pattern := &WatchPattern{
+		Type:       WatchPatternRange,
+		RangeStart: startCopy,
+		RangeEnd:   endCopy,
+	}
+	pattern.refCount.Store(1)
+	pattern.indexKey = WatchIndexKey{
+		SeqKey:     wr.buildSequenceKey(WatchPatternRange, nil, nil, pattern),
+		PatternKey: "range:" + string(encodeRangePattern(startCopy, endCopy)),
+	}
+	wr.rangeWatches[rangeKey] = pattern
+	wr.mu.Unlock()
+
+	// Register in the backend synchronously for cluster visibility.
+	// bumpVersion=true because this is a new pattern that peers need to discover.
+	version, _ := wr.registerPatternInBackend(start, end, true)
+	return version
 }
 
 // UnregisterExact removes an exact key watch locally and from cluster if ref count reaches 0
@@ -420,8 +443,7 @@ func (wr *WatchRegistry) UnregisterExact(key []byte) {
 
 	keyStr := string(key)
 	if pattern, exists := wr.exactWatches[keyStr]; exists {
-		pattern.refCount--
-		if pattern.refCount <= 0 {
+		if pattern.refCount.Add(-1) <= 0 {
 			delete(wr.exactWatches, keyStr)
 
 			// Clean up pattern lock to prevent memory leak
@@ -451,8 +473,7 @@ func (wr *WatchRegistry) UnregisterPrefix(prefix []byte) {
 
 	prefixStr := string(prefix)
 	if pattern, exists := wr.prefixWatches[prefixStr]; exists {
-		pattern.refCount--
-		if pattern.refCount <= 0 {
+		if pattern.refCount.Add(-1) <= 0 {
 			delete(wr.prefixWatches, prefixStr)
 			wr.prefixTrie.Remove([]byte(prefixStr))
 
@@ -484,8 +505,7 @@ func (wr *WatchRegistry) UnregisterRange(start, end []byte) {
 
 	rangeKey := string(start) + "\x00" + string(end)
 	if pattern, exists := wr.rangeWatches[rangeKey]; exists {
-		pattern.refCount--
-		if pattern.refCount <= 0 {
+		if pattern.refCount.Add(-1) <= 0 {
 			delete(wr.rangeWatches, rangeKey)
 
 			// Clean up pattern lock to prevent memory leak
@@ -650,7 +670,7 @@ func (wr *WatchRegistry) PatternStats() []WatchPatternInfo {
 		out = append(out, WatchPatternInfo{
 			Type:  WatchPatternExact,
 			Key:   sanitizeWatchKey(string(p.Key)),
-			Count: p.refCount,
+			Count: int(p.refCount.Load()),
 		})
 	}
 
@@ -658,7 +678,7 @@ func (wr *WatchRegistry) PatternStats() []WatchPatternInfo {
 		out = append(out, WatchPatternInfo{
 			Type:  WatchPatternPrefix,
 			Key:   sanitizeWatchKey(string(p.Prefix)),
-			Count: p.refCount,
+			Count: int(p.refCount.Load()),
 		})
 	}
 
@@ -667,7 +687,7 @@ func (wr *WatchRegistry) PatternStats() []WatchPatternInfo {
 		out = append(out, WatchPatternInfo{
 			Type:  WatchPatternRange,
 			Key:   key,
-			Count: p.refCount,
+			Count: int(p.refCount.Load()),
 		})
 	}
 
@@ -880,7 +900,7 @@ func (wr *WatchRegistry) refreshLocalPatterns() {
 	}, 0)
 
 	for keyStr, pattern := range wr.exactWatches {
-		if pattern.refCount > 0 {
+		if pattern.refCount.Load() > 0 {
 			patterns = append(patterns, struct{ key, rangeEnd []byte }{
 				key: []byte(keyStr),
 			})
@@ -888,7 +908,7 @@ func (wr *WatchRegistry) refreshLocalPatterns() {
 	}
 
 	for prefixStr, pattern := range wr.prefixWatches {
-		if pattern.refCount > 0 {
+		if pattern.refCount.Load() > 0 {
 			prefix := []byte(prefixStr)
 			patterns = append(patterns, struct{ key, rangeEnd []byte }{
 				key:      prefix,
@@ -898,7 +918,7 @@ func (wr *WatchRegistry) refreshLocalPatterns() {
 	}
 
 	for rangeKey, pattern := range wr.rangeWatches {
-		if pattern.refCount > 0 {
+		if pattern.refCount.Load() > 0 {
 			parts := wr.parseRangeKey(rangeKey)
 			patterns = append(patterns, struct{ key, rangeEnd []byte }{
 				key:      parts.start,
@@ -1173,9 +1193,8 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 			_, exists = wr.exactWatches[patternKey]
 			if !exists {
 				p := &WatchPattern{
-					Type:     WatchPatternExact,
-					Key:      pattern.Key,
-					refCount: 0, // Cluster pattern, not local
+					Type: WatchPatternExact,
+					Key:  pattern.Key,
 				}
 				p.indexKey = WatchIndexKey{
 					SeqKey:     wr.buildSequenceKey(WatchPatternExact, pattern.Key, nil, nil),
@@ -1189,9 +1208,8 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 			_, exists = wr.prefixWatches[patternKey]
 			if !exists {
 				p := &WatchPattern{
-					Type:     WatchPatternPrefix,
-					Prefix:   pattern.Prefix,
-					refCount: 0, // Cluster pattern, not local
+					Type:   WatchPatternPrefix,
+					Prefix: pattern.Prefix,
 				}
 				p.indexKey = WatchIndexKey{
 					SeqKey:     wr.buildSequenceKey(WatchPatternPrefix, nil, pattern.Prefix, nil),
@@ -1209,7 +1227,6 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 					Type:       WatchPatternRange,
 					RangeStart: pattern.RangeStart,
 					RangeEnd:   pattern.RangeEnd,
-					refCount:   0, // Cluster pattern, not local
 				}
 				p.indexKey = WatchIndexKey{
 					SeqKey:     wr.buildSequenceKey(WatchPatternRange, nil, nil, p),
@@ -1223,21 +1240,21 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 
 	// Remove cluster patterns (refCount=0) that are no longer in the backend
 	for keyStr, pattern := range wr.exactWatches {
-		if pattern.refCount == 0 && !foundPatterns[keyStr] {
+		if pattern.refCount.Load() == 0 && !foundPatterns[keyStr] {
 			delete(wr.exactWatches, keyStr)
 			logger.Info("WatchRegistry: Removed disappeared exact pattern", "key", keyStr)
 		}
 	}
 
 	for prefixStr, pattern := range wr.prefixWatches {
-		if pattern.refCount == 0 && !foundPatterns[prefixStr] {
+		if pattern.refCount.Load() == 0 && !foundPatterns[prefixStr] {
 			delete(wr.prefixWatches, prefixStr)
 			logger.Info("WatchRegistry: Removed disappeared prefix pattern", "prefix", prefixStr)
 		}
 	}
 
 	for rangeKey, pattern := range wr.rangeWatches {
-		if pattern.refCount == 0 && !foundPatterns[rangeKey] {
+		if pattern.refCount.Load() == 0 && !foundPatterns[rangeKey] {
 			delete(wr.rangeWatches, rangeKey)
 			logger.Info("WatchRegistry: Removed disappeared range pattern", "range", rangeKey)
 		}
