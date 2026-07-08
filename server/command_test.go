@@ -734,6 +734,57 @@ done:
 		"expected at least 1 size-triggered flush with ceiling=5 and 10 commands")
 }
 
+// TestBatchExecOrder_SortsByKey verifies that commands within a batch are
+// ordered by their minimum key for consistent lock acquisition, while the
+// returned indices still point back to the original arrival positions (so
+// revision assignment and result placement remain arrival-ordered).
+func TestBatchExecOrder_SortsByKey(t *testing.T) {
+	t.Parallel()
+
+	// Arrival order deliberately unsorted.
+	cmds := []*QueuedCommand{
+		newMockQueuedCommand("m"),
+		newMockQueuedCommand("a"),
+		newMockQueuedCommand("z"),
+		newMockQueuedCommand("c"),
+	}
+
+	order := batchExecOrder(cmds)
+
+	// Execution must visit keys in ascending order.
+	gotKeys := make([]string, len(order))
+	for i, idx := range order {
+		gotKeys[i] = minKeyOf(cmds[idx])
+	}
+	assert.Equal(t, []string{"a", "c", "m", "z"}, gotKeys,
+		"commands should execute in ascending key order")
+
+	// Indices must be a permutation of the original arrival positions.
+	assert.ElementsMatch(t, []int{0, 1, 2, 3}, order,
+		"order must reference original arrival indices")
+}
+
+// TestBatchExecOrder_SingleCommand verifies the common-case fast path returns a
+// trivial order without reordering.
+func TestBatchExecOrder_SingleCommand(t *testing.T) {
+	t.Parallel()
+
+	order := batchExecOrder([]*QueuedCommand{newMockQueuedCommand("only")})
+	assert.Equal(t, []int{0}, order)
+
+	assert.Empty(t, batchExecOrder(nil))
+}
+
+// TestMinKeyOf verifies the minimum-key selection used to order multi-key
+// commands for consistent lock acquisition.
+func TestMinKeyOf(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "a", minKeyOf(newMockQueuedCommand("m", "a", "z")))
+	assert.Equal(t, "solo", minKeyOf(newMockQueuedCommand("solo")))
+	assert.Equal(t, "", minKeyOf(newMockQueuedCommand()))
+}
+
 // TestDrainFlush_GoSchedThreshold verifies the goSchedThreshold constant and that
 // the yield decision is based on batch size.
 func TestDrainFlush_GoSchedThreshold(t *testing.T) {
