@@ -1453,56 +1453,55 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 		matchedPatterns = cq.server.store.MatchWatchPatternKeys(writtenKeys)
 	}
 
-	// Advance watermark BEFORE broadcasting results to clients.
-	// This ensures that a client doing an immediate follow-up Range sees
-	// Header.Revision >= CreateRevision (SafeRevision has advanced).
-	// markRevisionsComplete triggers notifySubscribers → watermarkSubscriber,
-	// but watermarkSubscriber will skip the broadcast Notify() for this
-	// advance because NotifyKeys (below) stores the safe revision first.
-	// Mark this batch's revisions complete immediately after commit, BEFORE any
-	// throttling wait, so the contiguous watermark can advance as soon as
-	// contiguity allows. An allocated-but-unmarked revision is a hole that stalls
-	// the watermark for every writer behind it, so the window between commit and
-	// mark is kept minimal. The commit-skew wait below only throttles this
-	// batch's own ack (how far ahead of the visible watermark it may publish).
+	// Mark this batch's revisions complete immediately after commit (still under
+	// the in-flight semaphore, which the caller holds until this function
+	// returns), so the contiguous watermark can advance as soon as contiguity
+	// allows. An allocated-but-unmarked revision is a hole that stalls the
+	// watermark for every writer behind it, so the commit→mark window is minimal.
 	maxAllocated := allocEnd
 	releaseAllocatedRange(revisionClient, allocStart, allocEnd)
 	revisionsCompleted = true
-	waitForCommitSkewWindow(ctx, store, cq.commitSkew, maxAllocated)
-
-	// Wait for the watermark to reach this batch's max revision. When
-	// concurrent batches run in parallel, batch B (rev 100) can commit
-	// before batch A (rev 99), leaving SafeRevision at 98. The read path
-	// caps results at SafeRevision, so without this wait the client's
-	// immediate follow-up Get could miss its own write.
-	if err := store.WaitForRevision(ctx, maxAllocated); err != nil {
-		// Context cancelled (shutdown or batch timeout) — still send
-		// results since the DB commit already succeeded.
-		logger.WarnContext(ctx, "WaitForRevision interrupted after commit",
-			"maxRevision", maxAllocated,
-			"safeRevision", store.SafeRevision(),
-			"error", err)
-	}
-
-	// Send results to each command
-	broadcastResults(batch, results)
-
-	// Return results slice to pool now that we're done with it
-	releaseCommandResults(resultsWrapper)
-
-	// Determine max revision for logging
-	maxRevision := allocEnd
 
 	if logger.IsDebug() {
 		logger.Debug("Batch committed",
 			"batchSize", len(batch.commands),
-			"maxRevision", maxRevision,
+			"maxRevision", allocEnd,
 			"allocatedCount", int(allocEnd-allocStart+1))
 	}
 
-	// Return post-commit work to be executed after the in-flight semaphore is released.
-	// NotifyKeys wakes watchers (~1.5s with 10K watchers); it doesn't need the in-flight slot.
+	// Return post-commit work to run AFTER the caller releases the in-flight
+	// semaphore. Waiting for the watermark (WaitForRevision) must NOT hold an
+	// in-flight slot: if it did, a lagging watermark would fill every executor's
+	// slots with waiters and stall all new writes behind the slowest one — the
+	// dominant tail amplifier. Correctness is unchanged: the client is still not
+	// acked (broadcastResults) until SafeRevision >= this batch's revision. The
+	// results are self-contained proto responses, so broadcasting them after this
+	// function's pooled txn/prefetch buffers are returned is safe.
 	return func() {
+		// executeBatchGroup's ctx is cancelled once it returns, so use a fresh
+		// bounded context off cq.ctx for the watermark wait.
+		wctx, wcancel := context.WithTimeout(cq.ctx, cq.batchTimeout)
+		defer wcancel()
+
+		// Throttle how far ahead of the visible watermark this batch may publish.
+		waitForCommitSkewWindow(wctx, store, cq.commitSkew, maxAllocated)
+
+		// Wait for the watermark to reach this batch's max revision so a client's
+		// immediate follow-up read (served at SafeRevision) sees its own write.
+		if err := store.WaitForRevision(wctx, maxAllocated); err != nil {
+			// Context cancelled (shutdown or batch timeout) — still ack since the
+			// DB commit already succeeded.
+			logger.WarnContext(wctx, "WaitForRevision interrupted after commit",
+				"maxRevision", maxAllocated,
+				"safeRevision", store.SafeRevision(),
+				"error", err)
+		}
+
+		// Ack the clients now that their writes are durably visible.
+		broadcastResults(batch, results)
+		releaseCommandResults(resultsWrapper)
+
+		// Wake interested watchers.
 		if len(matchedPatterns) > 0 {
 			cq.server.broadcaster.NotifyKeys(matchedPatterns)
 		}
