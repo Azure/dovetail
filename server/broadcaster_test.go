@@ -164,8 +164,10 @@ func (b *DefaultBroadcaster) pollEventsForWatcher(ctx context.Context, w *Watche
 		backendPatternType: backendPatternType,
 		backendPatternKey:  backendPatternKey,
 		notifyCh:           make(chan struct{}, 1),
-		watchers:           []*WatcherInfo{w},
-		needsPrevKv:        w.prevKv,
+		watchers:           map[*WatcherInfo]struct{}{w: {}},
+	}
+	if w.prevKv {
+		p.prevKvCount = 1
 	}
 	return b.pollEventsForPattern(ctx, p)
 }
@@ -930,7 +932,7 @@ func TestDefaultBroadcaster_Notify(t *testing.T) {
 	p := &patternPoller{
 		patternKey: w.patternKey,
 		notifyCh:   make(chan struct{}, 1),
-		watchers:   []*WatcherInfo{w},
+		watchers:   map[*WatcherInfo]struct{}{w: {}},
 	}
 	b.patternPollers.Set(w.patternKey, p)
 
@@ -4427,7 +4429,7 @@ func TestDefaultBroadcaster_NotifyKeys_TargetedWake(t *testing.T) {
 	p1 := &patternPoller{
 		patternKey: w1.patternKey,
 		notifyCh:   make(chan struct{}, 1),
-		watchers:   []*WatcherInfo{w1},
+		watchers:   map[*WatcherInfo]struct{}{w1: {}},
 	}
 	b.patternPollers.Set(w1.patternKey, p1)
 
@@ -4438,7 +4440,7 @@ func TestDefaultBroadcaster_NotifyKeys_TargetedWake(t *testing.T) {
 	p2 := &patternPoller{
 		patternKey: w2.patternKey,
 		notifyCh:   make(chan struct{}, 1),
-		watchers:   []*WatcherInfo{w2},
+		watchers:   map[*WatcherInfo]struct{}{w2: {}},
 	}
 	b.patternPollers.Set(w2.patternKey, p2)
 
@@ -4449,7 +4451,7 @@ func TestDefaultBroadcaster_NotifyKeys_TargetedWake(t *testing.T) {
 	p3 := &patternPoller{
 		patternKey: w3.patternKey,
 		notifyCh:   make(chan struct{}, 1),
-		watchers:   []*WatcherInfo{w3},
+		watchers:   map[*WatcherInfo]struct{}{w3: {}},
 	}
 	b.patternPollers.Set(w3.patternKey, p3)
 	b.patternPollers.Set(w3.patternKey, p3)
@@ -4510,7 +4512,7 @@ func TestDefaultBroadcaster_NotifyKeys_PrefixMatch(t *testing.T) {
 	p1 := &patternPoller{
 		patternKey: w1.patternKey,
 		notifyCh:   make(chan struct{}, 1),
-		watchers:   []*WatcherInfo{w1},
+		watchers:   map[*WatcherInfo]struct{}{w1: {}},
 	}
 	b.patternPollers.Set(w1.patternKey, p1)
 
@@ -4521,7 +4523,7 @@ func TestDefaultBroadcaster_NotifyKeys_PrefixMatch(t *testing.T) {
 	p2 := &patternPoller{
 		patternKey: w2.patternKey,
 		notifyCh:   make(chan struct{}, 1),
-		watchers:   []*WatcherInfo{w2},
+		watchers:   map[*WatcherInfo]struct{}{w2: {}},
 	}
 	b.patternPollers.Set(w2.patternKey, p2)
 
@@ -4648,7 +4650,7 @@ func TestWatermarkSubscriber_SuppressesRedundantNotify(t *testing.T) {
 	p := &patternPoller{
 		patternKey: w.patternKey,
 		notifyCh:   make(chan struct{}, 1),
-		watchers:   []*WatcherInfo{w},
+		watchers:   map[*WatcherInfo]struct{}{w: {}},
 	}
 	b.patternPollers.Set(w.patternKey, p)
 
