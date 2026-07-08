@@ -4,7 +4,6 @@
 package server
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
 	"math/rand"
@@ -18,6 +17,32 @@ import (
 )
 
 // Tests for revision_sequencer.go - pure logic portions only (no DB dependencies)
+
+// pendingHeapLen counts revisions completed above the current watermark in the
+// completion ring (which replaced the old pendingHeap). Bounded scan window,
+// large enough for unit tests and independent of nextRevision.
+func pendingHeapLen(seq *RevisionSequencer) int {
+	visible := seq.visibleRevision.Load()
+	n := 0
+	for rev := visible + 1; rev <= visible+8192; rev++ {
+		if seq.completed[rev&completionRingMask].Load() == rev {
+			n++
+		}
+	}
+	return n
+}
+
+// pendingHeapContents returns revisions completed above the watermark, ascending.
+func pendingHeapContents(seq *RevisionSequencer) []int64 {
+	visible := seq.visibleRevision.Load()
+	var out []int64
+	for rev := visible + 1; rev <= visible+8192; rev++ {
+		if seq.completed[rev&completionRingMask].Load() == rev {
+			out = append(out, rev)
+		}
+	}
+	return out
+}
 
 func TestRevisionSequencerStats(t *testing.T) {
 	t.Parallel()
@@ -50,7 +75,7 @@ func newTestRevisionSequencer() *RevisionSequencer {
 		bumpThreshold:           DefaultBumpThreshold,
 		bumpSize:                DefaultBumpSize,
 		bumpCh:                  make(chan struct{}, 1),
-		pendingHeap:             make(int64Heap, 0),
+		completed:               make([]atomic.Int64, completionRingSize),
 		subscribers:             make([]chan int64, 0),
 		watermarkSyncInterval:   WatermarkSyncInterval,
 		stuckWatermarkThreshold: StuckWatermarkThreshold,
@@ -349,11 +374,9 @@ func TestRevisionSequencer_MarkComplete(t *testing.T) {
 		}
 
 		// Heap should have one entry
-		seq.mu.Lock()
-		if len(seq.pendingHeap) != 1 {
-			t.Errorf("pendingHeap length = %d, want 1", len(seq.pendingHeap))
+		if pendingHeapLen(seq) != 1 {
+			t.Errorf("pendingHeap length = %d, want 1", pendingHeapLen(seq))
 		}
-		seq.mu.Unlock()
 	})
 
 	t.Run("ignores duplicate completions", func(t *testing.T) {
@@ -370,11 +393,9 @@ func TestRevisionSequencer_MarkComplete(t *testing.T) {
 		}
 
 		// Heap should be empty
-		seq.mu.Lock()
-		if len(seq.pendingHeap) != 0 {
-			t.Errorf("pendingHeap length = %d, want 0", len(seq.pendingHeap))
+		if pendingHeapLen(seq) != 0 {
+			t.Errorf("pendingHeap length = %d, want 0", pendingHeapLen(seq))
 		}
-		seq.mu.Unlock()
 	})
 
 	t.Run("handles sequential completion", func(t *testing.T) {
@@ -393,11 +414,9 @@ func TestRevisionSequencer_MarkComplete(t *testing.T) {
 		}
 
 		// Heap should be empty
-		seq.mu.Lock()
-		if len(seq.pendingHeap) != 0 {
-			t.Errorf("pendingHeap length = %d, want 0", len(seq.pendingHeap))
+		if pendingHeapLen(seq) != 0 {
+			t.Errorf("pendingHeap length = %d, want 0", pendingHeapLen(seq))
 		}
-		seq.mu.Unlock()
 	})
 }
 
@@ -416,11 +435,9 @@ func TestRevisionSequencer_MarkCompleteBatch(t *testing.T) {
 			t.Errorf("VisibleRevision = %d, want 99", seq.GetVisibleRevision())
 		}
 
-		seq.mu.Lock()
-		if len(seq.pendingHeap) != 0 {
-			t.Errorf("pendingHeap length = %d, want 0", len(seq.pendingHeap))
+		if pendingHeapLen(seq) != 0 {
+			t.Errorf("pendingHeap length = %d, want 0", pendingHeapLen(seq))
 		}
-		seq.mu.Unlock()
 	})
 
 	t.Run("single revision advances watermark", func(t *testing.T) {
@@ -451,11 +468,9 @@ func TestRevisionSequencer_MarkCompleteBatch(t *testing.T) {
 			t.Errorf("VisibleRevision = %d, want 199", seq.GetVisibleRevision())
 		}
 
-		seq.mu.Lock()
-		if len(seq.pendingHeap) != 0 {
-			t.Errorf("pendingHeap length = %d, want 0", len(seq.pendingHeap))
+		if pendingHeapLen(seq) != 0 {
+			t.Errorf("pendingHeap length = %d, want 0", pendingHeapLen(seq))
 		}
-		seq.mu.Unlock()
 	})
 
 	t.Run("out of order batch advances through all contiguous revisions", func(t *testing.T) {
@@ -481,12 +496,10 @@ func TestRevisionSequencer_MarkCompleteBatch(t *testing.T) {
 			t.Errorf("VisibleRevision = %d, want 101", seq.GetVisibleRevision())
 		}
 
-		seq.mu.Lock()
-		defer seq.mu.Unlock()
-		if len(seq.pendingHeap) != 2 {
-			t.Fatalf("pendingHeap length = %d, want 2", len(seq.pendingHeap))
+		if pendingHeapLen(seq) != 2 {
+			t.Fatalf("pendingHeap length = %d, want 2", pendingHeapLen(seq))
 		}
-		got := append([]int64(nil), seq.pendingHeap...)
+		got := pendingHeapContents(seq)
 		sort.Slice(got, func(i, j int) bool { return got[i] < got[j] })
 		want := []int64{103, 104}
 		for i := range want {
@@ -519,11 +532,9 @@ func TestRevisionSequencer_MarkCompleteBatch(t *testing.T) {
 			t.Errorf("VisibleRevision = %d, want 101", seq.GetVisibleRevision())
 		}
 
-		seq.mu.Lock()
-		if len(seq.pendingHeap) != 0 {
-			t.Errorf("pendingHeap length = %d, want 0", len(seq.pendingHeap))
+		if pendingHeapLen(seq) != 0 {
+			t.Errorf("pendingHeap length = %d, want 0", pendingHeapLen(seq))
 		}
-		seq.mu.Unlock()
 	})
 
 	t.Run("stale heap duplicates do not wedge watermark", func(t *testing.T) {
@@ -539,11 +550,9 @@ func TestRevisionSequencer_MarkCompleteBatch(t *testing.T) {
 			t.Errorf("VisibleRevision = %d, want 102", seq.GetVisibleRevision())
 		}
 
-		seq.mu.Lock()
-		if len(seq.pendingHeap) != 0 {
-			t.Errorf("pendingHeap length = %d, want 0", len(seq.pendingHeap))
+		if pendingHeapLen(seq) != 0 {
+			t.Errorf("pendingHeap length = %d, want 0", pendingHeapLen(seq))
 		}
-		seq.mu.Unlock()
 	})
 
 	t.Run("notifies subscribers once per batch", func(t *testing.T) {
@@ -645,16 +654,12 @@ func TestRevisionSequencer_advanceWatermark(t *testing.T) {
 		seq.visibleRevision.Store(99)
 
 		// Add revisions 100, 101, 102 to heap (out of order to test heap)
-		seq.mu.Lock()
-		heap.Push(&seq.pendingHeap, int64(102))
-		heap.Push(&seq.pendingHeap, int64(100))
-		heap.Push(&seq.pendingHeap, int64(101))
-		seq.mu.Unlock()
+		seq.markSlot(int64(102))
+		seq.markSlot(int64(100))
+		seq.markSlot(int64(101))
 
 		// Advance watermark
-		seq.mu.Lock()
-		seq.advanceWatermarkLocked()
-		seq.mu.Unlock()
+		seq.tryAdvance()
 
 		// Watermark should advance to 102
 		if seq.GetVisibleRevision() != 102 {
@@ -662,11 +667,9 @@ func TestRevisionSequencer_advanceWatermark(t *testing.T) {
 		}
 
 		// Heap should be empty
-		seq.mu.Lock()
-		if len(seq.pendingHeap) != 0 {
-			t.Errorf("pendingHeap length = %d, want 0", len(seq.pendingHeap))
+		if pendingHeapLen(seq) != 0 {
+			t.Errorf("pendingHeap length = %d, want 0", pendingHeapLen(seq))
 		}
-		seq.mu.Unlock()
 	})
 
 	t.Run("stops at gap", func(t *testing.T) {
@@ -675,16 +678,12 @@ func TestRevisionSequencer_advanceWatermark(t *testing.T) {
 		seq.visibleRevision.Store(99)
 
 		// Add revisions 100, 102, 103 (gap at 101)
-		seq.mu.Lock()
-		heap.Push(&seq.pendingHeap, int64(100))
-		heap.Push(&seq.pendingHeap, int64(102))
-		heap.Push(&seq.pendingHeap, int64(103))
-		seq.mu.Unlock()
+		seq.markSlot(int64(100))
+		seq.markSlot(int64(102))
+		seq.markSlot(int64(103))
 
 		// Advance watermark
-		seq.mu.Lock()
-		seq.advanceWatermarkLocked()
-		seq.mu.Unlock()
+		seq.tryAdvance()
 
 		// Watermark should stop at 100 (gap at 101)
 		if seq.GetVisibleRevision() != 100 {
@@ -692,11 +691,9 @@ func TestRevisionSequencer_advanceWatermark(t *testing.T) {
 		}
 
 		// Heap should have 102 and 103
-		seq.mu.Lock()
-		if len(seq.pendingHeap) != 2 {
-			t.Errorf("pendingHeap length = %d, want 2", len(seq.pendingHeap))
+		if pendingHeapLen(seq) != 2 {
+			t.Errorf("pendingHeap length = %d, want 2", pendingHeapLen(seq))
 		}
-		seq.mu.Unlock()
 	})
 }
 
@@ -838,7 +835,7 @@ func TestRevisionSequencer_Stats(t *testing.T) {
 			bumpThreshold: DefaultBumpThreshold,
 			bumpSize:      DefaultBumpSize,
 			bumpCh:        make(chan struct{}, 1),
-			pendingHeap:   make(int64Heap, 0),
+			completed:     make([]atomic.Int64, completionRingSize),
 		}
 		seq.visibleRevision.Store(99999)
 		seq.nextRevision.Store(100000)
@@ -867,14 +864,13 @@ func TestRevisionSequencer_Stats(t *testing.T) {
 			bumpThreshold: DefaultBumpThreshold,
 			bumpSize:      DefaultBumpSize,
 			bumpCh:        make(chan struct{}, 1),
-			pendingHeap:   make(int64Heap, 0),
+			completed:     make([]atomic.Int64, completionRingSize),
 		}
 
-		seq.mu.Lock()
-		heap.Push(&seq.pendingHeap, int64(100))
-		heap.Push(&seq.pendingHeap, int64(101))
-		heap.Push(&seq.pendingHeap, int64(102))
-		seq.mu.Unlock()
+		seq.nextRevision.Store(103)
+		seq.markSlot(int64(100))
+		seq.markSlot(int64(101))
+		seq.markSlot(int64(102))
 
 		stats := seq.Stats()
 
@@ -890,14 +886,13 @@ func TestRevisionSequencer_Stats(t *testing.T) {
 			bumpThreshold: DefaultBumpThreshold,
 			bumpSize:      DefaultBumpSize,
 			bumpCh:        make(chan struct{}, 1),
-			pendingHeap:   make(int64Heap, 0),
+			completed:     make([]atomic.Int64, completionRingSize),
 		}
 		seq.visibleRevision.Store(100)
+		seq.nextRevision.Store(106)
 
-		// Add revision 105 to heap (gap of 4: 101, 102, 103, 104)
-		seq.mu.Lock()
-		heap.Push(&seq.pendingHeap, int64(105))
-		seq.mu.Unlock()
+		// Revision 105 completed with a gap of 4 (101,102,103,104 missing)
+		seq.markSlot(int64(105))
 
 		stats := seq.Stats()
 
@@ -924,7 +919,7 @@ func TestNewRevisionSequencer(t *testing.T) {
 		if seq.bumpSize != DefaultBumpSize {
 			t.Errorf("bumpSize = %d, want %d", seq.bumpSize, DefaultBumpSize)
 		}
-		if seq.pendingHeap == nil {
+		if seq.completed == nil {
 			t.Error("pendingHeap should be initialized")
 		}
 	})
@@ -1097,9 +1092,7 @@ func TestRevisionSequencer_ConcurrentCommitAbandonRace(t *testing.T) {
 	}
 
 	// Heap should be empty
-	seq.mu.Lock()
-	heapCount := len(seq.pendingHeap)
-	seq.mu.Unlock()
+	heapCount := pendingHeapLen(seq)
 
 	if heapCount != 0 {
 		t.Errorf("leaked revisions in heap: %d", heapCount)
@@ -1124,7 +1117,7 @@ func TestRevisionSequencer_AllocationUnderContention(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < opsPerGoroutine; i++ {
 				// Allocate
-				_, count, endRev, err := seq.AllocateRevisions(context.TODO(), rand.Intn(5)+1)
+				start, count, endRev, err := seq.AllocateRevisions(context.TODO(), rand.Intn(5)+1)
 				if err != nil {
 					return
 				}
@@ -1132,8 +1125,11 @@ func TestRevisionSequencer_AllocationUnderContention(t *testing.T) {
 					continue
 				}
 
-				// Mark revision complete (commit and abandon are now the same)
-				seq.MarkComplete(endRev)
+				// Mark every allocated revision complete (the real contract:
+				// all allocated revisions are always committed or abandoned).
+				for rev := start; rev <= endRev; rev++ {
+					seq.MarkComplete(rev)
+				}
 			}
 		}()
 	}
@@ -1214,9 +1210,7 @@ func TestRevisionSequencer_NoSkippedRevisions(t *testing.T) {
 	}
 
 	// pendingHeap should be empty
-	seq.mu.Lock()
-	heapCount := len(seq.pendingHeap)
-	seq.mu.Unlock()
+	heapCount := pendingHeapLen(seq)
 
 	if heapCount != 0 {
 		t.Errorf("pendingHeap has %d entries, want 0", heapCount)
@@ -1241,9 +1235,7 @@ func TestRevisionSequencer_NoLeakedRevisions(t *testing.T) {
 	}
 
 	// All revisions should be cleaned up
-	seq.mu.Lock()
-	heapCount := len(seq.pendingHeap)
-	seq.mu.Unlock()
+	heapCount := pendingHeapLen(seq)
 
 	if heapCount != 0 {
 		t.Errorf("pendingHeap has %d entries, want 0", heapCount)
@@ -1389,7 +1381,9 @@ func TestRevisionSequencer_LargeBatchAllocation(t *testing.T) {
 		t.Errorf("endRev = %d, want %d", endRev, batchSize)
 	}
 
-	seq.MarkComplete(endRev)
+	for rev := start; rev <= endRev; rev++ {
+		seq.MarkComplete(rev)
+	}
 }
 
 func TestRevisionSequencer_ZeroAllocation(t *testing.T) {
@@ -1480,9 +1474,7 @@ func TestRevisionSequencer_HighThroughputAllocation(t *testing.T) {
 	}
 
 	// Verify cleanup
-	seq.mu.Lock()
-	remaining := len(seq.pendingHeap)
-	seq.mu.Unlock()
+	remaining := pendingHeapLen(seq)
 
 	if remaining != 0 {
 		t.Errorf("leaked revisions in heap: %d", remaining)
@@ -1520,7 +1512,7 @@ func TestRevisionSequencer_MixedWorkload(t *testing.T) {
 
 				// Allocate
 				n := rand.Intn(10) + 1
-				_, count, endRev, err := seq.AllocateRevisions(context.TODO(), n)
+				start, count, endRev, err := seq.AllocateRevisions(context.TODO(), n)
 				if err != nil {
 					continue
 				}
@@ -1533,8 +1525,10 @@ func TestRevisionSequencer_MixedWorkload(t *testing.T) {
 					time.Sleep(time.Microsecond * time.Duration(rand.Intn(100)))
 				}
 
-				// Mark complete (commit and abandon are now the same)
-				seq.MarkComplete(endRev)
+				// Mark every allocated revision complete (the real contract).
+				for rev := start; rev <= endRev; rev++ {
+					seq.MarkComplete(rev)
+				}
 
 				opsCount.Add(1)
 			}
@@ -1589,9 +1583,11 @@ func BenchmarkAllocateRevisions_BatchOf10(b *testing.B) {
 	b.ReportAllocs()
 
 	for i := 0; i < b.N; i++ {
-		_, count, endRev, _ := seq.AllocateRevisions(context.TODO(), 10)
+		start, count, endRev, _ := seq.AllocateRevisions(context.TODO(), 10)
 		if count > 0 {
-			seq.MarkComplete(endRev)
+			for rev := start; rev <= endRev; rev++ {
+				seq.MarkComplete(rev)
+			}
 		}
 	}
 }
@@ -1702,12 +1698,11 @@ func TestRevisionSequencer_StuckWatermarkDetection(t *testing.T) {
 		seq.visibleRevision.Store(100)
 		seq.lastVisibleRevision = 100
 		seq.lastAdvanceTime = time.Now().Add(-time.Minute) // Long ago
+		seq.nextRevision.Store(107)                        // small gap, below threshold
 
 		// Add a few revisions to heap (below threshold)
-		seq.mu.Lock()
-		heap.Push(&seq.pendingHeap, int64(105))
-		heap.Push(&seq.pendingHeap, int64(106))
-		seq.mu.Unlock()
+		seq.markSlot(int64(105))
+		seq.markSlot(int64(106))
 
 		// Should not trigger recovery (heap too small)
 		seq.detectAndRecoverStuckWatermark()
@@ -1724,13 +1719,12 @@ func TestRevisionSequencer_StuckWatermarkDetection(t *testing.T) {
 		seq.visibleRevision.Store(100)
 		seq.lastVisibleRevision = 100
 		seq.lastAdvanceTime = time.Now() // Just now
+		seq.nextRevision.Store(102 + StuckWatermarkThreshold + 100)
 
 		// Add many revisions to heap (above threshold)
-		seq.mu.Lock()
 		for i := int64(102); i < 102+StuckWatermarkThreshold+100; i++ {
-			heap.Push(&seq.pendingHeap, i)
+			seq.markSlot(i)
 		}
-		seq.mu.Unlock()
 
 		// Should not trigger recovery (advanced recently)
 		seq.detectAndRecoverStuckWatermark()
@@ -1747,14 +1741,13 @@ func TestRevisionSequencer_StuckWatermarkDetection(t *testing.T) {
 		seq.visibleRevision.Store(100)
 		seq.lastVisibleRevision = 100
 		seq.lastAdvanceTime = time.Now().Add(-time.Minute) // Long ago
+		seq.nextRevision.Store(105 + StuckWatermarkThreshold + 100)
 
 		// Add many revisions starting at 105 (gap at 101-104)
-		seq.mu.Lock()
 		for i := int64(105); i < 105+StuckWatermarkThreshold+100; i++ {
-			heap.Push(&seq.pendingHeap, i)
+			seq.markSlot(i)
 		}
-		heapSizeBefore := len(seq.pendingHeap)
-		seq.mu.Unlock()
+		heapSizeBefore := pendingHeapLen(seq)
 
 		// Trigger recovery
 		seq.detectAndRecoverStuckWatermark()
@@ -1766,9 +1759,7 @@ func TestRevisionSequencer_StuckWatermarkDetection(t *testing.T) {
 		}
 
 		// Heap should be smaller (gap filled and popped)
-		seq.mu.Lock()
-		heapSizeAfter := len(seq.pendingHeap)
-		seq.mu.Unlock()
+		heapSizeAfter := pendingHeapLen(seq)
 
 		if heapSizeAfter >= heapSizeBefore {
 			t.Errorf("heap size should have decreased: before=%d, after=%d", heapSizeBefore, heapSizeAfter)
@@ -1781,13 +1772,12 @@ func TestRevisionSequencer_StuckWatermarkDetection(t *testing.T) {
 		seq.visibleRevision.Store(100)
 		seq.lastVisibleRevision = 100
 		seq.lastAdvanceTime = time.Now().Add(-time.Minute) // Long ago
+		seq.nextRevision.Store(101 + StuckWatermarkThreshold + 100)
 
 		// Add many revisions starting at 101 (no gap - heap min is next expected)
-		seq.mu.Lock()
 		for i := int64(101); i < 101+StuckWatermarkThreshold+100; i++ {
-			heap.Push(&seq.pendingHeap, i)
+			seq.markSlot(i)
 		}
-		seq.mu.Unlock()
 
 		// When there's no gap, detectAndRecoverStuckWatermark should not trigger
 		// because gapSize would be 0
@@ -1821,11 +1811,10 @@ func TestRevisionSequencer_WatermarkGapStats(t *testing.T) {
 		t.Parallel()
 		seq := newTestRevisionSequencer()
 		seq.visibleRevision.Store(100)
+		seq.nextRevision.Store(102)
 
 		// Add next expected revision (101)
-		seq.mu.Lock()
-		heap.Push(&seq.pendingHeap, int64(101))
-		seq.mu.Unlock()
+		seq.markSlot(int64(101))
 
 		stats := seq.Stats()
 		if stats.WatermarkGap != 0 {
@@ -1837,15 +1826,116 @@ func TestRevisionSequencer_WatermarkGapStats(t *testing.T) {
 		t.Parallel()
 		seq := newTestRevisionSequencer()
 		seq.visibleRevision.Store(100)
+		seq.nextRevision.Store(111)
 
 		// Add revision 110 (gap of 9: 101-109)
-		seq.mu.Lock()
-		heap.Push(&seq.pendingHeap, int64(110))
-		seq.mu.Unlock()
+		seq.markSlot(int64(110))
 
 		stats := seq.Stats()
 		if stats.WatermarkGap != 9 {
 			t.Errorf("WatermarkGap = %d, want 9", stats.WatermarkGap)
+		}
+	})
+}
+
+// TestRevisionSequencer_RingWraparound validates that the completion ring's
+// modular slot indexing and full-revision exact-match are correct across the
+// ring boundary (revision N aliases slot 0).
+func TestRevisionSequencer_RingWraparound(t *testing.T) {
+	t.Parallel()
+
+	t.Run("advances across the ring boundary", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		base := int64(completionRingSize) // one full wrap: base&mask == 0
+		seq.visibleRevision.Store(base - 2)
+		seq.nextRevision.Store(base + 3)
+
+		seq.MarkComplete(base - 1) // slot (base-1)&mask
+		seq.MarkComplete(base)     // slot 0 (wrapped)
+		seq.MarkComplete(base + 1) // slot 1 (wrapped)
+
+		if got := seq.GetVisibleRevision(); got != base+1 {
+			t.Fatalf("VisibleRevision = %d, want %d", got, base+1)
+		}
+	})
+
+	t.Run("stale aliased slot does not falsely advance", func(t *testing.T) {
+		t.Parallel()
+		seq := newTestRevisionSequencer()
+		seq.nextRevision.Store(int64(completionRingSize) * 2)
+
+		// Leave a stale mark for revision 5 in slot 5 (never advanced past it).
+		seq.markSlot(5)
+
+		// Jump the watermark to just below the aliasing revision (ringSize+5).
+		base := int64(completionRingSize) + 4
+		seq.visibleRevision.Store(base)
+
+		// Must NOT advance: slot for base+1 (== ringSize+5, index 5) holds the
+		// stale value 5, which != base+1, so the exact-match guard rejects it.
+		seq.tryAdvance()
+		if got := seq.GetVisibleRevision(); got != base {
+			t.Fatalf("watermark falsely advanced to %d from a stale aliased slot", got)
+		}
+
+		// Marking the real revision overwrites the stale slot and advances.
+		seq.MarkComplete(base + 1)
+		if got := seq.GetVisibleRevision(); got != base+1 {
+			t.Fatalf("VisibleRevision = %d, want %d", got, base+1)
+		}
+	})
+}
+
+// TestRevisionSequencer_ConcurrentContiguity marks a large contiguous range of
+// revisions complete from many goroutines in shuffled order and asserts the
+// watermark reaches the top. This exercises the lock-free single-walker advance
+// including the lost-wakeup re-check (run under -race). No final drain is issued
+// on purpose: if the watermark is left short, a completion was stranded.
+func TestRevisionSequencer_ConcurrentContiguity(t *testing.T) {
+	t.Parallel()
+	const total = 50000
+	seq := newTestRevisionSequencer()
+	seq.visibleRevision.Store(0)
+	seq.nextRevision.Store(total + 1)
+
+	perm := rand.Perm(total) // 0..total-1
+	const workers = 16
+	var wg sync.WaitGroup
+	chunk := (total + workers - 1) / workers
+	for w := 0; w < workers; w++ {
+		lo := w * chunk
+		hi := lo + chunk
+		if hi > total {
+			hi = total
+		}
+		wg.Add(1)
+		go func(lo, hi int) {
+			defer wg.Done()
+			for i := lo; i < hi; i++ {
+				seq.MarkComplete(int64(perm[i]) + 1) // 1..total
+			}
+		}(lo, hi)
+	}
+	wg.Wait()
+
+	if got := seq.GetVisibleRevision(); got != total {
+		t.Fatalf("VisibleRevision = %d, want %d (a completion was stranded by the concurrent advance)", got, total)
+	}
+}
+
+// BenchmarkMarkComplete_Concurrent measures many concurrent producers marking
+// revisions complete — the workload the completion ring replaced the global
+// mutex to scale.
+func BenchmarkMarkComplete_Concurrent(b *testing.B) {
+	seq := newTestRevisionSequencer()
+	seq.nextRevision.Store(int64(b.N) + 2)
+	var ctr atomic.Int64
+	b.ResetTimer()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			seq.MarkComplete(ctr.Add(1))
 		}
 	})
 }

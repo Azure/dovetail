@@ -4,10 +4,10 @@
 package server
 
 import (
-	"container/heap"
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -19,25 +19,16 @@ import (
 	"github.com/Azure/dovetail/pkg/logger"
 )
 
-// int64Heap implements heap.Interface for int64 values (min-heap).
-// This allows O(log n) insertion and O(1) peek at minimum.
-type int64Heap []int64
-
-func (h int64Heap) Len() int           { return len(h) }
-func (h int64Heap) Less(i, j int) bool { return h[i] < h[j] }
-func (h int64Heap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-
-func (h *int64Heap) Push(x any) {
-	*h = append(*h, x.(int64))
-}
-
-func (h *int64Heap) Pop() any {
-	old := *h
-	n := len(old)
-	x := old[n-1]
-	*h = old[:n-1]
-	return x
-}
+const (
+	// completionRingBits sizes the lock-free completion ring. 2^21 = ~2.1M slots
+	// of atomic.Int64 = 16 MiB. The ring must exceed the maximum in-flight gap
+	// (nextRevision - visibleRevision); since every allocated revision is always
+	// marked complete, that gap is bounded by genuine write concurrency (tens of
+	// thousands in practice), leaving huge headroom.
+	completionRingBits = 21
+	completionRingSize = 1 << completionRingBits
+	completionRingMask = completionRingSize - 1
+)
 
 const (
 	// DefaultBumpSize is how much to increment the sequence when bumping
@@ -49,7 +40,8 @@ const (
 	// WatermarkSyncInterval is how often the in-memory watermark is synced to the database
 	WatermarkSyncInterval = 100 * time.Millisecond
 
-	// StuckWatermarkThreshold is the pending heap size above which we check for stuck watermark
+	// StuckWatermarkThreshold is the watermark gap (nextRevision - visibleRevision)
+	// above which we check for a stuck watermark.
 	StuckWatermarkThreshold = int64(100)
 
 	// StuckWatermarkTimeout is how long the watermark must be stuck before recovery
@@ -74,8 +66,9 @@ const (
 // The fast path is a single atomic Add. A background goroutine bumps the sequence when the
 // counter approaches the upper bound.
 //
-// Watermark advancement uses a per-revision min-heap. When a revision is committed
-// or abandoned, it's added to the heap. The watermark advances while heap.min == watermark+1.
+// Watermark advancement uses a lock-free completion ring. When a revision is
+// committed or abandoned, its ring slot is marked; the watermark advances while
+// the slot for watermark+1 is marked.
 // Stuck watermark detection and recovery handles cases where revisions are never completed.
 //
 // Multi-instance support:
@@ -94,11 +87,23 @@ type RevisionSequencer struct {
 	// Signaling for background bumper
 	bumpCh chan struct{}
 
-	// Simplified watermark tracking using per-revision min-heap.
-	// When a revision is committed or abandoned, add it to pendingHeap.
-	// Advance watermark while heap.min == visibleRevision + 1.
-	mu          sync.Mutex
-	pendingHeap int64Heap // Min-heap of committed/abandoned revisions > visibleRevision
+	// Lock-free watermark advancement via a completion ring (sliding-window ACK).
+	//
+	// completed[rev & completionRingMask] holds the full revision number once that
+	// revision is committed/abandoned (0 = empty). Storing the full revision (not a
+	// bool) makes wraparound/aliasing detection exact. The watermark advances while
+	// the slot for visibleRevision+1 holds exactly visibleRevision+1.
+	//
+	// Marking a revision complete is a single atomic store; a single walker (guarded
+	// by the `advancing` try-lock) advances the watermark. The hot mark/advance path
+	// therefore takes no shared lock.
+	completed []atomic.Int64
+	advancing atomic.Bool
+
+	// recoveryMu serializes the cold recovery paths (ReInitialize on leadership
+	// change, detectAndRecoverStuckWatermark) against each other. It also guards
+	// lastVisibleRevision/lastAdvanceTime. The hot mark/advance path never takes it.
+	recoveryMu sync.Mutex
 
 	// Watermark - highest revision where all prior revisions are committed/abandoned
 	visibleRevision atomic.Int64
@@ -173,7 +178,7 @@ func NewRevisionSequencer(pool *pgxpool.Pool, instanceID string) *RevisionSequen
 		bumpThreshold:           DefaultBumpThreshold,
 		bumpSize:                DefaultBumpSize,
 		bumpCh:                  make(chan struct{}, 1),
-		pendingHeap:             make(int64Heap, 0),
+		completed:               make([]atomic.Int64, completionRingSize),
 		subscribers:             make([]chan int64, 0),
 		broadcastCh:             make(chan int64, broadcastChannelBufferSize), // Buffered to avoid blocking writers
 		watermarkSyncInterval:   WatermarkSyncInterval,
@@ -394,105 +399,138 @@ func (s *RevisionSequencer) NextRevision(ctx context.Context) (int64, int64, err
 // Both committed and abandoned revisions use this - the watermark only cares
 // that a revision slot is "done", not whether data was written.
 func (s *RevisionSequencer) MarkComplete(rev int64) {
-	if rev <= 0 {
+	if rev <= 0 || rev <= s.visibleRevision.Load() {
 		return
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Skip if revision is already at or below the watermark
-	if rev <= s.visibleRevision.Load() {
-		return
-	}
-
-	// Add to pending heap for later advancement
-	heap.Push(&s.pendingHeap, rev)
-	s.advanceWatermarkLocked()
+	s.markSlot(rev)
+	s.tryAdvance()
 }
 
-// MarkCompleteBatch marks multiple revisions as complete while holding the
-// watermark mutex once. This keeps batch commits from taking the hot sequencer
-// lock and notifying waiters once per revision.
+// MarkCompleteBatch marks multiple revisions as complete. Each mark is a single
+// atomic store into the completion ring (no shared lock); a single tryAdvance at
+// the end advances the watermark and notifies waiters once.
 func (s *RevisionSequencer) MarkCompleteBatch(revisions []int64) {
 	if len(revisions) == 0 {
 		return
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	visible := s.visibleRevision.Load()
-	appended := 0
-
-	// Push each revision individually (O(log n)) rather than appending all and
-	// calling heap.Init (O(n)). pendingHeap is always a valid heap between calls,
-	// so incremental pushes preserve the invariant. Under heavy write concurrency
-	// the pending heap holds one entry per in-flight-but-not-yet-visible revision
-	// (hundreds), so a full re-heapify on every commit dominated the time spent
-	// holding s.mu and serialized all executors.
+	marked := false
 	for _, rev := range revisions {
 		if rev <= 0 || rev <= visible {
 			continue
 		}
-		heap.Push(&s.pendingHeap, rev)
-		appended++
+		s.markSlot(rev)
+		marked = true
 	}
-
-	if appended == 0 {
-		return
+	if marked {
+		s.tryAdvance()
 	}
-
-	s.advanceWatermarkLocked()
 }
 
-// advanceWatermarkLocked advances the watermark while heap minimum is the next expected revision.
-// Caller must hold s.mu.
-// After advancing, notifies local subscribers and broadcasts to followers via pg_notify if leader.
-func (s *RevisionSequencer) advanceWatermarkLocked() {
-	startVisible := s.visibleRevision.Load()
-	currentVisible := startVisible
+// markSlot records that revision rev is complete by storing rev into its ring
+// slot. This is the only synchronization on the hot completion path: a lone
+// atomic store, no shared lock.
+//
+// Overflow guard: if rev is so far ahead of the watermark that its slot would
+// alias a slot for a not-yet-advanced revision, back off until the watermark
+// catches up. The gap is bounded by genuine in-flight revisions, so this only
+// engages under a real stall — where detectAndRecoverStuckWatermark force-
+// advances the watermark and unblocks us.
+func (s *RevisionSequencer) markSlot(rev int64) {
+	for rev-s.visibleRevision.Load() >= completionRingSize {
+		s.tryAdvance()
+		// Sustained overflow means a genuinely stuck watermark (a revision that
+		// was never marked). Yield with a small sleep rather than a tight spin so
+		// we don't burn a core while the stuck-watermark recovery worker (or the
+		// goroutine marking the missing low revision) catches up.
+		time.Sleep(time.Microsecond)
+	}
+	s.completed[rev&completionRingMask].Store(rev)
+}
 
-	// Advance while heap minimum is the next expected revision. Stale entries can
-	// happen when a revision is marked complete more than once before it becomes
-	// visible; discard them so duplicates cannot wedge the watermark.
-	for len(s.pendingHeap) > 0 {
-		minRevision := s.pendingHeap[0]
-		if minRevision <= currentVisible {
-			heap.Pop(&s.pendingHeap)
-			continue
+// tryAdvance advances the watermark over any contiguously-completed revisions.
+// A single goroutine walks at a time (the `advancing` try-lock); losers simply
+// return, because whoever holds the lock will observe their marks (either during
+// the walk or via the lost-wakeup re-check below). This keeps advancement
+// serialized without a blocking lock on the hot path.
+func (s *RevisionSequencer) tryAdvance() {
+	advancedAny := false
+	// Losers of the CAS simply exit the loop; whoever holds `advancing` will see
+	// their marks (during the walk or via the lost-wakeup re-check below).
+	for s.advancing.CompareAndSwap(false, true) {
+		if s.walkLocked() {
+			advancedAny = true
 		}
-		if minRevision != currentVisible+1 {
+		s.advancing.Store(false)
+
+		// Lost-wakeup re-check: a mark for visibleRevision+1 may have landed
+		// after the walk read that slot as empty but before we released
+		// `advancing`, and its marker's own tryAdvance may have lost the CAS to
+		// us and returned. Re-check the next slot and retry so that mark is not
+		// stranded. Advancement is strictly contiguous, so checking only the
+		// next slot suffices.
+		next := s.visibleRevision.Load() + 1
+		if s.completed[next&completionRingMask].Load() != next {
 			break
 		}
-
-		heap.Pop(&s.pendingHeap)
-		currentVisible++
-		s.visibleRevision.Store(currentVisible)
 	}
+	if advancedAny {
+		s.notifyAdvance(s.visibleRevision.Load())
+	}
+}
 
-	// If watermark advanced, notify local subscribers and broadcast to followers.
-	// Local subscribers must always be notified here because MarkComplete can arrive
-	// via gRPC from followers, not just from local batch commits.
-	if currentVisible > startVisible {
-		// Wake high-frequency WaitForRevision callers without adding them to
-		// the subscriber slice. The wake channel is closed exactly once here,
-		// while s.mu serializes all watermark advancement.
-		s.notifyRevisionWaiters()
+// walkLocked advances visibleRevision while the next ring slot holds exactly the
+// next expected revision, clearing consumed slots for reuse. The caller must
+// hold `advancing` (so there is a single writer of visibleRevision). Returns
+// true if the watermark advanced.
+func (s *RevisionSequencer) walkLocked() bool {
+	v := s.visibleRevision.Load()
+	start := v
+	for {
+		next := v + 1
+		slot := &s.completed[next&completionRingMask]
+		if slot.Load() != next {
+			break
+		}
+		slot.Store(0) // clear for reuse before publishing the advance
+		s.visibleRevision.Store(next)
+		v = next
+	}
+	return v > start
+}
 
-		// Notify local subscribers (pattern workers, watchers)
-		s.notifySubscribers(currentVisible)
+// notifyAdvance wakes waiters and subscribers and broadcasts the new watermark.
+// Called after visibleRevision has advanced (outside the `advancing` try-lock).
+func (s *RevisionSequencer) notifyAdvance(currentVisible int64) {
+	// Wake high-frequency WaitForRevision callers (lock-free atomic wake).
+	s.notifyRevisionWaiters()
 
-		// If leader, queue watermark for broadcast via dedicated broadcaster goroutine
-		// Non-blocking send ensures writes never block waiting for broadcast
-		if s.isLeader.Load() && s.broadcastCh != nil {
-			select {
-			case s.broadcastCh <- currentVisible:
-			default:
-				// Channel full, latest value will be broadcast by coalescing
-			}
+	// Notify local subscribers (pattern workers, watchers). MarkComplete can
+	// arrive via gRPC from followers, so subscribers must be notified here too.
+	s.notifySubscribers(currentVisible)
+
+	// If leader, queue the watermark for broadcast via the dedicated broadcaster
+	// goroutine. Non-blocking send ensures writes never block on broadcast.
+	if s.isLeader.Load() && s.broadcastCh != nil {
+		select {
+		case s.broadcastCh <- currentVisible:
+		default:
+			// Channel full; latest value will be broadcast by coalescing.
 		}
 	}
+}
+
+// resetRing clears the entire completion ring, excluding the walker for the
+// duration so visibleRevision is not advanced from stale slots mid-reset. Used
+// only on the cold leadership-transition path.
+func (s *RevisionSequencer) resetRing() {
+	for !s.advancing.CompareAndSwap(false, true) {
+		runtime.Gosched()
+	}
+	for i := range s.completed {
+		s.completed[i].Store(0)
+	}
+	s.advancing.Store(false)
 }
 
 // GetVisibleRevision returns the current visible revision watermark.
@@ -567,20 +605,16 @@ type SequencerSnapshot struct {
 	NextRevision       int64 // Next revision that will be allocated
 	UpperBound         int64 // Current PostgreSQL sequence upper bound
 	AllocationHeadroom int64 // upperBound - nextRevision (available before next bump)
-	InFlightEstimate   int64 // Number of allocated-but-not-yet-committed revisions (len of pending heap)
+	InFlightEstimate   int64 // Allocated-but-not-yet-visible revisions (== WatermarkGap)
 	WatermarkGap       int64 // nextRevision - visibleRevision (total outstanding gap)
 }
 
 // Snapshot returns a consistent point-in-time view of the sequencer state.
-// All fields are read atomically; the pendingHeap size is read under the heap lock.
+// All fields are read atomically.
 func (s *RevisionSequencer) Snapshot() SequencerSnapshot {
 	next := s.nextRevision.Load()
 	upper := s.upperBound.Load()
 	visible := s.visibleRevision.Load()
-
-	s.mu.Lock()
-	inFlight := int64(len(s.pendingHeap))
-	s.mu.Unlock()
 
 	headroom := upper - next
 	if headroom < 0 {
@@ -590,6 +624,9 @@ func (s *RevisionSequencer) Snapshot() SequencerSnapshot {
 	if gap < 0 {
 		gap = 0
 	}
+	// With the lock-free completion ring there is no separate pending count; the
+	// outstanding (allocated-but-not-yet-visible) revisions equal the watermark gap.
+	inFlight := gap
 
 	return SequencerSnapshot{
 		VisibleRevision:    visible,
@@ -644,7 +681,7 @@ func (s *RevisionSequencer) notifySubscribers(newVisible int64) {
 }
 
 // broadcastWatermark sends a pg_notify to inform followers of the new watermark.
-// Called from watermarkBroadcaster goroutine, not directly from advanceWatermarkLocked.
+// Called from watermarkBroadcaster goroutine, not directly from the advance path.
 func (s *RevisionSequencer) broadcastWatermark(newVisible int64) {
 	if s.notifier == nil {
 		return
@@ -743,26 +780,24 @@ func (s *RevisionSequencer) StopLeaderWorkers() {
 //
 // A new leader cannot trust the previous leader's allocated revision range because:
 // - The old leader may have allocated revisions that were never committed
-// - The old leader's pending heap contains stale entries
+// - The old leader's completion ring contains stale entries
 // - The DB sequence may be ahead of the actual max committed revision
 //
 // This method:
-// 1. Drains the pendingHeap (stale entries from old allocation range)
+// 1. Clears the completion ring (stale entries from the old allocation range)
 // 2. Resets stuck detection state
 // 3. Queries MAX(revision) FROM kv_events to find actual max committed revision
 // 4. Resets the DB sequence to that value and gets a fresh allocation block
 // 5. Updates all in-memory state (nextRevision, upperBound, visibleRevision)
 func (s *RevisionSequencer) ReInitialize(ctx context.Context) error {
-	s.mu.Lock()
+	// 1. Clear the completion ring — all entries are stale from the old
+	//    allocation range — and reset stuck detection state.
+	s.resetRing()
 
-	// 1. Drain the pending heap — all entries are stale from old allocation
-	s.pendingHeap = s.pendingHeap[:0]
-
-	// 2. Reset stuck detection state
+	s.recoveryMu.Lock()
 	s.lastVisibleRevision = s.visibleRevision.Load()
 	s.lastAdvanceTime = time.Now()
-
-	s.mu.Unlock()
+	s.recoveryMu.Unlock()
 
 	// 3. Query max committed revision from events table
 	var maxRevision int64
@@ -912,8 +947,8 @@ func (s *RevisionSequencer) watermarkSyncWorker() {
 // - visibleRevision hasn't advanced for StuckWatermarkTimeout
 // - There's a gap between visibleRevision+1 and the heap minimum
 func (s *RevisionSequencer) detectAndRecoverStuckWatermark() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.recoveryMu.Lock()
+	defer s.recoveryMu.Unlock()
 
 	currentVisible := s.visibleRevision.Load()
 
@@ -924,37 +959,50 @@ func (s *RevisionSequencer) detectAndRecoverStuckWatermark() {
 		return
 	}
 
-	// Check if stuck: no progress for timeout period and gap exists
+	// Check if stuck: no progress for timeout period and a real gap exists.
 	if time.Since(s.lastAdvanceTime) < s.stuckWatermarkTimeout {
 		return
 	}
-	if len(s.pendingHeap) == 0 {
+	// Only recover once enough revisions have accumulated behind the watermark
+	// to indicate a genuine stuck watermark vs. a transient gap.
+	gap := s.nextRevision.Load() - currentVisible
+	if gap < s.stuckWatermarkThreshold {
 		return
 	}
 
-	// Don't trigger recovery for small heaps — only when enough revisions
-	// have accumulated to indicate a real stuck watermark vs. normal gaps
-	if int64(len(s.pendingHeap)) < s.stuckWatermarkThreshold {
+	// visibleRevision+1 must be a hole (an unmarked slot) — otherwise the walker
+	// would have advanced past it. Scan forward, bounded by the ring window, for
+	// the first completed revision stuck behind the hole.
+	limit := currentVisible + completionRingSize
+	if next := s.nextRevision.Load(); next < limit {
+		limit = next
+	}
+	var firstCompleted int64
+	for rev := currentVisible + 1; rev <= limit; rev++ {
+		if s.completed[rev&completionRingMask].Load() == rev {
+			firstCompleted = rev
+			break
+		}
+	}
+	if firstCompleted == 0 || firstCompleted == currentVisible+1 {
+		// No completed revision is stuck behind a hole; nothing to recover.
 		return
 	}
 
-	heapMin := s.pendingHeap[0]
-	gapSize := heapMin - currentVisible - 1
-	if gapSize <= 0 {
-		return
-	}
-
+	gapSize := firstCompleted - currentVisible - 1
 	logger.Warn("Stuck watermark detected, forcing recovery",
 		"visibleRevision", currentVisible,
-		"heapMin", heapMin,
+		"firstCompleted", firstCompleted,
 		"gapSize", gapSize,
-		"pendingHeapSize", len(s.pendingHeap))
+		"watermarkGap", gap)
 
-	// Force-complete the missing revisions
-	for rev := currentVisible + 1; rev < heapMin; rev++ {
-		heap.Push(&s.pendingHeap, rev)
+	// Force-complete the hole [visibleRevision+1, firstCompleted-1] directly
+	// (bypassing markSlot's overflow guard, which could otherwise deadlock when
+	// the gap approaches the ring size) and advance.
+	for rev := currentVisible + 1; rev < firstCompleted; rev++ {
+		s.completed[rev&completionRingMask].Store(rev)
 	}
-	s.advanceWatermarkLocked()
+	s.tryAdvance()
 
 	// Reset tracking after recovery
 	s.lastVisibleRevision = s.visibleRevision.Load()
@@ -996,7 +1044,7 @@ func NewRevisionSequencerForTest(pool *pgxpool.Pool, instanceID string) *Revisio
 		bumpThreshold:           DefaultBumpThreshold,
 		bumpSize:                DefaultBumpSize,
 		bumpCh:                  make(chan struct{}, 1),
-		pendingHeap:             make(int64Heap, 0),
+		completed:               make([]atomic.Int64, completionRingSize),
 		subscribers:             make([]chan int64, 0),
 		broadcastCh:             make(chan int64, 1000),
 		watermarkSyncInterval:   WatermarkSyncInterval,
@@ -1021,18 +1069,30 @@ func (s *RevisionSequencer) SetInitialState(nextRevision, upperBound int64) {
 }
 
 func (s *RevisionSequencer) Stats() RevisionSequencerStats {
-	s.mu.Lock()
-	pendingCount := len(s.pendingHeap)
-	var heapMin int64
-	if pendingCount > 0 {
-		heapMin = s.pendingHeap[0]
-	}
-	s.mu.Unlock()
-
 	visible := s.visibleRevision.Load()
+
+	// Diagnostic scan of the completion ring for revisions completed above the
+	// watermark. Bounded by the outstanding allocation range (nextRevision), and
+	// capped at the ring size. Stats is a low-frequency diagnostic, so the scan
+	// cost (proportional to the watermark gap) is acceptable.
+	limit := s.nextRevision.Load()
+	if limit-visible > completionRingSize {
+		limit = visible + completionRingSize
+	}
+	pendingCount := 0
+	var minPending int64
+	for rev := visible + 1; rev <= limit; rev++ {
+		if s.completed[rev&completionRingMask].Load() == rev {
+			if minPending == 0 {
+				minPending = rev
+			}
+			pendingCount++
+		}
+	}
+
 	var gap int64
-	if heapMin > 0 && heapMin > visible+1 {
-		gap = heapMin - visible - 1
+	if minPending > visible+1 {
+		gap = minPending - visible - 1
 	}
 
 	return RevisionSequencerStats{
