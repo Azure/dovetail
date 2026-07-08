@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Azure/dovetail/pkg/partmap"
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
@@ -26,7 +27,7 @@ import (
 // this should detect the data race.
 func TestBroadcasterCancelUnregisterRace(t *testing.T) {
 	b := &DefaultBroadcaster{
-		watchers: make(map[int64]*WatcherInfo),
+		patternPollers: partmap.NewMap[*patternPoller](patternPollerPartitions),
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -40,9 +41,7 @@ func TestBroadcasterCancelUnregisterRace(t *testing.T) {
 	// Pre-register watchers
 	for i := int64(0); i < numWatchers; i++ {
 		w := NewWatcherInfo(i, 1, []byte("/test"), nil, false, false, nil)
-		b.mu.Lock()
-		b.watchers[i] = w
-		b.mu.Unlock()
+		b.watchers.Store(i, w)
 	}
 
 	var wg sync.WaitGroup
@@ -68,12 +67,10 @@ func TestBroadcasterCancelUnregisterRace(t *testing.T) {
 				watcherID := int64((id*numIterations + j) % numWatchers)
 
 				// Re-register if unregistered
-				b.mu.Lock()
-				if _, ok := b.watchers[watcherID]; !ok {
+				if _, ok := b.watchers.Load(watcherID); !ok {
 					w := NewWatcherInfo(watcherID, 1, []byte("/test"), nil, false, false, nil)
-					b.watchers[watcherID] = w
+					b.watchers.Store(watcherID, w)
 				}
-				b.mu.Unlock()
 
 				// Then unregister
 				b.Unregister(watcherID)
@@ -223,7 +220,7 @@ func TestWatchRegistryPatternLockMemoryLeak(t *testing.T) {
 // registering and unregistering watchers concurrently.
 func TestBroadcasterRegisterUnregisterRace(t *testing.T) {
 	b := &DefaultBroadcaster{
-		watchers: make(map[int64]*WatcherInfo),
+		patternPollers: partmap.NewMap[*patternPoller](patternPollerPartitions),
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -244,11 +241,9 @@ func TestBroadcasterRegisterUnregisterRace(t *testing.T) {
 			defer wg.Done()
 			for j := 0; j < numOperations; j++ {
 				id := nextID.Add(1)
-				b.mu.Lock()
-				b.watchID = id
+				b.watchID.Store(id)
 				w := NewWatcherInfo(id, 1, []byte("/test"), nil, false, false, nil)
-				b.watchers[id] = w
-				b.mu.Unlock()
+				b.watchers.Store(id, w)
 			}
 		}()
 	}
@@ -272,11 +267,10 @@ func TestBroadcasterRegisterUnregisterRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < numOperations; j++ {
-				b.mu.RLock()
-				for _, w := range b.watchers {
-					_ = w.WatchID() // Access watcher
-				}
-				b.mu.RUnlock()
+				b.watchers.Range(func(_, v any) bool {
+					_ = v.(*WatcherInfo).WatchID() // Access watcher
+					return true
+				})
 			}
 		}()
 	}
@@ -342,7 +336,7 @@ func TestGoroutineLeakOnShutdown(t *testing.T) {
 	// Run multiple iterations to amplify any leaks
 	for iter := 0; iter < 5; iter++ {
 		b := &DefaultBroadcaster{
-			watchers: make(map[int64]*WatcherInfo),
+			patternPollers: partmap.NewMap[*patternPoller](patternPollerPartitions),
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -352,9 +346,7 @@ func TestGoroutineLeakOnShutdown(t *testing.T) {
 		// Register some watchers
 		for i := int64(0); i < 10; i++ {
 			w := NewWatcherInfo(i, 1, []byte("/test"), nil, false, false, nil)
-			b.mu.Lock()
-			b.watchers[i] = w
-			b.mu.Unlock()
+			b.watchers.Store(i, w)
 		}
 
 		// Simulate some activity

@@ -213,14 +213,13 @@ func TestMinActiveRevision(t *testing.T) {
 
 			store := &mockBroadcasterStorer{}
 			b := &DefaultBroadcaster{
-				store:    store,
-				watchers: make(map[int64]*WatcherInfo),
+				store: store,
 			}
 
 			for id, lastRev := range tt.watchers {
 				wi := NewWatcherInfo(id, 1, []byte("/test"), nil, false, false, nil)
 				wi.SetLastDeliveredRevision(lastRev)
-				b.watchers[id] = wi
+				b.watchers.Store(id, wi)
 			}
 
 			got := b.MinActiveRevision()
@@ -576,8 +575,8 @@ func TestNewBroadcaster(t *testing.T) {
 		t.Error("store not set correctly")
 	}
 
-	if db.watchers == nil {
-		t.Error("watchers map not initialized")
+	if db.patternPollers == nil {
+		t.Error("patternPollers not initialized")
 	}
 }
 
@@ -794,10 +793,8 @@ func TestDefaultBroadcaster_Cancel(t *testing.T) {
 	w1 := NewWatcherInfo(1, 5, []byte("key1"), nil, false, false, nil)
 	w2 := NewWatcherInfo(2, 15, []byte("key2"), nil, false, false, nil)
 
-	b.mu.Lock()
-	b.watchers[1] = w1
-	b.watchers[2] = w2
-	b.mu.Unlock()
+	b.watchers.Store(int64(1), w1)
+	b.watchers.Store(int64(2), w2)
 
 	// Start a goroutine to receive on w1's CancelCh since it's unbuffered
 	w1Received := make(chan error, 1)
@@ -896,9 +893,7 @@ func TestDefaultBroadcaster_Close(t *testing.T) {
 	b.Close()
 
 	// Watchers should be removed
-	b.mu.RLock()
-	numWatchers := len(b.watchers)
-	b.mu.RUnlock()
+	numWatchers := b.watcherCount()
 
 	if numWatchers != 0 {
 		t.Errorf("watchers count = %d, want 0 after Close", numWatchers)
@@ -929,17 +924,15 @@ func TestDefaultBroadcaster_Notify(t *testing.T) {
 
 	// Manually create a watcher with a patternPoller (without spawning pollLoop)
 	// so we can observe the notification on the poller's notifyCh.
-	b.mu.Lock()
-	b.watchID++
-	w := NewWatcherInfo(b.watchID, 0, []byte("key"), nil, false, false, nil)
-	b.watchers[b.watchID] = w
+	w_id := b.watchID.Add(1)
+	w := NewWatcherInfo(w_id, 0, []byte("key"), nil, false, false, nil)
+	b.watchers.Store(w_id, w)
 	p := &patternPoller{
 		patternKey: w.patternKey,
 		notifyCh:   make(chan struct{}, 1),
 		watchers:   []*WatcherInfo{w},
 	}
-	b.patternPollers[w.patternKey] = p
-	b.mu.Unlock()
+	b.patternPollers.Set(w.patternKey, p)
 
 	// Notify should send a signal to each poller's notifyCh.
 	b.Notify()
@@ -3819,9 +3812,7 @@ func TestSendHistoricalEvents_ReplayDeliveryTimeout(t *testing.T) {
 
 	// Register the watcher directly in the broadcaster's map so that the
 	// Unregister call inside sendHistoricalEvents can find and cancel it.
-	b.mu.Lock()
-	b.watchers[watcher.WatchID()] = watcher
-	b.mu.Unlock()
+	b.watchers.Store(watcher.WatchID(), watcher)
 
 	start := time.Now()
 	err = b.sendHistoricalEvents(ctx, watcher)
@@ -4031,14 +4022,15 @@ func TestReplayHistoricalEvents_ConcurrencyLimit(t *testing.T) {
 
 	// Wait for all watchers to finish replay and transition to live polling
 	require.Eventually(t, func() bool {
-		b.mu.RLock()
-		defer b.mu.RUnlock()
-		for _, w := range b.watchers {
-			if w.isReplaying() {
+		allDone := true
+		b.watchers.Range(func(_, v any) bool {
+			if v.(*WatcherInfo).isReplaying() {
+				allDone = false
 				return false
 			}
-		}
-		return true
+			return true
+		})
+		return allDone
 	}, 5*time.Second, 50*time.Millisecond, "all watchers should finish replay")
 }
 
@@ -4427,43 +4419,40 @@ func TestDefaultBroadcaster_NotifyKeys_TargetedWake(t *testing.T) {
 
 	// Manually create watchers with pattern pollers (without spawning pollLoop)
 	// so we can observe notification on the poller's notifyCh.
-	b.mu.Lock()
 
 	// Watcher 1: exact key /registry/pods/foo
-	b.watchID++
-	w1 := NewWatcherInfo(b.watchID, 0, []byte("/registry/pods/foo"), nil, false, false, nil)
-	b.watchers[b.watchID] = w1
+	w1_id := b.watchID.Add(1)
+	w1 := NewWatcherInfo(w1_id, 0, []byte("/registry/pods/foo"), nil, false, false, nil)
+	b.watchers.Store(w1_id, w1)
 	p1 := &patternPoller{
 		patternKey: w1.patternKey,
 		notifyCh:   make(chan struct{}, 1),
 		watchers:   []*WatcherInfo{w1},
 	}
-	b.patternPollers[w1.patternKey] = p1
+	b.patternPollers.Set(w1.patternKey, p1)
 
 	// Watcher 2: prefix /registry/pods/
-	b.watchID++
-	w2 := NewWatcherInfo(b.watchID, 0, []byte("/registry/pods/"), []byte("/registry/pods0"), false, false, nil)
-	b.watchers[b.watchID] = w2
+	w2_id := b.watchID.Add(1)
+	w2 := NewWatcherInfo(w2_id, 0, []byte("/registry/pods/"), []byte("/registry/pods0"), false, false, nil)
+	b.watchers.Store(w2_id, w2)
 	p2 := &patternPoller{
 		patternKey: w2.patternKey,
 		notifyCh:   make(chan struct{}, 1),
 		watchers:   []*WatcherInfo{w2},
 	}
-	b.patternPollers[w2.patternKey] = p2
+	b.patternPollers.Set(w2.patternKey, p2)
 
 	// Watcher 3: exact key /registry/leases/foo (should NOT be notified)
-	b.watchID++
-	w3 := NewWatcherInfo(b.watchID, 0, []byte("/registry/leases/foo"), nil, false, false, nil)
-	b.watchers[b.watchID] = w3
+	w3_id := b.watchID.Add(1)
+	w3 := NewWatcherInfo(w3_id, 0, []byte("/registry/leases/foo"), nil, false, false, nil)
+	b.watchers.Store(w3_id, w3)
 	p3 := &patternPoller{
 		patternKey: w3.patternKey,
 		notifyCh:   make(chan struct{}, 1),
 		watchers:   []*WatcherInfo{w3},
 	}
-	b.patternPollers[w3.patternKey] = p3
-	b.patternPollers[w3.patternKey] = p3
-
-	b.mu.Unlock()
+	b.patternPollers.Set(w3.patternKey, p3)
+	b.patternPollers.Set(w3.patternKey, p3)
 
 	// NotifyKeys with only the exact key pattern
 	matchedPatterns := map[string]struct{}{
@@ -4514,31 +4503,27 @@ func TestDefaultBroadcaster_NotifyKeys_PrefixMatch(t *testing.T) {
 	require.NoError(t, b.Open(ctx))
 	defer b.Close()
 
-	b.mu.Lock()
-
 	// Watcher 1: prefix /registry/pods/
-	b.watchID++
-	w1 := NewWatcherInfo(b.watchID, 0, []byte("/registry/pods/"), []byte("/registry/pods0"), false, false, nil)
-	b.watchers[b.watchID] = w1
+	w1_id := b.watchID.Add(1)
+	w1 := NewWatcherInfo(w1_id, 0, []byte("/registry/pods/"), []byte("/registry/pods0"), false, false, nil)
+	b.watchers.Store(w1_id, w1)
 	p1 := &patternPoller{
 		patternKey: w1.patternKey,
 		notifyCh:   make(chan struct{}, 1),
 		watchers:   []*WatcherInfo{w1},
 	}
-	b.patternPollers[w1.patternKey] = p1
+	b.patternPollers.Set(w1.patternKey, p1)
 
 	// Watcher 2: prefix /registry/leases/ (should NOT be notified)
-	b.watchID++
-	w2 := NewWatcherInfo(b.watchID, 0, []byte("/registry/leases/"), []byte("/registry/leases0"), false, false, nil)
-	b.watchers[b.watchID] = w2
+	w2_id := b.watchID.Add(1)
+	w2 := NewWatcherInfo(w2_id, 0, []byte("/registry/leases/"), []byte("/registry/leases0"), false, false, nil)
+	b.watchers.Store(w2_id, w2)
 	p2 := &patternPoller{
 		patternKey: w2.patternKey,
 		notifyCh:   make(chan struct{}, 1),
 		watchers:   []*WatcherInfo{w2},
 	}
-	b.patternPollers[w2.patternKey] = p2
-
-	b.mu.Unlock()
+	b.patternPollers.Set(w2.patternKey, p2)
 
 	// NotifyKeys with the prefix pattern for pods
 	matchedPatterns := map[string]struct{}{
@@ -4578,11 +4563,9 @@ func TestDefaultBroadcaster_NotifyKeys_EmptySet(t *testing.T) {
 	require.NoError(t, b.Open(ctx))
 	defer b.Close()
 
-	b.mu.Lock()
-	b.watchID++
-	w := NewWatcherInfo(b.watchID, 0, []byte("key"), nil, false, false, nil)
-	b.watchers[b.watchID] = w
-	b.mu.Unlock()
+	w_id := b.watchID.Add(1)
+	w := NewWatcherInfo(w_id, 0, []byte("key"), nil, false, false, nil)
+	b.watchers.Store(w_id, w)
 
 	// Empty pattern set should not notify anyone
 	b.NotifyKeys(map[string]struct{}{})
@@ -4659,17 +4642,15 @@ func TestWatermarkSubscriber_SuppressesRedundantNotify(t *testing.T) {
 	defer b.Close()
 
 	// Manually create a watcher with patternPoller without spawning pollLoop
-	b.mu.Lock()
-	b.watchID++
-	w := NewWatcherInfo(b.watchID, 0, []byte("key"), nil, false, false, nil)
-	b.watchers[b.watchID] = w
+	w_id := b.watchID.Add(1)
+	w := NewWatcherInfo(w_id, 0, []byte("key"), nil, false, false, nil)
+	b.watchers.Store(w_id, w)
 	p := &patternPoller{
 		patternKey: w.patternKey,
 		notifyCh:   make(chan struct{}, 1),
 		watchers:   []*WatcherInfo{w},
 	}
-	b.patternPollers[w.patternKey] = p
-	b.mu.Unlock()
+	b.patternPollers.Set(w.patternKey, p)
 
 	// Simulate that NotifyKeys already handled revision 50
 	b.lastNotifiedRev.Store(50)
