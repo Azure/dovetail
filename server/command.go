@@ -49,6 +49,13 @@ const (
 	// revision to advance before publishing anyway.
 	commitSkewMaxWait = 2 * time.Millisecond
 
+	// slowCommitThreshold is the batch-commit duration above which we log a
+	// warning. A commit this slow holds the batch's allocated revisions unmarked,
+	// stalling the contiguous watermark (and every writer behind it). Logging
+	// these makes it possible to attribute watermark stalls to backend commit
+	// latency (e.g. row-lock waits) rather than in-process scheduling.
+	slowCommitThreshold = 250 * time.Millisecond
+
 	// goSchedThreshold is the batch size below which the drain loop yields the CPU
 	// once via runtime.Gosched() before flushing. This gives in-flight Submit() calls
 	// a chance to enqueue their commands, improving batch sizes under moderate load.
@@ -1336,6 +1343,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 		}
 
 		// Commit the transaction (which commits the backend transaction)
+		commitStart := time.Now()
 		if err := txn.Commit(ctx); err != nil {
 			if backend.IsRetriableError(err) {
 				// Rollback the old transaction before retrying.
@@ -1351,6 +1359,18 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 			txn.Rollback(ctx)
 			broadcastError(batch, err)
 			return nil // defer marks allocated revisions complete
+		}
+
+		// A slow commit holds this batch's allocated revisions unmarked, which
+		// stalls the contiguous watermark for every writer behind it (they block
+		// in WaitForRevision). Log it so stalls can be attributed to backend
+		// lock-wait vs. goroutine scheduling during diagnosis.
+		if commitDur := time.Since(commitStart); commitDur > slowCommitThreshold {
+			logger.Warn("slow batch commit stalled watermark",
+				"duration", commitDur,
+				"commands", len(batch.commands),
+				"allocStart", allocStart,
+				"allocEnd", allocEnd)
 		}
 
 		// Commit succeeded - exit retry loop
@@ -1385,10 +1405,16 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 	// markRevisionsComplete triggers notifySubscribers → watermarkSubscriber,
 	// but watermarkSubscriber will skip the broadcast Notify() for this
 	// advance because NotifyKeys (below) stores the safe revision first.
+	// Mark this batch's revisions complete immediately after commit, BEFORE any
+	// throttling wait, so the contiguous watermark can advance as soon as
+	// contiguity allows. An allocated-but-unmarked revision is a hole that stalls
+	// the watermark for every writer behind it, so the window between commit and
+	// mark is kept minimal. The commit-skew wait below only throttles this
+	// batch's own ack (how far ahead of the visible watermark it may publish).
 	maxAllocated := allocEnd
-	waitForCommitSkewWindow(ctx, store, cq.commitSkew, maxAllocated)
 	releaseAllocatedRange(revisionClient, allocStart, allocEnd)
 	revisionsCompleted = true
+	waitForCommitSkewWindow(ctx, store, cq.commitSkew, maxAllocated)
 
 	// Wait for the watermark to reach this batch's max revision. When
 	// concurrent batches run in parallel, batch B (rev 100) can commit
