@@ -507,6 +507,7 @@ func newTestExecutor(maxBatchSize int) *Executor {
 		maxBatchSize:   maxBatchSize,
 		maxBatchWaitMs: 50, // short safety timer for tests
 		metrics:        metrics,
+		activeKeys:     make(map[string]*inFlightBatch, maxBatchSize*maxInFlightBatchesPerExecutor),
 	}
 	cq.ctx, cq.cancel = context.WithCancel(context.Background())
 
@@ -517,7 +518,6 @@ func newTestExecutor(maxBatchSize int) *Executor {
 		inputCh:     make(chan *QueuedCommand, maxBatchSize),
 		ctx:         cq.ctx,
 		inFlightSem: make(chan struct{}, maxInFlightBatchesPerExecutor),
-		activeKeys:  make(map[string]*inFlightBatch, maxBatchSize*maxInFlightBatchesPerExecutor),
 		batch: &BatchGroup{
 			commands:    (*cmdSlicePtr)[:0],
 			commandsPtr: cmdSlicePtr,
@@ -783,6 +783,67 @@ func TestMinKeyOf(t *testing.T) {
 	assert.Equal(t, "a", minKeyOf(newMockQueuedCommand("m", "a", "z")))
 	assert.Equal(t, "solo", minKeyOf(newMockQueuedCommand("solo")))
 	assert.Equal(t, "", minKeyOf(newMockQueuedCommand()))
+}
+
+// newInFlightBatch builds an inFlightBatch owning the given keys, for testing the
+// global key-ownership serialization.
+func newInFlightBatch(keys ...string) *inFlightBatch {
+	m := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		m[k] = struct{}{}
+	}
+	return &inFlightBatch{keys: m, done: make(chan struct{})}
+}
+
+// TestActiveKeys_CrossExecutorSerialization verifies that the global activeKeys
+// map serializes batches that share a key even though they represent different
+// executors (routing is by first key only, so overlapping keys can land on
+// different executors). This is the core of the fix for kv_latest same-key
+// write-write contention.
+func TestActiveKeys_CrossExecutorSerialization(t *testing.T) {
+	t.Parallel()
+
+	cq := &CommandQueue{activeKeys: make(map[string]*inFlightBatch)}
+
+	// Batch 1 (imagine executor A) owns {a, b}. No prior owner → no wait.
+	b1 := newInFlightBatch("a", "b")
+	assert.Empty(t, cq.registerBatchAndWaits(b1), "first batch should not wait")
+
+	// Batch 2 (imagine executor B, routed by its first key c) owns {c, b}. It
+	// shares key b with b1, so it MUST wait for b1 — the cross-executor case that
+	// previously escaped serialization.
+	b2 := newInFlightBatch("c", "b")
+	waits := cq.registerBatchAndWaits(b2)
+	assert.Equal(t, []chan struct{}{b1.done}, waits, "b2 must wait for b1 via shared key b")
+
+	// Batch 3 owns a disjoint key → no wait.
+	b3 := newInFlightBatch("z")
+	assert.Empty(t, cq.registerBatchAndWaits(b3), "disjoint batch should not wait")
+
+	// After b1 releases key a, a new writer of a should not wait for b1.
+	cq.releaseBatchKeys(b1)
+	b4 := newInFlightBatch("a")
+	assert.Empty(t, cq.registerBatchAndWaits(b4), "a was released, no wait expected")
+
+	// b2 still owns b (b1 released only its own remaining keys; b was already
+	// re-owned by b2), so a new writer of b waits for b2, not the released b1.
+	b5 := newInFlightBatch("b")
+	waits5 := cq.registerBatchAndWaits(b5)
+	assert.Equal(t, []chan struct{}{b2.done}, waits5, "new writer of b waits for current owner b2")
+}
+
+// TestActiveKeys_DedupesMultipleSharedKeys verifies a batch overlapping the same
+// prior owner on multiple keys waits for it exactly once.
+func TestActiveKeys_DedupesMultipleSharedKeys(t *testing.T) {
+	t.Parallel()
+
+	cq := &CommandQueue{activeKeys: make(map[string]*inFlightBatch)}
+	owner := newInFlightBatch("x", "y")
+	cq.registerBatchAndWaits(owner)
+
+	waiter := newInFlightBatch("x", "y", "w")
+	waits := cq.registerBatchAndWaits(waiter)
+	assert.Equal(t, []chan struct{}{owner.done}, waits, "overlap on x and y should dedup to one wait")
 }
 
 // TestDrainFlush_GoSchedThreshold verifies the goSchedThreshold constant and that

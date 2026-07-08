@@ -420,6 +420,18 @@ type CommandQueue struct {
 
 	commitSkew commitSkewControl
 
+	// Global per-key ownership tracking for cross-executor write serialization.
+	// Writes are routed to executors by their FIRST key only, so a multi-key
+	// command touching {A,B} (or a single-key write to B) can land on different
+	// executors and issue concurrent writes to the same kv_latest row, colliding
+	// on the Postgres row lock. Tracking key ownership globally (not per-executor)
+	// lets any batch wait for the in-flight batch that currently owns each of its
+	// keys, regardless of executor, so same-key writes serialize in-process —
+	// before revision allocation, so a waiting batch holds no revision and never
+	// stalls the contiguous watermark.
+	activeKeysMu sync.Mutex
+	activeKeys   map[string]*inFlightBatch
+
 	// Metrics tracking
 	metrics *CommandQueueMetrics
 
@@ -444,14 +456,9 @@ type Executor struct {
 	batchMu sync.Mutex
 	ctx     context.Context
 
-	// Per-key tracking for O(M) overlap detection instead of O(N×M).
-	// Maps each active key to the batch currently owning it.
-	activeKeysMu sync.Mutex
-	activeKeys   map[string]*inFlightBatch
-
 	// Semaphore to limit concurrent in-flight batches per executor.
 	// This creates backpressure when the connection pool is exhausted,
-	// preventing unbounded goroutine accumulation waiting for connections.
+	// preventing unbounded goroutine accumulation waiting for DB connections.
 	inFlightSem chan struct{}
 }
 
@@ -513,7 +520,6 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 			maxWait: commitSkewMaxWaitDuration,
 		},
 	}
-
 	// With WatermarkManager, transactions commit independently and visibility
 	// is controlled by the database-backed watermark. No commit ordering needed.
 
@@ -521,6 +527,10 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 	// Keep this small to avoid overwhelming the backend and reduce deadlock potential
 	numExecutors := getCommandQueueNumExecutors(s.opts)
 	cq.executors = make([]*Executor, numExecutors)
+
+	// Global key-ownership map, sized for the worst-case number of concurrently
+	// in-flight batch keys across all executors.
+	cq.activeKeys = make(map[string]*inFlightBatch, numExecutors*cq.maxBatchSize*maxInflight)
 
 	logger.Info("CommandQueue initialized",
 		"executors", numExecutors,
@@ -540,7 +550,6 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 			inputCh:     make(chan *QueuedCommand, cq.maxBatchSize), // Large buffer to avoid blocking
 			ctx:         ctx,
 			inFlightSem: make(chan struct{}, maxInflight),
-			activeKeys:  make(map[string]*inFlightBatch, cq.maxBatchSize*maxInflight),
 			batch: &BatchGroup{
 				commands:    (*cmdSlicePtr)[:0], // Reset length, keep capacity
 				commandsPtr: cmdSlicePtr,        // Track original pointer for pool return
@@ -901,6 +910,45 @@ func minKeyOf(qc *QueuedCommand) string {
 	return m
 }
 
+// registerBatchAndWaits registers thisBatch as the owner of each of its keys in
+// the global activeKeys map and returns the done-channels of the distinct
+// batches that previously owned any of those keys. The caller must wait on those
+// channels before executing, which serializes writes to the same key across all
+// executors (routing is by first key only, so a multi-key command's other keys —
+// or a single-key write to one of them — can otherwise land on a different
+// executor and collide on the kv_latest row lock at Postgres). Ownership is taken
+// before revision allocation, so a waiting batch holds no revision and cannot
+// stall the contiguous watermark.
+func (cq *CommandQueue) registerBatchAndWaits(thisBatch *inFlightBatch) []chan struct{} {
+	cq.activeKeysMu.Lock()
+	defer cq.activeKeysMu.Unlock()
+	seen := make(map[*inFlightBatch]struct{}, seenMapPreSize) // few dependencies in the common case
+	var waitFor []chan struct{}
+	for key := range thisBatch.keys {
+		if owner, exists := cq.activeKeys[key]; exists {
+			if _, already := seen[owner]; !already {
+				seen[owner] = struct{}{}
+				waitFor = append(waitFor, owner.done)
+			}
+		}
+		cq.activeKeys[key] = thisBatch
+	}
+	return waitFor
+}
+
+// releaseBatchKeys removes thisBatch's ownership of its keys from the global
+// activeKeys map. A key is only removed if thisBatch still owns it (a newer batch
+// may have already taken ownership).
+func (cq *CommandQueue) releaseBatchKeys(thisBatch *inFlightBatch) {
+	cq.activeKeysMu.Lock()
+	defer cq.activeKeysMu.Unlock()
+	for key := range thisBatch.keys {
+		if cq.activeKeys[key] == thisBatch {
+			delete(cq.activeKeys, key)
+		}
+	}
+}
+
 // executeBatch executes the current batch asynchronously and resets it.
 // Returns immediately so the run() loop can continue accumulating new commands.
 // Batches with non-overlapping keys execute concurrently; only overlapping keys serialize.
@@ -973,23 +1021,11 @@ func (e *Executor) executeBatch() {
 		done: make(chan struct{}),
 	}
 
-	// Find batches we need to wait for using per-key tracking (O(M) vs O(N×M))
-	// For each key in this batch, check if another batch currently owns it
-	// Combined loop builds waitFor directly while tracking seen batches for deduplication
-	e.activeKeysMu.Lock()
-	seen := make(map[*inFlightBatch]struct{}, seenMapPreSize) // Pre-size for common case: few dependencies
-	var waitFor []chan struct{}
-	for key := range batchToExecute.keys {
-		if owner, exists := e.activeKeys[key]; exists {
-			if _, already := seen[owner]; !already {
-				seen[owner] = struct{}{}
-				waitFor = append(waitFor, owner.done)
-			}
-		}
-		// Register this batch as the new owner of the key
-		e.activeKeys[key] = thisBatch
-	}
-	e.activeKeysMu.Unlock()
+	// Register this batch as owner of its keys in the global map and get the
+	// done-channels of any batches (on any executor) that currently own an
+	// overlapping key. Waiting on these before executing serializes same-key
+	// writes across executors, preventing concurrent kv_latest row-lock collisions.
+	waitFor := e.queue.registerBatchAndWaits(thisBatch)
 
 	// Track key overlap waits
 	if len(waitFor) > 0 {
@@ -1015,16 +1051,9 @@ func (e *Executor) executeBatch() {
 			e.queue.metrics.batchesExecuted.Add(1)
 			e.queue.metrics.commandsProcessed.Add(batchSize)
 
-			// Remove keys owned by this batch from activeKeys and signal completion
-			e.activeKeysMu.Lock()
-			for key := range thisBatch.keys {
-				// Only delete if this batch still owns the key
-				// (a newer batch may have already taken ownership)
-				if e.activeKeys[key] == thisBatch {
-					delete(e.activeKeys, key)
-				}
-			}
-			e.activeKeysMu.Unlock()
+			// Release this batch's key ownership and signal completion so any
+			// batches waiting on an overlapping key can proceed.
+			e.queue.releaseBatchKeys(thisBatch)
 			close(thisBatch.done)
 
 			// Return the keys map and commands slice to pool after batch is done
@@ -1059,15 +1088,18 @@ func clearStringMap(m map[string]struct{}) {
 	clear(m)
 }
 
-// waitForInFlight waits for all in-flight batches to complete
+// waitForInFlight waits for all in-flight batches to complete. activeKeys is
+// global, so during shutdown this waits for in-flight batches across all
+// executors; that is safe (all executors are stopping) and callers tolerate the
+// slightly broader wait.
 func (e *Executor) waitForInFlight() {
-	// Collect unique batches from the activeKeys map
-	e.activeKeysMu.Lock()
-	batchSet := make(map[*inFlightBatch]struct{}, len(e.activeKeys))
-	for _, batch := range e.activeKeys {
+	// Collect unique batches from the global activeKeys map
+	e.queue.activeKeysMu.Lock()
+	batchSet := make(map[*inFlightBatch]struct{}, len(e.queue.activeKeys))
+	for _, batch := range e.queue.activeKeys {
 		batchSet[batch] = struct{}{}
 	}
-	e.activeKeysMu.Unlock()
+	e.queue.activeKeysMu.Unlock()
 
 	// Wait for all unique batches to complete
 	for batch := range batchSet {
