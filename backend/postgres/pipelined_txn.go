@@ -331,6 +331,41 @@ func (t *PipelinedTxn) KeepaliveLeaseNew(ctx context.Context, leaseID int64) err
 	return nil
 }
 
+// KeepaliveLeasesBatch renews multiple leases in a single UPDATE ... RETURNING,
+// returning the ttl of each lease that existed (keyed by lease ID). Lease IDs
+// absent from the map did not exist. Runs as a single autocommit statement (the
+// pipelined txn's BEGIN is not sent until commit), so renewals are durable
+// immediately — matching the per-lease keepalive semantics but with one
+// round-trip for the whole batch instead of one SELECT+UPDATE per lease.
+func (t *PipelinedTxn) KeepaliveLeasesBatch(ctx context.Context, leaseIDs []int64) (map[int64]int32, error) {
+	renewed := make(map[int64]int32, len(leaseIDs))
+	if len(leaseIDs) == 0 {
+		return renewed, nil
+	}
+	rows, err := t.conn.Query(ctx, `
+		UPDATE kv_leases
+		SET expires_at = now() + interval '1 second' * ttl_seconds
+		WHERE lease_id = ANY($1)
+		RETURNING lease_id, ttl_seconds
+	`, leaseIDs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to keepalive leases: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var ttl int32
+		if serr := rows.Scan(&id, &ttl); serr != nil {
+			return nil, fmt.Errorf("failed to scan keepalive result: %w", serr)
+		}
+		renewed[id] = ttl
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return nil, fmt.Errorf("keepalive leases rows error: %w", rerr)
+	}
+	return renewed, nil
+}
+
 // DeleteLease deletes a lease from kv_leases.
 func (t *PipelinedTxn) DeleteLease(ctx context.Context, leaseID int64) error {
 	_, err := t.conn.Exec(ctx, `DELETE FROM kv_leases WHERE lease_id = $1`, leaseID)
