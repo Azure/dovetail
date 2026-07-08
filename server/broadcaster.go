@@ -735,15 +735,17 @@ type patternPoller struct {
 	// Non-blocking sends ensure writers never block.
 	notifyCh chan struct{}
 
-	// mu protects watchers, needsPrevKv, and closed.
+	// mu protects watchers, prevKvCount, and closed.
 	mu sync.RWMutex
 
-	// watchers are all registered watchers on this pattern.
-	watchers []*WatcherInfo
+	// watchers is the set of registered watchers on this pattern, keyed by
+	// pointer for O(1) add/remove (removal is hot under watch-stream churn, e.g.
+	// reconnect storms, when a single pattern may hold thousands of watchers).
+	watchers map[*WatcherInfo]struct{}
 
-	// needsPrevKv is true if any watcher in this poller has prevKv enabled.
-	// Recomputed on add/remove to avoid per-poll iteration.
-	needsPrevKv bool
+	// prevKvCount is the number of watchers in this poller with PrevKv enabled.
+	// Maintained incrementally so add/remove stay O(1) (no rescan).
+	prevKvCount int
 
 	// closed is set true once the poller becomes empty (its pollLoop then exits).
 	// A closed poller is never reused; the next registration for the pattern
@@ -753,16 +755,18 @@ type patternPoller struct {
 
 // addWatcherIfOpen adds a watcher to this poller unless it has been closed
 // (emptied). Returns false if the poller was closed, in which case the caller
-// must obtain/create a fresh poller for the pattern. Thread-safe.
+// must obtain/create a fresh poller for the pattern. Thread-safe. O(1).
 func (p *patternPoller) addWatcherIfOpen(w *WatcherInfo) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
 		return false
 	}
-	p.watchers = append(p.watchers, w)
-	if w.prevKv {
-		p.needsPrevKv = true
+	if _, exists := p.watchers[w]; !exists {
+		p.watchers[w] = struct{}{}
+		if w.prevKv {
+			p.prevKvCount++
+		}
 	}
 	return true
 }
@@ -779,20 +783,10 @@ func (p *patternPoller) isClosed() bool {
 func (p *patternPoller) removeWatcher(w *WatcherInfo) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i, candidate := range p.watchers {
-		if candidate == w {
-			p.watchers[i] = p.watchers[len(p.watchers)-1]
-			p.watchers[len(p.watchers)-1] = nil
-			p.watchers = p.watchers[:len(p.watchers)-1]
-			break
-		}
-	}
-	// Recompute needsPrevKv
-	p.needsPrevKv = false
-	for _, watcher := range p.watchers {
-		if watcher.prevKv {
-			p.needsPrevKv = true
-			break
+	if _, exists := p.watchers[w]; exists {
+		delete(p.watchers, w)
+		if w.prevKv && p.prevKvCount > 0 {
+			p.prevKvCount--
 		}
 	}
 	if len(p.watchers) == 0 {
@@ -810,9 +804,11 @@ func (p *patternPoller) removeWatcher(w *WatcherInfo) bool {
 func (p *patternPoller) snapshotWatchers() ([]*WatcherInfo, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	snapshot := make([]*WatcherInfo, len(p.watchers))
-	copy(snapshot, p.watchers)
-	return snapshot, p.needsPrevKv
+	snapshot := make([]*WatcherInfo, 0, len(p.watchers))
+	for w := range p.watchers {
+		snapshot = append(snapshot, w)
+	}
+	return snapshot, p.prevKvCount > 0
 }
 
 // DefaultBroadcaster is the default implementation of the Broadcaster interface.
@@ -1206,6 +1202,7 @@ func (b *DefaultBroadcaster) getOrCreatePoller(w *WatcherInfo) *patternPoller {
 			backendPatternType: backendPatternType,
 			backendPatternKey:  backendPatternKey,
 			notifyCh:           make(chan struct{}, 1),
+			watchers:           make(map[*WatcherInfo]struct{}),
 		}
 		b.wg.Add(1)
 		go b.pollLoop(b.ctx, np)
