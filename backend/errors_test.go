@@ -68,7 +68,14 @@ func TestIsRetriableError(t *testing.T) {
 			err: &pgconn.PgError{
 				Code: "40P01", // deadlock_detected
 			},
-			want: false, // Only 40001 is retriable per the implementation
+			want: true, // Deadlocks are transient; retry rather than surface to client
+		},
+		{
+			name: "wrapped pg deadlock 40P01",
+			err: errors.Join(errors.New("wrapper"), &pgconn.PgError{
+				Code: "40P01",
+			}),
+			want: true,
 		},
 	}
 

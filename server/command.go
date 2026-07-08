@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/rand"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -847,6 +848,52 @@ func (e *Executor) addToBatchLocked(cmd *QueuedCommand) {
 	}
 }
 
+// batchExecOrder returns the indices of commands ordered by their minimum key,
+// giving a consistent global lock-acquisition order across concurrent batch
+// transactions (prevents kv_latest lock-ordering deadlocks). The returned slice
+// is indexed positionally; callers keep using the original command index for
+// revision assignment and result placement. For single-command batches (the
+// common case) no sort is performed.
+func batchExecOrder(commands []*QueuedCommand) []int {
+	order := make([]int, len(commands))
+	for i := range order {
+		order[i] = i
+	}
+	if len(commands) <= 1 {
+		return order
+	}
+	sort.Slice(order, func(a, b int) bool {
+		return minKeyOf(commands[order[a]]) < minKeyOf(commands[order[b]])
+	})
+	return order
+}
+
+// minKeyOf returns the lexicographically smallest key of a command, used to
+// order commands for consistent lock acquisition. Prefers the cached keyStrings
+// populated at Submit time; falls back to Command.Keys() for direct/test use.
+func minKeyOf(qc *QueuedCommand) string {
+	if len(qc.keyStrings) > 0 {
+		m := qc.keyStrings[0]
+		for _, k := range qc.keyStrings[1:] {
+			if k < m {
+				m = k
+			}
+		}
+		return m
+	}
+	keys := qc.Command.Keys()
+	if len(keys) == 0 {
+		return ""
+	}
+	m := string(keys[0])
+	for _, k := range keys[1:] {
+		if s := string(k); s < m {
+			m = s
+		}
+	}
+	return m
+}
+
 // executeBatch executes the current batch asynchronously and resets it.
 // Returns immediately so the run() loop can continue accumulating new commands.
 // Batches with non-overlapping keys execute concurrently; only overlapping keys serialize.
@@ -1249,8 +1296,20 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 		resultsWrapper, results = acquireCommandResults(len(batch.commands))
 		var executeErr error
 
-		for i, qc := range batch.commands {
-			revision := allocStart + int64(i)
+		// Execute commands in a consistent global key order so that concurrent
+		// batch transactions acquire kv_latest row locks in the same order.
+		// Without this, two batches whose key sets overlap in different arrival
+		// orders can deadlock (SQLSTATE 40P01), which also drives broad lock-wait
+		// cascades (multi-second execTime while both nodes sit idle). Batches are
+		// conflict-free — each command owns distinct keys — so ordering by first
+		// key is a total order. Revisions stay assigned in arrival order
+		// (allocStart+arrivalIndex) and results stay indexed by arrival position,
+		// so revision/PrevKv semantics and result dispatch are unchanged.
+		execOrder := batchExecOrder(batch.commands)
+
+		for _, idx := range execOrder {
+			qc := batch.commands[idx]
+			revision := allocStart + int64(idx)
 
 			txn.SetRevision(revision)
 			result, err := qc.Command.Execute(qc.Ctx, txn, revision)
@@ -1258,7 +1317,7 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 				executeErr = err
 				break
 			}
-			results[i] = CommandResult{Result: result}
+			results[idx] = CommandResult{Result: result}
 		}
 
 		if executeErr != nil {

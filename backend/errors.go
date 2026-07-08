@@ -16,10 +16,15 @@ func IsRetriableError(err error) bool {
 		return false
 	}
 
-	// Check for PostgreSQL serialization failures (SQLSTATE 40001)
+	// Check for PostgreSQL serialization failures (SQLSTATE 40001) and
+	// deadlocks (SQLSTATE 40P01). Both are transient concurrency conflicts that
+	// succeed on retry. Consistent key lock-ordering in the write path makes
+	// deadlocks rare, but multi-key commands can still produce them, so retry
+	// rather than surfacing the error to the client.
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
-		if pgErr.Code == "40001" {
+		switch pgErr.Code {
+		case "40001", "40P01":
 			return true
 		}
 	}
