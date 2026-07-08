@@ -172,6 +172,11 @@ func (w *leaseBatchWorker) run() {
 
 	flushInterval := time.Duration(w.batcher.maxBatchWaitMs) * time.Millisecond
 	timer := time.NewTimer(flushInterval)
+	// Start idle: arm the flush timer only while a batch is accumulating and stop
+	// it after each flush. Arming it while idle would wake every worker every
+	// flushInterval (e.g. 16 workers × 2ms ≈ 8k needless wakeups/s), and since
+	// executeBatch empties the batch, an idle worker's timer has nothing to flush.
+	stopTimer(timer)
 	defer timer.Stop()
 
 	for {
@@ -180,26 +185,25 @@ func (w *leaseBatchWorker) run() {
 			w.executeBatch()
 			return
 		case <-timer.C:
+			// Flush the pending batch; leave the timer stopped until the next
+			// request arrives so idle workers don't keep waking.
 			w.executeBatch()
-			timer.Reset(flushInterval)
 		case req, ok := <-w.inputCh:
 			if !ok {
 				w.executeBatch()
 				return
 			}
 			w.batchMu.Lock()
+			first := len(w.batch) == 0
 			w.batch = append(w.batch, req)
 			full := len(w.batch) >= w.batcher.maxBatchSize
 			w.batchMu.Unlock()
 			if full {
 				w.executeBatch()
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				timer.Reset(flushInterval)
+				stopTimer(timer)
+			} else if first {
+				// First request of a new batch — arm the flush backstop.
+				resetTimer(timer, flushInterval)
 			}
 		}
 	}
