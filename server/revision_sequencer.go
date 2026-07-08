@@ -425,11 +425,17 @@ func (s *RevisionSequencer) MarkCompleteBatch(revisions []int64) {
 	visible := s.visibleRevision.Load()
 	appended := 0
 
+	// Push each revision individually (O(log n)) rather than appending all and
+	// calling heap.Init (O(n)). pendingHeap is always a valid heap between calls,
+	// so incremental pushes preserve the invariant. Under heavy write concurrency
+	// the pending heap holds one entry per in-flight-but-not-yet-visible revision
+	// (hundreds), so a full re-heapify on every commit dominated the time spent
+	// holding s.mu and serialized all executors.
 	for _, rev := range revisions {
 		if rev <= 0 || rev <= visible {
 			continue
 		}
-		s.pendingHeap = append(s.pendingHeap, rev)
+		heap.Push(&s.pendingHeap, rev)
 		appended++
 	}
 
@@ -437,7 +443,6 @@ func (s *RevisionSequencer) MarkCompleteBatch(revisions []int64) {
 		return
 	}
 
-	heap.Init(&s.pendingHeap)
 	s.advanceWatermarkLocked()
 }
 
