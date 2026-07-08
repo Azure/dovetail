@@ -294,6 +294,9 @@ func (t *Transaction) buildCommitRequest() *backend.CommitBatchRequest {
 
 	// Build events
 	events := make([]backend.EventWrite, 0, len(t.queuedEntries))
+	// Compute watch presence once: when there are no watchers, skip the per-entry
+	// trie Match + allocation entirely (the common case for write-heavy loads).
+	collectWatchIndex := t.watchRegistry != nil && t.watchRegistry.HasWatchers()
 	for _, qe := range t.queuedEntries {
 		ev := backend.EventWrite{
 			Key:            qe.key,
@@ -308,8 +311,8 @@ func (t *Transaction) buildCommitRequest() *backend.CommitBatchRequest {
 		}
 		events = append(events, ev)
 
-		// Collect watch index writes
-		if t.watchRegistry != nil {
+		// Collect watch index writes (only when watchers exist)
+		if collectWatchIndex {
 			writes := t.collectWatchIndexWrites(qe.key, qe.entry)
 			watchIndexWrites = append(watchIndexWrites, writes...)
 		}
@@ -366,11 +369,13 @@ func (t *Transaction) postCommit(result *backend.CommitBatchResult) error {
 		t.transactionManager.SetMaxCommittedRevision(t.revision)
 	}
 
-	// Return RevisionEntry structs to pool after commit
-	for _, qe := range t.queuedEntries {
-		ReleaseRevisionEntry(qe.entry)
+	// Return RevisionEntry structs to pool after commit, clearing references
+	// while keeping the backing array so a pooled Transaction can reuse it.
+	for i := range t.queuedEntries {
+		ReleaseRevisionEntry(t.queuedEntries[i].entry)
+		t.queuedEntries[i] = queuedEntry{}
 	}
-	t.queuedEntries = nil
+	t.queuedEntries = t.queuedEntries[:0]
 
 	// Note: Revision commit/abandon is now handled by the caller (executeBatchGroup)
 	// which tracks allocated revisions and commits them only after successful backend commit.
@@ -383,13 +388,13 @@ func (t *Transaction) Rollback(ctx context.Context) error {
 		return nil
 	}
 
-	// Return RevisionEntry structs to pool before clearing
-	for _, qe := range t.queuedEntries {
-		ReleaseRevisionEntry(qe.entry)
+	// Return RevisionEntry structs to pool, clearing references but keeping the
+	// backing array so a pooled Transaction can reuse it.
+	for i := range t.queuedEntries {
+		ReleaseRevisionEntry(t.queuedEntries[i].entry)
+		t.queuedEntries[i] = queuedEntry{}
 	}
-
-	// Clear queued entries
-	t.queuedEntries = nil
+	t.queuedEntries = t.queuedEntries[:0]
 
 	// Note: Revision abandonment is now handled by the caller (executeBatchGroup)
 	// which tracks allocated revisions and abandons them via defer on any failure.

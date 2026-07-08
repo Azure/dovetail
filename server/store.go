@@ -51,6 +51,45 @@ const (
 	queuedEntriesPreAllocCapacity = 64
 )
 
+// transactionPool reuses *Transaction objects — and their pendingLatest map and
+// queuedEntries backing array — across write batches to cut allocation/GC on the
+// write hot path (BeginWithRevision was a top allocator). Only the write path
+// draws from the pool; callers must releaseTransaction exactly once when fully
+// done with the txn (after any post-finalize field reads such as Revision()).
+var transactionPool = sync.Pool{
+	New: func() interface{} {
+		return &Transaction{
+			pendingLatest: make(map[string]*pendingEntry, pendingLatestMapPreSize),
+			queuedEntries: make([]queuedEntry, 0, queuedEntriesPreAllocCapacity),
+		}
+	},
+}
+
+// releaseTransaction resets a Transaction and returns it to transactionPool.
+// Safe to call once the transaction is finalized (Commit/Rollback) and no longer
+// referenced. queuedEntries' RevisionEntry payloads are released by
+// Commit/Rollback; this only clears references and resets lengths.
+func releaseTransaction(t *Transaction) {
+	if t == nil {
+		return
+	}
+	clear(t.pendingLatest)
+	for i := range t.queuedEntries {
+		t.queuedEntries[i] = queuedEntry{}
+	}
+	t.queuedEntries = t.queuedEntries[:0]
+	t.pendingLeaseGrants = t.pendingLeaseGrants[:0]
+	t.pendingLeaseKeepalives = t.pendingLeaseKeepalives[:0]
+	t.pendingLeaseDeletes = t.pendingLeaseDeletes[:0]
+	t.pendingLeaseExpiryDeletes = t.pendingLeaseExpiryDeletes[:0]
+	t.backendTxn = nil
+	t.prefetchedData = nil
+	t.store = nil
+	t.transactionManager = nil
+	t.watchRegistry = nil
+	transactionPool.Put(t)
+}
+
 // Storer defines the contract for store implementations
 type Storer interface {
 	// Lifecycle methods
@@ -553,15 +592,15 @@ func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transac
 		return nil, err
 	}
 
-	t := &Transaction{
-		backendTxn:         backendTxn,
-		revision:           revision,
-		watchRegistry:      s.watchRegistry,
-		transactionManager: s,
-		store:              s,
-		pendingLatest:      make(map[string]*pendingEntry, pendingLatestMapPreSize), // Pre-size to reduce rehashing
-		queuedEntries:      make([]queuedEntry, 0, queuedEntriesPreAllocCapacity),   // Pre-allocate for typical batch size
-	}
+	t := transactionPool.Get().(*Transaction)
+	t.backendTxn = backendTxn
+	t.revision = revision
+	t.watchRegistry = s.watchRegistry
+	t.transactionManager = s
+	t.store = s
+	atomic.StoreInt64(&t.finalized, 0)
+	t.prefetchedData = nil
+	// pendingLatest (cleared) and queuedEntries ([:0]) were reset on release.
 
 	return t, nil
 }
@@ -752,6 +791,11 @@ func (s *Store) WatchRegistryPatternStats() []WatchPatternInfo {
 // PatternKey format as WatchRegistry.Match(), enabling targeted watcher notification.
 func (s *Store) MatchWatchPatternKeys(keys []string) map[string]struct{} {
 	if s.watchRegistry == nil || len(keys) == 0 {
+		return nil
+	}
+	// Fast path: no watchers anywhere in the cluster — skip the per-key trie
+	// Match (which allocates) entirely. Common for write-heavy workloads.
+	if !s.watchRegistry.HasWatchers() {
 		return nil
 	}
 	matched := make(map[string]struct{})

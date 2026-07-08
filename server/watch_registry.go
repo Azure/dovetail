@@ -523,6 +523,19 @@ func (wr *WatchRegistry) GetInstanceID() string {
 // Match finds all watch patterns that match the given key and returns pre-computed watch index keys
 // Uses a monotonic sequence number per pattern for gap-free event consumption
 // Sequence allocation is deferred - the actual increment happens during writeWatchIndexes
+// HasWatchers reports whether any watch patterns are currently registered.
+// Because the local registry is kept in sync with cluster patterns via
+// discovery, this reflects cluster-wide watch presence. It is used to skip
+// watch-matching work on the write hot path when there are no watchers — the
+// common case for write-heavy workloads. Cheap: one RLock + three map-length
+// checks, versus a per-key trie Match + allocation.
+func (wr *WatchRegistry) HasWatchers() bool {
+	wr.mu.RLock()
+	has := len(wr.exactWatches) != 0 || len(wr.prefixWatches) != 0 || len(wr.rangeWatches) != 0
+	wr.mu.RUnlock()
+	return has
+}
+
 func (wr *WatchRegistry) Match(key []byte) []WatchIndexKey {
 	wr.mu.RLock()
 	defer wr.mu.RUnlock()
