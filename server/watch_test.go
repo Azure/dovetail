@@ -764,6 +764,13 @@ func (m *mockWatchStream) SendMsg(msg interface{}) error {
 
 func (m *mockWatchStream) RecvMsg(interface{}) error { return nil }
 
+// newTestStreamSender builds a streamSender for the mock stream WITHOUT
+// registering it with the global send watchdog (tests that need timeout
+// behavior drive it explicitly).
+func newTestStreamSender(w etcdserverpb.Watch_WatchServer, cancel context.CancelFunc) *streamSender {
+	return &streamSender{w: w, streamCancel: cancel}
+}
+
 // mockStreamBroadcaster implements Broadcaster for stream() unit tests.
 // It provides a simple Get/Unregister with pre-created WatcherInfo instances.
 type mockStreamBroadcaster struct {
@@ -840,9 +847,8 @@ func TestStreamBatchesPendingEvents(t *testing.T) {
 	defer streamCancel()
 	mockStream := &mockWatchStream{ctx: streamCtx}
 
-	// Create sendCh and spawn sendLoop to serialize all sends
-	sendCh := make(chan sendRequest, sendChBufSize)
-	go sendLoop(streamCtx, mockStream, sendCh, streamCancel, &sync.WaitGroup{})
+	// Direct-send sender (replaces the old sendCh+sendLoop)
+	snd := newTestStreamSender(mockStream, streamCancel)
 
 	// Create the watch request
 	req := &etcdserverpb.WatchRequest_CreateRequest{
@@ -856,7 +862,7 @@ func TestStreamBatchesPendingEvents(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		srv.stream(streamCtx, streamCancel, watchID, sendCh, req, nil, nil)
+		srv.stream(streamCtx, streamCancel, watchID, snd, req, nil, nil)
 	}()
 
 	// Give stream() time to process all buffered events.
@@ -926,9 +932,8 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 	defer streamCancel2()
 	mockStream := &mockWatchStream{ctx: streamCtx2}
 
-	// Create sendCh and spawn sendLoop to serialize all sends
-	sendCh := make(chan sendRequest, sendChBufSize)
-	go sendLoop(streamCtx2, mockStream, sendCh, streamCancel2, &sync.WaitGroup{})
+	// Direct-send sender (replaces the old sendCh+sendLoop)
+	snd := newTestStreamSender(mockStream, streamCancel2)
 
 	req := &etcdserverpb.WatchRequest_CreateRequest{
 		CreateRequest: &etcdserverpb.WatchCreateRequest{
@@ -940,7 +945,7 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		srv.stream(streamCtx2, streamCancel2, watchID, sendCh, req, nil, nil)
+		srv.stream(streamCtx2, streamCancel2, watchID, snd, req, nil, nil)
 	}()
 
 	// Send events one at a time with delays to ensure no batching opportunity
@@ -1325,9 +1330,8 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 			defer streamCancel()
 			mockStream := &mockWatchStream{ctx: streamCtx}
 
-			// Create sendCh and spawn sendLoop to serialize all sends
-			sendCh := make(chan sendRequest, sendChBufSize)
-			go sendLoop(streamCtx, mockStream, sendCh, streamCancel, &sync.WaitGroup{})
+			// Direct-send sender (replaces the old sendCh+sendLoop)
+			snd := newTestStreamSender(mockStream, streamCancel)
 
 			req := &etcdserverpb.WatchRequest_CreateRequest{
 				CreateRequest: &etcdserverpb.WatchCreateRequest{
@@ -1339,7 +1343,7 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				srv.stream(streamCtx, streamCancel, watchID, sendCh, req, nil, nil)
+				srv.stream(streamCtx, streamCancel, watchID, snd, req, nil, nil)
 			}()
 
 			// Give stream() time to enter the select loop
@@ -1378,11 +1382,11 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 	}
 }
 
-// TestSendLoopSerializesConcurrentSends verifies that sendLoop serializes
-// concurrent sendVia/trySendVia calls from multiple goroutines through a
-// single w.Send() goroutine. This prevents corruption of the gRPC HTTP/2
-// frame stream that would occur from concurrent Send() calls.
-func TestSendLoopSerializesConcurrentSends(t *testing.T) {
+// TestStreamSenderSerializesConcurrentSends verifies that a streamSender
+// serializes concurrent sendVia calls from multiple goroutines into sequential
+// w.SendMsg calls, preventing corruption of the gRPC HTTP/2 frame stream that
+// concurrent Send() calls would cause.
+func TestStreamSenderSerializesConcurrentSends(t *testing.T) {
 	t.Parallel()
 
 	const (
@@ -1395,92 +1399,87 @@ func TestSendLoopSerializesConcurrentSends(t *testing.T) {
 	defer cancel()
 
 	mockStream := &mockWatchStream{ctx: ctx}
-	sendCh := make(chan sendRequest, sendChBufSize)
-	go sendLoop(ctx, mockStream, sendCh, cancel, &sync.WaitGroup{})
+	snd := newTestStreamSender(mockStream, cancel)
 
-	// Launch multiple goroutines that all send concurrently via sendVia
 	var wg sync.WaitGroup
 	for i := 0; i < numSenders; i++ {
 		wg.Add(1)
 		go func(senderID int) {
 			defer wg.Done()
 			for j := 0; j < sendsPerGo; j++ {
-				resp := &etcdserverpb.WatchResponse{
-					Header: &etcdserverpb.ResponseHeader{
-						Revision: int64(senderID*sendsPerGo + j + 1),
-					},
-					WatchId: int64(senderID),
-				}
-				if err := sendVia(ctx, sendCh, resp); err != nil {
-					return // context cancelled
+				resp, hdr := acquireWatchResponse()
+				hdr.Revision = int64(senderID*sendsPerGo + j + 1)
+				resp.WatchId = int64(senderID)
+				if err := sendVia(snd, resp); err != nil {
+					return
 				}
 			}
 		}(i)
 	}
 
 	wg.Wait()
-	cancel() // shut down sendLoop
 
-	// Verify all sends arrived
 	mockStream.mu.Lock()
 	defer mockStream.mu.Unlock()
 
 	require.Equal(t, totalSends, len(mockStream.responses),
-		"all sends from all goroutines must be delivered")
-
-	// Verify that mockWatchStream.Send was called exactly totalSends times.
-	// Since the mock records each call, this proves serialization:
-	// concurrent goroutines → sendCh → single sendLoop → sequential Send() calls.
-	t.Logf("Serialization result: %d concurrent senders × %d sends = %d total, all serialized through sendLoop",
-		numSenders, sendsPerGo, len(mockStream.responses))
+		"all sends must be delivered, serialized by the streamSender")
 }
 
-// TestSendLoop_NoOrphanGoroutineLeakOnTeardown verifies Phase 3: the per-send
-// w.SendMsg goroutine spawned by sendLoop is reclaimed on stream teardown (it
-// does not outlive the stream), and the per-stream WaitGroup Wait() does not
-// hang even when a send is blocked. Cancel-driven (does not wait for the 5s
-// sendTimeout).
-func TestSendLoop_NoOrphanGoroutineLeakOnTeardown(t *testing.T) {
+// TestStreamSender_SendUnblocksOnStreamCancel verifies that a send parked in
+// w.SendMsg (HTTP/2 flow-control backpressure) is unblocked when the stream is
+// cancelled — which is exactly how the global send watchdog aborts a stuck send.
+// send() then returns and no goroutine is orphaned.
+func TestStreamSender_SendUnblocksOnStreamCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// enteredCh is closed when the spawned send goroutine enters SendMsg, giving
-	// a deterministic "goroutine started" signal; never-closed blockCh keeps it
-	// parked until ctx cancel.
+	// blockCh is never closed, so SendMsg parks until ctx is cancelled;
+	// enteredCh signals when the send has entered SendMsg.
 	mock := &mockWatchStream{ctx: ctx, blockCh: make(chan struct{}), enteredCh: make(chan struct{})}
-	sendCh := make(chan sendRequest, sendChBufSize)
-	var wg sync.WaitGroup
-	// sendLoop is the sole caller of wg.Add. Signal its return via loopDone so
-	// the wg.Wait() below runs strictly after sendLoop's final Add — this mirrors
-	// production (watch() defers streamCancel()+sendWG.Wait() only after the Recv
-	// loop exits) and avoids a WaitGroup Add-concurrent-with-Wait data race.
-	loopDone := make(chan struct{})
-	go func() { defer close(loopDone); sendLoop(ctx, mock, sendCh, cancel, &wg) }()
+	snd := newTestStreamSender(mock, cancel)
+
 	resp, _ := acquireWatchResponse()
 	resp.WatchId = 1
-	sendCh <- sendRequest{msg: resp, pooled: resp, watchID: 1}
-	// Wait for sendLoop to spawn the (blocked) send goroutine. Use the mock's
-	// deterministic entered signal rather than polling runtime.NumGoroutine(),
-	// which is unreliable under parallel test execution.
+	sendDone := make(chan error, 1)
+	go func() { sendDone <- sendVia(snd, resp) }()
+
 	select {
 	case <-mock.enteredCh:
 	case <-time.After(2 * time.Second):
-		t.Fatal("send goroutine never entered SendMsg")
+		t.Fatal("send never entered SendMsg")
 	}
-	cancel() // unblocks mock.SendMsg via ctx.Done; sendLoop returns
-	// Wait for sendLoop itself to return before calling wg.Wait(); after this no
-	// further wg.Add can occur.
+
+	cancel() // what the watchdog does on timeout; unblocks SendMsg via ctx.Done
+
 	select {
-	case <-loopDone:
+	case err := <-sendDone:
+		require.Error(t, err, "send should return the stream-cancelled error")
 	case <-time.After(2 * time.Second):
-		t.Fatal("sendLoop did not return after streamCancel")
+		t.Fatal("send() did not return after streamCancel")
 	}
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	// wg.Wait() returning proves the spawned per-send goroutine was reclaimed on
-	// teardown — this is the actual orphan-goroutine guarantee under test.
+}
+
+// TestSendWatchdog_CancelsStuckSend verifies the global watchdog's scan cancels
+// the stream of a send that has been in flight past its deadline, and leaves
+// idle senders alone.
+func TestSendWatchdog_CancelsStuckSend(t *testing.T) {
+	t.Parallel()
+
+	stuckCancelled := make(chan struct{})
+	stuck := &streamSender{streamCancel: func() { close(stuckCancelled) }}
+	stuck.deadline.Store(time.Now().Add(-time.Hour).UnixNano()) // long overdue
+
+	idleCancelled := false
+	idle := &streamSender{streamCancel: func() { idleCancelled = true }}
+	// idle.deadline stays 0 (no send in flight)
+
+	wd := &sendWatchdog{senders: map[*streamSender]struct{}{stuck: {}, idle: {}}}
+	wd.scanOnce(time.Now().UnixNano())
+
 	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("sendWG.Wait() hung after streamCancel — orphan goroutine not reclaimed")
+	case <-stuckCancelled:
+	default:
+		t.Fatal("watchdog did not cancel the overdue send")
 	}
+	require.False(t, idleCancelled, "watchdog must not cancel an idle sender")
 }

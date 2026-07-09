@@ -7,9 +7,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Azure/dovetail/pkg/logger"
@@ -71,12 +71,11 @@ func watchHeaderRevision(events []*mvccpb.Event) int64 {
 
 // Pools for reducing per-send allocations on the watch hot path.
 // WatchResponse and ResponseHeader are acquired from the pool at each send
-// site, and returned by sendLoop after w.Send() completes (which marshals the
-// proto to the wire, after which the struct is no longer needed).
+// site, and returned by the streamSender after w.SendMsg completes (which
+// marshals the proto to the wire, after which the struct is no longer needed).
 var (
 	watchResponsePool  = sync.Pool{New: func() any { return &etcdserverpb.WatchResponse{} }}
 	responseHeaderPool = sync.Pool{New: func() any { return &etcdserverpb.ResponseHeader{} }}
-	resultChPool       = sync.Pool{New: func() any { return make(chan error, 1) }}
 )
 
 // acquireWatchResponse returns a zeroed WatchResponse with a zeroed ResponseHeader
@@ -102,27 +101,6 @@ func releaseWatchResponse(resp *etcdserverpb.WatchResponse) {
 		hdr.Reset()
 		responseHeaderPool.Put(hdr)
 	}
-}
-
-// acquireResultCh returns a buffered error channel from the pool.
-// The caller must drain any stale value before use.
-func acquireResultCh() chan error {
-	ch := resultChPool.Get().(chan error)
-	// Drain any stale value from prior use.
-	select {
-	case <-ch:
-	default:
-	}
-	return ch
-}
-
-// releaseResultCh returns a result channel to the pool after draining it.
-func releaseResultCh(ch chan error) {
-	select {
-	case <-ch:
-	default:
-	}
-	resultChPool.Put(ch)
 }
 
 // Watch watches for events happening or that have happened. Both input and output
@@ -171,30 +149,19 @@ func (s *Server) minLastDeliveredRevision(activeWatches map[int64]bool, mu *sync
 
 func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 	// Create a cancellable context derived from the gRPC stream context.
-	// When sendLoop detects a send timeout (stuck writeQuota.get()), it calls
-	// streamCancel to tear down the entire gRPC stream. This unblocks:
-	// (1) w.Recv() in this loop, causing watch() to exit and clean up all watchers
-	// (2) the orphaned w.Send() goroutine stuck in writeQuota.get()
+	// When the global send watchdog detects a send timeout (stuck
+	// writeQuota.get()), it calls streamCancel to tear down the gRPC stream. This
+	// unblocks (1) w.Recv() in this loop, causing watch() to exit and clean up all
+	// watchers, and (2) the in-flight w.SendMsg stuck in writeQuota.get().
 	streamCtx, streamCancel := context.WithCancel(w.Context())
+	defer streamCancel()
 
-	// sendWG tracks the per-send w.SendMsg goroutines spawned by sendLoop. On
-	// stream teardown we must cancel first (to unblock any send stuck in the
-	// HTTP/2 writeQuota) and only then Wait, so no orphaned send goroutine
-	// outlives the stream or references a (future-pooled) wire buffer after it
-	// is released. The cancel-then-Wait ordering is load-bearing: a plain
-	// `defer sendWG.Wait()` would run before streamCancel (LIFO) and deadlock
-	// on a stuck send.
-	var sendWG sync.WaitGroup
-	defer func() {
-		streamCancel()
-		sendWG.Wait()
-	}()
-
-	// Single sendLoop goroutine serializes all w.Send() calls on this stream.
-	// gRPC's ServerStream.Send() is not safe for concurrent use; all stream()
-	// goroutines and this watch() goroutine funnel sends through sendCh.
-	sendCh := make(chan sendRequest, sendChBufSize)
-	go sendLoop(streamCtx, w, sendCh, streamCancel, &sendWG)
+	// streamSender serializes all w.SendMsg calls on this stream (gRPC
+	// ServerStream.Send is not concurrent-safe) and bounds each by sendTimeout via
+	// the global watchdog. stream() goroutines and this recv loop send directly
+	// through it — no dedicated send goroutine or channel hop.
+	snd := newStreamSender(w, streamCancel)
+	defer snd.closeSender()
 
 	// Track all active watches on this stream
 	activeWatches := make(map[int64]bool)
@@ -322,7 +289,7 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 			response.WatchId = watchID
 			response.Created = true
 			s.setCommonHeaders(response.Header)
-			if err := sendVia(streamCtx, sendCh, response); err != nil {
+			if err := sendVia(snd, response); err != nil {
 				logger.ErrorContext(w.Context(), "Failed watch setup", "watchID", watchID, "error", err)
 				s.broadcaster.Unregister(watchID)
 				s.unregisterWatchPattern(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
@@ -337,7 +304,7 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 					response.Canceled = true
 					response.CancelReason = etcderrors.ErrGRPCCompacted.Error()
 					s.setCommonHeaders(response.Header)
-					if err := sendVia(streamCtx, sendCh, response); err != nil {
+					if err := sendVia(snd, response); err != nil {
 						logger.ErrorContext(w.Context(), "Failed watch setup", "watchID", watchID, "error", err)
 					}
 
@@ -355,7 +322,7 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 			activeWatchesMu.Lock()
 			activeWatches[watchID] = true
 			activeWatchesMu.Unlock()
-			go s.stream(streamCtx, streamCancel, watchID, sendCh, t, activeWatches, &activeWatchesMu)
+			go s.stream(streamCtx, streamCancel, watchID, snd, t, activeWatches, &activeWatchesMu)
 
 		case *etcdserverpb.WatchRequest_CancelRequest:
 			if logger.IsDebug() {
@@ -367,7 +334,7 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 			cancelResp.CancelReason = etcderrors.ErrGRPCWatchCanceled.Error()
 			cancelResp.WatchId = t.CancelRequest.WatchId
 			s.setCommonHeaders(cancelResp.Header)
-			trySendVia(streamCtx, sendCh, cancelResp)
+			trySendVia(snd, cancelResp)
 
 			s.broadcaster.Unregister(t.CancelRequest.WatchId)
 			activeWatchesMu.Lock()
@@ -386,7 +353,7 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 			progResp, progHdr := acquireWatchResponse()
 			progHdr.Revision = progressRev
 			progResp.WatchId = int64(etcdutil.InvalidWatchID)
-			if err := sendVia(streamCtx, sendCh, progResp); err != nil && !etcdutil.IsConnCanceled(err) {
+			if err := sendVia(snd, progResp); err != nil && !etcdutil.IsConnCanceled(err) {
 				logger.ErrorContext(w.Context(), "Failed watch progress", "watchID", watchID, "error", err)
 				return
 			}
@@ -394,31 +361,115 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) {
 	}
 }
 
-// errSendTimeout is returned when a gRPC Send exceeds sendTimeout.
-var errSendTimeout = errors.New("watch send timeout exceeded")
+// sendWatchdogScanInterval is how often the global send watchdog scans for
+// stream sends that have exceeded sendTimeout.
+const sendWatchdogScanInterval = time.Second
 
-// sendChBufSize is the buffer size for the sendCh channel used by sendLoop.
-// Large enough to absorb bursts from multiple stream() goroutines without
-// blocking, but bounded to limit memory usage per gRPC stream.
-const sendChBufSize = 128
+// streamSender serializes all w.SendMsg calls on a single gRPC Watch stream and
+// enforces sendTimeout. gRPC's ServerStream.SendMsg is not safe for concurrent
+// use, so the mutex ensures one send in flight at a time; all stream()
+// goroutines on the stream and the watch() recv goroutine call send()/trySend()
+// directly (no dedicated send goroutine or channel hop). A stuck send (HTTP/2
+// writeQuota backpressure) is bounded by the global watchdog, which calls
+// streamCancel — cancelling the stream context unblocks the in-flight SendMsg.
+type streamSender struct {
+	w            etcdserverpb.Watch_WatchServer
+	streamCancel context.CancelFunc
+	mu           sync.Mutex   // one w.SendMsg in flight at a time
+	deadline     atomic.Int64 // unix-nanos deadline of the in-flight send; 0 = idle
+}
 
-// sendRequest is a message from stream()/watch() to the single sendLoop
-// goroutine that serializes all w.Send() calls on a gRPC Watch stream.
-//
-// msg is the value handed to gRPC's ServerStream.SendMsg. It is either a
-// *etcdserverpb.WatchResponse (the per-watcher marshal/fallback path) or a
-// *preEncodedMessage carrying pre-marshalled wire bytes (the shared-bytes fast
-// path). The registered passthrough codec handles both.
-//
-// pooled is non-nil only when msg is a pooled *etcdserverpb.WatchResponse that
-// must be returned to the response pool after the send completes. It is nil for
-// *preEncodedMessage sends (their backing event bytes are shared and reclaimed
-// by GC, never pooled).
-type sendRequest struct {
-	msg      any
-	pooled   *etcdserverpb.WatchResponse
-	watchID  int64        // for diagnostics on send timeout
-	resultCh chan<- error // nil for fire-and-forget sends
+// newStreamSender creates a sender for a stream and registers it with the global
+// send watchdog. closeSender must be called when the stream ends.
+func newStreamSender(w etcdserverpb.Watch_WatchServer, streamCancel context.CancelFunc) *streamSender {
+	snd := &streamSender{w: w, streamCancel: streamCancel}
+	globalSendWatchdog.add(snd)
+	return snd
+}
+
+func (snd *streamSender) closeSender() { globalSendWatchdog.remove(snd) }
+
+// send serializes and performs one w.SendMsg with sendTimeout protection.
+// pooled (if non-nil) is returned to the response pool after the send. Returns
+// the send error (nil on success).
+func (snd *streamSender) send(msg any, pooled *etcdserverpb.WatchResponse) error {
+	snd.mu.Lock()
+	snd.deadline.Store(time.Now().Add(sendTimeout).UnixNano())
+	err := snd.w.SendMsg(msg)
+	snd.deadline.Store(0)
+	snd.mu.Unlock()
+	releaseWatchResponse(pooled)
+	return err
+}
+
+// trySend is the fire-and-forget variant used on cleanup/cancel paths: if
+// another send currently holds the stream (only possible with multiple watchIDs
+// on one stream), it drops the message rather than block.
+func (snd *streamSender) trySend(msg any, pooled *etcdserverpb.WatchResponse) {
+	if !snd.mu.TryLock() {
+		releaseWatchResponse(pooled)
+		return
+	}
+	snd.deadline.Store(time.Now().Add(sendTimeout).UnixNano())
+	_ = snd.w.SendMsg(msg)
+	snd.deadline.Store(0)
+	snd.mu.Unlock()
+	releaseWatchResponse(pooled)
+}
+
+// sendWatchdog is a single process-wide goroutine that bounds every stream
+// send by sendTimeout without a per-send or per-stream timer goroutine. It scans
+// registered senders every sendWatchdogScanInterval and cancels the stream of
+// any send that has been in flight past its deadline (unblocking a SendMsg stuck
+// on HTTP/2 flow control).
+type sendWatchdog struct {
+	mu      sync.Mutex
+	senders map[*streamSender]struct{}
+	started bool
+}
+
+var globalSendWatchdog = &sendWatchdog{senders: make(map[*streamSender]struct{})}
+
+func (wd *sendWatchdog) add(snd *streamSender) {
+	wd.mu.Lock()
+	wd.senders[snd] = struct{}{}
+	if !wd.started {
+		wd.started = true
+		go wd.run()
+	}
+	wd.mu.Unlock()
+}
+
+func (wd *sendWatchdog) remove(snd *streamSender) {
+	wd.mu.Lock()
+	delete(wd.senders, snd)
+	wd.mu.Unlock()
+}
+
+func (wd *sendWatchdog) run() {
+	ticker := time.NewTicker(sendWatchdogScanInterval)
+	defer ticker.Stop()
+	for range ticker.C {
+		wd.scanOnce(time.Now().UnixNano())
+	}
+}
+
+// scanOnce cancels the stream of any registered sender whose in-flight send has
+// exceeded its deadline. Split out from run() for testability.
+func (wd *sendWatchdog) scanOnce(nowNanos int64) {
+	var expired []*streamSender
+	wd.mu.Lock()
+	for snd := range wd.senders {
+		if d := snd.deadline.Load(); d != 0 && nowNanos > d {
+			expired = append(expired, snd)
+		}
+	}
+	wd.mu.Unlock()
+	// Cancel outside the lock (streamCancel may trigger remove()).
+	for _, snd := range expired {
+		logger.Warn("watch send timeout exceeded, cancelling stream", "timeout", sendTimeout)
+		snd.streamCancel()
+	}
 }
 
 // isStreamClosedErr reports whether err is a benign watch-stream-close
@@ -441,172 +492,30 @@ func isStreamClosedErr(err error) bool {
 		strings.Contains(err.Error(), "context canceled")
 }
 
-// sendLoop is the single goroutine per gRPC Watch stream that serializes all
-// w.Send() calls. gRPC's ServerStream.Send() is not safe for concurrent use;
-// this goroutine ensures only one Send is in-flight at a time.
-//
-// On send timeout (HTTP/2 writeQuota.get() backpressure), sendLoop calls
-// streamCancel to tear down the entire gRPC stream, drains any remaining
-// sendCh messages to unblock blocked senders, and exits.
-//
-// The done channel and timer are allocated once and reused across iterations
-// to avoid per-send allocation overhead.
-//
-// Shutdown paths:
-//   - ctx.Done(): stream context cancelled (normal teardown or timeout)
-//   - sendCh becomes unreachable: all senders exited, GC collects channel
-func sendLoop(ctx context.Context, w etcdserverpb.Watch_WatchServer, sendCh <-chan sendRequest, streamCancel context.CancelFunc, sendWG *sync.WaitGroup) {
-	done := make(chan error, 1)
-	timer := time.NewTimer(sendTimeout)
-	timer.Stop() // start stopped; Reset is called per-send
-	defer timer.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case req, ok := <-sendCh:
-			if !ok {
-				return
-			}
-
-			// Drain any stale result from a prior iteration's orphaned
-			// goroutine (possible after a timeout where streamCancel
-			// eventually unblocked the old w.Send).
-			select {
-			case <-done:
-			default:
-			}
-
-			// Inline send-with-timeout: run w.Send() in a goroutine with
-			// a sendTimeout deadline. This prevents HTTP/2 flow control
-			// backpressure (writeQuota.get()) from blocking the loop forever.
-			sendWG.Add(1)
-			go func() {
-				defer sendWG.Done()
-				done <- w.SendMsg(req.msg)
-			}()
-
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer.Reset(sendTimeout)
-
-			var err error
-			select {
-			case err = <-done:
-				// Send completed (success or error). The response has been
-				// marshaled to the wire; return any pooled response to the pool.
-				// (nil for pre-encoded sends, whose bytes are GC-reclaimed.)
-				releaseWatchResponse(req.pooled)
-			case <-timer.C:
-				err = fmt.Errorf("%w: blocked for %s on watchID %d", errSendTimeout, sendTimeout, req.watchID)
-				// Tear down the stream. This unblocks:
-				// (1) w.Recv() in watch(), causing cleanup of all watchers
-				// (2) the orphaned w.Send() goroutine stuck in writeQuota.get()
-				// NOTE: req.pooled is NOT released here — the orphaned goroutine
-				// still references it until streamCancel propagates.
-				streamCancel()
-				// Report error to this caller, then drain remaining senders
-				if req.resultCh != nil {
-					req.resultCh <- err
-				}
-				// Drain remaining messages to unblock any senders waiting on sendCh
-				for {
-					select {
-					case pending := <-sendCh:
-						releaseWatchResponse(pending.pooled)
-						if pending.resultCh != nil {
-							pending.resultCh <- err
-						}
-					default:
-						return
-					}
-				}
-			}
-
-			if req.resultCh != nil {
-				req.resultCh <- err
-			}
-		}
-	}
+// sendVia sends a pooled WatchResponse directly on the stream (serialized by the
+// streamSender) and returns the pooled response to the pool afterward. Returns
+// the Send error (nil on success).
+func sendVia(snd *streamSender, resp *etcdserverpb.WatchResponse) error {
+	return snd.send(resp, resp)
 }
 
-// sendVia enqueues a pooled WatchResponse to the sendLoop and waits for the
-// result. The response is returned to the pool by sendLoop after the send.
-// Returns the Send error (nil on success), or ctx.Err() if the context is
-// cancelled before the send could be enqueued or completed.
-func sendVia(ctx context.Context, sendCh chan<- sendRequest, resp *etcdserverpb.WatchResponse) error {
-	resultCh := acquireResultCh()
-	defer releaseResultCh(resultCh)
-	req := sendRequest{msg: resp, pooled: resp, watchID: resp.WatchId, resultCh: resultCh}
-
-	// Enqueue — must select on ctx.Done to avoid blocking if sendLoop exited.
-	select {
-	case sendCh <- req:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-
-	// Wait for result — must select on ctx.Done in case sendLoop exits
-	// between enqueue and result delivery.
-	select {
-	case err := <-resultCh:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+// sendPreEncodedVia sends a pre-marshalled WatchResponse directly on the stream.
+// The pre-encoded bytes are not pooled (their backing event frames are shared and
+// GC-reclaimed), so nothing is released after send.
+func sendPreEncodedVia(snd *streamSender, pre *preEncodedMessage) error {
+	return snd.send(pre, nil)
 }
 
-// sendPreEncodedVia enqueues a pre-marshalled WatchResponse to the sendLoop and
-// waits for the result. The pre-encoded bytes are not pooled (their backing
-// event frames are shared and GC-reclaimed), so nothing is released after send.
-// watchID is carried for send-timeout diagnostics only.
-func sendPreEncodedVia(ctx context.Context, sendCh chan<- sendRequest, pre *preEncodedMessage, watchID int64) error {
-	resultCh := acquireResultCh()
-	defer releaseResultCh(resultCh)
-	req := sendRequest{msg: pre, watchID: watchID, resultCh: resultCh}
-
-	select {
-	case sendCh <- req:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-
-	select {
-	case err := <-resultCh:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+// trySendVia is the fire-and-forget counterpart of sendVia, used on
+// cleanup/cancel paths. It drops the message if the stream is busy with another
+// send (only possible with multiple watchIDs on one stream).
+func trySendVia(snd *streamSender, resp *etcdserverpb.WatchResponse) {
+	snd.trySend(resp, resp)
 }
 
-// trySendVia enqueues a fire-and-forget pooled WatchResponse to the sendLoop.
-// It does not wait for the send result. If the sendCh is full or the context
-// is cancelled, the message is silently dropped. Used for cleanup/cancel
-// sends where the caller is about to exit anyway.
-func trySendVia(ctx context.Context, sendCh chan<- sendRequest, resp *etcdserverpb.WatchResponse) {
-	req := sendRequest{msg: resp, pooled: resp, watchID: resp.WatchId, resultCh: nil}
-	select {
-	case sendCh <- req:
-	case <-ctx.Done():
-	default:
-	}
-}
-
-// trySendPreEncodedVia enqueues a fire-and-forget pre-marshalled WatchResponse
-// to the sendLoop. Like trySendVia, it drops the message if sendCh is full or
-// the context is cancelled. The pre-encoded bytes are not pooled.
-func trySendPreEncodedVia(ctx context.Context, sendCh chan<- sendRequest, pre *preEncodedMessage, watchID int64) {
-	req := sendRequest{msg: pre, watchID: watchID, resultCh: nil}
-	select {
-	case sendCh <- req:
-	case <-ctx.Done():
-	default:
-	}
+// trySendPreEncodedVia is the fire-and-forget counterpart of sendPreEncodedVia.
+func trySendPreEncodedVia(snd *streamSender, pre *preEncodedMessage) {
+	snd.trySend(pre, nil)
 }
 
 // allFramed reports whether every event in framed has non-nil pre-marshalled
@@ -645,10 +554,10 @@ func (s *Server) buildPreEncodedBatch(watchID, hdrRev int64, framed [][]byte) *p
 // from shared bytes (no per-watcher proto marshal), otherwise it falls back to
 // the pooled WatchResponse marshal path — byte-identical either way. Returns the
 // send error (nil on success).
-func (s *Server) sendEventBatch(ctx context.Context, sendCh chan<- sendRequest, watchID, hdrRev int64, events []*mvccpb.Event, framed [][]byte) error {
+func (s *Server) sendEventBatch(snd *streamSender, watchID, hdrRev int64, events []*mvccpb.Event, framed [][]byte) error {
 	if allFramed(framed) {
 		if pre := s.buildPreEncodedBatch(watchID, hdrRev, framed); pre != nil {
-			return sendPreEncodedVia(ctx, sendCh, pre, watchID)
+			return sendPreEncodedVia(snd, pre)
 		}
 	}
 	response, hdr := acquireWatchResponse()
@@ -656,15 +565,15 @@ func (s *Server) sendEventBatch(ctx context.Context, sendCh chan<- sendRequest, 
 	response.WatchId = watchID
 	response.Events = events
 	s.setCommonHeaders(response.Header)
-	return sendVia(ctx, sendCh, response)
+	return sendVia(snd, response)
 }
 
 // trySendEventBatch is the fire-and-forget counterpart of sendEventBatch, used
 // on teardown/cancel paths where the result is not awaited.
-func (s *Server) trySendEventBatch(ctx context.Context, sendCh chan<- sendRequest, watchID, hdrRev int64, events []*mvccpb.Event, framed [][]byte) {
+func (s *Server) trySendEventBatch(snd *streamSender, watchID, hdrRev int64, events []*mvccpb.Event, framed [][]byte) {
 	if allFramed(framed) {
 		if pre := s.buildPreEncodedBatch(watchID, hdrRev, framed); pre != nil {
-			trySendPreEncodedVia(ctx, sendCh, pre, watchID)
+			trySendPreEncodedVia(snd, pre)
 			return
 		}
 	}
@@ -673,13 +582,13 @@ func (s *Server) trySendEventBatch(ctx context.Context, sendCh chan<- sendReques
 	response.WatchId = watchID
 	response.Events = events
 	s.setCommonHeaders(response.Header)
-	trySendVia(ctx, sendCh, response)
+	trySendVia(snd, response)
 }
 
-func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, watchID int64, sendCh chan<- sendRequest, t *etcdserverpb.WatchRequest_CreateRequest, activeWatches map[int64]bool, activeWatchesMu *sync.RWMutex) {
+func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, watchID int64, snd *streamSender, t *etcdserverpb.WatchRequest_CreateRequest, activeWatches map[int64]bool, activeWatchesMu *sync.RWMutex) {
 	// Cancel the shared stream context when this goroutine exits. This is shared
-	// with sendLoop and other stream() goroutines; context.CancelFunc is idempotent.
-	// If we're exiting due to a send failure (sendVia returned error from sendLoop),
+	// with other stream() goroutines; context.CancelFunc is idempotent.
+	// If we're exiting due to a send failure (sendVia returned an error),
 	// this ensures the whole stream tears down. For normal exits, this is a no-op.
 	defer streamCancel()
 
@@ -733,7 +642,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 		case <-ctx.Done():
 			// Flush any pending events before returning (fire-and-forget: context is done)
 			if len(batch) > 0 {
-				s.trySendEventBatch(ctx, sendCh, watchID, watchHeaderRevision(batch), batch, framedBatch)
+				s.trySendEventBatch(snd, watchID, watchHeaderRevision(batch), batch, framedBatch)
 			}
 			return
 		case <-flushTimer.C:
@@ -748,7 +657,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 
 			for len(batch) > s.opts.MaxWatchBatchSize && s.opts.MaxWatchBatchSize > 0 {
 				sendStart := time.Now()
-				if err := s.sendEventBatch(ctx, sendCh, watchID, watchHeaderRevision(batch[:s.opts.MaxWatchBatchSize]), batch[:s.opts.MaxWatchBatchSize], framedBatch[:s.opts.MaxWatchBatchSize]); err != nil {
+				if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch[:s.opts.MaxWatchBatchSize]), batch[:s.opts.MaxWatchBatchSize], framedBatch[:s.opts.MaxWatchBatchSize]); err != nil {
 					if isStreamClosedErr(err) {
 						logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
 						return
@@ -767,7 +676,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 			}
 
 			sendStart := time.Now()
-			if err := s.sendEventBatch(ctx, sendCh, watchID, watchHeaderRevision(batch), batch, framedBatch); err != nil {
+			if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch), batch, framedBatch); err != nil {
 				if isStreamClosedErr(err) {
 					logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
 					return
@@ -798,7 +707,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 				response.WatchId = watchID
 				s.setCommonHeaders(response.Header)
 				sendStart := time.Now()
-				if err := sendVia(ctx, sendCh, response); err != nil {
+				if err := sendVia(snd, response); err != nil {
 					if isStreamClosedErr(err) {
 						logger.DebugContext(ctx, "watch stream closed during progress notify", "watchID", watchID, "error", err)
 						return
@@ -836,7 +745,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 						// Send accumulated real events first
 						if len(batch) > 0 {
 							sendStart := time.Now()
-							if err := s.sendEventBatch(ctx, sendCh, watchID, watchHeaderRevision(batch), batch, framedBatch); err != nil {
+							if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch), batch, framedBatch); err != nil {
 								if isStreamClosedErr(err) {
 									logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
 									return
@@ -856,7 +765,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 						response.WatchId = watchID
 						s.setCommonHeaders(response.Header)
 						sendStart := time.Now()
-						if err := sendVia(ctx, sendCh, response); err != nil {
+						if err := sendVia(snd, response); err != nil {
 							if isStreamClosedErr(err) {
 								logger.DebugContext(ctx, "watch stream closed during progress notify", "watchID", watchID, "error", err)
 								return
@@ -892,7 +801,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 					}
 
 					sendStart := time.Now()
-					if err := s.sendEventBatch(ctx, sendCh, watchID, watchHeaderRevision(batch[:end]), batch[:end], framedBatch[:end]); err != nil {
+					if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch[:end]), batch[:end], framedBatch[:end]); err != nil {
 						if isStreamClosedErr(err) {
 							logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
 							return
@@ -919,7 +828,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 		case reason := <-watcherInfo.cancelCh:
 			// Flush any pending events before sending cancellation (fire-and-forget)
 			if len(batch) > 0 {
-				s.trySendEventBatch(ctx, sendCh, watchID, watchHeaderRevision(batch), batch, framedBatch)
+				s.trySendEventBatch(snd, watchID, watchHeaderRevision(batch), batch, framedBatch)
 			}
 
 			// When the cancel reason is ErrGRPCCompacted, include CompactRevision
@@ -940,7 +849,7 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 			// The cancel response is critical: the client needs it to know
 			// the watch was cancelled (and for compaction, the CompactRevision).
 			// Ignore error — we're about to return regardless.
-			_ = sendVia(ctx, sendCh, cancelResponse)
+			_ = sendVia(snd, cancelResponse)
 
 			return
 		}
