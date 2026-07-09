@@ -111,8 +111,6 @@ var (
 	// Batching configuration
 	writeBatchSize   int
 	writeBatchWaitMs int
-	readBatchSize    int
-	readBatchWaitMs  int
 	// Leader election configuration
 	leaderHeartbeatInterval string
 	leaderLeaseTimeout      string
@@ -125,8 +123,6 @@ var (
 	pgHostMetricsEnabled bool
 	// Worker tuning (promoted from env-only)
 	writeExecutors   int
-	readWorkers      int
-	rangeMuxWorkers  int
 	rangeMaxInflight int
 	progressInterval string
 	syncCommit       string
@@ -202,19 +198,8 @@ var (
 	writePoolStatementCache   int
 	readPoolStatementCache    int
 	// Range multiplexer tuning (C10)
-	rangeMuxBatchSize   int
-	rangeMuxBatchWait   string
-	rangeMuxInputBuffer int
 	// Key lookup batcher tuning (C11)
-	keyLookupWorkers     int
-	keyLookupBatchSize   int
-	keyLookupBatchWait   string
-	keyLookupInputBuffer int
 	// Event fetch batcher tuning (C14)
-	eventFetchWorkers     int
-	eventFetchBatchSize   int
-	eventFetchBatchWait   string
-	eventFetchInputBuffer int
 	// Pool acquire timeout (defense-in-depth)
 	poolAcquireTimeout string
 	// Sequencer tuning (C12)
@@ -278,8 +263,6 @@ var envVarBindings = []envVarBinding{
 	// Batching
 	{flag: "write-batch-size", envVar: "DOVETAIL_WRITE_BATCH_SIZE"},
 	{flag: "write-batch-wait-ms", envVar: "DOVETAIL_WRITE_BATCH_WAIT_MS"},
-	{flag: "read-batch-size", envVar: "DOVETAIL_READ_BATCH_SIZE"},
-	{flag: "read-batch-wait-ms", envVar: "DOVETAIL_READ_BATCH_WAIT_MS"},
 
 	// Leader election
 	{flag: "leader-heartbeat-interval", envVar: "DOVETAIL_LEADER_HEARTBEAT_INTERVAL"},
@@ -295,8 +278,6 @@ var envVarBindings = []envVarBinding{
 
 	// Worker tuning
 	{flag: "write-executors", envVar: "DOVETAIL_WRITE_EXECUTORS"},
-	{flag: "read-workers", envVar: "DOVETAIL_READ_WORKERS"},
-	{flag: "range-mux-workers", envVar: "DOVETAIL_RANGE_MULTIPLEXER_WORKERS"},
 	{flag: "range-max-inflight", envVar: "DOVETAIL_RANGE_MAX_INFLIGHT"},
 	{flag: "progress-interval", envVar: "DOVETAIL_PROGRESS_INTERVAL"},
 	{flag: "sync-commit", envVar: "DOVETAIL_SYNC_COMMIT"},
@@ -384,21 +365,10 @@ var envVarBindings = []envVarBinding{
 	{flag: "read-pool-statement-cache", envVar: "DOVETAIL_READ_POOL_STATEMENT_CACHE"},
 
 	// Range multiplexer tuning (C10)
-	{flag: "range-mux-batch-size", envVar: "DOVETAIL_RANGE_MUX_BATCH_SIZE"},
-	{flag: "range-mux-batch-wait", envVar: "DOVETAIL_RANGE_MUX_BATCH_WAIT"},
-	{flag: "range-mux-input-buffer", envVar: "DOVETAIL_RANGE_MUX_INPUT_BUFFER"},
 
 	// Key lookup batcher tuning (C11)
-	{flag: "key-lookup-workers", envVar: "DOVETAIL_KEY_LOOKUP_WORKERS"},
-	{flag: "key-lookup-batch-size", envVar: "DOVETAIL_KEY_LOOKUP_BATCH_SIZE"},
-	{flag: "key-lookup-batch-wait", envVar: "DOVETAIL_KEY_LOOKUP_BATCH_WAIT"},
-	{flag: "key-lookup-input-buffer", envVar: "DOVETAIL_KEY_LOOKUP_INPUT_BUFFER"},
 
 	// Event fetch batcher tuning (C14)
-	{flag: "event-fetch-workers", envVar: "DOVETAIL_EVENT_FETCH_WORKERS"},
-	{flag: "event-fetch-batch-size", envVar: "DOVETAIL_EVENT_FETCH_BATCH_SIZE"},
-	{flag: "event-fetch-batch-wait", envVar: "DOVETAIL_EVENT_FETCH_BATCH_WAIT"},
-	{flag: "event-fetch-input-buffer", envVar: "DOVETAIL_EVENT_FETCH_INPUT_BUFFER"},
 
 	// Pool acquire timeout (defense-in-depth)
 	{flag: "pool-acquire-timeout", envVar: "DOVETAIL_POOL_ACQUIRE_TIMEOUT"},
@@ -598,8 +568,6 @@ func main() {
 	// Batching configuration flags
 	rootCmd.Flags().IntVar(&writeBatchSize, "write-batch-size", 1000, "Maximum commands per write batch")
 	rootCmd.Flags().IntVar(&writeBatchWaitMs, "write-batch-wait-ms", 10, "Maximum wait time (ms) before flushing write batch")
-	rootCmd.Flags().IntVar(&readBatchSize, "read-batch-size", 500, "Maximum queries per read batch")
-	rootCmd.Flags().IntVar(&readBatchWaitMs, "read-batch-wait-ms", 5, "Maximum wait time (ms) before flushing read batch")
 
 	// Leader election flags
 	rootCmd.Flags().StringVar(&leaderHeartbeatInterval, "leader-heartbeat-interval", "1s", "Interval between leader heartbeats (default: 1s)")
@@ -615,9 +583,7 @@ func main() {
 
 	// Worker tuning flags (promoted from env-only variables)
 	rootCmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "Number of parallel write executors (default: 4)")
-	rootCmd.Flags().IntVar(&readWorkers, "read-workers", 4, "Number of read batcher worker goroutines (default: 4)")
-	rootCmd.Flags().IntVar(&rangeMuxWorkers, "range-mux-workers", 0, "Number of range query multiplexer workers (0 = auto-size from read pool)")
-	rootCmd.Flags().IntVar(&rangeMaxInflight, "range-max-inflight", 0, "Max concurrent prefix-range (LIST) responses materialized (0 = unbounded)")
+	rootCmd.Flags().IntVar(&rangeMaxInflight, "range-max-inflight", -1, "Max concurrent prefix-range (LIST) responses materialized (-1 = auto from read pool, 0 = unbounded)")
 	rootCmd.Flags().StringVar(&progressInterval, "progress-interval", "5s", "Interval for sending watch progress notifications (default: 5s)")
 	rootCmd.Flags().StringVar(&syncCommit, "sync-commit", "", "PostgreSQL synchronous_commit setting for writes (on/off/local)")
 	rootCmd.PersistentFlags().StringVar(&logLevel, "log-level", "INFO", "Log level: DEBUG, INFO, WARN, ERROR (default: INFO)")
@@ -704,21 +670,10 @@ func main() {
 	rootCmd.Flags().IntVar(&readPoolStatementCache, "read-pool-statement-cache", 512, "Prepared statements cached per read connection (default: 512)")
 
 	// Range multiplexer tuning flags (C10)
-	rootCmd.Flags().IntVar(&rangeMuxBatchSize, "range-mux-batch-size", 500, "Max queries per range multiplexer batch before flush (default: 500)")
-	rootCmd.Flags().StringVar(&rangeMuxBatchWait, "range-mux-batch-wait", "2ms", "Max time to wait before flushing range multiplexer batch (default: 2ms)")
-	rootCmd.Flags().IntVar(&rangeMuxInputBuffer, "range-mux-input-buffer", 1000, "Input channel buffer size per range multiplexer worker (default: 1000)")
 
 	// Key lookup batcher tuning flags (C11)
-	rootCmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 0, "Number of dedicated key lookup workers (0 = auto-size from read pool)")
-	rootCmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 1000, "Max keys per key lookup batch before flush (default: 1000)")
-	rootCmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "2ms", "Max time to wait before flushing key lookup batch (default: 2ms)")
-	rootCmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 10000, "Input channel buffer size per key lookup worker (default: 10000)")
 
 	// Event fetch batcher tuning flags (C14)
-	rootCmd.Flags().IntVar(&eventFetchWorkers, "event-fetch-workers", 0, "Number of dedicated event fetch workers (0 = auto-size from read pool)")
-	rootCmd.Flags().IntVar(&eventFetchBatchSize, "event-fetch-batch-size", 2000, "Max event IDs per event fetch batch before flush (default: 2000)")
-	rootCmd.Flags().StringVar(&eventFetchBatchWait, "event-fetch-batch-wait", "2ms", "Max time to wait before flushing event fetch batch (default: 2ms)")
-	rootCmd.Flags().IntVar(&eventFetchInputBuffer, "event-fetch-input-buffer", 10000, "Input channel buffer size per event fetch worker (default: 10000)")
 
 	// Pool acquire timeout flag (defense-in-depth)
 	rootCmd.Flags().StringVar(&poolAcquireTimeout, "pool-acquire-timeout", "30s", "Max time to wait for a pool connection when caller has no deadline (default: 30s)")
@@ -966,18 +921,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	rangeMuxBatchWaitDuration, err := parseDuration("range-mux-batch-wait", rangeMuxBatchWait)
-	if err != nil {
-		return err
-	}
-	keyLookupBatchWaitDuration, err := parseDuration("key-lookup-batch-wait", keyLookupBatchWait)
-	if err != nil {
-		return err
-	}
-	eventFetchBatchWaitDuration, err := parseDuration("event-fetch-batch-wait", eventFetchBatchWait)
-	if err != nil {
-		return err
-	}
 	poolAcquireTimeoutDuration, err := parseDuration("pool-acquire-timeout", poolAcquireTimeout)
 	if err != nil {
 		return err
@@ -1008,14 +951,11 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// Build pool configuration from resolved flag values.
 		// The PreRunE hook has already applied env var overrides to the flags.
 		//
-		// Compute the read pool connection budget. CLI values of 0 mean
-		// "auto-size from the read pool". ComputePoolBudget derives worker
-		// counts and semaphore limits from readPoolMaxConns, then validates
-		// that sufficient headroom remains for dynamic consumers.
+		// Compute the read pool connection budget. Latest reads (point-gets and
+		// prefix-range LISTs) are served directly from the read pool; the budget
+		// only carves out the dedicated watch pool and the replay semaphore,
+		// leaving the rest as headroom for direct reads.
 		poolBudget, budgetErr := postgresbackend.ComputePoolBudget(int(readPoolMaxConns), postgresbackend.PoolBudgetOverrides{
-			RangeMuxWorkers:   rangeMuxWorkers,
-			KeyLookupWorkers:  keyLookupWorkers,
-			EventFetchWorkers: eventFetchWorkers,
 			WatchConcurrency:  watchPoolMaxConns,
 			ReplayConcurrency: maxReplayConcurrency,
 		})
@@ -1023,11 +963,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("read pool budget validation failed: %w", budgetErr)
 		}
 
-		// Apply computed budget to worker counts and concurrency limits.
-		// These override the CLI zero-defaults with auto-sized values.
-		rangeMuxWorkers = poolBudget.RangeMuxWorkers
-		keyLookupWorkers = poolBudget.KeyLookupWorkers
-		eventFetchWorkers = poolBudget.EventFetchWorkers
+		// Apply computed budget (overrides the CLI zero-defaults with auto-sized values).
 		watchPoolMaxConns = poolBudget.WatchConcurrency
 		maxReplayConcurrency = poolBudget.ReplayConcurrency
 
@@ -1035,13 +971,26 @@ func runServer(cmd *cobra.Command, args []string) error {
 			"pool_size", poolBudget.PoolSize,
 			"read_pool_effective", poolBudget.ReadPoolEffectiveSize(),
 			"watch_pool", poolBudget.WatchPoolSize,
-			"range_mux", poolBudget.RangeMuxWorkers,
-			"klb", poolBudget.KeyLookupWorkers,
-			"efb", poolBudget.EventFetchWorkers,
 			"watch", poolBudget.WatchConcurrency,
 			"replay", poolBudget.ReplayConcurrency,
 			"headroom", poolBudget.Headroom,
 		)
+
+		// Resolve the range-materialization guard. -1 = auto: bound concurrent LIST
+		// responses at the read-pool headroom minus a reserve, so a LIST storm can
+		// hold most (but not all) connections, always leaving some for point-gets
+		// and visibility reads. 0 = unbounded; N>0 = exact.
+		if rangeMaxInflight < 0 {
+			reserve := poolBudget.Headroom / 10
+			if reserve < 8 {
+				reserve = 8
+			}
+			rangeMaxInflight = poolBudget.Headroom - reserve
+			if rangeMaxInflight < 1 {
+				rangeMaxInflight = 1
+			}
+			logger.Info("Range inflight guard auto-sized", "range_max_inflight", rangeMaxInflight)
+		}
 
 		// Watch pool min connections default to half the watch pool max
 		// (the historical default). An explicit --watch-pool-min-conns
@@ -1065,24 +1014,12 @@ func runServer(cmd *cobra.Command, args []string) error {
 			LeasePoolMaxConns:       leasePoolMaxConns,
 			LeasePoolMinConns:       leasePoolMinConns,
 			SyncCommit:              syncCommit,
-			RangeMuxWorkers:         rangeMuxWorkers,
 			MaxConnLifetime:         poolMaxConnLifetimeDuration,
 			MaxConnLifetimeJitter:   poolMaxConnLifetimeJitterDuration,
 			MaxConnIdleTime:         poolMaxConnIdleTimeDuration,
 			HealthCheckPeriod:       poolHealthCheckPeriodDuration,
 			WriteStatementCacheSize: writePoolStatementCache,
 			ReadStatementCacheSize:  readPoolStatementCache,
-			RangeMuxBatchSize:       rangeMuxBatchSize,
-			RangeMuxBatchWait:       rangeMuxBatchWaitDuration,
-			RangeMuxInputBuffer:     rangeMuxInputBuffer,
-			KeyLookupWorkers:        keyLookupWorkers,
-			KeyLookupBatchSize:      keyLookupBatchSize,
-			KeyLookupBatchWait:      keyLookupBatchWaitDuration,
-			KeyLookupInputBuffer:    keyLookupInputBuffer,
-			EventFetchWorkers:       eventFetchWorkers,
-			EventFetchBatchSize:     eventFetchBatchSize,
-			EventFetchBatchWait:     eventFetchBatchWaitDuration,
-			EventFetchInputBuffer:   eventFetchInputBuffer,
 			AcquireTimeout:          poolAcquireTimeoutDuration,
 			SequencerBatchSize:      sequencerBatchSize,
 			RevisionBlockSize:       revisionBlockSize,
@@ -1120,8 +1057,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// Batching configuration (resolved by PreRunE hook)
 		WriteBatchSize:   writeBatchSize,
 		WriteBatchWaitMs: writeBatchWaitMs,
-		ReadBatchSize:    readBatchSize,
-		ReadBatchWaitMs:  readBatchWaitMs,
 		// Request limits
 		MaxRequestBytes: maxRequestBytes,
 		MaxDeleteRange:  maxDeleteRange,
@@ -1134,8 +1069,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 		PGHostMetricsEnabled: pgHostMetricsEnabled,
 		// Worker tuning
 		WriteExecutors:   writeExecutors,
-		ReadWorkers:      readWorkers,
-		RangeMuxWorkers:  rangeMuxWorkers,
 		ProgressInterval: progressIntervalDuration,
 		SyncCommit:       syncCommit,
 		// gRPC server tuning (C1)
@@ -1202,20 +1135,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 		PoolHealthCheckPeriod:     poolHealthCheckPeriodDuration,
 		WritePoolStatementCache:   writePoolStatementCache,
 		ReadPoolStatementCache:    readPoolStatementCache,
-		// Range multiplexer tuning (C10)
-		RangeMuxBatchSize:   rangeMuxBatchSize,
-		RangeMuxBatchWait:   rangeMuxBatchWaitDuration,
-		RangeMuxInputBuffer: rangeMuxInputBuffer,
-		// Key lookup batcher tuning (C11)
-		KeyLookupWorkers:     keyLookupWorkers,
-		KeyLookupBatchSize:   keyLookupBatchSize,
-		KeyLookupBatchWait:   keyLookupBatchWaitDuration,
-		KeyLookupInputBuffer: keyLookupInputBuffer,
-		// Event fetch batcher tuning (C14)
-		EventFetchWorkers:     eventFetchWorkers,
-		EventFetchBatchSize:   eventFetchBatchSize,
-		EventFetchBatchWait:   eventFetchBatchWaitDuration,
-		EventFetchInputBuffer: eventFetchInputBuffer,
 		// Pool acquire timeout (defense-in-depth)
 		PoolAcquireTimeout: poolAcquireTimeoutDuration,
 		// Sequencer tuning (C12)

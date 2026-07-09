@@ -88,6 +88,8 @@ func main() {
 	flag.IntVar(&cfg.ListStormPageLimit, "liststorm-page-limit", cfg.ListStormPageLimit, "list-storm: page size for chunked LIST (0 = single unchunked Get)")
 	flag.IntVar(&cfg.ListStormInflight, "liststorm-inflight", cfg.ListStormInflight, "list-storm: global cap on concurrent in-flight LISTs (0 = unbounded)")
 	flag.BoolVar(&cfg.ListStormSkipPopulate, "liststorm-skip-populate", cfg.ListStormSkipPopulate, "list-storm: reuse existing dataset instead of populating")
+	flag.BoolVar(&cfg.ListStormCountOnly, "liststorm-count-only", cfg.ListStormCountOnly, "list-storm: issue count-only LISTs (minimal bytes; isolates server from network)")
+	flag.BoolVar(&cfg.ListStormKeysOnly, "liststorm-keys-only", cfg.ListStormKeysOnly, "list-storm: issue keys-only LISTs (no values; ~10x less network)")
 
 	flag.Parse()
 

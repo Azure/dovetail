@@ -39,12 +39,11 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().Int32Var(&writePoolMinConns, "write-pool-min-conns", 10, "")
 	cmd.Flags().Int32Var(&readPoolMaxConns, "read-pool-max-conns", 30, "")
 	cmd.Flags().Int32Var(&readPoolMinConns, "read-pool-min-conns", 10, "")
+	cmd.Flags().IntVar(&rangeMaxInflight, "range-max-inflight", -1, "")
 	cmd.Flags().Int32Var(&leasePoolMaxConns, "lease-pool-max-conns", 20, "")
 	cmd.Flags().Int32Var(&leasePoolMinConns, "lease-pool-min-conns", 5, "")
 	cmd.Flags().IntVar(&writeBatchSize, "write-batch-size", 1000, "")
 	cmd.Flags().IntVar(&writeBatchWaitMs, "write-batch-wait-ms", 10, "")
-	cmd.Flags().IntVar(&readBatchSize, "read-batch-size", 500, "")
-	cmd.Flags().IntVar(&readBatchWaitMs, "read-batch-wait-ms", 5, "")
 	cmd.Flags().StringVar(&leaderHeartbeatInterval, "leader-heartbeat-interval", "1s", "")
 	cmd.Flags().StringVar(&leaderLeaseTimeout, "leader-lease-timeout", "5s", "")
 	cmd.Flags().StringVar(&grpcAddress, "grpc-address", "127.0.0.1:50051", "")
@@ -55,8 +54,6 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&pgHealthEnabled, "pg-health-enabled", true, "")
 	cmd.Flags().BoolVar(&pgHostMetricsEnabled, "pg-host-metrics-enabled", true, "")
 	cmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "")
-	cmd.Flags().IntVar(&readWorkers, "read-workers", 4, "")
-	cmd.Flags().IntVar(&rangeMuxWorkers, "range-mux-workers", 4, "")
 	cmd.Flags().StringVar(&progressInterval, "progress-interval", "5s", "")
 	cmd.Flags().StringVar(&syncCommit, "sync-commit", "", "")
 	cmd.PersistentFlags().StringVar(&logLevel, "log-level", "INFO", "")
@@ -142,21 +139,10 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&readPoolStatementCache, "read-pool-statement-cache", 512, "")
 
 	// Range multiplexer tuning (C10)
-	cmd.Flags().IntVar(&rangeMuxBatchSize, "range-mux-batch-size", 500, "")
-	cmd.Flags().StringVar(&rangeMuxBatchWait, "range-mux-batch-wait", "2ms", "")
-	cmd.Flags().IntVar(&rangeMuxInputBuffer, "range-mux-input-buffer", 1000, "")
 
 	// Key lookup batcher tuning (C11)
-	cmd.Flags().IntVar(&keyLookupWorkers, "key-lookup-workers", 32, "")
-	cmd.Flags().IntVar(&keyLookupBatchSize, "key-lookup-batch-size", 1000, "")
-	cmd.Flags().StringVar(&keyLookupBatchWait, "key-lookup-batch-wait", "2ms", "")
-	cmd.Flags().IntVar(&keyLookupInputBuffer, "key-lookup-input-buffer", 10000, "")
 
 	// Event fetch batcher tuning (C14)
-	cmd.Flags().IntVar(&eventFetchWorkers, "event-fetch-workers", 8, "")
-	cmd.Flags().IntVar(&eventFetchBatchSize, "event-fetch-batch-size", 2000, "")
-	cmd.Flags().StringVar(&eventFetchBatchWait, "event-fetch-batch-wait", "2ms", "")
-	cmd.Flags().IntVar(&eventFetchInputBuffer, "event-fetch-input-buffer", 10000, "")
 
 	// Pool acquire timeout (defense-in-depth)
 	cmd.Flags().StringVar(&poolAcquireTimeout, "pool-acquire-timeout", "30s", "")
@@ -216,8 +202,6 @@ func resetFlags() {
 	readPoolMinConns = 0
 	writeBatchSize = 0
 	writeBatchWaitMs = 0
-	readBatchSize = 0
-	readBatchWaitMs = 0
 	leaderHeartbeatInterval = ""
 	leaderLeaseTimeout = ""
 	grpcAddress = ""
@@ -226,8 +210,6 @@ func resetFlags() {
 	adminMetricsDir = ""
 	adminMetricsMaxDisk = 0
 	writeExecutors = 0
-	readWorkers = 0
-	rangeMuxWorkers = 0
 	progressInterval = ""
 	syncCommit = ""
 	logLevel = ""
@@ -296,19 +278,8 @@ func resetFlags() {
 	writePoolStatementCache = 0
 	readPoolStatementCache = 0
 	// Range multiplexer tuning (C10)
-	rangeMuxBatchSize = 0
-	rangeMuxBatchWait = ""
-	rangeMuxInputBuffer = 0
 	// Key lookup batcher tuning (C11)
-	keyLookupWorkers = 0
-	keyLookupBatchSize = 0
-	keyLookupBatchWait = ""
-	keyLookupInputBuffer = 0
 	// Event fetch batcher tuning (C14)
-	eventFetchWorkers = 0
-	eventFetchBatchSize = 0
-	eventFetchBatchWait = ""
-	eventFetchInputBuffer = 0
 	// Pool acquire timeout (defense-in-depth)
 	poolAcquireTimeout = ""
 	// Sequencer tuning (C12)
@@ -430,12 +401,6 @@ func TestResolveEnvVars(t *testing.T) {
 			envVars:   map[string]string{"DOVETAIL_READ_POOL_MAX_CONNS": "60"},
 			checkFlag: "read-pool-max-conns",
 			want:      "60",
-		},
-		{
-			name:      "read-batch-size env var",
-			envVars:   map[string]string{"DOVETAIL_READ_BATCH_SIZE": "1000"},
-			checkFlag: "read-batch-size",
-			want:      "1000",
 		},
 		{
 			name:      "leader-lease-timeout env var",

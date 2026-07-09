@@ -6,7 +6,10 @@ package postgres
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
+
+	"github.com/Azure/dovetail/backend"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -126,5 +129,35 @@ func TestScanDirectLatestRows_ArenaMatchesGeneric(t *testing.T) {
 	}
 	if len(empty) != 0 {
 		t.Fatalf("empty: got %d rows", len(empty))
+	}
+}
+
+func TestBuildDirectLatestQuery_Shape(t *testing.T) {
+	opts := &backend.RangeQueryOptions{
+		StartKey: []byte("/a"), EndKey: []byte("/b"), Limit: 500,
+		MinModRevision: 10, SortTarget: backend.SortByKey, SortOrder: backend.SortAscend,
+	}
+	q, args := buildDirectLatestQuery(opts)
+	if !strings.Contains(q, "FROM kv_latest") || !strings.Contains(q, "ORDER BY") {
+		t.Fatalf("unexpected query: %s", q)
+	}
+	// Fetches Limit+1 to detect pagination.
+	if got := args[len(args)-1]; got != int64(501) {
+		t.Fatalf("limit arg = %v, want 501", got)
+	}
+	// key range + min mod revision + limit = 4 args.
+	if len(args) != 4 {
+		t.Fatalf("args = %d (%v), want 4", len(args), args)
+	}
+}
+
+func TestBuildCountQuery_Shape(t *testing.T) {
+	opts := &backend.RangeQueryOptions{StartKey: []byte("/p"), EndKey: []byte("/q")}
+	q, args := buildCountQuery(opts)
+	if !strings.Contains(q, "SELECT COUNT(*)") {
+		t.Fatalf("unexpected count query: %s", q)
+	}
+	if len(args) != 2 {
+		t.Fatalf("args = %d, want 2", len(args))
 	}
 }
