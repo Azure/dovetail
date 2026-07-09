@@ -76,8 +76,6 @@ type Options struct {
 	// Batching configuration
 	WriteBatchSize   int // Maximum commands per write batch
 	WriteBatchWaitMs int // Maximum wait time (ms) before flushing write batch
-	ReadBatchSize    int // Maximum queries per read batch
-	ReadBatchWaitMs  int // Maximum wait time (ms) before flushing read batch
 
 	// Test configuration
 	SkipInitialDiscovery bool // Skip initial WatchRegistry discovery for faster test startup
@@ -96,8 +94,6 @@ type Options struct {
 
 	// Worker tuning
 	WriteExecutors   int           // Number of parallel write executors (default 4)
-	ReadWorkers      int           // Number of read batcher workers (default 4)
-	RangeMuxWorkers  int           // Number of range query multiplexer workers (default 4)
 	ProgressInterval time.Duration // Interval for watch progress notifications (default 5s)
 	SyncCommit       string        // PostgreSQL synchronous_commit setting ("on"/"off"/"local")
 
@@ -175,23 +171,6 @@ type Options struct {
 	PoolHealthCheckPeriod     time.Duration // Interval between health checks on idle connections (default 30s)
 	WritePoolStatementCache   int           // Prepared statements cached per write connection (default 256)
 	ReadPoolStatementCache    int           // Prepared statements cached per read connection (default 512)
-
-	// Range multiplexer tuning (C10)
-	RangeMuxBatchSize   int           // Max queries per batch before flush (default 500)
-	RangeMuxBatchWait   time.Duration // Max time to wait before flush (default 2ms)
-	RangeMuxInputBuffer int           // Input channel buffer size per worker (default 1000)
-
-	// Key lookup batcher tuning (C11)
-	KeyLookupWorkers     int           // Number of dedicated key lookup workers (default 8)
-	KeyLookupBatchSize   int           // Max keys per batch before flush (default 500)
-	KeyLookupBatchWait   time.Duration // Max time to wait before flush (default 2ms)
-	KeyLookupInputBuffer int           // Input channel buffer size per worker (default 10000)
-
-	// Event fetch batcher tuning (C14)
-	EventFetchWorkers     int           // Number of dedicated event fetch workers (default 8)
-	EventFetchBatchSize   int           // Max event IDs per batch before flush (default 2000)
-	EventFetchBatchWait   time.Duration // Max time to wait before flush (default 2ms)
-	EventFetchInputBuffer int           // Input channel buffer size per worker (default 10000)
 
 	// Pool acquire timeout (defense-in-depth)
 	PoolAcquireTimeout time.Duration // Max time to wait for a pool connection when caller has no deadline (default 30s)
@@ -748,22 +727,6 @@ func (s *Server) Open(ctx context.Context) error {
 			logger.InfoContext(ctx, "Server opened", "section", "admin_metrics", "duration", time.Since(adminStart))
 		}
 	}
-
-	// Initialize ReadBatcher for postgres backend
-	// This is a postgres-specific optimization that uses connection pool access.
-	// The type assertion is kept here since ReadBatcher requires postgres-specific types.
-	readBatcherStart := time.Now()
-	if store, ok := s.store.(*Store); ok {
-		if pgBackend, ok := store.backend.(*postgres.Backend); ok {
-			store.readBatcher = NewReadBatcher(s.opts.ReadBatchSize, s.opts.ReadBatchWaitMs, s.opts.ReadWorkers)
-			// Wire the range query multiplexer for reduced connection overhead
-			// This routes range queries through dedicated long-lived connections
-			if multiplexer := pgBackend.GetRangeMultiplexer(); multiplexer != nil {
-				store.readBatcher.SetMultiplexer(multiplexer)
-			}
-		}
-	}
-	logger.InfoContext(ctx, "Server opened", "section", "read_batcher", "duration", time.Since(readBatcherStart))
 
 	// Note: loadLeases() removed for multi-instance support.
 	// Leases are now queried directly from PostgreSQL, allowing all instances

@@ -402,60 +402,22 @@ func extractResourceType(key string) string {
 
 // ---------- Read pipeline stats ----------
 
-// ReadPipelineSnapshot is the combined JSON-serializable snapshot for the
-// read pipeline: ReadBatcher (rb) and RangeQueryMultiplexer (rm). Single-key
-// gets and latest ranges are served directly from kv_latest, so there is no
-// longer a key-lookup batcher or event-fetch batcher.
+// ReadPipelineSnapshot is the JSON-serializable snapshot for the read pipeline.
+// Latest reads (single-key gets and prefix-range LISTs) are served directly from
+// kv_latest through the read pool, so there are no batcher/multiplexer counters to
+// report; the snapshot is retained (empty) for dashboard/route compatibility.
 type ReadPipelineSnapshot struct {
 	Timestamp time.Time `json:"ts"`
-	// ReadBatcher counters
-	RbBatchesExecuted  int64 `json:"rb_batches_executed"`
-	RbQueriesProcessed int64 `json:"rb_queries_processed"`
-	RbTotalQueryNs     int64 `json:"rb_total_query_ns"`
-	RbErrors           int64 `json:"rb_errors"`
-	// RangeQueryMultiplexer counters
-	RmBatchesExecuted  int64 `json:"rm_batches_executed"`
-	RmQueriesProcessed int64 `json:"rm_queries_processed"`
-	RmTotalQueryNs     int64 `json:"rm_total_query_ns"`
-	RmErrors           int64 `json:"rm_errors"`
-	RmReconnects       int64 `json:"rm_reconnects"`
 }
 
 func (c *AdminCollector) collectReadPipelineStats() {
-	store, ok := c.server.store.(*Store)
-	if !ok {
-		return
-	}
-
-	pgBackend, ok := store.backend.(*postgres.Backend)
-	if !ok {
-		return
-	}
-
-	var rb ReadBatcherStats
-	if store.readBatcher != nil {
-		rb = store.readBatcher.Stats()
-	}
-	rm := pgBackend.RangeMultiplexerStats()
-
-	snap := ReadPipelineSnapshot{
-		Timestamp:          time.Now(),
-		RbBatchesExecuted:  rb.BatchesExecuted,
-		RbQueriesProcessed: rb.QueriesProcessed,
-		RbTotalQueryNs:     rb.TotalQueryNs,
-		RbErrors:           rb.Errors,
-		RmBatchesExecuted:  rm.BatchesExecuted,
-		RmQueriesProcessed: rm.QueriesProcessed,
-		RmTotalQueryNs:     rm.TotalQueryNs,
-		RmErrors:           rm.Errors,
-		RmReconnects:       rm.Reconnects,
-	}
-
+	// Latest reads are served directly from the read pool with no batcher or
+	// multiplexer, so there are no read-pipeline counters to collect.
+	snap := ReadPipelineSnapshot{Timestamp: time.Now()}
 	data, err := json.Marshal(snap)
 	if err != nil {
 		return
 	}
-
 	if err := c.store.WriteSnapshot(categoryReadPipeline, data); err != nil {
 		logger.Debug("admin collector: failed to write read pipeline stats", "error", err)
 	}

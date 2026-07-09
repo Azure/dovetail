@@ -9,6 +9,7 @@ import (
 	"errors"
 
 	"github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
 
 	"github.com/Azure/dovetail/pkg/etcderrors"
@@ -19,13 +20,15 @@ import (
 func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.RangeRequest, responseRevision int64) (*etcdserverpb.RangeResponse, error) {
 	resp := &etcdserverpb.RangeResponse{Header: newResponseHeaderRevision(s.clusterInfo, responseRevision)}
 
-	// For latest Range queries (not historical, not single-key), use the single-hop
-	// direct-latest multiplexer path when the ReadBatcher is available. Otherwise we
-	// fall through to the snapshot path below (which materializes values from
-	// kv_events) — only reachable for non-postgres backends in tests.
+	// For latest Range queries (not historical, not single-key), serve directly
+	// from kv_latest via the read pool (one pooled query per request, no batching).
+	// Otherwise fall through to the snapshot path below (which materializes values
+	// from kv_events) — only reachable for non-postgres backends in tests.
 	if request.Revision == 0 && len(request.RangeEnd) > 0 {
-		if store, ok := s.store.(*Store); ok && store.readBatcher != nil {
-			return s.executeRangeViaMultiplexer(ctx, request, resp, store, responseRevision)
+		if store, ok := s.store.(*Store); ok {
+			if _, isPG := store.backend.(*postgres.Backend); isPG {
+				return s.executeRangeDirect(ctx, request, resp, store, responseRevision)
+			}
 		}
 	}
 
@@ -203,9 +206,10 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 	return resp, nil
 }
 
-// executeRangeViaMultiplexer handles latest Range queries using the multiplexed path.
-// This avoids per-query connection pool acquisition, reducing contention.
-func (s *Server) executeRangeViaMultiplexer(ctx context.Context, request *etcdserverpb.RangeRequest, resp *etcdserverpb.RangeResponse, store *Store, responseRevision int64) (*etcdserverpb.RangeResponse, error) {
+// executeRangeDirect handles latest Range queries by serving them directly from
+// kv_latest through the read pool (one pooled query per request; pgxpool blocks on
+// Acquire when the pool is saturated, bounding concurrency to the pool size).
+func (s *Server) executeRangeDirect(ctx context.Context, request *etcdserverpb.RangeRequest, resp *etcdserverpb.RangeResponse, store *Store, responseRevision int64) (*etcdserverpb.RangeResponse, error) {
 	// Bound concurrent LIST materialization to protect the heap under a list storm
 	// (thousands of simultaneous full-namespace LISTs). nil sem = unbounded.
 	if s.rangeInflightSem != nil {

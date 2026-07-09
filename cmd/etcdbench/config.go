@@ -44,6 +44,8 @@ type Config struct {
 	ListStormPageLimit    int           // Page size for chunked LIST; 0 = single unchunked Get (default 1000)
 	ListStormInflight     int           // Global cap on concurrent in-flight LISTs; 0 = unbounded (default 0)
 	ListStormSkipPopulate bool          // If true, do not populate the dataset (reuse existing keys)
+	ListStormCountOnly    bool          // If true, issue count-only LISTs (minimal bytes; isolates server from network)
+	ListStormKeysOnly     bool          // If true, issue keys-only LISTs (no values; ~10x less network)
 
 	// Duration
 	WarmupDuration   time.Duration // Duration of warm-up phase

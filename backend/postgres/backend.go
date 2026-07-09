@@ -27,11 +27,6 @@ const (
 
 // Connection pool and backend configuration constants.
 const (
-	// defaultRangeMultiplexerWorkers is the number of dedicated goroutines that
-	// process range queries. Each worker holds a long-lived connection to reduce
-	// acquisition overhead. Configurable via DOVETAIL_RANGE_MULTIPLEXER_WORKERS.
-	defaultRangeMultiplexerWorkers = 4
-
 	// defaultCleanupChannelBufferSize is the buffer capacity for the async
 	// snapshot cleanup channel. Sized large (16K) to prevent Rollback() calls
 	// from blocking the critical transaction path under high read throughput.
@@ -92,11 +87,8 @@ const (
 
 	// DefaultReadMaxConns is the default maximum number of connections in the
 	// read pool. The read pool budget is dynamically sized by ComputePoolBudget()
-	// in pool_sizing.go, which allocates connections to permanent workers
-	// (RangeQueryMultiplexer, KeyLookupBatcher, EventFetchBatcher), transient
-	// semaphore-gated consumers (watch, replay), and dynamic headroom.
-	//
-	// At pool=150: range_mux=4, klb=40, efb=8, watch=37, replay=10, headroom=51.
+	// to carve out the dedicated watch pool and the replay semaphore; direct range
+	// and point-get queries share the remaining headroom.
 	//
 	// NOTE: Total connections (150 read + 30 write + 128 lease = 308) exceed
 	// PostgreSQL's default max_connections=100. Production deployments must
@@ -151,10 +143,6 @@ type PoolConfig struct {
 	// and the WAL fsync dominates keepalive latency. Set to "on"/"local" to override.
 	LeaseSyncCommit string
 
-	// RangeMuxWorkers is the number of range query multiplexer workers.
-	// 0 means use the compiled default (4).
-	RangeMuxWorkers int
-
 	// Connection pool lifetime/health tuning (0 = use compiled default)
 	MaxConnLifetime       time.Duration // Max lifetime of a connection before replacement (default: 30m)
 	MaxConnLifetimeJitter time.Duration // Randomness added to conn lifetimes to prevent thundering herd (default: 5m)
@@ -164,30 +152,6 @@ type PoolConfig struct {
 	// Statement cache sizes (0 = use compiled default)
 	WriteStatementCacheSize int // Prepared statements cached per write connection (default: 256)
 	ReadStatementCacheSize  int // Prepared statements cached per read connection (default: 512)
-
-	// Range multiplexer config (0 = use compiled default)
-	RangeMuxBatchSize   int           // Max queries per batch before flush (default: 500)
-	RangeMuxBatchWait   time.Duration // Max time to wait before flush (default: 2ms)
-	RangeMuxInputBuffer int           // Input channel buffer size per worker (default: 1000)
-
-	// Retained read-pool sizing knobs (formerly the key-lookup batcher config).
-	// Single-key gets are now served directly from kv_latest with no batcher, but
-	// KeyLookupWorkers still contributes to read-pool budget sizing so the pool has
-	// enough connections for the direct point-get path. The batch/wait/buffer knobs
-	// are no longer used and kept only for config/flag compatibility.
-	KeyLookupWorkers     int           // Read-pool budget contribution for point-get connections
-	KeyLookupBatchSize   int           // Unused (retained for compatibility)
-	KeyLookupBatchWait   time.Duration // Unused (retained for compatibility)
-	KeyLookupInputBuffer int           // Unused (retained for compatibility)
-
-	// Retained read-pool sizing knobs (formerly the event-fetch batcher config).
-	// The event-fetch batcher was removed now that latest reads are served directly
-	// from kv_latest; EventFetchWorkers still contributes to read-pool budget sizing.
-	// The batch/wait/buffer knobs are unused, kept only for config/flag compatibility.
-	EventFetchWorkers     int           // Read-pool budget contribution (formerly EFB workers)
-	EventFetchBatchSize   int           // Unused (retained for compatibility)
-	EventFetchBatchWait   time.Duration // Unused (retained for compatibility)
-	EventFetchInputBuffer int           // Unused (retained for compatibility)
 
 	// Pool acquire timeout (0 = use context timeout only, no pool-level deadline)
 	AcquireTimeout time.Duration // Max time to wait for a connection from the pool (default: 30s)
@@ -308,11 +272,10 @@ func prewarmPool(ctx context.Context, pool *pgxpool.Pool, count int32) error {
 
 // Backend implements the backend.Backend interface for PostgreSQL
 type Backend struct {
-	pool               *pgxpool.Pool          // Write pool - for transactions and writes
-	readPool           *pgxpool.Pool          // Read pool - dedicated for snapshots/reads (higher concurrency)
-	watchPool          *pgxpool.Pool          // Watch pool - dedicated for watch snapshot queries (nil if not configured)
-	leasePool          *pgxpool.Pool          // Lease pool - dedicated for lease write operations (nil if not configured)
-	rangeMultiplexer   *RangeQueryMultiplexer // Multiplexer for range queries (reduces connection overhead)
+	pool               *pgxpool.Pool // Write pool - for transactions and writes
+	readPool           *pgxpool.Pool // Read pool - dedicated for snapshots/reads (higher concurrency)
+	watchPool          *pgxpool.Pool // Watch pool - dedicated for watch snapshot queries (nil if not configured)
+	leasePool          *pgxpool.Pool // Lease pool - dedicated for lease write operations (nil if not configured)
 	clusterID          uint64
 	ctx                context.Context    // Backend-level context for cancellation
 	cancel             context.CancelFunc // Cancel function to stop pending operations
@@ -323,6 +286,12 @@ type Backend struct {
 	revisionBlockSize  int64              // Configurable revision block size for sequence allocation
 	sequencerBatchSize uint64             // Configurable sequencer batch size (0 = use default)
 	acquireTimeout     time.Duration      // Safety net timeout for pool.Acquire when caller lacks deadline
+
+	// rangeKeyArenaHint/rangeValArenaHint carry a running (approximate, lock-free)
+	// estimate of recent LIST page key/value byte sizes, used to pre-size the scan
+	// arenas in RangeLatestDirect and avoid growth reallocations on large pages.
+	rangeKeyArenaHint atomic.Int64
+	rangeValArenaHint atomic.Int64
 
 	// notifySupport caches the result of ProbeNotify. supportsNotifyKnown=false
 	// indicates the backend has not been probed yet.
@@ -707,30 +676,6 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		acquireTimeout:     acquireTimeout,
 	}
 
-	// Initialize the range query multiplexer with dedicated connections.
-	// This reduces connection acquisition overhead and improves statement cache hits.
-	numMultiplexerWorkers := cfg.RangeMuxWorkers
-	if numMultiplexerWorkers <= 0 {
-		numMultiplexerWorkers = defaultRangeMultiplexerWorkers
-	}
-	rmConfig := DefaultRangeMultiplexerConfig()
-	rmConfig.NumWorkers = numMultiplexerWorkers
-	if cfg.RangeMuxBatchSize > 0 {
-		rmConfig.MaxBatchSize = cfg.RangeMuxBatchSize
-	}
-	if cfg.RangeMuxBatchWait > 0 {
-		rmConfig.MaxBatchWait = cfg.RangeMuxBatchWait
-	}
-	if cfg.RangeMuxInputBuffer > 0 {
-		rmConfig.InputBufferSize = cfg.RangeMuxInputBuffer
-	}
-	b.rangeMultiplexer = NewRangeQueryMultiplexer(readPool, rmConfig)
-
-	logger.Info("RangeMultiplexer initialized",
-		"workers", rmConfig.NumWorkers,
-		"maxBatchSize", rmConfig.MaxBatchSize,
-		"maxBatchWaitMs", rmConfig.MaxBatchWait.Milliseconds())
-
 	// Start cleanup workers to handle async snapshot cleanup.
 	for i := 0; i < defaultCleanupWorkers; i++ {
 		b.cleanupWg.Add(1)
@@ -1077,20 +1022,6 @@ func (b *Backend) PoolMinConns() (write, read, watchPool, lease int32) {
 	return
 }
 
-// GetRangeMultiplexer returns the range query multiplexer for efficient batched reads
-func (b *Backend) GetRangeMultiplexer() *RangeQueryMultiplexer {
-	return b.rangeMultiplexer
-}
-
-// RangeMultiplexerStats returns a snapshot of performance counters for the range
-// query multiplexer. Returns zero-value stats if the multiplexer is not initialized.
-func (b *Backend) RangeMultiplexerStats() RangeMultiplexerStats {
-	if b.rangeMultiplexer == nil {
-		return RangeMultiplexerStats{}
-	}
-	return b.rangeMultiplexer.Stats()
-}
-
 // GetLatestEventDirect fetches the latest event for a key with a single-hop pool
 // query against kv_latest, which stores the current value inline. It does not use
 // the key-lookup batcher or any event cache — the value comes directly from
@@ -1156,12 +1087,6 @@ func (b *Backend) Close() error {
 
 	// Mark backend as closed before closing channel to prevent sends from panicking
 	b.closed.Store(true)
-
-	// Close the range multiplexer first - this releases its dedicated connections
-	// back to the pool before we close the pools
-	if b.rangeMultiplexer != nil {
-		b.rangeMultiplexer.Close()
-	}
 
 	// Close cleanup channel and wait for workers to finish draining.
 	// Workers will process remaining items when they see ctx.Done().

@@ -176,9 +176,6 @@ type Store struct {
 	// test hook: if non-nil, used to persist compacted revision instead of real txn logic
 	setCompactedRevisionFn func(ctx context.Context, revision int64) error
 
-	// ReadBatcher for batching range queries
-	readBatcher *ReadBatcher
-
 	// RevisionSequencer for in-memory revision allocation and watermark tracking.
 	// Replaces WatermarkManager with in-memory block allocation and range tracking.
 	// Only allocates blocks from DB, all range state is tracked in memory.
@@ -494,11 +491,6 @@ func (s *Store) Close() error {
 
 	// Cancel context to signal all workers to shutdown
 	s.cancelFn()
-
-	// Close the read batcher if initialized
-	if s.readBatcher != nil {
-		s.readBatcher.Close()
-	}
 
 	// Close sequence manager (closes all pattern sequencers)
 	if err := s.sequenceManager.Close(); err != nil {
@@ -1112,23 +1104,14 @@ func (s *Store) listenForCompactionUpdates(ctx context.Context) {
 	}
 }
 
-// RangeLatestDirect submits a latest range query through the ReadBatcher/multiplexer
-// and returns full serving rows directly from kv_latest — the single-hop path with
-// no second hop to kv_events. The caller must ensure the ReadBatcher is initialized
-// (postgres backend); non-postgres backends use the snapshot path in range_query.go.
+// RangeLatestDirect serves a latest range query directly from kv_latest via the
+// read pool (single-hop, no second hop to kv_events; one pooled query per request,
+// no batching). Requires the postgres backend; non-postgres backends use the
+// snapshot path in range_query.go.
 func (s *Store) RangeLatestDirect(ctx context.Context, opts *backend.RangeQueryOptions) ([]postgres.DirectLatestRow, int64, bool, error) {
-	query := RangeQuery{
-		StartKey:          opts.StartKey,
-		EndKey:            opts.EndKey,
-		Limit:             opts.Limit,
-		MinModRevision:    opts.MinModRevision,
-		MaxModRevision:    opts.MaxModRevision,
-		MinCreateRevision: opts.MinCreateRevision,
-		MaxCreateRevision: opts.MaxCreateRevision,
-		SortTarget:        opts.SortTarget,
-		SortOrder:         opts.SortOrder,
-		CountOnly:         opts.CountOnly,
+	pgBackend, ok := s.backend.(*postgres.Backend)
+	if !ok {
+		return nil, 0, false, errors.New("backend does not support direct range queries")
 	}
-
-	return s.readBatcher.SubmitDirect(ctx, query)
+	return pgBackend.RangeLatestDirect(ctx, opts)
 }

@@ -212,9 +212,22 @@ func listOnce(ctx context.Context, cfg Config, userAgent string, stats *listStor
 
 	prefix := cfg.ListStormPrefix
 
+	// Count-only: a single count request over the prefix (no rows, minimal bytes).
+	if cfg.ListStormCountOnly {
+		resp, gerr := cli.Get(ctx, prefix, clientv3.WithPrefix(), clientv3.WithCountOnly())
+		if gerr != nil {
+			return 0, 0, gerr
+		}
+		return int(resp.Count), 0, nil
+	}
+
 	// Unchunked: a single Get returns the whole namespace in one response.
 	if cfg.ListStormPageLimit <= 0 {
-		resp, gerr := cli.Get(ctx, prefix, clientv3.WithPrefix())
+		opts := []clientv3.OpOption{clientv3.WithPrefix()}
+		if cfg.ListStormKeysOnly {
+			opts = append(opts, clientv3.WithKeysOnly())
+		}
+		resp, gerr := cli.Get(ctx, prefix, opts...)
 		if gerr != nil {
 			return 0, 0, gerr
 		}
@@ -229,10 +242,14 @@ func listOnce(ctx context.Context, cfg Config, userAgent string, stats *listStor
 	// each page so peak memory is one page rather than the whole namespace.
 	rangeEnd := clientv3.GetPrefixRangeEnd(prefix)
 	fetch := func(ctx context.Context, startKey string) (int, int64, []byte, bool, error) {
-		resp, gerr := cli.Get(ctx, startKey,
+		opts := []clientv3.OpOption{
 			clientv3.WithRange(rangeEnd),
 			clientv3.WithLimit(int64(cfg.ListStormPageLimit)),
-		)
+		}
+		if cfg.ListStormKeysOnly {
+			opts = append(opts, clientv3.WithKeysOnly())
+		}
+		resp, gerr := cli.Get(ctx, startKey, opts...)
 		if gerr != nil {
 			return 0, 0, nil, false, gerr
 		}

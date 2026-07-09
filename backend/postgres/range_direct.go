@@ -1,0 +1,348 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package postgres
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+
+	"github.com/Azure/dovetail/backend"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// DirectLatestRow contains all fields needed to serve a latest Range response
+// directly from kv_latest in a single hop (value stored inline).
+type DirectLatestRow struct {
+	Key            []byte
+	Value          []byte
+	EventID        int64
+	Revision       int64
+	ModRevision    int64
+	CreateRevision int64
+	LeaseID        int64
+	Version        int64
+	EventType      int16
+}
+
+// initialLatestEntryCapacity is the initial slice capacity for collecting
+// range query results. Sized to avoid early re-allocations for typical result sets.
+const initialLatestEntryCapacity = 100
+
+// RangeLatestDirect serves a latest prefix-range (LIST) query directly against the
+// read pool — one pooled query per request, no batching. pgxpool acquires (and
+// blocks on) a connection per call, so concurrency is bounded by the read pool
+// size; excess requests wait for a free connection. This replaces the former
+// ReadBatcher/RangeQueryMultiplexer path, which serialized queries onto a small set
+// of dedicated connections.
+//
+// For non-count requests it fetches Limit+1 rows to detect pagination, trims to
+// Limit, and (only when there are more pages) issues a COUNT to satisfy the etcd
+// RangeResponse.Count contract. Rows are scanned with the arena-consolidating
+// scanner to keep GC pressure low on large pages.
+func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQueryOptions) ([]DirectLatestRow, int64, bool, error) {
+	if opts.CountOnly {
+		query, args := buildCountQuery(opts)
+		var count int64
+		if err := b.readPool.QueryRow(ctx, query, args...).Scan(&count); err != nil {
+			return nil, 0, false, fmt.Errorf("range count query failed: %w", err)
+		}
+		return []DirectLatestRow{}, count, false, nil
+	}
+
+	query, args := buildDirectLatestQuery(opts)
+
+	// Pre-size the scan arenas from a running (approximate, lock-free) estimate of
+	// recent page sizes to avoid growth reallocations on large pages.
+	keyHint := int(b.rangeKeyArenaHint.Load())
+	valHint := int(b.rangeValArenaHint.Load())
+
+	rows, err := b.readPool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("range query failed: %w", err)
+	}
+	directRows, keyLen, valLen, err := scanDirectLatestRowsHinted(rows, keyHint, valHint)
+	rows.Close()
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("range scan failed: %w", err)
+	}
+	b.rangeKeyArenaHint.Store(int64((keyHint*3 + keyLen) / 4))
+	b.rangeValArenaHint.Store(int64((valHint*3 + valLen) / 4))
+
+	// Determine hasMore and trim (we fetched Limit+1).
+	hasMore := false
+	if opts.Limit > 0 && int64(len(directRows)) > opts.Limit {
+		hasMore = true
+		directRows = directRows[:opts.Limit]
+	}
+
+	// When paginating, get the total count of matching keys to satisfy the etcd
+	// RangeResponse.Count contract.
+	count := int64(len(directRows))
+	if hasMore {
+		countQuery, countArgs := buildCountQuery(opts)
+		var total int64
+		if cerr := b.readPool.QueryRow(ctx, countQuery, countArgs...).Scan(&total); cerr == nil {
+			count = total
+		}
+	}
+
+	if directRows == nil {
+		directRows = []DirectLatestRow{}
+	}
+	return directRows, count, hasMore, nil
+}
+
+// buildDirectLatestQuery builds a query that returns full serving data (including
+// the value) directly from kv_latest for ANY latest (non-count) range request,
+// eliminating the second hop to kv_events. It supports all sort targets and
+// orders, plus mod/create-revision filters, using kv_latest's denormalized
+// columns. Only historical (Revision != 0) reads still need kv_events.
+func buildDirectLatestQuery(opts *backend.RangeQueryOptions) (string, []interface{}) {
+	orderBy := buildOrderByClause(opts.SortTarget, opts.SortOrder)
+
+	whereClause := "l.key >= $1 AND l.event_type = 0"
+	args := []interface{}{opts.StartKey}
+	argNum := 2
+
+	if len(opts.EndKey) > 0 {
+		whereClause += fmt.Sprintf(" AND l.key < $%d", argNum)
+		args = append(args, opts.EndKey)
+		argNum++
+	}
+
+	// Revision filters against kv_latest's denormalized columns.
+	if opts.MinModRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.mod_revision >= $%d", argNum)
+		args = append(args, opts.MinModRevision)
+		argNum++
+	}
+	if opts.MaxModRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.mod_revision <= $%d", argNum)
+		args = append(args, opts.MaxModRevision)
+		argNum++
+	}
+	if opts.MinCreateRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.create_revision >= $%d", argNum)
+		args = append(args, opts.MinCreateRevision)
+		argNum++
+	}
+	if opts.MaxCreateRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.create_revision <= $%d", argNum)
+		args = append(args, opts.MaxCreateRevision)
+		argNum++
+	}
+
+	limitClause := ""
+	if opts.Limit > 0 {
+		limitClause = fmt.Sprintf(" LIMIT $%d", argNum)
+		args = append(args, opts.Limit+1)
+	}
+
+	query := fmt.Sprintf(`
+		SELECT l.key, l.value, l.event_id, l.revision, l.mod_revision, l.create_revision,
+		       COALESCE(l.lease_id, 0), COALESCE(l.version, 1), l.event_type
+		FROM kv_latest l
+		WHERE %s
+		ORDER BY %s%s
+	`, whereClause, orderBy, limitClause)
+	return query, args
+}
+
+// buildCountQuery builds a COUNT(*) query for CountOnly mode and pagination totals.
+func buildCountQuery(opts *backend.RangeQueryOptions) (string, []interface{}) {
+	whereClause := "l.key >= $1 AND l.event_type = 0"
+	args := []interface{}{opts.StartKey}
+	argNum := 2
+
+	if len(opts.EndKey) > 0 {
+		whereClause += fmt.Sprintf(" AND l.key < $%d", argNum)
+		args = append(args, opts.EndKey)
+		argNum++
+	}
+
+	// Revision filters
+	if opts.MinModRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.mod_revision >= $%d", argNum)
+		args = append(args, opts.MinModRevision)
+		argNum++
+	}
+	if opts.MaxModRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.mod_revision <= $%d", argNum)
+		args = append(args, opts.MaxModRevision)
+		argNum++
+	}
+	if opts.MinCreateRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.create_revision >= $%d", argNum)
+		args = append(args, opts.MinCreateRevision)
+		argNum++
+	}
+	if opts.MaxCreateRevision > 0 {
+		whereClause += fmt.Sprintf(" AND l.create_revision <= $%d", argNum)
+		args = append(args, opts.MaxCreateRevision)
+	}
+
+	query := fmt.Sprintf(`
+		SELECT COUNT(*)
+		FROM kv_latest l
+		WHERE %s
+	`, whereClause)
+
+	return query, args
+}
+
+// buildOrderByClause builds the ORDER BY clause based on SortTarget and SortOrder.
+func buildOrderByClause(target backend.SortTarget, order backend.SortOrder) string {
+	var primaryCol string
+	switch target {
+	case backend.SortByKey:
+		primaryCol = "l.key"
+	case backend.SortByCreate:
+		primaryCol = "l.create_revision"
+	case backend.SortByMod:
+		primaryCol = "l.mod_revision"
+	case backend.SortByVersion:
+		primaryCol = "l.version"
+	case backend.SortByValue:
+		// Value is now stored inline in kv_latest, so sort on it directly.
+		// Postgres bytea ordering matches etcd's lexicographic value ordering.
+		primaryCol = "l.value"
+	default:
+		primaryCol = "l.key"
+	}
+
+	direction := "ASC"
+	if order == backend.SortDescend {
+		direction = "DESC"
+	}
+
+	// Add secondary sort by key for deterministic ordering when primary values are equal
+	if target == backend.SortByKey {
+		return fmt.Sprintf("%s %s", primaryCol, direction)
+	}
+	return fmt.Sprintf("%s %s, l.key %s", primaryCol, direction, direction)
+}
+
+// scanDirectLatestRows scans pgx.Rows into a slice of DirectLatestRow.
+func scanDirectLatestRows(rows pgx.Rows) ([]DirectLatestRow, error) {
+	result, _, _, err := scanDirectLatestRowsHinted(rows, 0, 0)
+	return result, err
+}
+
+// scanDirectLatestRowsHinted consolidates every row's key/value bytes into two
+// per-page arena buffers (one allocation each), decoding the fixed-width scalar
+// columns directly from the binary wire via RawValues (no allocation). Per-row
+// Key/Value are resolved as capped sub-slices AFTER the scan completes, since an
+// append that reallocates an arena would otherwise invalidate slices taken
+// mid-scan. Object count drops from ~2N/page to a handful, which is what keeps the
+// server off the GC-bound path under a LIST storm. keyHint/valHint pre-size the
+// arenas to avoid growth reallocations; the realized sizes are returned so the
+// caller can maintain a running estimate. Falls back to the generic allocating
+// scan if the result is not in binary wire format.
+func scanDirectLatestRowsHinted(rows pgx.Rows, keyHint, valHint int) (result []DirectLatestRow, keyLen, valLen int, err error) {
+	fds := rows.FieldDescriptions()
+	if len(fds) < 9 || !allBinaryFormat(fds) {
+		result, err = scanDirectLatestRowsGeneric(rows)
+		return result, 0, 0, err
+	}
+
+	result = make([]DirectLatestRow, 0, initialLatestEntryCapacity)
+	type span struct {
+		kOff, kLen, vOff, vLen int
+		vNull                  bool
+	}
+	spans := make([]span, 0, initialLatestEntryCapacity)
+	keyArena := make([]byte, 0, keyHint)
+	valArena := make([]byte, 0, valHint)
+
+	for rows.Next() {
+		// RawValues bytes are only valid until the next Next(); copy immediately.
+		raw := rows.RawValues()
+		if len(raw) < 9 {
+			return nil, 0, 0, fmt.Errorf("unexpected column count %d in direct-latest row", len(raw))
+		}
+
+		sp := span{kOff: len(keyArena), kLen: len(raw[0])}
+		keyArena = append(keyArena, raw[0]...)
+		if raw[1] == nil {
+			sp.vNull = true
+		} else {
+			sp.vOff = len(valArena)
+			sp.vLen = len(raw[1])
+			valArena = append(valArena, raw[1]...)
+		}
+		spans = append(spans, sp)
+
+		result = append(result, DirectLatestRow{
+			EventID:        decBinInt64(raw[2]),
+			Revision:       decBinInt64(raw[3]),
+			ModRevision:    decBinInt64(raw[4]),
+			CreateRevision: decBinInt64(raw[5]),
+			LeaseID:        decBinInt64(raw[6]),
+			Version:        decBinInt64(raw[7]),
+			EventType:      decBinInt16(raw[8]),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, 0, err
+	}
+
+	for i := range result {
+		sp := spans[i]
+		result[i].Key = keyArena[sp.kOff : sp.kOff+sp.kLen : sp.kOff+sp.kLen]
+		if !sp.vNull {
+			result[i].Value = valArena[sp.vOff : sp.vOff+sp.vLen : sp.vOff+sp.vLen]
+		}
+	}
+	return result, len(keyArena), len(valArena), nil
+}
+
+// scanDirectLatestRowsGeneric is the allocating fallback used when the result is
+// not in binary wire format.
+func scanDirectLatestRowsGeneric(rows pgx.Rows) ([]DirectLatestRow, error) {
+	result := make([]DirectLatestRow, 0, initialLatestEntryCapacity)
+	for rows.Next() {
+		var row DirectLatestRow
+		if err := rows.Scan(
+			&row.Key, &row.Value, &row.EventID, &row.Revision,
+			&row.ModRevision, &row.CreateRevision, &row.LeaseID,
+			&row.Version, &row.EventType,
+		); err != nil {
+			return nil, err
+		}
+		result = append(result, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// allBinaryFormat reports whether every column is in binary wire format.
+func allBinaryFormat(fds []pgconn.FieldDescription) bool {
+	for i := range fds {
+		if fds[i].Format != pgx.BinaryFormatCode {
+			return false
+		}
+	}
+	return true
+}
+
+// decBinInt64 decodes a big-endian binary int8 column; 0 for NULL/short input.
+func decBinInt64(b []byte) int64 {
+	if len(b) < 8 {
+		return 0
+	}
+	return int64(binary.BigEndian.Uint64(b))
+}
+
+// decBinInt16 decodes a big-endian binary int2 column; 0 for NULL/short input.
+func decBinInt16(b []byte) int16 {
+	if len(b) < 2 {
+		return 0
+	}
+	return int16(binary.BigEndian.Uint16(b))
+}
