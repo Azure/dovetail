@@ -507,8 +507,8 @@ func newTestExecutor(maxBatchSize int) *Executor {
 		maxBatchSize:   maxBatchSize,
 		maxBatchWaitMs: 50, // short safety timer for tests
 		metrics:        metrics,
-		activeKeys:     make(map[string]*inFlightBatch, maxBatchSize*maxInFlightBatchesPerExecutor),
 	}
+	cq.initKeyShards(maxBatchSize * maxInFlightBatchesPerExecutor)
 	cq.ctx, cq.cancel = context.WithCancel(context.Background())
 
 	cmdSlicePtr := batchCommandsPool.Get().(*[]*QueuedCommand)
@@ -803,7 +803,8 @@ func newInFlightBatch(keys ...string) *inFlightBatch {
 func TestActiveKeys_CrossExecutorSerialization(t *testing.T) {
 	t.Parallel()
 
-	cq := &CommandQueue{activeKeys: make(map[string]*inFlightBatch)}
+	cq := &CommandQueue{}
+	cq.initKeyShards(16)
 
 	// Batch 1 (imagine executor A) owns {a, b}. No prior owner → no wait.
 	b1 := newInFlightBatch("a", "b")
@@ -837,7 +838,8 @@ func TestActiveKeys_CrossExecutorSerialization(t *testing.T) {
 func TestActiveKeys_DedupesMultipleSharedKeys(t *testing.T) {
 	t.Parallel()
 
-	cq := &CommandQueue{activeKeys: make(map[string]*inFlightBatch)}
+	cq := &CommandQueue{}
+	cq.initKeyShards(16)
 	owner := newInFlightBatch("x", "y")
 	cq.registerBatchAndWaits(owner)
 
