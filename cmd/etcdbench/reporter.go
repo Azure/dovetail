@@ -19,6 +19,7 @@ const (
 	OpPut    OpType = "put"
 	OpTxn    OpType = "txn"
 	OpRange  OpType = "range"
+	OpList   OpType = "list"
 	OpWatch  OpType = "watch_delivery"
 	OpDelete OpType = "delete"
 	OpLease  OpType = "lease"

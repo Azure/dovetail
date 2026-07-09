@@ -73,11 +73,21 @@ func main() {
 
 	// Mode
 	var mode string
-	flag.StringVar(&mode, "mode", "full", "Benchmark mode: full (default CL2 simulation), delete (focused delete benchmark), or load (write a dataset and exit)")
+	flag.StringVar(&mode, "mode", "full", "Benchmark mode: full (default CL2 simulation), delete (focused delete benchmark), load (write a dataset and exit), or liststorm (thundering-herd full-namespace LIST)")
 
 	// Clients
 	var numClients int
 	flag.IntVar(&numClients, "clients", 10, "Number of etcd client connections")
+
+	// List-storm flags (--mode=liststorm)
+	flag.IntVar(&cfg.ListStormPods, "liststorm-pods", cfg.ListStormPods, "list-storm: number of lister pods")
+	flag.IntVar(&cfg.ListStormReqsPerPod, "liststorm-reqs-per-pod", cfg.ListStormReqsPerPod, "list-storm: concurrent LISTs per pod")
+	flag.IntVar(&cfg.ListStormMaxRetries, "liststorm-max-retries", cfg.ListStormMaxRetries, "list-storm: max attempts per LIST")
+	flag.DurationVar(&cfg.ListStormBackoffStep, "liststorm-backoff-step", cfg.ListStormBackoffStep, "list-storm: linear backoff step (sleep = attempt*step)")
+	flag.StringVar(&cfg.ListStormPrefix, "liststorm-prefix", cfg.ListStormPrefix, "list-storm: key prefix to LIST")
+	flag.IntVar(&cfg.ListStormPageLimit, "liststorm-page-limit", cfg.ListStormPageLimit, "list-storm: page size for chunked LIST (0 = single unchunked Get)")
+	flag.IntVar(&cfg.ListStormInflight, "liststorm-inflight", cfg.ListStormInflight, "list-storm: global cap on concurrent in-flight LISTs (0 = unbounded)")
+	flag.BoolVar(&cfg.ListStormSkipPopulate, "liststorm-skip-populate", cfg.ListStormSkipPopulate, "list-storm: reuse existing dataset instead of populating")
 
 	flag.Parse()
 
@@ -105,6 +115,19 @@ func main() {
 		}
 		if !explicitFlags["namespaces"] {
 			cfg.Namespaces = 100
+		}
+	}
+
+	// Apply list-storm defaults (scenario: 150k ConfigMaps x 1024B) for flags the
+	// user didn't explicitly set.
+	if mode == "liststorm" {
+		explicitFlags := map[string]bool{}
+		flag.Visit(func(f *flag.Flag) { explicitFlags[f.Name] = true })
+		if !explicitFlags["keys"] {
+			totalKeys = 150000
+		}
+		if !explicitFlags["value-size"] {
+			cfg.ValueSize = 1024
 		}
 	}
 
@@ -201,8 +224,13 @@ func main() {
 			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
 			os.Exit(1)
 		}
+	case "liststorm":
+		if err := runListStorm(ctx, clients, cfg, totalKeys, reporter); err != nil && err != context.Canceled {
+			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
+			os.Exit(1)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: full, delete, load)\n", mode)
+		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: full, delete, load, liststorm)\n", mode)
 		os.Exit(1)
 	}
 }
