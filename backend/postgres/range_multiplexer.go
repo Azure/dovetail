@@ -5,6 +5,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/Azure/dovetail/backend"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -116,6 +118,11 @@ type rangeWorker struct {
 	ctx          context.Context
 	maxBatchSize int
 	maxBatchWait time.Duration
+
+	// Running estimate of per-page key/value arena sizes, used to pre-size the
+	// scan arenas and avoid growth reallocations on large LIST pages.
+	keyArenaHint int
+	valArenaHint int
 }
 
 // NewRangeQueryMultiplexer creates a new multiplexer with the given configuration.
@@ -395,8 +402,12 @@ func (w *rangeWorker) executeBatch() {
 				continue
 			}
 
-			directRows, err := scanDirectLatestRows(rows)
+			directRows, keyLen, valLen, err := scanDirectLatestRowsHinted(rows, w.keyArenaHint, w.valArenaHint)
 			rows.Close()
+			// Update the per-worker arena size estimate (decaying toward the last
+			// realized size) so the next large page pre-sizes its arenas.
+			w.keyArenaHint = (w.keyArenaHint*3 + keyLen) / 4
+			w.valArenaHint = (w.valArenaHint*3 + valLen) / 4
 
 			if err != nil && isConnectionError(err) {
 				needsReconnect = true
@@ -515,7 +526,97 @@ func buildDirectLatestQuery(req *RangeRequest) (string, []interface{}) {
 }
 
 // scanDirectLatestRows scans pgx.Rows into a slice of DirectLatestRow.
+//
+// The hot LIST path returns thousands of rows per page, each carrying a key and a
+// (up to multi-KB) value. Scanning each column with rows.Scan makes pgx allocate a
+// fresh []byte per key and per value — ~2 tiny heap objects per row, i.e. thousands
+// per page. Under a LIST storm that allocation churn makes the server GC-bound
+// (mark/sweep cost scales with object count), starving the range workers.
+//
+// This fast path instead consolidates every row's key/value bytes into two
+// per-page arena buffers (one allocation each, grown by append), decoding the
+// fixed-width scalar columns directly from the binary wire bytes via RawValues (no
+// allocation). Per-row Key/Value are resolved as sub-slices of the arenas AFTER the
+// scan completes, since an append that reallocates an arena would otherwise
+// invalidate slices taken mid-scan. Object count drops from ~2N/page to a handful.
+//
+// It falls back to the generic allocating scan if the result columns are not in
+// binary wire format (they always are for the multiplexer's prepared batch, but the
+// guard keeps correctness if that ever changes).
 func scanDirectLatestRows(rows pgx.Rows) ([]DirectLatestRow, error) {
+	result, _, _, err := scanDirectLatestRowsHinted(rows, 0, 0)
+	return result, err
+}
+
+// scanDirectLatestRowsHinted is the hinted variant used on the hot path. keyHint
+// and valHint pre-size the per-page key/value arenas to avoid the ~log2(N)
+// reallocations (and their intermediate garbage — roughly a second copy of the
+// value bytes) incurred by growing from empty on a multi-MB LIST page. It returns
+// the realized arena byte sizes so the caller can maintain a running estimate.
+func scanDirectLatestRowsHinted(rows pgx.Rows, keyHint, valHint int) (result []DirectLatestRow, keyLen, valLen int, err error) {
+	fds := rows.FieldDescriptions()
+	if len(fds) < 9 || !allBinaryFormat(fds) {
+		result, err = scanDirectLatestRowsGeneric(rows)
+		return result, 0, 0, err
+	}
+
+	result = make([]DirectLatestRow, 0, initialLatestEntryCapacity)
+	// Per-row offsets into the consolidated arenas, resolved into slices after the
+	// arenas are final.
+	type span struct {
+		kOff, kLen, vOff, vLen int
+		vNull                  bool
+	}
+	spans := make([]span, 0, initialLatestEntryCapacity)
+	keyArena := make([]byte, 0, keyHint)
+	valArena := make([]byte, 0, valHint)
+
+	for rows.Next() {
+		// RawValues bytes are only valid until the next Next(); copy immediately.
+		raw := rows.RawValues()
+		if len(raw) < 9 {
+			return nil, 0, 0, fmt.Errorf("unexpected column count %d in direct-latest row", len(raw))
+		}
+
+		sp := span{kOff: len(keyArena), kLen: len(raw[0])}
+		keyArena = append(keyArena, raw[0]...)
+		if raw[1] == nil {
+			sp.vNull = true
+		} else {
+			sp.vOff = len(valArena)
+			sp.vLen = len(raw[1])
+			valArena = append(valArena, raw[1]...)
+		}
+		spans = append(spans, sp)
+
+		result = append(result, DirectLatestRow{
+			EventID:        decBinInt64(raw[2]),
+			Revision:       decBinInt64(raw[3]),
+			ModRevision:    decBinInt64(raw[4]),
+			CreateRevision: decBinInt64(raw[5]),
+			LeaseID:        decBinInt64(raw[6]),
+			Version:        decBinInt64(raw[7]),
+			EventType:      decBinInt16(raw[8]),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, 0, err
+	}
+
+	// Resolve Key/Value as capped sub-slices of the now-final arenas.
+	for i := range result {
+		sp := spans[i]
+		result[i].Key = keyArena[sp.kOff : sp.kOff+sp.kLen : sp.kOff+sp.kLen]
+		if !sp.vNull {
+			result[i].Value = valArena[sp.vOff : sp.vOff+sp.vLen : sp.vOff+sp.vLen]
+		}
+	}
+	return result, len(keyArena), len(valArena), nil
+}
+
+// scanDirectLatestRowsGeneric is the allocating fallback used when the result is
+// not in binary wire format.
+func scanDirectLatestRowsGeneric(rows pgx.Rows) ([]DirectLatestRow, error) {
 	result := make([]DirectLatestRow, 0, initialLatestEntryCapacity)
 	for rows.Next() {
 		var row DirectLatestRow
@@ -532,6 +633,32 @@ func scanDirectLatestRows(rows pgx.Rows) ([]DirectLatestRow, error) {
 		return nil, err
 	}
 	return result, nil
+}
+
+// allBinaryFormat reports whether every column is in binary wire format.
+func allBinaryFormat(fds []pgconn.FieldDescription) bool {
+	for i := range fds {
+		if fds[i].Format != pgx.BinaryFormatCode {
+			return false
+		}
+	}
+	return true
+}
+
+// decBinInt64 decodes a big-endian binary int8 column; 0 for NULL/short input.
+func decBinInt64(b []byte) int64 {
+	if len(b) < 8 {
+		return 0
+	}
+	return int64(binary.BigEndian.Uint64(b))
+}
+
+// decBinInt16 decodes a big-endian binary int2 column; 0 for NULL/short input.
+func decBinInt16(b []byte) int16 {
+	if len(b) < 2 {
+		return 0
+	}
+	return int16(binary.BigEndian.Uint16(b))
 }
 
 // buildCountQuery builds a COUNT(*) query for CountOnly mode.

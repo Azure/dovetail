@@ -127,6 +127,7 @@ var (
 	writeExecutors   int
 	readWorkers      int
 	rangeMuxWorkers  int
+	rangeMaxInflight int
 	progressInterval string
 	syncCommit       string
 	logLevel         string
@@ -296,6 +297,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "write-executors", envVar: "DOVETAIL_WRITE_EXECUTORS"},
 	{flag: "read-workers", envVar: "DOVETAIL_READ_WORKERS"},
 	{flag: "range-mux-workers", envVar: "DOVETAIL_RANGE_MULTIPLEXER_WORKERS"},
+	{flag: "range-max-inflight", envVar: "DOVETAIL_RANGE_MAX_INFLIGHT"},
 	{flag: "progress-interval", envVar: "DOVETAIL_PROGRESS_INTERVAL"},
 	{flag: "sync-commit", envVar: "DOVETAIL_SYNC_COMMIT"},
 	{flag: "log-level", envVar: "DOVETAIL_LOG_LEVEL"},
@@ -615,6 +617,7 @@ func main() {
 	rootCmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "Number of parallel write executors (default: 4)")
 	rootCmd.Flags().IntVar(&readWorkers, "read-workers", 4, "Number of read batcher worker goroutines (default: 4)")
 	rootCmd.Flags().IntVar(&rangeMuxWorkers, "range-mux-workers", 0, "Number of range query multiplexer workers (0 = auto-size from read pool)")
+	rootCmd.Flags().IntVar(&rangeMaxInflight, "range-max-inflight", 0, "Max concurrent prefix-range (LIST) responses materialized (0 = unbounded)")
 	rootCmd.Flags().StringVar(&progressInterval, "progress-interval", "5s", "Interval for sending watch progress notifications (default: 5s)")
 	rootCmd.Flags().StringVar(&syncCommit, "sync-commit", "", "PostgreSQL synchronous_commit setting for writes (on/off/local)")
 	rootCmd.PersistentFlags().StringVar(&logLevel, "log-level", "INFO", "Log level: DEBUG, INFO, WARN, ERROR (default: INFO)")
@@ -1155,6 +1158,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		// Watch system tuning (C3)
 		WatcherEventBufferSize:       watcherEventBufferSize,
 		WatcherPollInterval:          watcherPollDuration,
+		RangeMaxInflight:             rangeMaxInflight,
 		WatcherHistoricalTimeout:     watcherHistTimeoutDuration,
 		WatcherReplayDeliveryTimeout: replayDeliveryTimeoutDuration,
 		MaxReplayConcurrency:         maxReplayConcurrency,
