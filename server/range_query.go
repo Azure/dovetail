@@ -206,6 +206,17 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 // executeRangeViaMultiplexer handles latest Range queries using the multiplexed path.
 // This avoids per-query connection pool acquisition, reducing contention.
 func (s *Server) executeRangeViaMultiplexer(ctx context.Context, request *etcdserverpb.RangeRequest, resp *etcdserverpb.RangeResponse, store *Store, responseRevision int64) (*etcdserverpb.RangeResponse, error) {
+	// Bound concurrent LIST materialization to protect the heap under a list storm
+	// (thousands of simultaneous full-namespace LISTs). nil sem = unbounded.
+	if s.rangeInflightSem != nil {
+		select {
+		case s.rangeInflightSem <- struct{}{}:
+			defer func() { <-s.rangeInflightSem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
 	opts := buildRangeQueryOptions(request)
 
 	// Single-hop direct-latest path: full serving data (including value) comes
@@ -224,6 +235,12 @@ func (s *Server) executeRangeViaMultiplexer(ctx context.Context, request *etcdse
 	}
 
 	kvs := make([]*mvccpb.KeyValue, 0, len(directRows))
+	// Back the common-path KeyValue structs with one contiguous array (one
+	// allocation) rather than one heap object per row, to keep the LIST path's
+	// object count — and thus GC mark/sweep cost — low under high concurrency.
+	// Key/Value byte slices already point into the scan arenas (no copy here).
+	kvBacking := make([]mvccpb.KeyValue, len(directRows))
+	kvNext := 0
 	for _, row := range directRows {
 		if !s.isFollower() && responseRevision > 0 && row.ModRevision > responseRevision {
 			// kv_latest was updated beyond SafeRevision by a concurrent batch.
@@ -250,16 +267,15 @@ func (s *Server) executeRangeViaMultiplexer(ctx context.Context, request *etcdse
 			continue
 		}
 
-		kv := &mvccpb.KeyValue{
-			Key:            row.Key,
-			CreateRevision: row.CreateRevision,
-			ModRevision:    row.ModRevision,
-			Version:        row.Version,
-			Lease:          row.LeaseID,
-			Value:          row.Value,
-		}
-		if request.KeysOnly {
-			kv.Value = nil
+		kv := &kvBacking[kvNext]
+		kvNext++
+		kv.Key = row.Key
+		kv.CreateRevision = row.CreateRevision
+		kv.ModRevision = row.ModRevision
+		kv.Version = row.Version
+		kv.Lease = row.LeaseID
+		if !request.KeysOnly {
+			kv.Value = row.Value
 		}
 		kvs = append(kvs, kv)
 	}

@@ -123,6 +123,7 @@ type Options struct {
 	// Watch system tuning (C3)
 	WatcherEventBufferSize       int           // Capacity of each watcher's event channel (default 2048)
 	WatcherPollInterval          time.Duration // How often a watcher polls for new events (default 100ms)
+	RangeMaxInflight             int           // Max concurrent prefix-range (LIST) responses materialized; 0 = unbounded
 	WatcherHistoricalTimeout     time.Duration // Timeout for historical event snapshot acquisition (default 5s)
 	WatchFlushInterval           time.Duration // How often watch responses flush accumulated events (default 250ms)
 	WatcherReplayDeliveryTimeout time.Duration // Per-event delivery timeout during historical replay (default 30s)
@@ -240,6 +241,13 @@ type Server struct {
 	commandQueue *CommandQueue
 	leaseBatcher *leaseBatcher
 
+	// rangeInflightSem bounds the number of prefix-range (LIST) responses being
+	// materialized concurrently. A LIST storm (thousands of uncoordinated
+	// full-namespace LISTs) otherwise materializes thousands of large result sets
+	// at once, exploding the live heap and making the server GC-bound. nil =
+	// unbounded (default). Set via Options.RangeMaxInflight.
+	rangeInflightSem chan struct{}
+
 	maintenanceHandler etcdserverpb.MaintenanceServer
 	clusterHandler     etcdserverpb.ClusterServer
 
@@ -340,6 +348,11 @@ func NewServer(opts *Options) (*Server, error) {
 
 	// Initialize command queue for batching operations
 	s.commandQueue = NewCommandQueue(s, opts.WriteBatchSize, opts.WriteBatchWaitMs)
+
+	// Bound concurrent LIST materialization if configured (0 = unbounded).
+	if opts.RangeMaxInflight > 0 {
+		s.rangeInflightSem = make(chan struct{}, opts.RangeMaxInflight)
+	}
 
 	// Initialize lease batcher to coalesce concurrent lease ops onto few connections
 	s.leaseBatcher = newLeaseBatcher(s)
