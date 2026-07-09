@@ -976,16 +976,18 @@ func runServer(cmd *cobra.Command, args []string) error {
 			"headroom", poolBudget.Headroom,
 		)
 
-		// Resolve the range-materialization guard. -1 = auto: bound concurrent LIST
-		// responses at the read-pool headroom minus a reserve, so a LIST storm can
-		// hold most (but not all) connections, always leaving some for point-gets
-		// and visibility reads. 0 = unbounded; N>0 = exact.
+		// Resolve the range-materialization guard. -1 = auto: allow concurrent LIST
+		// responses to use nearly the whole shared read pool, reserving only a small
+		// margin so a LIST storm can't hold every connection and starve point-gets /
+		// replay (pgxpool.Acquire provides the actual fairness). 0 = unbounded;
+		// N>0 = exact.
 		if rangeMaxInflight < 0 {
-			reserve := poolBudget.Headroom / 10
-			if reserve < 8 {
-				reserve = 8
+			effective := poolBudget.ReadPoolEffectiveSize()
+			reserve := effective / 16
+			if reserve < 16 {
+				reserve = 16
 			}
-			rangeMaxInflight = poolBudget.Headroom - reserve
+			rangeMaxInflight = effective - reserve
 			if rangeMaxInflight < 1 {
 				rangeMaxInflight = 1
 			}
