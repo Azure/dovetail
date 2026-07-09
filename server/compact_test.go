@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -57,7 +58,9 @@ func setupCompactionTables(t *testing.T, pool *pgxpool.Pool) (suffix string) {
 
 	ctx := context.Background()
 
-	// kv_events
+	// kv_events — HASH-partitioned by event_id to mirror production and to
+	// exercise partition-safe compaction deletes (a ctid-based delete would be
+	// unsafe across partitions; the query uses the PK (revision, event_id)).
 	_, err := pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS kv_events_comptest (
 			event_id BIGINT GENERATED ALWAYS AS IDENTITY,
@@ -71,9 +74,15 @@ func setupCompactionTables(t *testing.T, pool *pgxpool.Pool) (suffix string) {
 			version BIGINT NOT NULL DEFAULT 1,
 			prev_event_id BIGINT NOT NULL DEFAULT 0,
 			PRIMARY KEY (revision, event_id)
-		)
+		) PARTITION BY HASH (event_id)
 	`)
 	require.NoError(t, err)
+	for i := 0; i < 4; i++ {
+		_, err = pool.Exec(ctx, fmt.Sprintf(
+			`CREATE TABLE IF NOT EXISTS kv_events_comptest_p%d PARTITION OF kv_events_comptest FOR VALUES WITH (MODULUS 4, REMAINDER %d)`,
+			i, i))
+		require.NoError(t, err)
+	}
 
 	// kv_latest
 	_, err = pool.Exec(ctx, `
@@ -127,7 +136,8 @@ func setupCompactionTables(t *testing.T, pool *pgxpool.Pool) (suffix string) {
 // (kv_events deletion, formerly Phase 2 before reordering) does NOT delete events
 // referenced as the current event (event_id) in kv_latest.
 func TestCompaction_Phase2_PreservesCurrentEvent(t *testing.T) {
-	t.Parallel()
+	// Not parallel: shares the fixed kv_events_comptest/kv_latest_comptest tables
+	// with the other TestCompaction_Phase* tests (TRUNCATE per test needs serial run).
 
 	pool := compactTestPool(t)
 	setupCompactionTables(t, pool)
@@ -151,8 +161,8 @@ func TestCompaction_Phase2_PreservesCurrentEvent(t *testing.T) {
 	// Run Phase 3 (kv_events deletion) with compactedRev=10 (above revision=1).
 	// The event must survive because it is in kv_latest.event_id.
 	_, err = pool.Exec(ctx, `
-		DELETE FROM kv_events_comptest WHERE ctid IN (
-			SELECT e.ctid FROM kv_events_comptest e
+		DELETE FROM kv_events_comptest WHERE (revision, event_id) IN (
+			SELECT e.revision, e.event_id FROM kv_events_comptest e
 			WHERE e.revision < $1
 			  AND NOT EXISTS (
 			      SELECT 1 FROM kv_latest_comptest l
@@ -176,7 +186,7 @@ func TestCompaction_Phase2_PreservesCurrentEvent(t *testing.T) {
 // prev_event_id by any row in kv_latest. This is the fix for the PrevKv=nil bug:
 // watch delivery needs this event to build PrevKv.
 func TestCompaction_Phase2_PreservesPrevEvent(t *testing.T) {
-	t.Parallel()
+	// Not parallel: shares fixed kv_events_comptest tables with other TestCompaction_Phase* tests.
 
 	pool := compactTestPool(t)
 	setupCompactionTables(t, pool)
@@ -210,8 +220,8 @@ func TestCompaction_Phase2_PreservesPrevEvent(t *testing.T) {
 
 	// Run Phase 3 (kv_events deletion) with compactedRev=10 (above both revisions).
 	_, err = pool.Exec(ctx, `
-		DELETE FROM kv_events_comptest WHERE ctid IN (
-			SELECT e.ctid FROM kv_events_comptest e
+		DELETE FROM kv_events_comptest WHERE (revision, event_id) IN (
+			SELECT e.revision, e.event_id FROM kv_events_comptest e
 			WHERE e.revision < $1
 			  AND NOT EXISTS (
 			      SELECT 1 FROM kv_latest_comptest l
@@ -242,7 +252,7 @@ func TestCompaction_Phase2_PreservesPrevEvent(t *testing.T) {
 // NOT the prev_event_id of any live key, and NOT referenced by any surviving
 // kv_watch_index entry. This ensures compaction still reclaims space correctly.
 func TestCompaction_Phase2_DeletesUnreferencedOldEvent(t *testing.T) {
-	t.Parallel()
+	// Not parallel: shares fixed kv_events_comptest tables with other TestCompaction_Phase* tests.
 
 	pool := compactTestPool(t)
 	setupCompactionTables(t, pool)
@@ -285,8 +295,8 @@ func TestCompaction_Phase2_DeletesUnreferencedOldEvent(t *testing.T) {
 
 	// Run Phase 3 (kv_events deletion) with compactedRev=10.
 	_, err = pool.Exec(ctx, `
-		DELETE FROM kv_events_comptest WHERE ctid IN (
-			SELECT e.ctid FROM kv_events_comptest e
+		DELETE FROM kv_events_comptest WHERE (revision, event_id) IN (
+			SELECT e.revision, e.event_id FROM kv_events_comptest e
 			WHERE e.revision < $1
 			  AND NOT EXISTS (
 			      SELECT 1 FROM kv_latest_comptest l
@@ -328,7 +338,7 @@ func TestCompaction_Phase2_DeletesUnreferencedOldEvent(t *testing.T) {
 // Without the anti-join, Phase 3 would delete oldID since it's not in kv_latest
 // — causing PrevKv=nil when the watcher delivers the rev 3 event.
 func TestCompaction_Phase3_PreservesWatchIndexPrevEvent(t *testing.T) {
-	t.Parallel()
+	// Not parallel: shares fixed kv_events_comptest tables with other TestCompaction_Phase* tests.
 
 	pool := compactTestPool(t)
 	setupCompactionTables(t, pool)
@@ -381,8 +391,8 @@ func TestCompaction_Phase3_PreservesWatchIndexPrevEvent(t *testing.T) {
 
 	// Run Phase 3 (kv_events deletion) with compactedRev=10.
 	_, err = pool.Exec(ctx, `
-		DELETE FROM kv_events_comptest WHERE ctid IN (
-			SELECT e.ctid FROM kv_events_comptest e
+		DELETE FROM kv_events_comptest WHERE (revision, event_id) IN (
+			SELECT e.revision, e.event_id FROM kv_events_comptest e
 			WHERE e.revision < $1
 			  AND NOT EXISTS (
 			      SELECT 1 FROM kv_latest_comptest l

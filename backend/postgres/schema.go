@@ -27,6 +27,19 @@ const (
 	// kv_latest rows are frequently updated in place.
 	defaultFillFactor = 70
 
+	// kvEventsPartitions is the number of HASH partitions for kv_events.
+	// kv_events is append-only and every write inserts a row, so under high
+	// write concurrency all backends serialise on the single relation-extension
+	// lock (only one backend can add a page to a table's file at a time),
+	// producing multi-second commit-latency tails. Hash-partitioning by event_id
+	// spreads concurrent inserts across N independent physical files, each with
+	// its own extension lock, so contention drops ~N-fold. event_id is the
+	// partition key because it is part of the PRIMARY KEY (revision, event_id),
+	// hash-distributes uniformly (it is a shared IDENTITY sequence), and keeps
+	// partition pruning for the hot point-lookup path (kv_latest JOIN ON event_id
+	// and BatchGetEventsByIDs).
+	kvEventsPartitions = 32
+
 	// ddlTimeout is the maximum time allowed for DDL statements during schema
 	// migration. Only applies when a migration is actually needed (schemaIsComplete
 	// returned false). Prevents hanging indefinitely on lock contention.
@@ -220,8 +233,10 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// ============================================================
 	// Phase 1: Create kv_events table (append-only event log)
 	// ============================================================
-	// Non-partitioned table for append-only event history.
-	// Events are never updated, only appended. Old rows are deleted by background compaction.
+	// HASH-partitioned by event_id (see kvEventsPartitions) so that concurrent
+	// inserts spread across N physical files, each with its own relation-extension
+	// lock. Events are never updated, only appended; old rows are deleted by
+	// background compaction.
 
 	_, err := pool.Exec(ddlCtx, `
 		CREATE TABLE IF NOT EXISTS kv_events (
@@ -237,10 +252,26 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 			prev_event_id BIGINT NOT NULL DEFAULT 0,
 			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 			PRIMARY KEY (revision, event_id)
-		)
+		) PARTITION BY HASH (event_id)
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to create kv_events table: %w", err)
+	}
+
+	// Create the hash partitions. Errors are non-fatal: on a fresh database the
+	// parent above was just created partitioned and these succeed; on an existing
+	// database that still has a NON-partitioned kv_events (pre-partitioning
+	// deployment), the parent CREATE was a no-op and these PARTITION OF statements
+	// fail harmlessly — that table keeps working unpartitioned until a dedicated
+	// data migration converts it. IF NOT EXISTS makes re-runs idempotent.
+	for i := 0; i < kvEventsPartitions; i++ {
+		partSQL := fmt.Sprintf(
+			`CREATE TABLE IF NOT EXISTS kv_events_p%02d PARTITION OF kv_events FOR VALUES WITH (MODULUS %d, REMAINDER %d)`,
+			i, kvEventsPartitions, i)
+		if _, perr := pool.Exec(ddlCtx, partSQL); perr != nil {
+			logger.Debug("Schema: kv_events partition create skipped",
+				"partition", i, "error", perr)
+		}
 	}
 
 	// Create revision index for watchers/replay

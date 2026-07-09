@@ -253,8 +253,8 @@ func (s *Store) compactEventRows(ctx context.Context) {
 			return
 		}
 		result, err := tx.Exec(ctx, `
-			DELETE FROM kv_events WHERE ctid IN (
-				SELECT e.ctid FROM kv_events e
+			DELETE FROM kv_events WHERE (revision, event_id) IN (
+				SELECT e.revision, e.event_id FROM kv_events e
 				WHERE e.revision >= $1 AND e.revision < $2
 				  AND NOT EXISTS (
 				      SELECT 1 FROM kv_latest l
