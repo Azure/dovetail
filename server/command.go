@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
 	"math/rand"
 	"runtime"
 	"sort"
@@ -429,8 +430,14 @@ type CommandQueue struct {
 	// keys, regardless of executor, so same-key writes serialize in-process —
 	// before revision allocation, so a waiting batch holds no revision and never
 	// stalls the contiguous watermark.
-	activeKeysMu sync.Mutex
-	activeKeys   map[string]*inFlightBatch
+	//
+	// The map is SHARDED across activeKeyShardCount stripes to avoid a single
+	// global mutex becoming a convoy point: under watcher-driven Go-scheduler
+	// pressure, an executor preempted while holding one global lock would stall
+	// every other executor's register/release. A batch locks only the shards its
+	// keys hash to, always in ascending shard order (deadlock-free), so it remains
+	// atomic across the batch's keys while disjoint batches proceed in parallel.
+	keyShards [activeKeyShardCount]keyShard
 
 	// Metrics tracking
 	metrics *CommandQueueMetrics
@@ -528,9 +535,9 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 	numExecutors := getCommandQueueNumExecutors(s.opts)
 	cq.executors = make([]*Executor, numExecutors)
 
-	// Global key-ownership map, sized for the worst-case number of concurrently
-	// in-flight batch keys across all executors.
-	cq.activeKeys = make(map[string]*inFlightBatch, numExecutors*cq.maxBatchSize*maxInflight)
+	// Global key-ownership map, sharded to avoid a single-mutex convoy. Size each
+	// shard for its share of the worst-case concurrently in-flight batch keys.
+	cq.initKeyShards((numExecutors*cq.maxBatchSize*maxInflight)/activeKeyShardCount + 1)
 
 	logger.Info("CommandQueue initialized",
 		"executors", numExecutors,
@@ -932,6 +939,60 @@ func minKeyOf(qc *QueuedCommand) string {
 	return m
 }
 
+// activeKeyShardCount is the number of stripes for the sharded per-key ownership
+// map. Must be a power of two (<=64 so a shard set fits in a uint64 bitmask).
+const activeKeyShardCount = 64
+
+// keyShard is one stripe of the sharded active-key ownership map.
+type keyShard struct {
+	mu   sync.Mutex
+	keys map[string]*inFlightBatch
+}
+
+// keyShardIndex maps a key to its shard via inlined FNV-1a (no allocation).
+func keyShardIndex(key string) uint32 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return h & (activeKeyShardCount - 1)
+}
+
+// shardMask returns a bitmask of the distinct shards touched by keys.
+func (cq *CommandQueue) shardMask(keys map[string]struct{}) uint64 {
+	var mask uint64
+	for key := range keys {
+		mask |= uint64(1) << keyShardIndex(key)
+	}
+	return mask
+}
+
+// lockShards locks every shard set in mask in ascending index order. Consistent
+// ordering across all callers makes multi-shard acquisition deadlock-free.
+func (cq *CommandQueue) lockShards(mask uint64) {
+	for m := mask; m != 0; m &= m - 1 {
+		cq.keyShards[bits.TrailingZeros64(m)].mu.Lock()
+	}
+}
+
+// unlockShards releases every shard set in mask.
+func (cq *CommandQueue) unlockShards(mask uint64) {
+	for m := mask; m != 0; m &= m - 1 {
+		cq.keyShards[bits.TrailingZeros64(m)].mu.Unlock()
+	}
+}
+
+// initKeyShards allocates each shard's ownership map, sized for ~perShard keys.
+func (cq *CommandQueue) initKeyShards(perShard int) {
+	if perShard < 1 {
+		perShard = 1
+	}
+	for i := range cq.keyShards {
+		cq.keyShards[i].keys = make(map[string]*inFlightBatch, perShard)
+	}
+}
+
 // registerBatchAndWaits registers thisBatch as the owner of each of its keys in
 // the global activeKeys map and returns the done-channels of the distinct
 // batches that previously owned any of those keys. The caller must wait on those
@@ -940,20 +1001,23 @@ func minKeyOf(qc *QueuedCommand) string {
 // or a single-key write to one of them — can otherwise land on a different
 // executor and collide on the kv_latest row lock at Postgres). Ownership is taken
 // before revision allocation, so a waiting batch holds no revision and cannot
-// stall the contiguous watermark.
+// stall the contiguous watermark. A batch locks only the shards its keys hash to
+// (ascending order), so disjoint batches never contend.
 func (cq *CommandQueue) registerBatchAndWaits(thisBatch *inFlightBatch) []chan struct{} {
-	cq.activeKeysMu.Lock()
-	defer cq.activeKeysMu.Unlock()
+	mask := cq.shardMask(thisBatch.keys)
+	cq.lockShards(mask)
+	defer cq.unlockShards(mask)
 	seen := make(map[*inFlightBatch]struct{}, seenMapPreSize) // few dependencies in the common case
 	var waitFor []chan struct{}
 	for key := range thisBatch.keys {
-		if owner, exists := cq.activeKeys[key]; exists {
+		m := &cq.keyShards[keyShardIndex(key)].keys
+		if owner, exists := (*m)[key]; exists {
 			if _, already := seen[owner]; !already {
 				seen[owner] = struct{}{}
 				waitFor = append(waitFor, owner.done)
 			}
 		}
-		cq.activeKeys[key] = thisBatch
+		(*m)[key] = thisBatch
 	}
 	return waitFor
 }
@@ -962,11 +1026,13 @@ func (cq *CommandQueue) registerBatchAndWaits(thisBatch *inFlightBatch) []chan s
 // activeKeys map. A key is only removed if thisBatch still owns it (a newer batch
 // may have already taken ownership).
 func (cq *CommandQueue) releaseBatchKeys(thisBatch *inFlightBatch) {
-	cq.activeKeysMu.Lock()
-	defer cq.activeKeysMu.Unlock()
+	mask := cq.shardMask(thisBatch.keys)
+	cq.lockShards(mask)
+	defer cq.unlockShards(mask)
 	for key := range thisBatch.keys {
-		if cq.activeKeys[key] == thisBatch {
-			delete(cq.activeKeys, key)
+		m := cq.keyShards[keyShardIndex(key)].keys
+		if m[key] == thisBatch {
+			delete(m, key)
 		}
 	}
 }
@@ -1115,13 +1181,16 @@ func clearStringMap(m map[string]struct{}) {
 // executors; that is safe (all executors are stopping) and callers tolerate the
 // slightly broader wait.
 func (e *Executor) waitForInFlight() {
-	// Collect unique batches from the global activeKeys map
-	e.queue.activeKeysMu.Lock()
-	batchSet := make(map[*inFlightBatch]struct{}, len(e.queue.activeKeys))
-	for _, batch := range e.queue.activeKeys {
-		batchSet[batch] = struct{}{}
+	// Collect unique batches from every shard of the active-key map.
+	batchSet := make(map[*inFlightBatch]struct{})
+	for i := range e.queue.keyShards {
+		s := &e.queue.keyShards[i]
+		s.mu.Lock()
+		for _, batch := range s.keys {
+			batchSet[batch] = struct{}{}
+		}
+		s.mu.Unlock()
 	}
-	e.queue.activeKeysMu.Unlock()
 
 	// Wait for all unique batches to complete
 	for batch := range batchSet {
