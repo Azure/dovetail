@@ -305,6 +305,7 @@ func buildRangeQueryOptions(request *etcdserverpb.RangeRequest) *backend.RangeQu
 		MaxCreateRevision: request.MaxCreateRevision,
 		Limit:             request.Limit,
 		CountOnly:         request.CountOnly,
+		KeysOnly:          request.KeysOnly,
 	}
 
 	// Compute EndKey based on request type

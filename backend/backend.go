@@ -710,4 +710,5 @@ type RangeQueryOptions struct {
 	SortOrder         SortOrder
 	Limit             int64
 	CountOnly         bool
+	KeysOnly          bool
 }

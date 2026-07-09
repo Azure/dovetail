@@ -79,16 +79,13 @@ func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQuer
 		directRows = directRows[:opts.Limit]
 	}
 
-	// When paginating, get the total count of matching keys to satisfy the etcd
-	// RangeResponse.Count contract.
+	// Count contract: for a fully-returned range (no pagination) the exact total
+	// is just the number of rows returned. For a paginated response we deliberately
+	// do NOT run a separate COUNT(*) — that count is O(range) and would run on every
+	// page, and a paginated total is only a best-effort hint (etcd/k8s expose it as
+	// RemainingItemCount). Clients paginate via More + the last key, not Count. The
+	// dedicated CountOnly path (handled above) still returns an exact count.
 	count := int64(len(directRows))
-	if hasMore {
-		countQuery, countArgs := buildCountQuery(opts)
-		var total int64
-		if cerr := b.readPool.QueryRow(ctx, countQuery, countArgs...).Scan(&total); cerr == nil {
-			count = total
-		}
-	}
 
 	if directRows == nil {
 		directRows = []DirectLatestRow{}
@@ -142,13 +139,22 @@ func buildDirectLatestQuery(opts *backend.RangeQueryOptions) (string, []interfac
 		args = append(args, opts.Limit+1)
 	}
 
+	// For keys-only requests, project a NULL value column instead of l.value so
+	// PostgreSQL never reads/serializes the (potentially multi-KB) value bytes.
+	// The column count stays 9 so the scanner layout is unchanged (it sees a NULL
+	// value and leaves Value nil).
+	valueCol := "l.value"
+	if opts.KeysOnly {
+		valueCol = "NULL::bytea"
+	}
+
 	query := fmt.Sprintf(`
-		SELECT l.key, l.value, l.event_id, l.revision, l.mod_revision, l.create_revision,
+		SELECT l.key, %s, l.event_id, l.revision, l.mod_revision, l.create_revision,
 		       COALESCE(l.lease_id, 0), COALESCE(l.version, 1), l.event_type
 		FROM kv_latest l
 		WHERE %s
 		ORDER BY %s%s
-	`, whereClause, orderBy, limitClause)
+	`, valueCol, whereClause, orderBy, limitClause)
 	return query, args
 }
 
