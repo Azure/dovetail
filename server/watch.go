@@ -445,18 +445,40 @@ func isStreamClosedErr(err error) bool {
 // w.Send() calls. gRPC's ServerStream.Send() is not safe for concurrent use;
 // this goroutine ensures only one Send is in-flight at a time.
 //
-// On send timeout (HTTP/2 writeQuota.get() backpressure), sendLoop calls
-// streamCancel to tear down the entire gRPC stream, drains any remaining
-// sendCh messages to unblock blocked senders, and exits.
-//
-// The done channel and timer are allocated once and reused across iterations
-// to avoid per-send allocation overhead.
+// A single persistent "sender" goroutine owns the blocking w.SendMsg call and is
+// reused across every send, so we do NOT spawn a goroutine per send (which, under
+// high watch fan-out, is a large source of goroutine-churn scheduler pressure).
+// sendLoop hands each message to the sender and waits for completion or a
+// sendTimeout. On timeout (HTTP/2 writeQuota.get() backpressure), sendLoop calls
+// streamCancel to tear down the stream — which unblocks the sender's w.SendMsg —
+// drains remaining sendCh messages to unblock blocked senders, and exits.
 //
 // Shutdown paths:
 //   - ctx.Done(): stream context cancelled (normal teardown or timeout)
 //   - sendCh becomes unreachable: all senders exited, GC collects channel
 func sendLoop(ctx context.Context, w etcdserverpb.Watch_WatchServer, sendCh <-chan sendRequest, streamCancel context.CancelFunc, sendWG *sync.WaitGroup) {
-	done := make(chan error, 1)
+	// Persistent sender goroutine: owns the blocking w.SendMsg and is reused for
+	// every send. msgCh delivers the next message; doneCh (buffered) returns its
+	// result. On a send timeout, streamCancel unblocks the in-flight SendMsg; the
+	// sender then observes ctx.Done and exits.
+	msgCh := make(chan any)
+	doneCh := make(chan error, 1)
+	sendWG.Add(1)
+	go func() {
+		defer sendWG.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case msg, ok := <-msgCh:
+				if !ok {
+					return
+				}
+				doneCh <- w.SendMsg(msg)
+			}
+		}
+	}()
+
 	timer := time.NewTimer(sendTimeout)
 	timer.Stop() // start stopped; Reset is called per-send
 	defer timer.Stop()
@@ -470,22 +492,12 @@ func sendLoop(ctx context.Context, w etcdserverpb.Watch_WatchServer, sendCh <-ch
 				return
 			}
 
-			// Drain any stale result from a prior iteration's orphaned
-			// goroutine (possible after a timeout where streamCancel
-			// eventually unblocked the old w.Send).
+			// Hand the message to the persistent sender.
 			select {
-			case <-done:
-			default:
+			case msgCh <- req.msg:
+			case <-ctx.Done():
+				return
 			}
-
-			// Inline send-with-timeout: run w.Send() in a goroutine with
-			// a sendTimeout deadline. This prevents HTTP/2 flow control
-			// backpressure (writeQuota.get()) from blocking the loop forever.
-			sendWG.Add(1)
-			go func() {
-				defer sendWG.Done()
-				done <- w.SendMsg(req.msg)
-			}()
 
 			if !timer.Stop() {
 				select {
@@ -497,7 +509,7 @@ func sendLoop(ctx context.Context, w etcdserverpb.Watch_WatchServer, sendCh <-ch
 
 			var err error
 			select {
-			case err = <-done:
+			case err = <-doneCh:
 				// Send completed (success or error). The response has been
 				// marshaled to the wire; return any pooled response to the pool.
 				// (nil for pre-encoded sends, whose bytes are GC-reclaimed.)
@@ -506,9 +518,10 @@ func sendLoop(ctx context.Context, w etcdserverpb.Watch_WatchServer, sendCh <-ch
 				err = fmt.Errorf("%w: blocked for %s on watchID %d", errSendTimeout, sendTimeout, req.watchID)
 				// Tear down the stream. This unblocks:
 				// (1) w.Recv() in watch(), causing cleanup of all watchers
-				// (2) the orphaned w.Send() goroutine stuck in writeQuota.get()
-				// NOTE: req.pooled is NOT released here — the orphaned goroutine
-				// still references it until streamCancel propagates.
+				// (2) the persistent sender stuck in w.SendMsg (writeQuota.get());
+				//     it then observes ctx.Done and exits.
+				// NOTE: req.pooled is NOT released here — the sender still
+				// references it until streamCancel propagates.
 				streamCancel()
 				// Report error to this caller, then drain remaining senders
 				if req.resultCh != nil {
