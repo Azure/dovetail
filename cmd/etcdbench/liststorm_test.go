@@ -1,0 +1,102 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+)
+
+func TestNextKey(t *testing.T) {
+	got := nextKey([]byte("abc"))
+	want := "abc\x00"
+	if got != want {
+		t.Fatalf("nextKey(abc) = %q, want %q", got, want)
+	}
+	if nextKey([]byte{}) != "\x00" {
+		t.Fatalf("nextKey(empty) = %q, want %q", nextKey([]byte{}), "\x00")
+	}
+}
+
+// fakePager returns a pageFn that serves `total` synthetic keys under `prefix`,
+// `perPage` at a time, verifying the caller advances the start key correctly.
+func fakePager(t *testing.T, prefix string, total, perPage int) pageFn {
+	t.Helper()
+	// Pre-generate all keys in sorted order.
+	all := make([]string, total)
+	for i := 0; i < total; i++ {
+		all[i] = fmt.Sprintf("%scm-%08d", prefix, i)
+	}
+	callsAt := ""
+	return func(_ context.Context, startKey string) (int, int64, []byte, bool, error) {
+		// Find first key >= startKey.
+		if startKey < callsAt {
+			t.Fatalf("start key went backwards: %q < %q", startKey, callsAt)
+		}
+		callsAt = startKey
+		idx := 0
+		for idx < len(all) && all[idx] < startKey {
+			idx++
+		}
+		end := idx + perPage
+		if end > len(all) {
+			end = len(all)
+		}
+		page := all[idx:end]
+		var bytes int64
+		var last []byte
+		for _, k := range page {
+			bytes += int64(len(k) + 10) // pretend 10-byte values
+			last = []byte(k)
+		}
+		more := end < len(all)
+		return len(page), bytes, last, more, nil
+	}
+}
+
+func TestPageList_PagesThroughAll(t *testing.T) {
+	prefix := "/registry/configmaps/dovetail-bench-list/"
+	for _, tc := range []struct {
+		total, perPage int
+	}{
+		{0, 100}, {1, 100}, {100, 100}, {150, 100}, {1000, 250}, {999, 100},
+	} {
+		keys, bytes, err := pageList(context.Background(), fakePager(t, prefix, tc.total, tc.perPage), prefix)
+		if err != nil {
+			t.Fatalf("total=%d perPage=%d: %v", tc.total, tc.perPage, err)
+		}
+		if keys != tc.total {
+			t.Fatalf("total=%d perPage=%d: read %d keys, want %d", tc.total, tc.perPage, keys, tc.total)
+		}
+		if tc.total > 0 && bytes == 0 {
+			t.Fatalf("total=%d: expected nonzero bytes", tc.total)
+		}
+	}
+}
+
+func TestPageList_PropagatesError(t *testing.T) {
+	sentinel := errors.New("boom")
+	fetch := func(_ context.Context, _ string) (int, int64, []byte, bool, error) {
+		return 0, 0, nil, false, sentinel
+	}
+	if _, _, err := pageList(context.Background(), fetch, "p"); !errors.Is(err, sentinel) {
+		t.Fatalf("expected sentinel error, got %v", err)
+	}
+}
+
+func TestListStormDefaults(t *testing.T) {
+	c := DefaultConfig()
+	if c.ListStormPods != 500 || c.ListStormReqsPerPod != 10 || c.ListStormMaxRetries != 100 {
+		t.Fatalf("unexpected liststorm defaults: pods=%d reqs=%d retries=%d",
+			c.ListStormPods, c.ListStormReqsPerPod, c.ListStormMaxRetries)
+	}
+	if c.ListStormBackoffStep.Milliseconds() != 100 {
+		t.Fatalf("backoff step = %s, want 100ms", c.ListStormBackoffStep)
+	}
+	if c.ListStormPageLimit != 1000 || c.ListStormInflight != 0 {
+		t.Fatalf("page-limit=%d inflight=%d", c.ListStormPageLimit, c.ListStormInflight)
+	}
+}
