@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -697,6 +698,11 @@ type mockWatchStream struct {
 	// default so existing tests are unaffected.
 	enteredCh   chan struct{}
 	enteredOnce sync.Once
+	// slowSends, when > 0, makes that many initial SendMsg calls sleep
+	// slowSendDelay before completing (a slow-but-not-stuck client). Used to
+	// exercise the send-worker pool's slow-client spillover. Left zero by default.
+	slowSends     atomic.Int64
+	slowSendDelay time.Duration
 }
 
 func (m *mockWatchStream) Send(resp *etcdserverpb.WatchResponse) error {
@@ -732,6 +738,11 @@ func (m *mockWatchStream) SendMsg(msg interface{}) error {
 		case <-m.ctx.Done():
 			return m.ctx.Err()
 		}
+	}
+	// Simulate a slow-but-progressing client (HTTP/2 flow-control backpressure)
+	// to exercise the send-worker pool's spillover path.
+	if m.slowSendDelay > 0 && m.slowSends.Add(-1) >= 0 {
+		time.Sleep(m.slowSendDelay)
 	}
 	var resp *etcdserverpb.WatchResponse
 	switch v := msg.(type) {
@@ -973,6 +984,95 @@ func TestWatchSendPoolDeliversInOrder(t *testing.T) {
 	}
 	require.Equal(t, numEvents, got, "all events delivered exactly once")
 	assert.Less(t, eventSends, numEvents, "pool should batch: %d sends for %d events", eventSends, numEvents)
+}
+
+// TestWatchSendPoolSpilloverDelivers verifies the send-worker pool's slow-client
+// spillover: when sends are slow (flow-control backpressure), the watcher is
+// moved to a dedicated goroutine, still receives every event in order, and
+// returns to the shared pool (unspills) once its sends are fast again.
+func TestWatchSendPoolSpilloverDelivers(t *testing.T) {
+	t.Parallel()
+
+	const watchID = int64(9)
+	watcherInfo := NewWatcherInfo(watchID, 1, []byte("/test/"), []byte("/test0"), false, false, nil)
+
+	broadcaster := &mockStreamBroadcaster{watchers: map[int64]*WatcherInfo{watchID: watcherInfo}}
+	srv := &Server{
+		store:       &mockWatchStorer{},
+		broadcaster: broadcaster,
+		// MaxWatchBatchSize=1 forces one send per event so the slow sends below
+		// each count individually and reliably trip the spillover threshold.
+		opts: &Options{MaxWatchBatchSize: 1, WatchSendWorkers: 4},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	defer streamCancel()
+	// The first send sleeps past spilloverSendThreshold (slow client); the rest
+	// are fast, so the watcher should spill then unspill.
+	mockStream := &mockWatchStream{ctx: streamCtx, slowSendDelay: 2 * spilloverSendThreshold}
+	mockStream.slowSends.Store(1)
+	snd := newTestStreamSender(mockStream, streamCancel)
+	watcherInfo.snd.Store(snd)
+
+	srv.startWatchSendPool(ctx, 4)
+
+	send := func(rev int64) {
+		watcherInfo.ch <- watchEvent{event: &mvccpb.Event{
+			Type: mvccpb.PUT,
+			Kv: &mvccpb.KeyValue{
+				Key:            []byte(fmt.Sprintf("/test/key-%03d", rev)),
+				Value:          []byte("value"),
+				ModRevision:    rev,
+				CreateRevision: rev,
+				Version:        1,
+			},
+		}}
+		srv.enqueueWatchSend(watcherInfo)
+	}
+
+	// One event with a slow send: the shard worker delivers it, sees the slow
+	// send, and spills the watcher onto its dedicated goroutine.
+	send(1)
+	require.Eventually(t, func() bool {
+		return watcherInfo.spilled.Load()
+	}, 3*time.Second, 5*time.Millisecond, "slow send must spill the watcher")
+
+	// Fast events now arrive while spilled: the dedicated goroutine delivers them
+	// (waking on the channel send directly) and then returns the watcher to the
+	// pool.
+	for rev := int64(2); rev <= 6; rev++ {
+		send(rev)
+	}
+
+	const numEvents = 6
+	require.Eventually(t, func() bool {
+		mockStream.mu.Lock()
+		defer mockStream.mu.Unlock()
+		total := 0
+		for _, r := range mockStream.responses {
+			total += len(r.Events)
+		}
+		return total == numEvents
+	}, 5*time.Second, 10*time.Millisecond, "all events must be delivered despite the slow send")
+
+	// Order preserved across the pool -> spillover -> pool handoffs.
+	mockStream.mu.Lock()
+	var lastRev int64
+	for _, r := range mockStream.responses {
+		for _, e := range r.Events {
+			require.Greater(t, e.Kv.ModRevision, lastRev, "events must be delivered in ascending revision order")
+			lastRev = e.Kv.ModRevision
+		}
+	}
+	mockStream.mu.Unlock()
+
+	// Once sends are fast and the channel is drained, the watcher returns to the
+	// shared pool (no lingering dedicated goroutine).
+	require.Eventually(t, func() bool {
+		return !watcherInfo.spilled.Load()
+	}, 3*time.Second, 10*time.Millisecond, "watcher should unspill once caught up and fast")
 }
 
 // TestStreamSendsImmediatelyWhenNoPending verifies that stream() does not

@@ -127,12 +127,14 @@ type Options struct {
 	WatchPoolMaxConns            int           // Max connections in dedicated watch pool (0 = auto-size from read pool)
 	WatchIndexScanLimit          int           // Max entries per watch index scan / historical replay page (default 5000)
 
-	// WatchSendWorkers, if > 0, enables the shared watch send-worker pool: a
-	// fixed pool of goroutines drains watchers' event channels and delivers to
-	// gRPC, instead of one send goroutine per watch. Watchers are statically
-	// sharded to workers by watch ID, bounding watch-delivery scheduler wakeups
-	// to the worker count rather than the watcher count. 0 (default) keeps the
-	// legacy per-watch delivery goroutine.
+	// WatchSendWorkers controls the shared watch send-worker pool: a fixed pool
+	// of goroutines drains watchers' event channels and delivers to gRPC, instead
+	// of one send goroutine per watch. Watchers are statically sharded to workers
+	// by watch ID, bounding watch-delivery scheduler wakeups to the worker count
+	// rather than the watcher count; slow clients are isolated onto dedicated
+	// goroutines (spillover) so they can't stall shard-mates. 0 (default)
+	// auto-sizes the pool from GOMAXPROCS; a negative value disables it (legacy
+	// per-watch delivery goroutine); a positive value sets an explicit count.
 	WatchSendWorkers int
 
 	// Watch registry tuning (C4)
@@ -238,8 +240,8 @@ type Server struct {
 	maintenanceHandler etcdserverpb.MaintenanceServer
 	clusterHandler     etcdserverpb.ClusterServer
 
-	// watchSendShards holds one work queue per send worker when the shared
-	// watch send-worker pool is enabled (Options.WatchSendWorkers > 0). A
+	// watchSendShards holds one work queue per send worker when the shared watch
+	// send-worker pool is active (see resolveWatchSendWorkers; on by default). A
 	// watcher with pending events is enqueued (deduped via WatcherInfo.sendQueued)
 	// onto shard watchID % len(shards); the owning worker drains its channel and
 	// delivers to gRPC. This bounds watch-delivery wakeups to the worker count
@@ -777,12 +779,13 @@ func (s *Server) Open(ctx context.Context) error {
 	}
 	s.broadcaster = broadcaster
 
-	// Start the shared watch send-worker pool if configured, and wire it as the
-	// broadcaster's send-ready hook so fan-out/replay/progress enqueue watchers
-	// onto workers instead of relying on a per-watch send goroutine. Workers run
-	// under the server-lifetime ctx (cancelled in Close before wg.Wait).
-	if s.opts.WatchSendWorkers > 0 {
-		s.startWatchSendPool(ctx, s.opts.WatchSendWorkers)
+	// Start the shared watch send-worker pool (on by default; disable with
+	// WatchSendWorkers < 0), and wire it as the broadcaster's send-ready hook so
+	// fan-out/replay/progress enqueue watchers onto workers instead of relying on
+	// a per-watch send goroutine. Workers run under the server-lifetime ctx
+	// (cancelled in Close before wg.Wait).
+	if workers := resolveWatchSendWorkers(s.opts.WatchSendWorkers); workers > 0 {
+		s.startWatchSendPool(ctx, workers)
 		if db, ok := broadcaster.(*DefaultBroadcaster); ok {
 			db.sendReadyHook = s.enqueueWatchSend
 		}
