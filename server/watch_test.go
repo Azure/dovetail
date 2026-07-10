@@ -862,7 +862,7 @@ func TestStreamBatchesPendingEvents(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		srv.stream(streamCtx, streamCancel, watchID, snd, req, nil, nil)
+		srv.stream(streamCtx, streamCancel, watchID, snd, req, nil, nil, false)
 	}()
 
 	// Give stream() time to process all buffered events.
@@ -899,6 +899,80 @@ func TestStreamBatchesPendingEvents(t *testing.T) {
 
 	t.Logf("Batching result: %d events delivered in %d Send() calls (avg batch size: %.1f)",
 		totalEvents, eventSends, float64(totalEvents)/float64(eventSends))
+}
+
+// TestWatchSendPoolDeliversInOrder exercises the shared send-worker pool
+// (WatchSendWorkers > 0): a watcher with a pre-filled event channel is enqueued
+// and must have all its events delivered, in ascending revision order, batched
+// (fewer Send() calls than events) — behaviour-identical to the per-watch
+// stream() path but driven by a pool worker.
+func TestWatchSendPoolDeliversInOrder(t *testing.T) {
+	t.Parallel()
+
+	const (
+		numEvents = 50
+		watchID   = int64(7)
+	)
+
+	watcherInfo := NewWatcherInfo(watchID, 1, []byte("/test/"), []byte("/test0"), false, false, nil)
+	for i := 0; i < numEvents; i++ {
+		watcherInfo.ch <- watchEvent{event: &mvccpb.Event{
+			Type: mvccpb.PUT,
+			Kv: &mvccpb.KeyValue{
+				Key:            []byte(fmt.Sprintf("/test/key-%03d", i)),
+				Value:          []byte("value"),
+				ModRevision:    int64(i + 1),
+				CreateRevision: int64(i + 1),
+				Version:        1,
+			},
+		}}
+	}
+
+	broadcaster := &mockStreamBroadcaster{watchers: map[int64]*WatcherInfo{watchID: watcherInfo}}
+	srv := &Server{
+		store:       &mockWatchStorer{},
+		broadcaster: broadcaster,
+		opts:        &Options{MaxWatchBatchSize: 100, WatchSendWorkers: 4},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	defer streamCancel()
+	mockStream := &mockWatchStream{ctx: streamCtx}
+	snd := newTestStreamSender(mockStream, streamCancel)
+	watcherInfo.snd.Store(snd)
+
+	// Start the pool and enqueue the watcher (as the fan-out hook would).
+	srv.startWatchSendPool(ctx, 4)
+	srv.enqueueWatchSend(watcherInfo)
+
+	require.Eventually(t, func() bool {
+		mockStream.mu.Lock()
+		defer mockStream.mu.Unlock()
+		total := 0
+		for _, r := range mockStream.responses {
+			total += len(r.Events)
+		}
+		return total == numEvents
+	}, 3*time.Second, 5*time.Millisecond, "pool must deliver all events")
+
+	mockStream.mu.Lock()
+	defer mockStream.mu.Unlock()
+	var lastRev int64
+	got, eventSends := 0, 0
+	for _, r := range mockStream.responses {
+		if len(r.Events) > 0 {
+			eventSends++
+		}
+		for _, e := range r.Events {
+			got++
+			require.Greater(t, e.Kv.ModRevision, lastRev, "events must be delivered in ascending revision order")
+			lastRev = e.Kv.ModRevision
+		}
+	}
+	require.Equal(t, numEvents, got, "all events delivered exactly once")
+	assert.Less(t, eventSends, numEvents, "pool should batch: %d sends for %d events", eventSends, numEvents)
 }
 
 // TestStreamSendsImmediatelyWhenNoPending verifies that stream() does not
@@ -945,7 +1019,7 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		srv.stream(streamCtx2, streamCancel2, watchID, snd, req, nil, nil)
+		srv.stream(streamCtx2, streamCancel2, watchID, snd, req, nil, nil, false)
 	}()
 
 	// Send events one at a time with delays to ensure no batching opportunity
@@ -1343,7 +1417,7 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				srv.stream(streamCtx, streamCancel, watchID, snd, req, nil, nil)
+				srv.stream(streamCtx, streamCancel, watchID, snd, req, nil, nil, false)
 			}()
 
 			// Give stream() time to enter the select loop

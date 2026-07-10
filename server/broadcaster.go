@@ -460,6 +460,27 @@ type WatcherInfo struct {
 	// Computed once at creation from key/rangeEnd; immutable after that.
 	// Format: exact key string, "prefix:<prefix>", or "range:<encoded>".
 	patternKey string
+
+	// --- Send-worker-pool fields (only used when the pool is enabled, i.e.
+	// WatchSendWorkers > 0). In the legacy path a per-watch stream() goroutine
+	// owns event delivery and these are unused. ---
+
+	// sendQueued dedups shard-queue enqueues: the fan-out sets it (CAS false->true)
+	// and pushes the watcher; the worker clears it before draining. A watcher is
+	// in its shard queue at most once at a time.
+	sendQueued atomic.Bool
+
+	// snd is the stream sender the pool worker uses to deliver this watcher's
+	// events. Stored atomically because RegisterWithFilter publishes the watcher
+	// to its pattern poller (which may fan out and read snd via the send hook)
+	// before the gRPC layer sets snd. Nil until set; the send hook skips a
+	// watcher whose snd is not yet set, and registration re-enqueues once set.
+	snd atomic.Pointer[streamSender]
+
+	// maxDeliveredModRev is the highest ModRevision delivered, used for
+	// out-of-order detection across pool pump passes. This is the per-watch send
+	// state that lives on the stream() stack in the legacy path.
+	maxDeliveredModRev atomic.Int64
 }
 
 // NewWatcherInfo creates a new watcher with the specified configuration.
@@ -910,6 +931,14 @@ type DefaultBroadcaster struct {
 
 	// cancelFn cancels the broadcaster's context, stopping all goroutines.
 	cancelFn context.CancelFunc
+
+	// sendReadyHook, when non-nil, is invoked during fan-out after events are
+	// queued onto a watcher's channel, signalling that the watcher has pending
+	// events to deliver. It is wired by the Server to its shared send-worker
+	// pool (bounding delivery wakeups to the worker count instead of the watcher
+	// count). Nil (default) keeps the legacy per-watch stream() delivery path,
+	// where each watcher's own goroutine drains its channel.
+	sendReadyHook func(*WatcherInfo)
 }
 
 // NewBroadcaster creates a new DefaultBroadcaster instance for the given store.
@@ -1568,6 +1597,13 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 				w.SetLastDeliveredCursor(lastEntryRev, lastEntrySeq)
 			}
 		}
+
+		// Signal the shared send-worker pool (if enabled) that this watcher has
+		// pending events. In the legacy path sendReadyHook is nil and the
+		// watcher's own stream() goroutine drains its channel instead.
+		if delivered > 0 && b.sendReadyHook != nil {
+			b.sendReadyHook(w)
+		}
 	}
 
 	return hitLimit, nil
@@ -1666,6 +1702,9 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 			if w.ProgressNotify() {
 				select {
 				case w.ch <- watchEvent{event: &mvccpb.Event{Type: mvccpb.PUT, Kv: nil}}:
+					if b.sendReadyHook != nil {
+						b.sendReadyHook(w)
+					}
 				case <-w.ctx.Done():
 				case <-ctx.Done():
 				}
@@ -1944,6 +1983,9 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 					return w.ctx.Err()
 				case w.ch <- watchEvent{event: info.event}:
 					w.SetLastDeliveredRevision(info.revision)
+					if b.sendReadyHook != nil {
+						b.sendReadyHook(w)
+					}
 				case <-deliveryTimer.C:
 					logger.Warn("Watcher replay delivery timeout, unregistering",
 						"watchID", w.WatchID(),
@@ -2350,6 +2392,9 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 			}}:
 				// Channel accepted the notification — clear the stuck timer.
 				watcherInfo.clearChannelFull()
+				if b.sendReadyHook != nil {
+					b.sendReadyHook(watcherInfo)
+				}
 				if logger.IsDebug() {
 					lastDelRev, lastDelSeq := watcherInfo.LastDeliveredCursor()
 					safeRev := b.store.SafeRevision()

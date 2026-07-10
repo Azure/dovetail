@@ -127,6 +127,14 @@ type Options struct {
 	WatchPoolMaxConns            int           // Max connections in dedicated watch pool (0 = auto-size from read pool)
 	WatchIndexScanLimit          int           // Max entries per watch index scan / historical replay page (default 5000)
 
+	// WatchSendWorkers, if > 0, enables the shared watch send-worker pool: a
+	// fixed pool of goroutines drains watchers' event channels and delivers to
+	// gRPC, instead of one send goroutine per watch. Watchers are statically
+	// sharded to workers by watch ID, bounding watch-delivery scheduler wakeups
+	// to the worker count rather than the watcher count. 0 (default) keeps the
+	// legacy per-watch delivery goroutine.
+	WatchSendWorkers int
+
 	// Watch registry tuning (C4)
 	RegistryHeartbeatInterval time.Duration // How often each instance heartbeats watch patterns (default 10s)
 	RegistryCleanupInterval   time.Duration // How often the registry scans for stale patterns (default 30s)
@@ -229,6 +237,15 @@ type Server struct {
 
 	maintenanceHandler etcdserverpb.MaintenanceServer
 	clusterHandler     etcdserverpb.ClusterServer
+
+	// watchSendShards holds one work queue per send worker when the shared
+	// watch send-worker pool is enabled (Options.WatchSendWorkers > 0). A
+	// watcher with pending events is enqueued (deduped via WatcherInfo.sendQueued)
+	// onto shard watchID % len(shards); the owning worker drains its channel and
+	// delivers to gRPC. This bounds watch-delivery wakeups to the worker count
+	// instead of the watcher count. Nil when the pool is disabled (legacy
+	// per-watch stream() delivery).
+	watchSendShards []chan *WatcherInfo
 
 	// metricsRecorder tracks per-RPC latency and error data for the admin dashboard.
 	// Nil when the admin UI is disabled.
@@ -759,6 +776,17 @@ func (s *Server) Open(ctx context.Context) error {
 		}
 	}
 	s.broadcaster = broadcaster
+
+	// Start the shared watch send-worker pool if configured, and wire it as the
+	// broadcaster's send-ready hook so fan-out/replay/progress enqueue watchers
+	// onto workers instead of relying on a per-watch send goroutine. Workers run
+	// under the server-lifetime ctx (cancelled in Close before wg.Wait).
+	if s.opts.WatchSendWorkers > 0 {
+		s.startWatchSendPool(ctx, s.opts.WatchSendWorkers)
+		if db, ok := broadcaster.(*DefaultBroadcaster); ok {
+			db.sendReadyHook = s.enqueueWatchSend
+		}
+	}
 
 	// Wire compaction guard: cap auto-advance at the minimum active watcher cursor.
 	// This prevents compaction from deleting watch index entries and events that
