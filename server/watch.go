@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -879,22 +880,63 @@ func (s *Server) stream(ctx context.Context, streamCancel context.CancelFunc, wa
 }
 
 // ---------------------------------------------------------------------------
-// Shared watch send-worker pool (Options.WatchSendWorkers > 0).
+// Shared watch send-worker pool (default; disable with WatchSendWorkers < 0).
 //
 // Instead of one stream() send-goroutine per watch waking on every fan-out, a
 // fixed pool of workers drains watchers' event channels. Watchers are statically
 // sharded to workers by watchID, so a watcher is only ever pumped by one worker
-// (per-watch ordering preserved, no per-watch send lock). This bounds
-// delivery wakeups to the worker count rather than the watcher count. In this
-// mode the per-watch stream() goroutine handles only lifecycle (ctx/cancel),
-// not event delivery.
+// (per-watch ordering preserved, no per-watch send lock). This bounds delivery
+// wakeups to the worker count rather than the watcher count. In this mode the
+// per-watch stream() goroutine handles only lifecycle (ctx/cancel), not event
+// delivery.
+//
+// Slow-client isolation: static sharding means a slow client's blocking gRPC
+// send would otherwise stall its shard-mates. When a send exceeds
+// spilloverSendThreshold, the watcher is "spilled" onto a dedicated goroutine so
+// the shared worker is freed; it returns to the pool once it catches up and its
+// sends are fast again. In the worst case (all clients slow) this degrades to
+// one goroutine per watch — no worse than the legacy path — while the common
+// case stays bounded to the worker count.
 // ---------------------------------------------------------------------------
 
-// watchSendShardQueueCap bounds each send-worker shard queue. Because a watcher
-// is enqueued at most once at a time (deduped via WatcherInfo.sendQueued), a
-// shard's depth never exceeds the watchers hashed to it, so this generous cap
-// makes enqueue effectively non-blocking at realistic watcher counts.
-const watchSendShardQueueCap = 1 << 16
+const (
+	// watchSendShardQueueCap bounds each send-worker shard queue. Because a
+	// watcher is enqueued at most once at a time (deduped via
+	// WatcherInfo.sendQueued), a shard's depth never exceeds the watchers hashed
+	// to it, so this generous cap makes enqueue effectively non-blocking at
+	// realistic watcher counts.
+	watchSendShardQueueCap = 1 << 16
+
+	// spilloverSendThreshold is the per-send duration above which a watcher is
+	// moved off its shared shard worker onto a dedicated goroutine (see above).
+	// Healthy clients send in well under a millisecond; this only triggers on
+	// genuine HTTP/2 flow-control backpressure from a slow/stuck consumer.
+	spilloverSendThreshold = 50 * time.Millisecond
+)
+
+// resolveWatchSendWorkers maps the configured Options.WatchSendWorkers to the
+// actual worker count: a negative value disables the pool (legacy per-watch
+// delivery), zero auto-sizes from GOMAXPROCS, and a positive value is used
+// verbatim. Auto-sizing favours a small pool because the pool's benefit is
+// bounding delivery wakeups — too many workers reintroduce the scheduler churn
+// it exists to remove (measured: 8 workers beat 20 and 40 at 100 watchers on 20
+// cores). Half of GOMAXPROCS clamped to [4, 16] tracks that sweet spot.
+func resolveWatchSendWorkers(cfg int) int {
+	if cfg < 0 {
+		return 0 // explicitly disabled → legacy per-watch delivery
+	}
+	if cfg > 0 {
+		return cfg
+	}
+	n := runtime.GOMAXPROCS(0) / 2
+	if n < 4 {
+		n = 4
+	}
+	if n > 16 {
+		n = 16
+	}
+	return n
+}
 
 // startWatchSendPool starts the shared send-worker pool with the given number of
 // workers. Called once at server open, before any watcher registers.
@@ -917,6 +959,10 @@ func (s *Server) startWatchSendPool(ctx context.Context, workers int) {
 					if w.ctx.Err() != nil {
 						continue
 					}
+					// A spilled watcher is owned by its dedicated goroutine.
+					if w.spilled.Load() {
+						continue
+					}
 					s.poolPumpWatch(w)
 				}
 			}
@@ -933,6 +979,11 @@ func (s *Server) enqueueWatchSend(w *WatcherInfo) {
 	if len(s.watchSendShards) == 0 || w.snd.Load() == nil {
 		return
 	}
+	// A spilled watcher's dedicated goroutine blocks on w.ch directly, so the
+	// producer's channel send already woke it — nothing to enqueue.
+	if w.spilled.Load() {
+		return
+	}
 	if !w.sendQueued.CompareAndSwap(false, true) {
 		return // already queued for delivery
 	}
@@ -942,18 +993,20 @@ func (s *Server) enqueueWatchSend(w *WatcherInfo) {
 	s.watchSendShards[uint64(w.watchID)%uint64(len(s.watchSendShards))] <- w
 }
 
-// poolPumpWatch drains all currently-ready events from a watcher's channel and
-// delivers them to its gRPC stream, batching and respecting MaxWatchBatchSize.
-// It is the worker-pool counterpart of the legacy stream() event path and is
-// behaviour-identical (same batching, progress handling, out-of-order detection,
-// health accounting). One worker owns a given watcher at a time, so no per-watch
-// locking is needed. On a fatal send error / stream close it cancels the stream
-// context, which unblocks the watcher's lifecycle stream() goroutine to tear it
-// down (Unregister, unregister pattern).
-func (s *Server) poolPumpWatch(w *WatcherInfo) {
+// deliverWatchBatch processes an optional pre-read first event, then
+// non-blocking-drains the rest of the watcher's channel, delivering batched
+// WatchResponses to the gRPC stream (respecting MaxWatchBatchSize, handling
+// progress notifications, out-of-order detection, and health accounting —
+// behaviour-identical to the legacy stream() event path). It is the shared
+// delivery core used by both the shard worker (poolPumpWatch) and the spillover
+// goroutine (spilledSendLoop).
+//
+// Returns ok=false if the stream must be torn down (send failure / channel
+// closed), and sawSlow=true if any send exceeded spilloverSendThreshold.
+func (s *Server) deliverWatchBatch(w *WatcherInfo, first *watchEvent) (ok bool, sawSlow bool) {
 	snd := w.snd.Load()
 	if snd == nil {
-		return
+		return true, false
 	}
 	watchID := w.watchID
 	prevKv := w.prevKv
@@ -978,7 +1031,11 @@ func (s *Server) poolPumpWatch(w *WatcherInfo) {
 				}
 				return false
 			}
-			w.RecordSend(time.Since(sendStart), int64(end))
+			d := time.Since(sendStart)
+			if d > spilloverSendThreshold {
+				sawSlow = true
+			}
+			w.RecordSend(d, int64(end))
 			batch = batch[end:]
 			framedBatch = framedBatch[end:]
 		}
@@ -999,47 +1056,123 @@ func (s *Server) poolPumpWatch(w *WatcherInfo) {
 			}
 			return false
 		}
-		w.RecordSend(time.Since(sendStart), 0)
+		d := time.Since(sendStart)
+		if d > spilloverSendThreshold {
+			sawSlow = true
+		}
+		w.RecordSend(d, 0)
 		return true
 	}
 
-	teardown := func() {
-		w.maxDeliveredModRev.Store(maxRev)
-		snd.streamCancel()
+	// handle processes one drained message: a progress notification (nil Kv)
+	// flushes then sends the progress; a real event is appended and flushed when
+	// the batch cap is reached. Returns false if the stream must tear down.
+	handle := func(msg watchEvent) bool {
+		if msg.event.Kv == nil {
+			return flush() && sendProgress()
+		}
+		if evt := s.processWatchEvent(ctx, msg.event, watchID, w, prevKv, &maxRev); evt != nil {
+			batch = append(batch, evt)
+			framedBatch = append(framedBatch, msg.framed)
+		}
+		if maxBatch > 0 && len(batch) >= maxBatch {
+			return flush()
+		}
+		return true
+	}
+
+	if first != nil {
+		w.RecordDrain()
+		if !handle(*first) {
+			w.maxDeliveredModRev.Store(maxRev)
+			return false, sawSlow
+		}
 	}
 
 	for {
 		select {
-		case msg, ok := <-w.ch:
-			if !ok {
-				teardown()
-				return
+		case msg, chOk := <-w.ch:
+			if !chOk {
+				w.maxDeliveredModRev.Store(maxRev)
+				return false, sawSlow
 			}
 			w.RecordDrain()
-			if msg.event.Kv == nil {
-				// Progress notification: flush accumulated real events first.
-				if !flush() || !sendProgress() {
-					teardown()
-					return
-				}
-				continue
-			}
-			if evt := s.processWatchEvent(ctx, msg.event, watchID, w, prevKv, &maxRev); evt != nil {
-				batch = append(batch, evt)
-				framedBatch = append(framedBatch, msg.framed)
-			}
-			if maxBatch > 0 && len(batch) >= maxBatch && !flush() {
-				teardown()
-				return
+			if !handle(msg) {
+				w.maxDeliveredModRev.Store(maxRev)
+				return false, sawSlow
 			}
 		default:
-			// Channel drained: flush remaining and finish this pump pass.
-			if !flush() {
-				teardown()
+			flushed := flush()
+			w.maxDeliveredModRev.Store(maxRev)
+			return flushed, sawSlow
+		}
+	}
+}
+
+// poolPumpWatch delivers a watcher's currently-ready events on the shard worker.
+// One worker owns a given watcher at a time (static sharding), so no per-watch
+// locking is needed. On a fatal send error / stream close it cancels the stream
+// context (unblocking the watcher's lifecycle stream() goroutine to tear it
+// down). If a send was slow, the watcher is spilled onto a dedicated goroutine
+// so it can't stall its shard-mates.
+func (s *Server) poolPumpWatch(w *WatcherInfo) {
+	ok, sawSlow := s.deliverWatchBatch(w, nil)
+	if !ok {
+		if snd := w.snd.Load(); snd != nil {
+			snd.streamCancel()
+		}
+		return
+	}
+	if sawSlow {
+		s.spillWatch(w)
+	}
+}
+
+// spillWatch moves a slow watcher off its shared shard worker onto a dedicated
+// goroutine. Idempotent via the spilled CAS.
+func (s *Server) spillWatch(w *WatcherInfo) {
+	if !w.spilled.CompareAndSwap(false, true) {
+		return
+	}
+	s.wg.Add(1)
+	go s.spilledSendLoop(w)
+}
+
+// spilledSendLoop is the dedicated delivery goroutine for a slow watcher. It
+// blocks on the watcher's channel and delivers its events, isolating slow gRPC
+// sends from the shared pool. It returns the watcher to the pool once it has
+// caught up and its sends are fast again (or on ctx cancel / send failure). The
+// per-watch lifecycle stream() goroutine still handles teardown.
+func (s *Server) spilledSendLoop(w *WatcherInfo) {
+	defer s.wg.Done()
+	for {
+		select {
+		case <-w.ctx.Done():
+			return
+		case first, chOk := <-w.ch:
+			if !chOk {
+				if snd := w.snd.Load(); snd != nil {
+					snd.streamCancel()
+				}
 				return
 			}
-			w.maxDeliveredModRev.Store(maxRev)
-			return
+			ok, sawSlow := s.deliverWatchBatch(w, &first)
+			if !ok {
+				if snd := w.snd.Load(); snd != nil {
+					snd.streamCancel()
+				}
+				return
+			}
+			// Caught up and fast again → return to the shared pool. Clearing
+			// spilled first then re-checking the channel (with sendQueued dedup
+			// in enqueueWatchSend) ensures any event racing in is not stranded.
+			if !sawSlow && len(w.ch) == 0 {
+				w.spilled.Store(false)
+				if len(w.ch) > 0 {
+					s.enqueueWatchSend(w)
+				}
+				return
+			}
 		}
 	}
 }

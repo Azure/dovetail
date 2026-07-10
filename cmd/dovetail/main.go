@@ -611,7 +611,7 @@ func main() {
 
 	// Watch system tuning flags (C3)
 	rootCmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", defaultWatcherEventBufferSize, "Capacity of each watcher's event channel (default: 512)")
-	rootCmd.Flags().IntVar(&watchSendWorkers, "watch-send-workers", 0, "If >0, use a shared pool of N send workers for watch delivery instead of one goroutine per watch (bounds delivery wakeups; 0 = per-watch)")
+	rootCmd.Flags().IntVar(&watchSendWorkers, "watch-send-workers", 0, "Watch delivery send-worker pool size: 0 = auto-size from GOMAXPROCS (default), <0 = disabled (one goroutine per watch), N = explicit worker count")
 	rootCmd.Flags().StringVar(&watcherPollInterval, "watcher-poll-interval", "100ms", "How often a watcher polls for new events (default: 100ms)")
 	rootCmd.Flags().StringVar(&watcherHistoricalTimeout, "watcher-historical-timeout", "5s", "Timeout for historical event snapshot acquisition (default: 5s)")
 	rootCmd.Flags().StringVar(&watcherReplayDeliveryTimeout, "watcher-replay-delivery-timeout", "30s", "Per-event delivery timeout during historical replay (default: 30s)")

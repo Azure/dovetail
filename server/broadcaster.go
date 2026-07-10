@@ -470,6 +470,14 @@ type WatcherInfo struct {
 	// in its shard queue at most once at a time.
 	sendQueued atomic.Bool
 
+	// spilled is true while this watcher is being served by a dedicated spillover
+	// goroutine instead of its shared shard worker. A watcher is spilled when a
+	// send to it is slow (gRPC flow-control backpressure from a slow client) so
+	// it cannot stall its shard-mates; it returns to the shared pool once it
+	// catches up. While spilled, the shard worker and enqueue path skip it and
+	// the dedicated goroutine drains its channel directly.
+	spilled atomic.Bool
+
 	// snd is the stream sender the pool worker uses to deliver this watcher's
 	// events. Stored atomically because RegisterWithFilter publishes the watcher
 	// to its pattern poller (which may fan out and read snd via the send hook)
