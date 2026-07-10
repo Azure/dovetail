@@ -2665,6 +2665,18 @@ func mustSetupEtcd(t *testing.T) *clientv3.Client {
 	return cli
 }
 
+// envInt reads an integer from the named environment variable, returning def if
+// unset or unparseable. Used to let integration runs toggle server tuning (e.g.
+// DOVETAIL_WATCH_SEND_WORKERS) without code changes.
+func envInt(name string, def int) int {
+	if v := os.Getenv(name); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
 func mustSetupPostgres(t *testing.T) *clientv3.Client {
 	t.Helper()
 
@@ -2690,6 +2702,7 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 		Port:                 "3379",
 		Backend:              backend,
 		MaxWatchBatchSize:    1,
+		WatchSendWorkers:     envInt("DOVETAIL_WATCH_SEND_WORKERS", 0),
 		SkipInitialDiscovery: true,    // Skip initial WatchRegistry discovery for faster startup
 		MaxRequestBytes:      1572864, // 1.5 MiB, matches etcd default
 		LeaderElection: &server.LeaderElectionConfig{
@@ -2808,6 +2821,7 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 			Port:                 strconv.Itoa(etcdPort),
 			Backend:              be,
 			MaxWatchBatchSize:    1,
+			WatchSendWorkers:     envInt("DOVETAIL_WATCH_SEND_WORKERS", 0),
 			SkipInitialDiscovery: true,
 			MaxRequestBytes:      1572864,
 			LeaderElection: &server.LeaderElectionConfig{

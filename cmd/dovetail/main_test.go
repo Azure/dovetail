@@ -79,6 +79,7 @@ func newTestCmd() *cobra.Command {
 
 	// Watch system tuning (C3)
 	cmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", 10*1024, "")
+	cmd.Flags().IntVar(&watchSendWorkers, "watch-send-workers", 0, "")
 	cmd.Flags().StringVar(&watcherPollInterval, "watcher-poll-interval", "100ms", "")
 	cmd.Flags().StringVar(&watcherHistoricalTimeout, "watcher-historical-timeout", "5s", "")
 	cmd.Flags().StringVar(&watcherReplayDeliveryTimeout, "watcher-replay-delivery-timeout", "30s", "")
