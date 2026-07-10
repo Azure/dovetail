@@ -261,16 +261,21 @@ func resolveMemoryDefaults(memLimitFlag int64, memLimitFlagSet bool) (resolvedMe
 	envLimit, envOK := readGoEnvMemLimit()
 
 	switch {
-	case memLimitFlag != memLimitAuto:
-		// Highest precedence: 0 (disabled) or an explicit positive override from
-		// the --mem-limit flag or DOVETAIL_MEM_LIMIT. Use as-is.
+	case memLimitFlagSet && memLimitFlag != memLimitAuto:
+		// Highest precedence: an explicit --mem-limit / DOVETAIL_MEM_LIMIT with a
+		// concrete value — 0 disables GOMEMLIMIT, >0 is used verbatim.
 		resolvedMemLimit = memLimitFlag
 	case !memLimitFlagSet && envOK:
-		// Flag left at its auto default and a Go-native GOMEMLIMIT is present:
-		// honor it. ("off" parses to 0 here, i.e. disabled.)
+		// Operator did not set --mem-limit but a Go-native GOMEMLIMIT is present:
+		// honor it over dovetail's default (precedence: flag > env > default).
+		// ("off" parses to 0 here, i.e. disabled.)
 		resolvedMemLimit = envLimit
-		logger.Info("memory auto-sizing: honoring GOMEMLIMIT from environment",
+		logger.Info("memory: honoring GOMEMLIMIT from environment",
 			"mem-limit", resolvedMemLimit)
+	case memLimitFlag != memLimitAuto:
+		// Flag left at its concrete default (e.g. 8 GiB) with no GOMEMLIMIT set:
+		// use the default verbatim.
+		resolvedMemLimit = memLimitFlag
 	default:
 		// Auto-derive from the detected budget. Reached when the flag defaulted
 		// to auto with no GOMEMLIMIT env, or when -1 was passed explicitly.
