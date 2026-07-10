@@ -627,6 +627,13 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		return nil, fmt.Errorf("failed to ping postgres (read pool): %w", err)
 	}
 
+	flavor, serverVersion := detectPGFlavor(context.Background(), writePool)
+	kvEventsLayout := kvEventsLayoutForFlavor(flavor)
+	logger.Info("PostgreSQL backend detected",
+		"flavor", flavor,
+		"version", serverVersion,
+		"kv_events_layout", kvEventsLayout)
+
 	// Resolve revision block size with zero-value fallback
 	resolvedRevisionBlockSize := cfg.RevisionBlockSize
 	if resolvedRevisionBlockSize == 0 {
@@ -634,7 +641,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	}
 
 	// Create schema using write pool
-	if err := createSchema(writePool, resolvedRevisionBlockSize); err != nil {
+	if err := createSchema(writePool, resolvedRevisionBlockSize, kvEventsLayout); err != nil {
 		writePool.Close()
 		readPool.Close()
 		if watchPool != nil {

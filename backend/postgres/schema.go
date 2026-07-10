@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Azure/dovetail/pkg/logger"
@@ -76,6 +77,26 @@ const (
 	expectedMigrationColumnCount = 18
 )
 
+type kvEventsLayout string
+
+const (
+	kvEventsLayoutUnpartitioned   kvEventsLayout = "unpartitioned"
+	kvEventsLayoutHashPartitioned kvEventsLayout = "hash-partitioned"
+)
+
+func kvEventsLayoutForFlavor(flavor PGFlavor) kvEventsLayout {
+	switch flavor {
+	case PGFlavorVanilla, PGFlavorCitus:
+		return kvEventsLayoutHashPartitioned
+	default:
+		// CockroachDB does not support PostgreSQL's PARTITION BY HASH syntax,
+		// while Yugabyte turns 32 child partitions into expensive distributed
+		// DDL without benefiting from PostgreSQL heap extension-lock mitigation.
+		// Unknown forks take the conservative, portable layout as well.
+		return kvEventsLayoutUnpartitioned
+	}
+}
+
 // missingNewTablesOnly checks whether the database has the original 11-table
 // schema and only the 2 new watch-registry tables are missing. This is a
 // one-time migration bridge: when upgrading from 11 tables to 13 tables, we
@@ -123,7 +144,7 @@ func missingNewTablesOnly(ctx context.Context, pool *pgxpool.Pool) (bool, error)
 // IMPORTANT: This function must be updated whenever createSchema gains new
 // tables, indexes, sequences, or migration columns. The expected counts are
 // defined as constants above.
-func schemaIsComplete(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
+func schemaIsComplete(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLayout) (bool, error) {
 	row := pool.QueryRow(ctx, `
 		SELECT
 			(SELECT COUNT(*)::int FROM pg_tables
@@ -171,13 +192,146 @@ func schemaIsComplete(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 		return false, fmt.Errorf("failed to query schema completeness: %w", err)
 	}
 
-	return tables == expectedTableCount &&
+	complete := tables == expectedTableCount &&
 		indexes == expectedIndexCount &&
 		sequences == expectedSequenceCount &&
-		columns >= expectedMigrationColumnCount, nil
+		columns >= expectedMigrationColumnCount
+	if !complete || layout != kvEventsLayoutHashPartitioned {
+		return complete, nil
+	}
+
+	// Existing ordinary kv_events tables are a supported legacy layout and are
+	// intentionally not rewritten at startup. For a partitioned parent, however,
+	// require all children so an incomplete topology is repaired on the slow path.
+	kind, err := kvEventsRelationKind(ctx, pool)
+	if err != nil || kind != "p" {
+		return complete, err
+	}
+	return kvEventsPartitionTopologyComplete(ctx, pool)
 }
 
-func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
+func kvEventsRelationKind(ctx context.Context, pool *pgxpool.Pool) (string, error) {
+	var kind string
+	err := pool.QueryRow(ctx, `
+		SELECT c.relkind::text
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relname = 'kv_events'
+	`).Scan(&kind)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to inspect kv_events relation kind: %w", err)
+	}
+	return kind, nil
+}
+
+func kvEventsPartitionTopologyComplete(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
+	rows, err := pool.Query(ctx, `
+		SELECT child.relname, pg_get_expr(child.relpartbound, child.oid)
+		FROM pg_inherits i
+		JOIN pg_class parent ON parent.oid = i.inhparent
+		JOIN pg_class child ON child.oid = i.inhrelid
+		JOIN pg_namespace n ON n.oid = parent.relnamespace
+		WHERE n.nspname = 'public' AND parent.relname = 'kv_events'
+	`)
+	if err != nil {
+		return false, fmt.Errorf("failed to inspect kv_events partitions: %w", err)
+	}
+	defer rows.Close()
+
+	seen := make(map[string]string, kvEventsPartitions)
+	for rows.Next() {
+		var name, bound string
+		if err := rows.Scan(&name, &bound); err != nil {
+			return false, fmt.Errorf("failed to scan kv_events partition: %w", err)
+		}
+		seen[name] = strings.Join(strings.Fields(strings.ToLower(bound)), "")
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("failed to iterate kv_events partitions: %w", err)
+	}
+	if len(seen) != kvEventsPartitions {
+		return false, nil
+	}
+	for i := 0; i < kvEventsPartitions; i++ {
+		name := fmt.Sprintf("kv_events_p%02d", i)
+		want := fmt.Sprintf("forvalueswith(modulus%d,remainder%d)", kvEventsPartitions, i)
+		if seen[name] != want {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// ensureKVEvents creates kv_events using the selected backend-compatible
+// layout. It never rewrites an existing ordinary table: converting live data
+// to partitions requires a separately coordinated migration. If the existing
+// relation is partitioned, all expected child partitions are ensured.
+func ensureKVEvents(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLayout) error {
+	kind, err := kvEventsRelationKind(ctx, pool)
+	if err != nil {
+		return err
+	}
+
+	if kind == "" {
+		partitionClause := ""
+		if layout == kvEventsLayoutHashPartitioned {
+			partitionClause = " PARTITION BY HASH (event_id)"
+		}
+		_, err = pool.Exec(ctx, fmt.Sprintf(`
+			CREATE TABLE IF NOT EXISTS kv_events (
+				event_id BIGINT GENERATED ALWAYS AS IDENTITY,
+				revision BIGINT NOT NULL,
+				key BYTEA NOT NULL,
+				value BYTEA,
+				event_type SMALLINT NOT NULL,  -- 0=put, 1=delete
+				lease_id BIGINT,
+				create_revision BIGINT NOT NULL DEFAULT 0,
+				mod_revision BIGINT NOT NULL DEFAULT 0,
+				version BIGINT NOT NULL DEFAULT 1,
+				prev_event_id BIGINT NOT NULL DEFAULT 0,
+				created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+				PRIMARY KEY (revision, event_id)
+			)%s
+		`, partitionClause))
+		if err != nil {
+			return fmt.Errorf("failed to create kv_events table (%s): %w", layout, err)
+		}
+		kind, err = kvEventsRelationKind(ctx, pool)
+		if err != nil {
+			return err
+		}
+	}
+
+	if kind != "p" {
+		if layout == kvEventsLayoutHashPartitioned {
+			logger.Info("Schema: preserving existing unpartitioned kv_events table")
+		}
+		return nil
+	}
+
+	for i := 0; i < kvEventsPartitions; i++ {
+		partSQL := fmt.Sprintf(
+			`CREATE TABLE IF NOT EXISTS kv_events_p%02d PARTITION OF kv_events FOR VALUES WITH (MODULUS %d, REMAINDER %d)`,
+			i, kvEventsPartitions, i)
+		if _, err := pool.Exec(ctx, partSQL); err != nil {
+			return fmt.Errorf("failed to create kv_events partition %d: %w", i, err)
+		}
+	}
+
+	complete, err := kvEventsPartitionTopologyComplete(ctx, pool)
+	if err != nil {
+		return err
+	}
+	if !complete {
+		return errors.New("kv_events partition topology is incomplete or has invalid bounds")
+	}
+	return nil
+}
+
+func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLayout) error {
 	start := time.Now()
 	ctx := context.Background()
 
@@ -185,7 +339,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// Catalog queries only touch pg_catalog — no locks on user tables.
 	// This prevents indefinite blocking on CREATE INDEX / ALTER TABLE lock
 	// acquisition when restarting against an established database.
-	if complete, err := schemaIsComplete(ctx, pool); err == nil && complete {
+	if complete, err := schemaIsComplete(ctx, pool, layout); err == nil && complete {
 		logger.Info("Schema already current, skipping DDL", "duration", time.Since(start))
 		return nil
 	}
@@ -200,6 +354,9 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 		upgradeCtx, upgradeCancel := context.WithTimeout(ctx, ddlTimeout)
 		defer upgradeCancel()
 		if err := createWatchRegistryVersionTables(upgradeCtx, pool); err != nil {
+			return err
+		}
+		if err := ensureKVEvents(upgradeCtx, pool, layout); err != nil {
 			return err
 		}
 		logger.Info("Schema upgrade complete", "duration", time.Since(start))
@@ -233,49 +390,12 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64) error {
 	// ============================================================
 	// Phase 1: Create kv_events table (append-only event log)
 	// ============================================================
-	// HASH-partitioned by event_id (see kvEventsPartitions) so that concurrent
-	// inserts spread across N physical files, each with its own relation-extension
-	// lock. Events are never updated, only appended; old rows are deleted by
-	// background compaction.
-
-	_, err := pool.Exec(ddlCtx, `
-		CREATE TABLE IF NOT EXISTS kv_events (
-			event_id BIGINT GENERATED ALWAYS AS IDENTITY,
-			revision BIGINT NOT NULL,
-			key BYTEA NOT NULL,
-			value BYTEA,
-			event_type SMALLINT NOT NULL,  -- 0=put, 1=delete
-			lease_id BIGINT,
-			create_revision BIGINT NOT NULL DEFAULT 0,
-			mod_revision BIGINT NOT NULL DEFAULT 0,
-			version BIGINT NOT NULL DEFAULT 1,
-			prev_event_id BIGINT NOT NULL DEFAULT 0,
-			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-			PRIMARY KEY (revision, event_id)
-		) PARTITION BY HASH (event_id)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_events table: %w", err)
-	}
-
-	// Create the hash partitions. Errors are non-fatal: on a fresh database the
-	// parent above was just created partitioned and these succeed; on an existing
-	// database that still has a NON-partitioned kv_events (pre-partitioning
-	// deployment), the parent CREATE was a no-op and these PARTITION OF statements
-	// fail harmlessly — that table keeps working unpartitioned until a dedicated
-	// data migration converts it. IF NOT EXISTS makes re-runs idempotent.
-	for i := 0; i < kvEventsPartitions; i++ {
-		partSQL := fmt.Sprintf(
-			`CREATE TABLE IF NOT EXISTS kv_events_p%02d PARTITION OF kv_events FOR VALUES WITH (MODULUS %d, REMAINDER %d)`,
-			i, kvEventsPartitions, i)
-		if _, perr := pool.Exec(ddlCtx, partSQL); perr != nil {
-			logger.Debug("Schema: kv_events partition create skipped",
-				"partition", i, "error", perr)
-		}
+	if err := ensureKVEvents(ddlCtx, pool, layout); err != nil {
+		return err
 	}
 
 	// Create revision index for watchers/replay
-	_, err = pool.Exec(ddlCtx, `
+	_, err := pool.Exec(ddlCtx, `
 		CREATE INDEX IF NOT EXISTS kv_events_revision_idx ON kv_events (revision)
 	`)
 	if err != nil {

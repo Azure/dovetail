@@ -197,11 +197,17 @@ e2e-kubeadm: _e2e-certs
 	echo "Starting Dovetail backend stack ($(DOVETAIL_COMPOSE))..."; \
 	docker compose -f $(DOVETAIL_COMPOSE) up -d --build --wait && \
 	echo "Waiting for Dovetail to accept connections..."; \
+	DOVETAIL_READY=0; \
 	for i in $$(seq 1 15); do \
-		if curl -sf --http1.1 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key https://localhost:3379/health >/dev/null 2>&1; then break; fi; \
+		if curl -sf --max-time 5 --http1.1 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key https://localhost:3379/health >/dev/null 2>&1; then DOVETAIL_READY=1; break; fi; \
 		if [ $$((i % 5)) -eq 0 ]; then echo "  still waiting... ($$i/15)"; fi; \
 		sleep 2; \
 	done && \
+	if [ "$$DOVETAIL_READY" -ne 1 ]; then \
+		echo "ERROR: Dovetail did not become healthy"; \
+		docker compose -f $(DOVETAIL_COMPOSE) logs --tail=100; \
+		exit 1; \
+	fi && \
 	echo "Starting Kubernetes (kubeadm)..."; \
 	docker compose -f docker-compose.k8s.yml up -d && \
 	echo "Waiting for kubeconfig..."; \
@@ -214,7 +220,7 @@ e2e-kubeadm: _e2e-certs
 	echo "Waiting for API server (https://localhost:6444/readyz)..."; \
 	API_READY=0; \
 	for i in $$(seq 1 60); do \
-		HTTP_CODE=$$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:6444/readyz 2>/dev/null); \
+		HTTP_CODE=$$(curl -sk --max-time 5 -o /dev/null -w '%{http_code}' https://localhost:6444/readyz 2>/dev/null); \
 		if [ "$$HTTP_CODE" != "000" ]; then API_READY=1; break; fi; \
 		if [ $$((i % 5)) -eq 0 ]; then echo "  attempt $$i/60: connection refused"; fi; \
 		sleep 2; \
@@ -275,11 +281,17 @@ e2e-k3s: _e2e-certs
 	echo "Starting Dovetail backend stack ($(DOVETAIL_COMPOSE))..."; \
 	docker compose -f $(DOVETAIL_COMPOSE) up -d --build --wait && \
 	echo "Waiting for Dovetail to accept connections..."; \
+	DOVETAIL_READY=0; \
 	for i in $$(seq 1 15); do \
-		if curl -sf --http1.1 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key https://localhost:3379/health >/dev/null 2>&1; then break; fi; \
+		if curl -sf --max-time 5 --http1.1 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key https://localhost:3379/health >/dev/null 2>&1; then DOVETAIL_READY=1; break; fi; \
 		if [ $$((i % 5)) -eq 0 ]; then echo "  still waiting... ($$i/15)"; fi; \
 		sleep 2; \
 	done && \
+	if [ "$$DOVETAIL_READY" -ne 1 ]; then \
+		echo "ERROR: Dovetail did not become healthy"; \
+		docker compose -f $(DOVETAIL_COMPOSE) logs --tail=100; \
+		exit 1; \
+	fi && \
 	echo "Starting k3s..."; \
 	docker compose -f docker-compose.k3s.yml up -d && \
 	echo "Waiting for kubeconfig..."; \
@@ -292,7 +304,7 @@ e2e-k3s: _e2e-certs
 	echo "Waiting for k3s API server (https://localhost:6443/readyz)..."; \
 	API_READY=0; \
 	for i in $$(seq 1 60); do \
-		HTTP_CODE=$$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:6443/readyz 2>/dev/null); \
+		HTTP_CODE=$$(curl -sk --max-time 5 -o /dev/null -w '%{http_code}' https://localhost:6443/readyz 2>/dev/null); \
 		if [ "$$HTTP_CODE" != "000" ]; then API_READY=1; break; fi; \
 		if [ $$((i % 5)) -eq 0 ]; then echo "  attempt $$i/60: connection refused"; fi; \
 		sleep 2; \
@@ -406,7 +418,7 @@ e2e-snapshot-migrate: build _e2e-certs
 	test -f ./kubeconfig/config || { echo "ERROR: kubeconfig not found"; exit 1; } && \
 	echo "Waiting for API server..."; \
 	for i in $$(seq 1 60); do \
-		HTTP_CODE=$$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:6444/readyz 2>/dev/null); \
+		HTTP_CODE=$$(curl -sk --max-time 5 -o /dev/null -w '%{http_code}' https://localhost:6444/readyz 2>/dev/null); \
 		if [ "$$HTTP_CODE" != "000" ]; then break; fi; \
 		sleep 2; \
 	done && \
@@ -416,7 +428,7 @@ e2e-snapshot-migrate: build _e2e-certs
 	grep 'client-key-data' kubeconfig/config | awk '{print $$2}' | base64 -d > $$TMPDIR/key.pem && \
 	echo "Waiting for namespaces..."; \
 	for i in $$(seq 1 30); do \
-		NS_RAW=$$(curl -s --cacert $$TMPDIR/ca.pem --cert $$TMPDIR/cert.pem --key $$TMPDIR/key.pem \
+		NS_RAW=$$(curl -s --max-time 5 --cacert $$TMPDIR/ca.pem --cert $$TMPDIR/cert.pem --key $$TMPDIR/key.pem \
 			https://localhost:6444/api/v1/namespaces 2>/dev/null); \
 		if echo "$$NS_RAW" | grep -q '"name"'; then break; fi; \
 		NS_RAW=""; \
@@ -451,7 +463,7 @@ e2e-snapshot-migrate: build _e2e-certs
 	docker compose -f docker-compose.dovetail.yml up -d --build --wait && \
 	echo "Waiting for Dovetail..."; \
 	for i in $$(seq 1 15); do \
-		if curl -sf --http1.1 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key https://localhost:3379/health >/dev/null 2>&1; then break; fi; \
+		if curl -sf --max-time 5 --http1.1 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key https://localhost:3379/health >/dev/null 2>&1; then break; fi; \
 		sleep 2; \
 	done && \
 	echo "=== Phase 7: Restore snapshot into Dovetail ===" && \
@@ -462,7 +474,7 @@ e2e-snapshot-migrate: build _e2e-certs
 	docker compose -f docker-compose.dovetail.yml restart dovetail && \
 	sleep 5 && \
 	for i in $$(seq 1 15); do \
-		if curl -sf --http1.1 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key https://localhost:3379/health >/dev/null 2>&1; then break; fi; \
+		if curl -sf --max-time 5 --http1.1 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key https://localhost:3379/health >/dev/null 2>&1; then break; fi; \
 		sleep 2; \
 	done && \
 	echo "=== Phase 8: Start Kubernetes on Dovetail ===" && \
@@ -475,7 +487,7 @@ e2e-snapshot-migrate: build _e2e-certs
 	test -f ./kubeconfig/config || { echo "ERROR: kubeconfig not found"; rm -rf $$TMPDIR; exit 1; } && \
 	echo "Waiting for API server..."; \
 	for i in $$(seq 1 60); do \
-		HTTP_CODE=$$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:6444/readyz 2>/dev/null); \
+		HTTP_CODE=$$(curl -sk --max-time 5 -o /dev/null -w '%{http_code}' https://localhost:6444/readyz 2>/dev/null); \
 		if [ "$$HTTP_CODE" != "000" ]; then break; fi; \
 		sleep 2; \
 	done && \
@@ -484,7 +496,7 @@ e2e-snapshot-migrate: build _e2e-certs
 	grep 'client-key-data' kubeconfig/config | awk '{print $$2}' | base64 -d > $$TMPDIR/key.pem && \
 	echo "Waiting for namespaces..."; \
 	for i in $$(seq 1 30); do \
-		NS_RAW=$$(curl -s --cacert $$TMPDIR/ca.pem --cert $$TMPDIR/cert.pem --key $$TMPDIR/key.pem \
+		NS_RAW=$$(curl -s --max-time 5 --cacert $$TMPDIR/ca.pem --cert $$TMPDIR/cert.pem --key $$TMPDIR/key.pem \
 			https://localhost:6444/api/v1/namespaces 2>/dev/null); \
 		if echo "$$NS_RAW" | grep -q '"name"'; then break; fi; \
 		NS_RAW=""; \
