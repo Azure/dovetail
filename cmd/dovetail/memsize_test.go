@@ -295,6 +295,29 @@ func TestResolveMemoryDefaults_GoEnvPrecedence(t *testing.T) {
 		assert.GreaterOrEqual(t, gotMem, memLimitFloor)
 		assert.LessOrEqual(t, gotMem, memLimitCap)
 	})
+
+	// The flag's real default is a concrete 8 GiB (not memLimitAuto), so these
+	// cases exercise the actual "operator did not set --mem-limit" path — where a
+	// GOMEMLIMIT env var was previously shadowed by the concrete default.
+	flagDefault := 8 * gib
+
+	t.Run("GOMEMLIMIT env beats the concrete default when flag not set", func(t *testing.T) {
+		t.Setenv(goEnvMemLimit, "10GiB")
+		gotMem := resolveMemoryDefaults(flagDefault, false)
+		assert.Equal(t, 10*gib, gotMem, "GOMEMLIMIT must override dovetail's default")
+	})
+
+	t.Run("concrete default used when flag not set and no env", func(t *testing.T) {
+		t.Setenv(goEnvMemLimit, "")
+		gotMem := resolveMemoryDefaults(flagDefault, false)
+		assert.Equal(t, flagDefault, gotMem, "default preserved when neither flag nor env set")
+	})
+
+	t.Run("explicit default-valued flag beats GOMEMLIMIT env", func(t *testing.T) {
+		t.Setenv(goEnvMemLimit, "10GiB")
+		gotMem := resolveMemoryDefaults(flagDefault, true)
+		assert.Equal(t, flagDefault, gotMem, "explicit flag wins over env")
+	})
 }
 
 // TestResolveGCPercent verifies the GOGC precedence: explicit flag > GOGC env >

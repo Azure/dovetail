@@ -735,9 +735,15 @@ func runServer(cmd *cobra.Command, args []string) error {
 	// Force garbage collection to ensure all goroutines are properly tracked
 	runtime.GC()
 
-	// Set a reasonable number of threads for goroutine scheduling
-	// This helps ensure goroutines are properly tracked
-	runtime.GOMAXPROCS(runtime.NumCPU())
+	// Do NOT force GOMAXPROCS. Honor an operator-set GOMAXPROCS env var and Go's
+	// cgroup-aware default (Go 1.25+); overriding it here would defeat both and
+	// mis-size the write-path auto-sizing (which derives from GOMAXPROCS) in
+	// CPU-limited containers. Precedence: GOMAXPROCS env / cgroup quota > host cores.
+	gomaxprocsSource := "auto (Go default: cgroup quota / host cores)"
+	if _, ok := os.LookupEnv("GOMAXPROCS"); ok {
+		gomaxprocsSource = "env"
+	}
+	logger.Info("GOMAXPROCS configured", "gomaxprocs", runtime.GOMAXPROCS(0), "source", gomaxprocsSource)
 
 	// NOTE: CPU profiling rate is intentionally NOT set here. The HTTP
 	// pprof handler (/debug/pprof/profile) calls runtime.SetCPUProfileRate
