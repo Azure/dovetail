@@ -52,3 +52,6 @@ docs-site/.docusaurus/
 
 # Admin-UI JS tooling (tests run in Docker; deps only appear if run on host)
 server/admin/node_modules/
+
+# Hermes planning docs (local tooling, not tracked in the repo)
+.hermes/
