@@ -335,7 +335,7 @@
   function wireHeroClickThrough() {
     const targets = {
       'hero-pg-disk': ['storage', 'storage-chart-card'],
-      'hero-dt-disk': ['storage', 'cache-card'],
+      'hero-dt-disk': ['storage', 'storage-chart-card'],
       'hero-keys': ['storage', 'keyspace-card'],
       'hero-revisions': ['storage', 'revision-card'],
       'hero-watchers': ['watch', 'watch-delivery-card'],
@@ -359,7 +359,6 @@
       'kpi-storage-active': ['storage', 'keyspace-card'],
       'kpi-storage-db-size': ['storage', 'storage-chart-card'],
       'kpi-storage-pending': ['storage', 'compaction-card'],
-      'kpi-storage-cache': ['storage', 'cache-card'],
     };
     const ids = Object.keys(targets);
     for (let i = 0; i < ids.length; i++) {
@@ -1170,56 +1169,6 @@
     markCardUpdated('grpcconn-card');
   }
 
-  function updateCache(data) {
-    if (!data) return;
-    const badge = document.getElementById('cache-status');
-    if (badge) {
-      badge.textContent = data.enabled ? 'Enabled' : 'Disabled';
-      badge.style.color = data.enabled ? COLORS.success : COLORS.textMuted;
-    }
-
-    // Performance
-    setText('cache-hits', fmtCompact(data.hits));
-    setDelta('cache-hits', data.hits, fmtCompact);
-    setText('cache-misses', fmtCompact(data.misses));
-    setDelta('cache-misses', data.misses, fmtCompact);
-    const hitRateEl = document.getElementById('cache-hit-rate');
-    if (hitRateEl) {
-      const hr = data.hit_rate != null ? (data.hit_rate * 100).toFixed(1) + '%' : '—';
-      hitRateEl.textContent = hr;
-    }
-
-    // Memory
-    setText('cache-entries', fmtCompact(data.entries));
-    setText('cache-memory-used', fmtBytes(data.memory_used));
-    setText('cache-memory-limit', fmtBytes(data.memory_limit));
-    const utilEl = document.getElementById('cache-utilization');
-    if (utilEl) {
-      const util = data.utilization != null ? (data.utilization * 100).toFixed(1) + '%' : '—';
-      utilEl.textContent = util;
-      setText('kpi-storage-cache', util);
-      if (data.utilization != null) pushHeroSpark('kpi-storage-cache', data.utilization * 100);
-    }
-
-    // Disk
-    setText('cache-keys', fmtNum(data.keys));
-    setText('cache-data-size', fmtBytes(data.data_size));
-    setText('cache-reads', fmtNum(data.reads));
-    setText('cache-writes', fmtNum(data.writes));
-
-    // Write-Behind
-    setText('cache-evictions', fmtCompact(data.forced_evictions));
-    setText('cache-skipped-writes', fmtCompact(data.skipped_writes));
-    setText('cache-flushed', fmtCompact(data.flushed_entries));
-    const flushErrEl = document.getElementById('cache-flush-errors');
-    if (flushErrEl) {
-      flushErrEl.textContent = fmtCompact(data.flush_errors);
-      // Highlight in red if there are any flush errors
-      flushErrEl.className = 'rev-value' + (data.flush_errors > 0 ? ' error' : '');
-    }
-    setText('cache-pending-flushes', fmtCompact(data.pending_flushes));
-    markCardUpdated('cache-card');
-  }
 
   function updateKeySpace(data) {
     if (!data) return;
@@ -2627,7 +2576,6 @@
         updateRPC(data.rpc);
         updateCommandQueue(data.cmdq);
         updatePool(data.pool);
-        updateCache(data.cache);
         updateKeySpace(data.keyspace);
         // Patch "All Keys" into the latest storage history entry from keyspace
         if (data.keyspace && data.keyspace.total_keys && storageHistory.length > 0) {

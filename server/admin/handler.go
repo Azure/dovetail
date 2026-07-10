@@ -60,7 +60,6 @@ var categories = []string{
 	"cmdq",
 	"pool",
 	"watch",
-	"cache",
 	"revision",
 	"keyspace",
 	"process",

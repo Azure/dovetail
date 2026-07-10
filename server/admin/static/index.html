@@ -39,7 +39,7 @@
   <section class="section tab-panel" id="tab-overview">
     <div class="hero-stats">
       <div class="hero-stat"><div class="hero-value" id="hero-pg-disk">—</div><div class="hero-label" data-tip="Total on-disk size of the PostgreSQL database (all tables, indexes, WAL, and TOAST).">Postgres Disk</div></div>
-      <div class="hero-stat"><div class="hero-value" id="hero-dt-disk">—</div><div class="hero-label" data-tip="Disk used by dovetail's local cache and metrics storage.">Dovetail Disk</div></div>
+      <div class="hero-stat"><div class="hero-value" id="hero-dt-disk">—</div><div class="hero-label" data-tip="Disk used by dovetail's local metrics storage.">Dovetail Disk</div></div>
       <div class="hero-stat"><div class="hero-value" id="hero-keys">—</div><div class="hero-label" data-tip="Live keys in the database (excludes tombstones/deleted keys).">Active Keys</div></div>
       <div class="hero-stat"><div class="hero-value" id="hero-revisions">—</div><div class="hero-label" data-tip="Total event rows in kv_events (all revisions, including historical).">Total Revisions</div></div>
       <div class="hero-stat"><div class="hero-value" id="hero-watchers">—</div><div class="hero-label" data-tip="Active etcd watch subscriptions. Each watcher receives a stream of key change events.">Watchers</div></div>
@@ -626,7 +626,6 @@
       <div class="hero-stat"><div class="hero-value" id="kpi-storage-active">—</div><div class="hero-label">Active Keys</div></div>
       <div class="hero-stat"><div class="hero-value" id="kpi-storage-db-size">—</div><div class="hero-label">DB Size</div></div>
       <div class="hero-stat"><div class="hero-value" id="kpi-storage-pending">—</div><div class="hero-label">Pending Rows</div></div>
-      <div class="hero-stat"><div class="hero-value" id="kpi-storage-cache">—</div><div class="hero-label">Cache Util</div></div>
     </div>
     <div class="section-grid section-grid-1">
 
@@ -732,87 +731,6 @@
         </div>
       </details>
 
-      <!-- Cache card -->
-      <div class="card" id="cache-card">
-        <div class="card-header">
-          <span class="card-title">Cache</span>
-          <span class="card-badge" id="cache-status">—</span>
-        </div>
-        <div class="card-subtitle">Two-tier event cache (memory → disk). Note: single-key lookups bypass the cache; hit rate reflects range and snapshot reads only.</div>
-        <table class="rev-table">
-          <thead>
-            <tr><th class="rev-section" colspan="6">Performance</th></tr>
-          </thead>
-          <tbody>
-             <tr>
-              <td class="rev-label" data-tip="Cache lookups served from memory or disk without going to Postgres.">Hits</td>
-              <td class="rev-value success" id="cache-hits">—</td>
-              <td class="rev-label" data-tip="Cache lookups that required a Postgres query (cache miss).">Misses</td>
-              <td class="rev-value warning" id="cache-misses">—</td>
-              <td class="rev-label" data-tip="Hits / (Hits + Misses). Only range and snapshot reads use the cache; single-key lookups bypass it.">Hit Rate</td>
-              <td class="rev-value primary" id="cache-hit-rate">—</td>
-            </tr>
-          </tbody>
-          <thead>
-            <tr><th class="rev-section" colspan="6">Memory</th></tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td class="rev-label" data-tip="Number of event entries held in the in-memory cache tier.">Entries</td>
-              <td class="rev-value" id="cache-entries">—</td>
-              <td class="rev-label" data-tip="RAM consumed by cached entries.">Used</td>
-              <td class="rev-value" id="cache-memory-used">—</td>
-              <td class="rev-label" data-tip="Maximum RAM allowed for the memory cache tier (--cache-max-memory).">Limit</td>
-              <td class="rev-value" id="cache-memory-limit">—</td>
-            </tr>
-            <tr>
-              <td class="rev-label" data-tip="Used / Limit as a percentage. Near 100% = cache is full and evicting.">Utilization</td>
-              <td class="rev-value" id="cache-utilization">—</td>
-              <td class="rev-label"></td><td class="rev-value"></td>
-              <td class="rev-label"></td><td class="rev-value"></td>
-            </tr>
-          </tbody>
-          <thead>
-            <tr><th class="rev-section" colspan="6">Disk</th></tr>
-          </thead>
-          <tbody>
-             <tr>
-              <td class="rev-label" data-tip="Number of keys stored in the on-disk cache tier (PebbleDB).">Keys</td>
-              <td class="rev-value primary" id="cache-keys">—</td>
-              <td class="rev-label" data-tip="Bytes used by the disk cache (--cache-dir).">Data Size</td>
-              <td class="rev-value" id="cache-data-size">—</td>
-              <td class="rev-label" data-tip="Successful reads served from disk cache.">Reads</td>
-              <td class="rev-value success" id="cache-reads">—</td>
-            </tr>
-            <tr>
-              <td class="rev-label" data-tip="Entries written to disk cache (evicted from memory tier or pre-warmed).">Writes</td>
-              <td class="rev-value" id="cache-writes">—</td>
-              <td class="rev-label"></td><td class="rev-value"></td>
-              <td class="rev-label"></td><td class="rev-value"></td>
-            </tr>
-          </tbody>
-          <thead>
-            <tr><th class="rev-section" colspan="6">Write-Behind</th></tr>
-          </thead>
-          <tbody>
-             <tr>
-              <td class="rev-label" data-tip="Entries evicted from memory to make room for newer data.">Evictions</td>
-              <td class="rev-value" id="cache-evictions">—</td>
-              <td class="rev-label" data-tip="Disk writes skipped (entry already on disk or too small to justify I/O).">Skipped</td>
-              <td class="rev-value" id="cache-skipped-writes">—</td>
-              <td class="rev-label" data-tip="Entries successfully flushed from memory to disk.">Flushed</td>
-              <td class="rev-value" id="cache-flushed">—</td>
-            </tr>
-            <tr>
-              <td class="rev-label" data-tip="Failed attempts to write an entry to disk (I/O error). Non-zero needs investigation.">Flush Errors</td>
-              <td class="rev-value" id="cache-flush-errors">—</td>
-              <td class="rev-label" data-tip="Entries queued for disk write but not yet flushed.">Pending</td>
-              <td class="rev-value" id="cache-pending-flushes">—</td>
-              <td class="rev-label"></td><td class="rev-value"></td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
 
     </div>
   </section>
