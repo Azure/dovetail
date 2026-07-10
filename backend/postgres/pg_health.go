@@ -47,6 +47,49 @@ const (
 	PGFlavorUnknown   PGFlavor = "unknown"
 )
 
+// classifyPGFlavor classifies a Postgres-compatible backend from its version
+// string and the optional Citus extension probe. Keep this pure so schema
+// bootstrap and health collection use exactly the same flavor policy.
+func classifyPGFlavor(serverVersion string, hasCitus bool) PGFlavor {
+	v := strings.ToLower(serverVersion)
+	switch {
+	case strings.Contains(v, "cockroach"):
+		return PGFlavorCockroach
+	case strings.Contains(v, "yugabyte") || strings.Contains(v, "yb-"):
+		return PGFlavorYugabyte
+	case strings.Contains(v, "citus") || hasCitus:
+		return PGFlavorCitus
+	case strings.HasPrefix(v, "postgresql "):
+		return PGFlavorVanilla
+	default:
+		return PGFlavorUnknown
+	}
+}
+
+// detectPGFlavor performs the lightweight subset of feature detection needed
+// before schema creation. In particular, CockroachDB must be identified before
+// issuing PostgreSQL-specific partition DDL.
+func detectPGFlavor(ctx context.Context, pool *pgxpool.Pool) (PGFlavor, string) {
+	ctx, cancel := context.WithTimeout(ctx, pgHealthFastQueryTimeout)
+	defer cancel()
+
+	var serverVersion string
+	if err := pool.QueryRow(ctx, pgHealthQueryTag+"SELECT version()").Scan(&serverVersion); err != nil {
+		return PGFlavorUnknown, ""
+	}
+
+	flavor := classifyPGFlavor(serverVersion, false)
+	if flavor != PGFlavorVanilla {
+		return flavor, serverVersion
+	}
+
+	// Citus version() does not always identify itself, so probe the extension.
+	var hasCitus bool
+	_ = pool.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'citus')").Scan(&hasCitus)
+	return classifyPGFlavor(serverVersion, hasCitus), serverVersion
+}
+
 // PGFeatures captures one-shot probes of server version, extensions, and
 // flavor. The values are cached for the lifetime of the Backend.
 type PGFeatures struct {
@@ -417,28 +460,7 @@ func detectFeatures(ctx context.Context, pool *pgxpool.Pool) PGFeatures {
 	if err := pool.QueryRow(ctx, pgHealthQueryTag+"SHOW server_version_num").Scan(&versionStr); err == nil {
 		fmt.Sscanf(versionStr, "%d", &f.ServerVersionNum)
 	}
-	_ = pool.QueryRow(ctx, pgHealthQueryTag+"SELECT version()").Scan(&f.ServerVersionString)
-
-	v := strings.ToLower(f.ServerVersionString)
-	switch {
-	case strings.Contains(v, "cockroach"):
-		f.Flavor = PGFlavorCockroach
-	case strings.Contains(v, "yugabyte") || strings.Contains(v, "yb-"):
-		f.Flavor = PGFlavorYugabyte
-	case strings.Contains(v, "citus"):
-		f.Flavor = PGFlavorCitus
-	default:
-		// Probe for Citus extension specifically (Citus version() string does
-		// not always mention it).
-		var citus bool
-		_ = pool.QueryRow(ctx, pgHealthQueryTag+
-			"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'citus')").Scan(&citus)
-		if citus {
-			f.Flavor = PGFlavorCitus
-		} else if f.ServerVersionNum > 0 {
-			f.Flavor = PGFlavorVanilla
-		}
-	}
+	f.Flavor, f.ServerVersionString = detectPGFlavor(ctx, pool)
 
 	// Extension presence — fail silently on each probe.
 	// First, attempt to auto-install extensions that are available (present in

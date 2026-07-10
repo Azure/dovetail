@@ -44,6 +44,32 @@ func TestPGFeaturesIsVanilla(t *testing.T) {
 	require.False(t, PGFeatures{Flavor: PGFlavorUnknown}.IsVanilla())
 }
 
+func TestClassifyPGFlavor(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		serverVersion string
+		hasCitus      bool
+		want          PGFlavor
+	}{
+		{name: "postgres", serverVersion: "PostgreSQL 17.5 on x86_64-pc-linux-gnu", want: PGFlavorVanilla},
+		{name: "cockroach", serverVersion: "CockroachDB CCL v24.3.3 (x86_64-unknown-linux-gnu)", want: PGFlavorCockroach},
+		{name: "yugabyte", serverVersion: "PostgreSQL 15.2-YB-2.25.1.0-b0 on x86_64-pc-linux-gnu", want: PGFlavorYugabyte},
+		{name: "citus version string", serverVersion: "Citus 13.0 based on PostgreSQL 16", want: PGFlavorCitus},
+		{name: "citus extension", serverVersion: "PostgreSQL 16.6 on x86_64-pc-linux-gnu", hasCitus: true, want: PGFlavorCitus},
+		{name: "unknown fork", serverVersion: "AcmeSQL 1.0 PostgreSQL-wire-compatible", want: PGFlavorUnknown},
+		{name: "missing version", want: PGFlavorUnknown},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, classifyPGFlavor(tc.serverVersion, tc.hasCitus))
+		})
+	}
+}
+
 func TestPgHealthQueryTagPrefix(t *testing.T) {
 	t.Parallel()
 	// Sanity: the tag must be a SQL comment so it never alters semantics.

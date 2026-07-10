@@ -71,10 +71,10 @@ jobs:
           done
           # Verify dovetail is accepting TLS connections on port 3379
           for i in $(seq 1 60); do
-            if echo | openssl s_client -connect localhost:3379 \
-                 -cert ./certs/client.crt -key ./certs/client.key \
-                 -CAfile ./certs/ca.crt 2>&1 | grep -q "Verify return code: 0"; then
-              echo "Dovetail is ready and accepting TLS connections"
+            if curl --fail --silent --show-error --max-time 5 --http1.1 \
+                 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key \
+                 https://localhost:3379/health >/dev/null 2>&1; then
+              echo "Dovetail is healthy and accepting TLS connections"
               break
             fi
             if [ "$i" -eq 60 ]; then
@@ -112,14 +112,20 @@ jobs:
       - name: Wait for API server to be ready
         run: |
           echo "Waiting for kube-apiserver to be ready..."
+          ready=0
           for i in $(seq 1 60); do
-            if kubectl --kubeconfig=./kubeconfig/config get ns default >/dev/null 2>&1; then
+            if timeout 10s kubectl --request-timeout=5s --kubeconfig=./kubeconfig/config get ns default >/dev/null 2>&1; then
               echo "API server is ready"
+              ready=1
               break
             fi
             echo "Waiting for API server... ($i/60)"
             sleep 5
           done
+          if [ "$ready" -ne 1 ]; then
+            echo "ERROR: kube-apiserver did not become ready"
+            exit 1
+          fi
 
       - name: Verify cluster
         run: |
@@ -204,10 +210,10 @@ jobs:
           done
           # Verify dovetail is accepting TLS connections on port 3379
           for i in $(seq 1 60); do
-            if echo | openssl s_client -connect localhost:3379 \
-                 -cert ./certs/client.crt -key ./certs/client.key \
-                 -CAfile ./certs/ca.crt 2>&1 | grep -q "Verify return code: 0"; then
-              echo "Dovetail is ready and accepting TLS connections"
+            if curl --fail --silent --show-error --max-time 5 --http1.1 \
+                 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key \
+                 https://localhost:3379/health >/dev/null 2>&1; then
+              echo "Dovetail is healthy and accepting TLS connections"
               break
             fi
             if [ "$i" -eq 60 ]; then
@@ -245,14 +251,20 @@ jobs:
       - name: Wait for k3s to be ready
         run: |
           echo "Waiting for k3s to be ready..."
+          ready=0
           for i in $(seq 1 60); do
-            if kubectl --kubeconfig=./kubeconfig/config get nodes >/dev/null 2>&1; then
+            if timeout 10s kubectl --request-timeout=5s --kubeconfig=./kubeconfig/config get nodes >/dev/null 2>&1; then
               echo "k3s is ready"
+              ready=1
               break
             fi
             echo "Waiting for k3s... ($i/60)"
             sleep 5
           done
+          if [ "$ready" -ne 1 ]; then
+            echo "ERROR: k3s did not become ready"
+            exit 1
+          fi
 
       - name: Verify cluster
         run: |
@@ -347,24 +359,25 @@ jobs:
       - name: Wait for Dovetail to be ready
         run: |
           echo "Waiting for Dovetail to be ready..."
+          ready=0
           for i in $(seq 1 30); do
-            if docker inspect --format='{{.State.Running}}' ${{ matrix.server_container }} 2>/dev/null | grep -q true; then
-              echo "Dovetail container is running"
-              break
-            fi
-            echo "Waiting... ($i/30)"
-            sleep 2
-          done
-          # Verify dovetail is accepting connections on port 3379
-          for i in $(seq 1 30); do
-            if curl -sf http://localhost:3379/ >/dev/null 2>&1 || \
-               (echo > /dev/tcp/localhost/3379) 2>/dev/null; then
+            if curl --fail --silent --show-error --max-time 5 --http1.1 \
+                 --cacert ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key \
+                 https://localhost:3379/health >/dev/null 2>&1; then
               echo "Dovetail is ready and accepting connections"
+              ready=1
               break
             fi
-            echo "Waiting for dovetail to accept connections... ($i/30)"
+            echo "Waiting for Dovetail health... ($i/30)"
             sleep 2
           done
+          if [ "$ready" -ne 1 ]; then
+            echo "ERROR: Dovetail did not become healthy"
+            docker inspect --format='status={{.State.Status}} restart={{.RestartCount}} exit={{.State.ExitCode}}' \
+              ${{ matrix.server_container }} || true
+            docker compose -f ${{ matrix.compose }} logs --tail=200
+            exit 1
+          fi
 
       - name: Start Kubernetes control plane (kubeadm)
         run: docker compose -f docker-compose.k8s.yml up -d
@@ -392,14 +405,20 @@ jobs:
       - name: Wait for API server to be ready
         run: |
           echo "Waiting for kube-apiserver to be ready..."
+          ready=0
           for i in $(seq 1 60); do
-            if kubectl --kubeconfig=./kubeconfig/config get ns default >/dev/null 2>&1; then
+            if timeout 10s kubectl --request-timeout=5s --kubeconfig=./kubeconfig/config get ns default >/dev/null 2>&1; then
               echo "API server is ready"
+              ready=1
               break
             fi
             echo "Waiting for API server... ($i/60)"
             sleep 5
           done
+          if [ "$ready" -ne 1 ]; then
+            echo "ERROR: kube-apiserver did not become ready"
+            exit 1
+          fi
 
       - name: Verify cluster
         run: |
