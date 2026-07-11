@@ -36,16 +36,18 @@ type Config struct {
 	// a full-namespace LIST, each on its own fresh connection (and a fresh
 	// connection per retry), simulating a thundering herd of listers (e.g. Cilium
 	// agents) hitting the API server simultaneously.
-	ListStormPods         int           // Number of "lister pods" (default 500)
-	ListStormReqsPerPod   int           // Concurrent LIST goroutines per pod (default 10)
-	ListStormMaxRetries   int           // Max attempts per LIST (default 100)
-	ListStormBackoffStep  time.Duration // Linear backoff step: sleep = attempt*step (default 100ms)
-	ListStormPrefix       string        // Key prefix listed (default configmaps namespace)
-	ListStormPageLimit    int           // Page size for chunked LIST; 0 = single unchunked Get (default 1000)
-	ListStormInflight     int           // Global cap on concurrent in-flight LISTs; 0 = unbounded (default 0)
-	ListStormSkipPopulate bool          // If true, do not populate the dataset (reuse existing keys)
-	ListStormCountOnly    bool          // If true, issue count-only LISTs (minimal bytes; isolates server from network)
-	ListStormKeysOnly     bool          // If true, issue keys-only LISTs (no values; ~10x less network)
+	ListStormPods           int           // Number of "lister pods" (default 500)
+	ListStormReqsPerPod     int           // Concurrent LIST goroutines per pod (default 10)
+	ListStormMaxRetries     int           // Max attempts per LIST (default 100)
+	ListStormBackoffStep    time.Duration // Linear backoff step: sleep = attempt*step (default 100ms)
+	ListStormPrefix         string        // Key prefix listed (default configmaps namespace)
+	ListStormPageLimit      int           // Page size for alternate chunked LIST; 0 = canonical single unbounded Get
+	ListStormInflight       int           // Global cap on concurrent in-flight LISTs; 0 = unbounded (default 0)
+	ListStormAttemptTimeout time.Duration // Timeout for each LIST attempt (default 5m)
+	ListStormTotalTimeout   time.Duration // Timeout for the complete storm (default 30m)
+	ListStormSkipPopulate   bool          // If true, do not populate the dataset (reuse existing keys)
+	ListStormCountOnly      bool          // If true, issue count-only LISTs (minimal bytes; isolates server from network)
+	ListStormKeysOnly       bool          // If true, issue keys-only LISTs (no values; ~10x less network)
 
 	// Duration
 	WarmupDuration   time.Duration // Duration of warm-up phase
@@ -65,32 +67,34 @@ type TLSConfig struct {
 // DefaultConfig returns a configuration matching a 5000-node CL2 benchmark pattern.
 func DefaultConfig() Config {
 	return Config{
-		Endpoints:            []string{"localhost:2379"},
-		Namespaces:           100,
-		KeysPerNS:            1500,
-		ValueSize:            2048,
-		WatchCount:           10000,
-		Concurrency:          500,
-		QPS:                  5000,
-		LeaseCount:           5000,
-		LeaseTTL:             10,
-		ChurnRatio:           4,
-		RangeQPS:             500,
-		RangePrefixN:         10,
-		ReaderConcurrency:    10,
-		KeyLength:            0,
-		ValueEntropy:         entropyRandom,
-		Resources:            "",
-		ListStormPods:        500,
-		ListStormReqsPerPod:  10,
-		ListStormMaxRetries:  100,
-		ListStormBackoffStep: 100 * time.Millisecond,
-		ListStormPrefix:      "/registry/configmaps/dovetail-bench-list/",
-		ListStormPageLimit:   1000,
-		ListStormInflight:    0,
-		WarmupDuration:       2 * time.Minute,
-		SteadyDuration:       10 * time.Minute,
-		CooldownDuration:     2 * time.Minute,
-		ProgressInterval:     10 * time.Second,
+		Endpoints:               []string{"localhost:2379"},
+		Namespaces:              100,
+		KeysPerNS:               1500,
+		ValueSize:               2048,
+		WatchCount:              10000,
+		Concurrency:             500,
+		QPS:                     5000,
+		LeaseCount:              5000,
+		LeaseTTL:                10,
+		ChurnRatio:              4,
+		RangeQPS:                500,
+		RangePrefixN:            10,
+		ReaderConcurrency:       10,
+		KeyLength:               0,
+		ValueEntropy:            entropyRandom,
+		Resources:               "",
+		ListStormPods:           500,
+		ListStormReqsPerPod:     10,
+		ListStormMaxRetries:     100,
+		ListStormBackoffStep:    100 * time.Millisecond,
+		ListStormPrefix:         "/registry/configmaps/dovetail-bench-list/",
+		ListStormPageLimit:      0,
+		ListStormInflight:       0,
+		ListStormAttemptTimeout: 5 * time.Minute,
+		ListStormTotalTimeout:   30 * time.Minute,
+		WarmupDuration:          2 * time.Minute,
+		SteadyDuration:          10 * time.Minute,
+		CooldownDuration:        2 * time.Minute,
+		ProgressInterval:        10 * time.Second,
 	}
 }
