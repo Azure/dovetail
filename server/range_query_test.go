@@ -4,7 +4,10 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -12,6 +15,71 @@ import (
 
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 )
+
+func TestAcquireRangeAdmission(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		countOnly bool
+	}{
+		{name: "materializing", countOnly: false},
+		{name: "count only", countOnly: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := &Server{
+				rangeInflightSem:      make(chan struct{}, 1),
+				rangeCountInflightSem: make(chan struct{}, 1),
+			}
+			release, err := s.acquireRangeAdmission(context.Background(), tt.countOnly)
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			_, err = s.acquireRangeAdmission(ctx, tt.countOnly)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+
+			// The other class has an independent permit.
+			otherRelease, err := s.acquireRangeAdmission(context.Background(), !tt.countOnly)
+			require.NoError(t, err)
+			otherRelease()
+
+			release()
+			release, err = s.acquireRangeAdmission(context.Background(), tt.countOnly)
+			require.NoError(t, err)
+			release()
+		})
+	}
+}
+
+func TestAcquireRangeAdmission_Unbounded(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{}
+	for _, countOnly := range []bool{false, true} {
+		release, err := s.acquireRangeAdmission(context.Background(), countOnly)
+		require.NoError(t, err)
+		require.NotNil(t, release)
+		release()
+	}
+}
+
+func TestAcquireRangeAdmission_CanceledContext(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{rangeInflightSem: make(chan struct{}, 1)}
+	s.rangeInflightSem <- struct{}{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	release, err := s.acquireRangeAdmission(ctx, false)
+	require.Nil(t, release)
+	require.True(t, errors.Is(err, context.Canceled))
+}
 
 func TestBuildRangeQueryOptions(t *testing.T) {
 	t.Parallel()

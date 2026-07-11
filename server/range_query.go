@@ -208,16 +208,11 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 // kv_latest through the read pool (one pooled query per request; pgxpool blocks on
 // Acquire when the pool is saturated, bounding concurrency to the pool size).
 func (s *Server) executeRangeDirect(ctx context.Context, request *etcdserverpb.RangeRequest, resp *etcdserverpb.RangeResponse, store *Store, responseRevision int64) (*etcdserverpb.RangeResponse, error) {
-	// Bound concurrent LIST materialization to protect the heap under a list storm
-	// (thousands of simultaneous full-namespace LISTs). nil sem = unbounded.
-	if s.rangeInflightSem != nil {
-		select {
-		case s.rangeInflightSem <- struct{}{}:
-			defer func() { <-s.rangeInflightSem }()
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	release, err := s.acquireRangeAdmission(ctx, request.CountOnly)
+	if err != nil {
+		return nil, err
 	}
+	defer release()
 
 	opts := buildRangeQueryOptions(request)
 
@@ -270,6 +265,25 @@ func (s *Server) executeRangeDirect(ctx context.Context, request *etcdserverpb.R
 	}
 
 	return resp, nil
+}
+
+func (s *Server) acquireRangeAdmission(ctx context.Context, countOnly bool) (func(), error) {
+	// Count-only ranges do not materialize values, but receive a separate bound so
+	// they cannot consume every read connection or saturate PostgreSQL under load.
+	inflightSem := s.rangeInflightSem
+	if countOnly {
+		inflightSem = s.rangeCountInflightSem
+	}
+	if inflightSem == nil {
+		return func() {}, nil
+	}
+
+	select {
+	case inflightSem <- struct{}{}:
+		return func() { <-inflightSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // buildRangeQueryOptions converts a RangeRequest to RangeQueryOptions for SQL pushdown.

@@ -40,6 +40,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().Int32Var(&readPoolMaxConns, "read-pool-max-conns", 30, "")
 	cmd.Flags().Int32Var(&readPoolMinConns, "read-pool-min-conns", 10, "")
 	cmd.Flags().IntVar(&rangeMaxInflight, "range-max-inflight", -1, "")
+	cmd.Flags().IntVar(&rangeCountMaxInflight, "range-count-max-inflight", -1, "")
 	cmd.Flags().Int32Var(&leasePoolMaxConns, "lease-pool-max-conns", 20, "")
 	cmd.Flags().Int32Var(&leasePoolMinConns, "lease-pool-min-conns", 5, "")
 	cmd.Flags().IntVar(&writeBatchSize, "write-batch-size", 1000, "")
@@ -179,6 +180,34 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&compactionWorkMem, "compaction-work-mem", "256MB", "")
 
 	return cmd
+}
+
+func TestResolveRangeInflightLimits(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name              string
+		effectiveReadPool int
+		materializing     int
+		countOnly         int
+		wantMaterializing int
+		wantCountOnly     int
+	}{
+		{name: "small pool", effectiveReadPool: 4, materializing: -1, countOnly: -1, wantMaterializing: 1, wantCountOnly: 1},
+		{name: "typical pool", effectiveReadPool: 50, materializing: -1, countOnly: -1, wantMaterializing: 6, wantCountOnly: 12},
+		{name: "large pool capped", effectiveReadPool: 350, materializing: -1, countOnly: -1, wantMaterializing: 8, wantCountOnly: 16},
+		{name: "explicit limits", effectiveReadPool: 50, materializing: 3, countOnly: 7, wantMaterializing: 3, wantCountOnly: 7},
+		{name: "explicit unbounded", effectiveReadPool: 50, materializing: 0, countOnly: 0, wantMaterializing: 0, wantCountOnly: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			materializing, countOnly := resolveRangeInflightLimits(tt.effectiveReadPool, tt.materializing, tt.countOnly)
+			assert.Equal(t, tt.wantMaterializing, materializing)
+			assert.Equal(t, tt.wantCountOnly, countOnly)
+		})
+	}
 }
 
 // resetFlags resets all global flag variables to their zero values.

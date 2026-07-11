@@ -120,6 +120,7 @@ type Options struct {
 	WatcherEventBufferSize       int           // Capacity of each watcher's event channel (default 2048)
 	WatcherPollInterval          time.Duration // How often a watcher polls for new events (default 100ms)
 	RangeMaxInflight             int           // Max concurrent prefix-range (LIST) responses materialized; 0 = unbounded
+	RangeCountMaxInflight        int           // Max concurrent count-only ranges; 0 = unbounded
 	WatcherHistoricalTimeout     time.Duration // Timeout for historical event snapshot acquisition (default 5s)
 	WatchFlushInterval           time.Duration // How often watch responses flush accumulated events (default 250ms)
 	WatcherReplayDeliveryTimeout time.Duration // Per-event delivery timeout during historical replay (default 30s)
@@ -236,6 +237,9 @@ type Server struct {
 	// at once, exploding the live heap and making the server GC-bound. nil =
 	// unbounded (default). Set via Options.RangeMaxInflight.
 	rangeInflightSem chan struct{}
+	// rangeCountInflightSem separately bounds count-only ranges. They use little
+	// Go heap but can still saturate PostgreSQL CPU and I/O under a request storm.
+	rangeCountInflightSem chan struct{}
 
 	maintenanceHandler etcdserverpb.MaintenanceServer
 	clusterHandler     etcdserverpb.ClusterServer
@@ -350,6 +354,9 @@ func NewServer(opts *Options) (*Server, error) {
 	// Bound concurrent LIST materialization if configured (0 = unbounded).
 	if opts.RangeMaxInflight > 0 {
 		s.rangeInflightSem = make(chan struct{}, opts.RangeMaxInflight)
+	}
+	if opts.RangeCountMaxInflight > 0 {
+		s.rangeCountInflightSem = make(chan struct{}, opts.RangeCountMaxInflight)
 	}
 
 	// Initialize lease batcher to coalesce concurrent lease ops onto few connections
