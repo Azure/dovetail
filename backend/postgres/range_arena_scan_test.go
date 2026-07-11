@@ -12,6 +12,7 @@ import (
 	"github.com/Azure/dovetail/backend"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/require"
 )
 
 // selectDirectLatestCols is the 9-column projection (same order as
@@ -137,7 +138,7 @@ func TestBuildDirectLatestQuery_Shape(t *testing.T) {
 		StartKey: []byte("/a"), EndKey: []byte("/b"), Limit: 500,
 		MinModRevision: 10, SortTarget: backend.SortByKey, SortOrder: backend.SortAscend,
 	}
-	q, args := buildDirectLatestQuery(opts)
+	q, args := buildDirectLatestQuery(opts, 0)
 	if !strings.Contains(q, "FROM kv_latest") || !strings.Contains(q, "ORDER BY") {
 		t.Fatalf("unexpected query: %s", q)
 	}
@@ -153,11 +154,155 @@ func TestBuildDirectLatestQuery_Shape(t *testing.T) {
 
 func TestBuildCountQuery_Shape(t *testing.T) {
 	opts := &backend.RangeQueryOptions{StartKey: []byte("/p"), EndKey: []byte("/q")}
-	q, args := buildCountQuery(opts)
+	q, args := buildCountQuery(opts, 0)
 	if !strings.Contains(q, "SELECT COUNT(*)") {
 		t.Fatalf("unexpected count query: %s", q)
 	}
 	if len(args) != 2 {
 		t.Fatalf("args = %d, want 2", len(args))
 	}
+}
+
+func TestBuildDirectLatestQuery_SafeRevisionReconstructsBeforeFiltering(t *testing.T) {
+	t.Parallel()
+
+	opts := &backend.RangeQueryOptions{
+		StartKey:       []byte("/registry/"),
+		EndKey:         []byte("/registry0"),
+		MaxModRevision: 100,
+		Limit:          10,
+	}
+	q, args := buildDirectLatestQuery(opts, 90)
+
+	require.Contains(t, q, "WITH reconstructed AS")
+	require.Contains(t, q, "l.revision <= $3")
+	require.Contains(t, q, "current.revision > $3")
+	require.Contains(t, q, "e.revision <= $3")
+	require.Contains(t, q, "l.key >= $1 AND l.key < $2 AND l.revision <= $3")
+	require.Contains(t, q, "current.key >= $1 AND current.key < $2 AND current.revision > $3")
+	require.Contains(t, q, "FROM reconstructed l")
+	require.Contains(t, q, "l.mod_revision <= $4")
+	require.Contains(t, q, "LIMIT $5")
+	require.Equal(t, []interface{}{opts.StartKey, opts.EndKey, int64(90), int64(100), int64(11)}, args)
+}
+
+func TestBuildCountQuery_SafeRevisionReconstructsBeforeFiltering(t *testing.T) {
+	t.Parallel()
+
+	opts := &backend.RangeQueryOptions{
+		StartKey:          []byte("/registry/"),
+		MinCreateRevision: 20,
+	}
+	q, args := buildCountQuery(opts, 90)
+
+	require.Contains(t, q, "WITH reconstructed AS")
+	require.Contains(t, q, "FROM reconstructed l")
+	require.Contains(t, q, "l.create_revision >= $3")
+	require.Equal(t, []interface{}{opts.StartKey, int64(90), int64(20)}, args)
+}
+
+func TestRangeLatestDirect_SafeRevisionReconstruction(t *testing.T) {
+	pool := testPool(t)
+	defer pool.Close()
+
+	ctx := context.Background()
+	conn, err := pool.Acquire(ctx)
+	require.NoError(t, err)
+	defer conn.Release()
+
+	_, err = conn.Exec(ctx, `
+		CREATE TEMP TABLE kv_events (
+			event_id BIGINT, revision BIGINT, key BYTEA, value BYTEA,
+			event_type SMALLINT, lease_id BIGINT, create_revision BIGINT,
+			mod_revision BIGINT, version BIGINT
+		);
+		CREATE INDEX ON kv_events (key, revision);
+		CREATE TEMP TABLE kv_latest (
+			key BYTEA PRIMARY KEY, value BYTEA, event_id BIGINT, revision BIGINT,
+			mod_revision BIGINT, create_revision BIGINT, lease_id BIGINT,
+			version BIGINT, event_type SMALLINT
+		);
+		INSERT INTO kv_events VALUES
+			(1, 10, '/safe', 'safe-v1', 0, 0, 10, 10, 1),
+			(2, 20, '/safe', 'safe-v2', 0, 0, 10, 20, 2),
+			(3, 11, '/deleted', 'deleted-v1', 0, 0, 11, 11, 1),
+			(4, 21, '/deleted', NULL, 1, 0, 11, 21, 2),
+			(5, 22, '/new', 'new-v1', 0, 0, 22, 22, 1),
+			(6, 12, '/recreated', 'old', 0, 0, 12, 12, 1),
+			(7, 13, '/recreated', NULL, 1, 0, 12, 13, 2),
+			(8, 23, '/recreated', 'new', 0, 0, 23, 23, 1),
+			(9, 14, '/updated', 'old', 0, 0, 14, 14, 1),
+			(10, 24, '/updated', 'new', 0, 0, 14, 24, 2);
+		INSERT INTO kv_latest VALUES
+			('/safe', 'safe-v2', 2, 20, 20, 10, 0, 2, 0),
+			('/deleted', NULL, 4, 21, 21, 11, 0, 2, 1),
+			('/new', 'new-v1', 5, 22, 22, 22, 0, 1, 0),
+			('/recreated', 'new', 8, 23, 23, 23, 0, 1, 0),
+			('/updated', 'new', 10, 24, 24, 14, 0, 2, 0)
+	`)
+	require.NoError(t, err)
+
+	opts := &backend.RangeQueryOptions{
+		StartKey:       []byte("/"),
+		EndKey:         []byte("0"),
+		MaxModRevision: 15,
+		SortTarget:     backend.SortByKey,
+		SortOrder:      backend.SortAscend,
+	}
+	query, args := buildDirectLatestQuery(opts, 15)
+	rows, err := conn.Query(ctx, query, args...)
+	require.NoError(t, err)
+	got, err := scanDirectLatestRows(rows)
+	require.NoError(t, err)
+
+	require.Len(t, got, 3)
+	require.Equal(t, []byte("/deleted"), got[0].Key)
+	require.Equal(t, []byte("deleted-v1"), got[0].Value)
+	require.Equal(t, []byte("/safe"), got[1].Key)
+	require.Equal(t, []byte("safe-v1"), got[1].Value)
+	require.Equal(t, []byte("/updated"), got[2].Key)
+	require.Equal(t, []byte("old"), got[2].Value)
+
+	countQuery, countArgs := buildCountQuery(opts, 15)
+	var count int64
+	require.NoError(t, conn.QueryRow(ctx, countQuery, countArgs...).Scan(&count))
+	require.Equal(t, int64(3), count)
+}
+
+func TestRangeLatestDirect_LimitedRangeReturnsExactCount(t *testing.T) {
+	pool := testPool(t)
+	defer pool.Close()
+
+	ctx := context.Background()
+	pool.Config().MaxConns = 1
+	conn, err := pool.Acquire(ctx)
+	require.NoError(t, err)
+
+	_, err = conn.Exec(ctx, `
+		CREATE TEMP TABLE kv_latest (
+			key BYTEA PRIMARY KEY, value BYTEA, event_id BIGINT, revision BIGINT,
+			mod_revision BIGINT, create_revision BIGINT, lease_id BIGINT,
+			version BIGINT, event_type SMALLINT
+		);
+		INSERT INTO kv_latest VALUES
+			('/a', 'a', 1, 1, 1, 1, 0, 1, 0),
+			('/b', 'b', 2, 2, 2, 2, 0, 1, 0),
+			('/c', 'c', 3, 3, 3, 3, 0, 1, 0),
+			('/d', NULL, 4, 4, 4, 4, 0, 1, 1)
+	`)
+	require.NoError(t, err)
+	conn.Release()
+
+	b := &Backend{readPool: pool}
+	rows, count, more, err := b.RangeLatestDirect(ctx, &backend.RangeQueryOptions{
+		StartKey:   []byte("/"),
+		EndKey:     []byte("0"),
+		Limit:      2,
+		SortTarget: backend.SortByKey,
+		SortOrder:  backend.SortAscend,
+	}, 0)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	require.True(t, more)
+	require.Equal(t, int64(3), count)
 }

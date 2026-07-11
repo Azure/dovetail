@@ -20,10 +20,9 @@ import (
 func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.RangeRequest, responseRevision int64) (*etcdserverpb.RangeResponse, error) {
 	resp := &etcdserverpb.RangeResponse{Header: newResponseHeaderRevision(s.clusterInfo, responseRevision)}
 
-	// For latest Range queries (not historical, not single-key), serve directly
-	// from kv_latest via the read pool (one pooled query per request, no batching).
-	// Otherwise fall through to the snapshot path below (which materializes values
-	// from kv_events) — only reachable for non-postgres backends in tests.
+	// Latest Range queries are served directly from kv_latest. The backend
+	// reconstructs ahead-of-SafeRevision rows for leaders before applying range
+	// semantics; followers intentionally use their latest local view.
 	if request.Revision == 0 && len(request.RangeEnd) > 0 {
 		if store, ok := s.store.(*Store); ok {
 			if _, isPG := store.backend.(*postgres.Backend); isPG {
@@ -149,11 +148,10 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 		return resp, nil
 	}
 
-	// Range queries via SQL pushdown. Latest (non-historical) ranges are always
-	// served by the direct-latest multiplexer above; only historical (revisioned)
-	// ranges reach this snapshot path.
+	// Range queries via SQL pushdown. Latest PostgreSQL ranges return through the
+	// direct path above; only historical ranges reach this snapshot path.
 	if request.Revision == 0 {
-		return nil, errors.New("latest range queries must be served by the read multiplexer")
+		return nil, errors.New("latest range queries must be served directly")
 	}
 	opts := buildRangeQueryOptions(request)
 
@@ -225,7 +223,11 @@ func (s *Server) executeRangeDirect(ctx context.Context, request *etcdserverpb.R
 
 	// Single-hop direct-latest path: full serving data (including value) comes
 	// straight from kv_latest in a single hop (no second fetch from kv_events).
-	directRows, count, hasMore, err := store.RangeLatestDirect(ctx, opts)
+	safeRevision := int64(0)
+	if !s.isFollower() {
+		safeRevision = responseRevision
+	}
+	directRows, count, hasMore, err := store.RangeLatestDirect(ctx, opts, safeRevision)
 	if err != nil {
 		return nil, err
 	}
@@ -246,31 +248,6 @@ func (s *Server) executeRangeDirect(ctx context.Context, request *etcdserverpb.R
 	kvBacking := make([]mvccpb.KeyValue, len(directRows))
 	kvNext := 0
 	for _, row := range directRows {
-		if !s.isFollower() && responseRevision > 0 && row.ModRevision > responseRevision {
-			// kv_latest was updated beyond SafeRevision by a concurrent batch.
-			// Fall back to kv_events for the version at or before SafeRevision.
-			fallback, fbErr := store.GetEventAtRevisionStateless(ctx, row.Key, responseRevision)
-			if fbErr != nil {
-				return nil, fbErr
-			}
-			if fallback == nil || fallback.EventType == backend.EventTypeDelete {
-				continue // Key did not exist at SafeRevision
-			}
-			kv := &mvccpb.KeyValue{
-				Key:            fallback.Key,
-				CreateRevision: fallback.CreateRevision,
-				ModRevision:    fallback.ModRevision,
-				Version:        fallback.Version,
-				Lease:          fallback.LeaseID,
-				Value:          fallback.Value,
-			}
-			if request.KeysOnly {
-				kv.Value = nil
-			}
-			kvs = append(kvs, kv)
-			continue
-		}
-
 		kv := &kvBacking[kvNext]
 		kvNext++
 		kv.Key = row.Key

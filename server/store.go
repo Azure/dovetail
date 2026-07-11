@@ -1108,10 +1108,10 @@ func (s *Store) listenForCompactionUpdates(ctx context.Context) {
 // read pool (single-hop, no second hop to kv_events; one pooled query per request,
 // no batching). Requires the postgres backend; non-postgres backends use the
 // snapshot path in range_query.go.
-func (s *Store) RangeLatestDirect(ctx context.Context, opts *backend.RangeQueryOptions) ([]postgres.DirectLatestRow, int64, bool, error) {
+func (s *Store) RangeLatestDirect(ctx context.Context, opts *backend.RangeQueryOptions, safeRevision int64) ([]postgres.DirectLatestRow, int64, bool, error) {
 	pgBackend, ok := s.backend.(*postgres.Backend)
 	if !ok {
 		return nil, 0, false, errors.New("backend does not support direct range queries")
 	}
-	return pgBackend.RangeLatestDirect(ctx, opts)
+	return pgBackend.RangeLatestDirect(ctx, opts, safeRevision)
 }
