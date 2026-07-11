@@ -81,9 +81,10 @@ type Options struct {
 	SkipInitialDiscovery bool // Skip initial WatchRegistry discovery for faster test startup
 
 	// Request limits
-	MaxRequestBytes int64 // Maximum size of any request in bytes (default 1.5 MiB)
-	MaxDeleteRange  int64 // Maximum keys per DeleteRange operation (0 = unlimited)
-	MaxRestoreBytes int64 // Maximum total upload size of a Restore RPC in bytes (0 = unlimited)
+	MaxRequestBytes       int64 // Maximum size of any request in bytes (default 1.5 MiB)
+	MaxDeleteRange        int64 // Maximum keys per DeleteRange operation (0 = unlimited)
+	MaxRestoreBytes       int64 // Maximum total upload size of a Restore RPC in bytes (0 = unlimited)
+	MaxRangeResponseBytes int64 // Maximum serialized unary Range response size (0 = unlimited)
 
 	// Admin UI configuration
 	AdminEnabled         bool   // Enable the embedded admin dashboard (default true)

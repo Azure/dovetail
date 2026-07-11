@@ -143,6 +143,7 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | `--watcher-replay-delivery-timeout` | `DOVETAIL_WATCHER_REPLAY_DELIVERY_TIMEOUT` | `30s` | Per-event delivery timeout during historical replay. |
 | `--range-max-inflight` | `DOVETAIL_RANGE_MAX_INFLIGHT` | `-1` | Max concurrent range responses being materialized. `-1` auto-sizes conservatively from the read pool (max 8); `0` is unbounded. Waiting requests remain cancellable. |
 | `--range-count-max-inflight` | `DOVETAIL_RANGE_COUNT_MAX_INFLIGHT` | `-1` | Max concurrent count-only ranges. `-1` auto-sizes from the read pool (max 16); `0` is unbounded. |
+| `--max-range-response-bytes` | `DOVETAIL_MAX_RANGE_RESPONSE_BYTES` | `0` | Maximum protobuf-serialized size of a unary Range response. `0` disables the limit; oversized responses fail with `ResourceExhausted` and are never truncated. |
 | `--max-replay-concurrency` | `DOVETAIL_MAX_REPLAY_CONCURRENCY` | `0` | Max concurrent replay goroutines holding read-pool connections (0 = auto-size from read pool). |
 | `--watch-pool-max-conns` | `DOVETAIL_WATCH_POOL_MAX_CONNS` | `0` | Max connections in dedicated watch pool (0 = auto-size from read pool). |
 | `--watch-flush-interval` | `DOVETAIL_WATCH_FLUSH_INTERVAL` | `250ms` | How often watch responses flush accumulated events. |

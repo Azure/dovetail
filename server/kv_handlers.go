@@ -74,8 +74,18 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 	}
 
 	s.setCommonHeaders(resp.Header)
+	if err = checkRangeResponseSize(resp, s.opts.MaxRangeResponseBytes); err != nil {
+		return nil, err
+	}
 
 	return resp, err
+}
+
+func checkRangeResponseSize(resp *etcdserverpb.RangeResponse, maximum int64) error {
+	if maximum > 0 && int64(resp.SizeVT()) > maximum {
+		return status.Errorf(codes.ResourceExhausted, "etcdserver: range response exceeds maximum size of %d bytes", maximum)
+	}
+	return nil
 }
 
 func (s *Server) Put(ctx context.Context, request *etcdserverpb.PutRequest) (resp *etcdserverpb.PutResponse, err error) {

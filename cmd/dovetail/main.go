@@ -98,9 +98,10 @@ var (
 	// Logging configuration
 	jsonLogs bool
 	// Request limits
-	maxRequestBytes int64
-	maxDeleteRange  int64
-	maxRestoreBytes int64
+	maxRequestBytes       int64
+	maxDeleteRange        int64
+	maxRestoreBytes       int64
+	maxRangeResponseBytes int64
 	// Connection pool tuning
 	writePoolMaxConns int32
 	writePoolMinConns int32
@@ -253,6 +254,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "max-request-bytes", envVar: "DOVETAIL_MAX_REQUEST_BYTES"},
 	{flag: "max-delete-range", envVar: "DOVETAIL_MAX_DELETE_RANGE"},
 	{flag: "max-restore-bytes", envVar: "DOVETAIL_MAX_RESTORE_BYTES"},
+	{flag: "max-range-response-bytes", envVar: "DOVETAIL_MAX_RANGE_RESPONSE_BYTES"},
 
 	// Connection pools
 	{flag: "write-pool-max-conns", envVar: "DOVETAIL_WRITE_POOL_MAX_CONNS"},
@@ -559,6 +561,7 @@ func main() {
 	rootCmd.Flags().Int64Var(&maxRequestBytes, "max-request-bytes", defaultMaxRequestBytes, "Maximum size of any request in bytes (default: 1.5 MiB)")
 	rootCmd.Flags().Int64Var(&maxDeleteRange, "max-delete-range", defaultMaxDeleteRange, "Maximum keys to delete in a single DeleteRange (0 = unlimited)")
 	rootCmd.Flags().Int64Var(&maxRestoreBytes, "max-restore-bytes", defaultMaxRestoreBytes, "Maximum total size in bytes of an uploaded snapshot during a Restore RPC (default: 100 GiB)")
+	rootCmd.Flags().Int64Var(&maxRangeResponseBytes, "max-range-response-bytes", 0, "Maximum serialized size in bytes of a unary Range response (0 = unlimited)")
 
 	// Connection pool tuning flags (defaults from postgresbackend.DefaultPoolConfig())
 	defaultPool := postgresbackend.DefaultPoolConfig()
@@ -1089,9 +1092,10 @@ func runServer(cmd *cobra.Command, args []string) error {
 		WriteBatchSize:   writeBatchSize,
 		WriteBatchWaitMs: writeBatchWaitMs,
 		// Request limits
-		MaxRequestBytes: maxRequestBytes,
-		MaxDeleteRange:  maxDeleteRange,
-		MaxRestoreBytes: maxRestoreBytes,
+		MaxRequestBytes:       maxRequestBytes,
+		MaxDeleteRange:        maxDeleteRange,
+		MaxRestoreBytes:       maxRestoreBytes,
+		MaxRangeResponseBytes: maxRangeResponseBytes,
 		// Admin UI configuration
 		AdminEnabled:         adminEnabled,
 		AdminMetricsDir:      adminMetricsDir,

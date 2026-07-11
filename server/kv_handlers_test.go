@@ -7,10 +7,48 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Azure/dovetail/pkg/etcderrors"
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+func TestCheckRangeResponseSize(t *testing.T) {
+	t.Parallel()
+
+	resp := &etcdserverpb.RangeResponse{
+		Kvs:   []*mvccpb.KeyValue{{Key: []byte("key"), Value: []byte("value")}},
+		Count: 1,
+	}
+	size := int64(resp.SizeVT())
+
+	tests := []struct {
+		name    string
+		maximum int64
+		wantErr bool
+	}{
+		{name: "disabled", maximum: 0},
+		{name: "negative disabled", maximum: -1},
+		{name: "exact boundary", maximum: size},
+		{name: "over boundary", maximum: size - 1, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := checkRangeResponseSize(resp, tt.maximum)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Equal(t, codes.ResourceExhausted, status.Code(err))
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
 
 func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
 	t.Parallel()
