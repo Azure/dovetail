@@ -18,17 +18,17 @@ import (
 
 // listStormStats accumulates aggregate counters across all LIST requests.
 type listStormStats struct {
-	attempts  atomic.Int64 // total LIST attempts (including retries)
-	conns     atomic.Int64 // total fresh client connections opened
-	success   atomic.Int64 // logical LISTs that eventually succeeded
-	failed    atomic.Int64 // logical LISTs that exhausted all retries
-	retries   atomic.Int64 // total retry attempts (attempts beyond the first per LIST)
-	keysRead  atomic.Int64 // total kv pairs read across successful LISTs
-	bytesRead atomic.Int64 // total key+value bytes read across successful LISTs
-	pages     atomic.Int64 // successful page responses, including empty final pages
-	pageKeys  atomic.Int64 // kv pairs received across successful page responses
-	pageBytes atomic.Int64 // key+value bytes received across successful page responses
-	done      atomic.Int64 // logical LISTs finished (success+failed)
+	attempts      atomic.Int64 // total LIST attempts (including retries)
+	conns         atomic.Int64 // total fresh client connections opened
+	success       atomic.Int64 // logical LISTs that eventually succeeded
+	failed        atomic.Int64 // logical LISTs that exhausted all retries
+	retries       atomic.Int64 // total retry attempts (attempts beyond the first per LIST)
+	keysRead      atomic.Int64 // total kv pairs read across successful LISTs
+	bytesRead     atomic.Int64 // total key+value bytes read across successful LISTs
+	responses     atomic.Int64 // successful Range responses, including paginated responses
+	responseKeys  atomic.Int64 // kv pairs received across successful Range responses
+	responseBytes atomic.Int64 // key+value bytes received across successful Range responses
+	done          atomic.Int64 // logical LISTs finished (success+failed)
 }
 
 // runListStorm implements the "liststorm" mode: a thundering herd of independent
@@ -38,11 +38,12 @@ type listStormStats struct {
 // uncoordinated clients (e.g. Cilium agents) LIST the same namespace at once,
 // each opening a new TCP connection rather than reusing a pool.
 //
-// Client memory is bounded by chunked paging (ListStormPageLimit): each logical
-// LIST pages through the prefix on its single connection, discarding each page, so
-// peak client RAM is ~pods*reqs*pageLimit*valueSize rather than the full dataset
-// per in-flight request.
+// The canonical workload uses one unbounded Range per logical LIST, matching an
+// uncached Kubernetes List request without an API limit. A positive
+// ListStormPageLimit selects an alternate paginated stress profile.
 func runListStorm(ctx context.Context, populateClients []*clientv3.Client, cfg Config, totalKeys int, reporter *Reporter) error {
+	ctx, cancel := context.WithTimeout(ctx, cfg.ListStormTotalTimeout)
+	defer cancel()
 	nReq := cfg.ListStormPods * cfg.ListStormReqsPerPod
 
 	fmt.Printf("=== etcdbench: LIST-storm ===\n")
@@ -54,7 +55,7 @@ func runListStorm(ctx context.Context, populateClients []*clientv3.Client, cfg C
 	if cfg.ListStormPageLimit > 0 {
 		fmt.Printf("  Page limit:     %d (chunked)\n", cfg.ListStormPageLimit)
 	} else {
-		fmt.Printf("  Page limit:     0 (single unchunked Get — high client memory!)\n")
+		fmt.Printf("  Range shape:    one unbounded Range per LIST\n")
 	}
 	if cfg.ListStormInflight > 0 {
 		fmt.Printf("  Inflight cap:   %d concurrent LISTs\n", cfg.ListStormInflight)
@@ -73,7 +74,11 @@ func runListStorm(ctx context.Context, populateClients []*clientv3.Client, cfg C
 		}
 		fmt.Printf("[phase 1] Created %d keys in %s\n", created, time.Since(pstart).Round(time.Second))
 	} else {
-		fmt.Printf("[phase 1] Skipping populate (--liststorm-skip-populate)\n")
+		fmt.Printf("[phase 1] Verifying existing dataset (--liststorm-skip-populate)...\n")
+		if err := verifyListStormDataset(ctx, populateClients, cfg, totalKeys); err != nil {
+			return err
+		}
+		fmt.Printf("[phase 1] Verified %d keys with %dB values\n", totalKeys, cfg.ValueSize)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -125,11 +130,11 @@ func runListStorm(ctx context.Context, populateClients []*clientv3.Client, cfg C
 				el := time.Since(stormStart)
 				done := stats.done.Load()
 				ok := stats.success.Load()
-				pages := stats.pages.Load()
-				fmt.Printf("    [liststorm] %d/%d lists done (ok=%d fail=%d attempts=%d conns=%d, %.0f lists/s); pages=%d keys=%d bytes=%.1f MiB (%.0f pages/s, %s)\n",
+				responses := stats.responses.Load()
+				fmt.Printf("    [liststorm] %d/%d lists done (ok=%d fail=%d attempts=%d conns=%d, %.0f lists/s); responses=%d keys=%d bytes=%.1f MiB (%.0f responses/s, %s)\n",
 					done, nReq, ok, stats.failed.Load(), stats.attempts.Load(), stats.conns.Load(),
-					float64(done)/el.Seconds(), pages, stats.pageKeys.Load(),
-					float64(stats.pageBytes.Load())/(1024*1024), float64(pages)/el.Seconds(), el.Round(time.Second))
+					float64(done)/el.Seconds(), responses, stats.responseKeys.Load(),
+					float64(stats.responseBytes.Load())/(1024*1024), float64(responses)/el.Seconds(), el.Round(time.Second))
 			}
 		}
 	}()
@@ -172,7 +177,9 @@ func doOneList(ctx context.Context, cfg Config, reporter *Reporter, stats *listS
 		ua := fmt.Sprintf("liststorm-%d-%d-%d", podID, reqID, attempt)
 
 		start := time.Now()
-		keys, bytes, err := listOnce(ctx, cfg, ua, stats)
+		attemptCtx, cancel := context.WithTimeout(ctx, cfg.ListStormAttemptTimeout)
+		keys, bytes, err := listOnce(attemptCtx, cfg, ua, stats)
+		cancel()
 		if err == nil {
 			stats.success.Add(1)
 			stats.keysRead.Add(int64(keys))
@@ -223,6 +230,8 @@ func listOnce(ctx context.Context, cfg Config, userAgent string, stats *listStor
 		if gerr != nil {
 			return 0, 0, gerr
 		}
+		stats.responses.Add(1)
+		stats.responseKeys.Add(resp.Count)
 		return int(resp.Count), 0, nil
 	}
 
@@ -240,6 +249,9 @@ func listOnce(ctx context.Context, cfg Config, userAgent string, stats *listStor
 		for _, kv := range resp.Kvs {
 			bytes += int64(len(kv.Key) + len(kv.Value))
 		}
+		stats.responses.Add(1)
+		stats.responseKeys.Add(int64(len(resp.Kvs)))
+		stats.responseBytes.Add(bytes)
 		return len(resp.Kvs), bytes, nil
 	}
 
@@ -267,10 +279,54 @@ func listOnce(ctx context.Context, cfg Config, userAgent string, stats *listStor
 		return len(resp.Kvs), b, last, resp.More, nil
 	}
 	return pageList(ctx, fetch, prefix, func(n int, bytes int64) {
-		stats.pages.Add(1)
-		stats.pageKeys.Add(int64(n))
-		stats.pageBytes.Add(bytes)
+		stats.responses.Add(1)
+		stats.responseKeys.Add(int64(n))
+		stats.responseBytes.Add(bytes)
 	})
+}
+
+func validateListStormConfig(cfg Config, totalKeys int) error {
+	if cfg.ListStormPods <= 0 || cfg.ListStormReqsPerPod <= 0 {
+		return errors.New("pods and requests per pod must be positive")
+	}
+	if cfg.ListStormMaxRetries <= 0 {
+		return errors.New("max retries must be positive")
+	}
+	if cfg.ListStormPageLimit < 0 || cfg.ListStormInflight < 0 {
+		return errors.New("page limit and inflight limit cannot be negative")
+	}
+	if cfg.ListStormBackoffStep < 0 {
+		return errors.New("backoff step cannot be negative")
+	}
+	if cfg.ListStormAttemptTimeout <= 0 || cfg.ListStormTotalTimeout <= 0 {
+		return errors.New("attempt and total timeouts must be positive")
+	}
+	if cfg.ListStormPrefix == "" || totalKeys <= 0 || cfg.ValueSize <= 0 {
+		return errors.New("prefix, key count, and value size must be non-zero")
+	}
+	return nil
+}
+
+func verifyListStormDataset(ctx context.Context, clients []*clientv3.Client, cfg Config, totalKeys int) error {
+	if len(clients) == 0 {
+		return errors.New("no clients available for dataset verification")
+	}
+	resp, err := clients[0].Get(ctx, cfg.ListStormPrefix, clientv3.WithPrefix(), clientv3.WithLimit(16))
+	if err != nil {
+		return fmt.Errorf("failed to sample liststorm dataset: %w", err)
+	}
+	if resp.Count != int64(totalKeys) {
+		return fmt.Errorf("liststorm dataset contains %d keys, want %d", resp.Count, totalKeys)
+	}
+	if len(resp.Kvs) == 0 {
+		return errors.New("liststorm dataset sample is empty")
+	}
+	for _, kv := range resp.Kvs {
+		if len(kv.Value) != cfg.ValueSize {
+			return fmt.Errorf("liststorm key %q has %d-byte value, want %d", kv.Key, len(kv.Value), cfg.ValueSize)
+		}
+	}
+	return nil
 }
 
 // pageFn fetches one LIST page starting at (and including) startKey. It returns the

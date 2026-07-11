@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 )
 
 func TestNextKey(t *testing.T) {
@@ -136,7 +137,39 @@ func TestListStormDefaults(t *testing.T) {
 	if c.ListStormBackoffStep.Milliseconds() != 100 {
 		t.Fatalf("backoff step = %s, want 100ms", c.ListStormBackoffStep)
 	}
-	if c.ListStormPageLimit != 1000 || c.ListStormInflight != 0 {
+	if c.ListStormPageLimit != 0 || c.ListStormInflight != 0 {
 		t.Fatalf("page-limit=%d inflight=%d", c.ListStormPageLimit, c.ListStormInflight)
+	}
+	if c.ListStormAttemptTimeout != 5*time.Minute || c.ListStormTotalTimeout != 30*time.Minute {
+		t.Fatalf("attempt-timeout=%s total-timeout=%s", c.ListStormAttemptTimeout, c.ListStormTotalTimeout)
+	}
+}
+
+func TestValidateListStormConfig(t *testing.T) {
+	valid := DefaultConfig()
+	if err := validateListStormConfig(valid, 150000); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+
+	tests := []struct {
+		name string
+		edit func(*Config)
+	}{
+		{name: "pods", edit: func(c *Config) { c.ListStormPods = 0 }},
+		{name: "requests", edit: func(c *Config) { c.ListStormReqsPerPod = 0 }},
+		{name: "retries", edit: func(c *Config) { c.ListStormMaxRetries = 0 }},
+		{name: "page limit", edit: func(c *Config) { c.ListStormPageLimit = -1 }},
+		{name: "inflight", edit: func(c *Config) { c.ListStormInflight = -1 }},
+		{name: "attempt timeout", edit: func(c *Config) { c.ListStormAttemptTimeout = 0 }},
+		{name: "total timeout", edit: func(c *Config) { c.ListStormTotalTimeout = 0 }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := valid
+			tt.edit(&cfg)
+			if err := validateListStormConfig(cfg, 150000); err == nil {
+				t.Fatal("invalid config accepted")
+			}
+		})
 	}
 }
