@@ -122,11 +122,12 @@ var (
 	pgHealthEnabled      bool
 	pgHostMetricsEnabled bool
 	// Worker tuning (promoted from env-only)
-	writeExecutors   int
-	rangeMaxInflight int
-	progressInterval string
-	syncCommit       string
-	logLevel         string
+	writeExecutors        int
+	rangeMaxInflight      int
+	rangeCountMaxInflight int
+	progressInterval      string
+	syncCommit            string
+	logLevel              string
 	// gRPC server tuning (C1)
 	slowOperationThresholdFlag      string
 	grpcInitialWindowSize           int32
@@ -280,6 +281,7 @@ var envVarBindings = []envVarBinding{
 	// Worker tuning
 	{flag: "write-executors", envVar: "DOVETAIL_WRITE_EXECUTORS"},
 	{flag: "range-max-inflight", envVar: "DOVETAIL_RANGE_MAX_INFLIGHT"},
+	{flag: "range-count-max-inflight", envVar: "DOVETAIL_RANGE_COUNT_MAX_INFLIGHT"},
 	{flag: "progress-interval", envVar: "DOVETAIL_PROGRESS_INTERVAL"},
 	{flag: "sync-commit", envVar: "DOVETAIL_SYNC_COMMIT"},
 	{flag: "log-level", envVar: "DOVETAIL_LOG_LEVEL"},
@@ -585,7 +587,8 @@ func main() {
 
 	// Worker tuning flags (promoted from env-only variables)
 	rootCmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "Number of parallel write executors (default: 4)")
-	rootCmd.Flags().IntVar(&rangeMaxInflight, "range-max-inflight", -1, "Max concurrent prefix-range (LIST) responses materialized (-1 = auto from read pool, 0 = unbounded)")
+	rootCmd.Flags().IntVar(&rangeMaxInflight, "range-max-inflight", -1, "Max concurrent prefix-range (LIST) responses materialized (-1 = conservative auto-size, 0 = unbounded)")
+	rootCmd.Flags().IntVar(&rangeCountMaxInflight, "range-count-max-inflight", -1, "Max concurrent count-only ranges (-1 = auto from read pool, 0 = unbounded)")
 	rootCmd.Flags().StringVar(&progressInterval, "progress-interval", "5s", "Interval for sending watch progress notifications (default: 5s)")
 	rootCmd.Flags().StringVar(&syncCommit, "sync-commit", "", "PostgreSQL synchronous_commit setting for writes (on/off/local)")
 	rootCmd.PersistentFlags().StringVar(&logLevel, "log-level", "INFO", "Log level: DEBUG, INFO, WARN, ERROR (default: INFO)")
@@ -711,6 +714,33 @@ func main() {
 		logger.Error("command execution failed", "error", err)
 		os.Exit(1)
 	}
+}
+
+func resolveRangeInflightLimits(effectiveReadPool, materializing, countOnly int) (int, int) {
+	if materializing < 0 {
+		// Large LISTs commonly retain multiple copies of their response while
+		// scanning and encoding. Keep the automatic default deliberately small.
+		materializing = effectiveReadPool / 8
+		if materializing < 1 {
+			materializing = 1
+		}
+		if materializing > 8 {
+			materializing = 8
+		}
+	}
+	if countOnly < 0 {
+		// Counts are cheap in Go memory but can be expensive database scans. Give
+		// them more concurrency than materializing ranges while preserving pool
+		// capacity for point reads, watches, and range materialization.
+		countOnly = effectiveReadPool / 4
+		if countOnly < 1 {
+			countOnly = 1
+		}
+		if countOnly > 16 {
+			countOnly = 16
+		}
+	}
+	return materializing, countOnly
 }
 
 // parseDuration is a helper that parses a Go duration string with a descriptive flag name for errors.
@@ -985,23 +1015,13 @@ func runServer(cmd *cobra.Command, args []string) error {
 			"headroom", poolBudget.Headroom,
 		)
 
-		// Resolve the range-materialization guard. -1 = auto: allow concurrent LIST
-		// responses to use nearly the whole shared read pool, reserving only a small
-		// margin so a LIST storm can't hold every connection and starve point-gets /
-		// replay (pgxpool.Acquire provides the actual fairness). 0 = unbounded;
-		// N>0 = exact.
-		if rangeMaxInflight < 0 {
-			effective := poolBudget.ReadPoolEffectiveSize()
-			reserve := effective / 16
-			if reserve < 16 {
-				reserve = 16
-			}
-			rangeMaxInflight = effective - reserve
-			if rangeMaxInflight < 1 {
-				rangeMaxInflight = 1
-			}
-			logger.Info("Range inflight guard auto-sized", "range_max_inflight", rangeMaxInflight)
-		}
+		rangeMaxInflight, rangeCountMaxInflight = resolveRangeInflightLimits(
+			poolBudget.ReadPoolEffectiveSize(), rangeMaxInflight, rangeCountMaxInflight,
+		)
+		logger.Info("Range inflight guards resolved",
+			"range_max_inflight", rangeMaxInflight,
+			"range_count_max_inflight", rangeCountMaxInflight,
+		)
 
 		// Watch pool min connections default to half the watch pool max
 		// (the historical default). An explicit --watch-pool-min-conns
@@ -1104,6 +1124,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		WatchSendWorkers:             watchSendWorkers,
 		WatcherPollInterval:          watcherPollDuration,
 		RangeMaxInflight:             rangeMaxInflight,
+		RangeCountMaxInflight:        rangeCountMaxInflight,
 		WatcherHistoricalTimeout:     watcherHistTimeoutDuration,
 		WatcherReplayDeliveryTimeout: replayDeliveryTimeoutDuration,
 		MaxReplayConcurrency:         maxReplayConcurrency,
