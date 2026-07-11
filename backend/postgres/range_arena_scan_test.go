@@ -6,6 +6,7 @@ package postgres
 import (
 	"bytes"
 	"context"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -194,6 +195,116 @@ func TestArenaHintsAreBounded(t *testing.T) {
 	require.Equal(t, 100, clampArenaHint(1_000, 100))
 	require.Equal(t, int64(62), updateArenaHint(50, 100, 1_000))
 	require.Equal(t, int64(100), updateArenaHint(50, 10_000, 100))
+}
+
+func TestDirectValueArenaBoundariesAndOwnership(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		size int
+	}{
+		{name: "empty", size: 0},
+		{name: "initial chunk boundary", size: initialValueChunkSize},
+		{name: "maximum chunk boundary", size: maxValueChunkSize},
+		{name: "dedicated oversized value", size: maxValueChunkSize + 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			arena := newDirectValueArena()
+			source := bytes.Repeat([]byte{0x5a}, tt.size)
+			got := arena.copyValue(source)
+			require.NotNil(t, got)
+			require.Equal(t, len(got), cap(got))
+			require.Equal(t, source, got)
+
+			for i := range source {
+				source[i] = 0
+			}
+			runtime.GC()
+			require.Equal(t, bytes.Repeat([]byte{0x5a}, tt.size), got)
+		})
+	}
+}
+
+func TestDirectValueArenaFragmentationBound(t *testing.T) {
+	t.Parallel()
+
+	arena := newDirectValueArena()
+	var values [][]byte
+	for i := 0; i < 64; i++ {
+		size := maxValueChunkSize/2 + i%2
+		values = append(values, arena.copyValue(bytes.Repeat([]byte{byte(i)}, size)))
+	}
+
+	// Every adversarial value remains intact even though next-fit placement leaves
+	// nearly half of each regular chunk unused. Benchmark B/op tracks the formal
+	// regular-capacity bound of less than 2*payload plus one maximum chunk.
+	for i, value := range values {
+		require.Equal(t, bytes.Repeat([]byte{byte(i)}, len(value)), value)
+		require.Equal(t, len(value), cap(value))
+	}
+}
+
+func TestScanDirectLatestRowsHintedRetainsCopiedBuffers(t *testing.T) {
+	t.Parallel()
+
+	rows := newBenchmarkDirectRows(directLatestRowSlabSize+1, 32, 3)
+	result, _, _, err := scanDirectLatestRowsHinted(rows, initialLatestEntryCapacity, 0, true)
+	require.NoError(t, err)
+	require.Len(t, result, directLatestRowSlabSize+1)
+	require.True(t, rows.closed)
+
+	wantFirstKey := append([]byte(nil), result[0].Key...)
+	wantBeforeSlabKey := append([]byte(nil), result[directLatestRowSlabSize-1].Key...)
+	wantAfterSlabKey := append([]byte(nil), result[directLatestRowSlabSize].Key...)
+	wantLastKey := append([]byte(nil), result[len(result)-1].Key...)
+	wantValue := append([]byte(nil), result[1].Value...)
+	for _, value := range rows.values {
+		clear(value)
+	}
+	clear(rows.key)
+	runtime.GC()
+
+	require.Equal(t, wantFirstKey, result[0].Key)
+	require.Equal(t, wantBeforeSlabKey, result[directLatestRowSlabSize-1].Key)
+	require.Equal(t, wantAfterSlabKey, result[directLatestRowSlabSize].Key)
+	require.Equal(t, wantLastKey, result[len(result)-1].Key)
+	require.Nil(t, result[0].Value)
+	require.NotNil(t, result[1].Value)
+	require.Equal(t, wantValue, result[1].Value)
+	require.Equal(t, len(result[1].Value), cap(result[1].Value))
+}
+
+func TestScanDirectLatestRowsHintedPreservesEmptyAndNullValues(t *testing.T) {
+	t.Parallel()
+
+	emptyRows := newBenchmarkDirectRows(1, 0, 0)
+	empty, _, _, err := scanDirectLatestRowsHinted(emptyRows, 1, 0, false)
+	require.NoError(t, err)
+	require.Len(t, empty, 1)
+	require.NotNil(t, empty[0].Value)
+	require.Empty(t, empty[0].Value)
+
+	nullRows := newBenchmarkDirectRows(1, 1, 1)
+	nullValue, _, _, err := scanDirectLatestRowsHinted(nullRows, 1, 0, false)
+	require.NoError(t, err)
+	require.Len(t, nullValue, 1)
+	require.Nil(t, nullValue[0].Value)
+}
+
+func TestScanDirectLatestRowsHintedReturnsRowsError(t *testing.T) {
+	t.Parallel()
+
+	rows := newBenchmarkDirectRows(10, 32, 0)
+	rows.errAfter = 3
+	rows.terminalErr = context.Canceled
+	result, _, _, err := scanDirectLatestRowsHinted(rows, initialLatestEntryCapacity, 0, true)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, result)
 }
 
 func TestBuildDirectLatestQuery_SafeRevisionReconstructsBeforeFiltering(t *testing.T) {
