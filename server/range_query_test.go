@@ -81,6 +81,29 @@ func TestAcquireRangeAdmission_CanceledContext(t *testing.T) {
 	require.True(t, errors.Is(err, context.Canceled))
 }
 
+// TestRangeAdmissionEndsBeforeCodecMarshal records the current unary lifecycle:
+// direct Range execution releases its permit before gRPC invokes the codec. This
+// is intentionally a contract test so scanner-memory changes do not accidentally
+// claim that the existing permit also bounds encoded transport buffers.
+func TestRangeAdmissionEndsBeforeCodecMarshal(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{rangeInflightSem: make(chan struct{}, 1)}
+	release, err := s.acquireRangeAdmission(context.Background(), false)
+	require.NoError(t, err)
+	release()
+
+	// Once the handler's deferred release has run, another Range can enter even
+	// while the previous response is about to be marshaled by grpc-go.
+	nextRelease, err := s.acquireRangeAdmission(context.Background(), false)
+	require.NoError(t, err)
+	defer nextRelease()
+
+	encoded, err := (&passthroughCodecV2{}).Marshal(&etcdserverpb.RangeResponse{})
+	require.NoError(t, err)
+	encoded.Free()
+}
+
 func TestBuildRangeQueryOptions(t *testing.T) {
 	t.Parallel()
 

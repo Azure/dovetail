@@ -5,12 +5,144 @@ package postgres
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
+	"strconv"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+type benchmarkDirectRows struct {
+	rowCount  int
+	valueSize int
+	nullEvery int
+	index     int
+	closed    bool
+	fields    []pgconn.FieldDescription
+	raw       [9][]byte
+	key       []byte
+	values    [][]byte
+	int64Buf  [6][8]byte
+	int16Buf  [2]byte
+}
+
+func newBenchmarkDirectRows(rowCount, valueSize, nullEvery int) *benchmarkDirectRows {
+	r := &benchmarkDirectRows{
+		rowCount:  rowCount,
+		valueSize: valueSize,
+		nullEvery: nullEvery,
+		fields:    make([]pgconn.FieldDescription, 9),
+		key:       make([]byte, 0, 80),
+		values:    make([][]byte, 16),
+	}
+	for i := range r.fields {
+		r.fields[i].Format = pgx.BinaryFormatCode
+	}
+	for variant := range r.values {
+		value := make([]byte, valueSize)
+		state := uint64(variant + 1)
+		for i := range value {
+			state ^= state << 13
+			state ^= state >> 7
+			state ^= state << 17
+			value[i] = byte(state)
+		}
+		r.values[variant] = value
+	}
+	return r
+}
+
+func (r *benchmarkDirectRows) reset() {
+	r.index = 0
+	r.closed = false
+}
+
+func (r *benchmarkDirectRows) Close() { r.closed = true }
+
+func (r *benchmarkDirectRows) Err() error { return nil }
+
+func (r *benchmarkDirectRows) CommandTag() pgconn.CommandTag { return pgconn.CommandTag{} }
+
+func (r *benchmarkDirectRows) FieldDescriptions() []pgconn.FieldDescription { return r.fields }
+
+func (r *benchmarkDirectRows) Next() bool {
+	if r.index >= r.rowCount {
+		r.closed = true
+		return false
+	}
+
+	r.key = strconv.AppendInt(append(r.key[:0], "/registry/configmaps/dovetail-bench-list/cm-"...), int64(r.index), 10)
+	r.raw[0] = r.key
+	if r.nullEvery > 0 && r.index%r.nullEvery == 0 {
+		r.raw[1] = nil
+	} else {
+		r.raw[1] = r.values[r.index%len(r.values)]
+	}
+	for i := range r.int64Buf {
+		binary.BigEndian.PutUint64(r.int64Buf[i][:], uint64(r.index+1))
+		r.raw[i+2] = r.int64Buf[i][:]
+	}
+	r.raw[8] = r.int16Buf[:]
+	r.index++
+	return true
+}
+
+func (r *benchmarkDirectRows) Scan(...any) error {
+	return fmt.Errorf("benchmark rows only support RawValues")
+}
+
+func (r *benchmarkDirectRows) Values() ([]any, error) {
+	return nil, fmt.Errorf("benchmark rows only support RawValues")
+}
+
+func (r *benchmarkDirectRows) RawValues() [][]byte { return r.raw[:] }
+
+func (r *benchmarkDirectRows) Conn() *pgx.Conn { return nil }
+
+func BenchmarkScanDirectLatestRowsSynthetic(b *testing.B) {
+	for _, tc := range []struct {
+		name      string
+		rows      int
+		valueSize int
+		nullEvery int
+		rowHint   int
+		valueHint int
+	}{
+		{name: "empty-values", rows: 100, rowHint: 100},
+		{name: "keys-only-null", rows: 10_000, valueSize: 1024, nullEvery: 1, rowHint: 10_000},
+		{name: "cold-hints", rows: 10_000, valueSize: 1024, rowHint: 100},
+		{name: "warm-hints", rows: 10_000, valueSize: 1024, rowHint: 10_000, valueHint: 10_000 * 1024},
+		{name: "boundary-minus-one", rows: 4, valueSize: 1024*1024 - 1, rowHint: 4},
+		{name: "boundary", rows: 4, valueSize: 1024 * 1024, rowHint: 4},
+		{name: "oversized", rows: 4, valueSize: 1024*1024 + 1, rowHint: 4},
+		{name: "production-150k", rows: 150_000, valueSize: 1024, rowHint: 100, valueHint: maxRangeValArenaHint},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			rows := newBenchmarkDirectRows(tc.rows, tc.valueSize, tc.nullEvery)
+			payloadBytes := tc.rows * tc.valueSize
+			if tc.nullEvery > 0 {
+				payloadBytes -= ((tc.rows + tc.nullEvery - 1) / tc.nullEvery) * tc.valueSize
+			}
+			b.ReportAllocs()
+			b.ReportMetric(float64(payloadBytes), "value-payload-B/op")
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				rows.reset()
+				result, _, _, err := scanDirectLatestRowsHinted(rows, tc.rowHint, 0, tc.valueHint)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(result) != tc.rows {
+					b.Fatalf("got %d rows, want %d", len(result), tc.rows)
+				}
+			}
+		})
+	}
+}
 
 func BenchmarkScanDirectLatestRows(b *testing.B) {
 	if testing.Short() {
