@@ -28,9 +28,14 @@ type DirectLatestRow struct {
 	EventType      int16
 }
 
-// initialLatestEntryCapacity is the initial slice capacity for collecting
-// range query results. Sized to avoid early re-allocations for typical result sets.
-const initialLatestEntryCapacity = 100
+const (
+	// initialLatestEntryCapacity avoids early growth for unlimited ranges without
+	// making every small request allocate a large result slice.
+	initialLatestEntryCapacity = 100
+	maxLatestEntryCapacityHint = 10_000
+	maxRangeKeyArenaHint       = 4 << 20
+	maxRangeValArenaHint       = 32 << 20
+)
 
 // RangeLatestDirect serves a latest prefix-range (LIST) query directly against the
 // read pool — one pooled query per request, no batching. pgxpool acquires (and
@@ -57,20 +62,21 @@ func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQuer
 
 	// Pre-size the scan arenas from a running (approximate, lock-free) estimate of
 	// recent page sizes to avoid growth reallocations on large pages.
-	keyHint := int(b.rangeKeyArenaHint.Load())
-	valHint := int(b.rangeValArenaHint.Load())
+	keyHint := clampArenaHint(b.rangeKeyArenaHint.Load(), maxRangeKeyArenaHint)
+	valHint := clampArenaHint(b.rangeValArenaHint.Load(), maxRangeValArenaHint)
+	rowHint := directLatestRowCapacityHint(opts.Limit)
 
 	rows, err := b.readPool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("range query failed: %w", err)
 	}
-	directRows, keyLen, valLen, err := scanDirectLatestRowsHinted(rows, keyHint, valHint)
+	directRows, keyLen, valLen, err := scanDirectLatestRowsHinted(rows, rowHint, keyHint, valHint)
 	rows.Close()
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("range scan failed: %w", err)
 	}
-	b.rangeKeyArenaHint.Store(int64((keyHint*3 + keyLen) / 4))
-	b.rangeValArenaHint.Store(int64((valHint*3 + valLen) / 4))
+	b.rangeKeyArenaHint.Store(updateArenaHint(keyHint, keyLen, maxRangeKeyArenaHint))
+	b.rangeValArenaHint.Store(updateArenaHint(valHint, valLen, maxRangeValArenaHint))
 
 	// Determine hasMore and trim (we fetched Limit+1).
 	hasMore := false
@@ -287,7 +293,7 @@ func buildOrderByClause(target backend.SortTarget, order backend.SortOrder) stri
 
 // scanDirectLatestRows scans pgx.Rows into a slice of DirectLatestRow.
 func scanDirectLatestRows(rows pgx.Rows) ([]DirectLatestRow, error) {
-	result, _, _, err := scanDirectLatestRowsHinted(rows, 0, 0)
+	result, _, _, err := scanDirectLatestRowsHinted(rows, initialLatestEntryCapacity, 0, 0)
 	return result, err
 }
 
@@ -301,19 +307,16 @@ func scanDirectLatestRows(rows pgx.Rows) ([]DirectLatestRow, error) {
 // arenas to avoid growth reallocations; the realized sizes are returned so the
 // caller can maintain a running estimate. Falls back to the generic allocating
 // scan if the result is not in binary wire format.
-func scanDirectLatestRowsHinted(rows pgx.Rows, keyHint, valHint int) (result []DirectLatestRow, keyLen, valLen int, err error) {
+func scanDirectLatestRowsHinted(rows pgx.Rows, rowHint, keyHint, valHint int) (result []DirectLatestRow, keyLen, valLen int, err error) {
 	fds := rows.FieldDescriptions()
 	if len(fds) < 9 || !allBinaryFormat(fds) {
 		result, err = scanDirectLatestRowsGeneric(rows)
 		return result, 0, 0, err
 	}
 
-	result = make([]DirectLatestRow, 0, initialLatestEntryCapacity)
-	type span struct {
-		kOff, kLen, vOff, vLen int
-		vNull                  bool
-	}
-	spans := make([]span, 0, initialLatestEntryCapacity)
+	result = make([]DirectLatestRow, 0, rowHint)
+	keyOffsets := make([]int, 0, rowHint+1)
+	valueOffsets := make([]int, 0, rowHint+1)
 	keyArena := make([]byte, 0, keyHint)
 	valArena := make([]byte, 0, valHint)
 
@@ -324,18 +327,9 @@ func scanDirectLatestRowsHinted(rows pgx.Rows, keyHint, valHint int) (result []D
 			return nil, 0, 0, fmt.Errorf("unexpected column count %d in direct-latest row", len(raw))
 		}
 
-		sp := span{kOff: len(keyArena), kLen: len(raw[0])}
-		keyArena = append(keyArena, raw[0]...)
-		if raw[1] == nil {
-			sp.vNull = true
-		} else {
-			sp.vOff = len(valArena)
-			sp.vLen = len(raw[1])
-			valArena = append(valArena, raw[1]...)
-		}
-		spans = append(spans, sp)
-
-		result = append(result, DirectLatestRow{
+		keyOffsets = append(keyOffsets, len(keyArena))
+		valueOffsets = append(valueOffsets, len(valArena))
+		row := DirectLatestRow{
 			EventID:        decBinInt64(raw[2]),
 			Revision:       decBinInt64(raw[3]),
 			ModRevision:    decBinInt64(raw[4]),
@@ -343,20 +337,64 @@ func scanDirectLatestRowsHinted(rows pgx.Rows, keyHint, valHint int) (result []D
 			LeaseID:        decBinInt64(raw[6]),
 			Version:        decBinInt64(raw[7]),
 			EventType:      decBinInt16(raw[8]),
-		})
+		}
+		keyArena = append(keyArena, raw[0]...)
+		if raw[1] != nil {
+			valArena = append(valArena, raw[1]...)
+		} else {
+			valueOffsets[len(valueOffsets)-1] = -1
+		}
+		result = append(result, row)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, 0, err
 	}
 
+	keyOffsets = append(keyOffsets, len(keyArena))
+	valueOffsets = append(valueOffsets, len(valArena))
+	nextValueOffset := len(valArena)
+	for i := len(valueOffsets) - 2; i >= 0; i-- {
+		if valueOffsets[i] >= 0 {
+			valueEnd := nextValueOffset
+			nextValueOffset = valueOffsets[i]
+			valueOffsets[i+1] = valueEnd
+		}
+	}
 	for i := range result {
-		sp := spans[i]
-		result[i].Key = keyArena[sp.kOff : sp.kOff+sp.kLen : sp.kOff+sp.kLen]
-		if !sp.vNull {
-			result[i].Value = valArena[sp.vOff : sp.vOff+sp.vLen : sp.vOff+sp.vLen]
+		result[i].Key = keyArena[keyOffsets[i]:keyOffsets[i+1]:keyOffsets[i+1]]
+		if valueOffsets[i] >= 0 {
+			result[i].Value = valArena[valueOffsets[i]:valueOffsets[i+1]:valueOffsets[i+1]]
 		}
 	}
 	return result, len(keyArena), len(valArena), nil
+}
+
+func directLatestRowCapacityHint(limit int64) int {
+	if limit <= 0 {
+		return initialLatestEntryCapacity
+	}
+	if limit >= maxLatestEntryCapacityHint {
+		return maxLatestEntryCapacityHint
+	}
+	return int(limit) + 1
+}
+
+func clampArenaHint(hint int64, maximum int) int {
+	if hint <= 0 {
+		return 0
+	}
+	if hint > int64(maximum) {
+		return maximum
+	}
+	return int(hint)
+}
+
+func updateArenaHint(previous, realized, maximum int) int64 {
+	next := (previous*3 + realized) / 4
+	if next > maximum {
+		next = maximum
+	}
+	return int64(next)
 }
 
 // scanDirectLatestRowsGeneric is the allocating fallback used when the result is

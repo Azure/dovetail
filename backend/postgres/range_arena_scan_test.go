@@ -163,6 +163,39 @@ func TestBuildCountQuery_Shape(t *testing.T) {
 	}
 }
 
+func TestDirectLatestRowCapacityHint(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		limit int64
+		want  int
+	}{
+		{name: "unlimited", limit: 0, want: initialLatestEntryCapacity},
+		{name: "negative", limit: -1, want: initialLatestEntryCapacity},
+		{name: "small page includes lookahead", limit: 10, want: 11},
+		{name: "large page capped", limit: int64(maxLatestEntryCapacityHint), want: maxLatestEntryCapacityHint},
+		{name: "int64 overflow avoided", limit: int64(^uint64(0) >> 1), want: maxLatestEntryCapacityHint},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, directLatestRowCapacityHint(tt.limit))
+		})
+	}
+}
+
+func TestArenaHintsAreBounded(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, 0, clampArenaHint(-1, 100))
+	require.Equal(t, 50, clampArenaHint(50, 100))
+	require.Equal(t, 100, clampArenaHint(1_000, 100))
+	require.Equal(t, int64(62), updateArenaHint(50, 100, 1_000))
+	require.Equal(t, int64(100), updateArenaHint(50, 10_000, 100))
+}
+
 func TestBuildDirectLatestQuery_SafeRevisionReconstructsBeforeFiltering(t *testing.T) {
 	t.Parallel()
 
