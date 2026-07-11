@@ -64,7 +64,14 @@ func TestPageList_PagesThroughAll(t *testing.T) {
 	}{
 		{0, 100}, {1, 100}, {100, 100}, {150, 100}, {1000, 250}, {999, 100},
 	} {
-		keys, bytes, err := pageList(context.Background(), fakePager(t, prefix, tc.total, tc.perPage), prefix)
+		var pages int
+		var pageKeys int
+		var pageBytes int64
+		keys, bytes, err := pageList(context.Background(), fakePager(t, prefix, tc.total, tc.perPage), prefix, func(n int, bytes int64) {
+			pages++
+			pageKeys += n
+			pageBytes += bytes
+		})
 		if err != nil {
 			t.Fatalf("total=%d perPage=%d: %v", tc.total, tc.perPage, err)
 		}
@@ -74,6 +81,14 @@ func TestPageList_PagesThroughAll(t *testing.T) {
 		if tc.total > 0 && bytes == 0 {
 			t.Fatalf("total=%d: expected nonzero bytes", tc.total)
 		}
+		wantPages := 1
+		if tc.total > 0 {
+			wantPages = (tc.total + tc.perPage - 1) / tc.perPage
+		}
+		if pages != wantPages || pageKeys != keys || pageBytes != bytes {
+			t.Fatalf("total=%d perPage=%d: progress=(%d, %d, %d), want=(%d, %d, %d)",
+				tc.total, tc.perPage, pages, pageKeys, pageBytes, wantPages, keys, bytes)
+		}
 	}
 }
 
@@ -82,8 +97,33 @@ func TestPageList_PropagatesError(t *testing.T) {
 	fetch := func(_ context.Context, _ string) (int, int64, []byte, bool, error) {
 		return 0, 0, nil, false, sentinel
 	}
-	if _, _, err := pageList(context.Background(), fetch, "p"); !errors.Is(err, sentinel) {
+	if _, _, err := pageList(context.Background(), fetch, "p", nil); !errors.Is(err, sentinel) {
 		t.Fatalf("expected sentinel error, got %v", err)
+	}
+}
+
+func TestPageList_ReportsPartialProgressBeforeError(t *testing.T) {
+	sentinel := errors.New("boom")
+	calls := 0
+	fetch := func(_ context.Context, _ string) (int, int64, []byte, bool, error) {
+		calls++
+		if calls == 1 {
+			return 2, 20, []byte("last"), true, nil
+		}
+		return 0, 0, nil, false, sentinel
+	}
+	var pages, keys int
+	var bytes int64
+	gotKeys, gotBytes, err := pageList(context.Background(), fetch, "p", func(n int, b int64) {
+		pages++
+		keys += n
+		bytes += b
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected sentinel error, got %v", err)
+	}
+	if gotKeys != 2 || gotBytes != 20 || pages != 1 || keys != 2 || bytes != 20 {
+		t.Fatalf("partial progress=(%d, %d, %d), result=(%d, %d)", pages, keys, bytes, gotKeys, gotBytes)
 	}
 }
 
