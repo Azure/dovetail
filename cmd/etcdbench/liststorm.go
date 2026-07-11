@@ -25,6 +25,9 @@ type listStormStats struct {
 	retries   atomic.Int64 // total retry attempts (attempts beyond the first per LIST)
 	keysRead  atomic.Int64 // total kv pairs read across successful LISTs
 	bytesRead atomic.Int64 // total key+value bytes read across successful LISTs
+	pages     atomic.Int64 // successful page responses, including empty final pages
+	pageKeys  atomic.Int64 // kv pairs received across successful page responses
+	pageBytes atomic.Int64 // key+value bytes received across successful page responses
 	done      atomic.Int64 // logical LISTs finished (success+failed)
 }
 
@@ -122,9 +125,11 @@ func runListStorm(ctx context.Context, populateClients []*clientv3.Client, cfg C
 				el := time.Since(stormStart)
 				done := stats.done.Load()
 				ok := stats.success.Load()
-				fmt.Printf("    [liststorm] %d/%d done (ok=%d fail=%d attempts=%d conns=%d, %.0f lists/s, %s)\n",
+				pages := stats.pages.Load()
+				fmt.Printf("    [liststorm] %d/%d lists done (ok=%d fail=%d attempts=%d conns=%d, %.0f lists/s); pages=%d keys=%d bytes=%.1f MiB (%.0f pages/s, %s)\n",
 					done, nReq, ok, stats.failed.Load(), stats.attempts.Load(), stats.conns.Load(),
-					float64(done)/el.Seconds(), el.Round(time.Second))
+					float64(done)/el.Seconds(), pages, stats.pageKeys.Load(),
+					float64(stats.pageBytes.Load())/(1024*1024), float64(pages)/el.Seconds(), el.Round(time.Second))
 			}
 		}
 	}()
@@ -261,7 +266,11 @@ func listOnce(ctx context.Context, cfg Config, userAgent string, stats *listStor
 		}
 		return len(resp.Kvs), b, last, resp.More, nil
 	}
-	return pageList(ctx, fetch, prefix)
+	return pageList(ctx, fetch, prefix, func(n int, bytes int64) {
+		stats.pages.Add(1)
+		stats.pageKeys.Add(int64(n))
+		stats.pageBytes.Add(bytes)
+	})
 }
 
 // pageFn fetches one LIST page starting at (and including) startKey. It returns the
@@ -269,10 +278,12 @@ func listOnce(ctx context.Context, cfg Config, userAgent string, stats *listStor
 // an empty page), whether more pages remain, and any error.
 type pageFn func(ctx context.Context, startKey string) (n int, bytes int64, lastKey []byte, more bool, err error)
 
+type pageProgressFn func(n int, bytes int64)
+
 // pageList drives a chunked LIST to completion: it repeatedly fetches pages,
 // advancing the start key past the last key of each page, until the server reports
 // no more pages (or returns an empty page). Pages are not retained.
-func pageList(ctx context.Context, fetch pageFn, startKey string) (int, int64, error) {
+func pageList(ctx context.Context, fetch pageFn, startKey string, progress pageProgressFn) (int, int64, error) {
 	var keys int
 	var bytes int64
 	for {
@@ -282,6 +293,9 @@ func pageList(ctx context.Context, fetch pageFn, startKey string) (int, int64, e
 		}
 		keys += n
 		bytes += b
+		if progress != nil {
+			progress(n, b)
+		}
 		if !more || n == 0 {
 			break
 		}
