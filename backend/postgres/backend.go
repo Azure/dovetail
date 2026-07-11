@@ -287,11 +287,9 @@ type Backend struct {
 	sequencerBatchSize uint64             // Configurable sequencer batch size (0 = use default)
 	acquireTimeout     time.Duration      // Safety net timeout for pool.Acquire when caller lacks deadline
 
-	// rangeKeyArenaHint/rangeValArenaHint carry a running (approximate, lock-free)
-	// estimate of recent LIST page key/value byte sizes, used to pre-size the scan
-	// arenas in RangeLatestDirect and avoid growth reallocations on large pages.
+	// rangeKeyArenaHint carries a running (approximate, lock-free) estimate of
+	// recent LIST page key bytes, used to pre-size the contiguous key arena.
 	rangeKeyArenaHint atomic.Int64
-	rangeValArenaHint atomic.Int64
 
 	// notifySupport caches the result of ProbeNotify. supportsNotifyKnown=false
 	// indicates the backend has not been probed yet.

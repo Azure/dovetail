@@ -34,8 +34,12 @@ const (
 	initialLatestEntryCapacity = 100
 	maxLatestEntryCapacityHint = 10_000
 	maxRangeKeyArenaHint       = 4 << 20
-	maxRangeValArenaHint       = 32 << 20
+	directLatestRowSlabSize    = 1024
+	initialValueChunkSize      = 4 << 10
+	maxValueChunkSize          = 1 << 20
 )
+
+var emptyDirectValue = []byte{}
 
 // RangeLatestDirect serves a latest prefix-range (LIST) query directly against the
 // read pool — one pooled query per request, no batching. pgxpool acquires (and
@@ -63,20 +67,18 @@ func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQuer
 	// Pre-size the scan arenas from a running (approximate, lock-free) estimate of
 	// recent page sizes to avoid growth reallocations on large pages.
 	keyHint := clampArenaHint(b.rangeKeyArenaHint.Load(), maxRangeKeyArenaHint)
-	valHint := clampArenaHint(b.rangeValArenaHint.Load(), maxRangeValArenaHint)
 	rowHint := directLatestRowCapacityHint(opts.Limit)
 
 	rows, err := b.readPool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("range query failed: %w", err)
 	}
-	directRows, keyLen, valLen, err := scanDirectLatestRowsHinted(rows, rowHint, keyHint, valHint)
+	directRows, keyLen, _, err := scanDirectLatestRowsHinted(rows, rowHint, keyHint, opts.Limit <= 0)
 	rows.Close()
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("range scan failed: %w", err)
 	}
 	b.rangeKeyArenaHint.Store(updateArenaHint(keyHint, keyLen, maxRangeKeyArenaHint))
-	b.rangeValArenaHint.Store(updateArenaHint(valHint, valLen, maxRangeValArenaHint))
 
 	// Determine hasMore and trim (we fetched Limit+1).
 	hasMore := false
@@ -293,32 +295,35 @@ func buildOrderByClause(target backend.SortTarget, order backend.SortOrder) stri
 
 // scanDirectLatestRows scans pgx.Rows into a slice of DirectLatestRow.
 func scanDirectLatestRows(rows pgx.Rows) ([]DirectLatestRow, error) {
-	result, _, _, err := scanDirectLatestRowsHinted(rows, initialLatestEntryCapacity, 0, 0)
+	result, _, _, err := scanDirectLatestRowsHinted(rows, initialLatestEntryCapacity, 0, true)
 	return result, err
 }
 
-// scanDirectLatestRowsHinted consolidates every row's key/value bytes into two
-// per-page arena buffers (one allocation each), decoding the fixed-width scalar
-// columns directly from the binary wire via RawValues (no allocation). Per-row
-// Key/Value are resolved as capped sub-slices AFTER the scan completes, since an
-// append that reallocates an arena would otherwise invalidate slices taken
-// mid-scan. Object count drops from ~2N/page to a handful, which is what keeps the
-// server off the GC-bound path under a LIST storm. keyHint/valHint pre-size the
-// arenas to avoid growth reallocations; the realized sizes are returned so the
-// caller can maintain a running estimate. Falls back to the generic allocating
-// scan if the result is not in binary wire format.
-func scanDirectLatestRowsHinted(rows pgx.Rows, rowHint, keyHint, valHint int) (result []DirectLatestRow, keyLen, valLen int, err error) {
+// scanDirectLatestRowsHinted copies keys into a contiguous per-page arena and
+// values into immutable chunks, decoding fixed-width scalar columns directly from
+// the binary wire via RawValues. Values can be attached to rows immediately because
+// chunks never move; keys are resolved as capped slices after scanning. Unlimited
+// results use fixed row slabs and one final flattening allocation instead of repeated
+// geometric growth. Falls back to the generic allocating scan when the result is not
+// in binary wire format.
+func scanDirectLatestRowsHinted(rows pgx.Rows, rowHint, keyHint int, unlimited bool) (result []DirectLatestRow, keyLen, valLen int, err error) {
 	fds := rows.FieldDescriptions()
 	if len(fds) < 9 || !allBinaryFormat(fds) {
 		result, err = scanDirectLatestRowsGeneric(rows)
 		return result, 0, 0, err
 	}
 
-	result = make([]DirectLatestRow, 0, rowHint)
-	keyOffsets := make([]int, 0, rowHint+1)
-	valueOffsets := make([]int, 0, rowHint+1)
+	var rowSlabs [][]directLatestScanRow
+	var limitedKeyOffsets []int
+	if unlimited {
+		rowSlabs = make([][]directLatestScanRow, 0, 1)
+	} else {
+		result = make([]DirectLatestRow, 0, rowHint)
+		limitedKeyOffsets = make([]int, 0, rowHint)
+	}
 	keyArena := make([]byte, 0, keyHint)
-	valArena := make([]byte, 0, valHint)
+	valArena := newDirectValueArena()
+	rowCount := 0
 
 	for rows.Next() {
 		// RawValues bytes are only valid until the next Next(); copy immediately.
@@ -327,46 +332,111 @@ func scanDirectLatestRowsHinted(rows pgx.Rows, rowHint, keyHint, valHint int) (r
 			return nil, 0, 0, fmt.Errorf("unexpected column count %d in direct-latest row", len(raw))
 		}
 
-		keyOffsets = append(keyOffsets, len(keyArena))
-		valueOffsets = append(valueOffsets, len(valArena))
-		row := DirectLatestRow{
-			EventID:        decBinInt64(raw[2]),
-			Revision:       decBinInt64(raw[3]),
-			ModRevision:    decBinInt64(raw[4]),
-			CreateRevision: decBinInt64(raw[5]),
-			LeaseID:        decBinInt64(raw[6]),
-			Version:        decBinInt64(raw[7]),
-			EventType:      decBinInt16(raw[8]),
+		row := directLatestScanRow{
+			DirectLatestRow: DirectLatestRow{
+				EventID:        decBinInt64(raw[2]),
+				Revision:       decBinInt64(raw[3]),
+				ModRevision:    decBinInt64(raw[4]),
+				CreateRevision: decBinInt64(raw[5]),
+				LeaseID:        decBinInt64(raw[6]),
+				Version:        decBinInt64(raw[7]),
+				EventType:      decBinInt16(raw[8]),
+			},
+			keyOffset: len(keyArena),
 		}
 		keyArena = append(keyArena, raw[0]...)
 		if raw[1] != nil {
-			valArena = append(valArena, raw[1]...)
-		} else {
-			valueOffsets[len(valueOffsets)-1] = -1
+			row.Value = valArena.copyValue(raw[1])
 		}
-		result = append(result, row)
+		if unlimited {
+			if rowCount%directLatestRowSlabSize == 0 {
+				rowSlabs = append(rowSlabs, make([]directLatestScanRow, 0, directLatestRowSlabSize))
+			}
+			last := len(rowSlabs) - 1
+			rowSlabs[last] = append(rowSlabs[last], row)
+		} else {
+			result = append(result, row.DirectLatestRow)
+			limitedKeyOffsets = append(limitedKeyOffsets, row.keyOffset)
+		}
+		rowCount++
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, 0, err
 	}
 
-	keyOffsets = append(keyOffsets, len(keyArena))
-	valueOffsets = append(valueOffsets, len(valArena))
-	nextValueOffset := len(valArena)
-	for i := len(valueOffsets) - 2; i >= 0; i-- {
-		if valueOffsets[i] >= 0 {
-			valueEnd := nextValueOffset
-			nextValueOffset = valueOffsets[i]
-			valueOffsets[i+1] = valueEnd
+	if unlimited {
+		result = make([]DirectLatestRow, rowCount)
+		next := 0
+		for _, slab := range rowSlabs {
+			for i := range slab {
+				result[next] = slab[i].DirectLatestRow
+				next++
+			}
 		}
 	}
 	for i := range result {
-		result[i].Key = keyArena[keyOffsets[i]:keyOffsets[i+1]:keyOffsets[i+1]]
-		if valueOffsets[i] >= 0 {
-			result[i].Value = valArena[valueOffsets[i]:valueOffsets[i+1]:valueOffsets[i+1]]
+		var start int
+		if unlimited {
+			start = rowSlabs[i/directLatestRowSlabSize][i%directLatestRowSlabSize].keyOffset
+		} else {
+			start = limitedKeyOffsets[i]
+		}
+		end := len(keyArena)
+		if i+1 < len(result) {
+			if unlimited {
+				end = rowSlabs[(i+1)/directLatestRowSlabSize][(i+1)%directLatestRowSlabSize].keyOffset
+			} else {
+				end = limitedKeyOffsets[i+1]
+			}
+		}
+		result[i].Key = keyArena[start:end:end]
+	}
+	return result, len(keyArena), valArena.used, nil
+}
+
+type directLatestScanRow struct {
+	DirectLatestRow
+	keyOffset int
+}
+
+type directValueArena struct {
+	current  []byte
+	nextSize int
+	used     int
+}
+
+func newDirectValueArena() directValueArena {
+	return directValueArena{nextSize: initialValueChunkSize}
+}
+
+func (a *directValueArena) copyValue(value []byte) []byte {
+	if len(value) == 0 {
+		return emptyDirectValue[:0:0]
+	}
+	if len(value) > maxValueChunkSize {
+		result := make([]byte, len(value))
+		copy(result, value)
+		a.used += len(value)
+		return result[:len(result):len(result)]
+	}
+	if cap(a.current)-len(a.current) < len(value) {
+		size := a.nextSize
+		if size < len(value) {
+			size = len(value)
+		}
+		a.current = make([]byte, 0, size)
+		if a.nextSize < maxValueChunkSize {
+			a.nextSize *= 2
+			if a.nextSize > maxValueChunkSize {
+				a.nextSize = maxValueChunkSize
+			}
 		}
 	}
-	return result, len(keyArena), len(valArena), nil
+	start := len(a.current)
+	a.current = append(a.current, value...)
+	end := len(a.current)
+	a.used += len(value)
+	return a.current[start:end:end]
 }
 
 func directLatestRowCapacityHint(limit int64) int {

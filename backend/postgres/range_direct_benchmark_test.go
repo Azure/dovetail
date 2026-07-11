@@ -17,17 +17,20 @@ import (
 )
 
 type benchmarkDirectRows struct {
-	rowCount  int
-	valueSize int
-	nullEvery int
-	index     int
-	closed    bool
-	fields    []pgconn.FieldDescription
-	raw       [9][]byte
-	key       []byte
-	values    [][]byte
-	int64Buf  [6][8]byte
-	int16Buf  [2]byte
+	rowCount    int
+	valueSize   int
+	nullEvery   int
+	index       int
+	closed      bool
+	fields      []pgconn.FieldDescription
+	raw         [9][]byte
+	key         []byte
+	values      [][]byte
+	int64Buf    [6][8]byte
+	int16Buf    [2]byte
+	errAfter    int
+	terminalErr error
+	failed      bool
 }
 
 func newBenchmarkDirectRows(rowCount, valueSize, nullEvery int) *benchmarkDirectRows {
@@ -59,17 +62,28 @@ func newBenchmarkDirectRows(rowCount, valueSize, nullEvery int) *benchmarkDirect
 func (r *benchmarkDirectRows) reset() {
 	r.index = 0
 	r.closed = false
+	r.failed = false
 }
 
 func (r *benchmarkDirectRows) Close() { r.closed = true }
 
-func (r *benchmarkDirectRows) Err() error { return nil }
+func (r *benchmarkDirectRows) Err() error {
+	if r.failed {
+		return r.terminalErr
+	}
+	return nil
+}
 
 func (r *benchmarkDirectRows) CommandTag() pgconn.CommandTag { return pgconn.CommandTag{} }
 
 func (r *benchmarkDirectRows) FieldDescriptions() []pgconn.FieldDescription { return r.fields }
 
 func (r *benchmarkDirectRows) Next() bool {
+	if r.terminalErr != nil && r.index >= r.errAfter {
+		r.failed = true
+		r.closed = true
+		return false
+	}
 	if r.index >= r.rowCount {
 		r.closed = true
 		return false
@@ -110,16 +124,16 @@ func BenchmarkScanDirectLatestRowsSynthetic(b *testing.B) {
 		valueSize int
 		nullEvery int
 		rowHint   int
-		valueHint int
+		unlimited bool
 	}{
 		{name: "empty-values", rows: 100, rowHint: 100},
 		{name: "keys-only-null", rows: 10_000, valueSize: 1024, nullEvery: 1, rowHint: 10_000},
-		{name: "cold-hints", rows: 10_000, valueSize: 1024, rowHint: 100},
-		{name: "warm-hints", rows: 10_000, valueSize: 1024, rowHint: 10_000, valueHint: 10_000 * 1024},
+		{name: "unlimited", rows: 10_000, valueSize: 1024, rowHint: 100, unlimited: true},
+		{name: "limited", rows: 10_000, valueSize: 1024, rowHint: 10_000},
 		{name: "boundary-minus-one", rows: 4, valueSize: 1024*1024 - 1, rowHint: 4},
 		{name: "boundary", rows: 4, valueSize: 1024 * 1024, rowHint: 4},
 		{name: "oversized", rows: 4, valueSize: 1024*1024 + 1, rowHint: 4},
-		{name: "production-150k", rows: 150_000, valueSize: 1024, rowHint: 100, valueHint: maxRangeValArenaHint},
+		{name: "production-150k", rows: 150_000, valueSize: 1024, rowHint: 100, unlimited: true},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			rows := newBenchmarkDirectRows(tc.rows, tc.valueSize, tc.nullEvery)
@@ -132,7 +146,7 @@ func BenchmarkScanDirectLatestRowsSynthetic(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				rows.reset()
-				result, _, _, err := scanDirectLatestRowsHinted(rows, tc.rowHint, 0, tc.valueHint)
+				result, _, _, err := scanDirectLatestRowsHinted(rows, tc.rowHint, 0, tc.unlimited)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -202,7 +216,7 @@ func BenchmarkScanDirectLatestRows(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				result, _, _, err := scanDirectLatestRowsHinted(rows, tc.rows, 0, 0)
+				result, _, _, err := scanDirectLatestRowsHinted(rows, tc.rows, 0, false)
 				rows.Close()
 				if err != nil {
 					b.Fatal(err)
