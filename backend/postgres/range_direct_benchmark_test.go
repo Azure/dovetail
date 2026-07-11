@@ -46,13 +46,17 @@ func BenchmarkScanDirectLatestRows(b *testing.B) {
 			}
 			defer conn.Release()
 
-			_, err = conn.Exec(ctx, `CREATE TEMP TABLE range_direct_benchmark AS
+			tableName := fmt.Sprintf("range_direct_benchmark_%d_%d", tc.rows, tc.valueSize)
+			if _, err = conn.Exec(ctx, "DROP TABLE IF EXISTS "+tableName); err != nil {
+				b.Fatal(err)
+			}
+			_, err = conn.Exec(ctx, fmt.Sprintf(`CREATE TEMP TABLE %s AS
 				SELECT convert_to('/registry/pods/pod-' || i, 'UTF8')::bytea AS key,
 				       decode(repeat('78', $2), 'hex') AS value,
 				       i::int8 AS event_id, i::int8 AS revision, i::int8 AS mod_revision,
 				       i::int8 AS create_revision, 0::int8 AS lease_id,
 				       1::int8 AS version, 0::int2 AS event_type
-				FROM generate_series(1, $1) AS i`, tc.rows, tc.valueSize)
+				FROM generate_series(1, $1) AS i`, tableName), tc.rows, tc.valueSize)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -60,13 +64,13 @@ func BenchmarkScanDirectLatestRows(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				rows, err := conn.Query(ctx, `SELECT key, value, event_id, revision,
+				rows, err := conn.Query(ctx, fmt.Sprintf(`SELECT key, value, event_id, revision,
 					mod_revision, create_revision, lease_id, version, event_type
-					FROM range_direct_benchmark ORDER BY key`)
+					FROM %s ORDER BY key`, tableName))
 				if err != nil {
 					b.Fatal(err)
 				}
-				result, err := scanDirectLatestRows(rows)
+				result, _, _, err := scanDirectLatestRowsHinted(rows, tc.rows, 0, 0)
 				rows.Close()
 				if err != nil {
 					b.Fatal(err)
