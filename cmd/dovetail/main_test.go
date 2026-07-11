@@ -4,6 +4,7 @@
 package main
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -36,6 +37,8 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&maxDeleteRange, "max-delete-range", defaultMaxDeleteRange, "")
 	cmd.Flags().Int64Var(&maxRestoreBytes, "max-restore-bytes", defaultMaxRestoreBytes, "")
 	cmd.Flags().Int64Var(&maxRangeResponseBytes, "max-range-response-bytes", 0, "")
+	cmd.Flags().IntVar(&latestDirectRangeMaxInflight, "latest-direct-range-max-inflight", 0, "")
+	cmd.Flags().Int64Var(&latestDirectRangeEncodedBudgetBytes, "latest-direct-range-encoded-budget-bytes", 0, "")
 	cmd.Flags().Int32Var(&writePoolMaxConns, "write-pool-max-conns", 30, "")
 	cmd.Flags().Int32Var(&writePoolMinConns, "write-pool-min-conns", 10, "")
 	cmd.Flags().Int32Var(&readPoolMaxConns, "read-pool-max-conns", 30, "")
@@ -228,6 +231,8 @@ func resetFlags() {
 	maxDeleteRange = 0
 	maxRestoreBytes = 0
 	maxRangeResponseBytes = 0
+	latestDirectRangeMaxInflight = 0
+	latestDirectRangeEncodedBudgetBytes = 0
 	writePoolMaxConns = 0
 	writePoolMinConns = 0
 	readPoolMaxConns = 0
@@ -324,6 +329,43 @@ func resetFlags() {
 	// Compaction tuning (C15)
 	revisionBlockSize = 0
 	compactionBatchSize = 0
+}
+
+func TestValidateLatestDirectRangeEncodingConfig(t *testing.T) {
+	tests := []struct {
+		name         string
+		lifecycle    int
+		budget       int64
+		responseMax  int64
+		materialized int
+		wantErr      string
+	}{
+		{name: "disabled"},
+		{name: "enabled", lifecycle: 16, budget: 1 << 30, responseMax: 256 << 20, materialized: 16},
+		{name: "negative lifecycle", lifecycle: -1, wantErr: "cannot be negative"},
+		{name: "one setting", lifecycle: 1, wantErr: "enabled together"},
+		{name: "response limit disabled", lifecycle: 1, budget: 1, materialized: 1, wantErr: "max-range-response-bytes"},
+		{name: "response limit above grpc maximum", lifecycle: 1, budget: math.MaxInt32 + 1, responseMax: math.MaxInt32 + 1, materialized: 1, wantErr: "at most"},
+		{name: "materialization unbounded", lifecycle: 1, budget: 1, responseMax: 1, wantErr: "range-max-inflight"},
+		{name: "lifecycle too low", lifecycle: 1, budget: 1, responseMax: 1, materialized: 2, wantErr: "must be at least"},
+		{name: "budget too low", lifecycle: 1, budget: 1, responseMax: 2, materialized: 1, wantErr: "must be at least"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			latestDirectRangeMaxInflight = tt.lifecycle
+			latestDirectRangeEncodedBudgetBytes = tt.budget
+			maxRangeResponseBytes = tt.responseMax
+			rangeMaxInflight = tt.materialized
+			err := validateLatestDirectRangeEncodingConfig()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+	resetFlags()
 }
 
 // Note: Tests that use t.Setenv cannot use t.Parallel() — this is a Go testing

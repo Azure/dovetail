@@ -5,11 +5,15 @@ package server
 
 import (
 	"fmt"
+	"sync"
 
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/mem"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/protoadapt"
+	"google.golang.org/protobuf/reflect/protoreflect"
+
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 )
 
 // preEncodedMessage carries bytes that have already been marshalled into the
@@ -19,6 +23,25 @@ import (
 // message of this type, so the codec only needs to handle it in Marshal.
 type preEncodedMessage struct {
 	data []byte
+}
+
+// managedPreEncodedMessage retains the typed response for grpc-go stats and
+// binary logging while handing its immutable wire bytes to the codec once.
+type managedPreEncodedMessage struct {
+	mu               sync.Mutex
+	response         *etcdserverpb.RangeResponse
+	data             []byte
+	byteRelease      func()
+	lifecycleRelease func()
+}
+
+func (m *managedPreEncodedMessage) ProtoReflect() protoreflect.Message {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.response == nil {
+		return (&etcdserverpb.RangeResponse{}).ProtoReflect()
+	}
+	return m.response.ProtoReflect()
 }
 
 // passthroughCodecV2 is a drop-in replacement for gRPC's default proto codec.
@@ -34,6 +57,37 @@ func init() {
 }
 
 func (c *passthroughCodecV2) Marshal(v any) (data mem.BufferSlice, err error) {
+	if pe, ok := v.(*managedPreEncodedMessage); ok {
+		pe.mu.Lock()
+		encoded := pe.data
+		byteRelease := pe.byteRelease
+		lifecycleRelease := pe.lifecycleRelease
+		pe.data = nil
+		pe.byteRelease = nil
+		pe.lifecycleRelease = nil
+		pe.mu.Unlock()
+
+		if encoded == nil {
+			return nil, fmt.Errorf("managed pre-encoded message has already been marshaled")
+		}
+		if mem.IsBelowBufferPoolingThreshold(cap(encoded)) {
+			if byteRelease != nil {
+				byteRelease()
+			}
+			if lifecycleRelease != nil {
+				lifecycleRelease()
+			}
+			return nil, fmt.Errorf("managed pre-encoded message is below the gRPC buffer pooling threshold")
+		}
+
+		pool := &releaseBufferPool{release: byteRelease}
+		buf := mem.NewBuffer(&encoded, pool)
+		if lifecycleRelease != nil {
+			lifecycleRelease()
+		}
+		return append(data, buf), nil
+	}
+
 	if pe, ok := v.(*preEncodedMessage); ok {
 		// The bytes are already framed and immutable for the lifetime of the
 		// send. mem.SliceBuffer is a zero-copy, read-only view whose Ref/Free
@@ -67,6 +121,26 @@ func (c *passthroughCodecV2) Marshal(v any) (data mem.BufferSlice, err error) {
 	}
 
 	return data, nil
+}
+
+// releaseBufferPool turns grpc-go's final buffer reference release into a
+// nonblocking ownership callback. Managed pre-encoded buffers are allocated by
+// the Range interceptor, so they are not retained for reuse here.
+type releaseBufferPool struct {
+	once    sync.Once
+	release func()
+}
+
+func (p *releaseBufferPool) Get(length int) *[]byte {
+	buf := make([]byte, length)
+	return &buf
+}
+
+func (p *releaseBufferPool) Put(buf *[]byte) {
+	*buf = nil
+	if p.release != nil {
+		p.once.Do(p.release)
+	}
 }
 
 func (c *passthroughCodecV2) Unmarshal(data mem.BufferSlice, v any) (err error) {
