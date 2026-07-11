@@ -35,6 +35,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&maxRequestBytes, "max-request-bytes", defaultMaxRequestBytes, "")
 	cmd.Flags().Int64Var(&maxDeleteRange, "max-delete-range", defaultMaxDeleteRange, "")
 	cmd.Flags().Int64Var(&maxRestoreBytes, "max-restore-bytes", defaultMaxRestoreBytes, "")
+	cmd.Flags().Int64Var(&maxRangeResponseBytes, "max-range-response-bytes", 0, "")
 	cmd.Flags().Int32Var(&writePoolMaxConns, "write-pool-max-conns", 30, "")
 	cmd.Flags().Int32Var(&writePoolMinConns, "write-pool-min-conns", 10, "")
 	cmd.Flags().Int32Var(&readPoolMaxConns, "read-pool-max-conns", 30, "")
@@ -226,6 +227,7 @@ func resetFlags() {
 	maxRequestBytes = 0
 	maxDeleteRange = 0
 	maxRestoreBytes = 0
+	maxRangeResponseBytes = 0
 	writePoolMaxConns = 0
 	writePoolMinConns = 0
 	readPoolMaxConns = 0
@@ -371,6 +373,12 @@ func TestResolveEnvVars(t *testing.T) {
 			envVars:   map[string]string{"DOVETAIL_MAX_REQUEST_BYTES": "4194304"},
 			checkFlag: "max-request-bytes",
 			want:      "4194304",
+		},
+		{
+			name:      "int64 env var for max-range-response-bytes",
+			envVars:   map[string]string{"DOVETAIL_MAX_RANGE_RESPONSE_BYTES": "67108864"},
+			checkFlag: "max-range-response-bytes",
+			want:      "67108864",
 		},
 		{
 			name:      "int32 env var for write-pool-max-conns",
