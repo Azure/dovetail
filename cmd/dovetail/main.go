@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -98,10 +99,12 @@ var (
 	// Logging configuration
 	jsonLogs bool
 	// Request limits
-	maxRequestBytes       int64
-	maxDeleteRange        int64
-	maxRestoreBytes       int64
-	maxRangeResponseBytes int64
+	maxRequestBytes                     int64
+	maxDeleteRange                      int64
+	maxRestoreBytes                     int64
+	maxRangeResponseBytes               int64
+	latestDirectRangeMaxInflight        int
+	latestDirectRangeEncodedBudgetBytes int64
 	// Connection pool tuning
 	writePoolMaxConns int32
 	writePoolMinConns int32
@@ -255,6 +258,8 @@ var envVarBindings = []envVarBinding{
 	{flag: "max-delete-range", envVar: "DOVETAIL_MAX_DELETE_RANGE"},
 	{flag: "max-restore-bytes", envVar: "DOVETAIL_MAX_RESTORE_BYTES"},
 	{flag: "max-range-response-bytes", envVar: "DOVETAIL_MAX_RANGE_RESPONSE_BYTES"},
+	{flag: "latest-direct-range-max-inflight", envVar: "DOVETAIL_LATEST_DIRECT_RANGE_MAX_INFLIGHT"},
+	{flag: "latest-direct-range-encoded-budget-bytes", envVar: "DOVETAIL_LATEST_DIRECT_RANGE_ENCODED_BUDGET_BYTES"},
 
 	// Connection pools
 	{flag: "write-pool-max-conns", envVar: "DOVETAIL_WRITE_POOL_MAX_CONNS"},
@@ -592,6 +597,8 @@ func main() {
 	rootCmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "Number of parallel write executors (default: 4)")
 	rootCmd.Flags().IntVar(&rangeMaxInflight, "range-max-inflight", -1, "Max concurrent prefix-range (LIST) responses materialized (-1 = conservative auto-size, 0 = unbounded)")
 	rootCmd.Flags().IntVar(&rangeCountMaxInflight, "range-count-max-inflight", -1, "Max concurrent count-only ranges (-1 = auto from read pool, 0 = unbounded)")
+	rootCmd.Flags().IntVar(&latestDirectRangeMaxInflight, "latest-direct-range-max-inflight", 0, "Max latest direct Range responses across materialization and encoding (0 = disabled)")
+	rootCmd.Flags().Int64Var(&latestDirectRangeEncodedBudgetBytes, "latest-direct-range-encoded-budget-bytes", 0, "Max encoded protobuf payload bytes retained by latest direct Range responses (0 = disabled)")
 	rootCmd.Flags().StringVar(&progressInterval, "progress-interval", "5s", "Interval for sending watch progress notifications (default: 5s)")
 	rootCmd.Flags().StringVar(&syncCommit, "sync-commit", "", "PostgreSQL synchronous_commit setting for writes (on/off/local)")
 	rootCmd.PersistentFlags().StringVar(&logLevel, "log-level", "INFO", "Log level: DEBUG, INFO, WARN, ERROR (default: INFO)")
@@ -1025,6 +1032,16 @@ func runServer(cmd *cobra.Command, args []string) error {
 			"range_max_inflight", rangeMaxInflight,
 			"range_count_max_inflight", rangeCountMaxInflight,
 		)
+		if err := validateLatestDirectRangeEncodingConfig(); err != nil {
+			return err
+		}
+		if latestDirectRangeMaxInflight > 0 {
+			logger.Info("Latest direct Range encoding limits enabled",
+				"lifecycle_max_inflight", latestDirectRangeMaxInflight,
+				"encoded_budget_bytes", latestDirectRangeEncodedBudgetBytes,
+				"max_response_bytes", maxRangeResponseBytes,
+			)
+		}
 
 		// Watch pool min connections default to half the watch pool max
 		// (the historical default). An explicit --watch-pool-min-conns
@@ -1124,17 +1141,19 @@ func runServer(cmd *cobra.Command, args []string) error {
 		WriteCommitSkewWindow:   writeCommitSkewWindow,
 		WriteCommitSkewMaxWait:  writeCommitSkewMaxWaitDuration,
 		// Watch system tuning (C3)
-		WatcherEventBufferSize:       watcherEventBufferSize,
-		WatchSendWorkers:             watchSendWorkers,
-		WatcherPollInterval:          watcherPollDuration,
-		RangeMaxInflight:             rangeMaxInflight,
-		RangeCountMaxInflight:        rangeCountMaxInflight,
-		WatcherHistoricalTimeout:     watcherHistTimeoutDuration,
-		WatcherReplayDeliveryTimeout: replayDeliveryTimeoutDuration,
-		MaxReplayConcurrency:         maxReplayConcurrency,
-		WatchPoolMaxConns:            watchPoolMaxConns,
-		WatchIndexScanLimit:          watchIndexScanLimit,
-		WatchFlushInterval:           watchFlushDuration,
+		WatcherEventBufferSize:              watcherEventBufferSize,
+		WatchSendWorkers:                    watchSendWorkers,
+		WatcherPollInterval:                 watcherPollDuration,
+		RangeMaxInflight:                    rangeMaxInflight,
+		RangeCountMaxInflight:               rangeCountMaxInflight,
+		LatestDirectRangeMaxInflight:        latestDirectRangeMaxInflight,
+		LatestDirectRangeEncodedBudgetBytes: latestDirectRangeEncodedBudgetBytes,
+		WatcherHistoricalTimeout:            watcherHistTimeoutDuration,
+		WatcherReplayDeliveryTimeout:        replayDeliveryTimeoutDuration,
+		MaxReplayConcurrency:                maxReplayConcurrency,
+		WatchPoolMaxConns:                   watchPoolMaxConns,
+		WatchIndexScanLimit:                 watchIndexScanLimit,
+		WatchFlushInterval:                  watchFlushDuration,
 		// Watch registry tuning (C4)
 		RegistryHeartbeatInterval: regHeartbeatDuration,
 		RegistryCleanupInterval:   regCleanupDuration,
@@ -1292,5 +1311,35 @@ func runServer(cmd *cobra.Command, args []string) error {
 		logger.Error("error during server shutdown", "error", err)
 	}
 	logger.Info("Server shutdown complete")
+	return nil
+}
+
+func validateLatestDirectRangeEncodingConfig() error {
+	lifecycleEnabled := latestDirectRangeMaxInflight > 0
+	budgetEnabled := latestDirectRangeEncodedBudgetBytes > 0
+	if latestDirectRangeMaxInflight < 0 || latestDirectRangeEncodedBudgetBytes < 0 {
+		return fmt.Errorf("latest direct Range lifecycle and encoded-byte limits cannot be negative")
+	}
+	if lifecycleEnabled != budgetEnabled {
+		return fmt.Errorf("--latest-direct-range-max-inflight and --latest-direct-range-encoded-budget-bytes must be enabled together")
+	}
+	if !lifecycleEnabled {
+		return nil
+	}
+	if maxRangeResponseBytes <= 0 {
+		return fmt.Errorf("--max-range-response-bytes must be positive when latest direct Range encoding limits are enabled")
+	}
+	if maxRangeResponseBytes > math.MaxInt32 {
+		return fmt.Errorf("--max-range-response-bytes must be at most %d when latest direct Range encoding limits are enabled", math.MaxInt32)
+	}
+	if rangeMaxInflight <= 0 {
+		return fmt.Errorf("--range-max-inflight must resolve to a positive value when latest direct Range encoding limits are enabled")
+	}
+	if latestDirectRangeMaxInflight < rangeMaxInflight {
+		return fmt.Errorf("--latest-direct-range-max-inflight (%d) must be at least --range-max-inflight (%d)", latestDirectRangeMaxInflight, rangeMaxInflight)
+	}
+	if latestDirectRangeEncodedBudgetBytes < maxRangeResponseBytes {
+		return fmt.Errorf("--latest-direct-range-encoded-budget-bytes (%d) must be at least --max-range-response-bytes (%d)", latestDirectRangeEncodedBudgetBytes, maxRangeResponseBytes)
+	}
 	return nil
 }

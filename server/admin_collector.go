@@ -403,17 +403,29 @@ func extractResourceType(key string) string {
 // ---------- Read pipeline stats ----------
 
 // ReadPipelineSnapshot is the JSON-serializable snapshot for the read pipeline.
-// Latest reads (single-key gets and prefix-range LISTs) are served directly from
-// kv_latest through the read pool, so there are no batcher/multiplexer counters to
-// report; the snapshot is retained (empty) for dashboard/route compatibility.
+// Latest reads are served directly from kv_latest through the read pool. This
+// snapshot reports the optional Range encoding admission state while retaining
+// the existing dashboard category.
 type ReadPipelineSnapshot struct {
-	Timestamp time.Time `json:"ts"`
+	Timestamp                  time.Time `json:"ts"`
+	RangeLifecycleActive       int64     `json:"range_lifecycle_active"`
+	RangeLifecycleWaiters      int64     `json:"range_lifecycle_waiters"`
+	RangeEncodedBytes          int64     `json:"range_encoded_bytes"`
+	RangeEncodedWaiters        int64     `json:"range_encoded_waiters"`
+	RangeEncodingCancellations uint64    `json:"range_encoding_cancellations"`
+	RangeEncodingFailures      uint64    `json:"range_encoding_failures"`
 }
 
 func (c *AdminCollector) collectReadPipelineStats() {
-	// Latest reads are served directly from the read pool with no batcher or
-	// multiplexer, so there are no read-pipeline counters to collect.
-	snap := ReadPipelineSnapshot{Timestamp: time.Now()}
+	snap := ReadPipelineSnapshot{
+		Timestamp:                  time.Now(),
+		RangeLifecycleActive:       c.server.rangeEncodingMetrics.lifecycleActive.Load(),
+		RangeLifecycleWaiters:      c.server.rangeEncodingMetrics.lifecycleWaiters.Load(),
+		RangeEncodedBytes:          c.server.rangeEncodingMetrics.encodedBytes.Load(),
+		RangeEncodedWaiters:        c.server.rangeEncodingMetrics.encodedWaiters.Load(),
+		RangeEncodingCancellations: c.server.rangeEncodingMetrics.cancellations.Load(),
+		RangeEncodingFailures:      c.server.rangeEncodingMetrics.encodingFailures.Load(),
+	}
 	data, err := json.Marshal(snap)
 	if err != nil {
 		return

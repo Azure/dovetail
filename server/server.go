@@ -28,6 +28,7 @@ import (
 
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 	"github.com/soheilhy/cmux"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/keepalive"
@@ -118,16 +119,18 @@ type Options struct {
 	WriteCommitSkewMaxWait  time.Duration // Max delay before publishing a far-ahead completion (default 2ms)
 
 	// Watch system tuning (C3)
-	WatcherEventBufferSize       int           // Capacity of each watcher's event channel (default 2048)
-	WatcherPollInterval          time.Duration // How often a watcher polls for new events (default 100ms)
-	RangeMaxInflight             int           // Max concurrent prefix-range (LIST) responses materialized; 0 = unbounded
-	RangeCountMaxInflight        int           // Max concurrent count-only ranges; 0 = unbounded
-	WatcherHistoricalTimeout     time.Duration // Timeout for historical event snapshot acquisition (default 5s)
-	WatchFlushInterval           time.Duration // How often watch responses flush accumulated events (default 250ms)
-	WatcherReplayDeliveryTimeout time.Duration // Per-event delivery timeout during historical replay (default 30s)
-	MaxReplayConcurrency         int           // Max concurrent replay goroutines holding read-pool connections (default 10)
-	WatchPoolMaxConns            int           // Max connections in dedicated watch pool (0 = auto-size from read pool)
-	WatchIndexScanLimit          int           // Max entries per watch index scan / historical replay page (default 5000)
+	WatcherEventBufferSize              int           // Capacity of each watcher's event channel (default 2048)
+	WatcherPollInterval                 time.Duration // How often a watcher polls for new events (default 100ms)
+	RangeMaxInflight                    int           // Max concurrent prefix-range (LIST) responses materialized; 0 = unbounded
+	RangeCountMaxInflight               int           // Max concurrent count-only ranges; 0 = unbounded
+	LatestDirectRangeMaxInflight        int           // Max latest direct Range responses across materialization and encoding; 0 = disabled
+	LatestDirectRangeEncodedBudgetBytes int64         // Max protobuf payload bytes retained by latest direct Range responses; 0 = disabled
+	WatcherHistoricalTimeout            time.Duration // Timeout for historical event snapshot acquisition (default 5s)
+	WatchFlushInterval                  time.Duration // How often watch responses flush accumulated events (default 250ms)
+	WatcherReplayDeliveryTimeout        time.Duration // Per-event delivery timeout during historical replay (default 30s)
+	MaxReplayConcurrency                int           // Max concurrent replay goroutines holding read-pool connections (default 10)
+	WatchPoolMaxConns                   int           // Max connections in dedicated watch pool (0 = auto-size from read pool)
+	WatchIndexScanLimit                 int           // Max entries per watch index scan / historical replay page (default 5000)
 
 	// WatchSendWorkers controls the shared watch send-worker pool: a fixed pool
 	// of goroutines drains watchers' event channels and delivers to gRPC, instead
@@ -241,6 +244,15 @@ type Server struct {
 	// rangeCountInflightSem separately bounds count-only ranges. They use little
 	// Go heap but can still saturate PostgreSQL CPU and I/O under a request storm.
 	rangeCountInflightSem chan struct{}
+	// rangeLifecycleSem bounds latest direct responses from before materialization
+	// until their encoded payload is handed to grpc-go.
+	rangeLifecycleSem chan struct{}
+	// rangeEncodedSem accounts exact protobuf payload bytes until grpc-go releases
+	// its final buffer reference or abandons the send.
+	rangeEncodedSem      *semaphore.Weighted
+	rangeEncodingMetrics rangeEncodingMetrics
+	// rangeSetIdentityCompressor is overridden only by focused interceptor tests.
+	rangeSetIdentityCompressor func(context.Context) error
 
 	maintenanceHandler etcdserverpb.MaintenanceServer
 	clusterHandler     etcdserverpb.ClusterServer
@@ -303,6 +315,9 @@ type Server struct {
 }
 
 func NewServer(opts *Options) (*Server, error) {
+	if err := validateRangeEncodingOptions(opts); err != nil {
+		return nil, err
+	}
 	info := clusterInfo{
 		clusterId: opts.Backend.GetClusterID(),
 		memberId:  rand.Uint64(),
@@ -358,6 +373,10 @@ func NewServer(opts *Options) (*Server, error) {
 	}
 	if opts.RangeCountMaxInflight > 0 {
 		s.rangeCountInflightSem = make(chan struct{}, opts.RangeCountMaxInflight)
+	}
+	if opts.LatestDirectRangeMaxInflight > 0 {
+		s.rangeLifecycleSem = make(chan struct{}, opts.LatestDirectRangeMaxInflight)
+		s.rangeEncodedSem = semaphore.NewWeighted(opts.LatestDirectRangeEncodedBudgetBytes)
 	}
 
 	// Initialize lease batcher to coalesce concurrent lease ops onto few connections
@@ -633,6 +652,7 @@ func (s *Server) Open(ctx context.Context) error {
 	grpc.EnableTracing = false
 	// Create gRPC server with error logging interceptors and keepalive options
 	grpcOpts := []grpc.ServerOption{
+		grpc.ForceServerCodecV2(&passthroughCodecV2{}),
 		grpc.StatsHandler(s.grpcConnStats),
 		grpc.InitialWindowSize(s.opts.GRPCInitialWindowSize),
 		grpc.InitialConnWindowSize(s.opts.GRPCInitialConnWindowSize),
@@ -651,7 +671,7 @@ func (s *Server) Open(ctx context.Context) error {
 
 	// Build interceptor chains. When client-cert-auth is enabled, prepend
 	// a defense-in-depth interceptor that rejects unauthenticated peers.
-	unaryInterceptors := []grpc.UnaryServerInterceptor{s.errorLoggingUnaryInterceptor}
+	unaryInterceptors := []grpc.UnaryServerInterceptor{s.errorLoggingUnaryInterceptor, s.rangeEncodingUnaryInterceptor}
 	streamInterceptors := []grpc.StreamServerInterceptor{s.errorLoggingStreamInterceptor}
 	if s.opts.ClientCertAuth {
 		unaryInterceptors = append([]grpc.UnaryServerInterceptor{peerCertUnaryInterceptor}, unaryInterceptors...)

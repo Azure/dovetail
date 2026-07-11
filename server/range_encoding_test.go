@@ -1,0 +1,406 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package server
+
+import (
+	"context"
+	"math"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/encoding"
+	"google.golang.org/grpc/encoding/gzip"
+	"google.golang.org/grpc/mem"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/Azure/dovetail/backend/postgres"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
+)
+
+func TestValidateRangeEncodingOptions(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		opts    Options
+		wantErr string
+	}{
+		{name: "disabled"},
+		{name: "enabled", opts: Options{MaxRangeResponseBytes: 2048, RangeMaxInflight: 2, LatestDirectRangeMaxInflight: 2, LatestDirectRangeEncodedBudgetBytes: 4096}},
+		{name: "negative lifecycle", opts: Options{LatestDirectRangeMaxInflight: -1}, wantErr: "cannot be negative"},
+		{name: "only lifecycle", opts: Options{LatestDirectRangeMaxInflight: 1}, wantErr: "enabled together"},
+		{name: "only budget", opts: Options{LatestDirectRangeEncodedBudgetBytes: 1}, wantErr: "enabled together"},
+		{name: "missing response limit", opts: Options{RangeMaxInflight: 1, LatestDirectRangeMaxInflight: 1, LatestDirectRangeEncodedBudgetBytes: 1}, wantErr: "MaxRangeResponseBytes"},
+		{name: "response limit above grpc maximum", opts: Options{MaxRangeResponseBytes: math.MaxInt32 + 1, RangeMaxInflight: 1, LatestDirectRangeMaxInflight: 1, LatestDirectRangeEncodedBudgetBytes: math.MaxInt32 + 1}, wantErr: "at most"},
+		{name: "missing materialization limit", opts: Options{MaxRangeResponseBytes: 1, LatestDirectRangeMaxInflight: 1, LatestDirectRangeEncodedBudgetBytes: 1}, wantErr: "RangeMaxInflight"},
+		{name: "lifecycle below materialization", opts: Options{MaxRangeResponseBytes: 1, RangeMaxInflight: 2, LatestDirectRangeMaxInflight: 1, LatestDirectRangeEncodedBudgetBytes: 1}, wantErr: "must be at least RangeMaxInflight"},
+		{name: "budget below response limit", opts: Options{MaxRangeResponseBytes: 2, RangeMaxInflight: 1, LatestDirectRangeMaxInflight: 1, LatestDirectRangeEncodedBudgetBytes: 1}, wantErr: "must be at least MaxRangeResponseBytes"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateRangeEncodingOptions(&tt.opts)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestManagedPreEncodedMessageOwnership(t *testing.T) {
+	t.Parallel()
+
+	var byteReleases, lifecycleReleases int
+	message := &managedPreEncodedMessage{
+		response: &etcdserverpb.RangeResponse{},
+		data:     make([]byte, 2048),
+		byteRelease: func() {
+			byteReleases++
+		},
+		lifecycleRelease: func() {
+			lifecycleReleases++
+		},
+	}
+
+	encoded, err := (&passthroughCodecV2{}).Marshal(message)
+	require.NoError(t, err)
+	require.Equal(t, 1, lifecycleReleases)
+	require.Zero(t, byteReleases)
+	require.NotNil(t, message.response)
+	require.Nil(t, message.data)
+	require.Nil(t, message.byteRelease)
+	require.Nil(t, message.lifecycleRelease)
+
+	encoded.Ref()
+	encoded.Free()
+	require.Zero(t, byteReleases)
+	encoded.Free()
+	require.Equal(t, 1, byteReleases)
+
+	_, err = (&passthroughCodecV2{}).Marshal(message)
+	require.ErrorContains(t, err, "already been marshaled")
+}
+
+func TestManagedPreEncodedMessageMatchesProtobuf(t *testing.T) {
+	t.Parallel()
+
+	resp := largeRangeResponse()
+	resp.ProtoReflect().SetUnknown([]byte{0x28, 0x01})
+	want, err := proto.Marshal(resp)
+	require.NoError(t, err)
+	encoded := make([]byte, resp.SizeVT())
+	n, err := resp.MarshalToVT(encoded)
+	require.NoError(t, err)
+	require.Equal(t, len(encoded), n)
+
+	message := &managedPreEncodedMessage{
+		response: resp,
+		data:     encoded,
+	}
+	buffers, err := (&passthroughCodecV2{}).Marshal(message)
+	require.NoError(t, err)
+	require.Equal(t, want, buffers.Materialize())
+	require.Same(t, resp, message.response)
+	buffers.Free()
+}
+
+func TestManagedPreEncodedMessageRejectsSmallBuffer(t *testing.T) {
+	t.Parallel()
+
+	var byteReleases, lifecycleReleases int
+	message := &managedPreEncodedMessage{
+		response: &etcdserverpb.RangeResponse{},
+		data:     make([]byte, 1),
+		byteRelease: func() {
+			byteReleases++
+		},
+		lifecycleRelease: func() {
+			lifecycleReleases++
+		},
+	}
+
+	_, err := (&passthroughCodecV2{}).Marshal(message)
+	require.ErrorContains(t, err, "below the gRPC buffer pooling threshold")
+	require.Equal(t, 1, byteReleases)
+	require.Equal(t, 1, lifecycleReleases)
+}
+
+func TestRangeEncodingInterceptorEncodesEligibleResponse(t *testing.T) {
+	t.Parallel()
+
+	resp := largeRangeResponse()
+	s := encodingTestServer(resp.SizeVT())
+	handler := func(context.Context, any) (any, error) { return resp, nil }
+
+	result, err := s.rangeEncodingUnaryInterceptor(context.Background(), eligibleRangeRequest(), rangeUnaryInfo(), handler)
+	require.NoError(t, err)
+	wrapper, ok := result.(*managedPreEncodedMessage)
+	require.True(t, ok)
+	require.Len(t, s.rangeLifecycleSem, 1)
+	require.False(t, s.rangeEncodedSem.TryAcquire(int64(resp.SizeVT())))
+
+	encoded, err := (&passthroughCodecV2{}).Marshal(wrapper)
+	require.NoError(t, err)
+	require.Empty(t, s.rangeLifecycleSem)
+	encoded.Free()
+	require.True(t, s.rangeEncodedSem.TryAcquire(int64(resp.SizeVT())))
+	s.rangeEncodedSem.Release(int64(resp.SizeVT()))
+	require.Zero(t, s.rangeEncodingMetrics.lifecycleActive.Load())
+	require.Zero(t, s.rangeEncodingMetrics.encodedBytes.Load())
+}
+
+func TestRangeEncodingInterceptorWaitIsCancelable(t *testing.T) {
+	t.Parallel()
+
+	resp := largeRangeResponse()
+	s := encodingTestServer(resp.SizeVT())
+	require.NoError(t, s.rangeEncodedSem.Acquire(context.Background(), int64(resp.SizeVT())))
+	defer s.rangeEncodedSem.Release(int64(resp.SizeVT()))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	result, err := s.rangeEncodingUnaryInterceptor(ctx, eligibleRangeRequest(), rangeUnaryInfo(), func(context.Context, any) (any, error) { return resp, nil })
+	require.Nil(t, result)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, s.rangeLifecycleSem)
+	require.Equal(t, uint64(1), s.rangeEncodingMetrics.cancellations.Load())
+	require.Zero(t, s.rangeEncodingMetrics.lifecycleActive.Load())
+	require.Zero(t, s.rangeEncodingMetrics.encodedWaiters.Load())
+}
+
+func TestRangeEncodingInterceptorSmallResponsePreservesTypedResult(t *testing.T) {
+	t.Parallel()
+
+	resp := &etcdserverpb.RangeResponse{}
+	s := encodingTestServer(2048)
+	result, err := s.rangeEncodingUnaryInterceptor(context.Background(), eligibleRangeRequest(), rangeUnaryInfo(), func(context.Context, any) (any, error) { return resp, nil })
+	require.NoError(t, err)
+	require.Same(t, resp, result)
+	require.Empty(t, s.rangeLifecycleSem)
+}
+
+func TestRangeEncodingInterceptorLifecycleWaitIsCancelable(t *testing.T) {
+	t.Parallel()
+
+	s := encodingTestServer(2048)
+	s.rangeLifecycleSem <- struct{}{}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	called := false
+
+	result, err := s.rangeEncodingUnaryInterceptor(ctx, eligibleRangeRequest(), rangeUnaryInfo(), func(context.Context, any) (any, error) {
+		called = true
+		return nil, nil
+	})
+	require.Nil(t, result)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.False(t, called)
+	require.Equal(t, uint64(1), s.rangeEncodingMetrics.cancellations.Load())
+	require.Zero(t, s.rangeEncodingMetrics.lifecycleWaiters.Load())
+	<-s.rangeLifecycleSem
+}
+
+func TestRangeEncodingInterceptorForcesIdentityResponse(t *testing.T) {
+	resp := largeRangeResponse()
+	s := encodingTestServer(resp.SizeVT())
+	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(s.rangeEncodingUnaryInterceptor))
+	etcdserverpb.RegisterKVServer(grpcServer, &rangeResponseServer{resp: resp})
+	lis := bufconn.Listen(4 * 1024 * 1024)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		require.NoError(t, grpcServer.Serve(lis))
+	}()
+	t.Cleanup(func() {
+		grpcServer.Stop()
+		<-serveDone
+	})
+
+	conn, err := grpc.NewClient(
+		"passthrough:///bufconn",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+
+	// Use the real compressor path here rather than the unit-test hook. grpc-go
+	// would normally mirror the request compressor onto the response.
+	s.rangeSetIdentityCompressor = nil
+	var header metadata.MD
+	got, err := etcdserverpb.NewKVClient(conn).Range(
+		context.Background(),
+		eligibleRangeRequest(),
+		grpc.UseCompressor(gzip.Name),
+		grpc.Header(&header),
+	)
+	require.NoError(t, err)
+	require.Equal(t, resp.Kvs[0].Value, got.Kvs[0].Value)
+	require.Empty(t, header.Get("grpc-encoding"))
+	require.Eventually(t, func() bool {
+		if !s.rangeEncodedSem.TryAcquire(int64(resp.SizeVT())) {
+			return false
+		}
+		s.rangeEncodedSem.Release(int64(resp.SizeVT()))
+		return true
+	}, time.Second, 10*time.Millisecond)
+}
+
+func TestRangeEncodingInterceptorIgnoresCustomContentSubtype(t *testing.T) {
+	resp := largeRangeResponse()
+	s := encodingTestServer(resp.SizeVT())
+	grpcServer := grpc.NewServer(
+		grpc.ForceServerCodecV2(&passthroughCodecV2{}),
+		grpc.ChainUnaryInterceptor(s.rangeEncodingUnaryInterceptor),
+	)
+	etcdserverpb.RegisterKVServer(grpcServer, &rangeResponseServer{resp: resp})
+	lis := bufconn.Listen(4 * 1024 * 1024)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		require.NoError(t, grpcServer.Serve(lis))
+	}()
+	t.Cleanup(func() {
+		grpcServer.Stop()
+		<-serveDone
+	})
+
+	conn, err := grpc.NewClient(
+		"passthrough:///bufconn",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+
+	s.rangeSetIdentityCompressor = nil
+	got, err := etcdserverpb.NewKVClient(conn).Range(
+		context.Background(),
+		eligibleRangeRequest(),
+		grpc.ForceCodecV2(&namedPassthroughCodec{name: "unknown"}),
+	)
+	require.NoError(t, err)
+	require.Equal(t, resp.Kvs[0].Value, got.Kvs[0].Value)
+}
+
+func TestRangeEncodingInterceptorReleasesBudgetOnCanceledTransport(t *testing.T) {
+	resp := &etcdserverpb.RangeResponse{
+		Kvs: []*mvccpb.KeyValue{{Key: []byte("key"), Value: make([]byte, 2<<20)}},
+	}
+	s := encodingTestServer(resp.SizeVT())
+	s.rangeSetIdentityCompressor = nil
+	grpcServer := grpc.NewServer(
+		grpc.ForceServerCodecV2(&passthroughCodecV2{}),
+		grpc.ChainUnaryInterceptor(s.rangeEncodingUnaryInterceptor),
+	)
+	entered := make(chan struct{})
+	etcdserverpb.RegisterKVServer(grpcServer, &signalingRangeResponseServer{resp: resp, entered: entered})
+	lis := bufconn.Listen(64 * 1024)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		require.NoError(t, grpcServer.Serve(lis))
+	}()
+	t.Cleanup(func() {
+		grpcServer.Stop()
+		<-serveDone
+	})
+
+	conn, err := grpc.NewClient(
+		"passthrough:///bufconn",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	callDone := make(chan error, 1)
+	go func() {
+		_, callErr := etcdserverpb.NewKVClient(conn).Range(ctx, eligibleRangeRequest())
+		callDone <- callErr
+	}()
+	<-entered
+	require.Eventually(t, func() bool {
+		return s.rangeEncodingMetrics.encodedBytes.Load() == int64(resp.SizeVT())
+	}, time.Second, time.Millisecond)
+	cancel()
+	require.Error(t, <-callDone)
+	require.Eventually(t, func() bool {
+		return s.rangeEncodingMetrics.encodedBytes.Load() == 0 && s.rangeEncodingMetrics.lifecycleActive.Load() == 0
+	}, time.Second, time.Millisecond)
+}
+
+type namedPassthroughCodec struct {
+	name string
+}
+
+func (c *namedPassthroughCodec) Marshal(v any) (mem.BufferSlice, error) {
+	return (&passthroughCodecV2{}).Marshal(v)
+}
+
+func (c *namedPassthroughCodec) Unmarshal(data mem.BufferSlice, v any) error {
+	return (&passthroughCodecV2{}).Unmarshal(data, v)
+}
+
+func (c *namedPassthroughCodec) Name() string {
+	return c.name
+}
+
+var _ encoding.CodecV2 = (*namedPassthroughCodec)(nil)
+
+func largeRangeResponse() *etcdserverpb.RangeResponse {
+	return &etcdserverpb.RangeResponse{
+		Kvs: []*mvccpb.KeyValue{{Key: []byte("key"), Value: make([]byte, 2048)}},
+	}
+}
+
+func encodingTestServer(budget int) *Server {
+	return &Server{
+		opts:                       &Options{MaxRangeResponseBytes: int64(budget)},
+		store:                      &Store{backend: &postgres.Backend{}},
+		rangeLifecycleSem:          make(chan struct{}, 1),
+		rangeEncodedSem:            semaphore.NewWeighted(int64(budget)),
+		rangeSetIdentityCompressor: func(context.Context) error { return nil },
+	}
+}
+
+func eligibleRangeRequest() *etcdserverpb.RangeRequest {
+	return &etcdserverpb.RangeRequest{Key: []byte("a"), RangeEnd: []byte("z")}
+}
+
+func rangeUnaryInfo() *grpc.UnaryServerInfo {
+	return &grpc.UnaryServerInfo{FullMethod: etcdserverpb.KV_Range_FullMethodName}
+}
+
+type rangeResponseServer struct {
+	etcdserverpb.UnimplementedKVServer
+	resp *etcdserverpb.RangeResponse
+}
+
+func (s *rangeResponseServer) Range(context.Context, *etcdserverpb.RangeRequest) (*etcdserverpb.RangeResponse, error) {
+	return s.resp, nil
+}
+
+type signalingRangeResponseServer struct {
+	etcdserverpb.UnimplementedKVServer
+	resp    *etcdserverpb.RangeResponse
+	entered chan struct{}
+}
+
+func (s *signalingRangeResponseServer) Range(context.Context, *etcdserverpb.RangeRequest) (*etcdserverpb.RangeResponse, error) {
+	close(s.entered)
+	return s.resp, nil
+}
