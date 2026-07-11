@@ -729,24 +729,28 @@ func (s *Snapshot) buildAtRevisionWithOptionsQuery(revision int64, opts *backend
 	// expiry (le.expires_at > NOW()) would incorrectly exclude keys that were alive at the
 	// historical revision but whose leases have since expired.
 
-	// Revision filters
+	outerWhere := "event_type = 0"
+
+	// Revision filters apply to the reconstructed state, not the event history.
+	// Applying them inside DISTINCT ON can expose an older version when the
+	// current version does not satisfy the filter.
 	if opts.MinModRevision > 0 {
-		innerWhere += fmt.Sprintf(" AND e.mod_revision >= $%d", argNum)
+		outerWhere += fmt.Sprintf(" AND mod_revision >= $%d", argNum)
 		args = append(args, opts.MinModRevision)
 		argNum++
 	}
 	if opts.MaxModRevision > 0 {
-		innerWhere += fmt.Sprintf(" AND e.mod_revision <= $%d", argNum)
+		outerWhere += fmt.Sprintf(" AND mod_revision <= $%d", argNum)
 		args = append(args, opts.MaxModRevision)
 		argNum++
 	}
 	if opts.MinCreateRevision > 0 {
-		innerWhere += fmt.Sprintf(" AND e.create_revision >= $%d", argNum)
+		outerWhere += fmt.Sprintf(" AND create_revision >= $%d", argNum)
 		args = append(args, opts.MinCreateRevision)
 		argNum++
 	}
 	if opts.MaxCreateRevision > 0 {
-		innerWhere += fmt.Sprintf(" AND e.create_revision <= $%d", argNum)
+		outerWhere += fmt.Sprintf(" AND create_revision <= $%d", argNum)
 		args = append(args, opts.MaxCreateRevision)
 		argNum++
 	}
@@ -772,9 +776,9 @@ func (s *Snapshot) buildAtRevisionWithOptionsQuery(revision int64, opts *backend
 			WHERE %s
 			ORDER BY e.key, e.revision DESC, e.event_id DESC
 		) subq
-		WHERE event_type = 0
+		WHERE %s
 		ORDER BY %s%s
-	`, innerWhere, outerOrderBy, limitClause)
+	`, innerWhere, outerWhere, outerOrderBy, limitClause)
 
 	return query, args
 }
@@ -800,24 +804,26 @@ func (s *Snapshot) buildAtRevisionCountQuery(revision int64, opts *backend.Range
 	// existed at the requested revision. Lease expiration generates DELETE events which are
 	// correctly handled by the outer event_type = 0 filter.
 
-	// Revision filters
+	outerWhere := "event_type = 0"
+
+	// Revision filters apply after reconstructing the latest state per key.
 	if opts.MinModRevision > 0 {
-		innerWhere += fmt.Sprintf(" AND e.mod_revision >= $%d", argNum)
+		outerWhere += fmt.Sprintf(" AND mod_revision >= $%d", argNum)
 		args = append(args, opts.MinModRevision)
 		argNum++
 	}
 	if opts.MaxModRevision > 0 {
-		innerWhere += fmt.Sprintf(" AND e.mod_revision <= $%d", argNum)
+		outerWhere += fmt.Sprintf(" AND mod_revision <= $%d", argNum)
 		args = append(args, opts.MaxModRevision)
 		argNum++
 	}
 	if opts.MinCreateRevision > 0 {
-		innerWhere += fmt.Sprintf(" AND e.create_revision >= $%d", argNum)
+		outerWhere += fmt.Sprintf(" AND create_revision >= $%d", argNum)
 		args = append(args, opts.MinCreateRevision)
 		argNum++
 	}
 	if opts.MaxCreateRevision > 0 {
-		innerWhere += fmt.Sprintf(" AND e.create_revision <= $%d", argNum)
+		outerWhere += fmt.Sprintf(" AND create_revision <= $%d", argNum)
 		args = append(args, opts.MaxCreateRevision)
 	}
 
@@ -827,13 +833,13 @@ func (s *Snapshot) buildAtRevisionCountQuery(revision int64, opts *backend.Range
 	// No LEFT JOIN kv_leases — lease expiry is handled via DELETE events, not real-time clock checks.
 	query := fmt.Sprintf(`
 		SELECT COUNT(*) FROM (
-			SELECT DISTINCT ON (e.key) e.key, e.event_type
+			SELECT DISTINCT ON (e.key) e.key, e.event_type, e.create_revision, e.mod_revision
 			FROM kv_events e
 			WHERE %s
 			ORDER BY e.key, e.revision DESC, e.event_id DESC
 		) subq
-		WHERE event_type = 0
-	`, innerWhere)
+		WHERE %s
+	`, innerWhere, outerWhere)
 
 	return query, args
 }

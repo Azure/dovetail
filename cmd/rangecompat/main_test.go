@@ -20,6 +20,10 @@ import (
 //
 //	ETCD_ENDPOINTS=127.0.0.1:2379 go test -v ./cmd/rangecompat
 func TestRangeSemantics(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires a live etcd-compatible endpoint")
+	}
+
 	endpoint := os.Getenv("ETCD_ENDPOINTS")
 	if endpoint == "" {
 		endpoint = "127.0.0.1:2379"

@@ -43,9 +43,9 @@ const initialLatestEntryCapacity = 100
 // Limit, and (only when there are more pages) issues a COUNT to satisfy the etcd
 // RangeResponse.Count contract. Rows are scanned with the arena-consolidating
 // scanner to keep GC pressure low on large pages.
-func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQueryOptions) ([]DirectLatestRow, int64, bool, error) {
+func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQueryOptions, safeRevision int64) ([]DirectLatestRow, int64, bool, error) {
 	if opts.CountOnly {
-		query, args := buildCountQuery(opts)
+		query, args := buildCountQuery(opts, safeRevision)
 		var count int64
 		if err := b.readPool.QueryRow(ctx, query, args...).Scan(&count); err != nil {
 			return nil, 0, false, fmt.Errorf("range count query failed: %w", err)
@@ -53,7 +53,7 @@ func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQuer
 		return []DirectLatestRow{}, count, false, nil
 	}
 
-	query, args := buildDirectLatestQuery(opts)
+	query, args := buildDirectLatestQuery(opts, safeRevision)
 
 	// Pre-size the scan arenas from a running (approximate, lock-free) estimate of
 	// recent page sizes to avoid growth reallocations on large pages.
@@ -79,13 +79,13 @@ func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQuer
 		directRows = directRows[:opts.Limit]
 	}
 
-	// Count contract: for a fully-returned range (no pagination) the exact total
-	// is just the number of rows returned. For a paginated response we deliberately
-	// do NOT run a separate COUNT(*) — that count is O(range) and would run on every
-	// page, and a paginated total is only a best-effort hint (etcd/k8s expose it as
-	// RemainingItemCount). Clients paginate via More + the last key, not Count. The
-	// dedicated CountOnly path (handled above) still returns an exact count.
 	count := int64(len(directRows))
+	if hasMore {
+		countQuery, countArgs := buildCountQuery(opts, safeRevision)
+		if err := b.readPool.QueryRow(ctx, countQuery, countArgs...).Scan(&count); err != nil {
+			return nil, 0, false, fmt.Errorf("range count query failed: %w", err)
+		}
+	}
 
 	if directRows == nil {
 		directRows = []DirectLatestRow{}
@@ -98,7 +98,7 @@ func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQuer
 // eliminating the second hop to kv_events. It supports all sort targets and
 // orders, plus mod/create-revision filters, using kv_latest's denormalized
 // columns. Only historical (Revision != 0) reads still need kv_events.
-func buildDirectLatestQuery(opts *backend.RangeQueryOptions) (string, []interface{}) {
+func buildDirectLatestQuery(opts *backend.RangeQueryOptions, safeRevision int64) (string, []interface{}) {
 	orderBy := buildOrderByClause(opts.SortTarget, opts.SortOrder)
 
 	whereClause := "l.key >= $1 AND l.event_type = 0"
@@ -108,6 +108,15 @@ func buildDirectLatestQuery(opts *backend.RangeQueryOptions) (string, []interfac
 	if len(opts.EndKey) > 0 {
 		whereClause += fmt.Sprintf(" AND l.key < $%d", argNum)
 		args = append(args, opts.EndKey)
+		argNum++
+	}
+
+	cteClause := ""
+	fromClause := "kv_latest l"
+	if safeRevision > 0 {
+		cteClause = buildSafeLatestCTE(argNum, len(opts.EndKey) > 0)
+		fromClause = "reconstructed l"
+		args = append(args, safeRevision)
 		argNum++
 	}
 
@@ -148,18 +157,18 @@ func buildDirectLatestQuery(opts *backend.RangeQueryOptions) (string, []interfac
 		valueCol = "NULL::bytea"
 	}
 
-	query := fmt.Sprintf(`
+	query := fmt.Sprintf(`%s
 		SELECT l.key, %s, l.event_id, l.revision, l.mod_revision, l.create_revision,
 		       COALESCE(l.lease_id, 0), COALESCE(l.version, 1), l.event_type
-		FROM kv_latest l
+		FROM %s
 		WHERE %s
 		ORDER BY %s%s
-	`, valueCol, whereClause, orderBy, limitClause)
+	`, cteClause, valueCol, fromClause, whereClause, orderBy, limitClause)
 	return query, args
 }
 
 // buildCountQuery builds a COUNT(*) query for CountOnly mode and pagination totals.
-func buildCountQuery(opts *backend.RangeQueryOptions) (string, []interface{}) {
+func buildCountQuery(opts *backend.RangeQueryOptions, safeRevision int64) (string, []interface{}) {
 	whereClause := "l.key >= $1 AND l.event_type = 0"
 	args := []interface{}{opts.StartKey}
 	argNum := 2
@@ -167,6 +176,15 @@ func buildCountQuery(opts *backend.RangeQueryOptions) (string, []interface{}) {
 	if len(opts.EndKey) > 0 {
 		whereClause += fmt.Sprintf(" AND l.key < $%d", argNum)
 		args = append(args, opts.EndKey)
+		argNum++
+	}
+
+	cteClause := ""
+	fromClause := "kv_latest l"
+	if safeRevision > 0 {
+		cteClause = buildSafeLatestCTE(argNum, len(opts.EndKey) > 0)
+		fromClause = "reconstructed l"
+		args = append(args, safeRevision)
 		argNum++
 	}
 
@@ -191,13 +209,48 @@ func buildCountQuery(opts *backend.RangeQueryOptions) (string, []interface{}) {
 		args = append(args, opts.MaxCreateRevision)
 	}
 
-	query := fmt.Sprintf(`
+	query := fmt.Sprintf(`%s
 		SELECT COUNT(*)
-		FROM kv_latest l
+		FROM %s
 		WHERE %s
-	`, whereClause)
+	`, cteClause, fromClause, whereClause)
 
 	return query, args
+}
+
+// buildSafeLatestCTE reconstructs only kv_latest rows that are ahead of the
+// captured SafeRevision. Rows at or below the watermark stay on the fast path;
+// ahead rows use the latest kv_events version at or before the watermark. The
+// caller applies filters, sorting, limit, and count to this reconstructed set.
+func buildSafeLatestCTE(safeRevisionArg int, hasEndKey bool) string {
+	keyBounds := "l.key >= $1"
+	currentKeyBounds := "current.key >= $1"
+	if hasEndKey {
+		keyBounds += " AND l.key < $2"
+		currentKeyBounds += " AND current.key < $2"
+	}
+
+	return fmt.Sprintf(`
+		WITH reconstructed AS (
+			SELECT l.key, l.value, l.event_id, l.revision, l.mod_revision,
+			       l.create_revision, l.lease_id, l.version, l.event_type
+			FROM kv_latest l
+			WHERE %[2]s AND l.revision <= $%[1]d
+			UNION ALL
+			SELECT prior.key, prior.value, prior.event_id, prior.revision,
+			       prior.mod_revision, prior.create_revision, prior.lease_id,
+			       prior.version, prior.event_type
+			FROM kv_latest current
+			JOIN LATERAL (
+				SELECT e.key, e.value, e.event_id, e.revision, e.mod_revision,
+				       e.create_revision, e.lease_id, e.version, e.event_type
+				FROM kv_events e
+				WHERE e.key = current.key AND e.revision <= $%[1]d
+				ORDER BY e.revision DESC, e.event_id DESC
+				LIMIT 1
+			) prior ON true
+			WHERE %[3]s AND current.revision > $%[1]d
+		)`, safeRevisionArg, keyBounds, currentKeyBounds)
 }
 
 // buildOrderByClause builds the ORDER BY clause based on SortTarget and SortOrder.
