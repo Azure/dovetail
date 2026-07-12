@@ -192,6 +192,11 @@ func validateDirectLatestRawRow(raw [][]byte, keysOnly bool) error {
 // orders, plus mod/create-revision filters, using kv_latest's denormalized
 // columns. Only historical (Revision != 0) reads still need kv_events.
 func buildDirectLatestQuery(opts *backend.RangeQueryOptions, safeRevision int64) (string, []interface{}) {
+	orderedBranches := safeRevision > 0 && opts.SortTarget == backend.SortByKey && opts.SortOrder == backend.SortAscend
+	return buildDirectLatestQueryWithBranchOrder(opts, safeRevision, orderedBranches)
+}
+
+func buildDirectLatestQueryWithBranchOrder(opts *backend.RangeQueryOptions, safeRevision int64, orderedBranches bool) (string, []interface{}) {
 	orderBy := buildOrderByClause(opts.SortTarget, opts.SortOrder)
 
 	whereClause := "l.key >= $1 AND l.event_type = 0"
@@ -207,7 +212,7 @@ func buildDirectLatestQuery(opts *backend.RangeQueryOptions, safeRevision int64)
 	cteClause := ""
 	fromClause := "kv_latest l"
 	if safeRevision > 0 {
-		cteClause = buildSafeLatestCTE(argNum, len(opts.EndKey) > 0)
+		cteClause = buildSafeLatestCTE(argNum, len(opts.EndKey) > 0, orderedBranches)
 		fromClause = "reconstructed l"
 		args = append(args, safeRevision)
 		argNum++
@@ -275,7 +280,7 @@ func buildCountQuery(opts *backend.RangeQueryOptions, safeRevision int64) (strin
 	cteClause := ""
 	fromClause := "kv_latest l"
 	if safeRevision > 0 {
-		cteClause = buildSafeLatestCTE(argNum, len(opts.EndKey) > 0)
+		cteClause = buildSafeLatestCTE(argNum, len(opts.EndKey) > 0, false)
 		fromClause = "reconstructed l"
 		args = append(args, safeRevision)
 		argNum++
@@ -315,12 +320,38 @@ func buildCountQuery(opts *backend.RangeQueryOptions, safeRevision int64) (strin
 // captured SafeRevision. Rows at or below the watermark stay on the fast path;
 // ahead rows use the latest kv_events version at or before the watermark. The
 // caller applies filters, sorting, limit, and count to this reconstructed set.
-func buildSafeLatestCTE(safeRevisionArg int, hasEndKey bool) string {
+func buildSafeLatestCTE(safeRevisionArg int, hasEndKey, orderedBranches bool) string {
 	keyBounds := "l.key >= $1"
 	currentKeyBounds := "current.key >= $1"
 	if hasEndKey {
 		keyBounds += " AND l.key < $2"
 		currentKeyBounds += " AND current.key < $2"
+	}
+
+	if orderedBranches {
+		return fmt.Sprintf(`
+		WITH reconstructed AS (
+			(SELECT l.key, l.value, l.event_id, l.revision, l.mod_revision,
+			        l.create_revision, l.lease_id, l.version, l.event_type
+			 FROM kv_latest l
+			 WHERE %[2]s AND l.revision <= $%[1]d
+			 ORDER BY l.key ASC)
+			UNION ALL
+			(SELECT prior.key, prior.value, prior.event_id, prior.revision,
+			        prior.mod_revision, prior.create_revision, prior.lease_id,
+			        prior.version, prior.event_type
+			 FROM kv_latest current
+			 JOIN LATERAL (
+				SELECT e.key, e.value, e.event_id, e.revision, e.mod_revision,
+				       e.create_revision, e.lease_id, e.version, e.event_type
+				FROM kv_events e
+				WHERE e.key = current.key AND e.revision <= $%[1]d
+				ORDER BY e.revision DESC, e.event_id DESC
+				LIMIT 1
+			 ) prior ON true
+			 WHERE %[3]s AND current.revision > $%[1]d
+			 ORDER BY prior.key ASC)
+		)`, safeRevisionArg, keyBounds, currentKeyBounds)
 	}
 
 	return fmt.Sprintf(`
