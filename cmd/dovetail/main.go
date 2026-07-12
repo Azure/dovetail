@@ -1338,8 +1338,13 @@ func validateLatestDirectRangeEncodingConfig() error {
 	if latestDirectRangeMaxInflight < rangeMaxInflight {
 		return fmt.Errorf("--latest-direct-range-max-inflight (%d) must be at least --range-max-inflight (%d)", latestDirectRangeMaxInflight, rangeMaxInflight)
 	}
-	if latestDirectRangeEncodedBudgetBytes < maxRangeResponseBytes {
-		return fmt.Errorf("--latest-direct-range-encoded-budget-bytes (%d) must be at least --max-range-response-bytes (%d)", latestDirectRangeEncodedBudgetBytes, maxRangeResponseBytes)
+	roundedReservation := int64(4 << 10)
+	if maxRangeResponseBytes > roundedReservation {
+		const chunk = int64(1 << 20)
+		roundedReservation += ((maxRangeResponseBytes - roundedReservation + chunk - 1) / chunk) * chunk
+	}
+	if latestDirectRangeEncodedBudgetBytes < roundedReservation {
+		return fmt.Errorf("--latest-direct-range-encoded-budget-bytes (%d) must be at least rounded response reservation (%d)", latestDirectRangeEncodedBudgetBytes, roundedReservation)
 	}
 	return nil
 }

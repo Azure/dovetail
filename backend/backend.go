@@ -712,3 +712,9 @@ type RangeQueryOptions struct {
 	CountOnly         bool
 	KeysOnly          bool
 }
+
+// DirectRangeEncoder consumes one latest-range row synchronously. Implementations
+// must copy key and value before returning; the source storage may reuse them.
+type DirectRangeEncoder interface {
+	AppendDirectRangeKeyValue(key, value []byte, createRevision, modRevision, version, lease int64) error
+}

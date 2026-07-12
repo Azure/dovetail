@@ -1115,3 +1115,11 @@ func (s *Store) RangeLatestDirect(ctx context.Context, opts *backend.RangeQueryO
 	}
 	return pgBackend.RangeLatestDirect(ctx, opts, safeRevision)
 }
+
+func (s *Store) RangeLatestDirectEncoded(ctx context.Context, opts *backend.RangeQueryOptions, safeRevision int64, dst backend.DirectRangeEncoder) (int64, bool, error) {
+	pgBackend, ok := s.backend.(*postgres.Backend)
+	if !ok {
+		return 0, false, errors.New("backend does not support encoded direct range queries")
+	}
+	return pgBackend.RangeLatestDirectEncoded(ctx, opts, safeRevision, dst)
+}

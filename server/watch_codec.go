@@ -6,6 +6,7 @@ package server
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/mem"
@@ -25,12 +26,14 @@ type preEncodedMessage struct {
 	data []byte
 }
 
-// managedPreEncodedMessage retains the typed response for grpc-go stats and
-// binary logging while handing its immutable wire bytes to the codec once.
+// managedPreEncodedMessage exposes response metadata to grpc-go stats while
+// handing immutable Range wire chunks to the codec once. Direct encoding is
+// disabled when binary logging is configured because the metadata response does
+// not materialize KVs.
 type managedPreEncodedMessage struct {
 	mu               sync.Mutex
 	response         *etcdserverpb.RangeResponse
-	data             []byte
+	chunks           [][]byte
 	byteRelease      func()
 	lifecycleRelease func()
 }
@@ -59,33 +62,49 @@ func init() {
 func (c *passthroughCodecV2) Marshal(v any) (data mem.BufferSlice, err error) {
 	if pe, ok := v.(*managedPreEncodedMessage); ok {
 		pe.mu.Lock()
-		encoded := pe.data
+		chunks := pe.chunks
 		byteRelease := pe.byteRelease
 		lifecycleRelease := pe.lifecycleRelease
-		pe.data = nil
+		pe.chunks = nil
 		pe.byteRelease = nil
 		pe.lifecycleRelease = nil
 		pe.mu.Unlock()
 
-		if encoded == nil {
+		if chunks == nil {
 			return nil, fmt.Errorf("managed pre-encoded message has already been marshaled")
 		}
-		if mem.IsBelowBufferPoolingThreshold(cap(encoded)) {
+		if len(chunks) == 0 {
 			if byteRelease != nil {
 				byteRelease()
 			}
 			if lifecycleRelease != nil {
 				lifecycleRelease()
 			}
-			return nil, fmt.Errorf("managed pre-encoded message is below the gRPC buffer pooling threshold")
+			return nil, fmt.Errorf("managed pre-encoded message has no chunks")
 		}
 
-		pool := &releaseBufferPool{release: byteRelease}
-		buf := mem.NewBuffer(&encoded, pool)
+		owner := &aggregateRelease{release: byteRelease}
+		owner.remaining.Store(int64(len(chunks)))
+		for i := range chunks {
+			if mem.IsBelowBufferPoolingThreshold(cap(chunks[i])) {
+				for _, buffer := range data {
+					buffer.Free()
+				}
+				for range chunks[i:] {
+					owner.done()
+				}
+				if lifecycleRelease != nil {
+					lifecycleRelease()
+				}
+				return nil, fmt.Errorf("managed pre-encoded chunk is below the gRPC buffer pooling threshold")
+			}
+			chunk := chunks[i]
+			data = append(data, mem.NewBuffer(&chunk, &releaseBufferPool{release: owner.done}))
+		}
 		if lifecycleRelease != nil {
 			lifecycleRelease()
 		}
-		return append(data, buf), nil
+		return data, nil
 	}
 
 	if pe, ok := v.(*preEncodedMessage); ok {
@@ -129,6 +148,18 @@ func (c *passthroughCodecV2) Marshal(v any) (data mem.BufferSlice, err error) {
 type releaseBufferPool struct {
 	once    sync.Once
 	release func()
+}
+
+type aggregateRelease struct {
+	remaining atomic.Int64
+	once      sync.Once
+	release   func()
+}
+
+func (r *aggregateRelease) done() {
+	if r.remaining.Add(-1) == 0 && r.release != nil {
+		r.once.Do(r.release)
+	}
 }
 
 func (p *releaseBufferPool) Get(length int) *[]byte {

@@ -73,6 +73,10 @@ services:
       - --backend=postgres
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
       - --grpc-address=dovetail-server:50051
+      - --max-range-response-bytes=268435456
+      - --range-max-inflight=8
+      - --latest-direct-range-max-inflight=16
+      - --latest-direct-range-encoded-budget-bytes=536870912
       - --client-cert-auth
       - --trusted-ca-file=/etc/dovetail/certs/ca.crt
       - --trusted-ca-key=/etc/dovetail/certs/ca.key

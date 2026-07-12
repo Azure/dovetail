@@ -222,6 +222,17 @@ func (s *Server) executeRangeDirect(ctx context.Context, request *etcdserverpb.R
 	if !s.isFollower() {
 		safeRevision = responseRevision
 	}
+	if carrier := directRangeCarrierFromContext(ctx); carrier != nil && !request.CountOnly {
+		carrier.start(resp.Header)
+		count, hasMore, err := store.RangeLatestDirectEncoded(ctx, opts, safeRevision, carrier)
+		if err != nil {
+			return nil, err
+		}
+		resp.Count = count
+		resp.More = hasMore
+		return resp, nil
+	}
+
 	directRows, count, hasMore, err := store.RangeLatestDirect(ctx, opts, safeRevision)
 	if err != nil {
 		return nil, err
