@@ -330,6 +330,53 @@ func TestBuildDirectLatestQuery_SafeRevisionReconstructsBeforeFiltering(t *testi
 	require.Equal(t, []interface{}{opts.StartKey, opts.EndKey, int64(90), int64(100), int64(11)}, args)
 }
 
+func TestBuildDirectLatestQuery_OrdersSafeRevisionBranchesOnlyForKeyAscending(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		sortTarget   backend.SortTarget
+		sortOrder    backend.SortOrder
+		safeRevision int64
+		wantOrdered  bool
+	}{
+		{name: "default key ascending", safeRevision: 90, wantOrdered: true},
+		{name: "explicit key ascending", sortTarget: backend.SortByKey, sortOrder: backend.SortAscend, safeRevision: 90, wantOrdered: true},
+		{name: "key descending", sortTarget: backend.SortByKey, sortOrder: backend.SortDescend, safeRevision: 90},
+		{name: "create ascending", sortTarget: backend.SortByCreate, sortOrder: backend.SortAscend, safeRevision: 90},
+		{name: "create descending", sortTarget: backend.SortByCreate, sortOrder: backend.SortDescend, safeRevision: 90},
+		{name: "mod ascending", sortTarget: backend.SortByMod, sortOrder: backend.SortAscend, safeRevision: 90},
+		{name: "mod descending", sortTarget: backend.SortByMod, sortOrder: backend.SortDescend, safeRevision: 90},
+		{name: "version ascending", sortTarget: backend.SortByVersion, sortOrder: backend.SortAscend, safeRevision: 90},
+		{name: "version descending", sortTarget: backend.SortByVersion, sortOrder: backend.SortDescend, safeRevision: 90},
+		{name: "value ascending", sortTarget: backend.SortByValue, sortOrder: backend.SortAscend, safeRevision: 90},
+		{name: "value descending", sortTarget: backend.SortByValue, sortOrder: backend.SortDescend, safeRevision: 90},
+		{name: "latest without safe revision", safeRevision: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			query, _ := buildDirectLatestQuery(&backend.RangeQueryOptions{
+				StartKey:   []byte("/registry/"),
+				EndKey:     []byte("/registry0"),
+				SortTarget: tt.sortTarget,
+				SortOrder:  tt.sortOrder,
+			}, tt.safeRevision)
+
+			if tt.wantOrdered {
+				require.Contains(t, query, "(SELECT l.key")
+				require.Contains(t, query, "ORDER BY l.key ASC)")
+				require.Contains(t, query, "ORDER BY prior.key ASC)")
+				return
+			}
+			require.NotContains(t, query, "(SELECT l.key")
+			require.NotContains(t, query, "ORDER BY prior.key ASC)")
+		})
+	}
+}
+
 func TestBuildCountQuery_SafeRevisionReconstructsBeforeFiltering(t *testing.T) {
 	t.Parallel()
 
@@ -342,6 +389,8 @@ func TestBuildCountQuery_SafeRevisionReconstructsBeforeFiltering(t *testing.T) {
 	require.Contains(t, q, "WITH reconstructed AS")
 	require.Contains(t, q, "FROM reconstructed l")
 	require.Contains(t, q, "l.create_revision >= $3")
+	require.NotContains(t, q, "(SELECT l.key")
+	require.NotContains(t, q, "ORDER BY prior.key ASC)")
 	require.Equal(t, []interface{}{opts.StartKey, int64(90), int64(20)}, args)
 }
 
@@ -386,6 +435,56 @@ func TestRangeLatestDirect_SafeRevisionReconstruction(t *testing.T) {
 	`)
 	require.NoError(t, err)
 
+	queryRows := func(opts *backend.RangeQueryOptions, orderedBranches bool) []DirectLatestRow {
+		t.Helper()
+		query, args := buildDirectLatestQueryWithBranchOrder(opts, 15, orderedBranches)
+		rows, err := conn.Query(ctx, query, args...)
+		require.NoError(t, err)
+		got, err := scanDirectLatestRows(rows)
+		require.NoError(t, err)
+		return got
+	}
+
+	for _, tt := range []struct {
+		name string
+		opts backend.RangeQueryOptions
+	}{
+		{
+			name: "unlimited bounded range",
+			opts: backend.RangeQueryOptions{StartKey: []byte("/"), EndKey: []byte("0")},
+		},
+		{
+			name: "unbounded end",
+			opts: backend.RangeQueryOptions{StartKey: []byte("/")},
+		},
+		{
+			name: "limit one",
+			opts: backend.RangeQueryOptions{StartKey: []byte("/"), EndKey: []byte("0"), Limit: 1},
+		},
+		{
+			name: "limit exact result count",
+			opts: backend.RangeQueryOptions{StartKey: []byte("/"), EndKey: []byte("0"), Limit: 4},
+		},
+		{
+			name: "limit beyond result count",
+			opts: backend.RangeQueryOptions{StartKey: []byte("/"), EndKey: []byte("0"), Limit: 5},
+		},
+		{
+			name: "mod revision filter",
+			opts: backend.RangeQueryOptions{StartKey: []byte("/"), EndKey: []byte("0"), MinModRevision: 12, MaxModRevision: 14},
+		},
+		{
+			name: "create revision filter",
+			opts: backend.RangeQueryOptions{StartKey: []byte("/"), EndKey: []byte("0"), MinCreateRevision: 11, MaxCreateRevision: 13},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.opts.SortTarget = backend.SortByKey
+			tt.opts.SortOrder = backend.SortAscend
+			require.Equal(t, queryRows(&tt.opts, false), queryRows(&tt.opts, true))
+		})
+	}
+
 	opts := &backend.RangeQueryOptions{
 		StartKey:       []byte("/"),
 		EndKey:         []byte("0"),
@@ -393,11 +492,7 @@ func TestRangeLatestDirect_SafeRevisionReconstruction(t *testing.T) {
 		SortTarget:     backend.SortByKey,
 		SortOrder:      backend.SortAscend,
 	}
-	query, args := buildDirectLatestQuery(opts, 15)
-	rows, err := conn.Query(ctx, query, args...)
-	require.NoError(t, err)
-	got, err := scanDirectLatestRows(rows)
-	require.NoError(t, err)
+	got := queryRows(opts, true)
 
 	require.Len(t, got, 3)
 	require.Equal(t, []byte("/deleted"), got[0].Key)

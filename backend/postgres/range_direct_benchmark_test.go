@@ -14,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Azure/dovetail/backend"
 )
 
 type benchmarkDirectRows struct {
@@ -224,6 +226,116 @@ func BenchmarkScanDirectLatestRows(b *testing.B) {
 				if len(result) != tc.rows {
 					b.Fatalf("got %d rows, want %d", len(result), tc.rows)
 				}
+			}
+		})
+	}
+}
+
+func BenchmarkSafeLatestBranchOrdering(b *testing.B) {
+	if testing.Short() {
+		b.Skip("requires PostgreSQL")
+	}
+
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		dsn = "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=dovetail sslmode=disable"
+	}
+	pool, err := pgxpool.New(context.Background(), dsn)
+	if err != nil {
+		b.Skipf("unable to connect to PostgreSQL: %v", err)
+	}
+	defer pool.Close()
+
+	ctx := context.Background()
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer conn.Release()
+
+	_, err = conn.Exec(ctx, `
+		SET work_mem = '4MB';
+		CREATE TEMP TABLE kv_latest (
+			key BYTEA PRIMARY KEY, value BYTEA, event_id BIGINT, revision BIGINT,
+			mod_revision BIGINT, create_revision BIGINT, lease_id BIGINT,
+			version BIGINT, event_type SMALLINT
+		);
+		CREATE TEMP TABLE kv_events (
+			event_id BIGINT, revision BIGINT, key BYTEA, value BYTEA,
+			event_type SMALLINT, lease_id BIGINT, create_revision BIGINT,
+			mod_revision BIGINT, version BIGINT
+		);
+		INSERT INTO kv_latest
+		SELECT convert_to('/registry/configmaps/ns/cm-' || lpad(i::text, 7, '0'), 'UTF8'),
+		       decode(repeat('78', 1024), 'hex'), i + 200000,
+		       CASE WHEN i <= 150 THEN 201 WHEN i <= 15000 THEN 101 ELSE 100 END,
+		       CASE WHEN i <= 150 THEN 201 WHEN i <= 15000 THEN 101 ELSE 100 END,
+		       90, 0, 2, 0
+		FROM generate_series(1, 150000) i;
+		INSERT INTO kv_events
+		SELECT event_id - 200000, 90, key, value, 0, 0, 90, 90, 1
+		FROM kv_latest WHERE revision > 100;
+		CREATE INDEX ON kv_events (key, revision);
+		ANALYZE kv_latest;
+		ANALYZE kv_events;
+	`)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name           string
+		safeRevision   int64
+		limit          int64
+		minModRevision int64
+	}{
+		{name: "ahead=0pct/limit=0", safeRevision: 300},
+		{name: "ahead=0pct/limit=100", safeRevision: 300, limit: 100},
+		{name: "ahead=0pct/limit=1000", safeRevision: 300, limit: 1000},
+		{name: "ahead=0pct/limit=10000", safeRevision: 300, limit: 10000},
+		{name: "ahead=0.1pct/limit=0", safeRevision: 200},
+		{name: "ahead=0.1pct/limit=100", safeRevision: 200, limit: 100},
+		{name: "ahead=0.1pct/limit=1000", safeRevision: 200, limit: 1000},
+		{name: "ahead=0.1pct/limit=10000", safeRevision: 200, limit: 10000},
+		{name: "ahead=10pct/limit=0", safeRevision: 100},
+		{name: "ahead=10pct/limit=100", safeRevision: 100, limit: 100},
+		{name: "ahead=10pct/limit=1000", safeRevision: 100, limit: 1000},
+		{name: "ahead=10pct/limit=10000", safeRevision: 100, limit: 10000},
+		{name: "ahead=0.1pct/selective-mod", safeRevision: 200, minModRevision: 100},
+		{name: "ahead=10pct/selective-mod", safeRevision: 100, minModRevision: 100},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			opts := &backend.RangeQueryOptions{
+				StartKey:       []byte("/registry/configmaps/ns/"),
+				EndKey:         []byte("/registry/configmaps/ns0"),
+				Limit:          tc.limit,
+				MinModRevision: tc.minModRevision,
+				SortTarget:     backend.SortByKey,
+				SortOrder:      backend.SortAscend,
+			}
+			for _, ordered := range []bool{false, true} {
+				name := "baseline"
+				if ordered {
+					name = "ordered"
+				}
+				b.Run(name, func(b *testing.B) {
+					query, args := buildDirectLatestQueryWithBranchOrder(opts, tc.safeRevision, ordered)
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						rows, err := conn.Query(ctx, query, args...)
+						if err != nil {
+							b.Fatal(err)
+						}
+						result, _, _, err := scanDirectLatestRowsHinted(rows, directLatestRowCapacityHint(opts.Limit), 0, opts.Limit <= 0)
+						if err != nil {
+							b.Fatal(err)
+						}
+						if len(result) == 0 {
+							b.Fatal("query returned no rows")
+						}
+					}
+				})
 			}
 		})
 	}
