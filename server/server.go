@@ -125,6 +125,7 @@ type Options struct {
 	RangeCountMaxInflight               int           // Max concurrent count-only ranges; 0 = unbounded
 	LatestDirectRangeMaxInflight        int           // Max latest direct Range responses across materialization and encoding; 0 = disabled
 	LatestDirectRangeEncodedBudgetBytes int64         // Max protobuf payload bytes retained by latest direct Range responses; 0 = disabled
+	BinaryLoggingEnabled                bool          // Disable direct Range encoding when programmatic gRPC binary logging is active
 	WatcherHistoricalTimeout            time.Duration // Timeout for historical event snapshot acquisition (default 5s)
 	WatchFlushInterval                  time.Duration // How often watch responses flush accumulated events (default 250ms)
 	WatcherReplayDeliveryTimeout        time.Duration // Per-event delivery timeout during historical replay (default 30s)
@@ -249,8 +250,9 @@ type Server struct {
 	rangeLifecycleSem chan struct{}
 	// rangeEncodedSem accounts exact protobuf payload bytes until grpc-go releases
 	// its final buffer reference or abandons the send.
-	rangeEncodedSem      *semaphore.Weighted
-	rangeEncodingMetrics rangeEncodingMetrics
+	rangeEncodedSem           *semaphore.Weighted
+	rangeEncodingMetrics      rangeEncodingMetrics
+	rangeBinaryLoggingEnabled bool
 	// rangeSetIdentityCompressor is overridden only by focused interceptor tests.
 	rangeSetIdentityCompressor func(context.Context) error
 
@@ -346,10 +348,11 @@ func NewServer(opts *Options) (*Server, error) {
 	instanceID := fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), time.Now().UnixNano())
 
 	s := &Server{
-		opts:        opts,
-		clusterInfo: info,
-		store:       store,
-		instanceID:  instanceID,
+		opts:                      opts,
+		clusterInfo:               info,
+		store:                     store,
+		instanceID:                instanceID,
+		rangeBinaryLoggingEnabled: binaryLoggingConfigured(opts),
 
 		maintenanceHandler: &maintenanceHandler{
 			clusterInfo:    info,
@@ -674,7 +677,7 @@ func (s *Server) Open(ctx context.Context) error {
 	unaryInterceptors := []grpc.UnaryServerInterceptor{s.errorLoggingUnaryInterceptor, s.rangeEncodingUnaryInterceptor}
 	streamInterceptors := []grpc.StreamServerInterceptor{s.errorLoggingStreamInterceptor}
 	if s.opts.ClientCertAuth {
-		unaryInterceptors = append([]grpc.UnaryServerInterceptor{peerCertUnaryInterceptor}, unaryInterceptors...)
+		unaryInterceptors = []grpc.UnaryServerInterceptor{peerCertUnaryInterceptor, s.errorLoggingUnaryInterceptor, s.rangeEncodingUnaryInterceptor}
 		streamInterceptors = append([]grpc.StreamServerInterceptor{peerCertStreamInterceptor}, streamInterceptors...)
 	}
 

@@ -213,6 +213,23 @@ func TestServer_Range(t *testing.T) {
 		require.Equal(t, "bar1", string(resp.Kvs[1].Value))
 	})
 
+	t.Run("GetLargePrefix", func(t *testing.T) {
+		prefix := t.Name() + "/"
+		value := strings.Repeat("x", 2048)
+		for i := 0; i < 3; i++ {
+			_, err := cli.Put(ctx, fmt.Sprintf("%s%d", prefix, i), value)
+			require.NoError(t, err)
+		}
+
+		resp, err := cli.Get(ctx, prefix, clientv3.WithPrefix())
+		require.NoError(t, err)
+		require.Len(t, resp.Kvs, 3)
+		for i, kv := range resp.Kvs {
+			require.Equal(t, fmt.Sprintf("%s%d", prefix, i), string(kv.Key))
+			require.Equal(t, value, string(kv.Value))
+		}
+	})
+
 	t.Run("GetRange", func(t *testing.T) {
 		_, err := cli.Put(ctx, t.Name(), "bar")
 		require.NoError(t, err)
@@ -2699,12 +2716,16 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 	require.NoError(t, err)
 
 	s, err := server.NewServer(&server.Options{
-		Port:                 "3379",
-		Backend:              backend,
-		MaxWatchBatchSize:    1,
-		WatchSendWorkers:     envInt("DOVETAIL_WATCH_SEND_WORKERS", 0),
-		SkipInitialDiscovery: true,    // Skip initial WatchRegistry discovery for faster startup
-		MaxRequestBytes:      1572864, // 1.5 MiB, matches etcd default
+		Port:                                "3379",
+		Backend:                             backend,
+		MaxWatchBatchSize:                   1,
+		WatchSendWorkers:                    envInt("DOVETAIL_WATCH_SEND_WORKERS", 0),
+		SkipInitialDiscovery:                true,    // Skip initial WatchRegistry discovery for faster startup
+		MaxRequestBytes:                     1572864, // 1.5 MiB, matches etcd default
+		MaxRangeResponseBytes:               4 << 20,
+		RangeMaxInflight:                    2,
+		LatestDirectRangeMaxInflight:        2,
+		LatestDirectRangeEncodedBudgetBytes: 8 << 20,
 		LeaderElection: &server.LeaderElectionConfig{
 			HeartbeatInterval: 1 * time.Second,
 			LeaseTimeout:      5 * time.Second,
@@ -2818,12 +2839,16 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 		require.NoError(t, err)
 
 		opts := &server.Options{
-			Port:                 strconv.Itoa(etcdPort),
-			Backend:              be,
-			MaxWatchBatchSize:    1,
-			WatchSendWorkers:     envInt("DOVETAIL_WATCH_SEND_WORKERS", 0),
-			SkipInitialDiscovery: true,
-			MaxRequestBytes:      1572864,
+			Port:                                strconv.Itoa(etcdPort),
+			Backend:                             be,
+			MaxWatchBatchSize:                   1,
+			WatchSendWorkers:                    envInt("DOVETAIL_WATCH_SEND_WORKERS", 0),
+			SkipInitialDiscovery:                true,
+			MaxRequestBytes:                     1572864,
+			MaxRangeResponseBytes:               4 << 20,
+			RangeMaxInflight:                    2,
+			LatestDirectRangeMaxInflight:        2,
+			LatestDirectRangeEncodedBudgetBytes: 8 << 20,
 			LeaderElection: &server.LeaderElectionConfig{
 				HeartbeatInterval: 1 * time.Second,
 				LeaseTimeout:      5 * time.Second,

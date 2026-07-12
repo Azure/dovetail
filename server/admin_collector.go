@@ -411,9 +411,15 @@ type ReadPipelineSnapshot struct {
 	RangeLifecycleActive       int64     `json:"range_lifecycle_active"`
 	RangeLifecycleWaiters      int64     `json:"range_lifecycle_waiters"`
 	RangeEncodedBytes          int64     `json:"range_encoded_bytes"`
+	RangeReservedBytes         int64     `json:"range_reserved_bytes"`
 	RangeEncodedWaiters        int64     `json:"range_encoded_waiters"`
 	RangeEncodingCancellations uint64    `json:"range_encoding_cancellations"`
 	RangeEncodingFailures      uint64    `json:"range_encoding_failures"`
+	RangeEncodingAttempts      uint64    `json:"range_encoding_attempts"`
+	RangeEncodingSuccesses     uint64    `json:"range_encoding_successes"`
+	RangeEncodingFallbacks     uint64    `json:"range_encoding_fallbacks"`
+	RangeEncodingLogicalBytes  uint64    `json:"range_encoding_logical_bytes"`
+	RangeEncodingFinalReleases uint64    `json:"range_encoding_final_releases"`
 }
 
 func (c *AdminCollector) collectReadPipelineStats() {
@@ -421,10 +427,16 @@ func (c *AdminCollector) collectReadPipelineStats() {
 		Timestamp:                  time.Now(),
 		RangeLifecycleActive:       c.server.rangeEncodingMetrics.lifecycleActive.Load(),
 		RangeLifecycleWaiters:      c.server.rangeEncodingMetrics.lifecycleWaiters.Load(),
-		RangeEncodedBytes:          c.server.rangeEncodingMetrics.encodedBytes.Load(),
+		RangeEncodedBytes:          c.server.rangeEncodingMetrics.publishedBytes.Load(),
+		RangeReservedBytes:         c.server.rangeEncodingMetrics.reservedBytes.Load(),
 		RangeEncodedWaiters:        c.server.rangeEncodingMetrics.encodedWaiters.Load(),
 		RangeEncodingCancellations: c.server.rangeEncodingMetrics.cancellations.Load(),
 		RangeEncodingFailures:      c.server.rangeEncodingMetrics.encodingFailures.Load(),
+		RangeEncodingAttempts:      c.server.rangeEncodingMetrics.attempts.Load(),
+		RangeEncodingSuccesses:     c.server.rangeEncodingMetrics.successes.Load(),
+		RangeEncodingFallbacks:     c.server.rangeEncodingMetrics.fallbacks.Load(),
+		RangeEncodingLogicalBytes:  c.server.rangeEncodingMetrics.logicalBytes.Load(),
+		RangeEncodingFinalReleases: c.server.rangeEncodingMetrics.finalReleases.Load(),
 	}
 	data, err := json.Marshal(snap)
 	if err != nil {

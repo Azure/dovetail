@@ -4,6 +4,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"net"
@@ -43,7 +44,7 @@ func TestValidateRangeEncodingOptions(t *testing.T) {
 		{name: "response limit above grpc maximum", opts: Options{MaxRangeResponseBytes: math.MaxInt32 + 1, RangeMaxInflight: 1, LatestDirectRangeMaxInflight: 1, LatestDirectRangeEncodedBudgetBytes: math.MaxInt32 + 1}, wantErr: "at most"},
 		{name: "missing materialization limit", opts: Options{MaxRangeResponseBytes: 1, LatestDirectRangeMaxInflight: 1, LatestDirectRangeEncodedBudgetBytes: 1}, wantErr: "RangeMaxInflight"},
 		{name: "lifecycle below materialization", opts: Options{MaxRangeResponseBytes: 1, RangeMaxInflight: 2, LatestDirectRangeMaxInflight: 1, LatestDirectRangeEncodedBudgetBytes: 1}, wantErr: "must be at least RangeMaxInflight"},
-		{name: "budget below response limit", opts: Options{MaxRangeResponseBytes: 2, RangeMaxInflight: 1, LatestDirectRangeMaxInflight: 1, LatestDirectRangeEncodedBudgetBytes: 1}, wantErr: "must be at least MaxRangeResponseBytes"},
+		{name: "budget below response limit", opts: Options{MaxRangeResponseBytes: 2, RangeMaxInflight: 1, LatestDirectRangeMaxInflight: 1, LatestDirectRangeEncodedBudgetBytes: 1}, wantErr: "rounded reservation"},
 	}
 
 	for _, tt := range tests {
@@ -59,13 +60,87 @@ func TestValidateRangeEncodingOptions(t *testing.T) {
 	}
 }
 
+func TestDirectRangeEncodedReservation(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		maximum int64
+		want    int64
+	}{
+		{maximum: 1, want: 4 << 10},
+		{maximum: 4 << 10, want: 4 << 10},
+		{maximum: (4 << 10) + 1, want: (4 << 10) + (1 << 20)},
+		{maximum: (4 << 10) + (1 << 20), want: (4 << 10) + (1 << 20)},
+		{maximum: (4 << 10) + (1 << 20) + 1, want: (4 << 10) + (2 << 20)},
+	} {
+		got, err := directRangeEncodedReservation(tt.maximum)
+		require.NoError(t, err)
+		require.Equal(t, tt.want, got)
+	}
+}
+
+func TestDirectRangeCarrierMatchesTypedEncoding(t *testing.T) {
+	t.Parallel()
+	resp := &etcdserverpb.RangeResponse{
+		Header: &etcdserverpb.ResponseHeader{ClusterId: 1, MemberId: 2, Revision: 3, RaftTerm: 4},
+		Kvs: []*mvccpb.KeyValue{
+			{Key: []byte("a"), Value: make([]byte, 2048), CreateRevision: -1, ModRevision: 8, Version: 9, Lease: -2},
+			{Key: []byte("b"), Value: []byte{}},
+		},
+		More:  true,
+		Count: 7,
+	}
+	want, err := resp.MarshalVT()
+	require.NoError(t, err)
+	carrier := &directRangeCarrier{maximum: len(want)}
+	carrier.start(resp.Header)
+	for _, kv := range resp.Kvs {
+		require.NoError(t, carrier.AppendDirectRangeKeyValue(kv.Key, kv.Value, kv.CreateRevision, kv.ModRevision, kv.Version, kv.Lease))
+	}
+	metadata := &etcdserverpb.RangeResponse{Header: resp.Header, More: resp.More, Count: resp.Count}
+	chunks, logical, chunked, err := carrier.complete(metadata)
+	require.NoError(t, err)
+	require.True(t, chunked)
+	require.Equal(t, len(want), logical)
+	var got []byte
+	for _, chunk := range chunks {
+		got = append(got, chunk...)
+	}
+	require.Equal(t, want, got)
+}
+
+func TestDirectRangeCarrierCopiesThresholdRowDirectlyIntoChunks(t *testing.T) {
+	t.Parallel()
+
+	value := bytes.Repeat([]byte{0x5a}, 2<<20)
+	carrier := &directRangeCarrier{maximum: 3 << 20}
+	carrier.start(&etcdserverpb.ResponseHeader{})
+	require.NoError(t, carrier.AppendDirectRangeKeyValue([]byte("key"), value, 1, 2, 3, 4))
+	require.Empty(t, carrier.staged)
+	require.NotEmpty(t, carrier.writer.chunks)
+
+	clear(value)
+	resp := &etcdserverpb.RangeResponse{More: true, Count: 1}
+	chunks, _, chunked, err := carrier.complete(resp)
+	require.NoError(t, err)
+	require.True(t, chunked)
+
+	encoded := make([]byte, 0, resp.SizeVT()+(2<<20))
+	for _, chunk := range chunks {
+		encoded = append(encoded, chunk...)
+	}
+	var got etcdserverpb.RangeResponse
+	require.NoError(t, got.UnmarshalVT(encoded))
+	require.Len(t, got.Kvs, 1)
+	require.Equal(t, bytes.Repeat([]byte{0x5a}, 2<<20), got.Kvs[0].Value)
+}
+
 func TestManagedPreEncodedMessageOwnership(t *testing.T) {
 	t.Parallel()
 
 	var byteReleases, lifecycleReleases int
 	message := &managedPreEncodedMessage{
 		response: &etcdserverpb.RangeResponse{},
-		data:     make([]byte, 2048),
+		chunks:   [][]byte{make([]byte, 2048)},
 		byteRelease: func() {
 			byteReleases++
 		},
@@ -79,7 +154,7 @@ func TestManagedPreEncodedMessageOwnership(t *testing.T) {
 	require.Equal(t, 1, lifecycleReleases)
 	require.Zero(t, byteReleases)
 	require.NotNil(t, message.response)
-	require.Nil(t, message.data)
+	require.Nil(t, message.chunks)
 	require.Nil(t, message.byteRelease)
 	require.Nil(t, message.lifecycleRelease)
 
@@ -107,7 +182,7 @@ func TestManagedPreEncodedMessageMatchesProtobuf(t *testing.T) {
 
 	message := &managedPreEncodedMessage{
 		response: resp,
-		data:     encoded,
+		chunks:   [][]byte{encoded},
 	}
 	buffers, err := (&passthroughCodecV2{}).Marshal(message)
 	require.NoError(t, err)
@@ -122,7 +197,31 @@ func TestManagedPreEncodedMessageRejectsSmallBuffer(t *testing.T) {
 	var byteReleases, lifecycleReleases int
 	message := &managedPreEncodedMessage{
 		response: &etcdserverpb.RangeResponse{},
-		data:     make([]byte, 1),
+		chunks:   [][]byte{make([]byte, 1)},
+		byteRelease: func() {
+			byteReleases++
+		},
+		lifecycleRelease: func() {
+			lifecycleReleases++
+		},
+	}
+
+	_, err := (&passthroughCodecV2{}).Marshal(message)
+	require.ErrorContains(t, err, "below the gRPC buffer pooling threshold")
+	require.Equal(t, 1, byteReleases)
+	require.Equal(t, 1, lifecycleReleases)
+}
+
+func TestManagedPreEncodedMessageReleasesPartialConstruction(t *testing.T) {
+	t.Parallel()
+
+	var byteReleases, lifecycleReleases int
+	message := &managedPreEncodedMessage{
+		response: &etcdserverpb.RangeResponse{},
+		chunks: [][]byte{
+			make([]byte, 2048),
+			make([]byte, 1),
+		},
 		byteRelease: func() {
 			byteReleases++
 		},
@@ -142,23 +241,25 @@ func TestRangeEncodingInterceptorEncodesEligibleResponse(t *testing.T) {
 
 	resp := largeRangeResponse()
 	s := encodingTestServer(resp.SizeVT())
-	handler := func(context.Context, any) (any, error) { return resp, nil }
+	handler := carrierResponseHandler(resp)
 
 	result, err := s.rangeEncodingUnaryInterceptor(context.Background(), eligibleRangeRequest(), rangeUnaryInfo(), handler)
 	require.NoError(t, err)
 	wrapper, ok := result.(*managedPreEncodedMessage)
 	require.True(t, ok)
 	require.Len(t, s.rangeLifecycleSem, 1)
-	require.False(t, s.rangeEncodedSem.TryAcquire(int64(resp.SizeVT())))
+	reservation, err := directRangeEncodedReservation(s.opts.MaxRangeResponseBytes)
+	require.NoError(t, err)
+	require.False(t, s.rangeEncodedSem.TryAcquire(reservation))
 
 	encoded, err := (&passthroughCodecV2{}).Marshal(wrapper)
 	require.NoError(t, err)
 	require.Empty(t, s.rangeLifecycleSem)
 	encoded.Free()
-	require.True(t, s.rangeEncodedSem.TryAcquire(int64(resp.SizeVT())))
-	s.rangeEncodedSem.Release(int64(resp.SizeVT()))
+	require.True(t, s.rangeEncodedSem.TryAcquire(reservation))
+	s.rangeEncodedSem.Release(reservation)
 	require.Zero(t, s.rangeEncodingMetrics.lifecycleActive.Load())
-	require.Zero(t, s.rangeEncodingMetrics.encodedBytes.Load())
+	require.Zero(t, s.rangeEncodingMetrics.publishedBytes.Load())
 }
 
 func TestRangeEncodingInterceptorWaitIsCancelable(t *testing.T) {
@@ -166,12 +267,14 @@ func TestRangeEncodingInterceptorWaitIsCancelable(t *testing.T) {
 
 	resp := largeRangeResponse()
 	s := encodingTestServer(resp.SizeVT())
-	require.NoError(t, s.rangeEncodedSem.Acquire(context.Background(), int64(resp.SizeVT())))
-	defer s.rangeEncodedSem.Release(int64(resp.SizeVT()))
+	reservation, err := directRangeEncodedReservation(s.opts.MaxRangeResponseBytes)
+	require.NoError(t, err)
+	require.NoError(t, s.rangeEncodedSem.Acquire(context.Background(), reservation))
+	defer s.rangeEncodedSem.Release(reservation)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 
-	result, err := s.rangeEncodingUnaryInterceptor(ctx, eligibleRangeRequest(), rangeUnaryInfo(), func(context.Context, any) (any, error) { return resp, nil })
+	result, err := s.rangeEncodingUnaryInterceptor(ctx, eligibleRangeRequest(), rangeUnaryInfo(), carrierResponseHandler(resp))
 	require.Nil(t, result)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Empty(t, s.rangeLifecycleSem)
@@ -185,9 +288,11 @@ func TestRangeEncodingInterceptorSmallResponsePreservesTypedResult(t *testing.T)
 
 	resp := &etcdserverpb.RangeResponse{}
 	s := encodingTestServer(2048)
-	result, err := s.rangeEncodingUnaryInterceptor(context.Background(), eligibleRangeRequest(), rangeUnaryInfo(), func(context.Context, any) (any, error) { return resp, nil })
+	result, err := s.rangeEncodingUnaryInterceptor(context.Background(), eligibleRangeRequest(), rangeUnaryInfo(), carrierResponseHandler(resp))
 	require.NoError(t, err)
-	require.Same(t, resp, result)
+	_, ok := result.(*etcdserverpb.RangeResponse)
+	require.True(t, ok)
+	require.LessOrEqual(t, result.(*etcdserverpb.RangeResponse).SizeVT(), 1024)
 	require.Empty(t, s.rangeLifecycleSem)
 }
 
@@ -333,13 +438,10 @@ func TestRangeEncodingInterceptorReleasesBudgetOnCanceledTransport(t *testing.T)
 		callDone <- callErr
 	}()
 	<-entered
-	require.Eventually(t, func() bool {
-		return s.rangeEncodingMetrics.encodedBytes.Load() == int64(resp.SizeVT())
-	}, time.Second, time.Millisecond)
 	cancel()
 	require.Error(t, <-callDone)
 	require.Eventually(t, func() bool {
-		return s.rangeEncodingMetrics.encodedBytes.Load() == 0 && s.rangeEncodingMetrics.lifecycleActive.Load() == 0
+		return s.rangeEncodingMetrics.publishedBytes.Load() == 0 && s.rangeEncodingMetrics.lifecycleActive.Load() == 0
 	}, time.Second, time.Millisecond)
 }
 
@@ -363,17 +465,35 @@ var _ encoding.CodecV2 = (*namedPassthroughCodec)(nil)
 
 func largeRangeResponse() *etcdserverpb.RangeResponse {
 	return &etcdserverpb.RangeResponse{
-		Kvs: []*mvccpb.KeyValue{{Key: []byte("key"), Value: make([]byte, 2048)}},
+		Header: &etcdserverpb.ResponseHeader{},
+		Kvs:    []*mvccpb.KeyValue{{Key: []byte("key"), Value: make([]byte, 2048)}},
 	}
 }
 
 func encodingTestServer(budget int) *Server {
+	reservation, err := directRangeEncodedReservation(int64(budget))
+	if err != nil {
+		panic(err)
+	}
 	return &Server{
 		opts:                       &Options{MaxRangeResponseBytes: int64(budget)},
 		store:                      &Store{backend: &postgres.Backend{}},
 		rangeLifecycleSem:          make(chan struct{}, 1),
-		rangeEncodedSem:            semaphore.NewWeighted(int64(budget)),
+		rangeEncodedSem:            semaphore.NewWeighted(reservation),
 		rangeSetIdentityCompressor: func(context.Context) error { return nil },
+	}
+}
+
+func carrierResponseHandler(resp *etcdserverpb.RangeResponse) grpc.UnaryHandler {
+	return func(ctx context.Context, _ any) (any, error) {
+		carrier := directRangeCarrierFromContext(ctx)
+		carrier.start(resp.Header)
+		for _, kv := range resp.Kvs {
+			if err := carrier.AppendDirectRangeKeyValue(kv.Key, kv.Value, kv.CreateRevision, kv.ModRevision, kv.Version, kv.Lease); err != nil {
+				return nil, err
+			}
+		}
+		return &etcdserverpb.RangeResponse{Header: resp.Header, More: resp.More, Count: resp.Count}, nil
 	}
 }
 
@@ -390,8 +510,12 @@ type rangeResponseServer struct {
 	resp *etcdserverpb.RangeResponse
 }
 
-func (s *rangeResponseServer) Range(context.Context, *etcdserverpb.RangeRequest) (*etcdserverpb.RangeResponse, error) {
-	return s.resp, nil
+func (s *rangeResponseServer) Range(ctx context.Context, _ *etcdserverpb.RangeRequest) (*etcdserverpb.RangeResponse, error) {
+	result, err := carrierResponseHandler(s.resp)(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	return result.(*etcdserverpb.RangeResponse), nil
 }
 
 type signalingRangeResponseServer struct {
@@ -400,7 +524,11 @@ type signalingRangeResponseServer struct {
 	entered chan struct{}
 }
 
-func (s *signalingRangeResponseServer) Range(context.Context, *etcdserverpb.RangeRequest) (*etcdserverpb.RangeResponse, error) {
+func (s *signalingRangeResponseServer) Range(ctx context.Context, _ *etcdserverpb.RangeRequest) (*etcdserverpb.RangeResponse, error) {
 	close(s.entered)
-	return s.resp, nil
+	result, err := carrierResponseHandler(s.resp)(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	return result.(*etcdserverpb.RangeResponse), nil
 }

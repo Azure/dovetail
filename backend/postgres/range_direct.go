@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // DirectLatestRow contains all fields needed to serve a latest Range response
@@ -99,6 +100,90 @@ func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQuer
 		directRows = []DirectLatestRow{}
 	}
 	return directRows, count, hasMore, nil
+}
+
+// RangeLatestDirectEncoded writes each selected row to dst while pgx's raw
+// buffers are valid, avoiding a second in-memory copy of large Range values.
+func (b *Backend) RangeLatestDirectEncoded(ctx context.Context, opts *backend.RangeQueryOptions, safeRevision int64, dst backend.DirectRangeEncoder) (int64, bool, error) {
+	query, args := buildDirectLatestQuery(opts, safeRevision)
+	rows, err := b.readPool.Query(ctx, query, args...)
+	if err != nil {
+		return 0, false, fmt.Errorf("range query failed: %w", err)
+	}
+	defer rows.Close()
+	if err := validateDirectLatestFields(rows.FieldDescriptions()); err != nil {
+		return 0, false, fmt.Errorf("range result schema invalid: %w", err)
+	}
+
+	var encoded int64
+	hasMore := false
+	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+		if opts.Limit > 0 && encoded == opts.Limit {
+			hasMore = true
+			break
+		}
+		raw := rows.RawValues()
+		if err := validateDirectLatestRawRow(raw, opts.KeysOnly); err != nil {
+			return 0, false, err
+		}
+		if err := dst.AppendDirectRangeKeyValue(raw[0], raw[1], int64(binary.BigEndian.Uint64(raw[5])), int64(binary.BigEndian.Uint64(raw[4])), int64(binary.BigEndian.Uint64(raw[7])), int64(binary.BigEndian.Uint64(raw[6]))); err != nil {
+			return 0, false, err
+		}
+		encoded++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, false, fmt.Errorf("range scan failed: %w", err)
+	}
+	rows.Close()
+
+	count := encoded
+	if hasMore {
+		countQuery, countArgs := buildCountQuery(opts, safeRevision)
+		if err := b.readPool.QueryRow(ctx, countQuery, countArgs...).Scan(&count); err != nil {
+			return 0, false, fmt.Errorf("range count query failed: %w", err)
+		}
+	}
+	return count, hasMore, nil
+}
+
+func validateDirectLatestFields(fields []pgconn.FieldDescription) error {
+	wantOIDs := [...]uint32{pgtype.ByteaOID, pgtype.ByteaOID, pgtype.Int8OID, pgtype.Int8OID, pgtype.Int8OID, pgtype.Int8OID, pgtype.Int8OID, pgtype.Int8OID, pgtype.Int2OID}
+	if len(fields) != len(wantOIDs) {
+		return fmt.Errorf("got %d columns, want %d", len(fields), len(wantOIDs))
+	}
+	for i := range fields {
+		if fields[i].Format != pgx.BinaryFormatCode {
+			return fmt.Errorf("column %d uses format %d, want binary", i, fields[i].Format)
+		}
+		if fields[i].DataTypeOID != wantOIDs[i] {
+			return fmt.Errorf("column %d has OID %d, want %d", i, fields[i].DataTypeOID, wantOIDs[i])
+		}
+	}
+	return nil
+}
+
+func validateDirectLatestRawRow(raw [][]byte, keysOnly bool) error {
+	if len(raw) != 9 {
+		return fmt.Errorf("unexpected column count %d in direct-latest row", len(raw))
+	}
+	if raw[0] == nil {
+		return fmt.Errorf("direct-latest key is NULL")
+	}
+	if raw[1] == nil && !keysOnly {
+		return fmt.Errorf("direct-latest value is NULL")
+	}
+	for i := 2; i <= 7; i++ {
+		if len(raw[i]) != 8 {
+			return fmt.Errorf("direct-latest column %d has width %d, want 8", i, len(raw[i]))
+		}
+	}
+	if len(raw[8]) != 2 {
+		return fmt.Errorf("direct-latest column 8 has width %d, want 2", len(raw[8]))
+	}
+	return nil
 }
 
 // buildDirectLatestQuery builds a query that returns full serving data (including
