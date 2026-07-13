@@ -240,6 +240,11 @@ type Store struct {
 	// PostgreSQL maintenance worker (leader-only, optional)
 	pgMaintenance       *PGMaintenanceWorker
 	pgMaintenanceConfig PGMaintenanceConfig
+
+	canonicalPrefixShadowEnabled        bool
+	canonicalPrefixShadowPageSize       int
+	canonicalPrefixShadowVerifyInterval time.Duration
+	canonicalPrefixShadow               *canonicalPrefixShadow
 }
 
 // NewStore creates a new Store with a provided index implementation.
@@ -427,6 +432,15 @@ func (s *Store) Open(ctx context.Context) error {
 		// by the OnBecomeLeader callback in startCompactionWorker.
 
 		logger.InfoContext(ctx, "Store opened", "section", "revision_sequencer", "duration", time.Since(revisionSequencerStart))
+
+		if s.canonicalPrefixShadowEnabled {
+			shadow, err := newCanonicalPrefixShadow(s, pgBackend, [][]byte{[]byte("/registry/")}, s.canonicalPrefixShadowPageSize, s.canonicalPrefixShadowVerifyInterval)
+			if err != nil {
+				return fmt.Errorf("failed to configure canonical prefix shadow: %w", err)
+			}
+			s.canonicalPrefixShadow = shadow
+			shadow.Start(ctx)
+		}
 	}
 
 	// Note: WatchRegistry.Start() is called later in server.go after callbacks are set
@@ -463,6 +477,9 @@ func (s *Store) Close() error {
 	// Mark store as closed first to prevent races with goroutines
 	// that may be accessing store resources during shutdown
 	s.closed.Store(true)
+	if s.canonicalPrefixShadow != nil {
+		s.canonicalPrefixShadow.Stop()
+	}
 
 	// Stop compaction worker if running
 	s.stopCompactionWorker()
@@ -724,6 +741,9 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 
 	// Update cached value after successful commit
 	atomic.StoreInt64(&s.compactedRevision, revision)
+	if s.canonicalPrefixShadow != nil {
+		s.canonicalPrefixShadow.InvalidateCompacted(revision)
+	}
 
 	// Broadcast compaction advance to other instances via pg_notify
 	s.broadcastCompaction(revision)
@@ -1089,6 +1109,9 @@ func (s *Store) listenForCompactionUpdates(ctx context.Context) {
 		currentCompacted := atomic.LoadInt64(&s.compactedRevision)
 		if newCompactedRevision > currentCompacted {
 			atomic.StoreInt64(&s.compactedRevision, newCompactedRevision)
+			if s.canonicalPrefixShadow != nil {
+				s.canonicalPrefixShadow.InvalidateCompacted(newCompactedRevision)
+			}
 
 			if logger.IsDebug() {
 				logger.Debug("Compacted revision updated from notification",

@@ -105,6 +105,9 @@ var (
 	maxRangeResponseBytes               int64
 	latestDirectRangeMaxInflight        int
 	latestDirectRangeEncodedBudgetBytes int64
+	canonicalPrefixShadowEnabled        bool
+	canonicalPrefixShadowPageSize       int
+	canonicalPrefixShadowVerifyInterval string
 	// Connection pool tuning
 	writePoolMaxConns int32
 	writePoolMinConns int32
@@ -260,6 +263,9 @@ var envVarBindings = []envVarBinding{
 	{flag: "max-range-response-bytes", envVar: "DOVETAIL_MAX_RANGE_RESPONSE_BYTES"},
 	{flag: "latest-direct-range-max-inflight", envVar: "DOVETAIL_LATEST_DIRECT_RANGE_MAX_INFLIGHT"},
 	{flag: "latest-direct-range-encoded-budget-bytes", envVar: "DOVETAIL_LATEST_DIRECT_RANGE_ENCODED_BUDGET_BYTES"},
+	{flag: "canonical-prefix-shadow", envVar: "DOVETAIL_CANONICAL_PREFIX_SHADOW"},
+	{flag: "canonical-prefix-shadow-page-size", envVar: "DOVETAIL_CANONICAL_PREFIX_SHADOW_PAGE_SIZE"},
+	{flag: "canonical-prefix-shadow-verify-interval", envVar: "DOVETAIL_CANONICAL_PREFIX_SHADOW_VERIFY_INTERVAL"},
 
 	// Connection pools
 	{flag: "write-pool-max-conns", envVar: "DOVETAIL_WRITE_POOL_MAX_CONNS"},
@@ -599,6 +605,9 @@ func main() {
 	rootCmd.Flags().IntVar(&rangeCountMaxInflight, "range-count-max-inflight", -1, "Max concurrent count-only ranges (-1 = auto from read pool, 0 = unbounded)")
 	rootCmd.Flags().IntVar(&latestDirectRangeMaxInflight, "latest-direct-range-max-inflight", 0, "Max latest direct Range responses across materialization and encoding (0 = disabled)")
 	rootCmd.Flags().Int64Var(&latestDirectRangeEncodedBudgetBytes, "latest-direct-range-encoded-budget-bytes", 0, "Max encoded protobuf payload bytes retained by latest direct Range responses (0 = disabled)")
+	rootCmd.Flags().BoolVar(&canonicalPrefixShadowEnabled, "canonical-prefix-shadow", false, "Build and verify a non-serving canonical Kubernetes prefix count shadow")
+	rootCmd.Flags().IntVar(&canonicalPrefixShadowPageSize, "canonical-prefix-shadow-page-size", 10000, "Maximum events per canonical prefix shadow catch-up page")
+	rootCmd.Flags().StringVar(&canonicalPrefixShadowVerifyInterval, "canonical-prefix-shadow-verify-interval", "30s", "SQL verification interval for canonical prefix shadow snapshots")
 	rootCmd.Flags().StringVar(&progressInterval, "progress-interval", "5s", "Interval for sending watch progress notifications (default: 5s)")
 	rootCmd.Flags().StringVar(&syncCommit, "sync-commit", "", "PostgreSQL synchronous_commit setting for writes (on/off/local)")
 	rootCmd.PersistentFlags().StringVar(&logLevel, "log-level", "INFO", "Log level: DEBUG, INFO, WARN, ERROR (default: INFO)")
@@ -869,6 +878,16 @@ func runServer(cmd *cobra.Command, args []string) error {
 	watchFlushDuration, err := parseDuration("watch-flush-interval", watchFlushInterval)
 	if err != nil {
 		return err
+	}
+	canonicalShadowVerifyDuration, err := parseDuration("canonical-prefix-shadow-verify-interval", canonicalPrefixShadowVerifyInterval)
+	if err != nil {
+		return err
+	}
+	if canonicalShadowVerifyDuration <= 0 {
+		return fmt.Errorf("canonical-prefix-shadow-verify-interval must be positive")
+	}
+	if canonicalPrefixShadowPageSize <= 0 {
+		return fmt.Errorf("canonical-prefix-shadow-page-size must be positive")
 	}
 	regHeartbeatDuration, err := parseDuration("registry-heartbeat-interval", registryHeartbeatInterval)
 	if err != nil {
@@ -1148,6 +1167,9 @@ func runServer(cmd *cobra.Command, args []string) error {
 		RangeCountMaxInflight:               rangeCountMaxInflight,
 		LatestDirectRangeMaxInflight:        latestDirectRangeMaxInflight,
 		LatestDirectRangeEncodedBudgetBytes: latestDirectRangeEncodedBudgetBytes,
+		CanonicalPrefixShadowEnabled:        canonicalPrefixShadowEnabled,
+		CanonicalPrefixShadowPageSize:       canonicalPrefixShadowPageSize,
+		CanonicalPrefixShadowVerifyInterval: canonicalShadowVerifyDuration,
 		WatcherHistoricalTimeout:            watcherHistTimeoutDuration,
 		WatcherReplayDeliveryTimeout:        replayDeliveryTimeoutDuration,
 		MaxReplayConcurrency:                maxReplayConcurrency,

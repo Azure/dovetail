@@ -428,6 +428,28 @@ type ReadPipelineSnapshot struct {
 	RangeCountOtherFailures          uint64    `json:"range_count_other_failures"`
 	RangeCountOtherDurationNanos     uint64    `json:"range_count_other_duration_ns"`
 	RangeCountOtherResultTotal       uint64    `json:"range_count_other_result_total"`
+	CanonicalShadowEnabled           bool      `json:"canonical_shadow_enabled"`
+	CanonicalShadowReady             bool      `json:"canonical_shadow_ready"`
+	CanonicalShadowGeneration        uint64    `json:"canonical_shadow_generation"`
+	CanonicalShadowIndexedRevision   int64     `json:"canonical_shadow_indexed_revision"`
+	CanonicalShadowTargetRevision    int64     `json:"canonical_shadow_target_revision"`
+	CanonicalShadowEntries           int64     `json:"canonical_shadow_entries"`
+	CanonicalShadowModeledBytes      uint64    `json:"canonical_shadow_modeled_bytes"`
+	CanonicalShadowPrimeAttempts     uint64    `json:"canonical_shadow_prime_attempts"`
+	CanonicalShadowPrimeSuccesses    uint64    `json:"canonical_shadow_prime_successes"`
+	CanonicalShadowPrimeFailures     uint64    `json:"canonical_shadow_prime_failures"`
+	CanonicalShadowPrimeDurationNS   uint64    `json:"canonical_shadow_prime_duration_ns"`
+	CanonicalShadowEventsApplied     uint64    `json:"canonical_shadow_events_applied"`
+	CanonicalShadowPagesApplied      uint64    `json:"canonical_shadow_pages_applied"`
+	CanonicalShadowRebuilds          uint64    `json:"canonical_shadow_rebuilds"`
+	CanonicalShadowCompactions       uint64    `json:"canonical_shadow_compaction_invalidations"`
+	CanonicalShadowInvalidEvents     uint64    `json:"canonical_shadow_invalid_events"`
+	CanonicalShadowOversizedRevision uint64    `json:"canonical_shadow_oversized_revisions"`
+	CanonicalShadowCatchupFailures   uint64    `json:"canonical_shadow_catchup_failures"`
+	CanonicalShadowVerifyAttempts    uint64    `json:"canonical_shadow_verify_attempts"`
+	CanonicalShadowVerifyMatches     uint64    `json:"canonical_shadow_verify_matches"`
+	CanonicalShadowVerifyMismatches  uint64    `json:"canonical_shadow_verify_mismatches"`
+	CanonicalShadowVerifyFailures    uint64    `json:"canonical_shadow_verify_failures"`
 }
 
 func (c *AdminCollector) collectReadPipelineStats() {
@@ -447,6 +469,31 @@ func (c *AdminCollector) collectReadPipelineStats() {
 		RangeEncodingFinalReleases: c.server.rangeEncodingMetrics.finalReleases.Load(),
 	}
 	if store, ok := c.server.store.(*Store); ok {
+		if shadow := store.canonicalPrefixShadow; shadow != nil {
+			metrics := &shadow.metrics
+			snap.CanonicalShadowEnabled = metrics.enabled.Load()
+			snap.CanonicalShadowReady = metrics.ready.Load()
+			snap.CanonicalShadowGeneration = metrics.generation.Load()
+			snap.CanonicalShadowIndexedRevision = metrics.indexedRevision.Load()
+			snap.CanonicalShadowTargetRevision = metrics.targetRevision.Load()
+			snap.CanonicalShadowEntries = metrics.entries.Load()
+			snap.CanonicalShadowModeledBytes = metrics.modeledBytes.Load()
+			snap.CanonicalShadowPrimeAttempts = metrics.primeAttempts.Load()
+			snap.CanonicalShadowPrimeSuccesses = metrics.primeSuccesses.Load()
+			snap.CanonicalShadowPrimeFailures = metrics.primeFailures.Load()
+			snap.CanonicalShadowPrimeDurationNS = metrics.primeDurationNanos.Load()
+			snap.CanonicalShadowEventsApplied = metrics.eventsApplied.Load()
+			snap.CanonicalShadowPagesApplied = metrics.pagesApplied.Load()
+			snap.CanonicalShadowRebuilds = metrics.rebuilds.Load()
+			snap.CanonicalShadowCompactions = metrics.compactionInvalidations.Load()
+			snap.CanonicalShadowInvalidEvents = metrics.invalidEvents.Load()
+			snap.CanonicalShadowOversizedRevision = metrics.oversizedRevisions.Load()
+			snap.CanonicalShadowCatchupFailures = metrics.catchupFailures.Load()
+			snap.CanonicalShadowVerifyAttempts = metrics.verificationAttempts.Load()
+			snap.CanonicalShadowVerifyMatches = metrics.verificationMatches.Load()
+			snap.CanonicalShadowVerifyMismatches = metrics.verificationMismatches.Load()
+			snap.CanonicalShadowVerifyFailures = metrics.verificationFailures.Load()
+		}
 		if pgBackend, ok := store.backend.(*postgres.Backend); ok {
 			canonical, other := pgBackend.RangeCountMetrics()
 			snap.RangeCountCanonicalCalls = canonical.Calls
