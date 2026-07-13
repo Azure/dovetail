@@ -172,6 +172,7 @@ func TestBuildRangeQueryOptions(t *testing.T) {
 		wantSortOrder  backend.SortOrder
 		wantLimit      int64
 		wantCountOnly  bool
+		wantCanonical  bool
 	}{
 		{
 			name: "basic range with explicit end",
@@ -205,6 +206,18 @@ func TestBuildRangeQueryOptions(t *testing.T) {
 			wantEndKey:     []byte("fop"),
 			wantSortTarget: backend.SortByKey,
 			wantSortOrder:  backend.SortAscend,
+		},
+		{
+			name: "canonical Kubernetes prefix",
+			request: &etcdserverpb.RangeRequest{
+				Key:      []byte("/registry/pods/default/"),
+				RangeEnd: []byte("/registry/pods/default0"),
+			},
+			wantStartKey:   []byte("/registry/pods/default/"),
+			wantEndKey:     []byte("/registry/pods/default0"),
+			wantSortTarget: backend.SortByKey,
+			wantSortOrder:  backend.SortAscend,
+			wantCanonical:  true,
 		},
 		{
 			name: "with limit",
@@ -332,6 +345,9 @@ func TestBuildRangeQueryOptions(t *testing.T) {
 			}
 			if opts.CountOnly != tt.wantCountOnly {
 				t.Errorf("CountOnly = %v, want %v", opts.CountOnly, tt.wantCountOnly)
+			}
+			if opts.CanonicalKubernetesPrefix != tt.wantCanonical {
+				t.Errorf("CanonicalKubernetesPrefix = %v, want %v", opts.CanonicalKubernetesPrefix, tt.wantCanonical)
 			}
 
 			// Verify revision filters are passed through

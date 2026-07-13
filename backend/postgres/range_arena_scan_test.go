@@ -553,16 +553,23 @@ func TestRangeLatestDirect_LimitedRangeReturnsExactCount(t *testing.T) {
 
 	b := &Backend{readPool: pool}
 	rows, count, more, err := b.RangeLatestDirect(ctx, &backend.RangeQueryOptions{
-		StartKey:   []byte("/"),
-		EndKey:     []byte("0"),
-		Limit:      2,
-		SortTarget: backend.SortByKey,
-		SortOrder:  backend.SortAscend,
+		StartKey:                  []byte("/"),
+		EndKey:                    []byte("0"),
+		Limit:                     2,
+		SortTarget:                backend.SortByKey,
+		SortOrder:                 backend.SortAscend,
+		CanonicalKubernetesPrefix: true,
 	}, 0)
 	require.NoError(t, err)
 	require.Len(t, rows, 2)
 	require.True(t, more)
 	require.Equal(t, int64(3), count)
+	canonical, other := b.RangeCountMetrics()
+	require.Equal(t, uint64(1), canonical.Calls)
+	require.Zero(t, canonical.Failures)
+	require.Positive(t, canonical.DurationNanos)
+	require.Equal(t, uint64(3), canonical.ResultTotal)
+	require.Zero(t, other.Calls)
 }
 
 func TestRangeLatestDirect_RevisionFiltersDoNotChangeCount(t *testing.T) {
@@ -608,4 +615,10 @@ func TestRangeLatestDirect_RevisionFiltersDoNotChangeCount(t *testing.T) {
 	require.Empty(t, rows)
 	require.False(t, more)
 	require.Equal(t, int64(3), count)
+	canonical, other := b.RangeCountMetrics()
+	require.Zero(t, canonical.Calls)
+	require.Equal(t, uint64(2), other.Calls)
+	require.Zero(t, other.Failures)
+	require.Positive(t, other.DurationNanos)
+	require.Equal(t, uint64(6), other.ResultTotal)
 }

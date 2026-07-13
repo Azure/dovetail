@@ -407,19 +407,27 @@ func extractResourceType(key string) string {
 // snapshot reports the optional Range encoding admission state while retaining
 // the existing dashboard category.
 type ReadPipelineSnapshot struct {
-	Timestamp                  time.Time `json:"ts"`
-	RangeLifecycleActive       int64     `json:"range_lifecycle_active"`
-	RangeLifecycleWaiters      int64     `json:"range_lifecycle_waiters"`
-	RangeEncodedBytes          int64     `json:"range_encoded_bytes"`
-	RangeReservedBytes         int64     `json:"range_reserved_bytes"`
-	RangeEncodedWaiters        int64     `json:"range_encoded_waiters"`
-	RangeEncodingCancellations uint64    `json:"range_encoding_cancellations"`
-	RangeEncodingFailures      uint64    `json:"range_encoding_failures"`
-	RangeEncodingAttempts      uint64    `json:"range_encoding_attempts"`
-	RangeEncodingSuccesses     uint64    `json:"range_encoding_successes"`
-	RangeEncodingFallbacks     uint64    `json:"range_encoding_fallbacks"`
-	RangeEncodingLogicalBytes  uint64    `json:"range_encoding_logical_bytes"`
-	RangeEncodingFinalReleases uint64    `json:"range_encoding_final_releases"`
+	Timestamp                        time.Time `json:"ts"`
+	RangeLifecycleActive             int64     `json:"range_lifecycle_active"`
+	RangeLifecycleWaiters            int64     `json:"range_lifecycle_waiters"`
+	RangeEncodedBytes                int64     `json:"range_encoded_bytes"`
+	RangeReservedBytes               int64     `json:"range_reserved_bytes"`
+	RangeEncodedWaiters              int64     `json:"range_encoded_waiters"`
+	RangeEncodingCancellations       uint64    `json:"range_encoding_cancellations"`
+	RangeEncodingFailures            uint64    `json:"range_encoding_failures"`
+	RangeEncodingAttempts            uint64    `json:"range_encoding_attempts"`
+	RangeEncodingSuccesses           uint64    `json:"range_encoding_successes"`
+	RangeEncodingFallbacks           uint64    `json:"range_encoding_fallbacks"`
+	RangeEncodingLogicalBytes        uint64    `json:"range_encoding_logical_bytes"`
+	RangeEncodingFinalReleases       uint64    `json:"range_encoding_final_releases"`
+	RangeCountCanonicalCalls         uint64    `json:"range_count_canonical_calls"`
+	RangeCountCanonicalFailures      uint64    `json:"range_count_canonical_failures"`
+	RangeCountCanonicalDurationNanos uint64    `json:"range_count_canonical_duration_ns"`
+	RangeCountCanonicalResultTotal   uint64    `json:"range_count_canonical_result_total"`
+	RangeCountOtherCalls             uint64    `json:"range_count_other_calls"`
+	RangeCountOtherFailures          uint64    `json:"range_count_other_failures"`
+	RangeCountOtherDurationNanos     uint64    `json:"range_count_other_duration_ns"`
+	RangeCountOtherResultTotal       uint64    `json:"range_count_other_result_total"`
 }
 
 func (c *AdminCollector) collectReadPipelineStats() {
@@ -437,6 +445,19 @@ func (c *AdminCollector) collectReadPipelineStats() {
 		RangeEncodingFallbacks:     c.server.rangeEncodingMetrics.fallbacks.Load(),
 		RangeEncodingLogicalBytes:  c.server.rangeEncodingMetrics.logicalBytes.Load(),
 		RangeEncodingFinalReleases: c.server.rangeEncodingMetrics.finalReleases.Load(),
+	}
+	if store, ok := c.server.store.(*Store); ok {
+		if pgBackend, ok := store.backend.(*postgres.Backend); ok {
+			canonical, other := pgBackend.RangeCountMetrics()
+			snap.RangeCountCanonicalCalls = canonical.Calls
+			snap.RangeCountCanonicalFailures = canonical.Failures
+			snap.RangeCountCanonicalDurationNanos = canonical.DurationNanos
+			snap.RangeCountCanonicalResultTotal = canonical.ResultTotal
+			snap.RangeCountOtherCalls = other.Calls
+			snap.RangeCountOtherFailures = other.Failures
+			snap.RangeCountOtherDurationNanos = other.DurationNanos
+			snap.RangeCountOtherResultTotal = other.ResultTotal
+		}
 	}
 	data, err := json.Marshal(snap)
 	if err != nil {
