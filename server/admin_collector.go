@@ -441,6 +441,7 @@ type ReadPipelineSnapshot struct {
 	CanonicalShadowPrimeDurationNS   uint64    `json:"canonical_shadow_prime_duration_ns"`
 	CanonicalShadowEventsApplied     uint64    `json:"canonical_shadow_events_applied"`
 	CanonicalShadowPagesApplied      uint64    `json:"canonical_shadow_pages_applied"`
+	CanonicalShadowReplayQueryNS     uint64    `json:"canonical_shadow_replay_query_ns"`
 	CanonicalShadowRebuilds          uint64    `json:"canonical_shadow_rebuilds"`
 	CanonicalShadowCompactions       uint64    `json:"canonical_shadow_compaction_invalidations"`
 	CanonicalShadowInvalidEvents     uint64    `json:"canonical_shadow_invalid_events"`
@@ -450,6 +451,9 @@ type ReadPipelineSnapshot struct {
 	CanonicalShadowVerifyMatches     uint64    `json:"canonical_shadow_verify_matches"`
 	CanonicalShadowVerifyMismatches  uint64    `json:"canonical_shadow_verify_mismatches"`
 	CanonicalShadowVerifyFailures    uint64    `json:"canonical_shadow_verify_failures"`
+	CanonicalShadowVerifyDurationNS  uint64    `json:"canonical_shadow_verify_duration_ns"`
+	CanonicalShadowVerifyRevision    int64     `json:"canonical_shadow_verify_revision"`
+	CanonicalShadowVerifySuccessUnix int64     `json:"canonical_shadow_verify_success_unix_ns"`
 }
 
 func (c *AdminCollector) collectReadPipelineStats() {
@@ -484,6 +488,7 @@ func (c *AdminCollector) collectReadPipelineStats() {
 			snap.CanonicalShadowPrimeDurationNS = metrics.primeDurationNanos.Load()
 			snap.CanonicalShadowEventsApplied = metrics.eventsApplied.Load()
 			snap.CanonicalShadowPagesApplied = metrics.pagesApplied.Load()
+			snap.CanonicalShadowReplayQueryNS = metrics.replayQueryNanos.Load()
 			snap.CanonicalShadowRebuilds = metrics.rebuilds.Load()
 			snap.CanonicalShadowCompactions = metrics.compactionInvalidations.Load()
 			snap.CanonicalShadowInvalidEvents = metrics.invalidEvents.Load()
@@ -493,6 +498,9 @@ func (c *AdminCollector) collectReadPipelineStats() {
 			snap.CanonicalShadowVerifyMatches = metrics.verificationMatches.Load()
 			snap.CanonicalShadowVerifyMismatches = metrics.verificationMismatches.Load()
 			snap.CanonicalShadowVerifyFailures = metrics.verificationFailures.Load()
+			snap.CanonicalShadowVerifyDurationNS = metrics.verificationDurationNS.Load()
+			snap.CanonicalShadowVerifyRevision = metrics.verificationRevision.Load()
+			snap.CanonicalShadowVerifySuccessUnix = metrics.verificationSuccessUnix.Load()
 		}
 		if pgBackend, ok := store.backend.(*postgres.Backend); ok {
 			canonical, other := pgBackend.RangeCountMetrics()

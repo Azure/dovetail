@@ -40,6 +40,7 @@ type canonicalPrefixShadowMetrics struct {
 	primeDurationNanos      atomic.Uint64
 	eventsApplied           atomic.Uint64
 	pagesApplied            atomic.Uint64
+	replayQueryNanos        atomic.Uint64
 	rebuilds                atomic.Uint64
 	compactionInvalidations atomic.Uint64
 	invalidEvents           atomic.Uint64
@@ -48,6 +49,9 @@ type canonicalPrefixShadowMetrics struct {
 	verificationMatches     atomic.Uint64
 	verificationMismatches  atomic.Uint64
 	verificationFailures    atomic.Uint64
+	verificationDurationNS  atomic.Uint64
+	verificationRevision    atomic.Int64
+	verificationSuccessUnix atomic.Int64
 	catchupFailures         atomic.Uint64
 }
 
@@ -165,6 +169,8 @@ func (s *canonicalPrefixShadow) invalidateLocked() {
 	s.metrics.indexedRevision.Store(0)
 	s.metrics.entries.Store(0)
 	s.metrics.modeledBytes.Store(0)
+	s.metrics.verificationRevision.Store(0)
+	s.metrics.verificationSuccessUnix.Store(0)
 }
 
 func (s *canonicalPrefixShadow) run(ctx context.Context, done chan struct{}) {
@@ -232,6 +238,7 @@ func (s *canonicalPrefixShadow) run(ctx context.Context, done chan struct{}) {
 			indexedRevision = page.CompleteThrough
 			s.metrics.eventsApplied.Add(uint64(len(page.Events)))
 			s.metrics.pagesApplied.Add(1)
+			s.metrics.replayQueryNanos.Add(uint64(page.QueryDuration))
 			if !page.CaughtUp {
 				continue
 			}
@@ -305,7 +312,7 @@ func (s *canonicalPrefixShadow) prime(ctx context.Context) (*canonicalPrefixBuil
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	err = s.backend.PrimeCanonicalShadow(ctx, baseline, s.ranges, func(key []byte) error {
+	rootCounts, err := s.backend.AuditCanonicalShadowAtRevision(ctx, baseline, s.ranges, func(key []byte) error {
 		return builder.Apply(key, 1)
 	})
 	s.metrics.primeDurationNanos.Add(uint64(time.Since(started)))
@@ -314,6 +321,13 @@ func (s *canonicalPrefixShadow) prime(ctx context.Context) (*canonicalPrefixBuil
 	}
 	if generation != s.generation.Load() || (s.store != nil && s.store.restoring.Load()) {
 		return nil, 0, 0, errors.New("canonical prefix shadow generation changed during prime")
+	}
+	snapshot, err := builder.Snapshot(baseline, generation)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if !canonicalRootCountsEqual(snapshot, rootCounts) {
+		return nil, 0, 0, errors.New("canonical prefix shadow baseline count mismatch")
 	}
 	s.metrics.primeSuccesses.Add(1)
 	return builder, baseline, generation, nil
@@ -372,44 +386,89 @@ func (s *canonicalPrefixShadow) recordCatchupFailure(err error) {
 }
 
 func (s *canonicalPrefixShadow) verifySnapshot(ctx context.Context) bool {
-	snapshot := s.snapshot.Load()
-	if snapshot == nil {
+	published := s.snapshot.Load()
+	if published == nil {
 		return true
 	}
 	s.metrics.verificationAttempts.Add(1)
-	var prefix []byte
-	var expected uint64
-	if len(snapshot.entries) == 0 {
-		prefix = snapshot.config.roots[0]
-	} else {
-		// Rotate deterministically without cardinality-dependent metrics.
-		index := int((s.metrics.verificationAttempts.Load() - 1) % uint64(len(snapshot.entries)))
-		entry := snapshot.entries[index]
-		prefix = snapshot.blob[entry.start:entry.end]
-		expected = entry.count
-	}
-	end, ok := canonicalPrefixRangeEnd(prefix)
-	if !ok {
-		s.metrics.verificationFailures.Add(1)
-		return true
-	}
-	count, err := s.backend.CountCanonicalShadowAtRevision(ctx, snapshot.indexedRevision, postgres.CanonicalShadowRange{Start: prefix, End: end})
+	started := time.Now()
+	auditBuilder, err := newCanonicalPrefixBuilder(s.config)
 	if err != nil {
-		s.metrics.verificationFailures.Add(1)
-		logger.WarnContext(ctx, "canonical prefix shadow verification failed", "error", err)
-		if errors.Is(err, postgres.ErrCanonicalShadowCompacted) {
-			s.metrics.compactionInvalidations.Add(1)
-			s.Invalidate()
-			return false
-		}
-		return true
+		s.recordVerificationFailure(ctx, err)
+		return false
 	}
-	if uint64(count) != expected {
+	rootCounts, err := s.backend.AuditCanonicalShadowAtRevision(ctx, published.indexedRevision, s.ranges, func(key []byte) error {
+		return auditBuilder.Apply(key, 1)
+	})
+	if err != nil {
+		s.recordVerificationFailure(ctx, err)
+		return false
+	}
+	audited, err := auditBuilder.Snapshot(published.indexedRevision, published.generation)
+	if err != nil {
+		s.recordVerificationFailure(ctx, err)
+		return false
+	}
+	if !canonicalPrefixSnapshotsEqual(published, audited) || !canonicalRootCountsEqual(audited, rootCounts) {
 		s.metrics.verificationMismatches.Add(1)
-		logger.Error("canonical prefix shadow mismatch", "prefix", string(prefix), "revision", snapshot.indexedRevision, "shadow", expected, "sql", count)
+		logger.Error("canonical prefix shadow mismatch", "revision", published.indexedRevision)
 		s.Invalidate()
 		return false
 	}
+
+	// Serialize the final durable compaction and generation check with every
+	// publication/invalidation so stale audits cannot update readiness metadata.
+	s.state.Lock()
+	defer s.state.Unlock()
+	if err := s.backend.ValidateCanonicalShadowRevision(ctx, published.indexedRevision); err != nil ||
+		s.snapshot.Load() != published || published.generation != s.generation.Load() ||
+		(s.store != nil && s.store.restoring.Load()) {
+		if err == nil {
+			err = errors.New("canonical prefix shadow changed during verification")
+		}
+		s.metrics.verificationFailures.Add(1)
+		logger.WarnContext(ctx, "canonical prefix shadow verification became stale", "error", err)
+		s.invalidateLocked()
+		return false
+	}
 	s.metrics.verificationMatches.Add(1)
+	s.metrics.verificationDurationNS.Add(uint64(time.Since(started)))
+	s.metrics.verificationRevision.Store(published.indexedRevision)
+	s.metrics.verificationSuccessUnix.Store(time.Now().UnixNano())
+	return true
+}
+
+func (s *canonicalPrefixShadow) recordVerificationFailure(ctx context.Context, err error) {
+	s.metrics.verificationFailures.Add(1)
+	if errors.Is(err, postgres.ErrCanonicalShadowCompacted) {
+		s.metrics.compactionInvalidations.Add(1)
+	}
+	logger.WarnContext(ctx, "canonical prefix shadow verification failed", "error", err)
+	s.Invalidate()
+}
+
+func canonicalPrefixSnapshotsEqual(a, b *canonicalPrefixSnapshot) bool {
+	if a == nil || b == nil || a.indexedRevision != b.indexedRevision || a.generation != b.generation ||
+		!bytes.Equal(a.blob, b.blob) || len(a.entries) != len(b.entries) {
+		return false
+	}
+	for i := range a.entries {
+		if a.entries[i] != b.entries[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalRootCountsEqual(snapshot *canonicalPrefixSnapshot, counts []int64) bool {
+	if snapshot == nil || len(counts) != len(snapshot.config.roots) {
+		return false
+	}
+	for i, root := range snapshot.config.roots {
+		count, known := snapshot.Count(root)
+		if !known || counts[i] < 0 || count != uint64(counts[i]) {
+			return false
+		}
+	}
 	return true
 }

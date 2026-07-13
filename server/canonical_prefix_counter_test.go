@@ -153,3 +153,23 @@ func TestCanonicalPrefixShadowCompactionInvalidation(t *testing.T) {
 	require.Equal(t, uint64(2), shadow.metrics.compactionInvalidations.Load())
 	require.Equal(t, shadow.generation.Load(), shadow.metrics.generation.Load())
 }
+
+func TestCanonicalPrefixShadowAuditComparisons(t *testing.T) {
+	t.Parallel()
+	builder, err := newCanonicalPrefixBuilder(testCanonicalPrefixConfig())
+	require.NoError(t, err)
+	require.NoError(t, builder.Apply([]byte("/registry/pods/default/pod-a"), 1))
+	snapshot, err := builder.Snapshot(42, 7)
+	require.NoError(t, err)
+
+	identical, err := builder.Snapshot(42, 7)
+	require.NoError(t, err)
+	require.True(t, canonicalPrefixSnapshotsEqual(snapshot, identical))
+	require.True(t, canonicalRootCountsEqual(snapshot, []int64{1}))
+
+	differentRevision, err := builder.Snapshot(43, 7)
+	require.NoError(t, err)
+	require.False(t, canonicalPrefixSnapshotsEqual(snapshot, differentRevision))
+	require.False(t, canonicalRootCountsEqual(snapshot, []int64{0}))
+	require.False(t, canonicalRootCountsEqual(snapshot, nil))
+}
