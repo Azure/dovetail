@@ -679,7 +679,7 @@ func (s *Snapshot) RangeAtRevisionWithOptions(ctx context.Context, revision int6
 	//   hasMore = int64(len(getResp.Kvs)) < getResp.Count
 	// If Count == len(Kvs), pagination stops after the first page.
 	totalCount := int64(len(entries))
-	if hasMore {
+	if hasMore || opts.HasRevisionFilters() {
 		count, err := s.countAtRevisionWithOptions(ctx, revision, opts)
 		if err != nil {
 			return nil, 0, false, fmt.Errorf("failed to get total count for pagination: %w", err)
@@ -734,22 +734,22 @@ func (s *Snapshot) buildAtRevisionWithOptionsQuery(revision int64, opts *backend
 	// Revision filters apply to the reconstructed state, not the event history.
 	// Applying them inside DISTINCT ON can expose an older version when the
 	// current version does not satisfy the filter.
-	if opts.MinModRevision > 0 {
+	if opts.MinModRevision != 0 {
 		outerWhere += fmt.Sprintf(" AND mod_revision >= $%d", argNum)
 		args = append(args, opts.MinModRevision)
 		argNum++
 	}
-	if opts.MaxModRevision > 0 {
+	if opts.MaxModRevision != 0 {
 		outerWhere += fmt.Sprintf(" AND mod_revision <= $%d", argNum)
 		args = append(args, opts.MaxModRevision)
 		argNum++
 	}
-	if opts.MinCreateRevision > 0 {
+	if opts.MinCreateRevision != 0 {
 		outerWhere += fmt.Sprintf(" AND create_revision >= $%d", argNum)
 		args = append(args, opts.MinCreateRevision)
 		argNum++
 	}
-	if opts.MaxCreateRevision > 0 {
+	if opts.MaxCreateRevision != 0 {
 		outerWhere += fmt.Sprintf(" AND create_revision <= $%d", argNum)
 		args = append(args, opts.MaxCreateRevision)
 		argNum++
@@ -805,27 +805,6 @@ func (s *Snapshot) buildAtRevisionCountQuery(revision int64, opts *backend.Range
 	// correctly handled by the outer event_type = 0 filter.
 
 	outerWhere := "event_type = 0"
-
-	// Revision filters apply after reconstructing the latest state per key.
-	if opts.MinModRevision > 0 {
-		outerWhere += fmt.Sprintf(" AND mod_revision >= $%d", argNum)
-		args = append(args, opts.MinModRevision)
-		argNum++
-	}
-	if opts.MaxModRevision > 0 {
-		outerWhere += fmt.Sprintf(" AND mod_revision <= $%d", argNum)
-		args = append(args, opts.MaxModRevision)
-		argNum++
-	}
-	if opts.MinCreateRevision > 0 {
-		outerWhere += fmt.Sprintf(" AND create_revision >= $%d", argNum)
-		args = append(args, opts.MinCreateRevision)
-		argNum++
-	}
-	if opts.MaxCreateRevision > 0 {
-		outerWhere += fmt.Sprintf(" AND create_revision <= $%d", argNum)
-		args = append(args, opts.MaxCreateRevision)
-	}
 
 	// Inner query: DISTINCT ON picks the latest event (any type) per key at or before revision.
 	// Outer query: WHERE event_type = 0 counts only keys whose latest event is a PUT (i.e. the key exists).

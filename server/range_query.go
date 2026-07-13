@@ -18,6 +18,7 @@ import (
 )
 
 func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.RangeRequest, responseRevision int64) (*etcdserverpb.RangeResponse, error) {
+	request = normalizeRangeRequestRevision(request)
 	resp := &etcdserverpb.RangeResponse{Header: newResponseHeaderRevision(s.clusterInfo, responseRevision)}
 
 	// Latest Range queries are served directly from kv_latest. The backend
@@ -69,11 +70,7 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 					Lease:          event.LeaseID,
 					Value:          event.Value,
 				}
-				if request.KeysOnly {
-					kv.Value = nil
-				}
-				resp.Kvs = append(resp.Kvs, kv)
-				resp.Count = 1
+				appendExactRangeResult(resp, request, kv)
 				return resp, nil
 			}
 			// Not found via stateless path - return empty response
@@ -103,8 +100,7 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 			return resp, nil
 		}
 
-		resp.Kvs = append(resp.Kvs, entry.Kv)
-		resp.Count = 1
+		appendExactRangeResult(resp, request, entry.Kv)
 		return resp, nil
 	}
 
@@ -138,11 +134,7 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 				Value:          packed.Value(),
 			}
 
-			if request.KeysOnly {
-				kv.Value = nil
-			}
-			resp.Kvs = append(resp.Kvs, kv)
-			resp.Count = 1
+			appendExactRangeResult(resp, request, kv)
 		}
 
 		return resp, nil
@@ -202,6 +194,42 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 	}
 
 	return resp, nil
+}
+
+func normalizeRangeRequestRevision(request *etcdserverpb.RangeRequest) *etcdserverpb.RangeRequest {
+	if request.Revision >= 0 {
+		return request
+	}
+	requestCopy := request.CloneVT()
+	requestCopy.Revision = 0
+	return requestCopy
+}
+
+func appendExactRangeResult(resp *etcdserverpb.RangeResponse, request *etcdserverpb.RangeRequest, kv *mvccpb.KeyValue) {
+	resp.Count = 1
+	if request.CountOnly || !rangeKeyValueMatchesRequest(kv, request) {
+		return
+	}
+
+	result := &mvccpb.KeyValue{
+		Key:            kv.Key,
+		CreateRevision: kv.CreateRevision,
+		ModRevision:    kv.ModRevision,
+		Version:        kv.Version,
+		Value:          kv.Value,
+		Lease:          kv.Lease,
+	}
+	if request.KeysOnly {
+		result.Value = nil
+	}
+	resp.Kvs = append(resp.Kvs, result)
+}
+
+func rangeKeyValueMatchesRequest(kv *mvccpb.KeyValue, request *etcdserverpb.RangeRequest) bool {
+	return (request.MinModRevision == 0 || kv.ModRevision >= request.MinModRevision) &&
+		(request.MaxModRevision == 0 || kv.ModRevision <= request.MaxModRevision) &&
+		(request.MinCreateRevision == 0 || kv.CreateRevision >= request.MinCreateRevision) &&
+		(request.MaxCreateRevision == 0 || kv.CreateRevision <= request.MaxCreateRevision)
 }
 
 // executeRangeDirect handles latest Range queries by serving them directly from

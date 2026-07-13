@@ -14,6 +14,7 @@ import (
 	"github.com/Azure/dovetail/backend"
 
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 func TestAcquireRangeAdmission(t *testing.T) {
@@ -54,6 +55,61 @@ func TestAcquireRangeAdmission(t *testing.T) {
 			release()
 		})
 	}
+}
+
+func TestAppendExactRangeResult(t *testing.T) {
+	t.Parallel()
+
+	kv := &mvccpb.KeyValue{Key: []byte("key"), Value: []byte("value"), CreateRevision: 10, ModRevision: 20, Version: 2, Lease: 3}
+	tests := []struct {
+		name      string
+		request   *etcdserverpb.RangeRequest
+		wantKV    bool
+		wantValue bool
+	}{
+		{name: "ordinary", request: &etcdserverpb.RangeRequest{}, wantKV: true, wantValue: true},
+		{name: "count only", request: &etcdserverpb.RangeRequest{CountOnly: true}},
+		{name: "keys only", request: &etcdserverpb.RangeRequest{KeysOnly: true}, wantKV: true},
+		{name: "passing filters", request: &etcdserverpb.RangeRequest{MinCreateRevision: 10, MaxCreateRevision: 10, MinModRevision: 20, MaxModRevision: 20}, wantKV: true, wantValue: true},
+		{name: "failing minimum", request: &etcdserverpb.RangeRequest{MinModRevision: 21}},
+		{name: "negative maximum", request: &etcdserverpb.RangeRequest{MaxModRevision: -1}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			resp := &etcdserverpb.RangeResponse{}
+			appendExactRangeResult(resp, tt.request, kv)
+			require.Equal(t, int64(1), resp.Count)
+			if !tt.wantKV {
+				require.Empty(t, resp.Kvs)
+				return
+			}
+			require.Len(t, resp.Kvs, 1)
+			if tt.wantValue {
+				require.Equal(t, []byte("value"), resp.Kvs[0].Value)
+			} else {
+				require.Empty(t, resp.Kvs[0].Value)
+			}
+		})
+	}
+}
+
+func TestNormalizeRangeRequestRevision(t *testing.T) {
+	t.Parallel()
+
+	latest := &etcdserverpb.RangeRequest{Revision: 0}
+	require.Same(t, latest, normalizeRangeRequestRevision(latest))
+
+	historical := &etcdserverpb.RangeRequest{Revision: 10}
+	require.Same(t, historical, normalizeRangeRequestRevision(historical))
+
+	negative := &etcdserverpb.RangeRequest{Key: []byte("key"), Revision: -1}
+	normalized := normalizeRangeRequestRevision(negative)
+	require.NotSame(t, negative, normalized)
+	require.Equal(t, int64(0), normalized.Revision)
+	require.Equal(t, int64(-1), negative.Revision)
+	require.Equal(t, negative.Key, normalized.Key)
 }
 
 func TestAcquireRangeAdmission_Unbounded(t *testing.T) {
