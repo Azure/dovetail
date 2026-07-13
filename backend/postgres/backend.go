@@ -290,6 +290,7 @@ type Backend struct {
 	// rangeKeyArenaHint carries a running (approximate, lock-free) estimate of
 	// recent LIST page key bytes, used to pre-size the contiguous key arena.
 	rangeKeyArenaHint atomic.Int64
+	rangeCountMetrics [2]rangeCountMetrics
 
 	// notifySupport caches the result of ProbeNotify. supportsNotifyKnown=false
 	// indicates the backend has not been probed yet.

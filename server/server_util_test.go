@@ -98,6 +98,34 @@ func TestIsPrefixRange(t *testing.T) {
 	}
 }
 
+func TestIsCanonicalKubernetesPrefixRange(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		key      []byte
+		rangeEnd []byte
+		want     bool
+	}{
+		{name: "resource prefix", key: []byte("/registry/pods/"), rangeEnd: []byte("/registry/pods0"), want: true},
+		{name: "namespace prefix", key: []byte("/registry/pods/default/"), rangeEnd: []byte("/registry/pods/default0"), want: true},
+		{name: "registry root", key: []byte("/registry/"), rangeEnd: []byte("/registry0"), want: true},
+		{name: "object key", key: []byte("/registry/pods/default/pod-1"), rangeEnd: []byte("/registry/pods/default/pod-2")},
+		{name: "generic prefix", key: []byte("/other/pods/"), rangeEnd: []byte("/other/pods0")},
+		{name: "from key", key: []byte("/registry/pods/"), rangeEnd: []byte{0}},
+		{name: "wrong prefix end", key: []byte("/registry/pods/"), rangeEnd: []byte("/registry/pods1")},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := isCanonicalKubernetesPrefixRange(tc.key, tc.rangeEnd); got != tc.want {
+				t.Fatalf("isCanonicalKubernetesPrefixRange(%q, %q) = %v, want %v", tc.key, tc.rangeEnd, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNewResponseHeaderRevision(t *testing.T) {
 	t.Parallel()
 

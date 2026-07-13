@@ -328,14 +328,15 @@ func (s *Server) acquireRangeAdmission(ctx context.Context, countOnly bool) (fun
 // buildRangeQueryOptions converts a RangeRequest to RangeQueryOptions for SQL pushdown.
 func buildRangeQueryOptions(request *etcdserverpb.RangeRequest) *backend.RangeQueryOptions {
 	opts := &backend.RangeQueryOptions{
-		StartKey:          request.Key,
-		MinModRevision:    request.MinModRevision,
-		MaxModRevision:    request.MaxModRevision,
-		MinCreateRevision: request.MinCreateRevision,
-		MaxCreateRevision: request.MaxCreateRevision,
-		Limit:             request.Limit,
-		CountOnly:         request.CountOnly,
-		KeysOnly:          request.KeysOnly,
+		StartKey:                  request.Key,
+		MinModRevision:            request.MinModRevision,
+		MaxModRevision:            request.MaxModRevision,
+		MinCreateRevision:         request.MinCreateRevision,
+		MaxCreateRevision:         request.MaxCreateRevision,
+		Limit:                     request.Limit,
+		CountOnly:                 request.CountOnly,
+		KeysOnly:                  request.KeysOnly,
+		CanonicalKubernetesPrefix: isCanonicalKubernetesPrefixRange(request.Key, request.RangeEnd),
 	}
 
 	// Compute EndKey based on request type

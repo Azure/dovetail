@@ -116,6 +116,12 @@ func isPrefixRange(key, rangeEnd []byte) bool {
 	return len(rangeEnd) == 0
 }
 
+func isCanonicalKubernetesPrefixRange(key, rangeEnd []byte) bool {
+	return bytes.HasPrefix(key, []byte("/registry/")) &&
+		key[len(key)-1] == '/' &&
+		isPrefixRange(key, rangeEnd)
+}
+
 func getCallerInfo(ctx context.Context) (string, string, string) {
 	// Get client address from gRPC peer
 	clientAddr := "unknown"

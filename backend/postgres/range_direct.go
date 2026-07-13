@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"sync/atomic"
+	"time"
 
 	"github.com/Azure/dovetail/backend"
 
@@ -42,6 +44,63 @@ const (
 
 var emptyDirectValue = []byte{}
 
+const (
+	rangeCountOther = iota
+	rangeCountCanonicalKubernetesPrefix
+)
+
+type rangeCountMetrics struct {
+	calls         atomic.Uint64
+	failures      atomic.Uint64
+	durationNanos atomic.Uint64
+	resultTotal   atomic.Uint64
+}
+
+// RangeCountMetricsSnapshot is a fixed-cardinality snapshot of exact COUNT(*)
+// work. ResultTotal is the sum of successful count values, not SQL result rows.
+type RangeCountMetricsSnapshot struct {
+	Calls         uint64
+	Failures      uint64
+	DurationNanos uint64
+	ResultTotal   uint64
+}
+
+// RangeCountMetrics returns exact-count SQL metrics for canonical Kubernetes
+// prefixes and all other request shapes.
+func (b *Backend) RangeCountMetrics() (canonical, other RangeCountMetricsSnapshot) {
+	return snapshotRangeCountMetrics(&b.rangeCountMetrics[rangeCountCanonicalKubernetesPrefix]),
+		snapshotRangeCountMetrics(&b.rangeCountMetrics[rangeCountOther])
+}
+
+func snapshotRangeCountMetrics(m *rangeCountMetrics) RangeCountMetricsSnapshot {
+	return RangeCountMetricsSnapshot{
+		Calls:         m.calls.Load(),
+		Failures:      m.failures.Load(),
+		DurationNanos: m.durationNanos.Load(),
+		ResultTotal:   m.resultTotal.Load(),
+	}
+}
+
+func (b *Backend) queryRangeCount(ctx context.Context, opts *backend.RangeQueryOptions, safeRevision int64) (int64, error) {
+	query, args := buildCountQuery(opts, safeRevision)
+	bucket := rangeCountOther
+	if opts.CanonicalKubernetesPrefix {
+		bucket = rangeCountCanonicalKubernetesPrefix
+	}
+	metrics := &b.rangeCountMetrics[bucket]
+	started := time.Now()
+	var count int64
+	err := b.readPool.QueryRow(ctx, query, args...).Scan(&count)
+	metrics.calls.Add(1)
+	metrics.durationNanos.Add(uint64(time.Since(started)))
+	if err != nil {
+		metrics.failures.Add(1)
+		return 0, err
+	}
+	metrics.resultTotal.Add(uint64(count))
+	return count, nil
+}
+
 // RangeLatestDirect serves a latest prefix-range (LIST) query directly against the
 // read pool — one pooled query per request, no batching. pgxpool acquires (and
 // blocks on) a connection per call, so concurrency is bounded by the read pool
@@ -55,9 +114,8 @@ var emptyDirectValue = []byte{}
 // scanner to keep GC pressure low on large pages.
 func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQueryOptions, safeRevision int64) ([]DirectLatestRow, int64, bool, error) {
 	if opts.CountOnly {
-		query, args := buildCountQuery(opts, safeRevision)
-		var count int64
-		if err := b.readPool.QueryRow(ctx, query, args...).Scan(&count); err != nil {
+		count, err := b.queryRangeCount(ctx, opts, safeRevision)
+		if err != nil {
 			return nil, 0, false, fmt.Errorf("range count query failed: %w", err)
 		}
 		return []DirectLatestRow{}, count, false, nil
@@ -90,8 +148,9 @@ func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQuer
 
 	count := int64(len(directRows))
 	if hasMore || opts.HasRevisionFilters() {
-		countQuery, countArgs := buildCountQuery(opts, safeRevision)
-		if err := b.readPool.QueryRow(ctx, countQuery, countArgs...).Scan(&count); err != nil {
+		var err error
+		count, err = b.queryRangeCount(ctx, opts, safeRevision)
+		if err != nil {
 			return nil, 0, false, fmt.Errorf("range count query failed: %w", err)
 		}
 	}
@@ -141,8 +200,9 @@ func (b *Backend) RangeLatestDirectEncoded(ctx context.Context, opts *backend.Ra
 
 	count := encoded
 	if hasMore || opts.HasRevisionFilters() {
-		countQuery, countArgs := buildCountQuery(opts, safeRevision)
-		if err := b.readPool.QueryRow(ctx, countQuery, countArgs...).Scan(&count); err != nil {
+		var err error
+		count, err = b.queryRangeCount(ctx, opts, safeRevision)
+		if err != nil {
 			return 0, false, fmt.Errorf("range count query failed: %w", err)
 		}
 	}

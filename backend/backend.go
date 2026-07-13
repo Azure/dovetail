@@ -711,6 +711,9 @@ type RangeQueryOptions struct {
 	Limit             int64
 	CountOnly         bool
 	KeysOnly          bool
+	// CanonicalKubernetesPrefix identifies an exact /registry/.../ prefix range.
+	// It is measurement metadata only and does not affect query semantics.
+	CanonicalKubernetesPrefix bool
 }
 
 // HasRevisionFilters reports whether etcd response-level revision filtering is requested.
