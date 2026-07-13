@@ -39,6 +39,9 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&maxRangeResponseBytes, "max-range-response-bytes", 0, "")
 	cmd.Flags().IntVar(&latestDirectRangeMaxInflight, "latest-direct-range-max-inflight", 0, "")
 	cmd.Flags().Int64Var(&latestDirectRangeEncodedBudgetBytes, "latest-direct-range-encoded-budget-bytes", 0, "")
+	cmd.Flags().BoolVar(&canonicalPrefixShadowEnabled, "canonical-prefix-shadow", false, "")
+	cmd.Flags().IntVar(&canonicalPrefixShadowPageSize, "canonical-prefix-shadow-page-size", 10000, "")
+	cmd.Flags().StringVar(&canonicalPrefixShadowVerifyInterval, "canonical-prefix-shadow-verify-interval", "30s", "")
 	cmd.Flags().Int32Var(&writePoolMaxConns, "write-pool-max-conns", 30, "")
 	cmd.Flags().Int32Var(&writePoolMinConns, "write-pool-min-conns", 10, "")
 	cmd.Flags().Int32Var(&readPoolMaxConns, "read-pool-max-conns", 30, "")
@@ -233,6 +236,9 @@ func resetFlags() {
 	maxRangeResponseBytes = 0
 	latestDirectRangeMaxInflight = 0
 	latestDirectRangeEncodedBudgetBytes = 0
+	canonicalPrefixShadowEnabled = false
+	canonicalPrefixShadowPageSize = 0
+	canonicalPrefixShadowVerifyInterval = ""
 	writePoolMaxConns = 0
 	writePoolMinConns = 0
 	readPoolMaxConns = 0

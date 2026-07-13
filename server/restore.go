@@ -47,7 +47,15 @@ func (s *Store) Restore(ctx context.Context, snapshotPath string, force bool) (*
 
 	// Set restoring flag — new transactions will be rejected
 	s.restoring.Store(true)
-	defer s.restoring.Store(false)
+	defer func() {
+		s.restoring.Store(false)
+		if s.canonicalPrefixShadow != nil {
+			s.canonicalPrefixShadow.Start(context.Background())
+		}
+	}()
+	if s.canonicalPrefixShadow != nil {
+		s.canonicalPrefixShadow.Stop()
+	}
 
 	// Brief pause to let in-flight transactions settle
 	time.Sleep(100 * time.Millisecond)

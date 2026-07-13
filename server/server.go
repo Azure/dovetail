@@ -126,6 +126,9 @@ type Options struct {
 	LatestDirectRangeMaxInflight        int           // Max latest direct Range responses across materialization and encoding; 0 = disabled
 	LatestDirectRangeEncodedBudgetBytes int64         // Max protobuf payload bytes retained by latest direct Range responses; 0 = disabled
 	BinaryLoggingEnabled                bool          // Disable direct Range encoding when programmatic gRPC binary logging is active
+	CanonicalPrefixShadowEnabled        bool          // Build and verify a non-serving canonical Kubernetes prefix count shadow
+	CanonicalPrefixShadowPageSize       int           // Maximum events read per shadow catch-up page
+	CanonicalPrefixShadowVerifyInterval time.Duration // SQL verification cadence for published shadow snapshots
 	WatcherHistoricalTimeout            time.Duration // Timeout for historical event snapshot acquisition (default 5s)
 	WatchFlushInterval                  time.Duration // How often watch responses flush accumulated events (default 250ms)
 	WatcherReplayDeliveryTimeout        time.Duration // Per-event delivery timeout during historical replay (default 30s)
@@ -341,6 +344,9 @@ func NewServer(opts *Options) (*Server, error) {
 		concreteStore.compactionBatchSize = opts.CompactionBatchSize
 		concreteStore.compactionWorkMem = opts.CompactionWorkMem
 		concreteStore.pgMaintenanceConfig = opts.PGMaintenance
+		concreteStore.canonicalPrefixShadowEnabled = opts.CanonicalPrefixShadowEnabled
+		concreteStore.canonicalPrefixShadowPageSize = opts.CanonicalPrefixShadowPageSize
+		concreteStore.canonicalPrefixShadowVerifyInterval = opts.CanonicalPrefixShadowVerifyInterval
 	}
 
 	// Generate instance ID for multi-instance lease expiration tracking

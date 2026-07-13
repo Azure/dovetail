@@ -2726,6 +2726,9 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 		RangeMaxInflight:                    2,
 		LatestDirectRangeMaxInflight:        2,
 		LatestDirectRangeEncodedBudgetBytes: 8 << 20,
+		CanonicalPrefixShadowEnabled:        true,
+		CanonicalPrefixShadowPageSize:       1000,
+		CanonicalPrefixShadowVerifyInterval: time.Second,
 		LeaderElection: &server.LeaderElectionConfig{
 			HeartbeatInterval: 1 * time.Second,
 			LeaseTimeout:      5 * time.Second,
@@ -2849,6 +2852,9 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 			RangeMaxInflight:                    2,
 			LatestDirectRangeMaxInflight:        2,
 			LatestDirectRangeEncodedBudgetBytes: 8 << 20,
+			CanonicalPrefixShadowEnabled:        true,
+			CanonicalPrefixShadowPageSize:       1000,
+			CanonicalPrefixShadowVerifyInterval: time.Second,
 			LeaderElection: &server.LeaderElectionConfig{
 				HeartbeatInterval: 1 * time.Second,
 				LeaseTimeout:      5 * time.Second,
