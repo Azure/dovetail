@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/Azure/dovetail/backend"
@@ -62,6 +63,10 @@ func (s *Server) Txn(ctx context.Context, request *etcdserverpb.TxnRequest) (res
 		}
 	}
 
+	if err := validateTxnWriteIntervals(request); err != nil {
+		return nil, err
+	}
+
 	// Submit command to queue for batched execution
 	cmd := NewTxnCommand(s, request)
 	result, err := s.commandQueue.Submit(ctx, cmd)
@@ -79,6 +84,102 @@ func (s *Server) Txn(ctx context.Context, request *etcdserverpb.TxnRequest) (res
 	}
 
 	return resp, nil
+}
+
+type txnDeleteInterval struct {
+	start []byte
+	end   []byte
+}
+
+func validateTxnWriteIntervals(request *etcdserverpb.TxnRequest) error {
+	if _, _, err := collectTxnWriteIntervals(request.Success); err != nil {
+		return err
+	}
+	_, _, err := collectTxnWriteIntervals(request.Failure)
+	return err
+}
+
+// collectTxnWriteIntervals mirrors etcd's branch-aware duplicate-key validation.
+// Delete/Delete overlap is valid, while a Put may not overlap another Put or
+// Delete in any operations that can execute in the same selected branch.
+func collectTxnWriteIntervals(ops []*etcdserverpb.RequestOp) (map[string]struct{}, []txnDeleteInterval, error) {
+	deletes := make([]txnDeleteInterval, 0)
+	for _, op := range ops {
+		request := op.GetRequestDeleteRange()
+		if request == nil {
+			continue
+		}
+		deletes = append(deletes, txnDeleteInterval{start: request.Key, end: request.RangeEnd})
+	}
+
+	puts := make(map[string]struct{})
+	for _, op := range ops {
+		request := op.GetRequestTxn()
+		if request == nil {
+			continue
+		}
+
+		thenPuts, thenDeletes, err := collectTxnWriteIntervals(request.Success)
+		if err != nil {
+			return nil, nil, err
+		}
+		elsePuts, elseDeletes, err := collectTxnWriteIntervals(request.Failure)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		for key := range thenPuts {
+			if _, exists := puts[key]; exists || txnDeleteIntervalsContain(deletes, []byte(key)) {
+				return nil, nil, etcderrors.ErrGRPCDuplicateKey
+			}
+			puts[key] = struct{}{}
+		}
+		for key := range elsePuts {
+			if _, exists := puts[key]; exists {
+				if _, mutuallyExclusive := thenPuts[key]; !mutuallyExclusive {
+					return nil, nil, etcderrors.ErrGRPCDuplicateKey
+				}
+			}
+			if txnDeleteIntervalsContain(deletes, []byte(key)) {
+				return nil, nil, etcderrors.ErrGRPCDuplicateKey
+			}
+			puts[key] = struct{}{}
+		}
+		deletes = append(deletes, thenDeletes...)
+		deletes = append(deletes, elseDeletes...)
+	}
+
+	for _, op := range ops {
+		request := op.GetRequestPut()
+		if request == nil {
+			continue
+		}
+		key := string(request.Key)
+		if _, exists := puts[key]; exists || txnDeleteIntervalsContain(deletes, request.Key) {
+			return nil, nil, etcderrors.ErrGRPCDuplicateKey
+		}
+		puts[key] = struct{}{}
+	}
+
+	return puts, deletes, nil
+}
+
+func txnDeleteIntervalsContain(intervals []txnDeleteInterval, key []byte) bool {
+	for _, interval := range intervals {
+		if len(interval.end) == 0 {
+			if bytes.Equal(interval.start, key) {
+				return true
+			}
+			continue
+		}
+		if bytes.Compare(key, interval.start) < 0 {
+			continue
+		}
+		if len(interval.end) == 1 && interval.end[0] == 0 || bytes.Compare(key, interval.end) < 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) evaluateComparison(ctx context.Context, txn *Transaction, cmp *etcdserverpb.Compare) (bool, error) {
@@ -434,12 +535,17 @@ func (s *Server) executeDeleteRangeInTxn(ctx context.Context, txn *Transaction, 
 	// This cuts peak memory by not holding the raw query results AND the queued entries simultaneously.
 	var setEventErr error // Capture errors from callback
 	var deleted int64     // Track number of deletions for limit enforcement
+	queryLimit := deleteCandidateQueryLimit(s.opts.MaxDeleteRange, request.Key, request.RangeEnd, txn.pendingLatest)
 
-	count, err := txn.ForEachDeleteCandidate(ctx, request.Key, request.RangeEnd, request.PrevKv, s.opts.MaxDeleteRange,
+	count, err := txn.ForEachDeleteCandidate(ctx, request.Key, request.RangeEnd, request.PrevKv, queryLimit,
 		func(c *backend.DeleteCandidate) bool {
 			// Enforce max delete range limit
 			if s.opts.MaxDeleteRange > 0 && deleted >= s.opts.MaxDeleteRange {
 				return false // Stop iteration
+			}
+
+			if pending, ok := txn.pendingLatest[string(c.Key)]; ok && pending.entry.Type == mvccpb.DELETE {
+				return true
 			}
 
 			// Create the DELETE event entry
@@ -483,6 +589,24 @@ func (s *Server) executeDeleteRangeInTxn(ctx context.Context, txn *Transaction, 
 		return nil, err
 	}
 
-	response.Deleted = count
+	_ = count // The backend count includes keys already deleted earlier in this transaction.
+	response.Deleted = deleted
 	return response, nil
+}
+
+func deleteCandidateQueryLimit(limit int64, start, end []byte, pending map[string]*pendingEntry) int64 {
+	if limit <= 0 {
+		return limit
+	}
+	interval := []txnDeleteInterval{{start: start, end: end}}
+	for key, entry := range pending {
+		if entry.entry.Type != mvccpb.DELETE || !txnDeleteIntervalsContain(interval, []byte(key)) {
+			continue
+		}
+		if limit == math.MaxInt64 {
+			return 0
+		}
+		limit++
+	}
+	return limit
 }

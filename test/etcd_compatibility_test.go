@@ -312,3 +312,112 @@ func TestEtcdCompatibilityRangeCount(t *testing.T) {
 		require.Len(t, rangeResp.Kvs, 4)
 	})
 }
+
+// TestEtcdCompatibilityTxnWriteIntervals validates the transaction overlap and
+// repeated-delete behavior that cardinality-only shadow replay relies on.
+func TestEtcdCompatibilityTxnWriteIntervals(t *testing.T) {
+	cli := mustSetup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	prefix := fmt.Sprintf("/txn-interval-compat-%d/", time.Now().UnixNano())
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanupCancel()
+		_, _ = cli.Delete(cleanupCtx, prefix, clientv3.WithPrefix())
+	})
+
+	assertDuplicate := func(name string, ops ...clientv3.Op) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			_, err := cli.Txn(ctx).Then(ops...).Commit()
+			require.EqualError(t, err, "etcdserver: duplicate key given in txn request")
+		})
+	}
+
+	assertDuplicate("put then put",
+		clientv3.OpPut(prefix+"put-put", "one"),
+		clientv3.OpPut(prefix+"put-put", "two"),
+	)
+	assertDuplicate("put then delete",
+		clientv3.OpPut(prefix+"put-delete", "one"),
+		clientv3.OpDelete(prefix+"put-delete"),
+	)
+	assertDuplicate("delete then put",
+		clientv3.OpDelete(prefix+"delete-put"),
+		clientv3.OpPut(prefix+"delete-put", "one"),
+	)
+	assertDuplicate("nested branch conflict",
+		clientv3.OpTxn(nil,
+			[]clientv3.Op{clientv3.OpPut(prefix+"nested", "one")},
+			nil,
+		),
+		clientv3.OpPut(prefix+"nested", "two"),
+	)
+	t.Run("mutually exclusive branches may write same key", func(t *testing.T) {
+		key := prefix + "exclusive"
+		resp, err := cli.Txn(ctx).
+			If(clientv3.Compare(clientv3.Version(key), "=", 0)).
+			Then(clientv3.OpPut(key, "success")).
+			Else(clientv3.OpPut(key, "failure")).
+			Commit()
+		require.NoError(t, err)
+		require.True(t, resp.Succeeded)
+
+		got, err := cli.Get(ctx, key)
+		require.NoError(t, err)
+		require.Len(t, got.Kvs, 1)
+		require.Equal(t, "success", string(got.Kvs[0].Value))
+		require.Equal(t, int64(1), got.Kvs[0].Version)
+	})
+
+	t.Run("repeated point delete counts only first transition", func(t *testing.T) {
+		key := prefix + "repeat-delete"
+		_, err := cli.Put(ctx, key, "value")
+		require.NoError(t, err)
+
+		resp, err := cli.Txn(ctx).Then(
+			clientv3.OpDelete(key, clientv3.WithPrevKV()),
+			clientv3.OpDelete(key, clientv3.WithPrevKV()),
+		).Commit()
+		require.NoError(t, err)
+		require.Len(t, resp.Responses, 2)
+		first := resp.Responses[0].GetResponseDeleteRange()
+		second := resp.Responses[1].GetResponseDeleteRange()
+		require.Equal(t, int64(1), first.Deleted)
+		require.Len(t, first.PrevKvs, 1)
+		require.Equal(t, "value", string(first.PrevKvs[0].Value))
+		require.Equal(t, int64(0), second.Deleted)
+		require.Empty(t, second.PrevKvs)
+
+		got, err := cli.Get(ctx, key)
+		require.NoError(t, err)
+		require.Empty(t, got.Kvs)
+	})
+
+	t.Run("overlapping ranges count newly deleted keys", func(t *testing.T) {
+		base := prefix + "overlap/"
+		for _, suffix := range []string{"a", "b", "c"} {
+			_, err := cli.Put(ctx, base+suffix, "value-"+suffix)
+			require.NoError(t, err)
+		}
+
+		resp, err := cli.Txn(ctx).Then(
+			clientv3.OpDelete(base+"a", clientv3.WithRange(base+"c"), clientv3.WithPrevKV()),
+			clientv3.OpDelete(base+"b", clientv3.WithRange(base+"d"), clientv3.WithPrevKV()),
+		).Commit()
+		require.NoError(t, err)
+		require.Len(t, resp.Responses, 2)
+		first := resp.Responses[0].GetResponseDeleteRange()
+		second := resp.Responses[1].GetResponseDeleteRange()
+		require.Equal(t, int64(2), first.Deleted)
+		require.Len(t, first.PrevKvs, 2)
+		require.Equal(t, int64(1), second.Deleted)
+		require.Len(t, second.PrevKvs, 1)
+		require.Equal(t, base+"c", string(second.PrevKvs[0].Key))
+
+		got, err := cli.Get(ctx, base, clientv3.WithPrefix())
+		require.NoError(t, err)
+		require.Empty(t, got.Kvs)
+	})
+}
