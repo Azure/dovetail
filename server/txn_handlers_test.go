@@ -4,11 +4,79 @@
 package server
 
 import (
+	"math"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
+
+func TestValidateTxnWriteIntervals(t *testing.T) {
+	t.Parallel()
+
+	put := func(key string) *etcdserverpb.RequestOp {
+		return &etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestPut{
+			RequestPut: &etcdserverpb.PutRequest{Key: []byte(key)},
+		}}
+	}
+	deleteRange := func(start, end string) *etcdserverpb.RequestOp {
+		return &etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestDeleteRange{
+			RequestDeleteRange: &etcdserverpb.DeleteRangeRequest{Key: []byte(start), RangeEnd: []byte(end)},
+		}}
+	}
+	nested := func(success, failure []*etcdserverpb.RequestOp) *etcdserverpb.RequestOp {
+		return &etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestTxn{
+			RequestTxn: &etcdserverpb.TxnRequest{Success: success, Failure: failure},
+		}}
+	}
+
+	tests := []struct {
+		name    string
+		request *etcdserverpb.TxnRequest
+		wantErr bool
+	}{
+		{name: "duplicate puts", request: &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{put("a"), put("a")}}, wantErr: true},
+		{name: "put then point delete", request: &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{put("a"), deleteRange("a", "")}}, wantErr: true},
+		{name: "put inside delete range", request: &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{deleteRange("a", "z"), put("m")}}, wantErr: true},
+		{name: "put inside from-key delete", request: &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{deleteRange("a", "\x00"), put("z")}}, wantErr: true},
+		{name: "overlapping deletes allowed", request: &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{deleteRange("a", "m"), deleteRange("h", "z")}}},
+		{name: "same put in mutually exclusive nested branches", request: &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{nested([]*etcdserverpb.RequestOp{put("a")}, []*etcdserverpb.RequestOp{put("a")})}}},
+		{name: "nested put conflicts with parent put", request: &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{nested([]*etcdserverpb.RequestOp{put("a")}, nil), put("a")}}, wantErr: true},
+		{name: "separate nested operations preserve etcd branch validation", request: &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{nested([]*etcdserverpb.RequestOp{put("a")}, nil), nested([]*etcdserverpb.RequestOp{deleteRange("a", "")}, nil)}}},
+		{name: "success and failure branches independent", request: &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{put("a")}, Failure: []*etcdserverpb.RequestOp{put("a")}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateTxnWriteIntervals(tt.request)
+			if !tt.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			require.EqualError(t, err, "rpc error: code = InvalidArgument desc = etcdserver: duplicate key given in txn request")
+		})
+	}
+}
+
+func TestDeleteCandidateQueryLimit(t *testing.T) {
+	t.Parallel()
+	pending := map[string]*pendingEntry{
+		"a": {entry: &RevisionEntry{Type: mvccpb.DELETE}},
+		"b": {entry: &RevisionEntry{Type: mvccpb.DELETE}},
+		"z": {entry: &RevisionEntry{Type: mvccpb.DELETE}},
+		"c": {entry: &RevisionEntry{Type: mvccpb.PUT}},
+	}
+	require.Equal(t, int64(4), deleteCandidateQueryLimit(2, []byte("a"), []byte("d"), pending))
+	require.Equal(t, int64(2), deleteCandidateQueryLimit(2, []byte("d"), []byte("z"), pending))
+	require.Equal(t, int64(0), deleteCandidateQueryLimit(0, []byte("a"), []byte("z"), pending))
+	require.Equal(t, int64(0), deleteCandidateQueryLimit(math.MaxInt64, []byte("a"), []byte("z"), pending))
+}
 
 func TestCompareValues(t *testing.T) {
 	t.Parallel()

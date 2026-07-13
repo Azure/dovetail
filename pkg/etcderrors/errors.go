@@ -16,6 +16,7 @@ var (
 	ErrGRPCFutureRev     = status.Error(codes.OutOfRange, "etcdserver: mvcc: required revision is a future revision")
 	ErrGRPCLeaseProvided = status.Error(codes.InvalidArgument, "etcdserver: lease is provided")
 	ErrGRPCValueProvided = status.Error(codes.InvalidArgument, "etcdserver: value is provided")
+	ErrGRPCDuplicateKey  = status.Error(codes.InvalidArgument, "etcdserver: duplicate key given in txn request")
 	ErrGRPCWatchCanceled = status.Error(codes.Canceled, "etcdserver: watch canceled")
 	ErrTooManyRequests   = status.Error(codes.ResourceExhausted, "etcdserver: too many requests")
 )
