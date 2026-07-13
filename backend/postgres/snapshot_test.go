@@ -236,14 +236,15 @@ func TestHistoricalRevisionFiltersApplyAfterReconstruction(t *testing.T) {
 	for _, build := range []struct {
 		name string
 		fn   func() (string, []interface{})
+		want bool
 	}{
-		{name: "range", fn: func() (string, []interface{}) { return s.buildAtRevisionWithOptionsQuery(42, opts) }},
-		{name: "count", fn: func() (string, []interface{}) { return s.buildAtRevisionCountQuery(42, opts) }},
+		{name: "range", fn: func() (string, []interface{}) { return s.buildAtRevisionWithOptionsQuery(42, opts) }, want: true},
+		{name: "count", fn: func() (string, []interface{}) { return s.buildAtRevisionCountQuery(42, opts) }, want: false},
 	} {
 		build := build
 		t.Run(build.name, func(t *testing.T) {
 			t.Parallel()
-			query, _ := build.fn()
+			query, args := build.fn()
 			innerEnd := strings.Index(query, ") subq")
 			require.Greater(t, innerEnd, 0)
 			inner := query[:innerEnd]
@@ -253,10 +254,17 @@ func TestHistoricalRevisionFiltersApplyAfterReconstruction(t *testing.T) {
 			assert.NotContains(t, inner, "e.mod_revision <=")
 			assert.NotContains(t, inner, "e.create_revision >=")
 			assert.NotContains(t, inner, "e.create_revision <=")
-			assert.Contains(t, outer, "mod_revision >=")
-			assert.Contains(t, outer, "mod_revision <=")
-			assert.Contains(t, outer, "create_revision >=")
-			assert.Contains(t, outer, "create_revision <=")
+			if build.want {
+				assert.Contains(t, outer, "mod_revision >=")
+				assert.Contains(t, outer, "mod_revision <=")
+				assert.Contains(t, outer, "create_revision >=")
+				assert.Contains(t, outer, "create_revision <=")
+				assert.Len(t, args, 7)
+			} else {
+				assert.NotContains(t, outer, "mod_revision")
+				assert.NotContains(t, outer, "create_revision")
+				assert.Equal(t, []interface{}{opts.StartKey, int64(42), opts.EndKey}, args)
+			}
 		})
 	}
 }

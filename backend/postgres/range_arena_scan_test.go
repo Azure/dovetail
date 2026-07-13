@@ -388,10 +388,29 @@ func TestBuildCountQuery_SafeRevisionReconstructsBeforeFiltering(t *testing.T) {
 
 	require.Contains(t, q, "WITH reconstructed AS")
 	require.Contains(t, q, "FROM reconstructed l")
-	require.Contains(t, q, "l.create_revision >= $3")
+	require.NotContains(t, q, "create_revision >=")
 	require.NotContains(t, q, "(SELECT l.key")
 	require.NotContains(t, q, "ORDER BY prior.key ASC)")
-	require.Equal(t, []interface{}{opts.StartKey, int64(90), int64(20)}, args)
+	require.Equal(t, []interface{}{opts.StartKey, int64(90)}, args)
+}
+
+func TestBuildDirectLatestQuery_NonzeroRevisionFilters(t *testing.T) {
+	t.Parallel()
+
+	opts := &backend.RangeQueryOptions{
+		StartKey:          []byte("/a"),
+		EndKey:            []byte("/z"),
+		MinModRevision:    -1,
+		MaxModRevision:    -2,
+		MinCreateRevision: -3,
+		MaxCreateRevision: -4,
+	}
+	query, args := buildDirectLatestQuery(opts, 0)
+	require.Contains(t, query, "l.mod_revision >= $3")
+	require.Contains(t, query, "l.mod_revision <= $4")
+	require.Contains(t, query, "l.create_revision >= $5")
+	require.Contains(t, query, "l.create_revision <= $6")
+	require.Equal(t, []interface{}{opts.StartKey, opts.EndKey, int64(-1), int64(-2), int64(-3), int64(-4)}, args)
 }
 
 func TestRangeLatestDirect_SafeRevisionReconstruction(t *testing.T) {
@@ -543,5 +562,50 @@ func TestRangeLatestDirect_LimitedRangeReturnsExactCount(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 2)
 	require.True(t, more)
+	require.Equal(t, int64(3), count)
+}
+
+func TestRangeLatestDirect_RevisionFiltersDoNotChangeCount(t *testing.T) {
+	pool := testPool(t)
+	defer pool.Close()
+
+	ctx := context.Background()
+	pool.Config().MaxConns = 1
+	conn, err := pool.Acquire(ctx)
+	require.NoError(t, err)
+	_, err = conn.Exec(ctx, `
+		CREATE TEMP TABLE kv_latest (
+			key BYTEA PRIMARY KEY, value BYTEA, event_id BIGINT, revision BIGINT,
+			mod_revision BIGINT, create_revision BIGINT, lease_id BIGINT,
+			version BIGINT, event_type SMALLINT
+		);
+		INSERT INTO kv_latest VALUES
+			('/a', 'a', 1, 1, 1, 1, 0, 1, 0),
+			('/b', 'b', 2, 2, 2, 2, 0, 1, 0),
+			('/c', 'c', 3, 3, 3, 3, 0, 1, 0);
+	`)
+	require.NoError(t, err)
+	conn.Release()
+
+	b := &Backend{readPool: pool}
+	rows, count, more, err := b.RangeLatestDirect(ctx, &backend.RangeQueryOptions{
+		StartKey:       []byte("/"),
+		EndKey:         []byte("0"),
+		MaxModRevision: 1,
+		Limit:          2,
+	}, 0)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.False(t, more)
+	require.Equal(t, int64(3), count)
+
+	rows, count, more, err = b.RangeLatestDirect(ctx, &backend.RangeQueryOptions{
+		StartKey:       []byte("/"),
+		EndKey:         []byte("0"),
+		MaxModRevision: -1,
+	}, 0)
+	require.NoError(t, err)
+	require.Empty(t, rows)
+	require.False(t, more)
 	require.Equal(t, int64(3), count)
 }

@@ -28,6 +28,9 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 		defer s.logRPC(ctx, "Range", "key", string(request.Key), "end", string(request.RangeEnd), "limit", request.Limit, "revision", request.Revision)(err)
 	}
 
+	// etcd treats every non-positive revision as a latest read.
+	request = normalizeRangeRequestRevision(request)
+
 	// Check if the requested revision has been compacted
 	if request.Revision != 0 && request.Revision < s.store.CompactedRevision() {
 		err = etcderrors.ErrGRPCCompacted

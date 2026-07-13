@@ -240,3 +240,75 @@ func TestEtcdCompatibility(t *testing.T) {
 		require.NoError(t, err)
 	})
 }
+
+// TestEtcdCompatibilityRangeCount validates etcd's pre-filter Count contract
+// through the same integration harness used for Dovetail and embedded etcd.
+func TestEtcdCompatibilityRangeCount(t *testing.T) {
+	cli := mustSetup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	prefix := fmt.Sprintf("/range-count-compat-%d/", time.Now().UnixNano())
+	keys := []string{prefix + "a", prefix + "b", prefix + "c", prefix + "d"}
+	revisions := make([]int64, len(keys))
+	for i, key := range keys {
+		resp, err := cli.Put(ctx, key, fmt.Sprintf("value-%d", i))
+		require.NoError(t, err)
+		revisions[i] = resp.Header.Revision
+	}
+
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanupCancel()
+		_, _ = cli.Delete(cleanupCtx, prefix, clientv3.WithPrefix())
+	})
+
+	assertRange := func(name string, key string, opts []clientv3.OpOption, wantKeys []string, wantCount int64, wantMore bool) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			resp, err := cli.Get(ctx, key, opts...)
+			require.NoError(t, err)
+			require.Equal(t, wantCount, resp.Count)
+			require.Equal(t, wantMore, resp.More)
+			require.Len(t, resp.Kvs, len(wantKeys))
+			for i := range wantKeys {
+				require.Equal(t, wantKeys[i], string(resp.Kvs[i].Key))
+			}
+		})
+	}
+
+	prefixOpts := []clientv3.OpOption{clientv3.WithPrefix()}
+	assertRange("limited", prefix, append(prefixOpts, clientv3.WithLimit(2)), keys[:2], 4, true)
+	assertRange("terminal", keys[2], []clientv3.OpOption{clientv3.WithRange(clientv3.GetPrefixRangeEnd(prefix)), clientv3.WithLimit(2)}, keys[2:], 2, false)
+	assertRange("count only ignores limit", prefix, append(prefixOpts, clientv3.WithLimit(2), clientv3.WithCountOnly()), nil, 4, false)
+
+	assertRange("max mod filters KVs not Count", prefix, append(prefixOpts, clientv3.WithMaxModRev(revisions[0]), clientv3.WithLimit(2)), keys[:1], 4, false)
+	assertRange("min mod drives More from filtered KVs", prefix, append(prefixOpts, clientv3.WithMinModRev(revisions[1]), clientv3.WithLimit(2)), keys[1:3], 4, true)
+	assertRange("max create filters KVs not Count", prefix, append(prefixOpts, clientv3.WithMaxCreateRev(revisions[0])), keys[:1], 4, false)
+	assertRange("min create filters KVs not Count", prefix, append(prefixOpts, clientv3.WithMinCreateRev(revisions[3])), keys[3:], 4, false)
+	assertRange("negative max mod excludes all KVs", prefix, append(prefixOpts, clientv3.WithMaxModRev(-1)), nil, 4, false)
+	assertRange("negative max create excludes all KVs", prefix, append(prefixOpts, clientv3.WithMaxCreateRev(-1)), nil, 4, false)
+	assertRange("negative minimums include all KVs", prefix, append(prefixOpts, clientv3.WithMinModRev(-1), clientv3.WithMinCreateRev(-1)), keys, 4, false)
+	assertRange("count only ignores filters", prefix, append(prefixOpts, clientv3.WithMaxModRev(revisions[0]), clientv3.WithCountOnly()), nil, 4, false)
+
+	assertRange("historical filtered Count", prefix, append(prefixOpts, clientv3.WithRev(revisions[2]), clientv3.WithMaxModRev(revisions[0])), keys[:1], 3, false)
+	assertRange("negative revision is latest", prefix, append(prefixOpts, clientv3.WithRev(-1)), keys, 4, false)
+
+	assertRange("exact key filtered", keys[1], []clientv3.OpOption{clientv3.WithMaxModRev(revisions[0])}, nil, 1, false)
+	assertRange("exact key count only", keys[1], []clientv3.OpOption{clientv3.WithCountOnly(), clientv3.WithMaxModRev(revisions[0])}, nil, 1, false)
+	assertRange("exact key keys only", keys[1], []clientv3.OpOption{clientv3.WithKeysOnly()}, keys[1:2], 1, false)
+	assertRange("historical exact key filtered", keys[1], []clientv3.OpOption{clientv3.WithRev(revisions[1]), clientv3.WithMaxModRev(revisions[0])}, nil, 1, false)
+	assertRange("historical exact key count only", keys[1], []clientv3.OpOption{clientv3.WithRev(revisions[1]), clientv3.WithCountOnly()}, nil, 1, false)
+	assertRange("historical exact key keys only", keys[1], []clientv3.OpOption{clientv3.WithRev(revisions[1]), clientv3.WithKeysOnly()}, keys[1:2], 1, false)
+	assertRange("missing exact key", prefix+"missing", nil, nil, 0, false)
+
+	t.Run("transaction negative revision is latest", func(t *testing.T) {
+		resp, err := cli.Txn(ctx).Then(clientv3.OpGet(prefix, clientv3.WithPrefix(), clientv3.WithRev(-1))).Commit()
+		require.NoError(t, err)
+		require.Len(t, resp.Responses, 1)
+		rangeResp := resp.Responses[0].GetResponseRange()
+		require.NotNil(t, rangeResp)
+		require.Equal(t, int64(4), rangeResp.Count)
+		require.Len(t, rangeResp.Kvs, 4)
+	})
+}

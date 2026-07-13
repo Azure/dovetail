@@ -89,7 +89,7 @@ func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQuer
 	}
 
 	count := int64(len(directRows))
-	if hasMore {
+	if hasMore || opts.HasRevisionFilters() {
 		countQuery, countArgs := buildCountQuery(opts, safeRevision)
 		if err := b.readPool.QueryRow(ctx, countQuery, countArgs...).Scan(&count); err != nil {
 			return nil, 0, false, fmt.Errorf("range count query failed: %w", err)
@@ -140,7 +140,7 @@ func (b *Backend) RangeLatestDirectEncoded(ctx context.Context, opts *backend.Ra
 	rows.Close()
 
 	count := encoded
-	if hasMore {
+	if hasMore || opts.HasRevisionFilters() {
 		countQuery, countArgs := buildCountQuery(opts, safeRevision)
 		if err := b.readPool.QueryRow(ctx, countQuery, countArgs...).Scan(&count); err != nil {
 			return 0, false, fmt.Errorf("range count query failed: %w", err)
@@ -219,22 +219,22 @@ func buildDirectLatestQueryWithBranchOrder(opts *backend.RangeQueryOptions, safe
 	}
 
 	// Revision filters against kv_latest's denormalized columns.
-	if opts.MinModRevision > 0 {
+	if opts.MinModRevision != 0 {
 		whereClause += fmt.Sprintf(" AND l.mod_revision >= $%d", argNum)
 		args = append(args, opts.MinModRevision)
 		argNum++
 	}
-	if opts.MaxModRevision > 0 {
+	if opts.MaxModRevision != 0 {
 		whereClause += fmt.Sprintf(" AND l.mod_revision <= $%d", argNum)
 		args = append(args, opts.MaxModRevision)
 		argNum++
 	}
-	if opts.MinCreateRevision > 0 {
+	if opts.MinCreateRevision != 0 {
 		whereClause += fmt.Sprintf(" AND l.create_revision >= $%d", argNum)
 		args = append(args, opts.MinCreateRevision)
 		argNum++
 	}
-	if opts.MaxCreateRevision > 0 {
+	if opts.MaxCreateRevision != 0 {
 		whereClause += fmt.Sprintf(" AND l.create_revision <= $%d", argNum)
 		args = append(args, opts.MaxCreateRevision)
 		argNum++
@@ -284,27 +284,6 @@ func buildCountQuery(opts *backend.RangeQueryOptions, safeRevision int64) (strin
 		fromClause = "reconstructed l"
 		args = append(args, safeRevision)
 		argNum++
-	}
-
-	// Revision filters
-	if opts.MinModRevision > 0 {
-		whereClause += fmt.Sprintf(" AND l.mod_revision >= $%d", argNum)
-		args = append(args, opts.MinModRevision)
-		argNum++
-	}
-	if opts.MaxModRevision > 0 {
-		whereClause += fmt.Sprintf(" AND l.mod_revision <= $%d", argNum)
-		args = append(args, opts.MaxModRevision)
-		argNum++
-	}
-	if opts.MinCreateRevision > 0 {
-		whereClause += fmt.Sprintf(" AND l.create_revision >= $%d", argNum)
-		args = append(args, opts.MinCreateRevision)
-		argNum++
-	}
-	if opts.MaxCreateRevision > 0 {
-		whereClause += fmt.Sprintf(" AND l.create_revision <= $%d", argNum)
-		args = append(args, opts.MaxCreateRevision)
 	}
 
 	query := fmt.Sprintf(`%s

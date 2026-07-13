@@ -713,6 +713,12 @@ type RangeQueryOptions struct {
 	KeysOnly          bool
 }
 
+// HasRevisionFilters reports whether etcd response-level revision filtering is requested.
+func (o *RangeQueryOptions) HasRevisionFilters() bool {
+	return o.MinModRevision != 0 || o.MaxModRevision != 0 ||
+		o.MinCreateRevision != 0 || o.MaxCreateRevision != 0
+}
+
 // DirectRangeEncoder consumes one latest-range row synchronously. Implementations
 // must copy key and value before returning; the source storage may reuse them.
 type DirectRangeEncoder interface {
