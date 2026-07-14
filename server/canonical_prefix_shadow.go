@@ -58,6 +58,14 @@ type canonicalPrefixShadowMetrics struct {
 	verificationDurationNS  atomic.Uint64
 	verificationRevision    atomic.Int64
 	verificationSuccessUnix atomic.Int64
+
+	// Serving metrics. A hit is a request answered from the in-memory snapshot
+	// with zero COUNT SQL. Misses fall through to the authoritative SQL path.
+	servingCountOnlyHits  atomic.Uint64
+	servingListTotalHits  atomic.Uint64
+	servingMissNil        atomic.Uint64
+	servingMissRevision   atomic.Uint64
+	servingMissIneligible atomic.Uint64
 }
 
 // canonicalPrefixShadow is mutation-fed and deliberately non-serving. PostgreSQL
@@ -178,6 +186,32 @@ func (s *canonicalPrefixShadow) prime(ctx context.Context, allowRestoring bool) 
 	s.publishLocked(snapshot)
 	s.metrics.primeSuccesses.Add(1)
 	return nil
+}
+
+// TryCount returns the exact live-key count for prefix at responseRevision from
+// the in-memory snapshot, or ok=false if the shadow cannot authoritatively
+// answer (not ready, lagging the requested revision, or structurally
+// ineligible). A miss is safe: callers fall through to the authoritative SQL
+// count. Misses are classified for observability.
+func (s *canonicalPrefixShadow) TryCount(prefix []byte, responseRevision int64) (int64, bool) {
+	snap := s.snapshot.Load()
+	if snap == nil {
+		s.metrics.servingMissNil.Add(1)
+		return 0, false
+	}
+	// The header/data revision and the count revision must be identical; this
+	// equality is the hard etcd-revision invariant and must never be loosened
+	// to <= to chase hit-rate, or Count and Header.Revision would diverge.
+	if snap.indexedRevision != responseRevision {
+		s.metrics.servingMissRevision.Add(1)
+		return 0, false
+	}
+	count, ok := snap.Count(prefix)
+	if !ok || count > math.MaxInt64 {
+		s.metrics.servingMissIneligible.Add(1)
+		return 0, false
+	}
+	return int64(count), true
 }
 
 func (s *canonicalPrefixShadow) captureMutationGeneration() (uint64, bool) {

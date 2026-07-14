@@ -303,6 +303,29 @@ func (s *Store) SafeRevision() int64 {
 	return s.revisionSequencer.SafeRevision()
 }
 
+// CanonicalPrefixCount returns the exact live-key count for a canonical
+// Kubernetes prefix at responseRevision from the in-memory shadow, or ok=false
+// when the shadow is disabled/not ready/lagging/ineligible. A false result is
+// safe: callers fall through to the authoritative SQL COUNT path.
+func (s *Store) CanonicalPrefixCount(prefix []byte, responseRevision int64) (int64, bool) {
+	if s.canonicalPrefixShadow == nil {
+		return 0, false
+	}
+	return s.canonicalPrefixShadow.TryCount(prefix, responseRevision)
+}
+
+func (s *Store) recordCanonicalCountOnlyHit() {
+	if s.canonicalPrefixShadow != nil {
+		s.canonicalPrefixShadow.metrics.servingCountOnlyHits.Add(1)
+	}
+}
+
+func (s *Store) recordCanonicalListTotalHit() {
+	if s.canonicalPrefixShadow != nil {
+		s.canonicalPrefixShadow.metrics.servingListTotalHits.Add(1)
+	}
+}
+
 // WaitForRevision blocks until SafeRevision >= rev or ctx is cancelled.
 // Used by the command queue to guarantee read-after-write consistency.
 func (s *Store) WaitForRevision(ctx context.Context, rev int64) error {

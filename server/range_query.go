@@ -17,7 +17,7 @@ import (
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
-func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.RangeRequest, responseRevision int64) (*etcdserverpb.RangeResponse, error) {
+func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.RangeRequest, responseRevision int64, allowShadowServe bool) (*etcdserverpb.RangeResponse, error) {
 	request = normalizeRangeRequestRevision(request)
 	resp := &etcdserverpb.RangeResponse{Header: newResponseHeaderRevision(s.clusterInfo, responseRevision)}
 
@@ -27,7 +27,7 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 	if request.Revision == 0 && len(request.RangeEnd) > 0 {
 		if store, ok := s.store.(*Store); ok {
 			if _, isPG := store.backend.(*postgres.Backend); isPG {
-				return s.executeRangeDirect(ctx, request, resp, store, responseRevision)
+				return s.executeRangeDirect(ctx, request, resp, store, responseRevision, allowShadowServe)
 			}
 		}
 	}
@@ -235,7 +235,29 @@ func rangeKeyValueMatchesRequest(kv *mvccpb.KeyValue, request *etcdserverpb.Rang
 // executeRangeDirect handles latest Range queries by serving them directly from
 // kv_latest through the read pool (one pooled query per request; pgxpool blocks on
 // Acquire when the pool is saturated, bounding concurrency to the pool size).
-func (s *Server) executeRangeDirect(ctx context.Context, request *etcdserverpb.RangeRequest, resp *etcdserverpb.RangeResponse, store *Store, responseRevision int64) (*etcdserverpb.RangeResponse, error) {
+func (s *Server) executeRangeDirect(ctx context.Context, request *etcdserverpb.RangeRequest, resp *etcdserverpb.RangeResponse, store *Store, responseRevision int64, allowShadowServe bool) (*etcdserverpb.RangeResponse, error) {
+	// Shadow serving is eligible only on the leader/single-instance, for
+	// top-level (non-Txn) canonical /registry/.../ prefix ranges whose range end
+	// is the exact prefix successor. The classifier is a superset of what the
+	// shadow can answer; TryCount returns ok=false for anything it cannot serve
+	// exactly (not ready, lagging the pinned revision, or deeper than maxDepth),
+	// so a miss safely falls through to the authoritative SQL COUNT path.
+	shadowEligible := allowShadowServe && !s.isFollower() &&
+		isCanonicalKubernetesPrefixRange(request.Key, request.RangeEnd)
+
+	// CountOnly fast path: evaluated BEFORE the read-pool admission acquire so a
+	// memory-served count consumes no pool slot and does not couple to pgxpool
+	// saturation. The count and Header.Revision are both pinned to
+	// responseRevision (== SafeRevision on the leader), matching etcd semantics.
+	if shadowEligible && request.CountOnly {
+		if count, ok := store.CanonicalPrefixCount(request.Key, responseRevision); ok {
+			resp.Count = count
+			resp.More = false
+			store.recordCanonicalCountOnlyHit()
+			return resp, nil
+		}
+	}
+
 	release, err := s.acquireRangeAdmission(ctx, request.CountOnly)
 	if err != nil {
 		return nil, err
@@ -243,6 +265,18 @@ func (s *Server) executeRangeDirect(ctx context.Context, request *etcdserverpb.R
 	defer release()
 
 	opts := buildRangeQueryOptions(request)
+
+	// List total: use the shadow's pre-filter live-key total (pinned to the same
+	// revision as this page) as the returned Count, suppressing the SQL COUNT(*).
+	// Page rows and More are still computed from the Limit+1 SQL page. This is
+	// correct with or without revision filters because etcd Count is pre-filter.
+	if shadowEligible && !request.CountOnly {
+		if count, ok := store.CanonicalPrefixCount(request.Key, responseRevision); ok {
+			c := count
+			opts.KnownCount = &c
+			store.recordCanonicalListTotalHit()
+		}
+	}
 
 	// Single-hop direct-latest path: full serving data (including value) comes
 	// straight from kv_latest in a single hop (no second fetch from kv_events).

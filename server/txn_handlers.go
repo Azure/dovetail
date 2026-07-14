@@ -378,7 +378,7 @@ func (s *Server) compareInt64(a, b int64, result etcdserverpb.Compare_CompareRes
 func (s *Server) executeOperation(ctx context.Context, txn *Transaction, op *etcdserverpb.RequestOp, revision int64) (*etcdserverpb.ResponseOp, error) {
 	switch req := op.Request.(type) {
 	case *etcdserverpb.RequestOp_RequestRange:
-		resp, err := s.executeRangeInTxn(ctx, req.RequestRange, revision)
+		resp, err := s.executeRangeInTxn(ctx, req.RequestRange, revision, false)
 		if err != nil {
 			return nil, err
 		}

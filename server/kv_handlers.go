@@ -71,7 +71,7 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 		// kv_latest row has since been overwritten by a newer revision.
 		responseRevision = request.Revision
 	}
-	resp, err = s.executeRangeInTxn(ctx, request, responseRevision)
+	resp, err = s.executeRangeInTxn(ctx, request, responseRevision, true)
 	if err != nil {
 		return nil, err
 	}
