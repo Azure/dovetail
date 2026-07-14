@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Azure/dovetail/backend"
-	"github.com/Azure/dovetail/backend/postgres"
 )
 
 func testCanonicalPrefixConfig() canonicalPrefixConfig {
@@ -81,17 +80,121 @@ func mustCanonicalPrefixRangeEnd(t *testing.T, prefix []byte) []byte {
 	return end
 }
 
-func TestApplyCanonicalShadowEvents(t *testing.T) {
+func TestCanonicalPrefixShadowCommittedTransitions(t *testing.T) {
 	t.Parallel()
 	builder, err := newCanonicalPrefixBuilder(testCanonicalPrefixConfig())
 	require.NoError(t, err)
+	shadow := &canonicalPrefixShadow{config: builder.config, builder: builder, indexedRevision: 1, pending: make(map[int64][]canonicalPrefixDelta)}
+	shadow.RecordCommitted(0, []backend.LiveTransition{{Revision: 2, Key: []byte("/registry/pods/default/pod-a"), IsLive: true}})
+	require.Len(t, shadow.pending, 1)
+	require.Equal(t, int64(1), shadow.pending[2][0].delta)
+}
+
+func TestCanonicalPrefixShadowNetsReverseCommitOrder(t *testing.T) {
+	t.Parallel()
+
+	t.Run("absent key delete then create revisions", func(t *testing.T) {
+		builder, err := newCanonicalPrefixBuilder(testCanonicalPrefixConfig())
+		require.NoError(t, err)
+		shadow := &canonicalPrefixShadow{
+			config: builder.config, builder: builder, indexedRevision: 0,
+			pending: make(map[int64][]canonicalPrefixDelta),
+		}
+		// Revision 2 physically commits first and creates the key. Revision 1
+		// commits second and deletes it. The net cardinality through revision 2
+		// is unchanged even though applying the transitions in revision order
+		// would temporarily underflow.
+		shadow.RecordCommitted(0, []backend.LiveTransition{{
+			Revision: 2, Key: []byte("/registry/pods/default/pod-a"), IsLive: true,
+		}})
+		shadow.RecordCommitted(0, []backend.LiveTransition{{
+			Revision: 1, Key: []byte("/registry/pods/default/pod-a"), WasLive: true,
+		}})
+		shadow.store = &Store{revisionSequencer: NewRevisionSequencer(nil, "test")}
+		shadow.store.revisionSequencer.visibleRevision.Store(2)
+		shadow.advance()
+
+		require.False(t, shadow.poisoned)
+		require.Equal(t, int64(2), shadow.snapshot.Load().indexedRevision)
+		count, known := shadow.snapshot.Load().Count([]byte("/registry/pods/"))
+		require.True(t, known)
+		require.Zero(t, count)
+	})
+
+	t.Run("live key update then delete revisions", func(t *testing.T) {
+		builder, err := newCanonicalPrefixBuilder(testCanonicalPrefixConfig())
+		require.NoError(t, err)
+		key := []byte("/registry/pods/default/pod-a")
+		require.NoError(t, builder.Apply(key, 1))
+		shadow := &canonicalPrefixShadow{
+			config: builder.config, builder: builder, indexedRevision: 0,
+			pending: make(map[int64][]canonicalPrefixDelta),
+		}
+		shadow.RecordCommitted(0, []backend.LiveTransition{{
+			Revision: 2, Key: key, WasLive: true, IsLive: true,
+		}})
+		shadow.RecordCommitted(0, []backend.LiveTransition{{
+			Revision: 1, Key: key, WasLive: true,
+		}})
+		shadow.store = &Store{revisionSequencer: NewRevisionSequencer(nil, "test")}
+		shadow.store.revisionSequencer.visibleRevision.Store(2)
+		shadow.advance()
+
+		require.False(t, shadow.poisoned)
+		count, known := shadow.snapshot.Load().Count([]byte("/registry/pods/"))
+		require.True(t, known)
+		require.Zero(t, count)
+	})
+}
+
+func TestCanonicalPrefixShadowWaitsForCompletePhysicalTransitionChain(t *testing.T) {
+	t.Parallel()
+	builder, err := newCanonicalPrefixBuilder(testCanonicalPrefixConfig())
+	require.NoError(t, err)
+	shadow := &canonicalPrefixShadow{
+		config: builder.config, builder: builder, indexedRevision: 0,
+		pending: make(map[int64][]canonicalPrefixDelta),
+	}
 	key := []byte("/registry/pods/default/pod-a")
-	require.NoError(t, applyCanonicalShadowEvents(builder, []postgres.CanonicalShadowEvent{
-		{Key: key, EventType: backend.EventTypePut, Version: 1},
-		{Key: key, EventType: backend.EventTypePut, Version: 2},
-		{Key: key, EventType: backend.EventTypeDelete, Version: 2},
-	}))
-	require.Empty(t, builder.counts)
+	shadow.RecordCommitted(0, []backend.LiveTransition{{Revision: 2, Key: key, IsLive: true}})
+	shadow.RecordCommitted(0, []backend.LiveTransition{{Revision: 1, Key: key, WasLive: true}})
+	shadow.store = &Store{revisionSequencer: NewRevisionSequencer(nil, "test")}
+
+	shadow.store.revisionSequencer.visibleRevision.Store(1)
+	shadow.advance()
+	require.False(t, shadow.poisoned)
+	require.Nil(t, shadow.snapshot.Load())
+	require.Len(t, shadow.pending, 2)
+
+	shadow.store.revisionSequencer.visibleRevision.Store(2)
+	shadow.advance()
+	require.False(t, shadow.poisoned)
+	require.Equal(t, int64(2), shadow.snapshot.Load().indexedRevision)
+	count, known := shadow.snapshot.Load().Count([]byte("/registry/pods/"))
+	require.True(t, known)
+	require.Zero(t, count)
+}
+
+func TestCanonicalPrefixShadowActiveMutationBlocksPublication(t *testing.T) {
+	builder, err := newCanonicalPrefixBuilder(testCanonicalPrefixConfig())
+	require.NoError(t, err)
+	shadow := &canonicalPrefixShadow{
+		config: builder.config, builder: builder, indexedRevision: 1,
+		pending: make(map[int64][]canonicalPrefixDelta),
+	}
+	snapshot, err := builder.Snapshot(1, 0)
+	require.NoError(t, err)
+	shadow.publishLocked(snapshot)
+	_, tracked := shadow.captureMutationGeneration()
+	require.True(t, tracked)
+	shadow.RecordCommitted(0, []backend.LiveTransition{{Revision: 2, Key: []byte("/registry/pods/default/a"), IsLive: true}})
+	shadow.store = &Store{revisionSequencer: NewRevisionSequencer(nil, "test")}
+	shadow.store.revisionSequencer.visibleRevision.Store(2)
+	shadow.advance()
+	require.Equal(t, int64(1), shadow.snapshot.Load().indexedRevision)
+	shadow.finishMutation()
+	shadow.advance()
+	require.Equal(t, int64(2), shadow.snapshot.Load().indexedRevision)
 }
 
 func TestCanonicalPrefixCounterCountAllocs(t *testing.T) {
@@ -113,13 +216,20 @@ func TestCanonicalPrefixShadowPublicationInvalidation(t *testing.T) {
 	require.NoError(t, builder.Apply([]byte("/registry/pods/default/pod-a"), 1))
 
 	for range 100 {
-		shadow := &canonicalPrefixShadow{config: builder.config}
+		shadow := &canonicalPrefixShadow{config: builder.config, builder: builder, pending: make(map[int64][]canonicalPrefixDelta)}
 		generation := shadow.generation.Load()
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_ = shadow.publishGeneration(builder, 42, generation)
+			snapshot, snapshotErr := builder.Snapshot(42, generation)
+			if snapshotErr == nil {
+				shadow.state.Lock()
+				if generation == shadow.generation.Load() {
+					shadow.publishLocked(snapshot)
+				}
+				shadow.state.Unlock()
+			}
 		}()
 		go func() {
 			defer wg.Done()
@@ -133,25 +243,17 @@ func TestCanonicalPrefixShadowPublicationInvalidation(t *testing.T) {
 	}
 }
 
-func TestCanonicalPrefixShadowCompactionInvalidation(t *testing.T) {
+func TestCanonicalPrefixShadowCompactionDoesNotInvalidate(t *testing.T) {
 	t.Parallel()
 	builder, err := newCanonicalPrefixBuilder(testCanonicalPrefixConfig())
 	require.NoError(t, err)
-	shadow := &canonicalPrefixShadow{config: builder.config}
-	shadow.InvalidateCompacted(1)
-	require.Equal(t, uint64(1), shadow.generation.Load())
-	require.Equal(t, uint64(1), shadow.metrics.compactionInvalidations.Load())
-	require.Error(t, shadow.publishGeneration(builder, 42, 0))
-	require.Nil(t, shadow.snapshot.Load())
-	require.NoError(t, shadow.publishGeneration(builder, 42, shadow.generation.Load()))
-
-	shadow.InvalidateCompacted(42)
+	shadow := &canonicalPrefixShadow{config: builder.config, builder: builder, pending: make(map[int64][]canonicalPrefixDelta)}
+	snapshot, err := builder.Snapshot(42, 0)
+	require.NoError(t, err)
+	shadow.publishLocked(snapshot)
+	// Compaction has no shadow hook; the immutable live-count snapshot remains valid.
 	require.NotNil(t, shadow.snapshot.Load())
-	shadow.InvalidateCompacted(43)
-	require.Nil(t, shadow.snapshot.Load())
-	require.False(t, shadow.metrics.ready.Load())
-	require.Equal(t, uint64(2), shadow.metrics.compactionInvalidations.Load())
-	require.Equal(t, shadow.generation.Load(), shadow.metrics.generation.Load())
+	require.Equal(t, int64(42), shadow.snapshot.Load().indexedRevision)
 }
 
 func TestCanonicalPrefixShadowAuditComparisons(t *testing.T) {

@@ -7,10 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
-	"sort"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -19,9 +16,8 @@ import (
 )
 
 var (
-	ErrCanonicalShadowCompacted        = errors.New("canonical prefix shadow history compacted")
-	ErrCanonicalShadowInvalidEvent     = errors.New("invalid canonical prefix shadow event")
-	ErrCanonicalShadowRevisionTooLarge = errors.New("canonical prefix shadow revision exceeds page size")
+	ErrCanonicalShadowCompacted    = errors.New("canonical prefix shadow history compacted")
+	ErrCanonicalShadowInvalidEvent = errors.New("invalid canonical prefix shadow event")
 )
 
 type CanonicalShadowRange struct {
@@ -29,19 +25,48 @@ type CanonicalShadowRange struct {
 	End   []byte
 }
 
-type CanonicalShadowEvent struct {
-	Revision  int64
-	EventID   int64
-	Key       []byte
-	EventType backend.EventType
-	Version   int64
-}
-
-type CanonicalShadowPage struct {
-	Events          []CanonicalShadowEvent
-	CompleteThrough int64
-	CaughtUp        bool
-	QueryDuration   time.Duration
+// PrimeCurrentCanonicalShadow visits the current live key set and captures its
+// maximum committed revision in the same repeatable-read snapshot. It does not
+// read kv_events except for the revision aggregate and performs no event replay.
+func (b *Backend) PrimeCurrentCanonicalShadow(ctx context.Context, ranges []CanonicalShadowRange, visit func([]byte) error) (int64, []int64, error) {
+	if len(ranges) == 0 || visit == nil {
+		return 0, nil, fmt.Errorf("%w: invalid current prime arguments", ErrCanonicalShadowInvalidEvent)
+	}
+	var revision int64
+	counts := make([]int64, len(ranges))
+	err := b.withCanonicalShadowSnapshot(ctx, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(revision), 0) FROM kv_events`).Scan(&revision); err != nil {
+			return fmt.Errorf("failed to read canonical shadow baseline revision: %w", err)
+		}
+		bounds, args := shadowRangePredicate("l", ranges, 1)
+		rows, err := tx.Query(ctx, fmt.Sprintf(`SELECT l.key FROM kv_latest l WHERE l.event_type = 0 AND %s ORDER BY l.key`, bounds), args...)
+		if err != nil {
+			return fmt.Errorf("failed to query current canonical shadow baseline: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var key []byte
+			if err := rows.Scan(&key); err != nil {
+				return fmt.Errorf("failed to scan current canonical shadow baseline: %w", err)
+			}
+			if len(key) == 0 {
+				return fmt.Errorf("%w: empty baseline key", ErrCanonicalShadowInvalidEvent)
+			}
+			if err := visit(key); err != nil {
+				return err
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("current canonical shadow baseline iteration failed: %w", err)
+		}
+		for i, keyRange := range ranges {
+			if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM kv_latest WHERE event_type = 0 AND key >= $1 AND key < $2`, keyRange.Start, keyRange.End).Scan(&counts[i]); err != nil {
+				return fmt.Errorf("failed to count current canonical shadow baseline: %w", err)
+			}
+		}
+		return nil
+	})
+	return revision, counts, err
 }
 
 func shadowRangePredicate(alias string, ranges []CanonicalShadowRange, firstArg int) (string, []any) {
@@ -178,85 +203,6 @@ func primeCanonicalShadowTx(ctx context.Context, tx pgx.Tx, revision int64, rang
 	return nil
 }
 
-// ReadCanonicalShadowPage returns only complete revisions. If LIMIT+1 lands
-// inside a revision, that entire revision is withheld for the next page.
-func (b *Backend) ReadCanonicalShadowPage(ctx context.Context, afterRevision, throughRevision int64, ranges []CanonicalShadowRange, pageSize int) (CanonicalShadowPage, error) {
-	if afterRevision < 0 || throughRevision < afterRevision || len(ranges) == 0 || pageSize <= 0 || pageSize == math.MaxInt {
-		return CanonicalShadowPage{}, fmt.Errorf("%w: invalid page arguments", ErrCanonicalShadowInvalidEvent)
-	}
-	var result CanonicalShadowPage
-	started := time.Now()
-	err := b.withCanonicalShadowSnapshot(ctx, func(tx pgx.Tx) error {
-		compacted, err := durableCompactedRevision(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if compacted > afterRevision+1 {
-			return fmt.Errorf("%w: compacted=%d cursor=%d", ErrCanonicalShadowCompacted, compacted, afterRevision)
-		}
-		bounds, boundArgs := shadowRangePredicate("e", ranges, 3)
-		args := []any{afterRevision, throughRevision}
-		args = append(args, boundArgs...)
-		args = append(args, pageSize+1)
-		query := fmt.Sprintf(`
-			SELECT e.revision, e.event_id, e.key, e.event_type, e.version
-			FROM kv_events e
-			WHERE e.revision > $1 AND e.revision <= $2 AND %s
-			  AND (
-				e.event_type IS NULL OR e.event_type NOT IN (0, 1) OR
-				e.version IS NULL OR e.version <= 0 OR
-				e.event_type = 1 OR (e.event_type = 0 AND e.version = 1)
-			  )
-			ORDER BY e.revision, e.event_id
-			LIMIT $%d`, bounds, 3+len(boundArgs))
-		rows, err := tx.Query(ctx, query, args...)
-		if err != nil {
-			return fmt.Errorf("failed to query canonical shadow events: %w", err)
-		}
-		defer rows.Close()
-		events := make([]CanonicalShadowEvent, 0, pageSize+1)
-		for rows.Next() {
-			var event CanonicalShadowEvent
-			var eventType pgtype.Int2
-			var version pgtype.Int8
-			if err := rows.Scan(&event.Revision, &event.EventID, &event.Key, &eventType, &version); err != nil {
-				return fmt.Errorf("failed to scan canonical shadow event: %w", err)
-			}
-			if !eventType.Valid || !version.Valid {
-				return fmt.Errorf("%w: null event metadata at revision %d", ErrCanonicalShadowInvalidEvent, event.Revision)
-			}
-			event.EventType = backend.EventType(eventType.Int16)
-			event.Version = version.Int64
-			if event.Revision <= 0 || event.EventID <= 0 || len(event.Key) == 0 || event.Version <= 0 ||
-				(event.EventType == backend.EventTypePut && event.Version != 1) ||
-				(event.EventType != backend.EventTypePut && event.EventType != backend.EventTypeDelete) {
-				return fmt.Errorf("%w: malformed event at revision %d", ErrCanonicalShadowInvalidEvent, event.Revision)
-			}
-			event.Key = append([]byte(nil), event.Key...)
-			events = append(events, event)
-		}
-		if err := rows.Err(); err != nil {
-			return fmt.Errorf("canonical shadow event iteration failed: %w", err)
-		}
-		if len(events) <= pageSize {
-			result.Events = events
-			result.CompleteThrough = throughRevision
-			result.CaughtUp = true
-			return nil
-		}
-		boundary := events[pageSize].Revision
-		cut := sortSearchRevision(events, boundary)
-		if cut == 0 {
-			return fmt.Errorf("%w: revision %d", ErrCanonicalShadowRevisionTooLarge, boundary)
-		}
-		result.Events = events[:cut]
-		result.CompleteThrough = events[cut-1].Revision
-		return nil
-	})
-	result.QueryDuration = time.Since(started)
-	return result, err
-}
-
 // AuditCanonicalShadowAtRevision rebuilds the authoritative live-key stream and
 // verifies root counts in one repeatable-read snapshot at revision.
 func (b *Backend) AuditCanonicalShadowAtRevision(ctx context.Context, revision int64, ranges []CanonicalShadowRange, visit func([]byte) error) ([]int64, error) {
@@ -288,10 +234,6 @@ func (b *Backend) AuditCanonicalShadowAtRevision(ctx context.Context, revision i
 		return nil
 	})
 	return counts, err
-}
-
-func sortSearchRevision(events []CanonicalShadowEvent, revision int64) int {
-	return sort.Search(len(events), func(i int) bool { return events[i].Revision >= revision })
 }
 
 func (b *Backend) CountCanonicalShadowAtRevision(ctx context.Context, revision int64, keyRange CanonicalShadowRange) (int64, error) {

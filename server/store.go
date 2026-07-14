@@ -85,6 +85,8 @@ func releaseTransaction(t *Transaction) {
 	t.backendTxn = nil
 	t.prefetchedData = nil
 	t.store = nil
+	t.shadowGeneration = 0
+	t.trackShadowTransitions = false
 	t.transactionManager = nil
 	t.watchRegistry = nil
 	transactionPool.Put(t)
@@ -439,6 +441,9 @@ func (s *Store) Open(ctx context.Context) error {
 				return fmt.Errorf("failed to configure canonical prefix shadow: %w", err)
 			}
 			s.canonicalPrefixShadow = shadow
+			if err := shadow.Prime(ctx); err != nil {
+				logger.WarnContext(ctx, "canonical prefix shadow initial prime failed", "error", err)
+			}
 			shadow.Start(ctx)
 		}
 	}
@@ -567,6 +572,9 @@ func (s *Store) BeginLease(ctx context.Context) (*Transaction, error) {
 		pendingLatest:      make(map[string]*pendingEntry, pendingLatestMapPreSize),
 		queuedEntries:      make([]queuedEntry, 0, queuedEntriesPreAllocCapacity),
 	}
+	if s.canonicalPrefixShadow != nil {
+		t.shadowGeneration, t.trackShadowTransitions = s.canonicalPrefixShadow.captureMutationGeneration()
+	}
 
 	return t, nil
 }
@@ -607,6 +615,9 @@ func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transac
 	t.watchRegistry = s.watchRegistry
 	t.transactionManager = s
 	t.store = s
+	if s.canonicalPrefixShadow != nil {
+		t.shadowGeneration, t.trackShadowTransitions = s.canonicalPrefixShadow.captureMutationGeneration()
+	}
 	atomic.StoreInt64(&t.finalized, 0)
 	t.prefetchedData = nil
 	// pendingLatest (cleared) and queuedEntries ([:0]) were reset on release.
@@ -741,9 +752,6 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 
 	// Update cached value after successful commit
 	atomic.StoreInt64(&s.compactedRevision, revision)
-	if s.canonicalPrefixShadow != nil {
-		s.canonicalPrefixShadow.InvalidateCompacted(revision)
-	}
 
 	// Broadcast compaction advance to other instances via pg_notify
 	s.broadcastCompaction(revision)
@@ -1109,9 +1117,6 @@ func (s *Store) listenForCompactionUpdates(ctx context.Context) {
 		currentCompacted := atomic.LoadInt64(&s.compactedRevision)
 		if newCompactedRevision > currentCompacted {
 			atomic.StoreInt64(&s.compactedRevision, newCompactedRevision)
-			if s.canonicalPrefixShadow != nil {
-				s.canonicalPrefixShadow.InvalidateCompacted(newCompactedRevision)
-			}
 
 			if logger.IsDebug() {
 				logger.Debug("Compacted revision updated from notification",

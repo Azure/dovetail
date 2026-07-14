@@ -5,196 +5,188 @@ package postgres
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/Azure/dovetail/backend"
 )
 
-func TestSortSearchRevision(t *testing.T) {
-	t.Parallel()
-	events := []CanonicalShadowEvent{{Revision: 2}, {Revision: 2}, {Revision: 4}, {Revision: 5}}
-	require.Equal(t, 0, sortSearchRevision(events, 2))
-	require.Equal(t, 2, sortSearchRevision(events, 3))
-	require.Equal(t, 2, sortSearchRevision(events, 4))
-	require.Equal(t, 4, sortSearchRevision(events, 6))
-}
-
-func TestCanonicalShadowPostgresLifecycle(t *testing.T) {
+func TestCanonicalShadowPostgresCurrentPrime(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires PostgreSQL")
 	}
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		dsn = "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=dovetail sslmode=disable"
-	}
-	be, err := NewBackend(dsn, PoolConfig{WriteMaxConns: 1, ReadMaxConns: 1})
-	if err != nil {
-		t.Skipf("unable to create PostgreSQL backend: %v", err)
-	}
-	defer be.Close()
+	be := canonicalShadowTestBackend(t)
 	ctx := context.Background()
-	if err := be.GetPool().Ping(ctx); err != nil {
-		t.Skipf("unable to ping PostgreSQL: %v", err)
-	}
-
 	conn, err := be.GetReadPool().Acquire(ctx)
 	require.NoError(t, err)
 	_, err = conn.Exec(ctx, `
-		CREATE TEMP TABLE kv_compaction (id int PRIMARY KEY, compacted_revision bigint NOT NULL);
-		CREATE TEMP TABLE kv_latest (
-			key bytea PRIMARY KEY, event_id bigint, revision bigint, mod_revision bigint,
-			create_revision bigint, lease_id bigint, version bigint, event_type smallint,
-			value bytea, prev_event_id bigint
-		);
-		CREATE TEMP TABLE kv_events (
-			revision bigint, event_id bigint, key bytea, event_type smallint, version bigint,
-			value bytea, PRIMARY KEY(revision,event_id)
-		);
-		INSERT INTO kv_compaction VALUES (1,0);
-		INSERT INTO kv_latest VALUES
-			('/registry/pods/default/a',1,1,1,1,0,1,0,'a',0),
-			('/registry/pods/default/b',2,2,2,2,0,1,0,'b',0),
-			('/registry/pods/default/future',3,3,3,3,0,1,0,'future',0);
-		INSERT INTO kv_events VALUES
-			(1,1,'/registry/pods/default/a',0,1,'a'),
-			(2,2,'/registry/pods/default/b',0,1,'b'),
-			(3,3,'/registry/pods/default/future',0,1,'future');
-	`)
-	require.NoError(t, err)
-
-	// Keep the backend's read pool pinned to this connection so every operation
-	// sees the session-local fixture tables.
-	conn.Release()
-	rangeRoot := CanonicalShadowRange{Start: []byte("/registry/"), End: []byte("/registry0")}
-	var keys []string
-	require.NoError(t, be.PrimeCanonicalShadow(ctx, 2, []CanonicalShadowRange{rangeRoot}, func(key []byte) error {
-		keys = append(keys, string(key))
-		return nil
-	}))
-	require.Equal(t, []string{"/registry/pods/default/a", "/registry/pods/default/b"}, keys)
-	count, err := be.CountCanonicalShadowAtRevision(ctx, 2, rangeRoot)
-	require.NoError(t, err)
-	require.Equal(t, int64(2), count)
-
-	poolConn, err := be.readPool.Acquire(ctx)
-	require.NoError(t, err)
-	_, err = poolConn.Exec(ctx, `
-		INSERT INTO kv_events VALUES
-			(4,4,'/registry/pods/default/a',1,2,NULL),
-			(4,7,'/registry/pods/default/b',0,2,'b-updated'),
-			(5,5,'/registry/pods/default/c',0,1,'c'),
-			(5,6,'/registry/pods/default/d',0,1,'d');
-	`)
-	poolConn.Release()
-	require.NoError(t, err)
-	page, err := be.ReadCanonicalShadowPage(ctx, 2, 5, []CanonicalShadowRange{rangeRoot}, 2)
-	require.NoError(t, err)
-	require.False(t, page.CaughtUp)
-	require.Equal(t, int64(4), page.CompleteThrough)
-	require.Len(t, page.Events, 2)
-	require.Equal(t, EventTypePut, page.Events[0].EventType)
-	require.Equal(t, EventTypeDelete, page.Events[1].EventType)
-	for _, event := range page.Events {
-		require.False(t, event.EventID == 7, "version>1 updates must not be replayed")
-	}
-
-	_, err = be.ReadCanonicalShadowPage(ctx, 4, 5, []CanonicalShadowRange{rangeRoot}, 1)
-	require.ErrorIs(t, err, ErrCanonicalShadowRevisionTooLarge)
-
-	poolConn, err = be.readPool.Acquire(ctx)
-	require.NoError(t, err)
-	_, err = poolConn.Exec(ctx, `
-		INSERT INTO kv_latest VALUES
-			('/registry/pods/default/recreated',7,7,7,7,0,1,0,'recreated',2)
-	`)
-	poolConn.Release()
-	require.NoError(t, err)
-	require.ErrorIs(t, be.PrimeCanonicalShadow(ctx, 2, []CanonicalShadowRange{rangeRoot}, func([]byte) error { return nil }), ErrCanonicalShadowInvalidEvent)
-	_, err = be.CountCanonicalShadowAtRevision(ctx, 2, rangeRoot)
-	require.ErrorIs(t, err, ErrCanonicalShadowInvalidEvent)
-
-	poolConn, err = be.readPool.Acquire(ctx)
-	require.NoError(t, err)
-	_, err = poolConn.Exec(ctx, `
-		DELETE FROM kv_latest WHERE key = '/registry/pods/default/recreated';
-		UPDATE kv_latest SET version = NULL WHERE key = '/registry/pods/default/a';
-	`)
-	poolConn.Release()
-	require.NoError(t, err)
-	require.ErrorIs(t, be.PrimeCanonicalShadow(ctx, 2, []CanonicalShadowRange{rangeRoot}, func([]byte) error { return nil }), ErrCanonicalShadowInvalidEvent)
-	_, err = be.CountCanonicalShadowAtRevision(ctx, 2, rangeRoot)
-	require.ErrorIs(t, err, ErrCanonicalShadowInvalidEvent)
-
-	poolConn, err = be.readPool.Acquire(ctx)
-	require.NoError(t, err)
-	_, err = poolConn.Exec(ctx, `INSERT INTO kv_events VALUES (6,8,'/registry/pods/default/invalid',0,NULL,'invalid')`)
-	poolConn.Release()
-	require.NoError(t, err)
-	_, err = be.ReadCanonicalShadowPage(ctx, 5, 6, []CanonicalShadowRange{rangeRoot}, 10)
-	require.ErrorIs(t, err, ErrCanonicalShadowInvalidEvent)
-
-	poolConn, err = be.readPool.Acquire(ctx)
-	require.NoError(t, err)
-	_, err = poolConn.Exec(ctx, `UPDATE kv_compaction SET compacted_revision=5 WHERE id=1`)
-	poolConn.Release()
-	require.NoError(t, err)
-	_, err = be.ReadCanonicalShadowPage(ctx, 2, 5, []CanonicalShadowRange{rangeRoot}, 10)
-	require.ErrorIs(t, err, ErrCanonicalShadowCompacted)
-
-}
-
-func TestCanonicalShadowRevisionZeroRequiresEmptyDatabase(t *testing.T) {
-	if testing.Short() {
-		t.Skip("requires PostgreSQL")
-	}
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		dsn = "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=dovetail sslmode=disable"
-	}
-	be, err := NewBackend(dsn, PoolConfig{WriteMaxConns: 1, ReadMaxConns: 1})
-	if err != nil {
-		t.Skipf("unable to create PostgreSQL backend: %v", err)
-	}
-	defer be.Close()
-	ctx := context.Background()
-	if err := be.GetPool().Ping(ctx); err != nil {
-		t.Skipf("unable to ping PostgreSQL: %v", err)
-	}
-	conn, err := be.GetReadPool().Acquire(ctx)
-	require.NoError(t, err)
-	_, err = conn.Exec(ctx, `
-		CREATE TEMP TABLE kv_compaction (id int PRIMARY KEY, compacted_revision bigint NOT NULL);
-		CREATE TEMP TABLE kv_latest (key bytea, event_type smallint);
+		CREATE TEMP TABLE kv_latest (key bytea PRIMARY KEY, event_type smallint);
 		CREATE TEMP TABLE kv_events (revision bigint);
-		INSERT INTO kv_compaction VALUES (1,0);
+		INSERT INTO kv_events VALUES (7);
+		INSERT INTO kv_latest VALUES
+			('/registry/pods/default/a',0),
+			('/registry/pods/default/deleted',1),
+			('/outside/key',0);
 	`)
-	require.NoError(t, err)
 	conn.Release()
+	require.NoError(t, err)
 
 	keyRange := CanonicalShadowRange{Start: []byte("/registry/"), End: []byte("/registry0")}
-	visited := false
-	require.NoError(t, be.PrimeCanonicalShadow(ctx, 0, []CanonicalShadowRange{keyRange}, func([]byte) error {
-		visited = true
+	var keys []string
+	revision, counts, err := be.PrimeCurrentCanonicalShadow(ctx, []CanonicalShadowRange{keyRange}, func(key []byte) error {
+		keys = append(keys, string(key))
 		return nil
-	}))
-	require.False(t, visited)
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(7), revision)
+	require.Equal(t, []int64{1}, counts)
+	require.Equal(t, []string{"/registry/pods/default/a"}, keys)
+}
 
-	conn, err = be.GetReadPool().Acquire(ctx)
-	require.NoError(t, err)
-	_, err = conn.Exec(ctx, `INSERT INTO kv_events VALUES (1)`)
-	conn.Release()
-	require.NoError(t, err)
-	require.ErrorIs(t, be.PrimeCanonicalShadow(ctx, 0, []CanonicalShadowRange{keyRange}, func([]byte) error { return nil }), ErrCanonicalShadowInvalidEvent)
+func TestCommitBatchReturnsAuthoritativeLiveTransitions(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires PostgreSQL")
+	}
+	be := canonicalShadowTestBackend(t)
+	ctx := context.Background()
+	key := []byte(fmt.Sprintf("/registry/pods/default/regular-%d", time.Now().UnixNano()))
+	cleanupCanonicalShadowTestKey(t, be, key)
 
-	conn, err = be.GetReadPool().Acquire(ctx)
-	require.NoError(t, err)
-	_, err = conn.Exec(ctx, `DELETE FROM kv_events; INSERT INTO kv_latest VALUES ('tombstone', 1)`)
-	conn.Release()
-	require.NoError(t, err)
-	require.ErrorIs(t, be.PrimeCanonicalShadow(ctx, 0, []CanonicalShadowRange{keyRange}, func([]byte) error { return nil }), ErrCanonicalShadowInvalidEvent)
+	commit := func(revision int64, deleteEvent bool) backend.LiveTransition {
+		txn, err := be.Begin(ctx)
+		require.NoError(t, err)
+		result, err := txn.CommitBatch(ctx, &backend.CommitBatchRequest{
+			TrackLiveTransitions: true,
+			Events: []backend.EventWrite{{
+				Key: key, Value: []byte("v"), Revision: revision,
+				CreateRevision: revision, ModRevision: revision, Version: revision, IsDelete: deleteEvent,
+			}},
+		})
+		require.NoError(t, err)
+		require.Len(t, result.LiveTransitions, 1)
+		return result.LiveTransitions[0]
+	}
+
+	created := commit(1, false)
+	require.False(t, created.WasLive)
+	require.True(t, created.IsLive)
+	updated := commit(2, false)
+	require.True(t, updated.WasLive)
+	require.True(t, updated.IsLive)
+	deleted := commit(3, true)
+	require.True(t, deleted.WasLive)
+	require.False(t, deleted.IsLive)
+	recreated := commit(4, false)
+	require.False(t, recreated.WasLive)
+	require.True(t, recreated.IsLive)
+}
+
+func TestPipelinedCommitBatchReturnsAuthoritativeLiveTransitions(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires PostgreSQL")
+	}
+	be := canonicalShadowTestBackend(t)
+	ctx := context.Background()
+	key := []byte(fmt.Sprintf("/registry/pods/default/pipelined-%d", time.Now().UnixNano()))
+	cleanupCanonicalShadowTestKey(t, be, key)
+	transition := func(revision int64, deleteEvent bool) backend.LiveTransition {
+		txn, err := be.BeginPipelined(ctx)
+		require.NoError(t, err)
+		defer txn.Release()
+		result, err := txn.CommitBatch(ctx, &backend.CommitBatchRequest{
+			TrackLiveTransitions: true,
+			Events: []backend.EventWrite{{
+				Key: key, Value: []byte("v"), Revision: revision,
+				CreateRevision: revision, ModRevision: revision, Version: revision, IsDelete: deleteEvent,
+			}},
+		})
+		require.NoError(t, err)
+		require.Len(t, result.LiveTransitions, 1)
+		return result.LiveTransitions[0]
+	}
+	require.Equal(t, backend.LiveTransition{Revision: 101, Key: key, IsLive: true}, transition(101, false))
+	require.Equal(t, backend.LiveTransition{Revision: 102, Key: key, WasLive: true}, transition(102, true))
+}
+
+func TestConcurrentTrackedCreatesReportOneCreate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires PostgreSQL")
+	}
+	be := canonicalShadowTestBackend(t)
+	ctx := context.Background()
+	key := []byte(fmt.Sprintf("/registry/pods/default/concurrent-%d", time.Now().UnixNano()))
+	cleanupCanonicalShadowTestKey(t, be, key)
+	start := make(chan struct{})
+	results := make(chan backend.LiveTransition, 2)
+	errs := make(chan error, 2)
+	for revision := int64(201); revision <= 202; revision++ {
+		go func(revision int64) {
+			txn, err := be.Begin(ctx)
+			if err != nil {
+				errs <- err
+				return
+			}
+			<-start
+			result, err := txn.CommitBatch(ctx, &backend.CommitBatchRequest{
+				TrackLiveTransitions: true,
+				Events:               []backend.EventWrite{{Key: key, Revision: revision, CreateRevision: revision, ModRevision: revision, Version: 1}},
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			results <- result.LiveTransitions[0]
+		}(revision)
+	}
+	close(start)
+	var creates int
+	for range 2 {
+		select {
+		case err := <-errs:
+			require.NoError(t, err)
+		case transition := <-results:
+			if !transition.WasLive && transition.IsLive {
+				creates++
+			}
+		}
+	}
+	require.Equal(t, 1, creates)
+}
+
+func cleanupCanonicalShadowTestKey(t *testing.T, be *Backend, key []byte) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := be.GetPool().Exec(ctx, `
+			DELETE FROM kv_key_leases WHERE key = $1;
+			DELETE FROM kv_watch_index WHERE event_id IN (SELECT event_id FROM kv_events WHERE key = $1);
+			DELETE FROM kv_latest WHERE key = $1;
+			DELETE FROM kv_events WHERE key = $1;
+		`, key)
+		require.NoError(t, err)
+	})
+}
+
+func canonicalShadowTestBackend(t *testing.T) *Backend {
+	t.Helper()
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		dsn = "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=dovetail sslmode=disable"
+	}
+	be, err := NewBackend(dsn, PoolConfig{WriteMaxConns: 2, ReadMaxConns: 1})
+	if err != nil {
+		t.Skipf("unable to create PostgreSQL backend: %v", err)
+	}
+	t.Cleanup(func() { be.Close() })
+	if err := be.GetPool().Ping(context.Background()); err != nil {
+		t.Skipf("unable to ping PostgreSQL: %v", err)
+	}
+	return be
 }
 
 func TestShadowRangePredicate(t *testing.T) {
@@ -205,10 +197,4 @@ func TestShadowRangePredicate(t *testing.T) {
 	}, 3)
 	require.Equal(t, "((e.key >= $3 AND e.key < $4) OR (e.key >= $5 AND e.key < $6))", query)
 	require.Equal(t, []any{[]byte("a"), []byte("b"), []byte("x"), []byte("z")}, args)
-}
-
-func TestCanonicalShadowEventTypes(t *testing.T) {
-	t.Parallel()
-	require.Equal(t, backend.EventTypePut, CanonicalShadowEvent{EventType: backend.EventTypePut}.EventType)
-	require.Equal(t, backend.EventTypeDelete, CanonicalShadowEvent{EventType: backend.EventTypeDelete}.EventType)
 }

@@ -48,9 +48,18 @@ func (s *Store) Restore(ctx context.Context, snapshotPath string, force bool) (*
 	// Set restoring flag — new transactions will be rejected
 	s.restoring.Store(true)
 	defer func() {
-		s.restoring.Store(false)
 		if s.canonicalPrefixShadow != nil {
-			s.canonicalPrefixShadow.Start(context.Background())
+			primeCtx := context.Background()
+			if s.cancelFn != nil {
+				primeCtx = s.revisionSequencer.ctx
+			}
+			if err := s.canonicalPrefixShadow.PrimeAfterRestore(primeCtx); err != nil {
+				logger.Warn("canonical prefix shadow restore prime failed", "error", err)
+			}
+			s.restoring.Store(false)
+			s.canonicalPrefixShadow.Start(primeCtx)
+		} else {
+			s.restoring.Store(false)
 		}
 	}()
 	if s.canonicalPrefixShadow != nil {
