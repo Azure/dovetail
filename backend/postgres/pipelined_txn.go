@@ -656,21 +656,7 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 			eventType = backend.EventTypePut
 		}
 
-		// CTE to insert into kv_events and update kv_latest atomically with denormalized columns
-		batch.Queue(`
-			WITH inserted AS (
-				INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-				RETURNING event_id
-			)
-			INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id, value)
-			SELECT $2, event_id, $1, $7, $6, $5, $8, $4, $9, $3 FROM inserted
-			ON CONFLICT (key) DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision,
-			                                mod_revision = EXCLUDED.mod_revision, create_revision = EXCLUDED.create_revision,
-			                                lease_id = EXCLUDED.lease_id, version = EXCLUDED.version, event_type = EXCLUDED.event_type,
-			                                prev_event_id = EXCLUDED.prev_event_id, value = EXCLUDED.value
-		`, ev.Revision, ev.Key, ev.Value, eventType,
-			ev.LeaseID, ev.CreateRevision, ev.ModRevision, ev.Version, ev.PrevEventID)
+		queueEventMutation(batch, ev, eventType, req.TrackLiveTransitions)
 
 		// If lease attached, insert into kv_key_leases
 		if ev.LeaseID != 0 {
@@ -733,10 +719,31 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 		return nil, fmt.Errorf("BEGIN failed: %w", err)
 	}
 
+	var transitions []backend.LiveTransition
+	if req.TrackLiveTransitions {
+		transitions = make([]backend.LiveTransition, 0, len(req.Events))
+	}
 	// Process results in queue order.
 	for _, ev := range req.Events {
-		// kv_events insert + kv_latest upsert (CTE, no RETURNING)
-		if _, err := results.Exec(); err != nil {
+		if req.TrackLiveTransitions {
+			if _, err := results.Exec(); err != nil {
+				results.Close()
+				return nil, fmt.Errorf("failed to lock event key: %w", err)
+			}
+		}
+		if req.TrackLiveTransitions {
+			var wasLive, isLive bool
+			if err := results.QueryRow().Scan(&wasLive, &isLive); err != nil {
+				results.Close()
+				return nil, fmt.Errorf("failed to execute batched event: %w", err)
+			}
+			transitions = append(transitions, backend.LiveTransition{
+				Revision: ev.Revision,
+				Key:      append([]byte(nil), ev.Key...),
+				WasLive:  wasLive,
+				IsLive:   isLive,
+			})
+		} else if _, err := results.Exec(); err != nil {
 			results.Close()
 			return nil, fmt.Errorf("failed to execute batched event: %w", err)
 		}
@@ -800,6 +807,7 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 	t.committed = true
 
 	return &backend.CommitBatchResult{
-		MaxRevision: maxRevision,
+		MaxRevision:     maxRevision,
+		LiveTransitions: transitions,
 	}, nil
 }

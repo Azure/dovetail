@@ -445,6 +445,11 @@ func (t *Transaction) DeleteEvent(ctx context.Context, revision int64, key []byt
 func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchRequest) (*backend.CommitBatchResult, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	defer func() {
+		if !t.committed {
+			rollbackWithTimeout(t.tx)
+		}
+	}()
 
 	if t.committed {
 		return nil, errors.New("transaction already committed")
@@ -475,21 +480,7 @@ func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchR
 			eventType = backend.EventTypePut
 		}
 
-		// CTE to insert into kv_events and update kv_latest atomically with denormalized columns
-		batch.Queue(`
-			WITH inserted AS (
-				INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-				RETURNING event_id
-			)
-			INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id, value)
-			SELECT $2, event_id, $1, $7, $6, $5, $8, $4, $9, $3 FROM inserted
-			ON CONFLICT (key) DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision,
-			                                mod_revision = EXCLUDED.mod_revision, create_revision = EXCLUDED.create_revision,
-			                                lease_id = EXCLUDED.lease_id, version = EXCLUDED.version, event_type = EXCLUDED.event_type,
-			                                prev_event_id = EXCLUDED.prev_event_id, value = EXCLUDED.value
-		`, ev.Revision, ev.Key, ev.Value, eventType,
-			ev.LeaseID, ev.CreateRevision, ev.ModRevision, ev.Version, ev.PrevEventID)
+		queueEventMutation(batch, ev, eventType, req.TrackLiveTransitions)
 
 		// If lease attached, insert into kv_key_leases
 		if ev.LeaseID != 0 {
@@ -540,11 +531,32 @@ func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchR
 
 	// Send the batch
 	results := t.tx.SendBatch(ctx, batch)
+	var transitions []backend.LiveTransition
+	if req.TrackLiveTransitions {
+		transitions = make([]backend.LiveTransition, 0, len(req.Events))
+	}
 
 	// Process results in queue order.
 	for _, ev := range req.Events {
-		// kv_events insert + kv_latest upsert (CTE, no RETURNING)
-		if _, err := results.Exec(); err != nil {
+		if req.TrackLiveTransitions {
+			if _, err := results.Exec(); err != nil {
+				results.Close()
+				return nil, fmt.Errorf("failed to lock event key: %w", err)
+			}
+		}
+		if req.TrackLiveTransitions {
+			var wasLive, isLive bool
+			if err := results.QueryRow().Scan(&wasLive, &isLive); err != nil {
+				results.Close()
+				return nil, fmt.Errorf("failed to execute batched event: %w", err)
+			}
+			transitions = append(transitions, backend.LiveTransition{
+				Revision: ev.Revision,
+				Key:      append([]byte(nil), ev.Key...),
+				WasLive:  wasLive,
+				IsLive:   isLive,
+			})
+		} else if _, err := results.Exec(); err != nil {
 			results.Close()
 			return nil, fmt.Errorf("failed to execute batched event: %w", err)
 		}
@@ -608,8 +620,58 @@ func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchR
 	t.committed = true
 
 	return &backend.CommitBatchResult{
-		MaxRevision: maxRevision,
+		MaxRevision:     maxRevision,
+		LiveTransitions: transitions,
 	}, nil
+}
+
+const eventMutationAdvisorySeed int64 = 4922247773505538380
+
+func queueEventMutation(batch *pgx.Batch, ev backend.EventWrite, eventType backend.EventType, trackTransition bool) {
+	if !trackTransition {
+		batch.Queue(`
+			WITH inserted AS (
+				INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+				RETURNING event_id
+			)
+			INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id, value)
+			SELECT $2, event_id, $1, $7, $6, $5, $8, $4, $9, $3 FROM inserted
+			ON CONFLICT (key) DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision,
+			                                mod_revision = EXCLUDED.mod_revision, create_revision = EXCLUDED.create_revision,
+			                                lease_id = EXCLUDED.lease_id, version = EXCLUDED.version, event_type = EXCLUDED.event_type,
+			                                prev_event_id = EXCLUDED.prev_event_id, value = EXCLUDED.value
+		`, ev.Revision, ev.Key, ev.Value, eventType,
+			ev.LeaseID, ev.CreateRevision, ev.ModRevision, ev.Version, ev.PrevEventID)
+		return
+	}
+	// Lock acquisition is a separate statement so a blocked READ COMMITTED
+	// transaction obtains a fresh statement snapshot before reading prior state.
+	batch.Queue(`SELECT pg_advisory_xact_lock(hashtextextended(encode($1::bytea, 'hex'), $2))`, ev.Key, eventMutationAdvisorySeed)
+	batch.Queue(`
+			WITH prior AS MATERIALIZED (
+				SELECT l.event_type
+				FROM kv_latest l
+				WHERE l.key = $2
+				FOR UPDATE OF l
+			), inserted AS (
+				INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
+				SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
+				FROM (SELECT COUNT(*) FROM prior) dependency
+				RETURNING event_id
+			), updated AS (
+				INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id, value)
+				SELECT $2, event_id, $1, $7, $6, $5, $8, $4, $9, $3 FROM inserted
+				ON CONFLICT (key) DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision,
+				                                mod_revision = EXCLUDED.mod_revision, create_revision = EXCLUDED.create_revision,
+				                                lease_id = EXCLUDED.lease_id, version = EXCLUDED.version, event_type = EXCLUDED.event_type,
+				                                prev_event_id = EXCLUDED.prev_event_id, value = EXCLUDED.value
+				RETURNING event_type
+			)
+			SELECT COALESCE((SELECT event_type = 0 FROM prior), false),
+			       COALESCE((SELECT event_type = 0 FROM updated), false)
+		`, ev.Revision, ev.Key, ev.Value, eventType,
+		ev.LeaseID, ev.CreateRevision, ev.ModRevision, ev.Version, ev.PrevEventID)
 }
 
 // GrantLease creates a new lease in kv_leases.

@@ -26,6 +26,9 @@ type CommitBatchRequest struct {
 	// TTL at commit time) so a lease renewed concurrently by a keepalive is not
 	// wrongly removed. See backend's CommitBatch for the compare-and-delete guard.
 	LeaseExpiryDeletes []int64
+	// TrackLiveTransitions requests authoritative prior/result key liveness for
+	// mutation-fed derived state. It is disabled on the normal write path.
+	TrackLiveTransitions bool
 }
 
 // IsEmpty returns true if the request has no work to do.
@@ -42,6 +45,18 @@ func (r *CommitBatchRequest) IsEmpty() bool {
 type CommitBatchResult struct {
 	// MaxRevision is the highest revision in the batch.
 	MaxRevision int64
+	// LiveTransitions are the authoritative key-presence changes observed by
+	// the backend while applying events in the committed transaction.
+	LiveTransitions []LiveTransition
+}
+
+// LiveTransition describes the persisted live-state transition for one event.
+// Key is owned by the result and remains valid after CommitBatch returns.
+type LiveTransition struct {
+	Revision int64
+	Key      []byte
+	WasLive  bool
+	IsLive   bool
 }
 
 // EventWrite represents a single event to write.

@@ -127,7 +127,7 @@ type Options struct {
 	LatestDirectRangeEncodedBudgetBytes int64         // Max protobuf payload bytes retained by latest direct Range responses; 0 = disabled
 	BinaryLoggingEnabled                bool          // Disable direct Range encoding when programmatic gRPC binary logging is active
 	CanonicalPrefixShadowEnabled        bool          // Build and verify a non-serving canonical Kubernetes prefix count shadow
-	CanonicalPrefixShadowPageSize       int           // Maximum events read per shadow catch-up page
+	CanonicalPrefixShadowPageSize       int           // Deprecated; retained for configuration compatibility
 	CanonicalPrefixShadowVerifyInterval time.Duration // SQL verification cadence for published shadow snapshots
 	WatcherHistoricalTimeout            time.Duration // Timeout for historical event snapshot acquisition (default 5s)
 	WatchFlushInterval                  time.Duration // How often watch responses flush accumulated events (default 250ms)

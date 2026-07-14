@@ -69,7 +69,9 @@ type Transaction struct {
 	backendTxn backend.Txn
 
 	// Store reference for accessing cache
-	store *Store
+	store                  *Store
+	shadowGeneration       uint64
+	trackShadowTransitions bool
 
 	// pendingLatest tracks the most recent pending write for each key within a batch.
 	// This allows same-key writes to see each other's updates for version/PrevKv calculation.
@@ -255,6 +257,9 @@ func (t *Transaction) Commit(ctx context.Context) error {
 	if !atomic.CompareAndSwapInt64(&t.finalized, 0, 1) {
 		return nil
 	}
+	if t.trackShadowTransitions {
+		defer t.store.canonicalPrefixShadow.finishMutation()
+	}
 
 	// Check if using pipelined transaction (BEGIN/COMMIT in batch)
 	pipelinedTxn, isPipelined := t.backendTxn.(backend.PipelinedTxn)
@@ -271,8 +276,14 @@ func (t *Transaction) Commit(ctx context.Context) error {
 	// Execute the batch commit through the backend
 	result, err := t.backendTxn.CommitBatch(ctx, req)
 	if err != nil {
+		if t.trackShadowTransitions {
+			t.store.canonicalPrefixShadow.CommitFailed()
+		}
 		t.releaseConnection(isPipelined, pipelinedTxn)
 		return err
+	}
+	if t.trackShadowTransitions {
+		t.store.canonicalPrefixShadow.RecordCommitted(t.shadowGeneration, result.LiveTransitions)
 	}
 
 	t.releaseConnection(isPipelined, pipelinedTxn)
@@ -328,12 +339,13 @@ func (t *Transaction) buildCommitRequest() *backend.CommitBatchRequest {
 	}
 
 	return &backend.CommitBatchRequest{
-		Events:             events,
-		WatchIndexes:       append([]*backend.WatchIndexEntry(nil), watchIndexWrites...),
-		LeaseGrants:        leaseGrants,
-		LeaseKeepalives:    t.pendingLeaseKeepalives,
-		LeaseDeletes:       t.pendingLeaseDeletes,
-		LeaseExpiryDeletes: t.pendingLeaseExpiryDeletes,
+		Events:               events,
+		WatchIndexes:         append([]*backend.WatchIndexEntry(nil), watchIndexWrites...),
+		LeaseGrants:          leaseGrants,
+		LeaseKeepalives:      t.pendingLeaseKeepalives,
+		LeaseDeletes:         t.pendingLeaseDeletes,
+		LeaseExpiryDeletes:   t.pendingLeaseExpiryDeletes,
+		TrackLiveTransitions: t.trackShadowTransitions,
 	}
 }
 
@@ -386,6 +398,9 @@ func (t *Transaction) postCommit(result *backend.CommitBatchResult) error {
 func (t *Transaction) Rollback(ctx context.Context) error {
 	if !atomic.CompareAndSwapInt64(&t.finalized, 0, 1) {
 		return nil
+	}
+	if t.trackShadowTransitions {
+		defer t.store.canonicalPrefixShadow.finishMutation()
 	}
 
 	// Return RevisionEntry structs to pool, clearing references but keeping the
