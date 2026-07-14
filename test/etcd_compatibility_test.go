@@ -339,33 +339,41 @@ func TestEtcdCompatibilityCanonicalPrefixCount(t *testing.T) {
 		_, _ = cli.Delete(cleanupCtx, resource, clientv3.WithPrefix())
 	})
 
-	// CountOnly over the canonical resource prefix. Retry briefly so a caught-up
-	// shadow can serve it, but the assertion holds under SQL fall-through too.
-	var lastCount int64
+	// Verify all three canonical read shapes converge to Count==4. Retry the whole
+	// sequence: a caught-up shadow (single-instance leader) may serve the counts
+	// from memory, while under multi-instance the client can round-robin onto a
+	// follower whose propagated revision briefly lags the fresh writes; both must
+	// converge to the same pre-filter cardinality. The Count==len(Kvs) invariant
+	// on the full LIST also holds under SQL fall-through.
 	require.Eventually(t, func() bool {
-		resp, err := cli.Get(ctx, resource, clientv3.WithPrefix(), clientv3.WithCountOnly())
+		// CountOnly: total cardinality, no rows, no More.
+		countResp, err := cli.Get(ctx, resource, clientv3.WithPrefix(), clientv3.WithCountOnly())
 		if err != nil {
 			return false
 		}
-		lastCount = resp.Count
-		return resp.Count == 4 && len(resp.Kvs) == 0 && !resp.More
-	}, 10*time.Second, 100*time.Millisecond, "canonical CountOnly must equal 4, got %d", lastCount)
-
-	// Limited LIST: total Count stays the pre-filter cardinality (possibly served
-	// from the shadow) while page rows and More come from the storage engine.
-	resp, err := cli.Get(ctx, resource, clientv3.WithPrefix(), clientv3.WithLimit(2))
-	require.NoError(t, err)
-	require.Equal(t, int64(4), resp.Count)
-	require.True(t, resp.More)
-	require.Len(t, resp.Kvs, 2)
-
-	// Full unfiltered LIST: the hard invariant Count == len(Kvs) must hold when a
-	// shadow-served total is substituted for the SQL count.
-	full, err := cli.Get(ctx, resource, clientv3.WithPrefix())
-	require.NoError(t, err)
-	require.Equal(t, int64(4), full.Count)
-	require.Len(t, full.Kvs, 4)
-	require.Equal(t, full.Count, int64(len(full.Kvs)))
+		if countResp.Count != 4 || len(countResp.Kvs) != 0 || countResp.More {
+			return false
+		}
+		// Limited LIST: total Count stays the pre-filter cardinality (possibly
+		// served from the shadow) while page rows and More come from storage.
+		limited, err := cli.Get(ctx, resource, clientv3.WithPrefix(), clientv3.WithLimit(2))
+		if err != nil {
+			return false
+		}
+		if limited.Count != 4 || !limited.More || len(limited.Kvs) != 2 {
+			return false
+		}
+		// Full unfiltered LIST: Count==len(Kvs) must hold when a shadow-served
+		// total is substituted for the SQL count.
+		full, err := cli.Get(ctx, resource, clientv3.WithPrefix())
+		if err != nil {
+			return false
+		}
+		if full.Count != 4 || len(full.Kvs) != 4 || full.Count != int64(len(full.Kvs)) {
+			return false
+		}
+		return true
+	}, 10*time.Second, 100*time.Millisecond, "canonical prefix counts must converge to 4")
 }
 
 // TestEtcdCompatibilityTxnWriteIntervals validates the transaction overlap and
