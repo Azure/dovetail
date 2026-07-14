@@ -863,8 +863,25 @@ func (s *RevisionSequencer) StartFollowerListener(ctx context.Context) error {
 
 	s.ensureNotifier()
 
+	// The listener must terminate when EITHER the caller's context is cancelled
+	// OR the sequencer is stopped. Production callers (e.g. stopCompactionWorker
+	// during a leadership transition) may pass a non-cancellable context such as
+	// context.Background(); for those, binding to s.ctx ensures Stop() (which
+	// cancels s.ctx) reliably terminates the listener so Stop()'s wg.Wait() does
+	// not deadlock. Other callers (e.g. tests) pass their own lifecycle context
+	// and may never call Stop(); for those, the caller's context must also cancel
+	// the listener so it does not outlive the caller and leak a pooled pg
+	// connection. Merge both by cancelling listenerCtx when s.ctx is done.
+	listenerCtx, cancel := context.WithCancel(ctx)
+	if s.ctx != nil {
+		context.AfterFunc(s.ctx, cancel)
+	}
+
 	s.wg.Add(1)
-	go s.listenForWatermarkUpdates(ctx)
+	go func() {
+		defer cancel()
+		s.listenForWatermarkUpdates(listenerCtx)
+	}()
 	return nil
 }
 

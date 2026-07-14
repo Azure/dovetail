@@ -301,6 +301,11 @@ type Server struct {
 	// Started when this instance becomes leader, stopped when leadership is lost.
 	revisionService *RevisionService
 
+	// leaderForwarder forwards mutating RPCs (and canonical count reads) to the
+	// current leader when this instance is a follower. Nil in single-instance
+	// mode. Active on followers so all writes converge on the single leader.
+	leaderForwarder *leaderForwarder
+
 	// intraClusterIssuer issues short-lived peer certificates for intra-cluster
 	// gRPC (RevisionService listener and remote revision client). Initialized
 	// in Open() when ClientCertAuth is enabled and a TrustedCAKeyFile is set.
@@ -680,10 +685,13 @@ func (s *Server) Open(ctx context.Context) error {
 
 	// Build interceptor chains. When client-cert-auth is enabled, prepend
 	// a defense-in-depth interceptor that rejects unauthenticated peers.
-	unaryInterceptors := []grpc.UnaryServerInterceptor{s.errorLoggingUnaryInterceptor, s.rangeEncodingUnaryInterceptor}
+	// The leader-forward interceptor runs after auth/error-logging so a
+	// follower forwards mutating RPCs to the leader; it is a no-op on the
+	// leader/single-instance.
+	unaryInterceptors := []grpc.UnaryServerInterceptor{s.errorLoggingUnaryInterceptor, s.leaderForwardUnaryInterceptor, s.rangeEncodingUnaryInterceptor}
 	streamInterceptors := []grpc.StreamServerInterceptor{s.errorLoggingStreamInterceptor}
 	if s.opts.ClientCertAuth {
-		unaryInterceptors = []grpc.UnaryServerInterceptor{peerCertUnaryInterceptor, s.errorLoggingUnaryInterceptor, s.rangeEncodingUnaryInterceptor}
+		unaryInterceptors = []grpc.UnaryServerInterceptor{peerCertUnaryInterceptor, s.errorLoggingUnaryInterceptor, s.leaderForwardUnaryInterceptor, s.rangeEncodingUnaryInterceptor}
 		streamInterceptors = append([]grpc.StreamServerInterceptor{peerCertStreamInterceptor}, streamInterceptors...)
 	}
 
@@ -875,24 +883,54 @@ func (s *Server) Open(ctx context.Context) error {
 			s.revisionService = NewRevisionService(concreteStore.revisionSequencer)
 			s.revisionService.SetMaxAllocCount(s.opts.WriteBatchSize)
 
+			// Co-host the etcd KV/Lease/Watch services on the intra-cluster
+			// listener so followers can forward mutating RPCs to the leader's
+			// already-advertised address. Reuse the same codec + interceptor
+			// chain as the main server (minus client-cert auth, which the
+			// intra-cluster mTLS listener already enforces).
+			embeddedOpts := []grpc.ServerOption{
+				grpc.ForceServerCodecV2(&passthroughCodecV2{}),
+				grpc.ChainUnaryInterceptor(
+					s.errorLoggingUnaryInterceptor,
+					s.leaderForwardUnaryInterceptor,
+					s.rangeEncodingUnaryInterceptor,
+				),
+				grpc.ChainStreamInterceptor(s.errorLoggingStreamInterceptor),
+			}
+			s.revisionService.ConfigureEmbeddedServices(embeddedOpts, func(gs *grpc.Server) {
+				etcdserverpb.RegisterKVServer(gs, s)
+				etcdserverpb.RegisterLeaseServer(gs, s)
+				etcdserverpb.RegisterWatchServer(gs, s)
+			})
+
+			// Forwarder routes follower mutations to the leader's co-hosted
+			// KV/Lease services. It re-dials automatically on leader change.
+			s.leaderForwarder = newLeaderForwarder(s.leaderElection, s.intraClusterClientTLSConfig())
+
 			grpcAddr := s.opts.LeaderElection.GRPCAddress
 			revisionTLS := s.intraClusterServerTLSConfig()
 
-			// On become leader: start revision service, set local revision client
+			// On become leader: start revision service (also hosts KV/Lease/Watch),
+			// set local revision client, stop forwarding, and re-prime the shadow.
 			s.leaderElection.OnBecomeLeader(func() {
 				if err := s.revisionService.Start(grpcAddr, revisionTLS); err != nil {
 					logger.Error("Failed to start revision service", "error", err)
 					return
 				}
 				concreteStore.SetRevisionClient(NewLocalRevisionClient(concreteStore.revisionSequencer))
+				s.leaderForwarder.Stop()
+				concreteStore.reprimeCanonicalShadowOnLeadership(ctx)
 				logger.Info("Leader: revision service started", "address", grpcAddr, "tls", revisionTLS != nil)
 			})
 
-			// On lose leadership: stop revision service, switch to remote revision client.
+			// On lose leadership: stop revision service, switch to remote revision
+			// client, start forwarding to the new leader, and stop the shadow so a
+			// non-writer cannot publish stale counts.
 			// During shutdown (ctx cancelled), skip creating remote client — no point
 			// connecting to a new leader when we're going away.
 			s.leaderElection.OnLoseLeadership(func() {
 				s.revisionService.Stop()
+				concreteStore.stopCanonicalShadowOnLeadership()
 				if ctx.Err() != nil {
 					return
 				}
@@ -901,6 +939,7 @@ func (s *Server) Open(ctx context.Context) error {
 					logger.Warn("Failed to connect remote revision client to leader", "error", err)
 				}
 				concreteStore.SetRevisionClient(remote)
+				s.leaderForwarder.Start(ctx)
 				logger.Info("Follower: switched to remote revision client")
 			})
 		}
@@ -935,6 +974,12 @@ func (s *Server) Open(ctx context.Context) error {
 					logger.Warn("Failed to connect remote revision client to leader", "error", err)
 				}
 				concreteStore.SetRevisionClient(remote)
+				// Route mutating RPCs (and canonical count reads) to the leader.
+				if s.leaderForwarder != nil {
+					s.leaderForwarder.Start(ctx)
+				}
+				// A follower must not publish its (stale, non-writer) shadow.
+				concreteStore.stopCanonicalShadowOnLeadership()
 				logger.Info("Follower: initialized on startup (not leader)")
 			}
 		}
@@ -1059,6 +1104,9 @@ func (s *Server) Close() error {
 	if s.revisionService != nil {
 		s.revisionService.Stop()
 	}
+	if s.leaderForwarder != nil {
+		s.leaderForwarder.Stop()
+	}
 
 	// Close the store BEFORE waiting for goroutines. This is critical because:
 	// 1. Store.Close() will close the backend, cancelling its context
@@ -1115,6 +1163,34 @@ func (s *Server) GetStore() Storer {
 // election) are treated as "leader" so that SafeRevision capping applies.
 func (s *Server) isFollower() bool {
 	return s.leaderElection != nil && !s.leaderElection.IsLeader()
+}
+
+// ForwardedRPCCount returns the total number of RPCs this instance has forwarded
+// to the leader. Used by tests to prove single-writer behavior (a follower
+// forwards mutations rather than authoring them locally).
+func (s *Server) ForwardedRPCCount() uint64 {
+	if s.leaderForwarder == nil {
+		return 0
+	}
+	return s.leaderForwarder.forwardedTotal.Load()
+}
+
+// IsLeader reports whether this instance is currently the elected leader.
+// Single-instance deployments (no leader election) are always considered
+// leader. Primarily used by integration tests.
+func (s *Server) IsLeader() bool {
+	return s.leaderElection == nil || s.leaderElection.IsLeader()
+}
+
+// ReleaseLeadership relinquishes leadership if this instance currently holds it,
+// allowing another instance to take over. It is a no-op for single-instance
+// deployments. Primarily used by integration tests to drive a deterministic
+// leadership transition.
+func (s *Server) ReleaseLeadership(ctx context.Context) error {
+	if s.leaderElection == nil {
+		return nil
+	}
+	return s.leaderElection.Release(ctx)
 }
 
 // gRPC interceptors for error logging

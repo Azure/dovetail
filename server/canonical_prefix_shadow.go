@@ -365,6 +365,12 @@ func (s *canonicalPrefixShadow) run(ctx context.Context, done chan struct{}) {
 }
 
 func (s *canonicalPrefixShadow) advance() {
+	// Defense-in-depth: only a writer (leader / single-instance) may publish.
+	// Followers are stopped on leadership loss, but this guard also prevents a
+	// non-writer from republishing stale counts at a rising SafeRevision.
+	if s.store != nil && !s.store.canPublishCanonicalShadow() {
+		return
+	}
 	target := s.store.SafeRevision()
 	s.metrics.targetRevision.Store(target)
 	s.state.Lock()

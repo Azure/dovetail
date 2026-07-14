@@ -326,6 +326,41 @@ func (s *Store) recordCanonicalListTotalHit() {
 	}
 }
 
+// canPublishCanonicalShadow reports whether this instance may publish/serve the
+// canonical prefix count shadow. Only the leader (or a single-instance
+// deployment) is a writer whose shadow reflects all mutations; followers observe
+// only their own local commits and must never publish.
+func (s *Store) canPublishCanonicalShadow() bool {
+	return s.leaderElection == nil || s.leaderElection.IsLeader()
+}
+
+// reprimeCanonicalShadowOnLeadership rebuilds the shadow from an exact SQL
+// baseline when this instance gains leadership. Called after the revision
+// sequencer has been reinitialized. Stop resets the old (possibly follower-era,
+// stale) snapshot and run loop; Prime installs a correct baseline at the current
+// SafeRevision; Start resumes the maintenance loop. Prime failure is non-fatal —
+// the shadow stays not-ready and eligible reads fall through to SQL.
+func (s *Store) reprimeCanonicalShadowOnLeadership(ctx context.Context) {
+	shadow := s.canonicalPrefixShadow
+	if shadow == nil {
+		return
+	}
+	shadow.Stop()
+	if err := shadow.Prime(ctx); err != nil {
+		logger.WarnContext(ctx, "canonical prefix shadow reprime on leadership gain failed", "error", err)
+	}
+	shadow.Start(ctx)
+}
+
+// stopCanonicalShadowOnLeadership stops and invalidates the shadow when this
+// instance is a follower. A non-writer's shadow observes only its own local
+// commits and would otherwise republish stale counts at a rising SafeRevision.
+func (s *Store) stopCanonicalShadowOnLeadership() {
+	if s.canonicalPrefixShadow != nil {
+		s.canonicalPrefixShadow.Stop()
+	}
+}
+
 // WaitForRevision blocks until SafeRevision >= rev or ctx is cancelled.
 // Used by the command queue to guarantee read-after-write consistency.
 func (s *Store) WaitForRevision(ctx context.Context, rev int64) error {

@@ -37,9 +37,29 @@ type RevisionService struct {
 	listener      net.Listener
 	maxAllocCount atomic.Int64
 
+	// embeddedOpts and registerEmbedded co-locate the etcd KV/Lease/Watch
+	// services (and their codec + interceptors) on the same intra-cluster
+	// gRPC listener so followers can forward mutating RPCs to the leader's
+	// already-advertised address (cluster_leader.grpc_address) without a
+	// separate listener or schema change.
+	embeddedOpts     []grpc.ServerOption
+	registerEmbedded func(*grpc.Server)
+
 	mu      sync.RWMutex
 	started bool
 	address string
+}
+
+// ConfigureEmbeddedServices registers additional gRPC server options (codec,
+// interceptors) and a service-registration callback that are applied when the
+// service starts. This is used by the leader to co-host the etcd KV/Lease/Watch
+// services on the intra-cluster listener for follower write forwarding. It must
+// be called before Start.
+func (s *RevisionService) ConfigureEmbeddedServices(opts []grpc.ServerOption, register func(*grpc.Server)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.embeddedOpts = opts
+	s.registerEmbedded = register
 }
 
 // NewRevisionService creates a new RevisionService wrapping the given sequencer.
@@ -81,11 +101,15 @@ func (s *RevisionService) Start(address string, tlsConfig *tls.Config) error {
 	s.address = listener.Addr().String()
 
 	var opts []grpc.ServerOption
+	opts = append(opts, s.embeddedOpts...)
 	if tlsConfig != nil {
 		opts = append(opts, grpc.Creds(credentials.NewTLS(tlsConfig)))
 	}
 	s.server = grpc.NewServer(opts...)
 	pb.RegisterRevisionServiceServer(s.server, s)
+	if s.registerEmbedded != nil {
+		s.registerEmbedded(s.server)
+	}
 	s.started = true
 
 	go func() {
