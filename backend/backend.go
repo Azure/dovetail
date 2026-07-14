@@ -729,6 +729,13 @@ type RangeQueryOptions struct {
 	// CanonicalKubernetesPrefix identifies an exact /registry/.../ prefix range.
 	// It is measurement metadata only and does not affect query semantics.
 	CanonicalKubernetesPrefix bool
+	// KnownCount, when non-nil, is an authoritative pre-filter total live-key
+	// count for the range supplied by the in-memory canonical prefix shadow.
+	// When set, the direct latest-range path uses it as the returned Count and
+	// skips the SQL COUNT(*) query; page rows and More are still computed from
+	// the Limit+1 SQL page. It is only ever set for shadow-eligible requests
+	// whose count is pinned to the same revision as the page.
+	KnownCount *int64
 }
 
 // HasRevisionFilters reports whether etcd response-level revision filtering is requested.

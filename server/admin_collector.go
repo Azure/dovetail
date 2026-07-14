@@ -407,53 +407,59 @@ func extractResourceType(key string) string {
 // snapshot reports the optional Range encoding admission state while retaining
 // the existing dashboard category.
 type ReadPipelineSnapshot struct {
-	Timestamp                           time.Time `json:"ts"`
-	RangeLifecycleActive                int64     `json:"range_lifecycle_active"`
-	RangeLifecycleWaiters               int64     `json:"range_lifecycle_waiters"`
-	RangeEncodedBytes                   int64     `json:"range_encoded_bytes"`
-	RangeReservedBytes                  int64     `json:"range_reserved_bytes"`
-	RangeEncodedWaiters                 int64     `json:"range_encoded_waiters"`
-	RangeEncodingCancellations          uint64    `json:"range_encoding_cancellations"`
-	RangeEncodingFailures               uint64    `json:"range_encoding_failures"`
-	RangeEncodingAttempts               uint64    `json:"range_encoding_attempts"`
-	RangeEncodingSuccesses              uint64    `json:"range_encoding_successes"`
-	RangeEncodingFallbacks              uint64    `json:"range_encoding_fallbacks"`
-	RangeEncodingLogicalBytes           uint64    `json:"range_encoding_logical_bytes"`
-	RangeEncodingFinalReleases          uint64    `json:"range_encoding_final_releases"`
-	RangeCountCanonicalCalls            uint64    `json:"range_count_canonical_calls"`
-	RangeCountCanonicalFailures         uint64    `json:"range_count_canonical_failures"`
-	RangeCountCanonicalDurationNanos    uint64    `json:"range_count_canonical_duration_ns"`
-	RangeCountCanonicalResultTotal      uint64    `json:"range_count_canonical_result_total"`
-	RangeCountOtherCalls                uint64    `json:"range_count_other_calls"`
-	RangeCountOtherFailures             uint64    `json:"range_count_other_failures"`
-	RangeCountOtherDurationNanos        uint64    `json:"range_count_other_duration_ns"`
-	RangeCountOtherResultTotal          uint64    `json:"range_count_other_result_total"`
-	CanonicalShadowEnabled              bool      `json:"canonical_shadow_enabled"`
-	CanonicalShadowReady                bool      `json:"canonical_shadow_ready"`
-	CanonicalShadowGeneration           uint64    `json:"canonical_shadow_generation"`
-	CanonicalShadowIndexedRevision      int64     `json:"canonical_shadow_indexed_revision"`
-	CanonicalShadowTargetRevision       int64     `json:"canonical_shadow_target_revision"`
-	CanonicalShadowEntries              int64     `json:"canonical_shadow_entries"`
-	CanonicalShadowModeledBytes         uint64    `json:"canonical_shadow_modeled_bytes"`
-	CanonicalShadowPrimeAttempts        uint64    `json:"canonical_shadow_prime_attempts"`
-	CanonicalShadowPrimeSuccesses       uint64    `json:"canonical_shadow_prime_successes"`
-	CanonicalShadowPrimeFailures        uint64    `json:"canonical_shadow_prime_failures"`
-	CanonicalShadowPrimeDurationNS      uint64    `json:"canonical_shadow_prime_duration_ns"`
-	CanonicalShadowCommittedTransitions uint64    `json:"canonical_shadow_committed_transitions"`
-	CanonicalShadowStagedRevisions      uint64    `json:"canonical_shadow_staged_revisions"`
-	CanonicalShadowZeroDeltaRevisions   uint64    `json:"canonical_shadow_zero_delta_revisions"`
-	CanonicalShadowPublications         uint64    `json:"canonical_shadow_publications"`
-	CanonicalShadowPendingRevisions     int64     `json:"canonical_shadow_pending_revisions"`
-	CanonicalShadowLateOutcomes         uint64    `json:"canonical_shadow_late_outcomes"`
-	CanonicalShadowConflictingOutcomes  uint64    `json:"canonical_shadow_conflicting_outcomes"`
-	CanonicalShadowPoisonEvents         uint64    `json:"canonical_shadow_poison_events"`
-	CanonicalShadowVerifyAttempts       uint64    `json:"canonical_shadow_verify_attempts"`
-	CanonicalShadowVerifyMatches        uint64    `json:"canonical_shadow_verify_matches"`
-	CanonicalShadowVerifyMismatches     uint64    `json:"canonical_shadow_verify_mismatches"`
-	CanonicalShadowVerifyFailures       uint64    `json:"canonical_shadow_verify_failures"`
-	CanonicalShadowVerifyDurationNS     uint64    `json:"canonical_shadow_verify_duration_ns"`
-	CanonicalShadowVerifyRevision       int64     `json:"canonical_shadow_verify_revision"`
-	CanonicalShadowVerifySuccessUnix    int64     `json:"canonical_shadow_verify_success_unix_ns"`
+	Timestamp                            time.Time `json:"ts"`
+	RangeLifecycleActive                 int64     `json:"range_lifecycle_active"`
+	RangeLifecycleWaiters                int64     `json:"range_lifecycle_waiters"`
+	RangeEncodedBytes                    int64     `json:"range_encoded_bytes"`
+	RangeReservedBytes                   int64     `json:"range_reserved_bytes"`
+	RangeEncodedWaiters                  int64     `json:"range_encoded_waiters"`
+	RangeEncodingCancellations           uint64    `json:"range_encoding_cancellations"`
+	RangeEncodingFailures                uint64    `json:"range_encoding_failures"`
+	RangeEncodingAttempts                uint64    `json:"range_encoding_attempts"`
+	RangeEncodingSuccesses               uint64    `json:"range_encoding_successes"`
+	RangeEncodingFallbacks               uint64    `json:"range_encoding_fallbacks"`
+	RangeEncodingLogicalBytes            uint64    `json:"range_encoding_logical_bytes"`
+	RangeEncodingFinalReleases           uint64    `json:"range_encoding_final_releases"`
+	RangeCountCanonicalCalls             uint64    `json:"range_count_canonical_calls"`
+	RangeCountCanonicalFailures          uint64    `json:"range_count_canonical_failures"`
+	RangeCountCanonicalDurationNanos     uint64    `json:"range_count_canonical_duration_ns"`
+	RangeCountCanonicalResultTotal       uint64    `json:"range_count_canonical_result_total"`
+	RangeCountOtherCalls                 uint64    `json:"range_count_other_calls"`
+	RangeCountOtherFailures              uint64    `json:"range_count_other_failures"`
+	RangeCountOtherDurationNanos         uint64    `json:"range_count_other_duration_ns"`
+	RangeCountOtherResultTotal           uint64    `json:"range_count_other_result_total"`
+	CanonicalShadowEnabled               bool      `json:"canonical_shadow_enabled"`
+	CanonicalShadowReady                 bool      `json:"canonical_shadow_ready"`
+	CanonicalShadowGeneration            uint64    `json:"canonical_shadow_generation"`
+	CanonicalShadowIndexedRevision       int64     `json:"canonical_shadow_indexed_revision"`
+	CanonicalShadowTargetRevision        int64     `json:"canonical_shadow_target_revision"`
+	CanonicalShadowEntries               int64     `json:"canonical_shadow_entries"`
+	CanonicalShadowModeledBytes          uint64    `json:"canonical_shadow_modeled_bytes"`
+	CanonicalShadowPrimeAttempts         uint64    `json:"canonical_shadow_prime_attempts"`
+	CanonicalShadowPrimeSuccesses        uint64    `json:"canonical_shadow_prime_successes"`
+	CanonicalShadowPrimeFailures         uint64    `json:"canonical_shadow_prime_failures"`
+	CanonicalShadowPrimeDurationNS       uint64    `json:"canonical_shadow_prime_duration_ns"`
+	CanonicalShadowCommittedTransitions  uint64    `json:"canonical_shadow_committed_transitions"`
+	CanonicalShadowStagedRevisions       uint64    `json:"canonical_shadow_staged_revisions"`
+	CanonicalShadowZeroDeltaRevisions    uint64    `json:"canonical_shadow_zero_delta_revisions"`
+	CanonicalShadowPublications          uint64    `json:"canonical_shadow_publications"`
+	CanonicalShadowPendingRevisions      int64     `json:"canonical_shadow_pending_revisions"`
+	CanonicalShadowLateOutcomes          uint64    `json:"canonical_shadow_late_outcomes"`
+	CanonicalShadowConflictingOutcomes   uint64    `json:"canonical_shadow_conflicting_outcomes"`
+	CanonicalShadowPoisonEvents          uint64    `json:"canonical_shadow_poison_events"`
+	CanonicalShadowVerifyAttempts        uint64    `json:"canonical_shadow_verify_attempts"`
+	CanonicalShadowVerifyMatches         uint64    `json:"canonical_shadow_verify_matches"`
+	CanonicalShadowVerifyMismatches      uint64    `json:"canonical_shadow_verify_mismatches"`
+	CanonicalShadowVerifyFailures        uint64    `json:"canonical_shadow_verify_failures"`
+	CanonicalShadowVerifyDurationNS      uint64    `json:"canonical_shadow_verify_duration_ns"`
+	CanonicalShadowVerifyRevision        int64     `json:"canonical_shadow_verify_revision"`
+	CanonicalShadowVerifySuccessUnix     int64     `json:"canonical_shadow_verify_success_unix_ns"`
+	CanonicalShadowServingCountOnlyHits  uint64    `json:"canonical_shadow_serving_count_only_hits"`
+	CanonicalShadowServingListTotalHits  uint64    `json:"canonical_shadow_serving_list_total_hits"`
+	CanonicalShadowServingMissNil        uint64    `json:"canonical_shadow_serving_miss_nil"`
+	CanonicalShadowServingMissRevision   uint64    `json:"canonical_shadow_serving_miss_revision"`
+	CanonicalShadowServingMissIneligible uint64    `json:"canonical_shadow_serving_miss_ineligible"`
+	CanonicalShadowServingHitRate        float64   `json:"canonical_shadow_serving_hit_rate"`
 }
 
 func (c *AdminCollector) collectReadPipelineStats() {
@@ -501,6 +507,21 @@ func (c *AdminCollector) collectReadPipelineStats() {
 			snap.CanonicalShadowVerifyDurationNS = metrics.verificationDurationNS.Load()
 			snap.CanonicalShadowVerifyRevision = metrics.verificationRevision.Load()
 			snap.CanonicalShadowVerifySuccessUnix = metrics.verificationSuccessUnix.Load()
+			countOnlyHits := metrics.servingCountOnlyHits.Load()
+			listTotalHits := metrics.servingListTotalHits.Load()
+			missNil := metrics.servingMissNil.Load()
+			missRevision := metrics.servingMissRevision.Load()
+			missIneligible := metrics.servingMissIneligible.Load()
+			snap.CanonicalShadowServingCountOnlyHits = countOnlyHits
+			snap.CanonicalShadowServingListTotalHits = listTotalHits
+			snap.CanonicalShadowServingMissNil = missNil
+			snap.CanonicalShadowServingMissRevision = missRevision
+			snap.CanonicalShadowServingMissIneligible = missIneligible
+			hits := countOnlyHits + listTotalHits
+			total := hits + missNil + missRevision + missIneligible
+			if total > 0 {
+				snap.CanonicalShadowServingHitRate = float64(hits) / float64(total)
+			}
 		}
 		if pgBackend, ok := store.backend.(*postgres.Backend); ok {
 			canonical, other := pgBackend.RangeCountMetrics()

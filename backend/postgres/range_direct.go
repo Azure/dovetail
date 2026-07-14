@@ -147,7 +147,11 @@ func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQuer
 	}
 
 	count := int64(len(directRows))
-	if hasMore || opts.HasRevisionFilters() {
+	if opts.KnownCount != nil {
+		// Authoritative pre-filter total from the in-memory shadow, pinned to the
+		// same revision as this page. Skips the SQL COUNT(*).
+		count = *opts.KnownCount
+	} else if hasMore || opts.HasRevisionFilters() {
 		var err error
 		count, err = b.queryRangeCount(ctx, opts, safeRevision)
 		if err != nil {
@@ -199,7 +203,9 @@ func (b *Backend) RangeLatestDirectEncoded(ctx context.Context, opts *backend.Ra
 	rows.Close()
 
 	count := encoded
-	if hasMore || opts.HasRevisionFilters() {
+	if opts.KnownCount != nil {
+		count = *opts.KnownCount
+	} else if hasMore || opts.HasRevisionFilters() {
 		var err error
 		count, err = b.queryRangeCount(ctx, opts, safeRevision)
 		if err != nil {

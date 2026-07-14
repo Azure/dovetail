@@ -313,6 +313,61 @@ func TestEtcdCompatibilityRangeCount(t *testing.T) {
 	})
 }
 
+// TestEtcdCompatibilityCanonicalPrefixCount exercises canonical /registry/
+// prefix count requests end-to-end. Against Dovetail the shadow may serve these
+// counts from memory (single-instance leader); against real etcd they are served
+// natively. Either way the pre-filter Count must match, and it must also match
+// when the shadow misses and Dovetail falls through to SQL. This validates the
+// shadow-count == authoritative-count parity contract.
+func TestEtcdCompatibilityCanonicalPrefixCount(t *testing.T) {
+	cli := mustSetup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Depth-1 canonical resource prefix ("/registry/<resource>/"). The trailing
+	// namespace segment keeps every key under the same eligible prefix.
+	resource := fmt.Sprintf("/registry/canon-count-%d/", time.Now().UnixNano())
+	keys := []string{resource + "ns/a", resource + "ns/b", resource + "ns/c", resource + "ns/d"}
+	for i, key := range keys {
+		_, err := cli.Put(ctx, key, fmt.Sprintf("value-%d", i))
+		require.NoError(t, err)
+	}
+
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanupCancel()
+		_, _ = cli.Delete(cleanupCtx, resource, clientv3.WithPrefix())
+	})
+
+	// CountOnly over the canonical resource prefix. Retry briefly so a caught-up
+	// shadow can serve it, but the assertion holds under SQL fall-through too.
+	var lastCount int64
+	require.Eventually(t, func() bool {
+		resp, err := cli.Get(ctx, resource, clientv3.WithPrefix(), clientv3.WithCountOnly())
+		if err != nil {
+			return false
+		}
+		lastCount = resp.Count
+		return resp.Count == 4 && len(resp.Kvs) == 0 && !resp.More
+	}, 10*time.Second, 100*time.Millisecond, "canonical CountOnly must equal 4, got %d", lastCount)
+
+	// Limited LIST: total Count stays the pre-filter cardinality (possibly served
+	// from the shadow) while page rows and More come from the storage engine.
+	resp, err := cli.Get(ctx, resource, clientv3.WithPrefix(), clientv3.WithLimit(2))
+	require.NoError(t, err)
+	require.Equal(t, int64(4), resp.Count)
+	require.True(t, resp.More)
+	require.Len(t, resp.Kvs, 2)
+
+	// Full unfiltered LIST: the hard invariant Count == len(Kvs) must hold when a
+	// shadow-served total is substituted for the SQL count.
+	full, err := cli.Get(ctx, resource, clientv3.WithPrefix())
+	require.NoError(t, err)
+	require.Equal(t, int64(4), full.Count)
+	require.Len(t, full.Kvs, 4)
+	require.Equal(t, full.Count, int64(len(full.Kvs)))
+}
+
 // TestEtcdCompatibilityTxnWriteIntervals validates the transaction overlap and
 // repeated-delete behavior that cardinality-only shadow replay relies on.
 func TestEtcdCompatibilityTxnWriteIntervals(t *testing.T) {
