@@ -14,18 +14,27 @@ type Config struct {
 	TLS       TLSConfig
 
 	// Workload sizing (mirrors CL2 parameters)
-	Namespaces        int // Number of namespace prefixes (default 100)
-	KeysPerNS         int // Keys per namespace (default 1500 → 150K total)
-	ValueSize         int // Average value size in bytes (default 2048)
-	WatchCount        int // Number of concurrent watch streams (default 10000)
-	Concurrency       int // Number of writer goroutines (default 500)
-	QPS               int // Target operations per second (default 5000)
-	LeaseCount        int // Number of leases to maintain (default 5000)
-	LeaseTTL          int // Lease TTL in seconds (default 10)
-	ChurnRatio        int // Update-to-create ratio (default 4, meaning 4 updates per create)
-	RangeQPS          int // Range/list queries per second (default 500)
-	RangePrefixN      int // Number of prefixes to list (default 10)
-	ReaderConcurrency int // Max concurrent reader goroutines (default 10)
+	Namespaces  int // Number of namespace prefixes (default 100)
+	KeysPerNS   int // Keys per namespace (default 1500 → 150K total)
+	ValueSize   int // Average value size in bytes (default 2048)
+	WatchCount  int // Number of concurrent watch streams (default 10000)
+	Concurrency int // Number of writer goroutines (default 500)
+	QPS         int // Target operations per second (default 5000)
+	LeaseCount  int // Number of leases to maintain (default 5000)
+	LeaseTTL    int // Lease TTL in seconds (default 10)
+
+	// Lease-update mode (--mode=lease): S5 Scenario E "lease update throughput".
+	// One goroutine per Lease object optimistically renews spec.renewTime on a
+	// jittered interval (mirrors kubelet lease renew), sweeping across lease counts.
+	LeaseSizes         string        // CSV of lease-count tiers to sweep (default "5000,15000,50000,80000")
+	LeaseRenewInterval time.Duration // Per-lease renew interval (default 10s)
+	LeaseRenewJitter   float64       // Jitter factor applied to the renew interval (default 0.04)
+	LeaseRetries       int           // Immediate optimistic-update attempts per renew (default 5)
+	LeaseStagger       time.Duration // Window over which per-lease goroutines start (default 60s)
+	ChurnRatio         int           // Update-to-create ratio (default 4, meaning 4 updates per create)
+	RangeQPS           int           // Range/list queries per second (default 500)
+	RangePrefixN       int           // Number of prefixes to list (default 10)
+	ReaderConcurrency  int           // Max concurrent reader goroutines (default 10)
 
 	// Dataset shape controls (additive; defaults preserve legacy behavior).
 	KeyLength    int    // If >0, pad keys to this byte length. 0 = natural length.
@@ -76,6 +85,11 @@ func DefaultConfig() Config {
 		QPS:                     5000,
 		LeaseCount:              5000,
 		LeaseTTL:                10,
+		LeaseSizes:              "5000,15000,50000,80000",
+		LeaseRenewInterval:      10 * time.Second,
+		LeaseRenewJitter:        0.04,
+		LeaseRetries:            5,
+		LeaseStagger:            60 * time.Second,
 		ChurnRatio:              4,
 		RangeQPS:                500,
 		RangePrefixN:            10,
