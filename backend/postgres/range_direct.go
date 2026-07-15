@@ -349,7 +349,6 @@ func buildCountQuery(opts *backend.RangeQueryOptions, safeRevision int64) (strin
 		cteClause = buildSafeLatestCTE(argNum, len(opts.EndKey) > 0, false)
 		fromClause = "reconstructed l"
 		args = append(args, safeRevision)
-		argNum++
 	}
 
 	query := fmt.Sprintf(`%s

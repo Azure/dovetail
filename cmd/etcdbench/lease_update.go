@@ -291,7 +291,7 @@ func renewLeaseOnce(ctx context.Context, cli *clientv3.Client, cfg Config, node 
 // uses a bounded background context so cleanup still runs if the benchmark ctx
 // was cancelled.
 func deleteLeaseObjects(ctx context.Context, cli *clientv3.Client) {
-	delCtx := context.Background()
+	var delCtx context.Context
 	if ctx.Err() == nil {
 		var cancel context.CancelFunc
 		delCtx, cancel = context.WithTimeout(ctx, 2*time.Minute)
