@@ -73,7 +73,7 @@ func main() {
 
 	// Mode
 	var mode string
-	flag.StringVar(&mode, "mode", "full", "Benchmark mode: full (default CL2 simulation), delete (focused delete benchmark), load (write a dataset and exit), or liststorm (thundering-herd full-namespace LIST)")
+	flag.StringVar(&mode, "mode", "full", "Benchmark mode: full (default CL2 simulation), delete (focused delete benchmark), load (write a dataset and exit), liststorm (thundering-herd full-namespace LIST), or lease (lease update throughput sweep)")
 
 	// Clients
 	var numClients int
@@ -92,6 +92,13 @@ func main() {
 	flag.BoolVar(&cfg.ListStormSkipPopulate, "liststorm-skip-populate", cfg.ListStormSkipPopulate, "list-storm: reuse existing dataset instead of populating")
 	flag.BoolVar(&cfg.ListStormCountOnly, "liststorm-count-only", cfg.ListStormCountOnly, "list-storm: issue count-only LISTs (minimal bytes; isolates server from network)")
 	flag.BoolVar(&cfg.ListStormKeysOnly, "liststorm-keys-only", cfg.ListStormKeysOnly, "list-storm: issue keys-only LISTs (no values; ~10x less network)")
+
+	// Lease-update flags (--mode=lease): S5 Scenario E lease update throughput
+	flag.StringVar(&cfg.LeaseSizes, "lease-sizes", cfg.LeaseSizes, "lease: CSV of lease-count tiers to sweep (ignored if -leases is set explicitly)")
+	flag.DurationVar(&cfg.LeaseRenewInterval, "lease-renew-interval", cfg.LeaseRenewInterval, "lease: per-lease renew interval")
+	flag.Float64Var(&cfg.LeaseRenewJitter, "lease-renew-jitter", cfg.LeaseRenewJitter, "lease: jitter factor applied to the renew interval")
+	flag.IntVar(&cfg.LeaseRetries, "lease-retries", cfg.LeaseRetries, "lease: immediate optimistic-update attempts per renew")
+	flag.DurationVar(&cfg.LeaseStagger, "lease-stagger", cfg.LeaseStagger, "lease: window over which per-lease renew goroutines start")
 
 	flag.Parse()
 
@@ -136,6 +143,17 @@ func main() {
 		if err := validateListStormConfig(cfg, totalKeys); err != nil {
 			fmt.Fprintf(os.Stderr, "invalid liststorm configuration: %v\n", err)
 			os.Exit(2)
+		}
+	}
+
+	// Apply lease-mode defaults for flags the user didn't explicitly set. The
+	// steady-state phase drives how long each tier renews; the report uses 100m
+	// but the default is kept short for quick local runs.
+	if mode == "lease" {
+		explicitFlags := map[string]bool{}
+		flag.Visit(func(f *flag.Flag) { explicitFlags[f.Name] = true })
+		if !explicitFlags["duration"] {
+			cfg.SteadyDuration = 2 * time.Minute
 		}
 	}
 
@@ -237,8 +255,19 @@ func main() {
 			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
 			os.Exit(1)
 		}
+	case "lease":
+		explicitLeases := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "leases" {
+				explicitLeases = true
+			}
+		})
+		if err := runLease(ctx, clients, cfg, explicitLeases); err != nil && err != context.Canceled {
+			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
+			os.Exit(1)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: full, delete, load, liststorm)\n", mode)
+		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: full, delete, load, liststorm, lease)\n", mode)
 		os.Exit(1)
 	}
 }
