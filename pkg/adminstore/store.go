@@ -332,16 +332,13 @@ func categoryUpperBound(category string) []byte {
 }
 
 // parseTimestamp extracts the timestamp from a key created by makeKey.
+// makeKey always appends the 8-byte big-endian timestamp bucket as the final
+// 8 bytes of the key, so read those directly. Scanning for the ':' separator is
+// unsafe because the big-endian bucket can itself contain a ':' (0x3A) byte.
 func parseTimestamp(key []byte) time.Time {
-	// Find the colon separator
-	for i := len(key) - 1; i >= 0; i-- {
-		if key[i] == ':' {
-			if len(key) >= i+9 {
-				bucket := binary.BigEndian.Uint64(key[i+1:])
-				return time.Unix(int64(bucket), 0)
-			}
-			break
-		}
+	if len(key) < 8 {
+		return time.Time{}
 	}
-	return time.Time{}
+	bucket := binary.BigEndian.Uint64(key[len(key)-8:])
+	return time.Unix(int64(bucket), 0)
 }
