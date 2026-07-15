@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -66,7 +67,7 @@ func parseLeaseSizes(csv string) ([]int, error) {
 		sizes = append(sizes, n)
 	}
 	if len(sizes) == 0 {
-		return nil, fmt.Errorf("no lease sizes provided")
+		return nil, errors.New("no lease sizes provided")
 	}
 	return sizes, nil
 }

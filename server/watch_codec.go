@@ -4,6 +4,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -71,7 +72,7 @@ func (c *passthroughCodecV2) Marshal(v any) (data mem.BufferSlice, err error) {
 		pe.mu.Unlock()
 
 		if chunks == nil {
-			return nil, fmt.Errorf("managed pre-encoded message has already been marshaled")
+			return nil, errors.New("managed pre-encoded message has already been marshaled")
 		}
 		if len(chunks) == 0 {
 			if byteRelease != nil {
@@ -80,7 +81,7 @@ func (c *passthroughCodecV2) Marshal(v any) (data mem.BufferSlice, err error) {
 			if lifecycleRelease != nil {
 				lifecycleRelease()
 			}
-			return nil, fmt.Errorf("managed pre-encoded message has no chunks")
+			return nil, errors.New("managed pre-encoded message has no chunks")
 		}
 
 		owner := &aggregateRelease{release: byteRelease}
@@ -96,7 +97,7 @@ func (c *passthroughCodecV2) Marshal(v any) (data mem.BufferSlice, err error) {
 				if lifecycleRelease != nil {
 					lifecycleRelease()
 				}
-				return nil, fmt.Errorf("managed pre-encoded chunk is below the gRPC buffer pooling threshold")
+				return nil, errors.New("managed pre-encoded chunk is below the gRPC buffer pooling threshold")
 			}
 			chunk := chunks[i]
 			data = append(data, mem.NewBuffer(&chunk, &releaseBufferPool{release: owner.done}))

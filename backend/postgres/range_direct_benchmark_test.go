@@ -6,6 +6,7 @@ package postgres
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -108,11 +109,11 @@ func (r *benchmarkDirectRows) Next() bool {
 }
 
 func (r *benchmarkDirectRows) Scan(...any) error {
-	return fmt.Errorf("benchmark rows only support RawValues")
+	return errors.New("benchmark rows only support RawValues")
 }
 
 func (r *benchmarkDirectRows) Values() ([]any, error) {
-	return nil, fmt.Errorf("benchmark rows only support RawValues")
+	return nil, errors.New("benchmark rows only support RawValues")
 }
 
 func (r *benchmarkDirectRows) RawValues() [][]byte { return r.raw[:] }
