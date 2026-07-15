@@ -12,14 +12,15 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/Azure/dovetail/backend/postgres"
-	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
-	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/status"
+
+	"github.com/Azure/dovetail/backend/postgres"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 const (
@@ -286,14 +287,6 @@ func (w *directRangeChunkWriter) appendKeyValue(kv *mvccpb.KeyValue) error {
 	return nil
 }
 
-func (w *directRangeChunkWriter) capacity() int64 {
-	var result int64
-	for _, chunk := range w.chunks {
-		result += int64(cap(chunk))
-	}
-	return result
-}
-
 func (s *Server) rangeEncodingUnaryInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	request, eligible := s.latestDirectRangeEncodingRequest(info.FullMethod, req)
 	if !eligible {
@@ -466,16 +459,16 @@ func validateRangeEncodingOptions(opts *Options) error {
 	lifecycleEnabled := opts.LatestDirectRangeMaxInflight > 0
 	budgetEnabled := opts.LatestDirectRangeEncodedBudgetBytes > 0
 	if lifecycleEnabled != budgetEnabled {
-		return fmt.Errorf("latest direct Range lifecycle and encoded-byte limits must be enabled together")
+		return errors.New("latest direct Range lifecycle and encoded-byte limits must be enabled together")
 	}
 	if !lifecycleEnabled {
 		if opts.LatestDirectRangeMaxInflight < 0 || opts.LatestDirectRangeEncodedBudgetBytes < 0 {
-			return fmt.Errorf("latest direct Range lifecycle and encoded-byte limits cannot be negative")
+			return errors.New("latest direct Range lifecycle and encoded-byte limits cannot be negative")
 		}
 		return nil
 	}
 	if opts.MaxRangeResponseBytes <= 0 {
-		return fmt.Errorf("latest direct Range encoding requires MaxRangeResponseBytes to be positive")
+		return errors.New("latest direct Range encoding requires MaxRangeResponseBytes to be positive")
 	}
 	if opts.MaxRangeResponseBytes > math.MaxInt32 {
 		return fmt.Errorf("latest direct Range encoding requires MaxRangeResponseBytes to be at most %d", math.MaxInt32)
@@ -485,7 +478,7 @@ func validateRangeEncodingOptions(opts *Options) error {
 		return err
 	}
 	if opts.RangeMaxInflight <= 0 {
-		return fmt.Errorf("latest direct Range encoding requires RangeMaxInflight to be positive")
+		return errors.New("latest direct Range encoding requires RangeMaxInflight to be positive")
 	}
 	if opts.LatestDirectRangeMaxInflight < opts.RangeMaxInflight {
 		return fmt.Errorf("latest direct Range lifecycle limit (%d) must be at least RangeMaxInflight (%d)", opts.LatestDirectRangeMaxInflight, opts.RangeMaxInflight)

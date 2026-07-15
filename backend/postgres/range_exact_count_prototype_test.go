@@ -6,6 +6,7 @@ package postgres
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -284,10 +285,10 @@ func scanExactCountPrototypeRows(rows pgx.Rows, limit int64, keysOnly bool) (exa
 		}
 
 		if raw[2] == nil {
-			return exactCountPrototypeResult{}, fmt.Errorf("page key is NULL")
+			return exactCountPrototypeResult{}, errors.New("page key is NULL")
 		}
 		if raw[3] == nil && !keysOnly {
-			return exactCountPrototypeResult{}, fmt.Errorf("page value is NULL")
+			return exactCountPrototypeResult{}, errors.New("page value is NULL")
 		}
 		for i := 4; i <= 9; i++ {
 			if len(raw[i]) != 8 {
@@ -343,12 +344,12 @@ func scanExactCountPrototypeRowsGeneric(rows pgx.Rows, limit int64, keysOnly boo
 		if wantOrdinal == 1 {
 			result.count = total
 		} else if result.count != total {
-			return exactCountPrototypeResult{}, fmt.Errorf("total_count changed")
+			return exactCountPrototypeResult{}, errors.New("total_count changed")
 		}
 		if ordinal == nil {
 			if key != nil || value != nil || eventID != nil || revision != nil || modRevision != nil ||
 				createRevision != nil || leaseID != nil || version != nil || eventType != nil {
-				return exactCountPrototypeResult{}, fmt.Errorf("malformed carrier row")
+				return exactCountPrototypeResult{}, errors.New("malformed carrier row")
 			}
 			continue
 		}
@@ -362,7 +363,7 @@ func scanExactCountPrototypeRowsGeneric(rows pgx.Rows, limit int64, keysOnly boo
 		}
 		if key == nil || (!keysOnly && value == nil) || eventID == nil || revision == nil ||
 			modRevision == nil || createRevision == nil || leaseID == nil || version == nil || eventType == nil {
-			return exactCountPrototypeResult{}, fmt.Errorf("malformed page row")
+			return exactCountPrototypeResult{}, errors.New("malformed page row")
 		}
 		result.rows = append(result.rows, DirectLatestRow{
 			Key: key, Value: value, EventID: *eventID, Revision: *revision,

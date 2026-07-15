@@ -6,6 +6,7 @@ package postgres
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -236,10 +237,10 @@ func validateDirectLatestRawRow(raw [][]byte, keysOnly bool) error {
 		return fmt.Errorf("unexpected column count %d in direct-latest row", len(raw))
 	}
 	if raw[0] == nil {
-		return fmt.Errorf("direct-latest key is NULL")
+		return errors.New("direct-latest key is NULL")
 	}
 	if raw[1] == nil && !keysOnly {
-		return fmt.Errorf("direct-latest value is NULL")
+		return errors.New("direct-latest value is NULL")
 	}
 	for i := 2; i <= 7; i++ {
 		if len(raw[i]) != 8 {

@@ -797,7 +797,6 @@ func (s *Snapshot) buildAtRevisionCountQuery(revision int64, opts *backend.Range
 	if len(opts.EndKey) > 0 {
 		innerWhere += fmt.Sprintf(" AND e.key < $%d", argNum)
 		args = append(args, opts.EndKey)
-		argNum++
 	}
 
 	// NOTE: No lease expiration filter here. Historical count queries must count keys as they

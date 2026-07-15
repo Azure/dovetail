@@ -884,10 +884,10 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	if canonicalShadowVerifyDuration <= 0 {
-		return fmt.Errorf("canonical-prefix-shadow-verify-interval must be positive")
+		return errors.New("canonical-prefix-shadow-verify-interval must be positive")
 	}
 	if canonicalPrefixShadowPageSize <= 0 {
-		return fmt.Errorf("canonical-prefix-shadow-page-size must be positive")
+		return errors.New("canonical-prefix-shadow-page-size must be positive")
 	}
 	regHeartbeatDuration, err := parseDuration("registry-heartbeat-interval", registryHeartbeatInterval)
 	if err != nil {
@@ -1340,22 +1340,22 @@ func validateLatestDirectRangeEncodingConfig() error {
 	lifecycleEnabled := latestDirectRangeMaxInflight > 0
 	budgetEnabled := latestDirectRangeEncodedBudgetBytes > 0
 	if latestDirectRangeMaxInflight < 0 || latestDirectRangeEncodedBudgetBytes < 0 {
-		return fmt.Errorf("latest direct Range lifecycle and encoded-byte limits cannot be negative")
+		return errors.New("latest direct Range lifecycle and encoded-byte limits cannot be negative")
 	}
 	if lifecycleEnabled != budgetEnabled {
-		return fmt.Errorf("--latest-direct-range-max-inflight and --latest-direct-range-encoded-budget-bytes must be enabled together")
+		return errors.New("--latest-direct-range-max-inflight and --latest-direct-range-encoded-budget-bytes must be enabled together")
 	}
 	if !lifecycleEnabled {
 		return nil
 	}
 	if maxRangeResponseBytes <= 0 {
-		return fmt.Errorf("--max-range-response-bytes must be positive when latest direct Range encoding limits are enabled")
+		return errors.New("--max-range-response-bytes must be positive when latest direct Range encoding limits are enabled")
 	}
 	if maxRangeResponseBytes > math.MaxInt32 {
 		return fmt.Errorf("--max-range-response-bytes must be at most %d when latest direct Range encoding limits are enabled", math.MaxInt32)
 	}
 	if rangeMaxInflight <= 0 {
-		return fmt.Errorf("--range-max-inflight must resolve to a positive value when latest direct Range encoding limits are enabled")
+		return errors.New("--range-max-inflight must resolve to a positive value when latest direct Range encoding limits are enabled")
 	}
 	if latestDirectRangeMaxInflight < rangeMaxInflight {
 		return fmt.Errorf("--latest-direct-range-max-inflight (%d) must be at least --range-max-inflight (%d)", latestDirectRangeMaxInflight, rangeMaxInflight)
