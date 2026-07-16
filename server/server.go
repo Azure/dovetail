@@ -75,8 +75,9 @@ type Options struct {
 	TrustedCAKeyFile string // Path to trusted CA private key (used to issue intra-cluster peer certs)
 
 	// Batching configuration
-	WriteBatchSize   int // Maximum commands per write batch
-	WriteBatchWaitMs int // Maximum wait time (ms) before flushing write batch
+	WriteBatchSize      int  // Maximum commands per write batch
+	WriteBatchWaitMs    int  // Maximum wait time (ms) before flushing write batch
+	WriteTimerFlushMode bool // Intentionally accumulate commands until the batch wait expires
 
 	// Test configuration
 	SkipInitialDiscovery bool // Skip initial WatchRegistry discovery for faster test startup

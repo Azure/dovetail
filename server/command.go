@@ -417,6 +417,7 @@ type CommandQueue struct {
 	// Batch processing configuration
 	maxBatchSize   int
 	maxBatchWaitMs int
+	timerFlushMode bool
 	batchTimeout   time.Duration // Context timeout for executing a single batch group
 
 	commitSkew commitSkewControl
@@ -467,6 +468,9 @@ type Executor struct {
 	// This creates backpressure when the connection pool is exhausted,
 	// preventing unbounded goroutine accumulation waiting for DB connections.
 	inFlightSem chan struct{}
+
+	// flushBatchFn is set only by focused executor-loop tests.
+	flushBatchFn func()
 }
 
 // inFlightBatch tracks a batch currently being executed
@@ -516,6 +520,7 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 		maxRetries:     maxRetries,
 		maxBatchSize:   maxBatchSize,
 		maxBatchWaitMs: maxBatchWaitMs,
+		timerFlushMode: s.opts != nil && s.opts.WriteTimerFlushMode,
 		ctx:            ctx,
 		cancel:         cancel,
 		metrics: &CommandQueueMetrics{
@@ -539,11 +544,15 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 	// shard for its share of the worst-case concurrently in-flight batch keys.
 	cq.initKeyShards((numExecutors*cq.maxBatchSize*maxInflight)/activeKeyShardCount + 1)
 
+	flushMode := "drain-then-flush"
+	if cq.timerFlushMode {
+		flushMode = "timer"
+	}
 	logger.Info("CommandQueue initialized",
 		"executors", numExecutors,
 		"maxBatchSize", cq.maxBatchSize,
 		"maxBatchWaitMs", cq.maxBatchWaitMs,
-		"flushMode", "drain-then-flush")
+		"flushMode", flushMode)
 
 	// Limit concurrent in-flight batches per executor to prevent connection pool exhaustion.
 	// With 4 executors and 5 in-flight batches each, max concurrent batches = 20,
@@ -681,6 +690,15 @@ func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (interface{}, e
 // almost never fires — the drain loop handles all normal flushing.
 func (e *Executor) run() {
 	defer e.queue.executorWg.Done()
+	if e.queue.timerFlushMode {
+		e.runTimerFlush()
+		return
+	}
+	e.runDrainFlush()
+}
+
+// runDrainFlush immediately flushes all commands available after the first command.
+func (e *Executor) runDrainFlush() {
 
 	// Safety-net timer — a backstop that flushes an accumulating batch if the
 	// drain phase somehow stalls. It is armed ONLY while a batch is accumulating
@@ -821,13 +839,103 @@ func (e *Executor) run() {
 	}
 }
 
+// runTimerFlush intentionally accumulates a batch for at most maxBatchWaitMs.
+// The deadline is anchored to the first command and is not extended by arrivals.
+func (e *Executor) runTimerFlush() {
+	batchInterval := time.Duration(e.queue.maxBatchWaitMs) * time.Millisecond
+	timer := time.NewTimer(batchInterval)
+	stopTimer(timer)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-e.ctx.Done():
+			e.flushAndShutdown()
+			return
+		case cmd, ok := <-e.inputCh:
+			if !ok {
+				e.flushAndShutdown()
+				return
+			}
+			batchFull := e.addFirstTimerCommand(cmd)
+			if batchFull {
+				e.flushBatch()
+				e.queue.metrics.sizeFlushes.Add(1)
+				continue
+			}
+			resetTimer(timer, batchInterval)
+		}
+
+	accumulating:
+		for {
+			select {
+			case <-e.ctx.Done():
+				stopTimer(timer)
+				e.flushAndShutdown()
+				return
+			case <-timer.C:
+				e.flushBatch()
+				e.queue.metrics.timerFlushes.Add(1)
+				break accumulating
+			case cmd, ok := <-e.inputCh:
+				if !ok {
+					stopTimer(timer)
+					e.flushAndShutdown()
+					return
+				}
+
+				e.batchMu.Lock()
+				if e.canAddToBatchLocked(cmd) {
+					e.addToBatchLocked(cmd)
+					batchLen := len(e.batch.commands)
+					e.batchMu.Unlock()
+					if batchLen >= e.queue.maxBatchSize {
+						stopTimer(timer)
+						e.flushBatch()
+						e.queue.metrics.sizeFlushes.Add(1)
+						break accumulating
+					}
+					continue
+				}
+				e.batchMu.Unlock()
+
+				stopTimer(timer)
+				e.flushBatch()
+				e.queue.metrics.conflictFlushes.Add(1)
+				batchFull := e.addFirstTimerCommand(cmd)
+				if batchFull {
+					e.flushBatch()
+					e.queue.metrics.sizeFlushes.Add(1)
+					break accumulating
+				}
+				resetTimer(timer, batchInterval)
+			}
+		}
+	}
+}
+
+func (e *Executor) addFirstTimerCommand(cmd *QueuedCommand) bool {
+	e.batchMu.Lock()
+	defer e.batchMu.Unlock()
+	e.addToBatchLocked(cmd)
+	return len(e.batch.commands) >= e.queue.maxBatchSize
+}
+
+func (e *Executor) flushBatch() {
+	if e.flushBatchFn != nil {
+		e.flushBatchFn()
+		return
+	}
+	e.executeBatch()
+}
+
 // flushAndShutdown executes any pending batch and waits for in-flight batches.
 func (e *Executor) flushAndShutdown() {
 	e.batchMu.Lock()
 	hasBatch := len(e.batch.commands) > 0
 	e.batchMu.Unlock()
 	if hasBatch {
-		e.executeBatch()
+		e.flushBatch()
 	}
 	e.waitForInFlight()
 }
@@ -1442,7 +1550,9 @@ func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 			revision := allocStart + int64(idx)
 
 			txn.SetRevision(revision)
-			result, err := qc.Command.Execute(qc.Ctx, txn, revision)
+			// A caller may cancel after its command has been accepted. Use the
+			// batch context so one canceled caller cannot roll back healthy peers.
+			result, err := qc.Command.Execute(ctx, txn, revision)
 			if err != nil {
 				executeErr = err
 				break
