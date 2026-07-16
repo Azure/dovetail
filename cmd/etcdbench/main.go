@@ -73,7 +73,7 @@ func main() {
 
 	// Mode
 	var mode string
-	flag.StringVar(&mode, "mode", "full", "Benchmark mode: full (default CL2 simulation), delete (focused delete benchmark), load (write a dataset and exit), liststorm (thundering-herd full-namespace LIST), or lease (lease update throughput sweep)")
+	flag.StringVar(&mode, "mode", "full", "Benchmark mode: full (default CL2 simulation), delete (focused delete benchmark), load (write a dataset and exit), liststorm (thundering-herd full-namespace LIST), lease (lease update throughput sweep), or slowwatch (slow-consumer watch benchmark)")
 
 	// Clients
 	var numClients int
@@ -99,6 +99,17 @@ func main() {
 	flag.Float64Var(&cfg.LeaseRenewJitter, "lease-renew-jitter", cfg.LeaseRenewJitter, "lease: jitter factor applied to the renew interval")
 	flag.IntVar(&cfg.LeaseRetries, "lease-retries", cfg.LeaseRetries, "lease: immediate optimistic-update attempts per renew")
 	flag.DurationVar(&cfg.LeaseStagger, "lease-stagger", cfg.LeaseStagger, "lease: window over which per-lease renew goroutines start")
+
+	// Slow-watch flags (--mode=slowwatch)
+	flag.StringVar(&cfg.SlowWatchPrefix, "slowwatch-prefix", cfg.SlowWatchPrefix, "slowwatch: benchmark-owned watched key prefix")
+	flag.IntVar(&cfg.SlowWatchKeys, "slowwatch-keys", cfg.SlowWatchKeys, "slowwatch: number of keys updated in a ring")
+	flag.IntVar(&cfg.SlowWatchFastWatchers, "slowwatch-fast-watchers", cfg.SlowWatchFastWatchers, "slowwatch: number of unrestricted control watchers")
+	flag.IntVar(&cfg.SlowWatchSlowWatchers, "slowwatch-slow-watchers", cfg.SlowWatchSlowWatchers, "slowwatch: number of throttled or paused watchers")
+	flag.IntVar(&cfg.SlowWatchConsumeQPS, "slowwatch-consume-qps", cfg.SlowWatchConsumeQPS, "slowwatch: events consumed per second by each slow watcher (0 = unrestricted)")
+	flag.DurationVar(&cfg.SlowWatchPauseAfter, "slowwatch-pause-after", cfg.SlowWatchPauseAfter, "slowwatch: delay before first complete pause (0 = no pauses)")
+	flag.DurationVar(&cfg.SlowWatchPauseDuration, "slowwatch-pause-duration", cfg.SlowWatchPauseDuration, "slowwatch: duration of each complete pause")
+	flag.DurationVar(&cfg.SlowWatchPauseInterval, "slowwatch-pause-interval", cfg.SlowWatchPauseInterval, "slowwatch: interval between pause starts (0 = one-shot pause)")
+	flag.DurationVar(&cfg.SlowWatchDrainTimeout, "slowwatch-drain-timeout", cfg.SlowWatchDrainTimeout, "slowwatch: catch-up time allowed after writes stop")
 
 	flag.Parse()
 
@@ -154,6 +165,13 @@ func main() {
 		flag.Visit(func(f *flag.Flag) { explicitFlags[f.Name] = true })
 		if !explicitFlags["duration"] {
 			cfg.SteadyDuration = 2 * time.Minute
+		}
+	}
+
+	if mode == "slowwatch" {
+		if err := validateSlowWatchConfig(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "invalid slowwatch configuration: %v\n", err)
+			os.Exit(2)
 		}
 	}
 
@@ -266,8 +284,13 @@ func main() {
 			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
 			os.Exit(1)
 		}
+	case "slowwatch":
+		if err := runSlowWatch(ctx, clients, watchClients, cfg, reporter); err != nil && err != context.Canceled {
+			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
+			os.Exit(1)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: full, delete, load, liststorm, lease)\n", mode)
+		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: full, delete, load, liststorm, lease, slowwatch)\n", mode)
 		os.Exit(1)
 	}
 }
