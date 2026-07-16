@@ -7,7 +7,9 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"net/http"
 	"time"
@@ -17,9 +19,10 @@ import (
 
 // Handler serves the admin dashboard and its API endpoints.
 type Handler struct {
-	store             *adminstore.Store
-	mux               *http.ServeMux
-	maintenanceStatus func() json.RawMessage // optional: returns live maintenance status
+	store                  *adminstore.Store
+	mux                    *http.ServeMux
+	maintenanceStatus      func() json.RawMessage // optional: returns live maintenance status
+	pendingCompactionCount func(context.Context) (any, error)
 }
 
 // NewHandler creates a new admin dashboard handler.
@@ -35,6 +38,7 @@ func NewHandler(store *adminstore.Store) *Handler {
 	h.mux.HandleFunc("/admin/api/metrics/history", h.handleHistory)
 	h.mux.HandleFunc("/admin/api/maintenance/status", h.handleMaintenanceStatus)
 	h.mux.HandleFunc("/admin/api/pg/health", h.handlePGHealth)
+	h.mux.HandleFunc("/admin/api/compaction/pending-count", h.handlePendingCompactionCount)
 
 	// Static files (strip /admin/ prefix so static/index.html serves at /admin/index.html)
 	staticSub, _ := fs.Sub(staticFS, "static")
@@ -47,6 +51,33 @@ func NewHandler(store *adminstore.Store) *Handler {
 // SetMaintenanceStatusFunc sets the callback for live maintenance status.
 func (h *Handler) SetMaintenanceStatusFunc(fn func() json.RawMessage) {
 	h.maintenanceStatus = fn
+}
+
+// SetPendingCompactionCountFunc sets the callback for the on-demand exact count.
+func (h *Handler) SetPendingCompactionCountFunc(fn func(context.Context) (any, error)) {
+	h.pendingCompactionCount = fn
+}
+
+func (h *Handler) handlePendingCompactionCount(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if h.pendingCompactionCount == nil {
+		http.Error(w, "pending compaction count unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	result, err := h.pendingCompactionCount(r.Context())
+	if err != nil {
+		status := http.StatusServiceUnavailable
+		if errors.Is(err, context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(result)
 }
 
 // ServeHTTP implements http.Handler.

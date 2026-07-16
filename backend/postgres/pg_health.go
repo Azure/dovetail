@@ -31,6 +31,9 @@ const (
 // Default top-N slow queries returned.
 const pgHealthTopSlowQueries = 10
 
+// Default number of physical leaves inspected by CollectTableBloat.
+const pgHealthDefaultBloatLeafBudget = 3
+
 // Truncation length for normalized query text returned to the admin UI.
 const pgHealthQueryTextMaxLen = 200
 
@@ -146,6 +149,9 @@ type PGTableSize struct {
 	IndexesBytes int64  `json:"index_bytes"`
 	ToastBytes   int64  `json:"toast_bytes"`
 	RowEstimate  int64  `json:"row_estimate"`
+	Available    bool   `json:"available"`
+	Estimated    bool   `json:"estimated"`
+	LeafCount    int    `json:"leaf_count"`
 }
 
 // PGIndexSize is one row in the per-index size table.
@@ -173,6 +179,9 @@ type PGVacuumRow struct {
 	LastAnalyze     time.Time `json:"last_analyze,omitempty"`
 	LastAutoAnalyze time.Time `json:"last_autoanalyze,omitempty"`
 	XidAge          int64     `json:"xid_age"`
+	Available       bool      `json:"available"`
+	Estimated       bool      `json:"estimated"`
+	LeafCount       int       `json:"leaf_count"`
 }
 
 // PGVacuum is the 30s snapshot of vacuum/analyze state.
@@ -197,12 +206,17 @@ type PGIndexes struct {
 	Indexes []PGIndexHealth `json:"indexes"`
 }
 
-// PGTableBloat represents measured bloat for a single table (requires pgstattuple).
+// PGTableBloat represents measured or estimated bloat for a logical table.
 type PGTableBloat struct {
 	TableName        string  `json:"table_name"`
 	TotalBytes       int64   `json:"total_bytes"`
 	ReclaimableBytes int64   `json:"reclaimable_bytes"`
 	BloatRatio       float64 `json:"bloat_ratio"` // 0..1
+	Available        bool    `json:"available"`
+	Estimated        bool    `json:"estimated"`
+	Method           string  `json:"method"`
+	LeafCount        int     `json:"leaf_count"`
+	SampledLeafCount int     `json:"sampled_leaf_count"`
 }
 
 // PGSlowQuery is one row from pg_stat_statements top-N.
@@ -702,22 +716,33 @@ func (b *Backend) collectSizes(ctx context.Context) PGSizes {
 	rows, err := b.readPool.Query(ctx, pgHealthQueryTag+`
 		SELECT
 			c.relname,
-			pg_total_relation_size(c.oid),
-			pg_relation_size(c.oid),
-			pg_indexes_size(c.oid),
-			COALESCE(pg_total_relation_size(c.reltoastrelid), 0),
-			c.reltuples::bigint
+			COALESCE(SUM(pg_total_relation_size(leaf.oid)), 0)::bigint,
+			COALESCE(SUM(pg_relation_size(leaf.oid)), 0)::bigint,
+			COALESCE(SUM(pg_indexes_size(leaf.oid)), 0)::bigint,
+			COALESCE(SUM(CASE WHEN leaf.reltoastrelid = 0 THEN 0 ELSE pg_total_relation_size(leaf.reltoastrelid) END), 0)::bigint,
+			COALESCE(SUM(GREATEST(leaf.reltuples, 0)), 0)::bigint,
+			COUNT(*)::int
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE c.relkind = 'r' AND n.nspname = 'public'
-		ORDER BY pg_total_relation_size(c.oid) DESC`)
+		JOIN LATERAL (
+			SELECT relid FROM pg_partition_tree(c.oid) WHERE isleaf
+			UNION
+			SELECT c.oid WHERE c.relkind = 'r'
+		) tree ON true
+		JOIN pg_class leaf ON leaf.oid = tree.relid
+		WHERE c.relkind IN ('r', 'p') AND n.nspname = 'public'
+		  AND NOT EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = c.oid)
+		GROUP BY c.oid, c.relname
+		ORDER BY COALESCE(SUM(pg_total_relation_size(leaf.oid)), 0) DESC`)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
 			var t PGTableSize
-			if err := rows.Scan(&t.TableName, &t.TotalBytes, &t.HeapBytes, &t.IndexesBytes, &t.ToastBytes, &t.RowEstimate); err != nil {
+			if err := rows.Scan(&t.TableName, &t.TotalBytes, &t.HeapBytes, &t.IndexesBytes, &t.ToastBytes, &t.RowEstimate, &t.LeafCount); err != nil {
 				continue
 			}
+			t.Available = true
+			t.Estimated = true
 			s.Tables = append(s.Tables, t)
 		}
 	}
@@ -756,26 +781,39 @@ func (b *Backend) collectVacuum(ctx context.Context) PGVacuum {
 
 	rows, err := b.readPool.Query(ctx, pgHealthQueryTag+`
 		SELECT
-			s.relname,
-			COALESCE(s.n_live_tup, 0),
-			COALESCE(s.n_dead_tup, 0),
-			s.last_vacuum,
-			s.last_autovacuum,
-			s.last_analyze,
-			s.last_autoanalyze,
-			COALESCE(age(c.relfrozenxid), 0)
-		FROM pg_stat_user_tables s
-		JOIN pg_class c ON c.oid = s.relid
-		ORDER BY s.relname`)
+			root.relname,
+			COALESCE(SUM(s.n_live_tup), 0)::bigint,
+			COALESCE(SUM(s.n_dead_tup), 0)::bigint,
+			MAX(s.last_vacuum),
+			MAX(s.last_autovacuum),
+			MAX(s.last_analyze),
+			MAX(s.last_autoanalyze),
+			COALESCE(MAX(age(leaf.relfrozenxid)), 0)::bigint,
+			COUNT(*)::int
+		FROM pg_class root
+		JOIN pg_namespace n ON n.oid = root.relnamespace
+		JOIN LATERAL (
+			SELECT relid FROM pg_partition_tree(root.oid) WHERE isleaf
+			UNION
+			SELECT root.oid WHERE root.relkind = 'r'
+		) tree ON true
+		JOIN pg_class leaf ON leaf.oid = tree.relid
+		LEFT JOIN pg_stat_user_tables s ON s.relid = leaf.oid
+		WHERE root.relkind IN ('r', 'p') AND n.nspname = 'public'
+		  AND NOT EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = root.oid)
+		GROUP BY root.oid, root.relname
+		ORDER BY root.relname`)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
 			var r PGVacuumRow
 			var lastVac, lastAutoVac, lastAna, lastAutoAna *time.Time
 			if err := rows.Scan(&r.TableName, &r.LiveTuples, &r.DeadTuples,
-				&lastVac, &lastAutoVac, &lastAna, &lastAutoAna, &r.XidAge); err != nil {
+				&lastVac, &lastAutoVac, &lastAna, &lastAutoAna, &r.XidAge, &r.LeafCount); err != nil {
 				continue
 			}
+			r.Available = true
+			r.Estimated = true
 			if lastVac != nil {
 				r.LastVacuum = *lastVac
 			}
@@ -1377,152 +1415,177 @@ func nextPow2MB(bytes int64) int64 {
 	return p * 1024 * 1024
 }
 
-// CollectTableBloat measures heap + TOAST bloat for the given tables. When
-// pgstattuple is available, uses pgstattuple_approx (visibility-map based;
-// completes in seconds even on multi-GB tables). Otherwise falls back to a
-// rough estimate from pg_stat_user_tables (n_dead_tup) + pg_class (reltuples).
-func (b *Backend) CollectTableBloat(ctx context.Context, feats PGFeatures, tables []string) []PGTableBloat {
-	if feats.HasPgstattuple {
-		return b.collectTableBloatExact(ctx, tables)
+// EstimateLogicalTableRows sums planner row estimates across a table's leaves.
+func (b *Backend) EstimateLogicalTableRows(ctx context.Context, table string) (int64, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
+	defer cancel()
+
+	var rows int64
+	err := b.readPool.QueryRow(queryCtx, pgHealthQueryTag+`
+		SELECT COALESCE(SUM(GREATEST(c.reltuples, 0)), 0)::bigint
+		FROM (
+			SELECT relid FROM pg_partition_tree(to_regclass(format('%I.%I', 'public', $1))) WHERE isleaf
+			UNION
+			SELECT oid FROM pg_class WHERE oid = to_regclass(format('%I.%I', 'public', $1)) AND relkind = 'r'
+		) tree
+		JOIN pg_class c ON c.oid = tree.relid
+	`, table).Scan(&rows)
+	if err != nil {
+		return 0, fmt.Errorf("estimate logical table rows for %q: %w", table, err)
 	}
-	return b.collectTableBloatEstimate(ctx, tables)
+	return rows, nil
 }
 
-// collectTableBloatExact uses pgstattuple_approx on heap + TOAST.
-func (b *Backend) collectTableBloatExact(ctx context.Context, tables []string) []PGTableBloat {
-	var results []PGTableBloat
-	for _, table := range tables {
-		var tb PGTableBloat
-		tb.TableName = table
-		// All probe tables live in the public schema; qualify explicitly so
-		// regclass resolution is independent of the connection's search_path.
-		qualified := "public." + table
+type pgBloatLeaf struct {
+	table      int
+	oid        uint32
+	totalBytes int64
+	heapBytes  int64
+	liveTuples int64
+	deadTuples int64
+}
 
-		// Get total relation size.
-		sCtx, sCancel := context.WithTimeout(ctx, 5*time.Second)
-		sizeSQL := fmt.Sprintf("%sSELECT pg_total_relation_size('%s'::regclass)", pgHealthQueryTag, qualified)
-		err := b.readPool.QueryRow(sCtx, sizeSQL).Scan(&tb.TotalBytes)
-		sCancel()
-		if err != nil {
-			logger.Warn("pg_total_relation_size failed", "table", qualified, "error", err)
-			continue
-		}
+type pgBloatSample struct {
+	table       int
+	totalBytes  int64
+	reclaimable int64
+}
 
-		// Measure heap bloat via pgstattuple_approx (uses visibility map; fast).
-		var heapDead, heapFree float64
-		hCtx, hCancel := context.WithTimeout(ctx, 30*time.Second)
-		heapSQL := fmt.Sprintf("%sSELECT dead_tuple_len, approx_free_space FROM pgstattuple_approx('%s'::regclass)", pgHealthQueryTag, qualified)
-		err = b.readPool.QueryRow(hCtx, heapSQL).Scan(&heapDead, &heapFree)
-		hCancel()
-		if err != nil {
-			logger.Warn("pgstattuple_approx heap scan failed", "table", qualified, "error", err)
-			continue
-		}
-
-		// Get TOAST relation OID.
-		var toastOID int64
-		tCtx, tCancel := context.WithTimeout(ctx, 5*time.Second)
-		toastOIDSQL := fmt.Sprintf("%sSELECT COALESCE(c.reltoastrelid::bigint, 0) FROM pg_class c WHERE c.oid = '%s'::regclass", pgHealthQueryTag, qualified)
-		if err := b.readPool.QueryRow(tCtx, toastOIDSQL).Scan(&toastOID); err != nil {
-			logger.Warn("toast oid lookup failed", "table", qualified, "error", err)
-		}
-		tCancel()
-		logger.Info("toast oid lookup", "table", qualified, "toast_oid", toastOID)
-
-		// Measure TOAST bloat. pgstattuple_approx requires a visibility map;
-		// TOAST tables have one since PG 9.6 but some managed services
-		// disable it. If pgstattuple_approx fails, fall back to the exact
-		// pgstattuple() with a generous timeout.
-		var toastDead, toastFree float64
-		if toastOID != 0 {
-			logger.Info("pgstattuple_approx TOAST scan starting", "table", qualified, "toast_oid", toastOID)
-			toastCtx, toastCancel := context.WithTimeout(ctx, 60*time.Second)
-			toastSQL := fmt.Sprintf("%sSELECT dead_tuple_len, approx_free_space FROM pgstattuple_approx(%d::oid)", pgHealthQueryTag, toastOID)
-			err = b.readPool.QueryRow(toastCtx, toastSQL).Scan(&toastDead, &toastFree)
-			toastCancel()
-			if err != nil {
-				logger.Warn("pgstattuple_approx TOAST failed, falling back to exact pgstattuple",
-					"table", qualified, "toast_oid", toastOID, "error", err)
-
-				// Fall back to exact pgstattuple with a long timeout.
-				logger.Info("pgstattuple (exact) TOAST scan starting", "table", qualified, "toast_oid", toastOID)
-				toastCtx2, toastCancel2 := context.WithTimeout(ctx, 5*time.Minute)
-				toastSQL2 := fmt.Sprintf("%sSELECT dead_tuple_len, free_space FROM pgstattuple(%d::oid)", pgHealthQueryTag, toastOID)
-				var tdInt, tfInt int64
-				if err := b.readPool.QueryRow(toastCtx2, toastSQL2).Scan(&tdInt, &tfInt); err != nil {
-					logger.Warn("pgstattuple TOAST exact scan failed",
-						"table", qualified, "toast_oid", toastOID, "error", err)
-				} else {
-					toastDead = float64(tdInt)
-					toastFree = float64(tfInt)
-				}
-				toastCancel2()
+// selectBloatLeaves chooses physical leaves in stable table/leaf round-robin
+// order. The budget is global, including unpartitioned tables.
+func selectBloatLeaves(leaves [][]pgBloatLeaf, budget, cursor int) ([]pgBloatLeaf, int) {
+	if budget <= 0 {
+		return nil, cursor
+	}
+	var ordered []pgBloatLeaf
+	for round := 0; ; round++ {
+		added := false
+		for _, tableLeaves := range leaves {
+			if round < len(tableLeaves) {
+				ordered = append(ordered, tableLeaves[round])
+				added = true
 			}
-			logger.Info("TOAST bloat result",
-				"table", qualified,
-				"toast_oid", toastOID,
-				"toast_dead", int64(toastDead),
-				"toast_free", int64(toastFree))
 		}
+		if !added {
+			break
+		}
+	}
+	if len(ordered) == 0 {
+		return nil, cursor
+	}
+	if cursor < 0 {
+		cursor = 0
+	}
+	count := min(budget, len(ordered))
+	selected := make([]pgBloatLeaf, 0, count)
+	for i := 0; i < count; i++ {
+		selected = append(selected, ordered[(cursor+i)%len(ordered)])
+	}
+	return selected, (cursor + count) % len(ordered)
+}
 
-		tb.ReclaimableBytes = int64(heapDead + heapFree + toastDead + toastFree)
-		if tb.TotalBytes > 0 {
-			tb.BloatRatio = float64(tb.ReclaimableBytes) / float64(tb.TotalBytes)
+func summarizeBloat(tableNames []string, leaves [][]pgBloatLeaf, samples []pgBloatSample, method string) []PGTableBloat {
+	results := make([]PGTableBloat, len(tableNames))
+	for i, table := range tableNames {
+		result := &results[i]
+		result.TableName = table
+		result.Method = method
+		result.LeafCount = len(leaves[i])
+		for _, leaf := range leaves[i] {
+			result.TotalBytes += leaf.totalBytes
 		}
-		logger.Info("table bloat measured (pgstattuple_approx)",
-			"table", qualified,
-			"total_bytes", tb.TotalBytes,
-			"reclaimable_bytes", tb.ReclaimableBytes,
-			"bloat_pct", fmt.Sprintf("%.1f%%", tb.BloatRatio*100))
-		results = append(results, tb)
+		var sampledBytes, sampledReclaimable int64
+		for _, sample := range samples {
+			if sample.table != i {
+				continue
+			}
+			result.SampledLeafCount++
+			sampledBytes += sample.totalBytes
+			sampledReclaimable += sample.reclaimable
+		}
+		result.Available = result.SampledLeafCount > 0
+		result.Estimated = result.Available && (method != "pgstattuple_approx" || result.SampledLeafCount < result.LeafCount)
+		if sampledBytes > 0 {
+			result.BloatRatio = float64(sampledReclaimable) / float64(sampledBytes)
+			result.ReclaimableBytes = int64(result.BloatRatio * float64(result.TotalBytes))
+		}
 	}
 	return results
 }
 
-// collectTableBloatEstimate derives an approximate bloat figure from
-// pg_stat_user_tables (n_dead_tup) and pg_class (reltuples / relpages) when
-// pgstattuple is unavailable. Heap bloat is estimated as
-// (n_dead_tup / (n_live_tup + n_dead_tup)) * heap_size. TOAST is not estimable
-// without pgstattuple, so reported only as heap component.
-func (b *Backend) collectTableBloatEstimate(ctx context.Context, tables []string) []PGTableBloat {
-	var results []PGTableBloat
-	for _, table := range tables {
-		var tb PGTableBloat
-		tb.TableName = table
-		qualified := "public." + table
+// CollectTableBloat retains the maintenance-facing API with a bounded default.
+func (b *Backend) CollectTableBloat(ctx context.Context, feats PGFeatures, tables []string) []PGTableBloat {
+	results, _ := b.CollectTableBloatRoundRobin(ctx, feats, tables, pgHealthDefaultBloatLeafBudget, 0)
+	return results
+}
 
-		qCtx, qCancel := context.WithTimeout(ctx, 5*time.Second)
-		query := fmt.Sprintf(`%sSELECT
-			pg_total_relation_size('%s'::regclass) AS total_bytes,
-			pg_relation_size('%s'::regclass, 'main') AS heap_bytes,
-			COALESCE(s.n_live_tup, 0) AS live_tup,
-			COALESCE(s.n_dead_tup, 0) AS dead_tup
-		FROM pg_class c
-		LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
-		WHERE c.oid = '%s'::regclass`,
-			pgHealthQueryTag, qualified, qualified, qualified)
+// CollectTableBloatBounded samples at most leafBudget physical leaves across
+// logical tables. Leaves are selected deterministically in round-robin order.
+func (b *Backend) CollectTableBloatBounded(ctx context.Context, feats PGFeatures, tables []string, leafBudget int) []PGTableBloat {
+	results, _ := b.CollectTableBloatRoundRobin(ctx, feats, tables, leafBudget, 0)
+	return results
+}
 
-		var heapBytes, liveTup, deadTup int64
-		err := b.readPool.QueryRow(qCtx, query).Scan(&tb.TotalBytes, &heapBytes, &liveTup, &deadTup)
-		qCancel()
+// CollectTableBloatRoundRobin always samples unpartitioned tables and samples
+// at most partitionLeafBudget leaves from partitioned tables. cursor preserves
+// progress between collector cycles.
+func (b *Backend) CollectTableBloatRoundRobin(ctx context.Context, feats PGFeatures, tables []string, partitionLeafBudget, cursor int) ([]PGTableBloat, int) {
+	ctx, cancelCollection := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
+	defer cancelCollection()
+
+	leaves := make([][]pgBloatLeaf, len(tables))
+	for tableIndex, table := range tables {
+		queryCtx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
+		rows, err := b.readPool.Query(queryCtx, pgHealthQueryTag+`
+			SELECT c.oid::bigint, pg_total_relation_size(c.oid), pg_relation_size(c.oid),
+			       COALESCE(s.n_live_tup, 0), COALESCE(s.n_dead_tup, 0)
+			FROM (
+				SELECT relid FROM pg_partition_tree(to_regclass(format('%I.%I', 'public', $1))) WHERE isleaf
+				UNION
+				SELECT oid FROM pg_class WHERE oid = to_regclass(format('%I.%I', 'public', $1)) AND relkind = 'r'
+			) tree
+			JOIN pg_class c ON c.oid = tree.relid
+			LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
+			ORDER BY c.oid`, table)
 		if err != nil {
-			logger.Warn("bloat estimate query failed", "table", qualified, "error", err)
+			cancel()
 			continue
 		}
-
-		if total := liveTup + deadTup; total > 0 {
-			deadRatio := float64(deadTup) / float64(total)
-			tb.ReclaimableBytes = int64(deadRatio * float64(heapBytes))
+		for rows.Next() {
+			leaf := pgBloatLeaf{table: tableIndex}
+			var oid int64
+			if err := rows.Scan(&oid, &leaf.totalBytes, &leaf.heapBytes, &leaf.liveTuples, &leaf.deadTuples); err == nil {
+				leaf.oid = uint32(oid)
+				leaves[tableIndex] = append(leaves[tableIndex], leaf)
+			}
 		}
-		if tb.TotalBytes > 0 {
-			tb.BloatRatio = float64(tb.ReclaimableBytes) / float64(tb.TotalBytes)
+		if rows.Err() != nil {
+			leaves[tableIndex] = nil
 		}
-		logger.Info("table bloat measured (pg_stat_user_tables estimate)",
-			"table", qualified,
-			"total_bytes", tb.TotalBytes,
-			"reclaimable_bytes", tb.ReclaimableBytes,
-			"bloat_pct", fmt.Sprintf("%.1f%%", tb.BloatRatio*100))
-		results = append(results, tb)
+		rows.Close()
+		cancel()
 	}
-	return results
+
+	selected, nextCursor := selectBloatLeaves(leaves, partitionLeafBudget, cursor)
+	samples := make([]pgBloatSample, 0, len(selected))
+	method := "pg_stat_user_tables"
+	for _, leaf := range selected {
+		sample := pgBloatSample{table: leaf.table, totalBytes: leaf.totalBytes}
+		if feats.HasPgstattuple {
+			method = "pgstattuple_approx"
+			queryCtx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
+			var dead, free float64
+			err := b.readPool.QueryRow(queryCtx, pgHealthQueryTag+
+				"SELECT dead_tuple_len, approx_free_space FROM pgstattuple_approx($1::oid)", leaf.oid).Scan(&dead, &free)
+			cancel()
+			if err != nil {
+				continue
+			}
+			sample.reclaimable = int64(dead + free)
+		} else if total := leaf.liveTuples + leaf.deadTuples; total > 0 {
+			sample.reclaimable = int64(float64(leaf.heapBytes) * float64(leaf.deadTuples) / float64(total))
+		}
+		samples = append(samples, sample)
+	}
+	return summarizeBloat(tables, leaves, samples, method), nextCursor
 }

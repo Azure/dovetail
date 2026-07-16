@@ -155,3 +155,55 @@ func TestNextPow2MB(t *testing.T) {
 		assert.Equal(t, tt.want, nextPow2MB(tt.input), "input: %d", tt.input)
 	}
 }
+
+func TestSelectBloatLeavesRoundRobin(t *testing.T) {
+	t.Parallel()
+
+	leaves := [][]pgBloatLeaf{
+		{{table: 0, oid: 10}, {table: 0, oid: 11}, {table: 0, oid: 12}},
+		{{table: 1, oid: 20}},
+		{{table: 2, oid: 30}, {table: 2, oid: 31}},
+	}
+	selected, cursor := selectBloatLeaves(leaves, 2, 0)
+	require.Len(t, selected, 2)
+	assert.Equal(t, []uint32{10, 20}, []uint32{selected[0].oid, selected[1].oid})
+	assert.Equal(t, 2, cursor)
+
+	selected, cursor = selectBloatLeaves(leaves, 2, cursor)
+	require.Len(t, selected, 2)
+	assert.Equal(t, []uint32{30, 11}, []uint32{selected[0].oid, selected[1].oid})
+	assert.Equal(t, 4, cursor)
+
+	selected, _ = selectBloatLeaves(leaves, 0, cursor)
+	assert.Empty(t, selected)
+}
+
+func TestSummarizeBloatMetadata(t *testing.T) {
+	t.Parallel()
+
+	tables := []string{"partitioned", "ordinary", "unavailable"}
+	leaves := [][]pgBloatLeaf{
+		{{table: 0, totalBytes: 100}, {table: 0, totalBytes: 300}},
+		{{table: 1, totalBytes: 200}},
+		nil,
+	}
+	samples := []pgBloatSample{
+		{table: 0, totalBytes: 100, reclaimable: 25},
+		{table: 1, totalBytes: 200, reclaimable: 20},
+	}
+
+	results := summarizeBloat(tables, leaves, samples, "pgstattuple_approx")
+	require.Len(t, results, 3)
+	assert.Equal(t, PGTableBloat{
+		TableName: "partitioned", TotalBytes: 400, ReclaimableBytes: 100, BloatRatio: 0.25,
+		Available: true, Estimated: true, Method: "pgstattuple_approx", LeafCount: 2, SampledLeafCount: 1,
+	}, results[0])
+	assert.True(t, results[1].Available)
+	assert.False(t, results[1].Estimated)
+	assert.Equal(t, 1, results[1].LeafCount)
+	assert.Equal(t, 1, results[1].SampledLeafCount)
+	assert.False(t, results[2].Available)
+
+	estimated := summarizeBloat([]string{"ordinary"}, leaves[1:2], []pgBloatSample{{table: 0, totalBytes: 200}}, "pg_stat_user_tables")
+	assert.True(t, estimated[0].Estimated)
+}
