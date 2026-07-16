@@ -58,6 +58,18 @@ type Config struct {
 	ListStormCountOnly      bool          // If true, issue count-only LISTs (minimal bytes; isolates server from network)
 	ListStormKeysOnly       bool          // If true, issue keys-only LISTs (no values; ~10x less network)
 
+	// Slow-watch mode (--mode=slowwatch): fixed-rate and paused consumers sharing
+	// one watched prefix with a fast control watcher.
+	SlowWatchPrefix        string        // Benchmark-owned watched key prefix
+	SlowWatchKeys          int           // Number of keys updated in a ring
+	SlowWatchFastWatchers  int           // Number of unrestricted control watchers
+	SlowWatchSlowWatchers  int           // Number of throttled/paused watchers
+	SlowWatchConsumeQPS    int           // Events consumed per second by each slow watcher; 0 = unrestricted
+	SlowWatchPauseAfter    time.Duration // Delay before the first complete pause; 0 = no pauses
+	SlowWatchPauseDuration time.Duration // Duration of each complete pause
+	SlowWatchPauseInterval time.Duration // Interval between pause starts; 0 = one-shot pause
+	SlowWatchDrainTimeout  time.Duration // Time allowed for watchers to catch up after writes stop
+
 	// Duration
 	WarmupDuration   time.Duration // Duration of warm-up phase
 	SteadyDuration   time.Duration // Duration of steady-state phase
@@ -106,6 +118,15 @@ func DefaultConfig() Config {
 		ListStormInflight:       0,
 		ListStormAttemptTimeout: 5 * time.Minute,
 		ListStormTotalTimeout:   30 * time.Minute,
+		SlowWatchPrefix:         "/registry/slowwatch/dovetail-bench/",
+		SlowWatchKeys:           10000,
+		SlowWatchFastWatchers:   1,
+		SlowWatchSlowWatchers:   1,
+		SlowWatchConsumeQPS:     2000,
+		SlowWatchPauseAfter:     0,
+		SlowWatchPauseDuration:  5 * time.Second,
+		SlowWatchPauseInterval:  0,
+		SlowWatchDrainTimeout:   2 * time.Minute,
 		WarmupDuration:          2 * time.Minute,
 		SteadyDuration:          10 * time.Minute,
 		CooldownDuration:        2 * time.Minute,
