@@ -530,3 +530,224 @@ func TestCompactionDisableNegativeInterval(t *testing.T) {
 		t.Fatal("backgroundCompactionWorker did not return immediately with negative interval")
 	}
 }
+
+var compactionTestTables = compactionTables{
+	events:     "kv_events_comptest",
+	latest:     "kv_latest_comptest",
+	watchIndex: "kv_watch_index_comptest",
+}
+
+func insertCompactionEvent(t *testing.T, pool *pgxpool.Pool, revision int64, key string) int64 {
+	t.Helper()
+	var eventID int64
+	err := pool.QueryRow(context.Background(), `
+		INSERT INTO kv_events_comptest (revision, key, value, event_type)
+		VALUES ($1, $2, 'value', 0)
+		RETURNING event_id
+	`, revision, key).Scan(&eventID)
+	require.NoError(t, err)
+	return eventID
+}
+
+func requireCompactionEvent(t *testing.T, pool *pgxpool.Pool, eventID int64, exists bool) {
+	t.Helper()
+	var actual bool
+	err := pool.QueryRow(context.Background(), `
+		SELECT EXISTS(SELECT 1 FROM kv_events_comptest WHERE event_id = $1)
+	`, eventID).Scan(&actual)
+	require.NoError(t, err)
+	assert.Equal(t, exists, actual)
+}
+
+func TestOrphanSweep_RevisitsReleasedReferences(t *testing.T) {
+	pool := compactTestPool(t)
+
+	tests := []struct {
+		name       string
+		addRef     func(*testing.T, *pgxpool.Pool, int64)
+		releaseRef func(*testing.T, *pgxpool.Pool)
+	}{
+		{
+			name: "latest current event",
+			addRef: func(t *testing.T, pool *pgxpool.Pool, eventID int64) {
+				_, err := pool.Exec(context.Background(), `
+					INSERT INTO kv_latest_comptest (key, event_id, revision, prev_event_id)
+					VALUES ('key', $1, 1, 0)
+				`, eventID)
+				require.NoError(t, err)
+			},
+			releaseRef: func(t *testing.T, pool *pgxpool.Pool) {
+				_, err := pool.Exec(context.Background(), `DELETE FROM kv_latest_comptest`)
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "latest previous event",
+			addRef: func(t *testing.T, pool *pgxpool.Pool, eventID int64) {
+				_, err := pool.Exec(context.Background(), `
+					INSERT INTO kv_latest_comptest (key, event_id, revision, prev_event_id)
+					VALUES ('key', 999999, 2, $1)
+				`, eventID)
+				require.NoError(t, err)
+			},
+			releaseRef: func(t *testing.T, pool *pgxpool.Pool) {
+				_, err := pool.Exec(context.Background(), `DELETE FROM kv_latest_comptest`)
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "watch previous event",
+			addRef: func(t *testing.T, pool *pgxpool.Pool, eventID int64) {
+				_, err := pool.Exec(context.Background(), `
+					INSERT INTO kv_watch_index_comptest (
+						pattern_type, pattern_key, revision, sequence, event_key,
+						event_type, event_value, create_revision, mod_revision,
+						version, event_id, prev_event_id
+					) VALUES (1, 'key', 2, 1, 'key', 0, 'value', 1, 2, 1, 999999, $1)
+				`, eventID)
+				require.NoError(t, err)
+			},
+			releaseRef: func(t *testing.T, pool *pgxpool.Pool) {
+				_, err := pool.Exec(context.Background(), `DELETE FROM kv_watch_index_comptest`)
+				require.NoError(t, err)
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			setupCompactionTables(t, pool)
+			store := &Store{compactionWorkMem: "4MB"}
+			eventID := insertCompactionEvent(t, pool, 1, "key")
+			test.addRef(t, pool, eventID)
+
+			require.NoError(t, store.sweepOrphanEventRows(context.Background(), pool, compactionTestTables, 10, 1))
+			requireCompactionEvent(t, pool, eventID, true)
+			assert.Equal(t, int64(1), store.orphanSweepRevision)
+			assert.Equal(t, eventID, store.orphanSweepEventID)
+
+			test.releaseRef(t, pool)
+			// The first unchanged-boundary call reaches the end and wraps. The
+			// second starts a new pass and revisits the released row.
+			require.NoError(t, store.sweepOrphanEventRows(context.Background(), pool, compactionTestTables, 10, 1))
+			assert.Zero(t, store.orphanSweepBoundary)
+			require.NoError(t, store.sweepOrphanEventRows(context.Background(), pool, compactionTestTables, 10, 1))
+			requireCompactionEvent(t, pool, eventID, false)
+		})
+	}
+}
+
+func TestOrphanSweep_BatchesWrapAndCaptureBoundary(t *testing.T) {
+	pool := compactTestPool(t)
+	setupCompactionTables(t, pool)
+	store := &Store{compactionWorkMem: "4MB"}
+
+	firstID := insertCompactionEvent(t, pool, 1, "first")
+	secondID := insertCompactionEvent(t, pool, 1, "second")
+	boundaryID := insertCompactionEvent(t, pool, 10, "boundary")
+	futureID := insertCompactionEvent(t, pool, 20, "future")
+
+	require.NoError(t, store.sweepOrphanEventRows(context.Background(), pool, compactionTestTables, 10, 1))
+	assert.Equal(t, firstID, store.orphanSweepEventID)
+	requireCompactionEvent(t, pool, firstID, false)
+	requireCompactionEvent(t, pool, secondID, true)
+
+	// Advancing compaction does not expand the boundary captured for this pass.
+	require.NoError(t, store.sweepOrphanEventRows(context.Background(), pool, compactionTestTables, 30, 1))
+	assert.Equal(t, int64(10), store.orphanSweepBoundary)
+	assert.Equal(t, secondID, store.orphanSweepEventID)
+	requireCompactionEvent(t, pool, secondID, false)
+	requireCompactionEvent(t, pool, boundaryID, true)
+	requireCompactionEvent(t, pool, futureID, true)
+
+	require.NoError(t, store.sweepOrphanEventRows(context.Background(), pool, compactionTestTables, 30, 1))
+	assert.Zero(t, store.orphanSweepBoundary)
+	require.NoError(t, store.sweepOrphanEventRows(context.Background(), pool, compactionTestTables, 30, 1))
+	requireCompactionEvent(t, pool, boundaryID, false)
+	require.NoError(t, store.sweepOrphanEventRows(context.Background(), pool, compactionTestTables, 30, 1))
+	requireCompactionEvent(t, pool, futureID, false)
+}
+
+func TestOrphanSweep_ConcurrentLatestTransitionProtectsEvent(t *testing.T) {
+	pool := compactTestPool(t)
+	setupCompactionTables(t, pool)
+	ctx := context.Background()
+	store := &Store{compactionWorkMem: "4MB"}
+
+	oldID := insertCompactionEvent(t, pool, 1, "key")
+	_, err := pool.Exec(ctx, `
+		INSERT INTO kv_latest_comptest (key, event_id, revision, prev_event_id)
+		VALUES ('key', $1, 1, 0)
+	`, oldID)
+	require.NoError(t, err)
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx) //nolint:errcheck // rollback is a test safety net
+	var newID int64
+	err = tx.QueryRow(ctx, `
+		INSERT INTO kv_events_comptest (revision, key, value, event_type)
+		VALUES (2, 'key', 'new', 0)
+		RETURNING event_id
+	`).Scan(&newID)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `
+		UPDATE kv_latest_comptest
+		SET event_id = $1, revision = 2, prev_event_id = $2
+		WHERE key = 'key'
+	`, newID, oldID)
+	require.NoError(t, err)
+
+	// While the writer transaction is in flight, the sweep sees the prior
+	// committed current-event reference and must preserve the event.
+	require.NoError(t, store.sweepOrphanEventRows(ctx, pool, compactionTestTables, 10, 10))
+	requireCompactionEvent(t, pool, oldID, true)
+	require.NoError(t, tx.Commit(ctx))
+	requireCompactionEvent(t, pool, oldID, true)
+	requireCompactionEvent(t, pool, newID, true)
+}
+
+func TestOrphanSweep_ResetAndCancellation(t *testing.T) {
+	t.Parallel()
+
+	store := &Store{
+		orphanSweepRevision: 10,
+		orphanSweepEventID:  20,
+		orphanSweepBoundary: 30,
+	}
+	store.resetOrphanSweep()
+	assert.Zero(t, store.orphanSweepRevision)
+	assert.Zero(t, store.orphanSweepEventID)
+	assert.Zero(t, store.orphanSweepBoundary)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := store.sweepOrphanEventRows(ctx, nil, productionCompactionTables, 100, 10)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, store.orphanSweepBoundary)
+}
+
+func TestOrphanSweep_CancellationDuringQueryPreservesCursor(t *testing.T) {
+	pool := compactTestPool(t)
+	setupCompactionTables(t, pool)
+	store := &Store{compactionWorkMem: "4MB"}
+	insertCompactionEvent(t, pool, 1, "key")
+
+	lockTx, err := pool.Begin(context.Background())
+	require.NoError(t, err)
+	defer lockTx.Rollback(context.Background()) //nolint:errcheck // rollback is a test safety net
+	_, err = lockTx.Exec(context.Background(), `LOCK TABLE kv_events_comptest IN ACCESS EXCLUSIVE MODE`)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err = store.sweepOrphanEventRows(ctx, pool, compactionTestTables, 10, 1)
+	require.Error(t, err)
+	assert.Zero(t, store.orphanSweepRevision)
+	assert.Zero(t, store.orphanSweepEventID)
+	assert.Equal(t, int64(10), store.orphanSweepBoundary)
+
+	require.NoError(t, lockTx.Rollback(context.Background()))
+	require.NoError(t, store.sweepOrphanEventRows(context.Background(), pool, compactionTestTables, 10, 1))
+	assert.Equal(t, int64(1), store.orphanSweepRevision)
+}

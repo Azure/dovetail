@@ -222,8 +222,15 @@ type Store struct {
 	minActiveRevisionFn func() int64
 
 	// lastCleanedRevision tracks the highest compacted revision that has been
-	// fully cleaned up by compactEventRows. Memory-only; re-scans from zero on restart.
+	// incrementally scanned by compactEventRows. Memory-only; re-scans from zero on restart.
 	lastCleanedRevision int64
+
+	// orphanSweepMu serializes the bounded orphan sweep across leadership changes.
+	// The cursor and captured boundary are memory-only and reset on leadership gain.
+	orphanSweepMu       sync.Mutex
+	orphanSweepRevision int64
+	orphanSweepEventID  int64
+	orphanSweepBoundary int64
 
 	// Compaction progress counters (atomic, memory-only). Reset each cycle.
 	compactionPhase        int64 // 0=idle, 1=tombstones, 2=watch_index, 3=events
@@ -972,6 +979,8 @@ func (s *Store) startCompactionWorker() {
 	if s.compactionCancel != nil {
 		return
 	}
+
+	s.resetOrphanSweep()
 
 	// Start RevisionSequencer leader workers for watermark broadcasting, sequence bumping, etc.
 	if s.revisionSequencer != nil {

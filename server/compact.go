@@ -6,8 +6,13 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
@@ -123,7 +128,9 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 //     both the current and immediate predecessor event per live key, plus events
 //     still needed by surviving watch index entries for PrevKv lookups.
 //
-// The lastCleanedRevision is memory-only; on restart it re-scans from zero (safe but slow once).
+// The incremental frontier is supplemented by a bounded orphan sweep that
+// revisits rows which were temporarily protected by a reference. Both cursors
+// are memory-only and safely restart from zero.
 func (s *Store) compactEventRows(ctx context.Context) {
 	// Only postgres backend supports row-level compaction
 	pgBackend, ok := s.backend.(*postgres.Backend)
@@ -136,18 +143,24 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		return
 	}
 
-	// Skip if we've already cleaned up to this revision
 	lastCleaned := atomic.LoadInt64(&s.lastCleanedRevision)
-	if compactedRev <= lastCleaned {
-		return
-	}
-
 	batchSize := s.compactionBatchSize
 	if batchSize <= 0 {
 		batchSize = defaultCompactionBatchSize
 	}
 
 	pool := pgBackend.GetPool()
+	if compactedRev > lastCleaned {
+		s.compactIncrementalEventRows(ctx, pool, lastCleaned, compactedRev, batchSize)
+	}
+
+	if err := s.sweepOrphanEventRows(ctx, pool, productionCompactionTables, compactedRev, batchSize); err != nil && ctx.Err() == nil {
+		logger.WarnContext(ctx, "Compaction: failed to sweep orphaned kv_events rows",
+			"error", err, "compacted_revision", compactedRev)
+	}
+}
+
+func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.Pool, lastCleaned, compactedRev int64, batchSize int) {
 
 	// Phase 1: Delete tombstones from kv_latest
 	// Tombstones (event_type=1) below compacted revision can be safely removed.
@@ -287,4 +300,111 @@ func (s *Store) compactEventRows(ctx context.Context) {
 	// All phases complete — update last cleaned revision
 	atomic.StoreInt64(&s.compactionPhase, 0)
 	atomic.StoreInt64(&s.lastCleanedRevision, compactedRev)
+}
+
+type compactionTables struct {
+	events     string
+	latest     string
+	watchIndex string
+}
+
+var productionCompactionTables = compactionTables{
+	events:     "kv_events",
+	latest:     "kv_latest",
+	watchIndex: "kv_watch_index",
+}
+
+type compactionPool interface {
+	Begin(context.Context) (pgx.Tx, error)
+}
+
+func (s *Store) resetOrphanSweep() {
+	s.orphanSweepMu.Lock()
+	defer s.orphanSweepMu.Unlock()
+	s.orphanSweepRevision = 0
+	s.orphanSweepEventID = 0
+	s.orphanSweepBoundary = 0
+}
+
+// sweepOrphanEventRows scans one bounded candidate page per invocation. Candidate
+// selection is independent of whether rows are currently referenced, so the
+// cursor always makes progress through protected rows and wraps for another pass.
+func (s *Store) sweepOrphanEventRows(ctx context.Context, pool compactionPool, tables compactionTables, compactedRev int64, batchSize int) error {
+	s.orphanSweepMu.Lock()
+	defer s.orphanSweepMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.orphanSweepBoundary == 0 {
+		s.orphanSweepBoundary = compactedRev
+		s.orphanSweepRevision = 0
+		s.orphanSweepEventID = 0
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to begin orphan sweep transaction: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // rollback is a safety net after commit
+
+	workMem := s.compactionWorkMem
+	if workMem == "" {
+		workMem = defaultCompactionWorkMem
+	}
+	if _, err := tx.Exec(ctx, "SET LOCAL work_mem = '"+workMem+"'"); err != nil {
+		return fmt.Errorf("failed to set orphan sweep work_mem: %w", err)
+	}
+
+	query := fmt.Sprintf(`
+		WITH candidates AS MATERIALIZED (
+			SELECT e.revision, e.event_id
+			FROM %s e
+			WHERE e.revision < $1
+			  AND (e.revision, e.event_id) > ($2, $3)
+			ORDER BY e.revision, e.event_id
+			LIMIT $4
+		), deleted AS (
+			DELETE FROM %s e
+			USING candidates c
+			WHERE e.revision = c.revision
+			  AND e.event_id = c.event_id
+			  AND NOT EXISTS (
+			      SELECT 1 FROM %s l
+			      WHERE l.key = e.key
+			        AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id)
+			  )
+			  AND NOT EXISTS (SELECT 1 FROM %s w WHERE w.prev_event_id = e.event_id)
+			RETURNING e.revision, e.event_id
+		)
+		SELECT
+			(SELECT revision FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1),
+			(SELECT event_id FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1),
+			(SELECT COUNT(*) FROM candidates),
+			(SELECT COUNT(*) FROM deleted)
+	`, tables.events, tables.events, tables.latest, tables.watchIndex)
+
+	var lastRevision pgtype.Int8
+	var lastEventID pgtype.Int8
+	var candidateCount int64
+	var deletedCount int64
+	if err := tx.QueryRow(ctx, query, s.orphanSweepBoundary, s.orphanSweepRevision, s.orphanSweepEventID, batchSize).Scan(
+		&lastRevision, &lastEventID, &candidateCount, &deletedCount,
+	); err != nil {
+		return fmt.Errorf("failed to scan orphan sweep candidates: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit orphan sweep batch: %w", err)
+	}
+
+	atomic.AddInt64(&s.compactionDeletedTotal, deletedCount)
+	if candidateCount == 0 {
+		s.orphanSweepRevision = 0
+		s.orphanSweepEventID = 0
+		s.orphanSweepBoundary = 0
+		return nil
+	}
+	s.orphanSweepRevision = lastRevision.Int64
+	s.orphanSweepEventID = lastEventID.Int64
+	return nil
 }
