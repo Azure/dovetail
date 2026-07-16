@@ -187,7 +187,8 @@ type PGMaintenanceWorker struct {
 	hasPgstattuple     bool
 
 	// Latest bloat measurements (exposed for recommendations).
-	lastBloat []postgres.PGTableBloat
+	lastBloat       []postgres.PGTableBloat
+	bloatLeafCursor int
 
 	wg   sync.WaitGroup
 	done chan struct{}
@@ -392,7 +393,8 @@ func (w *PGMaintenanceWorker) runCycle(ctx context.Context) {
 	} else {
 		feats := w.backend.Features(ctx)
 		if feats.HasPgstattuple {
-			bloat := w.backend.CollectTableBloat(ctx, feats, maintenanceTables[:3])
+			bloat, nextCursor := w.backend.CollectTableBloatRoundRobin(ctx, feats, maintenanceTables[:3], 2, w.bloatLeafCursor)
+			w.bloatLeafCursor = nextCursor
 			w.mu.Lock()
 			w.lastBloat = bloat
 			w.mu.Unlock()

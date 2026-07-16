@@ -1283,6 +1283,9 @@ func runServer(cmd *cobra.Command, args []string) error {
 		if opts.AdminEnabled {
 			adminHandler := admin.NewHandler(server.GetAdminStore())
 			adminHandler.SetMaintenanceStatusFunc(server.GetMaintenanceStatus)
+			adminHandler.SetPendingCompactionCountFunc(func(ctx context.Context) (any, error) {
+				return server.CountPendingCompactionRows(ctx)
+			})
 			mux.Handle("/admin/", adminHandler)
 			// Redirect root to admin dashboard for convenience
 			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

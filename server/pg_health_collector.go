@@ -67,7 +67,8 @@ type PGHealthCollector struct {
 
 	// slowTickCount tracks slow-tier invocations so expensive probes
 	// (e.g. pgstattuple bloat) run only every Nth tick.
-	slowTickCount int
+	slowTickCount   int
+	bloatLeafCursor int
 
 	wg   sync.WaitGroup
 	done chan struct{}
@@ -176,7 +177,14 @@ func (c *PGHealthCollector) collectSlow(ctx context.Context) {
 	c.slowTickCount++
 	if c.slowTickCount > 1 && c.slowTickCount%4 == 1 {
 		logger.Info("collecting table bloat via pgstattuple", "has_pgstattuple", feats.HasPgstattuple)
-		bloat := c.backend.CollectTableBloat(ctx, feats, []string{"kv_events", "kv_latest", "kv_watch_index"})
+		var bloat []postgres.PGTableBloat
+		bloat, c.bloatLeafCursor = c.backend.CollectTableBloatRoundRobin(
+			ctx,
+			feats,
+			[]string{"kv_events", "kv_latest", "kv_watch_index"},
+			2,
+			c.bloatLeafCursor,
+		)
 		if bloat != nil {
 			c.writeJSON(categoryPGBloat, withTimestamp(bloat))
 		}

@@ -4,7 +4,9 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,6 +16,46 @@ import (
 
 	"github.com/Azure/dovetail/pkg/adminstore"
 )
+
+func TestPendingCompactionCount(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		method string
+		set    func(*Handler)
+		status int
+	}{
+		{name: "method", method: http.MethodGet, status: http.StatusMethodNotAllowed},
+		{name: "unavailable", method: http.MethodPost, status: http.StatusServiceUnavailable},
+		{name: "timeout", method: http.MethodPost, status: http.StatusGatewayTimeout, set: func(h *Handler) {
+			h.SetPendingCompactionCountFunc(func(context.Context) (any, error) { return nil, context.DeadlineExceeded })
+		}},
+		{name: "error", method: http.MethodPost, status: http.StatusServiceUnavailable, set: func(h *Handler) {
+			h.SetPendingCompactionCountFunc(func(context.Context) (any, error) { return nil, errors.New("unavailable") })
+		}},
+		{name: "success", method: http.MethodPost, status: http.StatusOK, set: func(h *Handler) {
+			h.SetPendingCompactionCountFunc(func(context.Context) (any, error) {
+				return map[string]any{"available": true, "count": 42}, nil
+			})
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := NewHandler(nil)
+			if tc.set != nil {
+				tc.set(h)
+			}
+			response := httptest.NewRecorder()
+			h.ServeHTTP(response, httptest.NewRequest(tc.method, "/admin/api/compaction/pending-count", nil))
+			assert.Equal(t, tc.status, response.Code)
+			if tc.name == "success" {
+				assert.JSONEq(t, `{"available":true,"count":42}`, response.Body.String())
+			}
+		})
+	}
+}
 
 func TestNewHandler(t *testing.T) {
 	t.Parallel()

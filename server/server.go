@@ -1152,6 +1152,39 @@ func (s *Server) GetMaintenanceStatus() json.RawMessage {
 	return nil
 }
 
+// PendingCompactionCount is an on-demand exact count of compacted event rows.
+type PendingCompactionCount struct {
+	Timestamp         time.Time `json:"ts"`
+	CompactedRevision int64     `json:"compacted_revision"`
+	Count             int64     `json:"count"`
+	Available         bool      `json:"available"`
+	Exact             bool      `json:"exact"`
+}
+
+// CountPendingCompactionRows runs the expensive exact count only when requested.
+func (s *Server) CountPendingCompactionRows(ctx context.Context) (PendingCompactionCount, error) {
+	result := PendingCompactionCount{Timestamp: time.Now(), Exact: true}
+	store, ok := s.store.(*Store)
+	if !ok {
+		return result, errors.New("pending compaction count is unavailable for this backend")
+	}
+	pgBackend, ok := store.backend.(*postgres.Backend)
+	if !ok {
+		return result, errors.New("pending compaction count is unavailable for this backend")
+	}
+	result.CompactedRevision = store.CompactedRevision()
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := pgBackend.GetReadPool().QueryRow(queryCtx,
+		`/* dovetail:pg_health */ SELECT count(*) FROM kv_events WHERE revision < $1`,
+		result.CompactedRevision,
+	).Scan(&result.Count); err != nil {
+		return result, fmt.Errorf("failed to count pending compaction rows: %w", err)
+	}
+	result.Available = true
+	return result, nil
+}
+
 // GetStore returns the server's Storer instance.
 // Used by integration tests to inspect watch registry state on specific server instances.
 func (s *Server) GetStore() Storer {

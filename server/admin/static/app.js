@@ -512,9 +512,10 @@
     setDelta('rev-current', data.revision, fmtCompact);
     setText('rev-compacted', fmtNum(data.compacted_revision));
     setText('rev-committed', fmtNum(data.max_committed_revision));
-    setText('kpi-storage-active', fmtCompact(data.active_keys || 0));
+    setText('kpi-storage-active', data.active_keys_available === false ? 'Unavailable' : fmtCompact(data.active_keys || 0));
     setText('kpi-storage-db-size', fmtBytes(data.data_size || 0));
-    setText('kpi-storage-pending', fmtCompact(data.compaction_pending_rows || 0));
+    const pendingRowsKnown = data.compaction_pending_rows_available !== false;
+    setText('kpi-storage-pending', pendingRowsKnown ? fmtCompact(data.compaction_pending_rows || 0) : 'Unavailable');
     pushHeroSpark('kpi-storage-active', data.active_keys || 0);
     pushHeroSpark('kpi-storage-db-size', data.data_size || 0);
     pushHeroSpark('kpi-storage-pending', data.compaction_pending_rows || 0);
@@ -530,7 +531,7 @@
     // Compaction fields
     setText('rev-last-cleaned', fmtNum(data.last_cleaned_revision));
     setText('rev-compact-pending', fmtNum(data.compaction_pending));
-    setText('rev-compact-pending-rows', fmtCompact(data.compaction_pending_rows || 0));
+    if (pendingRowsKnown) setText('rev-compact-pending-rows', fmtCompact(data.compaction_pending_rows || 0));
     setText('rev-watcher-cap', data.watcher_cap_revision > 0 ? fmtNum(data.watcher_cap_revision) : 'None');
     const phaseNames = ['Idle', 'Tombstones', 'Watch Index', 'Events'];
     setText('rev-compact-phase', phaseNames[data.compaction_phase] || 'Unknown');
@@ -542,9 +543,12 @@
     const phase = data.compaction_phase || 0;
     const badge = document.getElementById('compact-badge');
     if (badge) {
-      if (pending === 0 && pendingRows === 0) {
+      if (pending === 0 && pendingRowsKnown && pendingRows === 0) {
         badge.textContent = 'Caught Up';
         badge.className = 'card-badge badge-ok';
+      } else if (pending === 0 && !pendingRowsKnown) {
+        badge.textContent = 'Rows Unknown';
+        badge.className = 'card-badge badge-warn';
       } else if (pending === 0 && pendingRows > 0) {
         badge.textContent = 'Pinned';
         badge.className = 'card-badge badge-warn';
@@ -559,7 +563,9 @@
     // Compaction summary
     const summary = document.getElementById('compact-summary');
     if (summary) {
-      if (pending === 0 && pendingRows === 0) {
+      if (pending === 0 && !pendingRowsKnown) {
+        summary.textContent = 'Revisions fully scanned. Exact pending-row count is available on demand.';
+      } else if (pending === 0 && pendingRows === 0) {
         summary.textContent = 'Fully caught up. No revisions or rows pending deletion.';
       } else if (pending === 0 && pendingRows > 0) {
         summary.textContent = 'Revisions fully scanned. ' + fmtCompact(pendingRows) +
@@ -2524,9 +2530,12 @@
     }
     // Total revisions (kv_events row count)
     if (data.revision && data.revision.total_revisions != null) {
-      setText('hero-revisions', fmtCompact(data.revision.total_revisions));
-      setDelta('hero-revisions', data.revision.total_revisions, fmtCompact);
-      pushHeroSpark('hero-revisions', data.revision.total_revisions);
+      const revisionsAvailable = data.revision.total_revisions_available !== false;
+      setText('hero-revisions', revisionsAvailable ? (data.revision.total_revisions_estimated ? '~' : '') + fmtCompact(data.revision.total_revisions) : 'Unavailable');
+      if (revisionsAvailable) {
+        setDelta('hero-revisions', data.revision.total_revisions, fmtCompact);
+        pushHeroSpark('hero-revisions', data.revision.total_revisions);
+      }
     }
     // Watchers
     if (data.watch && data.watch.active_streams != null) {
@@ -2913,7 +2922,7 @@
           '</div>' +
           '<span class="size-bar-total">' + fmtBytes(total) + '</span>' +
         '</td>' +
-        '<td class="num">' + fmtCompact(t.row_estimate || 0) + '</td>' +
+        '<td class="num">' + (t.available === false ? 'Unavailable' : (t.estimated ? '~' : '') + fmtCompact(t.row_estimate || 0)) + '</td>' +
         '</tr>';
     }, 'No table data.', 1, -1);
     markCardUpdated('pg-sizes-card');
@@ -2994,9 +3003,9 @@
       const xidScore = Math.min(1, (t.xid_age || 0) / 1000000000);
       return '<tr>' +
         '<td>' + escapeHTML(t.table_name || '') + '</td>' +
-        '<td>' + fmtCompact(t.live_tuples || 0) + '</td>' +
-        '<td>' + fmtCompact(t.dead_tuples || 0) + '</td>' +
-        '<td class="heat-cell" style="background:' + heatColor(deadRatio) + '" data-tip="Dead tuples: ' + fmtCompact(t.dead_tuples || 0) + ' / Live: ' + fmtCompact(t.live_tuples || 0) + '">' + fmtPct(deadRatio * 100) + '</td>' +
+        '<td>' + (t.available === false ? 'Unavailable' : (t.estimated ? '~' : '') + fmtCompact(t.live_tuples || 0)) + '</td>' +
+        '<td>' + (t.available === false ? 'Unavailable' : (t.estimated ? '~' : '') + fmtCompact(t.dead_tuples || 0)) + '</td>' +
+        '<td class="heat-cell" style="background:' + heatColor(deadRatio) + '" data-tip="Dead tuples: ' + fmtCompact(t.dead_tuples || 0) + ' / Live: ' + fmtCompact(t.live_tuples || 0) + '">' + (t.available === false ? 'Unavailable' : (t.estimated ? '~' : '') + fmtPct(deadRatio * 100)) + '</td>' +
         '<td class="heat-cell" style="background:' + heatColor(recencyScore) + '" data-tip="Manual: ' + escapeHTML(fmtVacuumText(t.last_vacuum)) + ' | Auto: ' + escapeHTML(fmtVacuumText(t.last_autovacuum)) + '">' + fmtVacuumTime(t.last_vacuum) + '</td>' +
         '<td>' + fmtVacuumTime(t.last_autovacuum) + '</td>' +
         '<td class="heat-cell" style="background:' + heatColor(xidScore) + '" data-tip="XID age: ' + fmtCompact(t.xid_age || 0) + ' (critical near 2B)">' + fmtCompact(t.xid_age || 0) + '</td>' +
@@ -3035,8 +3044,8 @@
       return '<tr>' +
         '<td>' + escapeHTML(b.table_name || '') + '</td>' +
         '<td>' + fmtBytes(b.total_bytes || 0) + '</td>' +
-        '<td>' + fmtBytes(b.reclaimable_bytes || 0) + '</td>' +
-        '<td>' + fmtPct((b.bloat_ratio || 0) * 100) + '</td>' +
+        '<td data-tip="' + escapeHTML((b.method || 'unknown') + ' · sampled ' + (b.sampled_leaf_count || 0) + '/' + (b.leaf_count || 0) + ' leaves') + '">' + (b.available === false ? 'Unavailable' : (b.estimated ? '~' : '') + fmtBytes(b.reclaimable_bytes || 0)) + '</td>' +
+        '<td>' + (b.available === false ? 'Unavailable' : (b.estimated ? '~' : '') + fmtPct((b.bloat_ratio || 0) * 100)) + '</td>' +
         '<td>' + repackStatus + '</td>' +
         '</tr>';
     }, 'No bloat data.', 2, -1);
@@ -3935,6 +3944,21 @@
   initializeSkeletons();
   wireHeroClickThrough();
   connectChartGroups();
+  const compactCountButton = document.getElementById('compact-count-now');
+  if (compactCountButton) compactCountButton.addEventListener('click', async function () {
+    compactCountButton.disabled = true;
+    setText('rev-compact-pending-rows', 'Counting…');
+    try {
+      const response = await fetch('api/compaction/pending-count', { method: 'POST' });
+      if (!response.ok) throw new Error('count unavailable');
+      const result = await response.json();
+      setText('rev-compact-pending-rows', result.available ? fmtCompact(result.count || 0) : 'Unavailable');
+    } catch (_) {
+      setText('rev-compact-pending-rows', 'Unavailable');
+    } finally {
+      compactCountButton.disabled = false;
+    }
+  });
 
   // Preload historical data from adminstore, then start live polling. Live
   // polls fire concurrently with preloads (so the page is responsive

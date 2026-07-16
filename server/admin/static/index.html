@@ -519,7 +519,7 @@
         <div class="card-subtitle" style="margin-top:16px">Table Bloat (via pgstattuple)</div>
         <div id="pg-bloat-empty" class="pg-empty hidden">pgstattuple extension not installed — bloat detection unavailable.</div>
          <table class="data-table hidden" id="pg-bloat-table">
-          <thead><tr><th>Table</th><th data-tip="Current total on-disk size of the table.">Total Size</th><th data-tip="Bytes that could be recovered by VACUUM FULL or pg_repack. Measured via pgstattuple_approx.">Reclaimable</th><th data-tip="Reclaimable / Total. Above 50% on tables > 1GB warrants action.">Bloat %</th><th data-tip="pg_repack rebuilds the table online without an ACCESS EXCLUSIVE lock, reclaiming bloat space while reads and writes continue. VACUUM FULL also reclaims space but holds an exclusive lock for its entire duration, blocking all access. Install the pg_repack extension to enable automatic online repacking.">Auto-Repack</th></tr></thead>
+          <thead><tr><th>Table</th><th data-tip="Current total on-disk size of the logical table.">Total Size</th><th data-tip="Estimated recoverable bytes from bounded leaf sampling.">Reclaimable</th><th data-tip="Estimated reclaimable / total. Above 50% on tables > 1GB warrants action.">Bloat %</th><th data-tip="pg_repack rebuilds the table online without an ACCESS EXCLUSIVE lock, reclaiming bloat space while reads and writes continue. VACUUM FULL also reclaims space but holds an exclusive lock for its entire duration, blocking all access. Install the pg_repack extension to enable automatic online repacking.">Auto-Repack</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
@@ -668,8 +668,8 @@
               <td class="rev-value" id="rev-last-cleaned">—</td>
               <td class="rev-label" data-tip="Revisions between Last Cleaned and Compacted that have not yet been scanned. 0 = fully caught up.">Pending Revs</td>
               <td class="rev-value" id="rev-compact-pending">—</td>
-              <td class="rev-label" data-tip="Rows in kv_events below the compacted revision. These exist but are pinned by kv_latest (current key state) or kv_watch_index references and cannot be deleted until those references are released.">Pending Rows</td>
-              <td class="rev-value" id="rev-compact-pending-rows">—</td>
+              <td class="rev-label" data-tip="Exact count is intentionally on demand because it scans all event partitions.">Pending Rows</td>
+              <td class="rev-value"><span id="rev-compact-pending-rows">Unavailable</span> <button id="compact-count-now" type="button">Count now</button></td>
             </tr>
             <tr>
               <td class="rev-label" data-tip="Lowest revision held by an active watcher. Compaction cannot advance past this point. 'None' = no watchers are blocking.">Watcher Cap</td>

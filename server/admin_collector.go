@@ -55,11 +55,12 @@ type AdminCollector struct {
 	prevNumGC uint32
 
 	// storageMu guards the storage fields below, which are written by
-	storageMu             sync.RWMutex
-	storageActiveKeys     int64
-	storageDataSize       int64
-	storageTotalRevisions int64
-	compactionPendingRows int64
+	storageMu                 sync.RWMutex
+	storageActiveKeys         int64
+	storageActiveAvailable    bool
+	storageDataSize           int64
+	storageTotalRevisions     int64
+	storageRevisionsAvailable bool
 
 	wg   sync.WaitGroup
 	done chan struct{}
@@ -559,16 +560,22 @@ type RevisionSnapshot struct {
 	InFlightEstimate   int64 `json:"in_flight_estimate"`
 	WatermarkGap       int64 `json:"watermark_gap"`
 	// Storage fields (populated by collectKeySpace on 30s ticker)
-	ActiveKeys     int64 `json:"active_keys"`
-	TotalRevisions int64 `json:"total_revisions"`
-	DataSize       int64 `json:"data_size"`
+	ActiveKeys              int64 `json:"active_keys"`
+	TotalRevisions          int64 `json:"total_revisions"`
+	DataSize                int64 `json:"data_size"`
+	ActiveKeysAvailable     bool  `json:"active_keys_available"`
+	ActiveKeysEstimated     bool  `json:"active_keys_estimated"`
+	TotalRevisionsAvailable bool  `json:"total_revisions_available"`
+	TotalRevisionsEstimated bool  `json:"total_revisions_estimated"`
 	// Compaction fields
-	LastCleanedRevision   int64 `json:"last_cleaned_revision"`
-	WatcherCapRevision    int64 `json:"watcher_cap_revision"`
-	CompactionPending     int64 `json:"compaction_pending"`
-	CompactionPendingRows int64 `json:"compaction_pending_rows"`
-	CompactionPhase       int64 `json:"compaction_phase"`
-	CompactionDeleted     int64 `json:"compaction_deleted"`
+	LastCleanedRevision            int64 `json:"last_cleaned_revision"`
+	WatcherCapRevision             int64 `json:"watcher_cap_revision"`
+	CompactionPending              int64 `json:"compaction_pending"`
+	CompactionPendingRows          int64 `json:"compaction_pending_rows"`
+	CompactionPendingRowsAvailable bool  `json:"compaction_pending_rows_available"`
+	CompactionPendingRowsExact     bool  `json:"compaction_pending_rows_exact"`
+	CompactionPhase                int64 `json:"compaction_phase"`
+	CompactionDeleted              int64 `json:"compaction_deleted"`
 }
 
 func (c *AdminCollector) collectRevisionStats(_ context.Context) {
@@ -592,9 +599,13 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 	// Carry forward storage fields written by collectKeySpace (30s ticker).
 	c.storageMu.RLock()
 	snap.ActiveKeys = c.storageActiveKeys
+	snap.ActiveKeysAvailable = c.storageActiveAvailable
 	snap.TotalRevisions = c.storageTotalRevisions
+	snap.TotalRevisionsAvailable = c.storageRevisionsAvailable
+	snap.TotalRevisionsEstimated = c.storageRevisionsAvailable
 	snap.DataSize = c.storageDataSize
-	snap.CompactionPendingRows = c.compactionPendingRows
+	snap.CompactionPendingRowsAvailable = false
+	snap.CompactionPendingRowsExact = true
 	c.storageMu.RUnlock()
 
 	// Populate compaction fields from concrete Store.
@@ -702,12 +713,7 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 		return
 	}
 
-	// Query active key count (event_type=0 means live/put, not deleted).
-	// kv_latest already filters to the latest event per key, so this is a cheap count.
-	var activeKeys int64
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM kv_latest WHERE event_type = 0`).Scan(&activeKeys); err != nil {
-		logger.Debug("admin collector: failed to query active keys", "error", err)
-	}
+	activeKeys := totalKeys
 
 	// Query database size — used in the Revision card Storage section.
 	dataSize, err := pgBackend.DatabaseSize(ctx)
@@ -715,23 +721,26 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 		logger.Debug("admin collector: failed to query database size", "error", err)
 	}
 
-	// Query rows pending compaction deletion.
-	var pendingRows int64
-	compactedRev := c.server.store.CompactedRevision()
-	if compactedRev > 0 {
-		_ = pool.QueryRow(ctx, `/* dovetail:pg_health */ SELECT count(*) FROM kv_events WHERE revision < $1`, compactedRev).Scan(&pendingRows)
+	countCtx, countCancel := context.WithTimeout(ctx, 5*time.Second)
+	totalRevisions, countErr := pgBackend.EstimateLogicalTableRows(countCtx, "kv_events")
+	countCancel()
+	if countErr != nil {
+		logger.Debug("admin collector: failed to estimate event rows", "error", countErr)
 	}
-
-	// Query total kv_events rows.
-	var totalRevisions int64
-	_ = pool.QueryRow(ctx, `/* dovetail:pg_health */ SELECT count(*) FROM kv_events`).Scan(&totalRevisions)
 
 	// Persist storage fields so collectRevisionStats can embed them.
 	c.storageMu.Lock()
 	c.storageActiveKeys = activeKeys
-	c.storageDataSize = dataSize
-	c.storageTotalRevisions = totalRevisions
-	c.compactionPendingRows = pendingRows
+	c.storageActiveAvailable = true
+	if err == nil {
+		c.storageDataSize = dataSize
+	}
+	if countErr == nil {
+		c.storageTotalRevisions = totalRevisions
+		c.storageRevisionsAvailable = true
+	} else {
+		c.storageRevisionsAvailable = false
+	}
 	c.storageMu.Unlock()
 
 	snap := KeySpaceSnapshot{
