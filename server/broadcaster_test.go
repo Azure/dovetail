@@ -169,7 +169,8 @@ func (b *DefaultBroadcaster) pollEventsForWatcher(ctx context.Context, w *Watche
 	if w.prevKv {
 		p.prevKvCount = 1
 	}
-	return b.pollEventsForPattern(ctx, p)
+	result, err := b.pollEventsForPattern(ctx, p)
+	return result.hasMore, err
 }
 
 // TestMinActiveRevision verifies that MinActiveRevision returns the minimum
@@ -4961,6 +4962,142 @@ func TestPollEvents_HitLimit_AdvancesCursorToScanFrontier(t *testing.T) {
 				tt.wantLastDelRev, tt.wantHitLimit)
 		})
 	}
+}
+
+func TestPatternPoller_BlockedMinimumSuppressesRepeatScans(t *testing.T) {
+	var scans atomic.Int64
+	var safeRevision atomic.Int64
+	entries := []backend.WatchIndexEntry{
+		{PatternType: backend.WatchPatternExact, PatternKey: []byte("key"), Revision: 2, Sequence: 1, EventKey: []byte("key"), EventType: backend.EventTypePut, EventValue: []byte("v")},
+	}
+	mockBackend := &mockBackendSnapshot{
+		scanWatchIndexFn: func(_ context.Context, _ backend.WatchPatternType, _ []byte, _, _, _ int64, _ int) (backend.WatchIndexIterator, error) {
+			scans.Add(1)
+			return newMockWatchIndexIterator(entries), nil
+		},
+	}
+	store := &mockBroadcasterStorer{
+		revisionFn:     safeRevision.Load,
+		safeRevisionFn: safeRevision.Load,
+		snapshotFn: func(context.Context) (*Snapshot, error) {
+			return NewSnapshot(mockBackend), nil
+		},
+	}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.watcherPollDuration = time.Second
+	b.blockedPollRecoveryDuration = time.Second
+	b.watcherEventBufSize = 1
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, b.Open(ctx))
+	t.Cleanup(func() {
+		cancel()
+		b.Close()
+	})
+
+	id := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
+	w := b.Get(id)
+	w.ch = make(chan watchEvent, 1)
+	w.ch <- watchEvent{}
+	safeRevision.Store(2)
+	b.NotifyKeys(map[string]struct{}{w.patternKey: {}})
+	require.Eventually(t, func() bool { return scans.Load() >= 1 }, time.Second, time.Millisecond)
+
+	for range 5 {
+		b.NotifyKeys(map[string]struct{}{w.patternKey: {}})
+	}
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, int64(1), scans.Load())
+	assert.Equal(t, int64(-1), w.LastDeliveredRevision())
+}
+
+func TestPatternPoller_DrainResumesBlockedScan(t *testing.T) {
+	var scans atomic.Int64
+	var safeRevision atomic.Int64
+	entries := []backend.WatchIndexEntry{
+		{PatternType: backend.WatchPatternExact, PatternKey: []byte("key"), Revision: 2, Sequence: 1, EventKey: []byte("key"), EventType: backend.EventTypePut, EventValue: []byte("v")},
+	}
+	mockBackend := &mockBackendSnapshot{
+		scanWatchIndexFn: func(_ context.Context, _ backend.WatchPatternType, _ []byte, _, _, _ int64, _ int) (backend.WatchIndexIterator, error) {
+			scans.Add(1)
+			return newMockWatchIndexIterator(entries), nil
+		},
+	}
+	store := &mockBroadcasterStorer{
+		revisionFn:     safeRevision.Load,
+		safeRevisionFn: safeRevision.Load,
+		snapshotFn: func(context.Context) (*Snapshot, error) {
+			return NewSnapshot(mockBackend), nil
+		},
+	}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.watcherPollDuration = time.Second
+	b.blockedPollRecoveryDuration = time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, b.Open(ctx))
+	t.Cleanup(func() {
+		cancel()
+		b.Close()
+	})
+
+	id := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
+	w := b.Get(id)
+	w.ch = make(chan watchEvent, 1)
+	w.ch <- watchEvent{}
+	safeRevision.Store(2)
+	b.NotifyKeys(map[string]struct{}{w.patternKey: {}})
+	require.Eventually(t, func() bool { return scans.Load() >= 1 }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool {
+		return atomic.LoadInt64(&w.channelFullSince) != 0
+	}, time.Second, time.Millisecond)
+	require.Equal(t, int64(1), scans.Load())
+
+	<-w.ch
+	w.RecordDrain()
+	require.Eventually(t, func() bool { return scans.Load() >= 2 }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return w.LastDeliveredRevision() == 2 }, time.Second, time.Millisecond)
+}
+
+func TestPatternPoller_PartialDeliveryBlocksAtAdvancedCursor(t *testing.T) {
+	var scans atomic.Int64
+	var safeRevision atomic.Int64
+	entries := []backend.WatchIndexEntry{
+		{PatternType: backend.WatchPatternExact, PatternKey: []byte("key"), Revision: 2, Sequence: 1, EventKey: []byte("key"), EventType: backend.EventTypePut, EventValue: []byte("v1")},
+		{PatternType: backend.WatchPatternExact, PatternKey: []byte("key"), Revision: 3, Sequence: 1, EventKey: []byte("key"), EventType: backend.EventTypePut, EventValue: []byte("v2")},
+	}
+	mockBackend := &mockBackendSnapshot{
+		scanWatchIndexFn: func(_ context.Context, _ backend.WatchPatternType, _ []byte, _, _, _ int64, _ int) (backend.WatchIndexIterator, error) {
+			scans.Add(1)
+			return newMockWatchIndexIterator(entries), nil
+		},
+	}
+	store := &mockBroadcasterStorer{
+		revisionFn:     safeRevision.Load,
+		safeRevisionFn: safeRevision.Load,
+		snapshotFn: func(context.Context) (*Snapshot, error) {
+			return NewSnapshot(mockBackend), nil
+		},
+	}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.watcherPollDuration = time.Second
+	b.blockedPollRecoveryDuration = time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, b.Open(ctx))
+	t.Cleanup(func() {
+		cancel()
+		b.Close()
+	})
+
+	id := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
+	w := b.Get(id)
+	w.ch = make(chan watchEvent, 1)
+	safeRevision.Store(3)
+	b.NotifyKeys(map[string]struct{}{w.patternKey: {}})
+	require.Eventually(t, func() bool { return scans.Load() >= 1 }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return w.LastDeliveredRevision() == 2 }, time.Second, time.Millisecond)
+
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, int64(1), scans.Load())
+	assert.Equal(t, 1, len(w.ch))
 }
 
 // ============================================================

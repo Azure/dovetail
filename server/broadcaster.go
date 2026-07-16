@@ -489,6 +489,11 @@ type WatcherInfo struct {
 	// out-of-order detection across pool pump passes. This is the per-watch send
 	// state that lives on the stream() stack in the legacy path.
 	maxDeliveredModRev atomic.Int64
+
+	// patternPoller points to the live poller currently serving this watcher.
+	// RecordDrain uses it to wake a poller paused by delivery backpressure.
+	patternPoller   atomic.Pointer[patternPoller]
+	drainGeneration atomic.Uint64
 }
 
 // NewWatcherInfo creates a new watcher with the specified configuration.
@@ -641,6 +646,9 @@ func (w *WatcherInfo) EventCh() chan watchEvent {
 // Cancel cancels this watcher's context, stopping event delivery.
 func (w *WatcherInfo) Cancel() {
 	w.cancelFn()
+	if poller := w.patternPoller.Load(); poller != nil {
+		poller.signalResume()
+	}
 }
 
 // Key returns the key or key prefix being watched.
@@ -699,6 +707,10 @@ func (w *WatcherInfo) setReplaying(replaying bool) {
 // Thread-safe; may be called from any goroutine.
 func (w *WatcherInfo) RecordDrain() {
 	atomic.StoreInt64(&w.lastDrainNano, time.Now().UnixNano())
+	w.drainGeneration.Add(1)
+	if poller := w.patternPoller.Load(); poller != nil {
+		poller.signalResume()
+	}
 }
 
 // RecordSend records the wall-clock duration of a single w.Send() call and
@@ -764,6 +776,10 @@ type patternPoller struct {
 	// Non-blocking sends ensure writers never block.
 	notifyCh chan struct{}
 
+	// resumeCh receives coalesced signals when watcher delivery capacity or
+	// membership changes.
+	resumeCh chan struct{}
+
 	// mu protects watchers, prevKvCount, and closed.
 	mu sync.RWMutex
 
@@ -787,16 +803,19 @@ type patternPoller struct {
 // must obtain/create a fresh poller for the pattern. Thread-safe. O(1).
 func (p *patternPoller) addWatcherIfOpen(w *WatcherInfo) bool {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed {
+		p.mu.Unlock()
 		return false
 	}
 	if _, exists := p.watchers[w]; !exists {
 		p.watchers[w] = struct{}{}
+		w.patternPoller.Store(p)
 		if w.prevKv {
 			p.prevKvCount++
 		}
 	}
+	p.mu.Unlock()
+	p.signalResume()
 	return true
 }
 
@@ -811,9 +830,9 @@ func (p *patternPoller) isClosed() bool {
 // is now empty and should be shut down. Thread-safe.
 func (p *patternPoller) removeWatcher(w *WatcherInfo) bool {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if _, exists := p.watchers[w]; exists {
 		delete(p.watchers, w)
+		w.patternPoller.CompareAndSwap(p, nil)
 		if w.prevKv && p.prevKvCount > 0 {
 			p.prevKvCount--
 		}
@@ -823,9 +842,32 @@ func (p *patternPoller) removeWatcher(w *WatcherInfo) bool {
 		// creates a fresh poller instead of adding to this one (whose pollLoop
 		// is about to exit).
 		p.closed = true
+		p.mu.Unlock()
+		p.signalResume()
 		return true
 	}
+	p.mu.Unlock()
+	p.signalResume()
 	return false
+}
+
+// signalResume wakes a blocked poller without blocking a watch consumer or
+// unregister path. The poller recomputes membership and cursors after waking.
+func (p *patternPoller) signalResume() {
+	if p.resumeCh == nil {
+		return
+	}
+	select {
+	case p.resumeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (p *patternPoller) hasWatcher(w *WatcherInfo) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	_, ok := p.watchers[w]
+	return ok
 }
 
 // snapshotWatchers returns a snapshot of the current watchers and whether any
@@ -934,6 +976,10 @@ type DefaultBroadcaster struct {
 	// Defaults to backend.DefaultWatchIndexScanLimit (5000).
 	watchIndexScanLimit int
 
+	// blockedPollRecoveryDuration bounds how long a backpressured pattern waits
+	// without a channel-drain or membership signal before probing again.
+	blockedPollRecoveryDuration time.Duration
+
 	// ctx is the broadcaster's main context
 	ctx context.Context
 
@@ -970,6 +1016,7 @@ func NewBroadcaster(store Storer) Broadcaster {
 		replaySem:                       make(chan struct{}, defaultMaxReplayConcurrency),
 		pollSem:                         make(chan struct{}, defaultMaxPollConcurrency),
 		watchIndexScanLimit:             backend.DefaultWatchIndexScanLimit,
+		blockedPollRecoveryDuration:     5 * time.Second,
 	}
 	return b
 }
@@ -1239,6 +1286,7 @@ func (b *DefaultBroadcaster) getOrCreatePoller(w *WatcherInfo) *patternPoller {
 			backendPatternType: backendPatternType,
 			backendPatternKey:  backendPatternKey,
 			notifyCh:           make(chan struct{}, 1),
+			resumeCh:           make(chan struct{}, 1),
 			watchers:           make(map[*WatcherInfo]struct{}),
 		}
 		b.wg.Add(1)
@@ -1277,28 +1325,46 @@ func (b *DefaultBroadcaster) pollLoop(ctx context.Context, p *patternPoller) {
 	ticker := time.NewTicker(b.watcherPollDuration)
 	defer ticker.Stop()
 
+	var blocked []blockedWatcher
 	for {
 		// Check if poller is empty (all watchers removed).
 		watchers, _ := p.snapshotWatchers()
 		if len(watchers) == 0 {
-			return
+			if p.isClosed() {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-p.resumeCh:
+				continue
+			}
 		}
 
-		select {
-		case <-ctx.Done():
-			return
-		case <-p.notifyCh:
-			// Notification-driven wake: a write matched this pattern.
-			// Drain coalesced notifications.
-			for {
-				select {
-				case <-p.notifyCh:
-				default:
-					goto poll
-				}
+		if len(blocked) > 0 {
+			if !b.waitForBlockedPoller(ctx, p, blocked) {
+				return
 			}
-		case <-ticker.C:
-			// Timer-driven fallback.
+			blocked = nil
+		} else {
+			select {
+			case <-ctx.Done():
+				return
+			case <-p.notifyCh:
+				// Notification-driven wake: a write matched this pattern.
+			case <-ticker.C:
+				// Timer-driven fallback.
+			}
+		}
+
+		// Drain coalesced write notifications before polling. Notifications stay
+		// queued while blocked and therefore cannot trigger duplicate scans.
+		for {
+			select {
+			case <-p.notifyCh:
+			default:
+				goto poll
+			}
 		}
 
 	poll:
@@ -1310,7 +1376,7 @@ func (b *DefaultBroadcaster) pollLoop(ctx context.Context, p *patternPoller) {
 				return
 			}
 
-			hasMore, err := b.pollEventsForPattern(ctx, p)
+			result, err := b.pollEventsForPattern(ctx, p)
 			<-b.pollSem
 
 			if err != nil {
@@ -1322,7 +1388,11 @@ func (b *DefaultBroadcaster) pollLoop(ctx context.Context, p *patternPoller) {
 					"error", err)
 				break
 			}
-			if !hasMore {
+			if len(result.blocked) > 0 {
+				blocked = result.blocked
+				break
+			}
+			if !result.hasMore || !result.minCursorAdvanced {
 				break
 			}
 			// Check for cancellation between re-polls.
@@ -1339,13 +1409,48 @@ func (b *DefaultBroadcaster) pollLoop(ctx context.Context, p *patternPoller) {
 // to all watchers on the pattern. Uses the minimum cursor across all watchers
 // as the scan start point. Each watcher's cursor is advanced independently
 // based on what it consumes.
-func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patternPoller) (hasMore bool, err error) {
+type patternPollResult struct {
+	hasMore           bool
+	minCursorAdvanced bool
+	blocked           []blockedWatcher
+}
+
+type blockedWatcher struct {
+	watcher         *WatcherInfo
+	drainGeneration uint64
+}
+
+func (b *DefaultBroadcaster) waitForBlockedPoller(ctx context.Context, p *patternPoller, blocked []blockedWatcher) bool {
+	recovery := time.NewTimer(b.blockedPollRecoveryDuration)
+	defer recovery.Stop()
+
+	for {
+		for _, state := range blocked {
+			if !p.hasWatcher(state.watcher) || state.watcher.ctx.Err() != nil ||
+				state.watcher.drainGeneration.Load() != state.drainGeneration {
+				return true
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return false
+		case <-p.resumeCh:
+			// Recheck the blocked watchers. Signals from unrelated watchers are
+			// ignored without allowing another identical database scan.
+		case <-recovery.C:
+			return true
+		}
+	}
+}
+
+func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patternPoller) (patternPollResult, error) {
 	safeRev := b.store.SafeRevision()
 
 	// Snapshot current watchers and prevKv need.
 	watchers, anyNeedsPrevKv := p.snapshotWatchers()
 	if len(watchers) == 0 {
-		return false, nil
+		return patternPollResult{}, nil
 	}
 
 	// Compute minimum cursor across all live watchers.
@@ -1370,7 +1475,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 	}
 
 	if minRev == math.MaxInt64 {
-		return false, nil // all watchers cancelled
+		return patternPollResult{}, nil // all watchers cancelled
 	}
 
 	// Compaction guard: check if any watcher's cursor is behind compacted revision.
@@ -1410,12 +1515,12 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 			}
 		}
 		if minRev == math.MaxInt64 {
-			return false, nil
+			return patternPollResult{}, nil
 		}
 	}
 
 	if safeRev <= minRev {
-		return false, nil // nothing new
+		return patternPollResult{}, nil // nothing new
 	}
 
 	// Acquire snapshot from watch pool.
@@ -1423,7 +1528,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 	snap, err := b.store.WatchSnapshot(snapCtx)
 	cancel()
 	if err != nil {
-		return false, err
+		return patternPollResult{}, err
 	}
 
 	// Compute the cursor for ScanWatchIndex.
@@ -1440,13 +1545,13 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 	backendSnap := snap.snapshot
 	if backendSnap == nil {
 		snap.Close()
-		return false, errors.New("watch snapshot backend is nil")
+		return patternPollResult{}, errors.New("watch snapshot backend is nil")
 	}
 	iter, err := backendSnap.ScanWatchIndex(ctx, p.backendPatternType, p.backendPatternKey,
 		minRevision, safeRev, minSequence, b.watchIndexScanLimit)
 	if err != nil {
 		snap.Close()
-		return false, fmt.Errorf("failed to scan watch index: %w", err)
+		return patternPollResult{}, fmt.Errorf("failed to scan watch index: %w", err)
 	}
 
 	// Phase 1: Collect entries from iterator.
@@ -1457,7 +1562,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 		if err := iter.Next(); err != nil {
 			iter.Close()
 			snap.Close()
-			return false, fmt.Errorf("failed to iterate watch index: %w", err)
+			return patternPollResult{}, fmt.Errorf("failed to iterate watch index: %w", err)
 		}
 		if !iter.Valid() {
 			break
@@ -1521,6 +1626,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 	}
 
 	// Fan out events to each watcher independently.
+	var fullWatchers []blockedWatcher
 	for _, w := range watchers {
 		if w.ctx.Err() != nil {
 			continue
@@ -1574,6 +1680,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 				framed = ie.framedNoPrev
 			}
 
+			drainGeneration := w.drainGeneration.Load()
 			select {
 			case w.ch <- watchEvent{event: eventToSend, framed: framed}:
 				// Advance cursor per-event so partial delivery is resumable.
@@ -1585,6 +1692,10 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 				// so the next poll re-fetches from the correct position.
 				w.markChannelFull()
 				channelFull = true
+				fullWatchers = append(fullWatchers, blockedWatcher{
+					watcher:         w,
+					drainGeneration: drainGeneration,
+				})
 			}
 			if channelFull {
 				break
@@ -1614,7 +1725,39 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 		}
 	}
 
-	return hitLimit, nil
+	afterRev, afterSeq := minimumWatcherCursor(p.snapshotWatchers())
+	advanced := afterRev > minRev || (afterRev == minRev && afterSeq > minSeq)
+	blockedMinimum := fullWatchers[:0]
+	for _, state := range fullWatchers {
+		rev, seq := state.watcher.LastDeliveredCursor()
+		if rev == afterRev && seq == afterSeq {
+			blockedMinimum = append(blockedMinimum, state)
+		}
+	}
+	return patternPollResult{
+		hasMore:           hitLimit,
+		minCursorAdvanced: advanced,
+		blocked:           blockedMinimum,
+	}, nil
+}
+
+func minimumWatcherCursor(watchers []*WatcherInfo, _ bool) (int64, int64) {
+	minRev := int64(math.MaxInt64)
+	var minSeq int64
+	for _, w := range watchers {
+		if w.ctx.Err() != nil {
+			continue
+		}
+		rev, seq := w.LastDeliveredCursor()
+		if rev < w.startRev-1 {
+			rev = w.startRev - 1
+			seq = 0
+		}
+		if rev < minRev || (rev == minRev && seq < minSeq) {
+			minRev, minSeq = rev, seq
+		}
+	}
+	return minRev, minSeq
 }
 
 // buildFramedEventVariant marshals a single event into one fully-framed
