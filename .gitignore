@@ -55,3 +55,6 @@ server/admin/node_modules/
 
 # Hermes planning docs (local tooling, not tracked in the repo)
 .hermes/
+
+# Agent-authored implementation rationale (PR body is canonical)
+/docs/superpowers/

@@ -4963,6 +4963,151 @@ func TestPollEvents_HitLimit_AdvancesCursorToScanFrontier(t *testing.T) {
 	}
 }
 
+func TestPollEvents_BoundsScanByChannelHeadroom(t *testing.T) {
+	t.Parallel()
+
+	entries := []backend.WatchIndexEntry{
+		{PatternType: backend.WatchPatternExact, PatternKey: []byte("key"), Revision: 51, Sequence: 1, EventKey: []byte("key"), EventType: backend.EventTypePut, ModRevision: 51},
+		{PatternType: backend.WatchPatternExact, PatternKey: []byte("key"), Revision: 52, Sequence: 1, EventKey: []byte("key"), EventType: backend.EventTypePut, ModRevision: 52},
+		{PatternType: backend.WatchPatternExact, PatternKey: []byte("key"), Revision: 53, Sequence: 1, EventKey: []byte("key"), EventType: backend.EventTypePut, ModRevision: 53},
+	}
+	var limits []int
+	mockBackend := &mockBackendSnapshot{
+		scanWatchIndexFn: func(_ context.Context, _ backend.WatchPatternType, _ []byte, minRev, _ int64, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
+			limits = append(limits, limit)
+			var page []backend.WatchIndexEntry
+			for _, entry := range entries {
+				if (entry.Revision > minRev || (entry.Revision == minRev && entry.Sequence > minSeq)) && len(page) < limit {
+					page = append(page, entry)
+				}
+			}
+			return newMockWatchIndexIterator(page), nil
+		},
+	}
+	store := &mockBroadcasterStorer{
+		revisionFn:     func() int64 { return 100 },
+		safeRevisionFn: func() int64 { return 100 },
+		snapshotFn: func(context.Context) (*Snapshot, error) {
+			return NewSnapshot(mockBackend), nil
+		},
+	}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.watchIndexScanLimit = 5000
+	w := NewWatcherInfo(1, 51, []byte("key"), nil, false, false, nil)
+	w.ch = make(chan watchEvent, 2)
+	p := &patternPoller{
+		patternKey:         w.patternKey,
+		backendPatternType: backend.WatchPatternExact,
+		backendPatternKey:  []byte("key"),
+		notifyCh:           make(chan struct{}, 1),
+		watchers:           map[*WatcherInfo]struct{}{w: {}},
+	}
+
+	hasMore, err := b.pollEventsForPattern(t.Context(), p)
+	require.NoError(t, err)
+	require.False(t, hasMore, "a full delivery channel must stop immediate re-polling")
+	require.Equal(t, []int{2}, limits)
+	require.Len(t, w.ch, 2)
+	require.Equal(t, int64(52), w.LastDeliveredRevision())
+
+	first := <-w.ch
+	second := <-w.ch
+	require.Equal(t, int64(51), first.event.Kv.ModRevision)
+	require.Equal(t, int64(52), second.event.Kv.ModRevision)
+
+	hasMore, err = b.pollEventsForPattern(t.Context(), p)
+	require.NoError(t, err)
+	require.False(t, hasMore)
+	require.Equal(t, []int{2, 2}, limits)
+	require.Len(t, w.ch, 1)
+	require.Equal(t, int64(53), (<-w.ch).event.Kv.ModRevision)
+	require.Equal(t, int64(100), w.LastDeliveredRevision())
+}
+
+func TestPollEvents_FullWatcherDoesNotBlockHealthyWatcher(t *testing.T) {
+	t.Parallel()
+
+	var gotMinRev int64
+	var gotLimit int
+	mockBackend := &mockBackendSnapshot{
+		scanWatchIndexFn: func(_ context.Context, _ backend.WatchPatternType, _ []byte, minRev, _ int64, _ int64, limit int) (backend.WatchIndexIterator, error) {
+			gotMinRev, gotLimit = minRev, limit
+			return newMockWatchIndexIterator([]backend.WatchIndexEntry{{
+				PatternType: backend.WatchPatternExact, PatternKey: []byte("key"), Revision: 91,
+				Sequence: 1, EventKey: []byte("key"), EventType: backend.EventTypePut,
+			}}), nil
+		},
+	}
+	store := &mockBroadcasterStorer{
+		revisionFn:     func() int64 { return 100 },
+		safeRevisionFn: func() int64 { return 100 },
+		snapshotFn: func(context.Context) (*Snapshot, error) {
+			return NewSnapshot(mockBackend), nil
+		},
+	}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.watchIndexScanLimit = 5000
+	slow := NewWatcherInfo(1, 51, []byte("key"), nil, false, false, nil)
+	slow.ch = make(chan watchEvent, 1)
+	slow.ch <- watchEvent{}
+	healthy := NewWatcherInfo(2, 91, []byte("key"), nil, false, false, nil)
+	healthy.ch = make(chan watchEvent, 4)
+	p := &patternPoller{
+		patternKey:         slow.patternKey,
+		backendPatternType: backend.WatchPatternExact,
+		backendPatternKey:  []byte("key"),
+		notifyCh:           make(chan struct{}, 1),
+		watchers:           map[*WatcherInfo]struct{}{slow: {}, healthy: {}},
+	}
+
+	_, err := b.pollEventsForPattern(t.Context(), p)
+	require.NoError(t, err)
+	require.Equal(t, int64(91), gotMinRev, "a full watcher must not hold back a healthy watcher scan")
+	require.Equal(t, 4, gotLimit)
+	require.Len(t, slow.ch, 1)
+	require.Len(t, healthy.ch, 1)
+}
+
+func TestPollEvents_UsesHeadroomAtOldestCursor(t *testing.T) {
+	t.Parallel()
+
+	var gotLimit int
+	mockBackend := &mockBackendSnapshot{
+		scanWatchIndexFn: func(_ context.Context, _ backend.WatchPatternType, _ []byte, _ int64, _ int64, _ int64, limit int) (backend.WatchIndexIterator, error) {
+			gotLimit = limit
+			return newMockWatchIndexIterator([]backend.WatchIndexEntry{{
+				PatternType: backend.WatchPatternExact, PatternKey: []byte("key"), Revision: 51,
+				Sequence: 1, EventKey: []byte("key"), EventType: backend.EventTypePut, ModRevision: 51,
+			}}), nil
+		},
+	}
+	store := &mockBroadcasterStorer{
+		revisionFn:     func() int64 { return 100 },
+		safeRevisionFn: func() int64 { return 100 },
+		snapshotFn: func(context.Context) (*Snapshot, error) {
+			return NewSnapshot(mockBackend), nil
+		},
+	}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.watchIndexScanLimit = 5000
+	slow := NewWatcherInfo(1, 51, []byte("key"), nil, false, false, nil)
+	slow.ch = make(chan watchEvent, 2)
+	slow.ch <- watchEvent{} // one slot remains at the oldest cursor
+	healthy := NewWatcherInfo(2, 91, []byte("key"), nil, false, false, nil)
+	healthy.ch = make(chan watchEvent, 512)
+	p := &patternPoller{
+		patternKey:         slow.patternKey,
+		backendPatternType: backend.WatchPatternExact,
+		backendPatternKey:  []byte("key"),
+		notifyCh:           make(chan struct{}, 1),
+		watchers:           map[*WatcherInfo]struct{}{slow: {}, healthy: {}},
+	}
+
+	_, err := b.pollEventsForPattern(t.Context(), p)
+	require.NoError(t, err)
+	require.Equal(t, 1, gotLimit)
+}
+
 // ============================================================
 // Benchmarks
 // ============================================================

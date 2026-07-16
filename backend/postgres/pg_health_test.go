@@ -4,8 +4,11 @@
 package postgres
 
 import (
+	"context"
+	"os"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -154,4 +157,79 @@ func TestNextPow2MB(t *testing.T) {
 	for _, tt := range tests {
 		assert.Equal(t, tt.want, nextPow2MB(tt.input), "input: %d", tt.input)
 	}
+}
+
+func TestAggregateTableBloat(t *testing.T) {
+	t.Parallel()
+
+	got := aggregateTableBloat("kv_events", []PGTableBloat{
+		{TableName: "kv_events_0", TotalBytes: 100, ReclaimableBytes: 25},
+		{TableName: "kv_events_1", TotalBytes: 300, ReclaimableBytes: 15},
+	})
+
+	require.Equal(t, "kv_events", got.TableName)
+	require.EqualValues(t, 400, got.TotalBytes)
+	require.EqualValues(t, 40, got.ReclaimableBytes)
+	require.InDelta(t, 0.1, got.BloatRatio, 0.0001)
+}
+
+func TestCollectTableBloatPartitionedParent(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping PostgreSQL integration test in short mode")
+	}
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+
+	pool, err := pgxpool.New(t.Context(), dsn)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	require.NoError(t, pool.Ping(t.Context()))
+
+	const parent = "pg_health_bloat_partitioned"
+	const ordinary = "pg_health_bloat_ordinary"
+	_, err = pool.Exec(t.Context(), `
+		DROP TABLE IF EXISTS public.pg_health_bloat_partitioned CASCADE;
+		DROP TABLE IF EXISTS public.pg_health_bloat_ordinary;
+		CREATE TABLE public.pg_health_bloat_partitioned (id integer, payload text) PARTITION BY RANGE (id);
+		CREATE TABLE public.pg_health_bloat_partitioned_0 PARTITION OF public.pg_health_bloat_partitioned FOR VALUES FROM (0) TO (10);
+		CREATE TABLE public.pg_health_bloat_partitioned_1 PARTITION OF public.pg_health_bloat_partitioned FOR VALUES FROM (10) TO (20);
+		CREATE TABLE public.pg_health_bloat_ordinary (id integer, payload text);
+		INSERT INTO public.pg_health_bloat_partitioned SELECT i, repeat('x', 1000) FROM generate_series(0, 19) i;
+		INSERT INTO public.pg_health_bloat_ordinary VALUES (1, repeat('x', 1000));
+		ANALYZE public.pg_health_bloat_partitioned;
+		ANALYZE public.pg_health_bloat_ordinary`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `
+			DROP TABLE IF EXISTS public.pg_health_bloat_partitioned CASCADE;
+			DROP TABLE IF EXISTS public.pg_health_bloat_ordinary`)
+	})
+
+	var leafBytes int64
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT SUM(pg_total_relation_size(relid))::bigint
+		FROM pg_partition_tree('public.pg_health_bloat_partitioned'::regclass)
+		WHERE isleaf`).Scan(&leafBytes))
+
+	b := &Backend{readPool: pool}
+	t.Run("fallback estimate", func(t *testing.T) {
+		got := b.CollectTableBloat(t.Context(), PGFeatures{}, []string{parent, ordinary})
+		require.Len(t, got, 2)
+		require.Equal(t, parent, got[0].TableName)
+		require.Equal(t, leafBytes, got[0].TotalBytes)
+		require.Equal(t, ordinary, got[1].TableName)
+		require.Positive(t, got[1].TotalBytes)
+	})
+
+	t.Run("pgstattuple", func(t *testing.T) {
+		if _, err := pool.Exec(t.Context(), "CREATE EXTENSION IF NOT EXISTS pgstattuple"); err != nil {
+			t.Skipf("pgstattuple unavailable: %v", err)
+		}
+		got := b.CollectTableBloat(t.Context(), PGFeatures{HasPgstattuple: true}, []string{parent})
+		require.Len(t, got, 1)
+		require.Equal(t, parent, got[0].TableName)
+		require.Equal(t, leafBytes, got[0].TotalBytes)
+	})
 }

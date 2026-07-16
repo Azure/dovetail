@@ -7,8 +7,11 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Azure/dovetail/backend/postgres"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
@@ -419,6 +422,73 @@ func TestCompaction_Phase3_PreservesWatchIndexPrevEvent(t *testing.T) {
 	err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM kv_events_comptest WHERE event_id = $1)`, oldID).Scan(&oldExists)
 	require.NoError(t, err)
 	assert.True(t, oldExists, "event referenced by surviving watch index entry must be preserved for PrevKv")
+}
+
+func TestCompaction_ReconsidersPreviouslyReferencedEvent(t *testing.T) {
+	pool := compactTestPool(t)
+	ctx := context.Background()
+
+	dbURL := os.Getenv("TEST_DATABASE_URL")
+	if dbURL == "" {
+		dbURL = "postgres://postgres:postgres@localhost:5432/dovetail_test?sslmode=disable"
+	}
+	be, err := postgres.NewBackend(dbURL, postgres.DefaultPoolConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, be.Close()) })
+
+	_, err = pool.Exec(ctx, `TRUNCATE kv_events, kv_latest, kv_watch_index RESTART IDENTITY CASCADE`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `TRUNCATE kv_events, kv_latest, kv_watch_index RESTART IDENTITY CASCADE`)
+	})
+
+	var oldID, currentID int64
+	require.NoError(t, pool.QueryRow(ctx, `
+		INSERT INTO kv_events (revision, key, value, event_type) VALUES (1, 'key1', 'old', 0)
+		RETURNING event_id
+	`).Scan(&oldID))
+	require.NoError(t, pool.QueryRow(ctx, `
+		INSERT INTO kv_events (revision, key, value, event_type, prev_event_id)
+		VALUES (2, 'key1', 'current', 0, $1) RETURNING event_id
+	`, oldID).Scan(&currentID))
+	_, err = pool.Exec(ctx, `
+		INSERT INTO kv_latest (key, event_id, revision, prev_event_id)
+		VALUES ('key1', $1, 2, $2)
+	`, currentID, oldID)
+	require.NoError(t, err)
+
+	// A one-row batch forces the sweep through a full protected page, another
+	// protected row, and an empty terminal page before it wraps.
+	s := &Store{backend: be, compactionBatchSize: 1}
+	atomic.StoreInt64(&s.compactedRevision, 10)
+	s.compactEventRows(ctx)
+
+	var exists bool
+	require.NoError(t, pool.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM kv_events WHERE event_id = $1)`, oldID).Scan(&exists))
+	require.True(t, exists, "the first pass must preserve the referenced predecessor")
+	require.Equal(t, int64(10), atomic.LoadInt64(&s.lastCleanedRevision))
+
+	_, err = pool.Exec(ctx, `UPDATE kv_latest SET prev_event_id = 0 WHERE key = 'key1'`)
+	require.NoError(t, err)
+
+	// The next page contains the current event, which is still protected. The
+	// cursor must advance across it rather than getting stuck there.
+	s.compactEventRows(ctx)
+	require.Equal(t, currentID, s.orphanReaperEventID)
+
+	// The terminal empty page wraps the cursor and starts the sweep cooldown.
+	s.compactEventRows(ctx)
+	require.Zero(t, s.orphanReaperRevision)
+	require.False(t, s.orphanReaperNextSweep.IsZero())
+
+	// Expire the cooldown to model the next sweep without slowing the test.
+	s.orphanReaperNextSweep = time.Time{}
+	s.compactEventRows(ctx)
+
+	require.NoError(t, pool.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM kv_events WHERE event_id = $1)`, oldID).Scan(&exists))
+	require.False(t, exists, "a later sweep must reclaim an event after its reference disappears")
 }
 
 // TestCompactionAutoAdvance_CappedByMinWatcherRevision verifies that the

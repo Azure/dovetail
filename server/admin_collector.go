@@ -6,6 +6,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,11 +56,12 @@ type AdminCollector struct {
 	prevNumGC uint32
 
 	// storageMu guards the storage fields below, which are written by
-	storageMu             sync.RWMutex
-	storageActiveKeys     int64
-	storageDataSize       int64
-	storageTotalRevisions int64
-	compactionPendingRows int64
+	storageMu                     sync.RWMutex
+	storageActiveKeys             int64
+	storageDataSize               int64
+	storageEventRowsEstimate      int64
+	compactionPendingRowsEstimate int64
+	storageEstimateAvailable      bool
 
 	wg   sync.WaitGroup
 	done chan struct{}
@@ -559,16 +561,20 @@ type RevisionSnapshot struct {
 	InFlightEstimate   int64 `json:"in_flight_estimate"`
 	WatermarkGap       int64 `json:"watermark_gap"`
 	// Storage fields (populated by collectKeySpace on 30s ticker)
-	ActiveKeys     int64 `json:"active_keys"`
-	TotalRevisions int64 `json:"total_revisions"`
-	DataSize       int64 `json:"data_size"`
+	ActiveKeys               int64  `json:"active_keys"`
+	TotalRevisions           int64  `json:"total_revisions"` // Deprecated estimate alias.
+	TotalEventRowsEstimate   int64  `json:"total_event_rows_estimate"`
+	StorageEstimateSource    string `json:"storage_estimate_source,omitempty"`
+	StorageEstimateAvailable bool   `json:"storage_estimate_available"`
+	DataSize                 int64  `json:"data_size"`
 	// Compaction fields
-	LastCleanedRevision   int64 `json:"last_cleaned_revision"`
-	WatcherCapRevision    int64 `json:"watcher_cap_revision"`
-	CompactionPending     int64 `json:"compaction_pending"`
-	CompactionPendingRows int64 `json:"compaction_pending_rows"`
-	CompactionPhase       int64 `json:"compaction_phase"`
-	CompactionDeleted     int64 `json:"compaction_deleted"`
+	LastCleanedRevision           int64 `json:"last_cleaned_revision"`
+	WatcherCapRevision            int64 `json:"watcher_cap_revision"`
+	CompactionPending             int64 `json:"compaction_pending"`
+	CompactionPendingRows         int64 `json:"compaction_pending_rows"` // Deprecated estimate alias.
+	CompactionPendingRowsEstimate int64 `json:"compaction_pending_rows_estimate"`
+	CompactionPhase               int64 `json:"compaction_phase"`
+	CompactionDeleted             int64 `json:"compaction_deleted"`
 }
 
 func (c *AdminCollector) collectRevisionStats(_ context.Context) {
@@ -592,9 +598,15 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 	// Carry forward storage fields written by collectKeySpace (30s ticker).
 	c.storageMu.RLock()
 	snap.ActiveKeys = c.storageActiveKeys
-	snap.TotalRevisions = c.storageTotalRevisions
+	snap.TotalEventRowsEstimate = c.storageEventRowsEstimate
+	snap.TotalRevisions = c.storageEventRowsEstimate
+	if c.storageEstimateAvailable {
+		snap.StorageEstimateSource = "postgres_planner"
+	}
+	snap.StorageEstimateAvailable = c.storageEstimateAvailable
 	snap.DataSize = c.storageDataSize
-	snap.CompactionPendingRows = c.compactionPendingRows
+	snap.CompactionPendingRowsEstimate = c.compactionPendingRowsEstimate
+	snap.CompactionPendingRows = c.compactionPendingRowsEstimate
 	c.storageMu.RUnlock()
 
 	// Populate compaction fields from concrete Store.
@@ -715,23 +727,36 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 		logger.Debug("admin collector: failed to query database size", "error", err)
 	}
 
-	// Query rows pending compaction deletion.
-	var pendingRows int64
+	// Planner estimates avoid executing full partition scans every 30 seconds.
 	compactedRev := c.server.store.CompactedRevision()
+	c.storageMu.RLock()
+	pendingRowsEstimate := c.compactionPendingRowsEstimate
+	c.storageMu.RUnlock()
+	pendingEstimateOK := compactedRev <= 0
 	if compactedRev > 0 {
-		_ = pool.QueryRow(ctx, `/* dovetail:pg_health */ SELECT count(*) FROM kv_events WHERE revision < $1`, compactedRev).Scan(&pendingRows)
+		var err error
+		pendingRowsEstimate, err = estimateEventRows(ctx, pool,
+			`SELECT 1 FROM kv_events WHERE revision < $1`, compactedRev)
+		pendingEstimateOK = err == nil
+		if err != nil {
+			logger.Debug("admin collector: failed to estimate compacted event rows", "error", err)
+		}
 	}
 
-	// Query total kv_events rows.
-	var totalRevisions int64
-	_ = pool.QueryRow(ctx, `/* dovetail:pg_health */ SELECT count(*) FROM kv_events`).Scan(&totalRevisions)
+	totalEventRowsEstimate, totalEstimateErr := estimateEventRows(ctx, pool, `SELECT 1 FROM kv_events`)
+	if totalEstimateErr != nil {
+		logger.Debug("admin collector: failed to estimate total event rows", "error", totalEstimateErr)
+	}
 
 	// Persist storage fields so collectRevisionStats can embed them.
 	c.storageMu.Lock()
 	c.storageActiveKeys = activeKeys
 	c.storageDataSize = dataSize
-	c.storageTotalRevisions = totalRevisions
-	c.compactionPendingRows = pendingRows
+	if totalEstimateErr == nil && pendingEstimateOK {
+		c.storageEventRowsEstimate = totalEventRowsEstimate
+		c.compactionPendingRowsEstimate = pendingRowsEstimate
+		c.storageEstimateAvailable = true
+	}
 	c.storageMu.Unlock()
 
 	snap := KeySpaceSnapshot{
@@ -748,6 +773,25 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 	if err := c.store.WriteSnapshot(categoryKeySpace, data); err != nil {
 		logger.Debug("admin collector: failed to write key space metrics", "error", err)
 	}
+}
+
+func estimateEventRows(ctx context.Context, pool *pgxpool.Pool, query string, args ...any) (int64, error) {
+	var raw []byte
+	if err := pool.QueryRow(ctx, "EXPLAIN (FORMAT JSON) "+query, args...).Scan(&raw); err != nil {
+		return 0, err
+	}
+	var plan []struct {
+		Plan struct {
+			Rows int64 `json:"Plan Rows"`
+		} `json:"Plan"`
+	}
+	if err := json.Unmarshal(raw, &plan); err != nil {
+		return 0, fmt.Errorf("invalid PostgreSQL estimate plan: %w", err)
+	}
+	if len(plan) != 1 {
+		return 0, fmt.Errorf("invalid PostgreSQL estimate plan count: %d", len(plan))
+	}
+	return plan[0].Plan.Rows, nil
 }
 
 // ---------- gRPC connection stats ----------

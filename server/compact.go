@@ -11,6 +11,8 @@ import (
 
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
@@ -40,6 +42,10 @@ const (
 	// compactionBatchSleep is the sleep between compaction batches.
 	// Prevents compaction from monopolizing I/O and CPU.
 	compactionBatchSleep = 10 * time.Millisecond
+
+	// orphanReaperSweepInterval limits how often the bounded orphan scan wraps
+	// back to the beginning of compacted history after reaching its frontier.
+	orphanReaperSweepInterval = time.Minute
 )
 
 // CompactEvents updates the compacted revision and returns immediately.
@@ -136,11 +142,10 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		return
 	}
 
-	// Skip if we've already cleaned up to this revision
+	// Forward compaction only needs to run when the compacted frontier advances.
+	// The orphan reaper below still runs when it does not, because references to
+	// previously protected rows can disappear independently of that frontier.
 	lastCleaned := atomic.LoadInt64(&s.lastCleanedRevision)
-	if compactedRev <= lastCleaned {
-		return
-	}
 
 	batchSize := s.compactionBatchSize
 	if batchSize <= 0 {
@@ -149,6 +154,17 @@ func (s *Store) compactEventRows(ctx context.Context) {
 
 	pool := pgBackend.GetPool()
 
+	if compactedRev > lastCleaned {
+		s.compactEventRowsForward(ctx, pool, lastCleaned, compactedRev, batchSize)
+	}
+
+	frontier := atomic.LoadInt64(&s.lastCleanedRevision)
+	if frontier > 0 {
+		s.reapOrphanedEvents(ctx, pool, frontier, batchSize)
+	}
+}
+
+func (s *Store) compactEventRowsForward(ctx context.Context, pool *pgxpool.Pool, lastCleaned, compactedRev int64, batchSize int) {
 	// Phase 1: Delete tombstones from kv_latest
 	// Tombstones (event_type=1) below compacted revision can be safely removed.
 	atomic.StoreInt64(&s.compactionPhase, 1)
@@ -287,4 +303,67 @@ func (s *Store) compactEventRows(ctx context.Context) {
 	// All phases complete — update last cleaned revision
 	atomic.StoreInt64(&s.compactionPhase, 0)
 	atomic.StoreInt64(&s.lastCleanedRevision, compactedRev)
+}
+
+// reapOrphanedEvents scans one raw event page below the forward-compaction
+// frontier. It advances across protected rows as well as deleted rows so a page
+// containing only current references cannot pin the sweep indefinitely.
+func (s *Store) reapOrphanedEvents(ctx context.Context, pool *pgxpool.Pool, frontier int64, batchSize int) {
+	if !s.orphanReaperNextSweep.IsZero() && time.Now().Before(s.orphanReaperNextSweep) {
+		return
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		logger.WarnContext(ctx, "Compaction: failed to begin orphan reaper transaction", "error", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var lastRevision, lastEventID, scanned, deleted int64
+	err = tx.QueryRow(ctx, `
+		WITH candidates AS MATERIALIZED (
+			SELECT revision, event_id, key
+			FROM kv_events
+			WHERE (revision, event_id) > ($1, $2) AND revision < $3
+			ORDER BY revision, event_id
+			LIMIT $4
+		), deleted AS (
+			DELETE FROM kv_events e USING candidates c
+			WHERE e.revision = c.revision AND e.event_id = c.event_id
+			  AND NOT EXISTS (
+			      SELECT 1 FROM kv_latest l
+			      WHERE l.key = c.key
+			        AND (l.event_id = c.event_id OR l.prev_event_id = c.event_id)
+			  )
+			  AND NOT EXISTS (
+			      SELECT 1 FROM kv_watch_index w WHERE w.prev_event_id = c.event_id
+			  )
+			RETURNING 1
+		)
+		SELECT
+			COALESCE((SELECT revision FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1), 0),
+			COALESCE((SELECT event_id FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1), 0),
+			(SELECT count(*) FROM candidates),
+			(SELECT count(*) FROM deleted)
+	`, s.orphanReaperRevision, s.orphanReaperEventID, frontier, batchSize).Scan(
+		&lastRevision, &lastEventID, &scanned, &deleted)
+	if err != nil {
+		logger.WarnContext(ctx, "Compaction: orphan reaper failed", "error", err, "frontier", frontier)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		logger.WarnContext(ctx, "Compaction: failed to commit orphan reaper", "error", err)
+		return
+	}
+
+	atomic.AddInt64(&s.compactionDeletedTotal, deleted)
+	if scanned < int64(batchSize) {
+		s.orphanReaperRevision = 0
+		s.orphanReaperEventID = 0
+		s.orphanReaperNextSweep = time.Now().Add(orphanReaperSweepInterval)
+		return
+	}
+	s.orphanReaperRevision = lastRevision
+	s.orphanReaperEventID = lastEventID
 }

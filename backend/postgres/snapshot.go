@@ -560,8 +560,24 @@ func (s *Snapshot) ScanWatchIndex(ctx context.Context, patternType backend.Watch
 		return nil, errors.New("snapshot is closed")
 	}
 
+	query, args := buildScanWatchIndexQuery(patternType, patternKey, minRevision, maxRevision, minSequence, limit)
+
+	rows, err := s.tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to scan watch index: %w", err)
+	}
+
+	return &WatchIndexIteratorImpl{
+		rows:  rows,
+		valid: false,
+	}, nil
+}
+
+func buildScanWatchIndexQuery(patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (string, []interface{}) {
 	var query string
-	var args []interface{}
+	// Exec uses PostgreSQL's unnamed statement, preventing this parameter-sensitive
+	// query from accumulating executions toward a reusable generic plan.
+	args := []interface{}{pgx.QueryExecModeExec}
 
 	if minSequence > 0 {
 		// Compound cursor: skip entries at or before (minRevision, minSequence).
@@ -573,10 +589,10 @@ func (s *Snapshot) ScanWatchIndex(ctx context.Context, patternType backend.Watch
 		FROM kv_watch_index
 		WHERE pattern_type = $1
 		  AND pattern_key = $2
-		  AND ((revision = $3 AND sequence > $4) OR revision > $3)
+		  AND (revision, sequence) > ($3, $4)
 		  AND revision <= $5
 		ORDER BY revision, sequence`
-		args = []interface{}{patternType, patternKey, minRevision, minSequence, maxRevision}
+		args = append(args, patternType, patternKey, minRevision, minSequence, maxRevision)
 	} else {
 		// Simple revision range (no sequence cursor).
 		query = `
@@ -588,22 +604,14 @@ func (s *Snapshot) ScanWatchIndex(ctx context.Context, patternType backend.Watch
 		  AND revision >= $3
 		  AND revision <= $4
 		ORDER BY revision, sequence`
-		args = []interface{}{patternType, patternKey, minRevision, maxRevision}
+		args = append(args, patternType, patternKey, minRevision, maxRevision)
 	}
 
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", limit)
 	}
 
-	rows, err := s.tx.Query(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to scan watch index: %w", err)
-	}
-
-	return &WatchIndexIteratorImpl{
-		rows:  rows,
-		valid: false,
-	}, nil
+	return query, args
 }
 
 // GetCompactedRevision retrieves the compacted revision from storage.

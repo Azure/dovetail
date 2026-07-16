@@ -1348,12 +1348,20 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 		return false, nil
 	}
 
-	// Compute minimum cursor across all live watchers.
+	// Compute the minimum cursor across watchers that can currently accept
+	// events. Full watchers retain their own cursor and catch up on a later tick;
+	// they must not force healthy watchers to rescan their older range.
 	var minRev, minSeq int64
 	minRev = math.MaxInt64
+	effectiveLimit := 0
 	for _, w := range watchers {
 		if w.ctx.Err() != nil {
 			continue // skip cancelled watchers
+		}
+		headroom := cap(w.ch) - len(w.ch)
+		if headroom <= 0 {
+			w.markChannelFull()
+			continue
 		}
 		lastRev, lastSeq := w.LastDeliveredCursor()
 
@@ -1366,11 +1374,19 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 		if lastRev < minRev || (lastRev == minRev && lastSeq < minSeq) {
 			minRev = lastRev
 			minSeq = lastSeq
+			effectiveLimit = headroom
+		} else if lastRev == minRev && lastSeq == minSeq && headroom < effectiveLimit {
+			// Every watcher at the scan frontier must be able to consume the
+			// page without forcing overlap on the next pass.
+			effectiveLimit = headroom
 		}
 	}
 
 	if minRev == math.MaxInt64 {
-		return false, nil // all watchers cancelled
+		return false, nil // all watchers cancelled or backpressured
+	}
+	if effectiveLimit > b.watchIndexScanLimit {
+		effectiveLimit = b.watchIndexScanLimit
 	}
 
 	// Compaction guard: check if any watcher's cursor is behind compacted revision.
@@ -1397,6 +1413,9 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 		minSeq = 0
 		for _, w := range watchers {
 			if w.ctx.Err() != nil {
+				continue
+			}
+			if cap(w.ch)-len(w.ch) <= 0 {
 				continue
 			}
 			lastRev, lastSeq := w.LastDeliveredCursor()
@@ -1443,7 +1462,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 		return false, errors.New("watch snapshot backend is nil")
 	}
 	iter, err := backendSnap.ScanWatchIndex(ctx, p.backendPatternType, p.backendPatternKey,
-		minRevision, safeRev, minSequence, b.watchIndexScanLimit)
+		minRevision, safeRev, minSequence, effectiveLimit)
 	if err != nil {
 		snap.Close()
 		return false, fmt.Errorf("failed to scan watch index: %w", err)
@@ -1506,7 +1525,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 	// Release snapshot before fan-out delivery.
 	snap.Close()
 
-	hitLimit := entriesScanned >= b.watchIndexScanLimit
+	hitLimit := entriesScanned >= effectiveLimit
 
 	if logger.IsDebug() {
 		logger.DebugContext(ctx, "pollEventsForPattern scan complete",
@@ -1523,6 +1542,10 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 	// Fan out events to each watcher independently.
 	for _, w := range watchers {
 		if w.ctx.Err() != nil {
+			continue
+		}
+		if cap(w.ch)-len(w.ch) <= 0 {
+			w.markChannelFull()
 			continue
 		}
 
@@ -1614,7 +1637,15 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 		}
 	}
 
-	return hitLimit, nil
+	if !hitLimit {
+		return false, nil
+	}
+	for _, w := range watchers {
+		if w.ctx.Err() == nil && cap(w.ch)-len(w.ch) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // buildFramedEventVariant marshals a single event into one fully-framed

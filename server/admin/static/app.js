@@ -514,10 +514,13 @@
     setText('rev-committed', fmtNum(data.max_committed_revision));
     setText('kpi-storage-active', fmtCompact(data.active_keys || 0));
     setText('kpi-storage-db-size', fmtBytes(data.data_size || 0));
-    setText('kpi-storage-pending', fmtCompact(data.compaction_pending_rows || 0));
+    const pendingRowsEstimated = data.storage_estimate_available === true;
+    const pendingRows = pendingRowsEstimated
+      ? data.compaction_pending_rows_estimate : (data.compaction_pending_rows || 0);
+    setText('kpi-storage-pending', (pendingRowsEstimated ? '~' : '') + fmtCompact(pendingRows));
     pushHeroSpark('kpi-storage-active', data.active_keys || 0);
     pushHeroSpark('kpi-storage-db-size', data.data_size || 0);
-    pushHeroSpark('kpi-storage-pending', data.compaction_pending_rows || 0);
+    pushHeroSpark('kpi-storage-pending', pendingRows);
 
     // Sequencer fields
     setText('rev-visible', fmtNum(data.visible_revision));
@@ -530,7 +533,7 @@
     // Compaction fields
     setText('rev-last-cleaned', fmtNum(data.last_cleaned_revision));
     setText('rev-compact-pending', fmtNum(data.compaction_pending));
-    setText('rev-compact-pending-rows', fmtCompact(data.compaction_pending_rows || 0));
+    setText('rev-compact-pending-rows', (pendingRowsEstimated ? '~' : '') + fmtCompact(pendingRows));
     setText('rev-watcher-cap', data.watcher_cap_revision > 0 ? fmtNum(data.watcher_cap_revision) : 'None');
     const phaseNames = ['Idle', 'Tombstones', 'Watch Index', 'Events'];
     setText('rev-compact-phase', phaseNames[data.compaction_phase] || 'Unknown');
@@ -538,7 +541,6 @@
 
     // Compaction health badge
     const pending = data.compaction_pending || 0;
-    const pendingRows = data.compaction_pending_rows || 0;
     const phase = data.compaction_phase || 0;
     const badge = document.getElementById('compact-badge');
     if (badge) {
@@ -562,8 +564,8 @@
       if (pending === 0 && pendingRows === 0) {
         summary.textContent = 'Fully caught up. No revisions or rows pending deletion.';
       } else if (pending === 0 && pendingRows > 0) {
-        summary.textContent = 'Revisions fully scanned. ' + fmtCompact(pendingRows) +
-          ' rows remain pinned by active key references and will be released as keys are updated or deleted.';
+        summary.textContent = 'Revisions fully scanned. ' + (pendingRowsEstimated ? 'Approximately ' : '') +
+          fmtCompact(pendingRows) + ' rows remain below the compaction frontier.';
       } else {
         summary.textContent = fmtCompact(pending) + ' revisions behind · Phase: ' +
           (phaseNames[phase] || 'Unknown') + ' · ' +
@@ -2522,11 +2524,15 @@
       setDelta('hero-keys', data.revision.active_keys, fmtCompact);
       pushHeroSpark('hero-keys', data.revision.active_keys);
     }
-    // Total revisions (kv_events row count)
-    if (data.revision && data.revision.total_revisions != null) {
-      setText('hero-revisions', fmtCompact(data.revision.total_revisions));
-      setDelta('hero-revisions', data.revision.total_revisions, fmtCompact);
-      pushHeroSpark('hero-revisions', data.revision.total_revisions);
+    // Total event rows. New snapshots use an explicit planner estimate; old
+    // persisted snapshots retain the legacy exact field.
+    if (data.revision && (data.revision.storage_estimate_available === true || data.revision.total_revisions != null)) {
+      const rows = data.revision.storage_estimate_available === true
+        ? data.revision.total_event_rows_estimate : data.revision.total_revisions;
+      const prefix = data.revision.storage_estimate_available === true ? '~' : '';
+      setText('hero-revisions', prefix + fmtCompact(rows));
+      setDelta('hero-revisions', rows, fmtCompact);
+      pushHeroSpark('hero-revisions', rows);
     }
     // Watchers
     if (data.watch && data.watch.active_streams != null) {

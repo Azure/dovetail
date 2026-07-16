@@ -4,9 +4,12 @@
 package postgres
 
 import (
+	"context"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -17,6 +20,102 @@ import (
 // No real database connection is needed for these unit tests.
 func newTestSnapshot() *Snapshot {
 	return &Snapshot{}
+}
+
+func TestBuildScanWatchIndexQuery_CompoundCursorUsesRowComparisonWithoutReusableStatement(t *testing.T) {
+	t.Parallel()
+
+	query, args := buildScanWatchIndexQuery(backend.WatchPatternExact, []byte("key"), 42, 99, 7, 10)
+
+	assert.Contains(t, query, "(revision, sequence) > ($3, $4)")
+	assert.NotContains(t, query, " OR ")
+	assert.Contains(t, query, "ORDER BY revision, sequence")
+	assert.Contains(t, query, "LIMIT 10")
+	require.Len(t, args, 6)
+	assert.Equal(t, pgx.QueryExecModeExec, args[0])
+	assert.Equal(t, backend.WatchPatternExact, args[1])
+	assert.Equal(t, []byte("key"), args[2])
+	assert.Equal(t, int64(42), args[3])
+	assert.Equal(t, int64(7), args[4])
+	assert.Equal(t, int64(99), args[5])
+}
+
+func TestBuildScanWatchIndexQuery_RevisionCursorUsesSameExecutionMode(t *testing.T) {
+	t.Parallel()
+
+	query, args := buildScanWatchIndexQuery(backend.WatchPatternPrefix, []byte("prefix"), 42, 99, 0, 0)
+
+	assert.Contains(t, query, "revision >= $3")
+	assert.Contains(t, query, "revision <= $4")
+	assert.NotContains(t, query, "LIMIT")
+	require.Len(t, args, 5)
+	assert.Equal(t, pgx.QueryExecModeExec, args[0])
+	assert.Equal(t, backend.WatchPatternPrefix, args[1])
+	assert.Equal(t, []byte("prefix"), args[2])
+	assert.Equal(t, int64(42), args[3])
+	assert.Equal(t, int64(99), args[4])
+}
+
+func TestScanWatchIndexQueryRepeatedExecution(t *testing.T) {
+	databaseURL := os.Getenv("TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, databaseURL)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close(ctx)) })
+
+	_, err = conn.Exec(ctx, `
+		CREATE TEMP TABLE kv_watch_index (
+			pattern_type SMALLINT NOT NULL, pattern_key BYTEA NOT NULL,
+			revision BIGINT NOT NULL, sequence BIGINT NOT NULL,
+			event_key BYTEA NOT NULL, event_type SMALLINT NOT NULL, event_value BYTEA,
+			create_revision BIGINT NOT NULL, mod_revision BIGINT NOT NULL,
+			version BIGINT NOT NULL, lease_id BIGINT, event_id BIGINT NOT NULL,
+			prev_event_id BIGINT
+		)`, pgx.QueryExecModeExec)
+	require.NoError(t, err)
+
+	_, err = conn.Exec(ctx, `
+		INSERT INTO kv_watch_index
+			(pattern_type, pattern_key, revision, sequence, event_key, event_type,
+			 event_value, create_revision, mod_revision, version, event_id)
+		VALUES
+			(0, 'key', 10, 1, 'a', 0, NULL, 10, 10, 1, 1),
+			(0, 'key', 10, 2, 'b', 0, NULL, 10, 10, 1, 2),
+			(0, 'key', 10, 3, 'c', 0, NULL, 10, 10, 1, 3),
+			(0, 'key', 11, 1, 'd', 0, NULL, 11, 11, 1, 4),
+			(0, 'key', 13, 1, 'e', 0, NULL, 13, 13, 1, 5),
+			(1, 'key', 11, 1, 'other', 0, NULL, 11, 11, 1, 6)`, pgx.QueryExecModeExec)
+	require.NoError(t, err)
+
+	query, args := buildScanWatchIndexQuery(backend.WatchPatternExact, []byte("key"), 10, 12, 2, 0)
+	for range 10 {
+		rows, err := conn.Query(ctx, query, args...)
+		require.NoError(t, err)
+
+		var got [][2]int64
+		for rows.Next() {
+			var patternType int16
+			var patternKey, eventKey, eventValue []byte
+			var revision, sequence, createRevision, modRevision, version, leaseID, eventID, prevEventID int64
+			var eventType int16
+			require.NoError(t, rows.Scan(&patternType, &patternKey, &revision, &sequence, &eventKey, &eventType,
+				&eventValue, &createRevision, &modRevision, &version, &leaseID, &eventID, &prevEventID))
+			got = append(got, [2]int64{revision, sequence})
+		}
+		require.NoError(t, rows.Err())
+		rows.Close()
+		assert.Equal(t, [][2]int64{{10, 3}, {11, 1}}, got)
+	}
+
+	var preparedCount int
+	err = conn.QueryRow(ctx, `SELECT count(*) FROM pg_prepared_statements WHERE statement = $1`,
+		pgx.QueryExecModeExec, query).Scan(&preparedCount)
+	require.NoError(t, err)
+	assert.Zero(t, preparedCount, "watch scan must not create a reusable named server statement")
 }
 
 // TestBuildAtRevisionWithOptionsQuery_DeleteCorrectness verifies that the

@@ -225,6 +225,14 @@ type Store struct {
 	// fully cleaned up by compactEventRows. Memory-only; re-scans from zero on restart.
 	lastCleanedRevision int64
 
+	// orphanReaperRevision and orphanReaperEventID form a bounded, cyclic cursor
+	// over rows below lastCleanedRevision. Rows protected during forward compaction
+	// can become unreferenced later and must be reconsidered without rescanning the
+	// entire history on every compaction tick.
+	orphanReaperRevision  int64
+	orphanReaperEventID   int64
+	orphanReaperNextSweep time.Time
+
 	// Compaction progress counters (atomic, memory-only). Reset each cycle.
 	compactionPhase        int64 // 0=idle, 1=tombstones, 2=watch_index, 3=events
 	compactionDeletedTotal int64 // cumulative rows deleted across all phases since startup
