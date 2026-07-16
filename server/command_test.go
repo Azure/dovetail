@@ -527,6 +527,103 @@ func newTestExecutor(maxBatchSize int) *Executor {
 	return e
 }
 
+func runTimerExecutorTest(t *testing.T, maxBatchSize int, wait time.Duration) (*Executor, <-chan []string) {
+	t.Helper()
+	e := newTestExecutor(maxBatchSize)
+	e.queue.timerFlushMode = true
+	e.queue.maxBatchWaitMs = int(wait / time.Millisecond)
+	flushed := make(chan []string, 10)
+	e.flushBatchFn = func() {
+		e.batchMu.Lock()
+		keys := make([]string, 0, len(e.batch.commands))
+		for _, cmd := range e.batch.commands {
+			keys = append(keys, cmd.keyStrings[0])
+		}
+		e.batch.commands = e.batch.commands[:0]
+		clear(e.batch.keys)
+		e.batchMu.Unlock()
+		flushed <- keys
+	}
+	e.queue.executorWg.Add(1)
+	go e.run()
+	t.Cleanup(func() {
+		e.queue.cancel()
+		e.queue.executorWg.Wait()
+	})
+	return e, flushed
+}
+
+func TestTimerFlushAccumulatesUntilAnchoredDeadline(t *testing.T) {
+	t.Parallel()
+
+	e, flushed := runTimerExecutorTest(t, 10, 80*time.Millisecond)
+	e.inputCh <- newMockQueuedCommand("a")
+	time.Sleep(50 * time.Millisecond)
+	e.inputCh <- newMockQueuedCommand("b")
+
+	select {
+	case batch := <-flushed:
+		assert.Equal(t, []string{"a", "b"}, batch)
+	case <-time.After(70 * time.Millisecond):
+		t.Fatal("batch deadline was extended by the second command")
+	}
+}
+
+func TestTimerFlushFlushesAtMaxBatchSize(t *testing.T) {
+	t.Parallel()
+
+	e, flushed := runTimerExecutorTest(t, 1, time.Second)
+	e.inputCh <- newMockQueuedCommand("a")
+
+	select {
+	case batch := <-flushed:
+		assert.Equal(t, []string{"a"}, batch)
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("full batch did not flush promptly")
+	}
+}
+
+func TestTimerFlushConflictStartsNewWindow(t *testing.T) {
+	t.Parallel()
+
+	e, flushed := runTimerExecutorTest(t, 10, 80*time.Millisecond)
+	e.inputCh <- newMockQueuedCommand("a")
+	e.inputCh <- newMockQueuedCommand("a")
+
+	select {
+	case batch := <-flushed:
+		assert.Equal(t, []string{"a"}, batch)
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("conflicting batch did not flush promptly")
+	}
+	select {
+	case batch := <-flushed:
+		assert.Equal(t, []string{"a"}, batch)
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("new conflict window did not flush")
+	}
+}
+
+func TestTimerFlushShutdownFlushesPending(t *testing.T) {
+	t.Parallel()
+
+	e, flushed := runTimerExecutorTest(t, 10, time.Second)
+	e.inputCh <- newMockQueuedCommand("a")
+	require.Eventually(t, func() bool {
+		e.batchMu.Lock()
+		defer e.batchMu.Unlock()
+		return len(e.batch.commands) == 1
+	}, 200*time.Millisecond, time.Millisecond)
+	e.queue.cancel()
+
+	select {
+	case batch := <-flushed:
+		assert.Equal(t, []string{"a"}, batch)
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("shutdown did not flush pending batch")
+	}
+}
+
 // TestDrainFlush_SingleCommand verifies that a single command is added to the batch
 // and the batch is ready to flush immediately (no timer wait needed).
 func TestDrainFlush_SingleCommand(t *testing.T) {

@@ -52,6 +52,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().Int32Var(&leasePoolMinConns, "lease-pool-min-conns", 5, "")
 	cmd.Flags().IntVar(&writeBatchSize, "write-batch-size", 1000, "")
 	cmd.Flags().IntVar(&writeBatchWaitMs, "write-batch-wait-ms", 10, "")
+	cmd.Flags().BoolVar(&writeTimerFlushMode, "write-flush-mode-timer", false, "")
 	cmd.Flags().StringVar(&leaderHeartbeatInterval, "leader-heartbeat-interval", "1s", "")
 	cmd.Flags().StringVar(&leaderLeaseTimeout, "leader-lease-timeout", "5s", "")
 	cmd.Flags().StringVar(&grpcAddress, "grpc-address", "127.0.0.1:50051", "")
@@ -245,6 +246,7 @@ func resetFlags() {
 	readPoolMinConns = 0
 	writeBatchSize = 0
 	writeBatchWaitMs = 0
+	writeTimerFlushMode = false
 	leaderHeartbeatInterval = ""
 	leaderLeaseTimeout = ""
 	grpcAddress = ""
@@ -439,6 +441,19 @@ func TestResolveEnvVars(t *testing.T) {
 			envVars:   map[string]string{"DOVETAIL_WRITE_BATCH_SIZE": "2000"},
 			checkFlag: "write-batch-size",
 			want:      "2000",
+		},
+		{
+			name:      "timer flush mode env var",
+			envVars:   map[string]string{"DOVETAIL_WRITE_FLUSH_MODE_TIMER": "true"},
+			checkFlag: "write-flush-mode-timer",
+			want:      "true",
+		},
+		{
+			name:      "timer flush CLI overrides env var",
+			envVars:   map[string]string{"DOVETAIL_WRITE_FLUSH_MODE_TIMER": "true"},
+			cliArgs:   []string{"--write-flush-mode-timer=false"},
+			checkFlag: "write-flush-mode-timer",
+			want:      "false",
 		},
 		{
 			name:      "grpc-address env var",

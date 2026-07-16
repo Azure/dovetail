@@ -116,8 +116,9 @@ var (
 	leasePoolMaxConns int32
 	leasePoolMinConns int32
 	// Batching configuration
-	writeBatchSize   int
-	writeBatchWaitMs int
+	writeBatchSize      int
+	writeBatchWaitMs    int
+	writeTimerFlushMode bool
 	// Leader election configuration
 	leaderHeartbeatInterval string
 	leaderLeaseTimeout      string
@@ -278,6 +279,7 @@ var envVarBindings = []envVarBinding{
 	// Batching
 	{flag: "write-batch-size", envVar: "DOVETAIL_WRITE_BATCH_SIZE"},
 	{flag: "write-batch-wait-ms", envVar: "DOVETAIL_WRITE_BATCH_WAIT_MS"},
+	{flag: "write-flush-mode-timer", envVar: "DOVETAIL_WRITE_FLUSH_MODE_TIMER"},
 
 	// Leader election
 	{flag: "leader-heartbeat-interval", envVar: "DOVETAIL_LEADER_HEARTBEAT_INTERVAL"},
@@ -586,6 +588,7 @@ func main() {
 	// Batching configuration flags
 	rootCmd.Flags().IntVar(&writeBatchSize, "write-batch-size", 1000, "Maximum commands per write batch")
 	rootCmd.Flags().IntVar(&writeBatchWaitMs, "write-batch-wait-ms", 10, "Maximum wait time (ms) before flushing write batch")
+	rootCmd.Flags().BoolVar(&writeTimerFlushMode, "write-flush-mode-timer", false, "Intentionally accumulate writes until the batch wait expires")
 
 	// Leader election flags
 	rootCmd.Flags().StringVar(&leaderHeartbeatInterval, "leader-heartbeat-interval", "1s", "Interval between leader heartbeats (default: 1s)")
@@ -1125,8 +1128,9 @@ func runServer(cmd *cobra.Command, args []string) error {
 		TrustedCAFile:    trustedCAFile,
 		TrustedCAKeyFile: trustedCAKeyFile,
 		// Batching configuration (resolved by PreRunE hook)
-		WriteBatchSize:   writeBatchSize,
-		WriteBatchWaitMs: writeBatchWaitMs,
+		WriteBatchSize:      writeBatchSize,
+		WriteBatchWaitMs:    writeBatchWaitMs,
+		WriteTimerFlushMode: writeTimerFlushMode,
 		// Request limits
 		MaxRequestBytes:       maxRequestBytes,
 		MaxDeleteRange:        maxDeleteRange,

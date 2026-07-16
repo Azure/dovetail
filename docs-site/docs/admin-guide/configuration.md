@@ -81,7 +81,8 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
 | `--write-batch-size` | `DOVETAIL_WRITE_BATCH_SIZE` | `1000` | Maximum commands per write batch. |
-| `--write-batch-wait-ms` | `DOVETAIL_WRITE_BATCH_WAIT_MS` | `10` | Max wait time (ms) before flushing write batch. |
+| `--write-batch-wait-ms` | `DOVETAIL_WRITE_BATCH_WAIT_MS` | `10` | Safety timeout in default mode; accumulation window in timer mode. |
+| `--write-flush-mode-timer` | `DOVETAIL_WRITE_FLUSH_MODE_TIMER` | `false` | Opt in to intentional write accumulation until the batch wait expires. |
 | `--read-batch-size` | `DOVETAIL_READ_BATCH_SIZE` | `500` | Maximum queries per read batch. |
 | `--read-batch-wait-ms` | `DOVETAIL_READ_BATCH_WAIT_MS` | `5` | Max wait time (ms) before flushing read batch. |
 
