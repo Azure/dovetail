@@ -97,7 +97,7 @@ func (s *maintenanceHandler) Snapshot(req *etcdserverpb.SnapshotRequest, stream 
 	defer snap.Close()
 
 	// Verify the snapshot supports export
-	source, ok := snap.(snapshot.SnapshotSource)
+	source, ok := snap.(snapshot.Source)
 	if !ok {
 		return status.Errorf(codes.Internal, "backend does not support snapshot export")
 	}

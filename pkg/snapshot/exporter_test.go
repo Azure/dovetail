@@ -17,10 +17,10 @@ import (
 	"github.com/Azure/dovetail/backend"
 )
 
-// mockSnapshotSource implements SnapshotSource for testing export functionality.
+// mockSource implements Source for testing export functionality.
 // Only the methods used by Export() are implemented; all others panic to surface
 // unexpected calls during testing.
-type mockSnapshotSource struct {
+type mockSource struct {
 	events       []*backend.Event
 	leases       []*backend.LeaseEntry
 	compactedRev int64
@@ -28,19 +28,19 @@ type mockSnapshotSource struct {
 	maxRev       int64
 }
 
-func (m *mockSnapshotSource) GetMinRevision(_ context.Context) (int64, error) {
+func (m *mockSource) GetMinRevision(_ context.Context) (int64, error) {
 	return m.minRev, nil
 }
 
-func (m *mockSnapshotSource) GetMaxRevision(_ context.Context) (int64, error) {
+func (m *mockSource) GetMaxRevision(_ context.Context) (int64, error) {
 	return m.maxRev, nil
 }
 
-func (m *mockSnapshotSource) GetCompactedRevision(_ context.Context) (int64, error) {
+func (m *mockSource) GetCompactedRevision(_ context.Context) (int64, error) {
 	return m.compactedRev, nil
 }
 
-func (m *mockSnapshotSource) ForEachEventInRevisionRange(_ context.Context, _, _ int64, _ int, fn func(*backend.Event) bool) error {
+func (m *mockSource) ForEachEventInRevisionRange(_ context.Context, _, _ int64, _ int, fn func(*backend.Event) bool) error {
 	for _, e := range m.events {
 		if !fn(e) {
 			break
@@ -49,68 +49,68 @@ func (m *mockSnapshotSource) ForEachEventInRevisionRange(_ context.Context, _, _
 	return nil
 }
 
-func (m *mockSnapshotSource) ListAllLeases(_ context.Context) ([]*backend.LeaseEntry, error) {
+func (m *mockSource) ListAllLeases(_ context.Context) ([]*backend.LeaseEntry, error) {
 	return m.leases, nil
 }
 
 // All other Snapshot interface methods — not used by Export(), stub with panic to catch misuse.
-func (m *mockSnapshotSource) GetLatestEvent(context.Context, []byte) (*backend.Event, error) {
+func (m *mockSource) GetLatestEvent(context.Context, []byte) (*backend.Event, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) BatchGetLatestEvents(context.Context, [][]byte) (map[string]*backend.Event, error) {
+func (m *mockSource) BatchGetLatestEvents(context.Context, [][]byte) (map[string]*backend.Event, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) GetEventAtRevision(context.Context, []byte, int64) (*backend.Event, error) {
+func (m *mockSource) GetEventAtRevision(context.Context, []byte, int64) (*backend.Event, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) ForEachEventInRevisionRangeFiltered(context.Context, int64, int64, int, []byte, []byte, func(*backend.Event) bool) error {
+func (m *mockSource) ForEachEventInRevisionRangeFiltered(context.Context, int64, int64, int, []byte, []byte, func(*backend.Event) bool) error {
 	panic("unused")
 }
-func (m *mockSnapshotSource) RangeAtRevisionWithOptions(context.Context, int64, *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
+func (m *mockSource) RangeAtRevisionWithOptions(context.Context, int64, *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) BatchGetEventsByIDs(context.Context, []int64) (map[int64]*backend.Event, error) {
+func (m *mockSource) BatchGetEventsByIDs(context.Context, []int64) (map[int64]*backend.Event, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) GetEventByID(context.Context, int64) (*backend.Event, error) {
+func (m *mockSource) GetEventByID(context.Context, int64) (*backend.Event, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) GetExpiredLeases(context.Context, int) ([]*backend.LeaseEntry, error) {
+func (m *mockSource) GetExpiredLeases(context.Context, int) ([]*backend.LeaseEntry, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) GetLeaseNew(context.Context, int64) (*backend.LeaseEntry, error) {
+func (m *mockSource) GetLeaseNew(context.Context, int64) (*backend.LeaseEntry, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) GetKeysForLease(context.Context, int64) ([][]byte, error) {
+func (m *mockSource) GetKeysForLease(context.Context, int64) ([][]byte, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) GetKeysForLeases(context.Context, []int64) (map[int64][][]byte, error) {
+func (m *mockSource) GetKeysForLeases(context.Context, []int64) (map[int64][][]byte, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) ScanWatchIndex(context.Context, backend.WatchPatternType, []byte, int64, int64, int64, int) (backend.WatchIndexIterator, error) {
+func (m *mockSource) ScanWatchIndex(context.Context, backend.WatchPatternType, []byte, int64, int64, int64, int) (backend.WatchIndexIterator, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) ForEachDeleteCandidate(context.Context, []byte, []byte, bool, int64, func(*backend.DeleteCandidate) bool) (int64, error) {
+func (m *mockSource) ForEachDeleteCandidate(context.Context, []byte, []byte, bool, int64, func(*backend.DeleteCandidate) bool) (int64, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) GetLatestEvents(context.Context, []byte, []byte, int64, int64) ([]*backend.Event, error) {
+func (m *mockSource) GetLatestEvents(context.Context, []byte, []byte, int64, int64) ([]*backend.Event, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) GetLatestEventsAtRevision(context.Context, []byte, []byte, int64, int64, int64) ([]*backend.Event, error) {
+func (m *mockSource) GetLatestEventsAtRevision(context.Context, []byte, []byte, int64, int64, int64) ([]*backend.Event, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) CountLatestEvents(context.Context, []byte, []byte, int64) (int64, error) {
+func (m *mockSource) CountLatestEvents(context.Context, []byte, []byte, int64) (int64, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) CountLatestEventsAtRevision(context.Context, []byte, []byte, int64, int64) (int64, error) {
+func (m *mockSource) CountLatestEventsAtRevision(context.Context, []byte, []byte, int64, int64) (int64, error) {
 	panic("unused")
 }
-func (m *mockSnapshotSource) Close() error { return nil }
+func (m *mockSource) Close() error { return nil }
 
 func TestExport_RoundTrip(t *testing.T) {
 	t.Parallel()
 
-	source := &mockSnapshotSource{
+	source := &mockSource{
 		minRev:       1,
 		maxRev:       3,
 		compactedRev: 0,
@@ -179,7 +179,7 @@ func TestExport_RoundTrip(t *testing.T) {
 func TestExport_EmptySource(t *testing.T) {
 	t.Parallel()
 
-	source := &mockSnapshotSource{minRev: 0, maxRev: 0}
+	source := &mockSource{minRev: 0, maxRev: 0}
 	path := filepath.Join(t.TempDir(), "empty.db")
 
 	result, err := Export(context.Background(), source, path, ExportOptions{MemberID: 1, RaftTerm: 1})
@@ -192,7 +192,7 @@ func TestExport_EmptySource(t *testing.T) {
 func TestExport_WithTombstone(t *testing.T) {
 	t.Parallel()
 
-	source := &mockSnapshotSource{
+	source := &mockSource{
 		minRev: 1,
 		maxRev: 2,
 		events: []*backend.Event{

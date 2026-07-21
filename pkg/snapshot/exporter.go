@@ -14,9 +14,9 @@ import (
 	"github.com/Azure/dovetail/backend"
 )
 
-// SnapshotSource provides the data needed to export a snapshot.
+// Source provides the data needed to export a snapshot.
 // This interface extends backend.Snapshot with revision range methods.
-type SnapshotSource interface {
+type Source interface {
 	backend.Snapshot
 	GetMinRevision(ctx context.Context) (int64, error)
 	GetMaxRevision(ctx context.Context) (int64, error)
@@ -40,8 +40,8 @@ type ExportResult struct {
 }
 
 // Export writes a snapshot from the given source to the specified bbolt file path.
-// The caller is responsible for closing the SnapshotSource.
-func Export(ctx context.Context, source SnapshotSource, path string, opts ExportOptions) (*ExportResult, error) {
+// The caller is responsible for closing the Source.
+func Export(ctx context.Context, source Source, path string, opts ExportOptions) (*ExportResult, error) {
 	minRev, err := source.GetMinRevision(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get min revision: %w", err)
@@ -116,7 +116,7 @@ func Export(ctx context.Context, source SnapshotSource, path string, opts Export
 		return nil, fmt.Errorf("failed to get compacted revision: %w", err)
 	}
 
-	meta := &SnapshotMetadata{
+	meta := &Metadata{
 		ConsistentIndex:     uint64(maxRev),
 		ScheduledCompactRev: compactedRev,
 		FinishedCompactRev:  compactedRev,
