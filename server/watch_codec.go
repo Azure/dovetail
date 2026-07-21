@@ -27,6 +27,29 @@ type preEncodedMessage struct {
 	data []byte
 }
 
+// multiBufferWatchMessage is a send-only WatchResponse composed of a small
+// per-watcher envelope prefix (the per-watcher-differing Header+WatchId bytes)
+// followed by the shared, immutable event frames referenced zero-copy. It lets
+// every watcher in a fan-out share one copy of the event bytes instead of each
+// re-marshalling and copying the full payload (see
+// assembleWatchResponseBytesFromFrames). The codec emits it as a BufferSlice of
+// [prefix][frame0][frame1]..., which is byte-identical on the wire to the
+// single-buffer assembly. The frames are owned by the broadcaster's indexed
+// events and remain valid and unmutated for the synchronous send.
+//
+// The envelope prefix is only a few dozen bytes, which is below grpc-go's buffer
+// pooling threshold; grpc-go therefore wraps it as a non-pooled read-only
+// SliceBuffer regardless of any pool we supply. We accordingly allocate a small
+// fresh prefix per send rather than maintaining a pool that grpc would never
+// return buffers to. This still eliminates the dominant fan-out allocation: the
+// per-send cost drops from a full-payload buffer (header + every event copied)
+// to a tens-of-bytes envelope, with the event bytes shared zero-copy.
+type multiBufferWatchMessage struct {
+	mu     sync.Mutex
+	prefix []byte
+	frames [][]byte
+}
+
 // managedPreEncodedMessage exposes response metadata to grpc-go stats while
 // handing immutable Range wire chunks to the codec once. Direct encoding is
 // disabled when binary logging is configured because the metadata response does
@@ -108,6 +131,29 @@ func (c *passthroughCodecV2) Marshal(v any) (data mem.BufferSlice, err error) {
 		}
 		if lifecycleRelease != nil {
 			lifecycleRelease()
+		}
+		return data, nil
+	}
+
+	if pe, ok := v.(*multiBufferWatchMessage); ok {
+		pe.mu.Lock()
+		prefix := pe.prefix
+		frames := pe.frames
+		pe.prefix = nil
+		pe.frames = nil
+		pe.mu.Unlock()
+
+		if prefix == nil {
+			return nil, errors.New("multi-buffer watch message has already been marshaled")
+		}
+		// Per-watcher envelope prefix (Header + optional WatchId) referenced
+		// zero-copy; it is a fresh small allocation, immutable for the send.
+		data = append(data, mem.SliceBuffer(prefix))
+		// Shared, immutable event frames referenced zero-copy. mem.SliceBuffer's
+		// Ref/Free are no-ops, so gRPC never pools, frees, or mutates the shared
+		// bytes; concurrent watchers can each reference the same frame safely.
+		for i := range frames {
+			data = append(data, mem.SliceBuffer(frames[i]))
 		}
 		return data, nil
 	}

@@ -513,11 +513,13 @@ func sendVia(snd *streamSender, resp *etcdserverpb.WatchResponse) error {
 	return snd.send(resp, resp)
 }
 
-// sendPreEncodedVia sends a pre-marshalled WatchResponse directly on the stream.
-// The pre-encoded bytes are not pooled (their backing event frames are shared and
-// GC-reclaimed), so nothing is released after send.
-func sendPreEncodedVia(snd *streamSender, pre *preEncodedMessage) error {
-	return snd.send(pre, nil)
+// sendPreEncodedVia sends a pre-encoded WatchResponse (either a zero-copy
+// *multiBufferWatchMessage or a single-buffer *preEncodedMessage) directly on
+// the stream. The envelope prefix and shared event frames are wrapped zero-copy
+// by the codec (mem.SliceBuffer, Ref/Free no-ops), so nothing is pooled or
+// released here.
+func sendPreEncodedVia(snd *streamSender, msg any) error {
+	return snd.send(msg, nil)
 }
 
 // trySendVia is the fire-and-forget counterpart of sendVia, used on
@@ -528,8 +530,8 @@ func trySendVia(snd *streamSender, resp *etcdserverpb.WatchResponse) {
 }
 
 // trySendPreEncodedVia is the fire-and-forget counterpart of sendPreEncodedVia.
-func trySendPreEncodedVia(snd *streamSender, pre *preEncodedMessage) {
-	snd.trySend(pre, nil)
+func trySendPreEncodedVia(snd *streamSender, msg any) {
+	snd.trySend(msg, nil)
 }
 
 // allFramed reports whether every event in framed has non-nil pre-marshalled
@@ -547,13 +549,31 @@ func allFramed(framed [][]byte) bool {
 	return true
 }
 
-// buildPreEncodedBatch assembles a *preEncodedMessage for an event batch using
-// the shared per-event frames, with header revision hdrRev. The caller must
-// have verified allFramed(framed). On any assembly error it returns nil so the
-// caller can fall back to the pooled marshal path.
-func (s *Server) buildPreEncodedBatch(watchID, hdrRev int64, framed [][]byte) *preEncodedMessage {
+// maxWatchMultiBufferFrames caps how many shared event frames are emitted as
+// individual zero-copy buffers in one WatchResponse. Above this the batch falls
+// back to a single-buffer copy to avoid handing gRPC an unreasonably large
+// scatter/gather buffer list (writev IOV limits).
+const maxWatchMultiBufferFrames = 1024
+
+// buildPreEncodedBatch assembles a pre-encoded WatchResponse for an event batch
+// using the shared per-event frames, with header revision hdrRev. The caller
+// must have verified allFramed(framed). For typical batch sizes it returns a
+// zero-copy *multiBufferWatchMessage (pooled envelope prefix + shared frames
+// referenced without copying); for very large batches it falls back to a
+// single-buffer *preEncodedMessage. On any assembly error it returns nil so the
+// caller can fall back to the pooled marshal path. The returned message is
+// wire-identical regardless of representation.
+func (s *Server) buildPreEncodedBatch(watchID, hdrRev int64, framed [][]byte) any {
 	hdr := &etcdserverpb.ResponseHeader{Revision: hdrRev}
 	s.setCommonHeaders(hdr)
+
+	if len(framed) <= maxWatchMultiBufferFrames {
+		envelope, err := appendWatchResponseEnvelopeFromHeader(nil, hdr, watchID)
+		if err != nil {
+			return nil
+		}
+		return &multiBufferWatchMessage{prefix: envelope, frames: framed}
+	}
 
 	data, err := assembleWatchResponseBytesFromFrames(hdr, watchID, framed)
 	if err != nil {
