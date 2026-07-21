@@ -93,16 +93,19 @@ func TestRangeLatestDirectEncoded_LivePostgres(t *testing.T) {
 	conn, err := pool.Acquire(ctx)
 	require.NoError(t, err)
 	_, err = conn.Exec(ctx, `
+		CREATE TEMP TABLE kv_events (event_id BIGINT PRIMARY KEY, value BYTEA);
 		CREATE TEMP TABLE kv_latest (
-			key BYTEA PRIMARY KEY, value BYTEA, event_id BIGINT, revision BIGINT,
+			key BYTEA PRIMARY KEY, event_id BIGINT, revision BIGINT,
 			mod_revision BIGINT, create_revision BIGINT, lease_id BIGINT,
 			version BIGINT, event_type SMALLINT
 		);
+		INSERT INTO kv_events VALUES
+			(1, 'a'), (2, ''), (3, 'c'), (4, NULL);
 		INSERT INTO kv_latest VALUES
-			('/a', 'a', 1, 1, 1, 1, 10, 1, 0),
-			('/b', '', 2, 2, 2, 2, 20, 2, 0),
-			('/c', 'c', 3, 3, 3, 3, 30, 3, 0),
-			('/d', NULL, 4, 4, 4, 4, 40, 4, 1)
+			('/a', 1, 1, 1, 1, 10, 1, 0),
+			('/b', 2, 2, 2, 2, 20, 2, 0),
+			('/c', 3, 3, 3, 3, 30, 3, 0),
+			('/d', 4, 4, 4, 4, 40, 4, 1)
 	`)
 	require.NoError(t, err)
 	conn.Release()

@@ -110,10 +110,11 @@ func (s *Snapshot) GetLatestEvent(ctx context.Context, key []byte) (*Event, erro
 
 	var event Event
 	err := s.tx.QueryRow(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_latest
-		WHERE key = $1
+		SELECT l.event_id, l.revision, l.key, e.value, l.event_type,
+		       COALESCE(l.lease_id, 0), l.create_revision, l.mod_revision, l.version, COALESCE(l.prev_event_id, 0)
+		FROM kv_latest l
+		JOIN kv_events e ON l.event_id = e.event_id
+		WHERE l.key = $1
 	`, key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
 		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
 
@@ -134,7 +135,8 @@ func (s *Snapshot) GetLatestEvent(ctx context.Context, key []byte) (*Event, erro
 
 // BatchGetLatestEvents retrieves the latest events for multiple keys in a single query.
 // Returns a map of key strings to events. Keys that don't exist or are tombstones
-// are not included in the result map. Served single-hop from kv_latest (value inline).
+// are not included in the result map. Metadata is served from kv_latest, joined
+// to kv_events on event_id for the value (the source of truth).
 func (s *Snapshot) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map[string]*Event, error) {
 	if s.closed {
 		return nil, errors.New("snapshot is closed")
@@ -145,10 +147,11 @@ func (s *Snapshot) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map
 	}
 
 	rows, err := s.tx.Query(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_latest
-		WHERE key = ANY($1::bytea[])
+		SELECT l.event_id, l.revision, l.key, e.value, l.event_type,
+		       COALESCE(l.lease_id, 0), l.create_revision, l.mod_revision, l.version, COALESCE(l.prev_event_id, 0)
+		FROM kv_latest l
+		JOIN kv_events e ON l.event_id = e.event_id
+		WHERE l.key = ANY($1::bytea[])
 	`, byteaArray(keys))
 	if err != nil {
 		return nil, fmt.Errorf("failed to batch get latest events: %w", err)

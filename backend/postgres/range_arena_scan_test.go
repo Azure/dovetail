@@ -429,8 +429,9 @@ func TestRangeLatestDirect_SafeRevisionReconstruction(t *testing.T) {
 			mod_revision BIGINT, version BIGINT
 		);
 		CREATE INDEX ON kv_events (key, revision);
+		CREATE INDEX ON kv_events (event_id);
 		CREATE TEMP TABLE kv_latest (
-			key BYTEA PRIMARY KEY, value BYTEA, event_id BIGINT, revision BIGINT,
+			key BYTEA PRIMARY KEY, event_id BIGINT, revision BIGINT,
 			mod_revision BIGINT, create_revision BIGINT, lease_id BIGINT,
 			version BIGINT, event_type SMALLINT
 		);
@@ -446,11 +447,11 @@ func TestRangeLatestDirect_SafeRevisionReconstruction(t *testing.T) {
 			(9, 14, '/updated', 'old', 0, 0, 14, 14, 1),
 			(10, 24, '/updated', 'new', 0, 0, 14, 24, 2);
 		INSERT INTO kv_latest VALUES
-			('/safe', 'safe-v2', 2, 20, 20, 10, 0, 2, 0),
-			('/deleted', NULL, 4, 21, 21, 11, 0, 2, 1),
-			('/new', 'new-v1', 5, 22, 22, 22, 0, 1, 0),
-			('/recreated', 'new', 8, 23, 23, 23, 0, 1, 0),
-			('/updated', 'new', 10, 24, 24, 14, 0, 2, 0)
+			('/safe', 2, 20, 20, 10, 0, 2, 0),
+			('/deleted', 4, 21, 21, 11, 0, 2, 1),
+			('/new', 5, 22, 22, 22, 0, 1, 0),
+			('/recreated', 8, 23, 23, 23, 0, 1, 0),
+			('/updated', 10, 24, 24, 14, 0, 2, 0)
 	`)
 	require.NoError(t, err)
 
@@ -537,16 +538,19 @@ func TestRangeLatestDirect_LimitedRangeReturnsExactCount(t *testing.T) {
 	require.NoError(t, err)
 
 	_, err = conn.Exec(ctx, `
+		CREATE TEMP TABLE kv_events (event_id BIGINT PRIMARY KEY, value BYTEA);
 		CREATE TEMP TABLE kv_latest (
-			key BYTEA PRIMARY KEY, value BYTEA, event_id BIGINT, revision BIGINT,
+			key BYTEA PRIMARY KEY, event_id BIGINT, revision BIGINT,
 			mod_revision BIGINT, create_revision BIGINT, lease_id BIGINT,
 			version BIGINT, event_type SMALLINT
 		);
+		INSERT INTO kv_events VALUES
+			(1, 'a'), (2, 'b'), (3, 'c'), (4, NULL);
 		INSERT INTO kv_latest VALUES
-			('/a', 'a', 1, 1, 1, 1, 0, 1, 0),
-			('/b', 'b', 2, 2, 2, 2, 0, 1, 0),
-			('/c', 'c', 3, 3, 3, 3, 0, 1, 0),
-			('/d', NULL, 4, 4, 4, 4, 0, 1, 1)
+			('/a', 1, 1, 1, 1, 0, 1, 0),
+			('/b', 2, 2, 2, 2, 0, 1, 0),
+			('/c', 3, 3, 3, 3, 0, 1, 0),
+			('/d', 4, 4, 4, 4, 0, 1, 1)
 	`)
 	require.NoError(t, err)
 	conn.Release()
@@ -581,15 +585,18 @@ func TestRangeLatestDirect_RevisionFiltersDoNotChangeCount(t *testing.T) {
 	conn, err := pool.Acquire(ctx)
 	require.NoError(t, err)
 	_, err = conn.Exec(ctx, `
+		CREATE TEMP TABLE kv_events (event_id BIGINT PRIMARY KEY, value BYTEA);
 		CREATE TEMP TABLE kv_latest (
-			key BYTEA PRIMARY KEY, value BYTEA, event_id BIGINT, revision BIGINT,
+			key BYTEA PRIMARY KEY, event_id BIGINT, revision BIGINT,
 			mod_revision BIGINT, create_revision BIGINT, lease_id BIGINT,
 			version BIGINT, event_type SMALLINT
 		);
+		INSERT INTO kv_events VALUES
+			(1, 'a'), (2, 'b'), (3, 'c');
 		INSERT INTO kv_latest VALUES
-			('/a', 'a', 1, 1, 1, 1, 0, 1, 0),
-			('/b', 'b', 2, 2, 2, 2, 0, 1, 0),
-			('/c', 'c', 3, 3, 3, 3, 0, 1, 0);
+			('/a', 1, 1, 1, 1, 0, 1, 0),
+			('/b', 2, 2, 2, 2, 0, 1, 0),
+			('/c', 3, 3, 3, 3, 0, 1, 0);
 	`)
 	require.NoError(t, err)
 	conn.Release()

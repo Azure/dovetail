@@ -1028,21 +1028,23 @@ func (b *Backend) PoolMinConns() (write, read, watchPool, lease int32) {
 	return
 }
 
-// GetLatestEventDirect fetches the latest event for a key with a single-hop pool
-// query against kv_latest, which stores the current value inline. It does not use
-// the key-lookup batcher or any event cache — the value comes directly from
-// kv_latest in one round-trip, with no second hop to kv_events.
+// GetLatestEventDirect fetches the latest event for a key with a single pool
+// query against kv_latest for metadata, INNER JOINed to kv_events on event_id
+// for the value (the source of truth). It does not use the key-lookup batcher or
+// any event cache — one round-trip returns full serving data, with the value read
+// from kv_events (kv_latest is metadata-only).
 func (b *Backend) GetLatestEventDirect(ctx context.Context, key []byte) (*backend.Event, bool, error) {
-	// Single-hop read: serve the latest value directly from kv_latest, which now
-	// stores the current value inline. No key-lookup batcher and no event cache
-	// are used on this path — it is a single PK lookup against kv_latest returning
-	// full serving data, with no second hop to kv_events.
+	// Metadata comes from kv_latest (PK lookup); the value is fetched by INNER
+	// JOIN to kv_events on event_id. The join is partition-pruned via the
+	// kv_events event_id index and is safe because compaction never deletes a
+	// kv_events row referenced by a live kv_latest.event_id.
 	var event backend.Event
 	err := b.readPool.QueryRow(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_latest
-		WHERE key = $1
+		SELECT l.event_id, l.revision, l.key, e.value, l.event_type,
+		       COALESCE(l.lease_id, 0), l.create_revision, l.mod_revision, l.version, COALESCE(l.prev_event_id, 0)
+		FROM kv_latest l
+		JOIN kv_events e ON l.event_id = e.event_id
+		WHERE l.key = $1
 	`, key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
 		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
 
