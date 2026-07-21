@@ -30,6 +30,42 @@ const (
 
 var errDirectRangeResponseTooLarge = errors.New("direct Range response exceeds configured maximum")
 
+// directRangeSlabPool recycles the 1 MiB payload slabs that back
+// directRangeChunkWriter.chunks. Large LIST responses previously allocated a
+// fresh 1 MiB slab per megabyte of payload on every request and dropped them
+// after a single send, which dominated allocation churn under range-heavy
+// workloads. Slabs are handed to gRPC zero-copy and returned to this pool from
+// releaseBufferPool.Put once the transport has finished writing them, so the
+// steady state reuses a small working set instead of allocating per request.
+// Only full-size (1 MiB) slabs are pooled; the smaller initial chunk is left to
+// the garbage collector because it is a single small allocation per request and
+// mixing capacities in one pool would defeat reuse.
+var directRangeSlabPool = sync.Pool{
+	New: func() any {
+		s := make([]byte, 0, directRangeChunkSize)
+		return &s
+	},
+}
+
+// acquireDirectRangeSlab returns an empty slab with capacity directRangeChunkSize.
+func acquireDirectRangeSlab() []byte {
+	p := directRangeSlabPool.Get().(*[]byte)
+	return (*p)[:0]
+}
+
+// recycleDirectRangeSlab returns a full-size slab to the pool. Slabs of any
+// other capacity (for example the smaller initial chunk) are ignored so the
+// pool only ever hands out directRangeChunkSize buffers. The caller must hold
+// the sole reference to the slab; slabs handed to gRPC are only recycled after
+// the transport releases them.
+func recycleDirectRangeSlab(b []byte) {
+	if cap(b) != directRangeChunkSize {
+		return
+	}
+	s := b[:0]
+	directRangeSlabPool.Put(&s)
+}
+
 type rangeEncodingMetrics struct {
 	lifecycleActive  atomic.Int64
 	lifecycleWaiters atomic.Int64
@@ -113,6 +149,14 @@ func (c *directRangeCarrier) AppendDirectRangeKeyValue(key, value []byte, create
 func (c *directRangeCarrier) complete(resp *etcdserverpb.RangeResponse) ([][]byte, int, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Recycle any pooled slabs still owned by the writer unless they are handed
+	// off to the codec on the success path below.
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			c.writer.recycle()
+		}
+	}()
 	if c.failed || c.header == nil {
 		return nil, 0, false, errors.New("direct Range carrier did not complete")
 	}
@@ -151,7 +195,17 @@ func (c *directRangeCarrier) complete(resp *etcdserverpb.RangeResponse) ([][]byt
 	logical := c.writer.logical
 	c.writer.chunks = nil
 	c.staged = nil
+	handedOff = true
 	return chunks, logical, true, nil
+}
+
+// discard releases any pooled slabs the carrier still owns. It is used by the
+// interceptor when the handler fails before the chunks are handed to the codec.
+func (c *directRangeCarrier) discard() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.writer.recycle()
+	c.staged = nil
 }
 
 func (c *directRangeCarrier) startChunkingLocked() error {
@@ -221,11 +275,11 @@ func (w *directRangeChunkWriter) appendBytes(value []byte) error {
 	}
 	for len(value) > 0 {
 		if len(w.chunks) == 0 || len(w.chunks[len(w.chunks)-1]) == cap(w.chunks[len(w.chunks)-1]) {
-			size := directRangeChunkSize
 			if len(w.chunks) == 0 {
-				size = directRangeInitialChunkSize
+				w.chunks = append(w.chunks, make([]byte, 0, directRangeInitialChunkSize))
+			} else {
+				w.chunks = append(w.chunks, acquireDirectRangeSlab())
 			}
-			w.chunks = append(w.chunks, make([]byte, 0, size))
 		}
 		last := len(w.chunks) - 1
 		count := min(len(value), cap(w.chunks[last])-len(w.chunks[last]))
@@ -285,6 +339,18 @@ func (w *directRangeChunkWriter) appendKeyValue(kv *mvccpb.KeyValue) error {
 		}
 	}
 	return nil
+}
+
+// recycle returns any pooled slabs the writer still owns and clears its chunk
+// list. It is only safe to call while the writer is the sole owner of the
+// chunks: once complete() hands the chunks to the codec it nils w.chunks, so
+// recycle never races with the transport's own release.
+func (w *directRangeChunkWriter) recycle() {
+	for _, chunk := range w.chunks {
+		recycleDirectRangeSlab(chunk)
+	}
+	w.chunks = nil
+	w.logical = 0
 }
 
 func (s *Server) rangeEncodingUnaryInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -347,6 +413,7 @@ func (s *Server) rangeEncodingUnaryInterceptor(ctx context.Context, req any, inf
 	ctx = context.WithValue(ctx, directRangeCarrierContextKey{}, carrier)
 	result, err := handler(ctx, request)
 	if err != nil {
+		carrier.discard()
 		if errors.Is(err, errDirectRangeResponseTooLarge) {
 			return nil, status.Errorf(codes.ResourceExhausted, "etcdserver: range response exceeds maximum size of %d bytes", s.opts.MaxRangeResponseBytes)
 		}
@@ -354,6 +421,7 @@ func (s *Server) rangeEncodingUnaryInterceptor(ctx context.Context, req any, inf
 	}
 	resp, ok := result.(*etcdserverpb.RangeResponse)
 	if !ok {
+		carrier.discard()
 		s.rangeEncodingMetrics.encodingFailures.Add(1)
 		return nil, fmt.Errorf("range encoding interceptor received %T, want *etcdserverpb.RangeResponse", result)
 	}
@@ -372,6 +440,9 @@ func (s *Server) rangeEncodingUnaryInterceptor(ctx context.Context, req any, inf
 
 	capacity := directRangeChunksCapacity(chunks)
 	if capacity > reservation {
+		for _, chunk := range chunks {
+			recycleDirectRangeSlab(chunk)
+		}
 		s.rangeEncodingMetrics.encodingFailures.Add(1)
 		return nil, fmt.Errorf("direct Range chunk capacity %d exceeds reservation %d", capacity, reservation)
 	}
