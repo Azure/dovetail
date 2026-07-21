@@ -45,7 +45,7 @@ func createTestSnapshot(t *testing.T, numKeys, numLeases int) string {
 	}
 
 	// Write metadata
-	meta := &SnapshotMetadata{
+	meta := &Metadata{
 		ConsistentIndex:     uint64(numKeys),
 		ScheduledCompactRev: 0,
 		FinishedCompactRev:  0,
@@ -176,7 +176,7 @@ func TestReaderGetMetadata(t *testing.T) {
 	writer, err := NewWriter(path)
 	require.NoError(t, err)
 
-	meta := &SnapshotMetadata{
+	meta := &Metadata{
 		ConsistentIndex:     12345,
 		ScheduledCompactRev: 100,
 		FinishedCompactRev:  100,

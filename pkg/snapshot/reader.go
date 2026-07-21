@@ -103,8 +103,8 @@ func (r *Reader) ForEachLease(fn func(lease *leasepb.Lease) error) error {
 }
 
 // GetMetadata returns the snapshot metadata from the meta bucket.
-func (r *Reader) GetMetadata() (*SnapshotMetadata, error) {
-	meta := &SnapshotMetadata{}
+func (r *Reader) GetMetadata() (*Metadata, error) {
+	meta := &Metadata{}
 
 	err := r.db.View(func(tx *bbolt.Tx) error {
 		metaBkt := tx.Bucket([]byte(BucketMeta))

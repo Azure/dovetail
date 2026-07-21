@@ -11,8 +11,8 @@ import (
 	"go.etcd.io/bbolt"
 )
 
-// SnapshotMetadata contains cluster metadata stored in the meta bucket.
-type SnapshotMetadata struct {
+// Metadata contains cluster metadata stored in the meta bucket.
+type Metadata struct {
 	ConsistentIndex     uint64
 	ScheduledCompactRev int64
 	FinishedCompactRev  int64
@@ -161,7 +161,7 @@ func (w *Writer) WriteLease(lease *leasepb.Lease) error {
 }
 
 // WriteMetadata writes cluster metadata to the meta bucket.
-func (w *Writer) WriteMetadata(meta *SnapshotMetadata) error {
+func (w *Writer) WriteMetadata(meta *Metadata) error {
 	// Write consistent index
 	if err := w.metaBkt.Put(MetaKeyConsistentIndex, EncodeUint64(meta.ConsistentIndex)); err != nil {
 		return fmt.Errorf("failed to put consistent_index: %w", err)

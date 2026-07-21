@@ -114,7 +114,7 @@ func TestSnapshotRoundTrip_DovetailToDovetail(t *testing.T) {
 	// Get snapshot directly from backend
 	snap, err := backend.GetSnapshot(ctx)
 	require.NoError(t, err)
-	source := snap.(snapshot.SnapshotSource)
+	source := snap.(snapshot.Source)
 
 	result, err := snapshot.Export(ctx, source, snapshotPath, snapshot.ExportOptions{
 		MemberID: 1,
@@ -271,7 +271,7 @@ func TestSnapshotRestore_Force(t *testing.T) {
 
 	kv := createTestKV([]byte("/test/key1"), []byte("value1"), 1, 1, 1)
 	require.NoError(t, writer.WriteKey(1, kv, false))
-	require.NoError(t, writer.WriteMetadata(&snapshot.SnapshotMetadata{
+	require.NoError(t, writer.WriteMetadata(&snapshot.Metadata{
 		ConsistentIndex: 1,
 		Term:            1,
 	}))
@@ -328,7 +328,7 @@ func TestSnapshotRestore_DenormalizedColumns(t *testing.T) {
 	kv.Lease = 12345
 	require.NoError(t, writer.WriteKey(10, kv, false))
 
-	require.NoError(t, writer.WriteMetadata(&snapshot.SnapshotMetadata{
+	require.NoError(t, writer.WriteMetadata(&snapshot.Metadata{
 		ConsistentIndex: 10,
 		Term:            1,
 	}))
@@ -395,7 +395,7 @@ func TestSnapshotRestore_WithTombstones(t *testing.T) {
 	kvDel := createTestKV([]byte("/test/deleted"), nil, 5, 10, 0)
 	require.NoError(t, writer.WriteKey(10, kvDel, true))
 
-	require.NoError(t, writer.WriteMetadata(&snapshot.SnapshotMetadata{
+	require.NoError(t, writer.WriteMetadata(&snapshot.Metadata{
 		ConsistentIndex: 10,
 		Term:            1,
 	}))
@@ -441,7 +441,7 @@ func TestSnapshotRestore_RevisionWatermark(t *testing.T) {
 
 	kv := createTestKV([]byte("/test/key"), []byte("value"), 42, 42, 1)
 	require.NoError(t, writer.WriteKey(42, kv, false))
-	require.NoError(t, writer.WriteMetadata(&snapshot.SnapshotMetadata{
+	require.NoError(t, writer.WriteMetadata(&snapshot.Metadata{
 		ConsistentIndex: 42,
 		Term:            1,
 	}))
@@ -490,7 +490,7 @@ func TestSnapshotRestore_DryRun(t *testing.T) {
 
 	kv := createTestKV([]byte("/test/key"), []byte("value"), 1, 1, 1)
 	require.NoError(t, writer.WriteKey(1, kv, false))
-	require.NoError(t, writer.WriteMetadata(&snapshot.SnapshotMetadata{
+	require.NoError(t, writer.WriteMetadata(&snapshot.Metadata{
 		ConsistentIndex: 1,
 		Term:            1,
 	}))
@@ -522,7 +522,7 @@ func TestSnapshotVerify(t *testing.T) {
 
 		kv := createTestKV([]byte("/key1"), []byte("val1"), 1, 1, 1)
 		require.NoError(t, writer.WriteKey(1, kv, false))
-		require.NoError(t, writer.WriteMetadata(&snapshot.SnapshotMetadata{
+		require.NoError(t, writer.WriteMetadata(&snapshot.Metadata{
 			ConsistentIndex: 1,
 			Term:            1,
 		}))
@@ -548,7 +548,7 @@ func TestSnapshotVerify(t *testing.T) {
 		writer, err := snapshot.NewWriter(snapshotPath)
 		require.NoError(t, err)
 		require.NoError(t, writer.WriteBackendMeta())
-		require.NoError(t, writer.WriteMetadata(&snapshot.SnapshotMetadata{}))
+		require.NoError(t, writer.WriteMetadata(&snapshot.Metadata{}))
 		require.NoError(t, writer.Commit())
 		require.NoError(t, writer.Close())
 
@@ -627,7 +627,7 @@ func TestSnapshotRestore_GRPC(t *testing.T) {
 	snapshotPath := filepath.Join(t.TempDir(), "grpc-restore.db")
 	snap, err := backend.GetSnapshot(ctx)
 	require.NoError(t, err)
-	source := snap.(snapshot.SnapshotSource)
+	source := snap.(snapshot.Source)
 	_, err = snapshot.Export(ctx, source, snapshotPath, snapshot.ExportOptions{MemberID: 1, RaftTerm: 1})
 	require.NoError(t, err)
 	snap.Close()
@@ -753,7 +753,7 @@ func TestSnapshotRestore_GRPC_NonEmpty_Fails(t *testing.T) {
 	snapshotPath := filepath.Join(t.TempDir(), "grpc-noforce.db")
 	snap, err := backend.GetSnapshot(ctx)
 	require.NoError(t, err)
-	source := snap.(snapshot.SnapshotSource)
+	source := snap.(snapshot.Source)
 	_, err = snapshot.Export(ctx, source, snapshotPath, snapshot.ExportOptions{MemberID: 1, RaftTerm: 1})
 	require.NoError(t, err)
 	snap.Close()
@@ -836,7 +836,7 @@ func TestSnapshotRestore_GRPC_WithTombstonesAndLeases(t *testing.T) {
 	snapshotPath := filepath.Join(t.TempDir(), "grpc-full.db")
 	snap, err := backend.GetSnapshot(ctx)
 	require.NoError(t, err)
-	source := snap.(snapshot.SnapshotSource)
+	source := snap.(snapshot.Source)
 	result, err := snapshot.Export(ctx, source, snapshotPath, snapshot.ExportOptions{MemberID: 1, RaftTerm: 1})
 	require.NoError(t, err)
 	snap.Close()

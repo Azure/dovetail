@@ -261,7 +261,7 @@ func runSnapshotSave(snapshotPath, dsn string, timeout time.Duration) error {
 	defer snap.Close()
 
 	// Verify snapshot supports export
-	source, ok := snap.(snapshot.SnapshotSource)
+	source, ok := snap.(snapshot.Source)
 	if !ok {
 		return errors.New("backend does not support snapshot export")
 	}

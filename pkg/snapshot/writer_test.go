@@ -195,7 +195,7 @@ func TestWriterWriteMetadata(t *testing.T) {
 	require.NoError(t, err)
 	defer writer.Close()
 
-	meta := &SnapshotMetadata{
+	meta := &Metadata{
 		ConsistentIndex:     100,
 		ScheduledCompactRev: 50,
 		FinishedCompactRev:  50,
