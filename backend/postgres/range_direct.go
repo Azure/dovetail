@@ -18,8 +18,9 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// DirectLatestRow contains all fields needed to serve a latest Range response
-// directly from kv_latest in a single hop (value stored inline).
+// DirectLatestRow contains all fields needed to serve a latest Range response:
+// metadata from kv_latest plus the value fetched by INNER JOIN to kv_events on
+// event_id (kv_latest is metadata-only).
 type DirectLatestRow struct {
 	Key            []byte
 	Value          []byte
@@ -253,19 +254,19 @@ func validateDirectLatestRawRow(raw [][]byte, keysOnly bool) error {
 	return nil
 }
 
-// buildDirectLatestQuery builds a query that returns full serving data (including
-// the value) directly from kv_latest for ANY latest (non-count) range request,
-// eliminating the second hop to kv_events. It supports all sort targets and
-// orders, plus mod/create-revision filters, using kv_latest's denormalized
-// columns. Only historical (Revision != 0) reads still need kv_events.
+// buildDirectLatestQuery builds a query that returns full serving data for ANY
+// latest (non-count) range request. Metadata (event_id, revision, sort/filter
+// columns) is read from kv_latest; the value is fetched by INNER JOIN to
+// kv_events on event_id (kv_latest is metadata-only). It supports all sort
+// targets and orders, plus mod/create-revision filters, using kv_latest's
+// denormalized columns. Only historical (SafeRevision > 0) reads reconstruct
+// prior versions from kv_events via the CTE.
 func buildDirectLatestQuery(opts *backend.RangeQueryOptions, safeRevision int64) (string, []interface{}) {
 	orderedBranches := safeRevision > 0 && opts.SortTarget == backend.SortByKey && opts.SortOrder == backend.SortAscend
 	return buildDirectLatestQueryWithBranchOrder(opts, safeRevision, orderedBranches)
 }
 
 func buildDirectLatestQueryWithBranchOrder(opts *backend.RangeQueryOptions, safeRevision int64, orderedBranches bool) (string, []interface{}) {
-	orderBy := buildOrderByClause(opts.SortTarget, opts.SortOrder)
-
 	whereClause := "l.key >= $1 AND l.event_type = 0"
 	args := []interface{}{opts.StartKey}
 	argNum := 2
@@ -276,13 +277,34 @@ func buildDirectLatestQueryWithBranchOrder(opts *backend.RangeQueryOptions, safe
 		argNum++
 	}
 
+	// Resolve the value source and FROM clause. kv_latest is metadata-only; the
+	// value lives in kv_events (source of truth).
+	//   - safeRevision > 0: the reconstructed CTE already materializes the value
+	//     column (from kv_events), exposed as l.value.
+	//   - safeRevision == 0 and value needed: read the value via a correlated
+	//     scalar subquery on kv_events.event_id (NOT a top-level JOIN). This forces
+	//     a nested loop: kv_latest is scanned/limited by key first, then a
+	//     partition-pruned event_id index lookup fetches the value per output row.
+	//     A plain JOIN lets the planner hash-join the entire partitioned kv_events,
+	//     building a multi-GB hash that spills to temp on large LISTs. The subquery
+	//     is also safe (compaction never deletes a kv_events row referenced by a
+	//     live kv_latest.event_id, so it always resolves).
+	//   - KeysOnly: never read the value; project NULL and skip the lookup so the
+	//     (potentially multi-KB) value bytes are never read/serialized. The column
+	//     count stays 9 so the scanner layout is unchanged.
 	cteClause := ""
 	fromClause := "kv_latest l"
+	valueCol := "l.value"
 	if safeRevision > 0 {
 		cteClause = buildSafeLatestCTE(argNum, len(opts.EndKey) > 0, orderedBranches)
 		fromClause = "reconstructed l"
 		args = append(args, safeRevision)
 		argNum++
+	} else if !opts.KeysOnly {
+		valueCol = "(SELECT e.value FROM kv_events e WHERE e.event_id = l.event_id)"
+	}
+	if opts.KeysOnly {
+		valueCol = "NULL::bytea"
 	}
 
 	// Revision filters against kv_latest's denormalized columns.
@@ -313,14 +335,7 @@ func buildDirectLatestQueryWithBranchOrder(opts *backend.RangeQueryOptions, safe
 		args = append(args, opts.Limit+1)
 	}
 
-	// For keys-only requests, project a NULL value column instead of l.value so
-	// PostgreSQL never reads/serializes the (potentially multi-KB) value bytes.
-	// The column count stays 9 so the scanner layout is unchanged (it sees a NULL
-	// value and leaves Value nil).
-	valueCol := "l.value"
-	if opts.KeysOnly {
-		valueCol = "NULL::bytea"
-	}
+	orderBy := buildOrderByClause(opts.SortTarget, opts.SortOrder, valueCol)
 
 	query := fmt.Sprintf(`%s
 		SELECT l.key, %s, l.event_id, l.revision, l.mod_revision, l.create_revision,
@@ -376,7 +391,9 @@ func buildSafeLatestCTE(safeRevisionArg int, hasEndKey, orderedBranches bool) st
 	if orderedBranches {
 		return fmt.Sprintf(`
 		WITH reconstructed AS (
-			(SELECT l.key, l.value, l.event_id, l.revision, l.mod_revision,
+			(SELECT l.key,
+			        (SELECT e.value FROM kv_events e WHERE e.event_id = l.event_id) AS value,
+			        l.event_id, l.revision, l.mod_revision,
 			        l.create_revision, l.lease_id, l.version, l.event_type
 			 FROM kv_latest l
 			 WHERE %[2]s AND l.revision <= $%[1]d
@@ -401,7 +418,9 @@ func buildSafeLatestCTE(safeRevisionArg int, hasEndKey, orderedBranches bool) st
 
 	return fmt.Sprintf(`
 		WITH reconstructed AS (
-			SELECT l.key, l.value, l.event_id, l.revision, l.mod_revision,
+			SELECT l.key,
+			       (SELECT e.value FROM kv_events e WHERE e.event_id = l.event_id) AS value,
+			       l.event_id, l.revision, l.mod_revision,
 			       l.create_revision, l.lease_id, l.version, l.event_type
 			FROM kv_latest l
 			WHERE %[2]s AND l.revision <= $%[1]d
@@ -423,7 +442,10 @@ func buildSafeLatestCTE(safeRevisionArg int, hasEndKey, orderedBranches bool) st
 }
 
 // buildOrderByClause builds the ORDER BY clause based on SortTarget and SortOrder.
-func buildOrderByClause(target backend.SortTarget, order backend.SortOrder) string {
+// valueCol is the SQL expression that projects the value column for the current
+// query shape (e.g. "e.value" when joining kv_events, "l.value" for the
+// reconstructed CTE, or "NULL::bytea" for keys-only), used for SortByValue.
+func buildOrderByClause(target backend.SortTarget, order backend.SortOrder, valueCol string) string {
 	var primaryCol string
 	switch target {
 	case backend.SortByKey:
@@ -435,9 +457,10 @@ func buildOrderByClause(target backend.SortTarget, order backend.SortOrder) stri
 	case backend.SortByVersion:
 		primaryCol = "l.version"
 	case backend.SortByValue:
-		// Value is now stored inline in kv_latest, so sort on it directly.
-		// Postgres bytea ordering matches etcd's lexicographic value ordering.
-		primaryCol = "l.value"
+		// The value lives in kv_events (joined) or the reconstructed CTE; sort on
+		// whichever expression projects it. Postgres bytea ordering matches etcd's
+		// lexicographic value ordering.
+		primaryCol = valueCol
 	default:
 		primaryCol = "l.key"
 	}

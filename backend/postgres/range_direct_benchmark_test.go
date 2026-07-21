@@ -257,7 +257,7 @@ func BenchmarkSafeLatestBranchOrdering(b *testing.B) {
 	_, err = conn.Exec(ctx, `
 		SET work_mem = '4MB';
 		CREATE TEMP TABLE kv_latest (
-			key BYTEA PRIMARY KEY, value BYTEA, event_id BIGINT, revision BIGINT,
+			key BYTEA PRIMARY KEY, event_id BIGINT, revision BIGINT,
 			mod_revision BIGINT, create_revision BIGINT, lease_id BIGINT,
 			version BIGINT, event_type SMALLINT
 		);
@@ -268,15 +268,23 @@ func BenchmarkSafeLatestBranchOrdering(b *testing.B) {
 		);
 		INSERT INTO kv_latest
 		SELECT convert_to('/registry/configmaps/ns/cm-' || lpad(i::text, 7, '0'), 'UTF8'),
-		       decode(repeat('78', 1024), 'hex'), i + 200000,
+		       i + 200000,
 		       CASE WHEN i <= 150 THEN 201 WHEN i <= 15000 THEN 101 ELSE 100 END,
 		       CASE WHEN i <= 150 THEN 201 WHEN i <= 15000 THEN 101 ELSE 100 END,
 		       90, 0, 2, 0
 		FROM generate_series(1, 150000) i;
+		-- kv_events holds the value (source of truth). Insert one row per live
+		-- kv_latest.event_id so the metadata-only latest JOIN resolves the value...
 		INSERT INTO kv_events
-		SELECT event_id - 200000, 90, key, value, 0, 0, 90, 90, 1
+		SELECT event_id, revision, key, decode(repeat('78', 1024), 'hex'), 0, 0, 90, 90, 1
+		FROM kv_latest;
+		-- ...plus an older version (at revision 90) for keys ahead of the watermark,
+		-- so the SafeRevision reconstruction LATERAL join has a prior version to find.
+		INSERT INTO kv_events
+		SELECT event_id - 200000, 90, key, decode(repeat('78', 1024), 'hex'), 0, 0, 90, 90, 1
 		FROM kv_latest WHERE revision > 100;
 		CREATE INDEX ON kv_events (key, revision);
+		CREATE INDEX ON kv_events (event_id);
 		ANALYZE kv_latest;
 		ANALYZE kv_events;
 	`)

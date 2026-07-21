@@ -93,12 +93,14 @@ func (t *Transaction) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (
 		return make(map[string]*Event), nil
 	}
 
-	// Single-hop read from kv_latest, which stores the current value inline.
+	// Single-hop metadata read from kv_latest, joined to kv_events for the value
+	// (the source of truth). kv_latest no longer stores the value inline.
 	rows, err := t.tx.Query(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_latest
-		WHERE key = ANY($1::bytea[]) AND event_type = 0
+		SELECT l.event_id, l.revision, l.key, e.value, l.event_type,
+		       COALESCE(l.lease_id, 0), l.create_revision, l.mod_revision, l.version, COALESCE(l.prev_event_id, 0)
+		FROM kv_latest l
+		JOIN kv_events e ON l.event_id = e.event_id
+		WHERE l.key = ANY($1::bytea[]) AND l.event_type = 0
 	`, byteaArray(keys))
 	if err != nil {
 		return nil, fmt.Errorf("failed to batch get latest events: %w", err)
@@ -368,14 +370,14 @@ func (t *Transaction) PutEvent(ctx context.Context, revision int64, key, value [
 	// On UPDATE (existing key): prev_event_id = the event_id that was current before
 	// this write, so the compaction query can preserve it for PrevKv lookups.
 	_, err = t.tx.Exec(ctx, `
-		INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id, value)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9)
+		INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0)
 		ON CONFLICT (key)
 		DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision,
 		              mod_revision = EXCLUDED.mod_revision, create_revision = EXCLUDED.create_revision,
 		              lease_id = EXCLUDED.lease_id, version = EXCLUDED.version, event_type = EXCLUDED.event_type,
-		              prev_event_id = kv_latest.event_id, value = EXCLUDED.value
-	`, key, eventID, revision, modRevision, createRevision, leaseID, version, EventTypePut, value)
+		              prev_event_id = kv_latest.event_id
+	`, key, eventID, revision, modRevision, createRevision, leaseID, version, EventTypePut)
 	if err != nil {
 		return 0, fmt.Errorf("failed to upsert kv_latest: %w", err)
 	}
@@ -415,13 +417,13 @@ func (t *Transaction) DeleteEvent(ctx context.Context, revision int64, key []byt
 	// current before this delete, preserving it for PrevKv lookups during compaction.
 	// On INSERT (key never existed, defensive): prev_event_id = 0.
 	_, err = t.tx.Exec(ctx, `
-		INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id, value)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, NULL)
+		INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0)
 		ON CONFLICT (key)
 		DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision,
 		              mod_revision = EXCLUDED.mod_revision, create_revision = EXCLUDED.create_revision,
 		              lease_id = EXCLUDED.lease_id, version = EXCLUDED.version, event_type = EXCLUDED.event_type,
-		              prev_event_id = kv_latest.event_id, value = NULL
+		              prev_event_id = kv_latest.event_id
 	`, key, eventID, revision, modRevision, createRevision, leaseID, version, EventTypeDelete)
 	if err != nil {
 		return 0, fmt.Errorf("failed to update kv_latest for delete: %w", err)
@@ -635,12 +637,12 @@ func queueEventMutation(batch *pgx.Batch, ev backend.EventWrite, eventType backe
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 				RETURNING event_id
 			)
-			INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id, value)
-			SELECT $2, event_id, $1, $7, $6, $5, $8, $4, $9, $3 FROM inserted
+			INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id)
+			SELECT $2, event_id, $1, $7, $6, $5, $8, $4, $9 FROM inserted
 			ON CONFLICT (key) DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision,
 			                                mod_revision = EXCLUDED.mod_revision, create_revision = EXCLUDED.create_revision,
 			                                lease_id = EXCLUDED.lease_id, version = EXCLUDED.version, event_type = EXCLUDED.event_type,
-			                                prev_event_id = EXCLUDED.prev_event_id, value = EXCLUDED.value
+			                                prev_event_id = EXCLUDED.prev_event_id
 		`, ev.Revision, ev.Key, ev.Value, eventType,
 			ev.LeaseID, ev.CreateRevision, ev.ModRevision, ev.Version, ev.PrevEventID)
 		return
@@ -660,12 +662,12 @@ func queueEventMutation(batch *pgx.Batch, ev backend.EventWrite, eventType backe
 				FROM (SELECT COUNT(*) FROM prior) dependency
 				RETURNING event_id
 			), updated AS (
-				INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id, value)
-				SELECT $2, event_id, $1, $7, $6, $5, $8, $4, $9, $3 FROM inserted
+				INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id)
+				SELECT $2, event_id, $1, $7, $6, $5, $8, $4, $9 FROM inserted
 				ON CONFLICT (key) DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision,
 				                                mod_revision = EXCLUDED.mod_revision, create_revision = EXCLUDED.create_revision,
 				                                lease_id = EXCLUDED.lease_id, version = EXCLUDED.version, event_type = EXCLUDED.event_type,
-				                                prev_event_id = EXCLUDED.prev_event_id, value = EXCLUDED.value
+				                                prev_event_id = EXCLUDED.prev_event_id
 				RETURNING event_type
 			)
 			SELECT COALESCE((SELECT event_type = 0 FROM prior), false),

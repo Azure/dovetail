@@ -67,14 +67,13 @@ const (
 	//
 	// Breakdown (attname occurrences across kv_events, kv_latest, kv_leases):
 	//   kv_events:  prev_event_id, mod_revision, create_revision, lease_id, version, event_type, value = 7
-	//   kv_latest:  prev_event_id, mod_revision, create_revision, lease_id, version, event_type, value = 7
+	//   kv_latest:  prev_event_id, mod_revision, create_revision, lease_id, version, event_type        = 6
 	//   kv_leases:  lease_id, expired, expired_by, expired_at                                          = 4
-	//   Total = 18
+	//   Total = 17
 	//
-	// Note: 'value' is an original column of kv_events and a migration column of
-	// kv_latest, so the count is 17 until kv_latest.value has been added (18 after),
-	// which forces the value-column migration to run on upgrade.
-	expectedMigrationColumnCount = 18
+	// Note: 'value' is an original column of kv_events only; kv_latest is
+	// metadata-only and reads the value by joining kv_events on event_id.
+	expectedMigrationColumnCount = 17
 )
 
 type kvEventsLayout string
@@ -504,9 +503,8 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLa
 	}
 
 	// kv_latest stores denormalized metadata columns to keep range filtering/sorting
-	// efficient, plus the current value (see the value column migration below) so
-	// latest range/get reads can be served in a single hop without fetching from
-	// kv_events. Historical/revisioned reads still materialize values from kv_events.
+	// efficient. It is metadata-only: the current value lives in kv_events (source
+	// of truth) and latest range/get reads fetch it by INNER JOIN on event_id.
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS mod_revision BIGINT`)
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS create_revision BIGINT`)
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS lease_id BIGINT DEFAULT 0`)
@@ -517,11 +515,6 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLa
 	// deleting kv_events rows still referenced as the previous version of a live key.
 	// DEFAULT 0 means "no predecessor" — the same sentinel used in kv_events.
 	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS prev_event_id BIGINT DEFAULT 0`)
-
-	// Migration: Add value column to kv_latest so latest range/get reads can be
-	// served in a single hop directly from kv_latest, without a second fetch from
-	// kv_events. Nullable: delete tombstones store NULL.
-	_, _ = pool.Exec(ddlCtx, `ALTER TABLE kv_latest ADD COLUMN IF NOT EXISTS value BYTEA`)
 
 	// Backfill migration: populate new columns from kv_events for existing data.
 	// NOTE: This branch assumes fresh schema creation for benchmarking and tests,
@@ -553,16 +546,6 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLa
 		  AND e.prev_event_id > 0
 	`)
 
-	// Backfill migration: populate value from kv_events for existing rows written
-	// before the value column existed. Only touches NULL-valued non-tombstone rows.
-	_, _ = pool.Exec(ddlCtx, `
-		UPDATE kv_latest l
-		SET value = e.value
-		FROM kv_events e
-		WHERE l.event_id = e.event_id
-		  AND l.value IS NULL
-		  AND l.event_type = 0
-	`)
 	logger.Debug("Schema: created kv_latest", "duration", time.Since(start))
 
 	// Tune autovacuum for kv_latest: constant UPSERTs + tombstone DELETEs during compaction
