@@ -91,7 +91,11 @@ func (c *passthroughCodecV2) Marshal(v any) (data mem.BufferSlice, err error) {
 				for _, buffer := range data {
 					buffer.Free()
 				}
-				for range chunks[i:] {
+				// Already-wrapped buffers are recycled via their Free above.
+				// The not-yet-wrapped tail is still owned here, so recycle
+				// those slabs directly before releasing their accounting.
+				for _, chunk := range chunks[i:] {
+					recycleDirectRangeSlab(chunk)
 					owner.done()
 				}
 				if lifecycleRelease != nil {
@@ -144,8 +148,9 @@ func (c *passthroughCodecV2) Marshal(v any) (data mem.BufferSlice, err error) {
 }
 
 // releaseBufferPool turns grpc-go's final buffer reference release into a
-// nonblocking ownership callback. Managed pre-encoded buffers are allocated by
-// the Range interceptor, so they are not retained for reuse here.
+// nonblocking ownership callback. Managed pre-encoded Range chunks are
+// allocated from directRangeSlabPool, so on release the full-size slab is
+// returned to that pool for reuse; the release callback fires exactly once.
 type releaseBufferPool struct {
 	once    sync.Once
 	release func()
@@ -169,7 +174,10 @@ func (p *releaseBufferPool) Get(length int) *[]byte {
 }
 
 func (p *releaseBufferPool) Put(buf *[]byte) {
-	*buf = nil
+	if buf != nil {
+		recycleDirectRangeSlab(*buf)
+		*buf = nil
+	}
 	if p.release != nil {
 		p.once.Do(p.release)
 	}
