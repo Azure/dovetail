@@ -70,14 +70,20 @@ func (m *mockBroadcasterStorer) Snapshot(ctx context.Context) (*Snapshot, error)
 	if m.snapshotFn != nil {
 		return m.snapshotFn(ctx)
 	}
-	return nil, nil
+	// Return a valid empty snapshot by default to mirror production, which never
+	// returns a nil snapshot with a nil error. This prevents a nil-pointer panic
+	// if a background poller invokes pollEventsForPattern before the test cancels.
+	return NewSnapshot(&mockBackendSnapshot{}), nil
 }
 
 func (m *mockBroadcasterStorer) WatchSnapshot(ctx context.Context) (*Snapshot, error) {
 	if m.snapshotFn != nil {
 		return m.snapshotFn(ctx)
 	}
-	return nil, nil
+	// Return a valid empty snapshot by default to mirror production, which never
+	// returns a nil snapshot with a nil error. This prevents a nil-pointer panic
+	// if a background poller invokes pollEventsForPattern before the test cancels.
+	return NewSnapshot(&mockBackendSnapshot{}), nil
 }
 
 func (m *mockBroadcasterStorer) SafeRevision() int64 {
