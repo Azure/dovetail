@@ -5,7 +5,6 @@ package server
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,17 +38,36 @@ func TestPollNotifier_ListenTicks(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var ticks int64
+	const requiredTicks = 3
+	ticks := make(chan string, requiredTicks)
 	done := make(chan error, 1)
 	go func() {
 		done <- n.Listen(ctx, "watermark_advance", func(payload string) {
-			assert.Empty(t, payload, "pollNotifier must invoke onWake with empty payload")
-			atomic.AddInt64(&ticks, 1)
+			select {
+			case ticks <- payload:
+			default:
+			}
 		})
 	}()
 
-	// Wait long enough for several ticks to fire.
-	time.Sleep(interval * 6)
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+
+	observedTicks := 0
+	timedOut := false
+	for observedTicks < requiredTicks {
+		select {
+		case payload := <-ticks:
+			assert.Empty(t, payload, "pollNotifier must invoke onWake with empty payload")
+			observedTicks++
+		case <-deadline.C:
+			timedOut = true
+		}
+		if timedOut {
+			break
+		}
+	}
+
 	cancel()
 
 	select {
@@ -59,8 +77,7 @@ func TestPollNotifier_ListenTicks(t *testing.T) {
 		t.Fatal("Listen did not return within 2s of context cancellation")
 	}
 
-	got := atomic.LoadInt64(&ticks)
-	assert.GreaterOrEqual(t, got, int64(3), "expected at least 3 ticks, got %d", got)
+	require.False(t, timedOut, "timed out after observing %d of %d ticks", observedTicks, requiredTicks)
 }
 
 // TestPollNotifier_ListenReturnsOnCtxCancel verifies that Listen exits promptly
