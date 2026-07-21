@@ -89,6 +89,20 @@ func appendWatchResponseEnvelope(dst, hdrBytes []byte, watchID int64) []byte {
 	return dst
 }
 
+// appendWatchResponseEnvelopeFromHeader appends only the WatchResponse envelope
+// (Header field 1 + optional WatchId field 2) to dst, marshalling the header
+// per send because its Revision is per-watcher. The Events frames are NOT
+// appended: this produces exactly the prefix that precedes the shared event
+// frames in assembleWatchResponseBytesFromFrames, so [envelope][frame0][frame1]
+// concatenated on the wire is byte-identical to the single-buffer assembly.
+func appendWatchResponseEnvelopeFromHeader(dst []byte, hdr *etcdserverpb.ResponseHeader, watchID int64) ([]byte, error) {
+	hdrBytes, err := hdr.MarshalVT()
+	if err != nil {
+		return nil, err
+	}
+	return appendWatchResponseEnvelope(dst, hdrBytes, watchID), nil
+}
+
 // assembleWatchResponseBytesFromFrames builds the full WatchResponse wire bytes
 // directly from the per-event frames, without first concatenating them into an
 // intermediate Events buffer. It allocates the single final buffer at exact

@@ -753,6 +753,18 @@ func (m *mockWatchStream) SendMsg(msg interface{}) error {
 		if err := resp.UnmarshalVT(v.data); err != nil {
 			return err
 		}
+	case *multiBufferWatchMessage:
+		// Reassemble the wire bytes the codec would emit: the envelope prefix
+		// followed by the shared event frames, concatenated in order.
+		var wire []byte
+		wire = append(wire, v.prefix...)
+		for _, f := range v.frames {
+			wire = append(wire, f...)
+		}
+		resp = &etcdserverpb.WatchResponse{}
+		if err := resp.UnmarshalVT(wire); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("mockWatchStream.SendMsg: unexpected message type %T", msg)
 	}
