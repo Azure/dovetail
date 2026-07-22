@@ -207,7 +207,7 @@ type Options struct {
 
 	// Compaction tuning (C15)
 	RevisionBlockSize   int64  // Revisions allocated per sequence block (default 10000)
-	CompactionBatchSize int    // Rows deleted per batch during background compaction (default 1000)
+	CompactionBatchSize int    // Rows deleted per batch during background compaction (CLI default 10000; 0 falls back to the Store default of 1000)
 	CompactionWorkMem   string // SET LOCAL work_mem for Phase 3 compaction anti-join (default "256MB")
 
 	// CompactionStatementTimeout bounds a single compaction DELETE statement

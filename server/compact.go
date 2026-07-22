@@ -163,8 +163,13 @@ func (s *Store) compactEventRows(ctx context.Context) {
 	}
 
 	if err := s.sweepOrphanEventRows(ctx, pool, productionCompactionTables, compactedRev, batchSize); err != nil && ctx.Err() == nil {
-		logger.WarnContext(ctx, "Compaction: failed to sweep orphaned kv_events rows",
-			"error", err, "compacted_revision", compactedRev)
+		if isCompactionTimeoutErr(err) {
+			logger.WarnContext(ctx, "Compaction: orphan sweep batch aborted by timeout, will retry",
+				"error", err, "compacted_revision", compactedRev)
+		} else {
+			logger.WarnContext(ctx, "Compaction: failed to sweep orphaned kv_events rows",
+				"error", err, "compacted_revision", compactedRev)
+		}
 	}
 }
 
@@ -468,13 +473,13 @@ func (s *Store) sweepOrphanEventRows(ctx context.Context, pool compactionPool, t
 		s.orphanSweepEventID = 0
 	}
 
+	start := time.Now()
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin orphan sweep transaction: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // rollback is a safety net after commit
 
-	start := time.Now()
 	workMem := s.compactionWorkMem
 	if workMem == "" {
 		workMem = defaultCompactionWorkMem
