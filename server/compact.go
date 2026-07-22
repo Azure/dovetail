@@ -191,7 +191,7 @@ func (s *Store) compactionTimeoutGUCs() []string {
 
 // durationMillisAtLeastOne renders a positive duration as whole milliseconds,
 // rounding any sub-millisecond value up to 1ms so a small but non-zero timeout is
-// never emitted as '0ms' (which PostgreSQL treats as disabled/immediate).
+// never emitted as '0ms' (which PostgreSQL treats as disabled, i.e. no timeout).
 func durationMillisAtLeastOne(d time.Duration) int64 {
 	ms := d.Milliseconds()
 	if ms == 0 && d > 0 {

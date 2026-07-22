@@ -96,7 +96,7 @@ type Options struct {
 	PGHostMetricsEnabled bool   // Enable Layer-2 system_stats host metrics (default true when PGHealthEnabled)
 
 	// Worker tuning
-	WriteExecutors   int           // Number of parallel write executors (default 4)
+	WriteExecutors   int           // Number of parallel write executors (default 8)
 	ProgressInterval time.Duration // Interval for watch progress notifications (default 5s)
 	SyncCommit       string        // PostgreSQL synchronous_commit setting ("on"/"off"/"local")
 
@@ -114,7 +114,7 @@ type Options struct {
 
 	// Command queue tuning (C2)
 	WriteMaxRetries         int           // Max retries for write conflicts (default 10)
-	WriteMaxInflightBatches int           // Max concurrent in-flight batches per executor (default 5)
+	WriteMaxInflightBatches int           // Max concurrent in-flight batches per executor (default 10)
 	WriteBatchTimeout       time.Duration // Context timeout for executing a single batch group (default 30s)
 	WriteCommitSkewWindow   int64         // Max revision lead allowed before completion briefly waits (default 128)
 	WriteCommitSkewMaxWait  time.Duration // Max delay before publishing a far-ahead completion (default 2ms)
