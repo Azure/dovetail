@@ -174,12 +174,23 @@ func (s *Store) compactEventRows(ctx context.Context) {
 func (s *Store) compactionTimeoutGUCs() []string {
 	var gucs []string
 	if s.compactionLockTimeout > 0 {
-		gucs = append(gucs, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", s.compactionLockTimeout.Milliseconds()))
+		gucs = append(gucs, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", durationMillisAtLeastOne(s.compactionLockTimeout)))
 	}
 	if s.compactionStatementTimeout > 0 {
-		gucs = append(gucs, fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", s.compactionStatementTimeout.Milliseconds()))
+		gucs = append(gucs, fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", durationMillisAtLeastOne(s.compactionStatementTimeout)))
 	}
 	return gucs
+}
+
+// durationMillisAtLeastOne renders a positive duration as whole milliseconds,
+// rounding any sub-millisecond value up to 1ms so a small but non-zero timeout is
+// never emitted as '0ms' (which PostgreSQL treats as disabled/immediate).
+func durationMillisAtLeastOne(d time.Duration) int64 {
+	ms := d.Milliseconds()
+	if ms == 0 && d > 0 {
+		ms = 1
+	}
+	return ms
 }
 
 // execCompactionDeleteBatch runs a single compaction DELETE. When any compaction

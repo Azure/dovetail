@@ -199,7 +199,7 @@ Keep `--write-pool-max-conns` at least `--write-executors × --write-max-infligh
 | `--compaction-interval` | `DOVETAIL_COMPACTION_INTERVAL` | `3s` | How often the background compaction worker runs. |
 | `--compaction-gap` | `DOVETAIL_COMPACTION_GAP` | `100000` | Revisions behind current at which compacted revision is auto-advanced. |
 | `--revision-block-size` | `DOVETAIL_REVISION_BLOCK_SIZE` | `10000` | Number of revisions per compaction block (minimum: 100). |
-| `--compaction-batch-size` | `DOVETAIL_COMPACTION_BATCH_SIZE` | `1000` | Maximum rows deleted per compaction batch (minimum: 100). |
+| `--compaction-batch-size` | `DOVETAIL_COMPACTION_BATCH_SIZE` | `10000` | Maximum rows deleted per compaction batch (minimum: 100). |
 | `--compaction-statement-timeout` | `DOVETAIL_COMPACTION_STATEMENT_TIMEOUT` | `60s` | Bounds a single compaction DELETE statement to prevent long lock holds; `0` disables. |
 | `--compaction-lock-timeout` | `DOVETAIL_COMPACTION_LOCK_TIMEOUT` | `5s` | Max time a compaction statement waits for a lock before aborting, preventing long lock holds; `0` disables. |
 
