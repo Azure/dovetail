@@ -28,12 +28,12 @@ func TestGetCommandQueueNumExecutors(t *testing.T) {
 		{
 			name: "default when opts is nil",
 			opts: nil,
-			want: 4,
+			want: 8,
 		},
 		{
 			name: "default when WriteExecutors is zero",
 			opts: &Options{WriteExecutors: 0},
-			want: 4,
+			want: 8,
 		},
 		{
 			name: "custom value",
@@ -48,7 +48,7 @@ func TestGetCommandQueueNumExecutors(t *testing.T) {
 		{
 			name: "negative falls back to default",
 			opts: &Options{WriteExecutors: -5},
-			want: 4,
+			want: 8,
 		},
 		{
 			name: "large value",
@@ -1083,17 +1083,17 @@ func TestFlushTriggerMetrics(t *testing.T) {
 	assert.Equal(t, int64(110), m.conflictFlushes.Load())
 }
 
-// TestDefaultExecutorCount verifies that the default executor count is 4 (not 8)
+// TestDefaultExecutorCount verifies that the default executor count is 8
 // and that the constant is correct for the connection pool math.
 func TestDefaultExecutorCount(t *testing.T) {
 	t.Parallel()
 
-	// 4 executors × 5 in-flight batches = 20 max concurrent batches.
-	// This fits within the 30 write pool connections.
-	assert.Equal(t, 5, maxInFlightBatchesPerExecutor)
-	expectedMaxBatches := 4 * maxInFlightBatchesPerExecutor
-	assert.Equal(t, 20, expectedMaxBatches,
-		"4 executors × 5 in-flight = 20 max concurrent batches")
+	// 8 executors × 10 in-flight batches = 80 max concurrent batches.
+	// This fits within the 100 write pool connections.
+	assert.Equal(t, 10, maxInFlightBatchesPerExecutor)
+	expectedMaxBatches := 8 * maxInFlightBatchesPerExecutor
+	assert.Equal(t, 80, expectedMaxBatches,
+		"8 executors × 10 in-flight = 80 max concurrent batches")
 }
 
 // TestResetTimer verifies the resetTimer helper function.

@@ -68,13 +68,30 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--write-pool-max-conns` | `DOVETAIL_WRITE_POOL_MAX_CONNS` | `30` | Maximum connections in write pool. |
+| `--write-pool-max-conns` | `DOVETAIL_WRITE_POOL_MAX_CONNS` | `100` | Maximum connections in write pool. |
 | `--write-pool-min-conns` | `DOVETAIL_WRITE_POOL_MIN_CONNS` | `10` | Minimum connections in write pool. |
-| `--read-pool-max-conns` | `DOVETAIL_READ_POOL_MAX_CONNS` | `50` | Maximum connections in read pool. |
+| `--read-pool-max-conns` | `DOVETAIL_READ_POOL_MAX_CONNS` | `150` | Maximum connections in read pool. |
 | `--read-pool-min-conns` | `DOVETAIL_READ_POOL_MIN_CONNS` | `10` | Minimum connections in read pool. |
-| `--lease-pool-max-conns` | `DOVETAIL_LEASE_POOL_MAX_CONNS` | `20` | Maximum connections in dedicated lease pool (0 = use write pool). |
+| `--lease-pool-max-conns` | `DOVETAIL_LEASE_POOL_MAX_CONNS` | `128` | Maximum connections in dedicated lease pool (0 = use write pool). |
 | `--lease-pool-min-conns` | `DOVETAIL_LEASE_POOL_MIN_CONNS` | `5` | Minimum connections kept warm in lease pool. |
 | `--pool-acquire-timeout` | `DOVETAIL_POOL_ACQUIRE_TIMEOUT` | `30s` | Max time to wait for a pool connection when caller has no deadline. |
+
+:::warning PostgreSQL `max_connections` sizing
+With default pool sizes, a single Dovetail instance can open up to **378 backend connections** to PostgreSQL (150 read + 100 write + 128 lease). PostgreSQL `max_connections` must be provisioned above this (plus headroom for other clients and `superuser_reserved_connections`). Managed Postgres offerings often default high enough; **stock PostgreSQL ships with `max_connections=100`**, which is far too low for the defaults.
+
+If you cannot raise `max_connections`, lower the Dovetail pool footprint instead. For example, a small-Postgres profile that fits within `max_connections=100`:
+
+```
+dovetail \
+  --write-executors=4 \
+  --write-max-inflight-batches=5 \
+  --write-pool-max-conns=30 \
+  --read-pool-max-conns=40 \
+  --lease-pool-max-conns=20   # 30 + 40 + 20 = 90 connections
+```
+
+Keep `--write-pool-max-conns` at least `--write-executors × --write-max-inflight-batches` so every in-flight batch can acquire a connection.
+:::
 
 ### Batching Flags
 
@@ -105,7 +122,7 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--write-executors` | `DOVETAIL_WRITE_EXECUTORS` | `4` | Number of parallel write executors. |
+| `--write-executors` | `DOVETAIL_WRITE_EXECUTORS` | `8` | Number of parallel write executors. |
 | `--read-workers` | `DOVETAIL_READ_WORKERS` | `4` | Number of read batcher worker goroutines. |
 | `--range-mux-workers` | `DOVETAIL_RANGE_MULTIPLEXER_WORKERS` | `0` | Number of range query multiplexer workers (0 = auto-size from read pool). |
 | `--progress-interval` | `DOVETAIL_PROGRESS_INTERVAL` | `5s` | Interval for watch progress notifications. |
@@ -131,7 +148,7 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
 | `--write-max-retries` | `DOVETAIL_WRITE_MAX_RETRIES` | `10` | Max retries for write conflicts. |
-| `--write-max-inflight-batches` | `DOVETAIL_WRITE_MAX_INFLIGHT_BATCHES` | `5` | Max concurrent in-flight batches per executor. |
+| `--write-max-inflight-batches` | `DOVETAIL_WRITE_MAX_INFLIGHT_BATCHES` | `10` | Max concurrent in-flight batches per executor. |
 | `--write-batch-timeout` | `DOVETAIL_WRITE_BATCH_TIMEOUT` | `30s` | Context timeout for executing a single batch group. |
 
 ### Watch System Tuning Flags
