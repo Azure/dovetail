@@ -555,8 +555,8 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 		"flushMode", flushMode)
 
 	// Limit concurrent in-flight batches per executor to prevent connection pool exhaustion.
-	// With 4 executors and 5 in-flight batches each, max concurrent batches = 20,
-	// which aligns with the write connections in the pool.
+	// With 8 executors and 10 in-flight batches each, max concurrent batches = 80,
+	// which fits within the default write pool of 100 connections.
 
 	for i := 0; i < numExecutors; i++ {
 		cmdSlicePtr := batchCommandsPool.Get().(*[]*QueuedCommand)
