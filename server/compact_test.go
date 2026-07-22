@@ -814,6 +814,50 @@ func TestCompactionTimeoutGUCs(t *testing.T) {
 	}
 }
 
+func TestDurationMillisAtLeastOne(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		in   time.Duration
+		want int64
+	}{
+		{
+			name: "zero stays zero",
+			in:   0,
+			want: 0,
+		},
+		{
+			name: "sub-millisecond rounds up to one",
+			in:   500 * time.Nanosecond,
+			want: 1,
+		},
+		{
+			name: "exactly one millisecond",
+			in:   1 * time.Millisecond,
+			want: 1,
+		},
+		{
+			name: "multiple milliseconds",
+			in:   250 * time.Millisecond,
+			want: 250,
+		},
+		{
+			name: "seconds",
+			in:   5 * time.Second,
+			want: 5000,
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, test.want, durationMillisAtLeastOne(test.in))
+		})
+	}
+}
+
 // TestStoreStoresCompactionTimeoutOptions verifies that a Store constructed with
 // the new compaction timeout options retains them.
 func TestStoreStoresCompactionTimeoutOptions(t *testing.T) {
