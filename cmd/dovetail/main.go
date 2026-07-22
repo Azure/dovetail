@@ -234,6 +234,9 @@ var (
 	revisionBlockSize   int64
 	compactionBatchSize int
 	compactionWorkMem   string
+
+	compactionStatementTimeout string
+	compactionLockTimeout      string
 )
 
 // envVarBindings defines the mapping from CLI flag names to environment variables.
@@ -417,6 +420,8 @@ var envVarBindings = []envVarBinding{
 	{flag: "revision-block-size", envVar: "DOVETAIL_REVISION_BLOCK_SIZE"},
 	{flag: "compaction-batch-size", envVar: "DOVETAIL_COMPACTION_BATCH_SIZE"},
 	{flag: "compaction-work-mem", envVar: "DOVETAIL_COMPACTION_WORK_MEM"},
+	{flag: "compaction-statement-timeout", envVar: "DOVETAIL_COMPACTION_STATEMENT_TIMEOUT"},
+	{flag: "compaction-lock-timeout", envVar: "DOVETAIL_COMPACTION_LOCK_TIMEOUT"},
 }
 
 // envVarBinding maps a cobra flag name to its corresponding environment variable.
@@ -731,6 +736,8 @@ func main() {
 	rootCmd.Flags().Int64Var(&revisionBlockSize, "revision-block-size", 10000, "Number of revisions allocated per sequence block (default: 10000, minimum: 100)")
 	rootCmd.Flags().IntVar(&compactionBatchSize, "compaction-batch-size", 10000, "Rows deleted per batch during background compaction (default: 10000, minimum: 100)")
 	rootCmd.Flags().StringVar(&compactionWorkMem, "compaction-work-mem", "256MB", "SET LOCAL work_mem for Phase 3 compaction anti-join query (default: 256MB)")
+	rootCmd.Flags().StringVar(&compactionStatementTimeout, "compaction-statement-timeout", "60s", "Max duration for a single compaction DELETE statement (0 = disabled)")
+	rootCmd.Flags().StringVar(&compactionLockTimeout, "compaction-lock-timeout", "5s", "Max time a compaction statement waits for a lock before aborting (0 = disabled)")
 
 	if err := rootCmd.Execute(); err != nil {
 		logger.Error("command execution failed", "error", err)
@@ -917,6 +924,14 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	compactionIntervalDuration, err := parseDuration("compaction-interval", compactionInterval)
+	if err != nil {
+		return err
+	}
+	compactionStatementTimeoutDuration, err := parseDuration("compaction-statement-timeout", compactionStatementTimeout)
+	if err != nil {
+		return err
+	}
+	compactionLockTimeoutDuration, err := parseDuration("compaction-lock-timeout", compactionLockTimeout)
 	if err != nil {
 		return err
 	}
@@ -1243,6 +1258,9 @@ func runServer(cmd *cobra.Command, args []string) error {
 		RevisionBlockSize:   revisionBlockSize,
 		CompactionBatchSize: compactionBatchSize,
 		CompactionWorkMem:   compactionWorkMem,
+
+		CompactionStatementTimeout: compactionStatementTimeoutDuration,
+		CompactionLockTimeout:      compactionLockTimeoutDuration,
 	}
 
 	// Build leader election configuration from flags (always-on).

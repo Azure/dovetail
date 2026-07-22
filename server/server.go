@@ -210,6 +210,14 @@ type Options struct {
 	CompactionBatchSize int    // Rows deleted per batch during background compaction (default 1000)
 	CompactionWorkMem   string // SET LOCAL work_mem for Phase 3 compaction anti-join (default "256MB")
 
+	// CompactionStatementTimeout bounds a single compaction DELETE statement
+	// (SET LOCAL statement_timeout) so a runaway DELETE cannot hold kv_events
+	// locks indefinitely (default 60s; 0 disables).
+	CompactionStatementTimeout time.Duration
+	// CompactionLockTimeout bounds how long a compaction statement waits for a
+	// lock before aborting (SET LOCAL lock_timeout) (default 5s; 0 disables).
+	CompactionLockTimeout time.Duration
+
 	// Leader election configuration (always-on)
 	LeaderElection *LeaderElectionConfig
 }
@@ -349,6 +357,8 @@ func NewServer(opts *Options) (*Server, error) {
 		concreteStore.sequencerBatchSize = opts.SequencerBatchSize
 		concreteStore.compactionBatchSize = opts.CompactionBatchSize
 		concreteStore.compactionWorkMem = opts.CompactionWorkMem
+		concreteStore.compactionStatementTimeout = opts.CompactionStatementTimeout
+		concreteStore.compactionLockTimeout = opts.CompactionLockTimeout
 		concreteStore.pgMaintenanceConfig = opts.PGMaintenance
 		concreteStore.canonicalPrefixShadowEnabled = opts.CanonicalPrefixShadowEnabled
 		concreteStore.canonicalPrefixShadowPageSize = opts.CanonicalPrefixShadowPageSize

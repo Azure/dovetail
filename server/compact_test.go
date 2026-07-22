@@ -5,11 +5,13 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -750,4 +752,89 @@ func TestOrphanSweep_CancellationDuringQueryPreservesCursor(t *testing.T) {
 	require.NoError(t, lockTx.Rollback(context.Background()))
 	require.NoError(t, store.sweepOrphanEventRows(context.Background(), pool, compactionTestTables, 10, 1))
 	assert.Equal(t, int64(1), store.orphanSweepRevision)
+}
+
+// TestCompactionTimeoutGUCs verifies that SET LOCAL lock_timeout/statement_timeout
+// statements are emitted only when the corresponding duration is > 0, rendered as
+// integer milliseconds, and omitted when the duration is 0. This is the core
+// GUC-application logic and needs no live database.
+func TestCompactionTimeoutGUCs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name             string
+		statementTimeout time.Duration
+		lockTimeout      time.Duration
+		want             []string
+	}{
+		{
+			name: "both disabled",
+			want: nil,
+		},
+		{
+			name:        "lock only",
+			lockTimeout: 5 * time.Second,
+			want:        []string{"SET LOCAL lock_timeout = '5000ms'"},
+		},
+		{
+			name:             "statement only",
+			statementTimeout: 60 * time.Second,
+			want:             []string{"SET LOCAL statement_timeout = '60000ms'"},
+		},
+		{
+			name:             "both set, lock first",
+			statementTimeout: 60 * time.Second,
+			lockTimeout:      5 * time.Second,
+			want: []string{
+				"SET LOCAL lock_timeout = '5000ms'",
+				"SET LOCAL statement_timeout = '60000ms'",
+			},
+		},
+		{
+			name:             "sub-second durations round to milliseconds",
+			statementTimeout: 1500 * time.Millisecond,
+			lockTimeout:      250 * time.Millisecond,
+			want: []string{
+				"SET LOCAL lock_timeout = '250ms'",
+				"SET LOCAL statement_timeout = '1500ms'",
+			},
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			store := &Store{
+				compactionStatementTimeout: test.statementTimeout,
+				compactionLockTimeout:      test.lockTimeout,
+			}
+			assert.Equal(t, test.want, store.compactionTimeoutGUCs())
+		})
+	}
+}
+
+// TestStoreStoresCompactionTimeoutOptions verifies that a Store constructed with
+// the new compaction timeout options retains them.
+func TestStoreStoresCompactionTimeoutOptions(t *testing.T) {
+	t.Parallel()
+
+	store := &Store{
+		compactionStatementTimeout: 60 * time.Second,
+		compactionLockTimeout:      5 * time.Second,
+	}
+	assert.Equal(t, 60*time.Second, store.compactionStatementTimeout)
+	assert.Equal(t, 5*time.Second, store.compactionLockTimeout)
+}
+
+// TestIsCompactionTimeoutErr verifies detection of statement_timeout (57014) and
+// lock_timeout (55P03) SQLSTATEs, and non-detection of other errors.
+func TestIsCompactionTimeoutErr(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, isCompactionTimeoutErr(&pgconn.PgError{Code: "57014"}))
+	assert.True(t, isCompactionTimeoutErr(&pgconn.PgError{Code: "55P03"}))
+	assert.False(t, isCompactionTimeoutErr(&pgconn.PgError{Code: "23505"}))
+	assert.False(t, isCompactionTimeoutErr(errors.New("some other error")))
+	assert.False(t, isCompactionTimeoutErr(nil))
 }

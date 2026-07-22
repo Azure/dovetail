@@ -186,6 +186,8 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&revisionBlockSize, "revision-block-size", 10000, "")
 	cmd.Flags().IntVar(&compactionBatchSize, "compaction-batch-size", 1000, "")
 	cmd.Flags().StringVar(&compactionWorkMem, "compaction-work-mem", "256MB", "")
+	cmd.Flags().StringVar(&compactionStatementTimeout, "compaction-statement-timeout", "60s", "")
+	cmd.Flags().StringVar(&compactionLockTimeout, "compaction-lock-timeout", "5s", "")
 
 	return cmd
 }
@@ -337,6 +339,8 @@ func resetFlags() {
 	// Compaction tuning (C15)
 	revisionBlockSize = 0
 	compactionBatchSize = 0
+	compactionStatementTimeout = ""
+	compactionLockTimeout = ""
 }
 
 func TestValidateLatestDirectRangeEncodingConfig(t *testing.T) {
