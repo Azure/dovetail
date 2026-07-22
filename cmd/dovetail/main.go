@@ -603,7 +603,7 @@ func main() {
 	rootCmd.Flags().BoolVar(&pgHostMetricsEnabled, "pg-host-metrics-enabled", true, "Enable host-level metrics (CPU, memory, disk, network) via the Postgres system_stats extension; ignored when --pg-health-enabled=false")
 
 	// Worker tuning flags (promoted from env-only variables)
-	rootCmd.Flags().IntVar(&writeExecutors, "write-executors", 4, "Number of parallel write executors (default: 4)")
+	rootCmd.Flags().IntVar(&writeExecutors, "write-executors", 8, "Number of parallel write executors (default: 8)")
 	rootCmd.Flags().IntVar(&rangeMaxInflight, "range-max-inflight", -1, "Max concurrent prefix-range (LIST) responses materialized (-1 = conservative auto-size, 0 = unbounded)")
 	rootCmd.Flags().IntVar(&rangeCountMaxInflight, "range-count-max-inflight", -1, "Max concurrent count-only ranges (-1 = auto from read pool, 0 = unbounded)")
 	rootCmd.Flags().IntVar(&latestDirectRangeMaxInflight, "latest-direct-range-max-inflight", 0, "Max latest direct Range responses across materialization and encoding (0 = disabled)")
@@ -629,7 +629,7 @@ func main() {
 
 	// Command queue tuning flags (C2)
 	rootCmd.Flags().IntVar(&writeMaxRetries, "write-max-retries", 10, "Max retries for write conflicts (default: 10)")
-	rootCmd.Flags().IntVar(&writeMaxInflightBatches, "write-max-inflight-batches", 5, "Max concurrent in-flight batches per executor (default: 5)")
+	rootCmd.Flags().IntVar(&writeMaxInflightBatches, "write-max-inflight-batches", 10, "Max concurrent in-flight batches per executor (default: 10)")
 	rootCmd.Flags().StringVar(&writeBatchTimeout, "write-batch-timeout", "30s", "Context timeout for executing a single batch group (default: 30s)")
 	rootCmd.Flags().Int64Var(&writeCommitSkewWindow, "write-commit-skew-window", 128, "Max revision lead allowed before completion briefly waits (default: 128)")
 	rootCmd.Flags().StringVar(&writeCommitSkewMaxWait, "write-commit-skew-max-wait", "2ms", "Max delay before publishing a far-ahead completion (default: 2ms)")

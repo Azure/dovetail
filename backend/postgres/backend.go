@@ -77,9 +77,11 @@ const (
 	readPoolStatementCacheSize = 512
 
 	// DefaultWriteMaxConns is the default maximum number of connections in
-	// the write pool. Sized to work with PostgreSQL's default max_connections=100.
-	// Production deployments should tune this higher via --write-pool-max-conns.
-	DefaultWriteMaxConns int32 = 30
+	// the write pool. Sized for the default 8 write executors x 10 in-flight
+	// batches = 80 concurrent batches, with headroom. This exceeds PostgreSQL's
+	// stock max_connections=100 when combined with the read and lease pools;
+	// see the connection-budget note below. Tune via --write-pool-max-conns.
+	DefaultWriteMaxConns int32 = 100
 
 	// DefaultWriteMinConns is the default minimum number of connections kept
 	// warm in the write pool to avoid cold-start latency spikes.
@@ -90,7 +92,7 @@ const (
 	// to carve out the dedicated watch pool and the replay semaphore; direct range
 	// and point-get queries share the remaining headroom.
 	//
-	// NOTE: Total connections (150 read + 30 write + 128 lease = 308) exceed
+	// NOTE: Total connections (150 read + 100 write + 128 lease = 378) exceed
 	// PostgreSQL's default max_connections=100. Production deployments must
 	// increase PostgreSQL max_connections to at least
 	// ReadMaxConns + WriteMaxConns + LeasePoolMaxConns.

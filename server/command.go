@@ -37,9 +37,9 @@ const (
 	commandQueueMetricsIntervalSec = 10
 
 	// maxInFlightBatchesPerExecutor limits concurrent in-flight batches per executor
-	// to prevent connection pool exhaustion. With 4 executors and 5 in-flight batches
-	// each, max concurrent batches = 20, well within pool limits.
-	maxInFlightBatchesPerExecutor = 5
+	// to prevent connection pool exhaustion. With 8 executors and 10 in-flight batches
+	// each, max concurrent batches = 80, within the default write pool of 100.
+	maxInFlightBatchesPerExecutor = 10
 
 	// commitSkewRevisionWindow limits how far ahead a completed batch may publish
 	// revisions beyond the current visible revision before briefly waiting for older
@@ -352,12 +352,12 @@ type CommandQueueMetrics struct {
 }
 
 // getCommandQueueNumExecutors returns the number of command queue executors from Options.
-// Default is 4 for balanced parallelism with connection pool. Set to 1 to serialize writes for debugging.
+// Default is 8 for balanced parallelism with connection pool. Set to 1 to serialize writes for debugging.
 func getCommandQueueNumExecutors(opts *Options) int {
 	if opts != nil && opts.WriteExecutors >= 1 {
 		return opts.WriteExecutors
 	}
-	return 4
+	return 8
 }
 
 // Command represents an operation that can be executed within a transaction
