@@ -149,7 +149,6 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 				version:        entry.KV.Version,
 				eventType:      eventType,
 				prevEventID:    prevEventID,
-				value:          entry.KV.Value,
 			}
 		}
 
@@ -173,10 +172,12 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 
 	// Insert kv_latest entries
 	for keyStr, info := range latestEvents {
+		// kv_latest is metadata-only; the value lives in kv_events and is
+		// fetched at read time by joining on event_id.
 		_, err := tx.Exec(ctx, `
-			INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id, value)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		`, []byte(keyStr), info.eventID, info.revision, info.modRevision, info.createRevision, info.leaseID, info.version, info.eventType, info.prevEventID, info.value)
+			INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		`, []byte(keyStr), info.eventID, info.revision, info.modRevision, info.createRevision, info.leaseID, info.version, info.eventType, info.prevEventID)
 		if err != nil {
 			return fmt.Errorf("failed to insert latest entry for key: %w", err)
 		}
@@ -262,7 +263,6 @@ type latestEventInfo struct {
 	version        int64
 	eventType      int16
 	prevEventID    int64
-	value          []byte
 }
 
 // hasExistingData checks if the database contains any existing data.
