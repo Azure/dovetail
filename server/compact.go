@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -45,6 +46,11 @@ const (
 	// compactionBatchSleep is the sleep between compaction batches.
 	// Prevents compaction from monopolizing I/O and CPU.
 	compactionBatchSleep = 10 * time.Millisecond
+
+	// compactionSlowBatchThreshold is the wall-clock duration above which a single
+	// compaction batch is considered slow and a WARN is emitted. A slow batch is a
+	// signal that a DELETE is holding kv_events locks longer than expected.
+	compactionSlowBatchThreshold = 5 * time.Second
 )
 
 // CompactEvents updates the compacted revision and returns immediately.
@@ -160,8 +166,83 @@ func (s *Store) compactEventRows(ctx context.Context) {
 	}
 }
 
-func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.Pool, lastCleaned, compactedRev int64, batchSize int) {
+// compactionTimeoutGUCs returns the SET LOCAL statements that bound a single
+// compaction statement, in a deterministic order: lock_timeout then
+// statement_timeout. A duration of 0 is omitted so the session default
+// (unbounded) is preserved, matching the historical behavior when timeouts are
+// disabled. Durations are rendered as integer milliseconds.
+func (s *Store) compactionTimeoutGUCs() []string {
+	var gucs []string
+	if s.compactionLockTimeout > 0 {
+		gucs = append(gucs, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", s.compactionLockTimeout.Milliseconds()))
+	}
+	if s.compactionStatementTimeout > 0 {
+		gucs = append(gucs, fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", s.compactionStatementTimeout.Milliseconds()))
+	}
+	return gucs
+}
 
+// execCompactionDeleteBatch runs a single compaction DELETE. When any compaction
+// timeout is configured it wraps the DELETE in an explicit transaction that first
+// applies SET LOCAL lock_timeout/statement_timeout, so a runaway statement cannot
+// hold kv_events locks indefinitely. When no timeout is configured it preserves
+// the historical autocommit path (pool.Exec) to avoid any behavior change. On
+// error the transaction is rolled back and the error is returned to the caller,
+// which WARN-logs and returns without advancing any cursors.
+func (s *Store) execCompactionDeleteBatch(ctx context.Context, pool *pgxpool.Pool, sql string, args ...any) (pgconn.CommandTag, error) {
+	gucs := s.compactionTimeoutGUCs()
+	if len(gucs) == 0 {
+		return pool.Exec(ctx, sql, args...)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // rollback is a safety net after commit
+
+	for _, guc := range gucs {
+		if _, err := tx.Exec(ctx, guc); err != nil {
+			return pgconn.CommandTag{}, err
+		}
+	}
+	tag, err := tx.Exec(ctx, sql, args...)
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	return tag, nil
+}
+
+// isCompactionTimeoutErr reports whether err is a PostgreSQL statement_timeout
+// (57014) or lock_timeout (55P03) abort. These are expected, non-fatal outcomes
+// when compaction timeouts are configured: the batch rolls back and the next
+// tick retries.
+func isCompactionTimeoutErr(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "57014" || pgErr.Code == "55P03"
+	}
+	return false
+}
+
+// recordCompactionBatch records the wall-clock duration of a single compaction
+// batch and emits a WARN when it exceeds compactionSlowBatchThreshold.
+func (s *Store) recordCompactionBatch(ctx context.Context, phase string, elapsed time.Duration, batchSize int, rows, compactedRev int64) {
+	atomic.StoreInt64(&s.compactionLastBatchMs, elapsed.Milliseconds())
+	if elapsed >= compactionSlowBatchThreshold {
+		logger.WarnContext(ctx, "Compaction: slow batch",
+			"phase", phase,
+			"duration", elapsed,
+			"batch_size", batchSize,
+			"rows_affected", rows,
+			"compacted_revision", compactedRev)
+	}
+}
+
+func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.Pool, lastCleaned, compactedRev int64, batchSize int) {
 	// Phase 1: Delete tombstones from kv_latest
 	// Tombstones (event_type=1) below compacted revision can be safely removed.
 	atomic.StoreInt64(&s.compactionPhase, 1)
@@ -172,16 +253,24 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 		default:
 		}
 
-		result, err := pool.Exec(ctx, `
+		start := time.Now()
+		result, err := s.execCompactionDeleteBatch(ctx, pool, `
 			DELETE FROM kv_latest WHERE ctid IN (
 				SELECT ctid FROM kv_latest WHERE event_type = 1 AND revision < $1 LIMIT $2
 			)
 		`, compactedRev, batchSize)
+		elapsed := time.Since(start)
 		if err != nil {
-			logger.WarnContext(ctx, "Compaction: failed to delete kv_latest tombstones",
-				"error", err, "compacted_revision", compactedRev)
+			if isCompactionTimeoutErr(err) {
+				logger.WarnContext(ctx, "Compaction: kv_latest tombstone batch aborted by timeout, will retry",
+					"error", err, "compacted_revision", compactedRev, "duration", elapsed)
+			} else {
+				logger.WarnContext(ctx, "Compaction: failed to delete kv_latest tombstones",
+					"error", err, "compacted_revision", compactedRev)
+			}
 			return
 		}
+		s.recordCompactionBatch(ctx, "1", elapsed, batchSize, result.RowsAffected(), compactedRev)
 
 		if result.RowsAffected() < int64(batchSize) {
 			atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
@@ -202,16 +291,24 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 		default:
 		}
 
-		result, err := pool.Exec(ctx, `
+		start := time.Now()
+		result, err := s.execCompactionDeleteBatch(ctx, pool, `
 			DELETE FROM kv_watch_index WHERE ctid IN (
 				SELECT ctid FROM kv_watch_index WHERE revision < $1 LIMIT $2
 			)
 		`, compactedRev, batchSize)
+		elapsed := time.Since(start)
 		if err != nil {
-			logger.WarnContext(ctx, "Compaction: failed to delete kv_watch_index rows",
-				"error", err, "compacted_revision", compactedRev)
+			if isCompactionTimeoutErr(err) {
+				logger.WarnContext(ctx, "Compaction: kv_watch_index batch aborted by timeout, will retry",
+					"error", err, "compacted_revision", compactedRev, "duration", elapsed)
+			} else {
+				logger.WarnContext(ctx, "Compaction: failed to delete kv_watch_index rows",
+					"error", err, "compacted_revision", compactedRev)
+			}
 			return
 		}
+		s.recordCompactionBatch(ctx, "2", elapsed, batchSize, result.RowsAffected(), compactedRev)
 
 		if result.RowsAffected() < int64(batchSize) {
 			atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
@@ -243,11 +340,13 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 	//
 	// We wrap each batch in a transaction with SET LOCAL work_mem so the
 	// anti-join can use a larger sort budget without inflating the global setting.
+	// The same transaction also applies SET LOCAL lock_timeout/statement_timeout
+	// (when configured) so a runaway DELETE cannot hold kv_events locks for long.
 	workMem := s.compactionWorkMem
 	if workMem == "" {
 		workMem = defaultCompactionWorkMem
 	}
-	setWorkMemSQL := "SET LOCAL work_mem = '" + workMem + "'"
+	sessionGUCs := append([]string{"SET LOCAL work_mem = '" + workMem + "'"}, s.compactionTimeoutGUCs()...)
 	for {
 		select {
 		case <-ctx.Done():
@@ -255,14 +354,22 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 		default:
 		}
 
+		start := time.Now()
 		tx, txErr := pool.Begin(ctx)
 		if txErr != nil {
 			logger.WarnContext(ctx, "Compaction: failed to begin Phase 3 transaction", "error", txErr)
 			return
 		}
-		if _, setErr := tx.Exec(ctx, setWorkMemSQL); setErr != nil {
-			logger.WarnContext(ctx, "Compaction: failed to set work_mem", "error", setErr)
-			_ = tx.Rollback(ctx)
+		gucFailed := false
+		for _, guc := range sessionGUCs {
+			if _, setErr := tx.Exec(ctx, guc); setErr != nil {
+				logger.WarnContext(ctx, "Compaction: failed to set Phase 3 session GUC", "error", setErr, "guc", guc)
+				_ = tx.Rollback(ctx)
+				gucFailed = true
+				break
+			}
+		}
+		if gucFailed {
 			return
 		}
 		result, err := tx.Exec(ctx, `
@@ -280,14 +387,20 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 		`, lastCleaned, compactedRev, batchSize)
 		if err != nil {
 			_ = tx.Rollback(ctx)
-			logger.WarnContext(ctx, "Compaction: failed to delete kv_events rows",
-				"error", err, "compacted_revision", compactedRev)
+			if isCompactionTimeoutErr(err) {
+				logger.WarnContext(ctx, "Compaction: kv_events batch aborted by timeout, will retry",
+					"error", err, "compacted_revision", compactedRev, "duration", time.Since(start))
+			} else {
+				logger.WarnContext(ctx, "Compaction: failed to delete kv_events rows",
+					"error", err, "compacted_revision", compactedRev)
+			}
 			return
 		}
 		if commitErr := tx.Commit(ctx); commitErr != nil {
 			logger.WarnContext(ctx, "Compaction: failed to commit Phase 3 batch", "error", commitErr)
 			return
 		}
+		s.recordCompactionBatch(ctx, "3", time.Since(start), batchSize, result.RowsAffected(), compactedRev)
 
 		if result.RowsAffected() < int64(batchSize) {
 			atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
@@ -348,12 +461,20 @@ func (s *Store) sweepOrphanEventRows(ctx context.Context, pool compactionPool, t
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // rollback is a safety net after commit
 
+	start := time.Now()
 	workMem := s.compactionWorkMem
 	if workMem == "" {
 		workMem = defaultCompactionWorkMem
 	}
 	if _, err := tx.Exec(ctx, "SET LOCAL work_mem = '"+workMem+"'"); err != nil {
 		return fmt.Errorf("failed to set orphan sweep work_mem: %w", err)
+	}
+	// Bound the sweep DELETE with lock_timeout/statement_timeout (when configured)
+	// so a runaway sweep cannot hold kv_events locks for long.
+	for _, guc := range s.compactionTimeoutGUCs() {
+		if _, err := tx.Exec(ctx, guc); err != nil {
+			return fmt.Errorf("failed to set orphan sweep timeout GUC: %w", err)
+		}
 	}
 
 	query := fmt.Sprintf(`
@@ -397,6 +518,7 @@ func (s *Store) sweepOrphanEventRows(ctx context.Context, pool compactionPool, t
 		return fmt.Errorf("failed to commit orphan sweep batch: %w", err)
 	}
 
+	s.recordCompactionBatch(ctx, "orphan-sweep", time.Since(start), batchSize, deletedCount, compactedRev)
 	atomic.AddInt64(&s.compactionDeletedTotal, deletedCount)
 	if candidateCount == 0 {
 		s.orphanSweepRevision = 0

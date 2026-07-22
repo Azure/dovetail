@@ -215,6 +215,15 @@ type Store struct {
 	compactionBatchSize int           // Rows deleted per batch during background compaction (0 = use package default)
 	compactionWorkMem   string        // SET LOCAL work_mem for Phase 3 anti-join query (empty = "256MB")
 
+	// compactionStatementTimeout bounds a single compaction DELETE statement via
+	// SET LOCAL statement_timeout. Prevents a runaway DELETE from holding kv_events
+	// locks indefinitely. 0 disables (no statement_timeout is set).
+	compactionStatementTimeout time.Duration
+	// compactionLockTimeout bounds how long a compaction statement waits for a
+	// lock before aborting via SET LOCAL lock_timeout. 0 disables (no lock_timeout
+	// is set).
+	compactionLockTimeout time.Duration
+
 	// minActiveRevisionFn returns the minimum LastDeliveredRevision across all
 	// active watchers. Used by background compaction to avoid advancing past
 	// watcher cursors. Nil means no constraint (compaction proceeds as today).
@@ -235,6 +244,7 @@ type Store struct {
 	// Compaction progress counters (atomic, memory-only). Reset each cycle.
 	compactionPhase        int64 // 0=idle, 1=tombstones, 2=watch_index, 3=events
 	compactionDeletedTotal int64 // cumulative rows deleted across all phases since startup
+	compactionLastBatchMs  int64 // wall-clock duration (ms) of the most recent compaction batch
 
 	// Configurable revision sequencer parameters (set from Server.opts before Open)
 	sequenceBumpSize        int64         // Sequence bump increment (0 = use package default)

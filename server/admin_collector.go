@@ -576,6 +576,7 @@ type RevisionSnapshot struct {
 	CompactionPendingRowsExact     bool  `json:"compaction_pending_rows_exact"`
 	CompactionPhase                int64 `json:"compaction_phase"`
 	CompactionDeleted              int64 `json:"compaction_deleted"`
+	CompactionLastBatchMs          int64 `json:"compaction_last_batch_ms"`
 }
 
 func (c *AdminCollector) collectRevisionStats(_ context.Context) {
@@ -618,6 +619,7 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 		}
 		snap.CompactionPhase = atomic.LoadInt64(&concreteStore.compactionPhase)
 		snap.CompactionDeleted = atomic.LoadInt64(&concreteStore.compactionDeletedTotal)
+		snap.CompactionLastBatchMs = atomic.LoadInt64(&concreteStore.compactionLastBatchMs)
 		if concreteStore.minActiveRevisionFn != nil {
 			if minRev := concreteStore.minActiveRevisionFn(); minRev > 0 {
 				snap.WatcherCapRevision = minRev
