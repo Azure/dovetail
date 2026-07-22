@@ -212,10 +212,14 @@ type Options struct {
 
 	// CompactionStatementTimeout bounds a single compaction DELETE statement
 	// (SET LOCAL statement_timeout) so a runaway DELETE cannot hold kv_events
-	// locks indefinitely (default 60s; 0 disables).
+	// locks indefinitely. 0 = disabled (no timeout GUC applied); NewServer/the
+	// Store applies no default. The 60s default is applied by the CLI flag
+	// `--compaction-statement-timeout`.
 	CompactionStatementTimeout time.Duration
 	// CompactionLockTimeout bounds how long a compaction statement waits for a
-	// lock before aborting (SET LOCAL lock_timeout) (default 5s; 0 disables).
+	// lock before aborting (SET LOCAL lock_timeout). 0 = disabled (no timeout
+	// GUC applied); NewServer/the Store applies no default. The 5s default is
+	// applied by the CLI flag `--compaction-lock-timeout`.
 	CompactionLockTimeout time.Duration
 
 	// Leader election configuration (always-on)

@@ -184,7 +184,7 @@ func newTestCmd() *cobra.Command {
 
 	// Compaction tuning (C15)
 	cmd.Flags().Int64Var(&revisionBlockSize, "revision-block-size", 10000, "")
-	cmd.Flags().IntVar(&compactionBatchSize, "compaction-batch-size", 1000, "")
+	cmd.Flags().IntVar(&compactionBatchSize, "compaction-batch-size", 10000, "")
 	cmd.Flags().StringVar(&compactionWorkMem, "compaction-work-mem", "256MB", "")
 	cmd.Flags().StringVar(&compactionStatementTimeout, "compaction-statement-timeout", "60s", "")
 	cmd.Flags().StringVar(&compactionLockTimeout, "compaction-lock-timeout", "5s", "")

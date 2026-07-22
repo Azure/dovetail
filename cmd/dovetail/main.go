@@ -1025,6 +1025,12 @@ func runServer(cmd *cobra.Command, args []string) error {
 	if compactionBatchSize < 100 {
 		return fmt.Errorf("--compaction-batch-size (%d) must be at least 100", compactionBatchSize)
 	}
+	if compactionStatementTimeoutDuration < 0 {
+		return fmt.Errorf("--compaction-statement-timeout (%s) must not be negative (0 = disabled)", compactionStatementTimeoutDuration)
+	}
+	if compactionLockTimeoutDuration < 0 {
+		return fmt.Errorf("--compaction-lock-timeout (%s) must not be negative (0 = disabled)", compactionLockTimeoutDuration)
+	}
 
 	switch backendType {
 	case "postgres":

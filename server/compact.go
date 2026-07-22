@@ -48,8 +48,10 @@ const (
 	compactionBatchSleep = 10 * time.Millisecond
 
 	// compactionSlowBatchThreshold is the wall-clock duration above which a single
-	// compaction batch is considered slow and a WARN is emitted. A slow batch is a
-	// signal that a DELETE is holding kv_events locks longer than expected.
+	// compaction batch is considered slow and a WARN is emitted. recordCompactionBatch
+	// is called from every compaction phase (Phase 1 kv_latest tombstones, Phase 2
+	// kv_watch_index, Phase 3 kv_events DELETE, and the orphan sweep), so a slow batch
+	// is a phase-agnostic signal of lock contention or I/O pressure worth investigating.
 	compactionSlowBatchThreshold = 5 * time.Second
 )
 
