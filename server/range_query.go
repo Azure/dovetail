@@ -389,31 +389,38 @@ func buildRangeQueryOptions(request *etcdserverpb.RangeRequest) *backend.RangeQu
 		opts.EndKey = request.RangeEnd
 	}
 
-	// Map sort target
-	switch request.SortTarget {
-	case etcdserverpb.RangeRequest_KEY:
-		opts.SortTarget = backend.SortByKey
-	case etcdserverpb.RangeRequest_CREATE:
-		opts.SortTarget = backend.SortByCreate
-	case etcdserverpb.RangeRequest_MOD:
-		opts.SortTarget = backend.SortByMod
-	case etcdserverpb.RangeRequest_VERSION:
-		opts.SortTarget = backend.SortByVersion
-	case etcdserverpb.RangeRequest_VALUE:
-		opts.SortTarget = backend.SortByValue
-	default:
-		opts.SortTarget = backend.SortByKey
-	}
-
-	// Map sort order
-	switch request.SortOrder {
-	case etcdserverpb.RangeRequest_ASCEND:
-		opts.SortOrder = backend.SortAscend
-	case etcdserverpb.RangeRequest_DESCEND:
-		opts.SortOrder = backend.SortDescend
-	default:
-		opts.SortOrder = backend.SortAscend
-	}
+	opts.SortTarget = mapSortTarget(request.SortTarget)
+	opts.SortOrder = mapSortOrder(request.SortOrder)
 
 	return opts
+}
+
+// mapSortTarget converts a protobuf sort target enum to the backend equivalent.
+func mapSortTarget(target etcdserverpb.RangeRequest_SortTarget) backend.SortTarget {
+	switch target {
+	case etcdserverpb.RangeRequest_KEY:
+		return backend.SortByKey
+	case etcdserverpb.RangeRequest_CREATE:
+		return backend.SortByCreate
+	case etcdserverpb.RangeRequest_MOD:
+		return backend.SortByMod
+	case etcdserverpb.RangeRequest_VERSION:
+		return backend.SortByVersion
+	case etcdserverpb.RangeRequest_VALUE:
+		return backend.SortByValue
+	default:
+		return backend.SortByKey
+	}
+}
+
+// mapSortOrder converts a protobuf sort order enum to the backend equivalent.
+func mapSortOrder(order etcdserverpb.RangeRequest_SortOrder) backend.SortOrder {
+	switch order {
+	case etcdserverpb.RangeRequest_ASCEND:
+		return backend.SortAscend
+	case etcdserverpb.RangeRequest_DESCEND:
+		return backend.SortDescend
+	default:
+		return backend.SortAscend
+	}
 }
