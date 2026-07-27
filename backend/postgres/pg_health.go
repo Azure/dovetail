@@ -511,14 +511,6 @@ func getFeatureCache(pool *pgxpool.Pool) *pgHealthFeatureCache {
 	return c
 }
 
-// ResetFeatureCache clears the cached feature detection for the given pool.
-// Test-only helper.
-func ResetFeatureCache(pool *pgxpool.Pool) {
-	pgFeatureCacheMu.Lock()
-	defer pgFeatureCacheMu.Unlock()
-	delete(pgFeatureCaches, pool)
-}
-
 const pgStatWALSchemaProbeQuery = `
 	SELECT COUNT(*)
 	FROM pg_catalog.pg_attribute
