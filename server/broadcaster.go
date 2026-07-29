@@ -519,7 +519,7 @@ func NewWatcherInfo(watchID, startRev int64, key []byte, rangeEnd []byte, prevKv
 	return &WatcherInfo{
 		ctx:                   ctx,
 		watchID:               watchID,
-		cancelCh:              make(chan error),
+		cancelCh:              make(chan error, 1),
 		cancelFn:              cancel,
 		ch:                    make(chan watchEvent, watcherEventChannelBufferSize), // Buffered channel to handle bursts
 		startRev:              startRev,
@@ -636,6 +636,16 @@ func (w *WatcherInfo) StartRevision() int64 {
 // CancelCh returns the channel used to signal cancellation errors to the watcher.
 func (w *WatcherInfo) CancelCh() chan error {
 	return w.cancelCh
+}
+
+// signalCancel queues the first cancellation reason without blocking. The
+// channel is buffered because replay can fail before Server.stream starts
+// receiving cancellation signals.
+func (w *WatcherInfo) signalCancel(err error) {
+	select {
+	case w.cancelCh <- err:
+	default:
+	}
 }
 
 // EventCh returns the channel where events are delivered to this watcher.
@@ -1231,10 +1241,7 @@ func (b *DefaultBroadcaster) Cancel(rev int64) {
 			logger.Debug("DefaultBroadcaster canceling watcher", "watchID", id, "startRev", watcher.StartRevision(), "cancelRev", rev)
 		}
 		if watcher.StartRevision() <= rev {
-			select {
-			case watcher.CancelCh() <- etcderrors.ErrGRPCWatchCanceled:
-			default:
-			}
+			watcher.signalCancel(etcderrors.ErrGRPCWatchCanceled)
 		}
 		return true
 	})
@@ -1491,10 +1498,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 				logger.WarnContext(ctx, "Watcher cursor behind compacted revision, cancelling",
 					"watchID", w.WatchID(), "lastDeliveredRevision", lastRev,
 					"compactedRevision", compactedRev)
-				select {
-				case w.CancelCh() <- etcderrors.ErrGRPCCompacted:
-				default:
-				}
+				w.signalCancel(etcderrors.ErrGRPCCompacted)
 			}
 		}
 		// Recompute minRev from remaining watchers
@@ -1839,11 +1843,12 @@ func (b *DefaultBroadcaster) waitForSafeRevision(ctx context.Context, targetRev 
 // reach startRev before scanning, so that the full historical range is available.
 func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *WatcherInfo) {
 	defer b.wg.Done()
+	replaySucceeded := false
 	defer func() {
 		w.setReplaying(false)
 		// Spawn a live watcherLoop for this watcher now that replay is complete,
 		// but only if neither the broadcaster nor the watcher has been cancelled.
-		if w.ctx.Err() == nil && ctx.Err() == nil {
+		if replaySucceeded && w.ctx.Err() == nil && ctx.Err() == nil {
 			// Inject a progress notification immediately after replay completes.
 			// kube-apiserver (v1.33+) requires a bookmark event to mark the end
 			// of the initial events stream. Without this, the cacher logs
@@ -1886,7 +1891,10 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 		logger.Warn("Failed to send historical events",
 			"watchID", w.WatchID(),
 			"error", err)
+		w.signalCancel(etcderrors.ErrGRPCWatchCanceled)
+		return
 	}
+	replaySucceeded = true
 }
 
 // sendHistoricalEvents sends events from kv_events table for watchers with startRev > 0.
@@ -1962,6 +1970,7 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 	// Reusable delivery timer — allocated once, reset per event.
 	deliveryTimer := time.NewTimer(b.replayDeliveryTimeoutDuration)
 	deliveryTimer.Stop()
+	defer deliveryTimer.Stop()
 
 	for {
 		// Re-read SafeRevision to pick up any advances since the last check.
@@ -2025,7 +2034,7 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 			// network partition). If triggered, pgx will destroy the connection
 			// (acceptable — this is an exceptional path).
 			pageCtx, pageCancel := context.WithTimeout(ctx, historicalEventsPageTimeout)
-			snap.RevisionsFiltered(pageCtx, pageFrom, safeRev, pageLimit, w.Key(), w.RangeEnd(), func(key []byte, entry PackedRevisionEntry) (bool, error) {
+			scanErr := snap.RevisionsFiltered(pageCtx, pageFrom, safeRev, pageLimit, w.Key(), w.RangeEnd(), func(key []byte, entry PackedRevisionEntry) (bool, error) {
 				// Skip events at the cursor revision that we already scanned
 				// in the previous page (resume mid-revision).
 				if cursorEventID > 0 && entry.ModRevision() == pageFrom && entry.EventID() <= cursorEventID {
@@ -2102,6 +2111,9 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 			})
 			pageCancel()
 			snap.Close()
+			if scanErr != nil {
+				return fmt.Errorf("failed to scan historical events from revision %d through %d: %w", pageFrom, safeRev, scanErr)
+			}
 
 			// Sort page events by revision, then by eventID for deterministic ordering.
 			sort.Slice(pageEvents, func(i, j int) bool {

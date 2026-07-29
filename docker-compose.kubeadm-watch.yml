@@ -1,0 +1,104 @@
+# gRPC connection-age reproduction: kubeadm control plane + 3 workers.
+#
+# Purpose
+#   Boot a REAL kubeadm cluster (control plane + joined worker kubelets) backed
+#   by Dovetail as external etcd, so we can observe whether nodes flap to
+#   NotReady when Dovetail's gRPC max-connection-age forces periodic connection
+#   rotation. This is a diagnostic harness for the "500 nodes go NotReady after
+#   ~1h" report; the age is shortened to minutes to reproduce quickly.
+#
+# Prereqs
+#   - Dovetail + PostgreSQL already running with the short-age overlay:
+#       docker-compose.dovetail.yml + docker-compose.dovetail-watch.yml
+#   - mTLS material generated under ./certs (see docker-compose.dovetail.yml).
+#
+# Usage: prefer `make e2e-kubeadm-watch-rotation`, which orchestrates and
+# monitors this stack. Manual:
+#   docker compose -f docker-compose.kubeadm-watch.yml up -d --build
+#   docker compose -f docker-compose.kubeadm-watch.yml down -v
+#
+# NOTE: requires a Linux host with privileged Docker (containerd + kubelet run
+# inside the node containers). Not portable to Docker Desktop VMs in all cases.
+
+x-node: &node-common
+  build:
+    context: .
+    dockerfile: packaging/kubeadm-watch/Dockerfile
+  image: dovetail-kubeadm-watch-node:latest
+  privileged: true
+  # kubelet + containerd need writable cgroups and their own /run.
+  tmpfs:
+    - /run
+    - /var/run
+  security_opt:
+    - seccomp:unconfined
+    - apparmor:unconfined
+  cap_add:
+    - ALL
+  restart: "no"
+
+services:
+  kube-cp:
+    <<: *node-common
+    container_name: dovetail-kube-cp
+    hostname: kube-cp
+    command: [ "/usr/local/bin/entrypoint-control-plane.sh" ]
+    environment:
+      - CP_ENDPOINT=kube-cp
+      - ETCD_ENDPOINT=https://dovetail-server:3379
+    ports:
+      - "6443:6443"
+    volumes:
+      - kubeadm-watch-shared:/shared
+      - ./certs:/etc/dovetail/certs:ro
+      - ./.kubeadm-watch-out:/out
+    networks:
+      - kubeadm-watch-net
+      - dovetail-net
+
+  kube-w1:
+    <<: *node-common
+    container_name: dovetail-kube-w1
+    hostname: kube-w1
+    command: [ "/usr/local/bin/entrypoint-worker.sh" ]
+    volumes:
+      - kubeadm-watch-shared:/shared
+    depends_on:
+      - kube-cp
+    networks:
+      - kubeadm-watch-net
+
+  kube-w2:
+    <<: *node-common
+    container_name: dovetail-kube-w2
+    hostname: kube-w2
+    command: [ "/usr/local/bin/entrypoint-worker.sh" ]
+    volumes:
+      - kubeadm-watch-shared:/shared
+    depends_on:
+      - kube-cp
+    networks:
+      - kubeadm-watch-net
+
+  kube-w3:
+    <<: *node-common
+    container_name: dovetail-kube-w3
+    hostname: kube-w3
+    command: [ "/usr/local/bin/entrypoint-worker.sh" ]
+    volumes:
+      - kubeadm-watch-shared:/shared
+    depends_on:
+      - kube-cp
+    networks:
+      - kubeadm-watch-net
+
+volumes:
+  kubeadm-watch-shared:
+    driver: local
+
+networks:
+  kubeadm-watch-net:
+    driver: bridge
+    name: dovetail-kubeadm-watch-network
+  dovetail-net:
+    external: true

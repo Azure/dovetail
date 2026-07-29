@@ -225,3 +225,39 @@ kubectl get nodes
 ```
 
 Tear down with `docker compose -f <file> down -v` (always pass `-v` to remove volumes) before switching flavors or re-running.
+
+## Diagnosing gRPC connection-age NotReady
+
+Dovetail gracefully retires each client gRPC connection after
+`--grpc-max-connection-age` (default `1h`, see
+[Configuration](/admin-guide/configuration)). When the `kube-apiserver` etcd
+client's connection is rotated, its watches are re-established. If that
+reconnection misbehaves at scale, nodes can drift to `NotReady`.
+
+To reproduce and investigate this locally, a **manual, opt-in** diagnostic boots
+a real kubeadm control plane plus three worker kubelets backed by Dovetail with a
+**shortened** connection age (minutes instead of an hour), then soaks the cluster
+across several rotation windows while monitoring node readiness and Dovetail's
+connection/watch metrics:
+
+```bash
+# Short-age reproduction (default: age=2m, grace=30s, ~12m soak)
+make e2e-kubeadm-watch-rotation
+
+# A/B: short-age run followed by a control run with rotation disabled
+MODE=both make e2e-kubeadm-watch-rotation
+```
+
+The harness (`scripts/test-kubeadm-watch-rotation.sh`) pins the Dovetail source
+revision (`HEAD`, expected to equal `origin/main`), requires a minimum number of
+observed connection rotations before drawing a conclusion, and reports
+`REPRODUCED`, `NOT_REPRODUCED`, or `INCONCLUSIVE`. A machine-readable summary and
+diagnostics (node descriptions, leases, events, Dovetail metrics, and per-node
+logs) are written under `./.kubeadm-watch-out/`.
+
+Tunable via environment variables — for example `AGE`, `GRACE`, `SOAK_DURATION`,
+`POLL_INTERVAL`, `SUSTAINED_NOTREADY`, and `MIN_ROTATIONS`. This test is heavy and
+privileged (containerd + kubelet run inside the node containers), requires a Linux
+host, and is **not** part of the standard e2e suite. It does not change Dovetail's
+shipped default connection age; the short value is applied only through the
+`docker-compose.dovetail-watch.yml` overlay.
