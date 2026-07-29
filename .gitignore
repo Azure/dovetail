@@ -28,6 +28,8 @@ bin
 dist
 /kubeconfig/
 /containerd-config.toml/
+# gRPC connection-age reproduction test output (kubeconfig, certs, diagnostics)
+/.kubeadm-watch-out/
 .idea
 
 # Deployment credentials

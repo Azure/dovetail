@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Azure/dovetail/backend"
-
+	"github.com/Azure/dovetail/pkg/etcderrors"
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
@@ -805,7 +805,7 @@ func TestDefaultBroadcaster_Cancel(t *testing.T) {
 	b.watchers.Store(int64(1), w1)
 	b.watchers.Store(int64(2), w2)
 
-	// Start a goroutine to receive on w1's CancelCh since it's unbuffered
+	// Receive the cancellation asynchronously to match the watch stream.
 	w1Received := make(chan error, 1)
 	go func() {
 		select {
@@ -866,11 +866,28 @@ func TestDefaultBroadcaster_Cancel_FullChannel(t *testing.T) {
 	// Register watcher
 	_ = b.RegisterWithFilter(5, []byte("key"), nil, false, false, nil)
 
-	// Fill up the cancel channel (it's unbuffered, so block it)
-	// The cancel channel only accepts one error, so this should not block
-	// Cancel should handle full channel gracefully
+	// Fill the one-element cancel channel. A second cancellation must not block
+	// or replace the first reason.
 	b.Cancel(10)
 	b.Cancel(10) // Second cancel should not block even if channel is full
+}
+
+func TestWatcherInfo_SignalCancelPreservesFirstReason(t *testing.T) {
+	t.Parallel()
+
+	w := NewWatcherInfo(1, 1, nil, nil, false, false, nil)
+	firstErr := errors.New("first cancellation")
+	secondErr := errors.New("second cancellation")
+
+	w.signalCancel(firstErr)
+	w.signalCancel(secondErr)
+
+	require.ErrorIs(t, <-w.CancelCh(), firstErr)
+	select {
+	case err := <-w.CancelCh():
+		t.Fatalf("unexpected second cancellation: %v", err)
+	default:
+	}
 }
 
 func TestDefaultBroadcaster_Close(t *testing.T) {
@@ -2828,6 +2845,63 @@ func TestSendHistoricalEvents_SnapshotError(t *testing.T) {
 	}
 }
 
+func TestSendHistoricalEvents_RevisionsFilteredErrorDoesNotAdvanceCursor(t *testing.T) {
+	t.Parallel()
+
+	scanErr := errors.New("historical scan failed")
+	var snapshotCloseCount atomic.Int32
+	var scanCount atomic.Int32
+
+	mockBackend := &mockBackendSnapshot{
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
+			scanCount.Add(1)
+			require.Equal(t, int64(5), minRev)
+			require.Equal(t, int64(100), maxRev)
+
+			// Simulate rows being returned before PostgreSQL reports a terminal
+			// iteration error. An incomplete page must not be delivered.
+			fn(&backend.Event{
+				EventID:        1,
+				Revision:       5,
+				Key:            []byte("key"),
+				Value:          []byte("value"),
+				EventType:      backend.EventTypePut,
+				CreateRevision: 5,
+				ModRevision:    5,
+				Version:        1,
+			})
+			return scanErr
+		},
+		closeFn: func() error {
+			snapshotCloseCount.Add(1)
+			return nil
+		},
+	}
+
+	store := &mockBroadcasterStorer{
+		revisionFn:     func() int64 { return 100 },
+		safeRevisionFn: func() int64 { return 100 },
+		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
+			return NewSnapshot(mockBackend), nil
+		},
+	}
+
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	watcher := NewWatcherInfo(1, 5, []byte("key"), nil, false, false, nil)
+
+	err := b.sendHistoricalEvents(context.Background(), watcher)
+
+	require.ErrorIs(t, err, scanErr)
+	assert.Equal(t, int64(4), watcher.LastDeliveredRevision())
+	assert.Equal(t, int32(1), scanCount.Load())
+	assert.Equal(t, int32(1), snapshotCloseCount.Load())
+	select {
+	case <-watcher.EventCh():
+		t.Fatal("incomplete historical page must not be delivered")
+	default:
+	}
+}
+
 func TestSendHistoricalEvents_DeleteEventPrevKv(t *testing.T) {
 	t.Parallel()
 
@@ -3204,14 +3278,20 @@ func TestPollEvents_WatcherContextCancelled(t *testing.T) {
 	// Watcher context is cancelled, events should not be delivered
 }
 
-func TestWatcherLoop_HistoricalEventsError(t *testing.T) {
+func TestReplayHistoricalEvents_ScanErrorCancelsWithoutLiveTransition(t *testing.T) {
 	t.Parallel()
 
+	scanErr := errors.New("historical scan error")
+	mockBackend := &mockBackendSnapshot{
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
+			return scanErr
+		},
+	}
 	store := &mockBroadcasterStorer{
 		revisionFn:     func() int64 { return 100 },
 		safeRevisionFn: func() int64 { return 100 },
 		snapshotFn: func(ctx context.Context) (*Snapshot, error) {
-			return nil, errors.New("snapshot error")
+			return NewSnapshot(mockBackend), nil
 		},
 	}
 
@@ -3226,13 +3306,25 @@ func TestWatcherLoop_HistoricalEventsError(t *testing.T) {
 	}
 	defer b.Close()
 
-	// Register watcher with startRev > 0 to trigger historical replay path
+	// Register watcher with startRev > 0 to trigger historical replay.
 	watchID := b.RegisterWithFilter(5, []byte("key"), nil, false, false, nil)
+	w := b.Get(watchID)
+	require.NotNil(t, w)
 
-	// Give watcher loop time to process (it will log warning for snapshot error)
-	time.Sleep(200 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		return !w.isReplaying()
+	}, time.Second, 10*time.Millisecond)
+	assert.Equal(t, int64(4), w.LastDeliveredRevision())
 
-	_ = watchID
+	select {
+	case cancelErr := <-w.CancelCh():
+		require.ErrorIs(t, cancelErr, etcderrors.ErrGRPCWatchCanceled)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for replay failure cancellation")
+	}
+
+	_, live := b.patternPollers.Get(w.patternKey)
+	assert.False(t, live, "failed replay must not transition to live polling")
 }
 
 func TestWatcherLoop_PollEventsError(t *testing.T) {

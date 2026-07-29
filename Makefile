@@ -25,7 +25,7 @@ export GOLANG_PROTOBUF_REGISTRATION_CONFLICT := warn
 # Platforms for cross-compilation
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-race test-int test-etcd test-multi test-js lint-js test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s e2e-kubeadm-yugabyte e2e-kubeadm-cockroach e2e-kubeadm-citus e2e-k3s-yugabyte e2e-k3s-cockroach e2e-k3s-citus docs-site proto
+.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-race test-int test-etcd test-multi test-js lint-js test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s e2e-kubeadm-yugabyte e2e-kubeadm-cockroach e2e-kubeadm-citus e2e-k3s-yugabyte e2e-k3s-cockroach e2e-k3s-citus e2e-kubeadm-watch-rotation docs-site proto
 
 # Default target
 all: build
@@ -385,6 +385,17 @@ e2e-k3s-cockroach:
 e2e-k3s-citus:
 	@$(MAKE) e2e-k3s DOVETAIL_COMPOSE=docker-compose.dovetail-citus.yml
 
+# Diagnostic: gRPC connection-age NotReady reproduction (manual / opt-in).
+# Boots a REAL kubeadm control plane + 3 worker kubelets backed by Dovetail with
+# a SHORTENED gRPC max-connection-age, then soaks the cluster across multiple
+# connection-rotation windows and reports REPRODUCED / NOT_REPRODUCED /
+# INCONCLUSIVE. This is heavy and privileged; it is NOT part of the normal e2e
+# suite. Tune via env vars (MODE, AGE, GRACE, SOAK_DURATION, etc.) — see
+# scripts/test-kubeadm-watch-rotation.sh. Use MODE=both for an A/B control run.
+e2e-kubeadm-watch-rotation: _e2e-certs
+	@echo "=== Diagnostic: kubeadm gRPC connection-age NotReady reproduction ==="
+	@MODE=$(or $(MODE),short) bash scripts/test-kubeadm-watch-rotation.sh
+
 # E2E: Snapshot migration from etcd to Dovetail
 # Boots k8s on real etcd, creates test resources, takes snapshot,
 # restores into Dovetail+PostgreSQL, reboots k8s on Dovetail,
@@ -577,6 +588,7 @@ help:
 	@echo "E2E:"
 	@echo "  e2e-kubeadm           Run K8s e2e test via kubeadm (docker-compose lifecycle)"
 	@echo "  e2e-k3s               Run K8s e2e test via k3s (docker-compose lifecycle)"
+	@echo "  e2e-kubeadm-watch-rotation  Reproduce gRPC connection-age NotReady (manual; MODE=short|control|both)"
 	@echo "  e2e-snapshot-migrate  Migrate K8s from etcd to Dovetail via snapshot"
 	@echo ""
 	@echo "Utility:"

@@ -1,0 +1,29 @@
+# Overlay for docker-compose.dovetail.yml that shortens Dovetail's gRPC
+# max-connection-age so client connections (notably the kube-apiserver etcd
+# client) are gracefully rotated every few minutes instead of every hour.
+#
+# This is a TEST-ONLY override to reproduce the "nodes go NotReady after ~1h"
+# report quickly. It does NOT change Dovetail's shipped default (1h / 5m grace).
+#
+# Usage (both files, dovetail base first):
+#   docker compose -f docker-compose.dovetail.yml -f docker-compose.dovetail-watch.yml up -d --build
+#   docker compose -f docker-compose.dovetail.yml -f docker-compose.dovetail-watch.yml down -v
+#
+# The values below can be overridden from the environment, e.g.:
+#   DOVETAIL_GRPC_MAX_CONNECTION_AGE=0 ...      # control run: rotation disabled
+#   DOVETAIL_GRPC_MAX_CONNECTION_AGE=2m DOVETAIL_GRPC_MAX_CONNECTION_AGE_GRACE=30s ...
+#
+# List-form `environment:` entries are merged with the base file, so these are
+# appended to (and, being later, take precedence over) the base service env.
+
+services:
+  postgres:
+    # The monitor reaches PostgreSQL only through Dovetail over the compose
+    # network, so we do not publish 5432 to the host. Dropping it keeps this
+    # heavy diagnostic from colliding with other stacks that already bind 5432.
+    ports: !reset []
+
+  dovetail:
+    environment:
+      - DOVETAIL_GRPC_MAX_CONNECTION_AGE=${DOVETAIL_GRPC_MAX_CONNECTION_AGE:-2m}
+      - DOVETAIL_GRPC_MAX_CONNECTION_AGE_GRACE=${DOVETAIL_GRPC_MAX_CONNECTION_AGE_GRACE:-30s}
