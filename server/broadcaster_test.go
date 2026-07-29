@@ -950,9 +950,9 @@ func TestDefaultBroadcaster_Notify(t *testing.T) {
 
 	// Manually create a watcher with a patternPoller (without spawning pollLoop)
 	// so we can observe the notification on the poller's notifyCh.
-	w_id := b.watchID.Add(1)
-	w := NewWatcherInfo(w_id, 0, []byte("key"), nil, false, false, nil)
-	b.watchers.Store(w_id, w)
+	wID := b.watchID.Add(1)
+	w := NewWatcherInfo(wID, 0, []byte("key"), nil, false, false, nil)
+	b.watchers.Store(wID, w)
 	p := &patternPoller{
 		patternKey: w.patternKey,
 		notifyCh:   make(chan struct{}, 1),
@@ -4614,9 +4614,9 @@ func TestDefaultBroadcaster_NotifyKeys_TargetedWake(t *testing.T) {
 	// so we can observe notification on the poller's notifyCh.
 
 	// Watcher 1: exact key /registry/pods/foo
-	w1_id := b.watchID.Add(1)
-	w1 := NewWatcherInfo(w1_id, 0, []byte("/registry/pods/foo"), nil, false, false, nil)
-	b.watchers.Store(w1_id, w1)
+	w1ID := b.watchID.Add(1)
+	w1 := NewWatcherInfo(w1ID, 0, []byte("/registry/pods/foo"), nil, false, false, nil)
+	b.watchers.Store(w1ID, w1)
 	p1 := &patternPoller{
 		patternKey: w1.patternKey,
 		notifyCh:   make(chan struct{}, 1),
@@ -4625,9 +4625,9 @@ func TestDefaultBroadcaster_NotifyKeys_TargetedWake(t *testing.T) {
 	b.patternPollers.Set(w1.patternKey, p1)
 
 	// Watcher 2: prefix /registry/pods/
-	w2_id := b.watchID.Add(1)
-	w2 := NewWatcherInfo(w2_id, 0, []byte("/registry/pods/"), []byte("/registry/pods0"), false, false, nil)
-	b.watchers.Store(w2_id, w2)
+	w2ID := b.watchID.Add(1)
+	w2 := NewWatcherInfo(w2ID, 0, []byte("/registry/pods/"), []byte("/registry/pods0"), false, false, nil)
+	b.watchers.Store(w2ID, w2)
 	p2 := &patternPoller{
 		patternKey: w2.patternKey,
 		notifyCh:   make(chan struct{}, 1),
@@ -4636,9 +4636,9 @@ func TestDefaultBroadcaster_NotifyKeys_TargetedWake(t *testing.T) {
 	b.patternPollers.Set(w2.patternKey, p2)
 
 	// Watcher 3: exact key /registry/leases/foo (should NOT be notified)
-	w3_id := b.watchID.Add(1)
-	w3 := NewWatcherInfo(w3_id, 0, []byte("/registry/leases/foo"), nil, false, false, nil)
-	b.watchers.Store(w3_id, w3)
+	w3ID := b.watchID.Add(1)
+	w3 := NewWatcherInfo(w3ID, 0, []byte("/registry/leases/foo"), nil, false, false, nil)
+	b.watchers.Store(w3ID, w3)
 	p3 := &patternPoller{
 		patternKey: w3.patternKey,
 		notifyCh:   make(chan struct{}, 1),
@@ -4697,9 +4697,9 @@ func TestDefaultBroadcaster_NotifyKeys_PrefixMatch(t *testing.T) {
 	defer b.Close()
 
 	// Watcher 1: prefix /registry/pods/
-	w1_id := b.watchID.Add(1)
-	w1 := NewWatcherInfo(w1_id, 0, []byte("/registry/pods/"), []byte("/registry/pods0"), false, false, nil)
-	b.watchers.Store(w1_id, w1)
+	w1ID := b.watchID.Add(1)
+	w1 := NewWatcherInfo(w1ID, 0, []byte("/registry/pods/"), []byte("/registry/pods0"), false, false, nil)
+	b.watchers.Store(w1ID, w1)
 	p1 := &patternPoller{
 		patternKey: w1.patternKey,
 		notifyCh:   make(chan struct{}, 1),
@@ -4708,9 +4708,9 @@ func TestDefaultBroadcaster_NotifyKeys_PrefixMatch(t *testing.T) {
 	b.patternPollers.Set(w1.patternKey, p1)
 
 	// Watcher 2: prefix /registry/leases/ (should NOT be notified)
-	w2_id := b.watchID.Add(1)
-	w2 := NewWatcherInfo(w2_id, 0, []byte("/registry/leases/"), []byte("/registry/leases0"), false, false, nil)
-	b.watchers.Store(w2_id, w2)
+	w2ID := b.watchID.Add(1)
+	w2 := NewWatcherInfo(w2ID, 0, []byte("/registry/leases/"), []byte("/registry/leases0"), false, false, nil)
+	b.watchers.Store(w2ID, w2)
 	p2 := &patternPoller{
 		patternKey: w2.patternKey,
 		notifyCh:   make(chan struct{}, 1),
@@ -4756,9 +4756,9 @@ func TestDefaultBroadcaster_NotifyKeys_EmptySet(t *testing.T) {
 	require.NoError(t, b.Open(ctx))
 	defer b.Close()
 
-	w_id := b.watchID.Add(1)
-	w := NewWatcherInfo(w_id, 0, []byte("key"), nil, false, false, nil)
-	b.watchers.Store(w_id, w)
+	wID := b.watchID.Add(1)
+	w := NewWatcherInfo(wID, 0, []byte("key"), nil, false, false, nil)
+	b.watchers.Store(wID, w)
 
 	// Empty pattern set should not notify anyone
 	b.NotifyKeys(map[string]struct{}{})
@@ -4835,9 +4835,9 @@ func TestWatermarkSubscriber_SuppressesRedundantNotify(t *testing.T) {
 	defer b.Close()
 
 	// Manually create a watcher with patternPoller without spawning pollLoop
-	w_id := b.watchID.Add(1)
-	w := NewWatcherInfo(w_id, 0, []byte("key"), nil, false, false, nil)
-	b.watchers.Store(w_id, w)
+	wID := b.watchID.Add(1)
+	w := NewWatcherInfo(wID, 0, []byte("key"), nil, false, false, nil)
+	b.watchers.Store(wID, w)
 	p := &patternPoller{
 		patternKey: w.patternKey,
 		notifyCh:   make(chan struct{}, 1),
