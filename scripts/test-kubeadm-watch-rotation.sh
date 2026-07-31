@@ -28,6 +28,7 @@ set -uo pipefail
 # Configuration (override via environment)
 # --------------------------------------------------------------------------- #
 MODE="${MODE:-short}"                       # short | control | both
+STRICT="${STRICT:-0}"                       # 1 = require passing short + control runs
 AGE="${AGE:-2m}"                            # short-scenario max-connection-age
 GRACE="${GRACE:-30s}"                       # short-scenario grace period
 CONTROL_AGE="${CONTROL_AGE:-0}"             # control scenario (0 = disabled)
@@ -144,7 +145,10 @@ metric() {
 # --------------------------------------------------------------------------- #
 start_kube() {
     info "Building + starting kubeadm cluster (control plane + 3 workers)"
-    rm -rf "$OUT_DIR"; mkdir -p "$OUT_DIR" "$DIAG_DIR"
+    # Preserve prior scenario summaries/diagnostics during MODE=both. Only the
+    # runtime kubeconfig material is scenario-local and must be refreshed.
+    rm -f "$OUT_DIR/config" "$OUT_DIR/ca.pem" "$OUT_DIR/client.pem" "$OUT_DIR/client-key.pem"
+    mkdir -p "$OUT_DIR" "$DIAG_DIR"
     docker compose -f "$KUBE_COMPOSE" up -d --build \
         || { err "failed to start kubeadm stack"; return 1; }
 
@@ -217,14 +221,21 @@ wait_all_ready() {
 # Soak monitor
 # --------------------------------------------------------------------------- #
 # Sets globals: RESULT, ROTATIONS, MAX_NOTREADY_STREAK, SUSTAINED_HITS,
-# API_FAILS_MAX_STREAK, WATCH_MIN, WATCH_BASE, TRANSIENT_FLAPS, VERDICT_REASON
+# API_FAILS_MAX_STREAK, WATCH_MIN, WATCH_BASE, WATCH_FINAL,
+# WATCH_RECOVERY_SECONDS, TRANSIENT_FLAPS, VERDICT_REASON
 soak_monitor() {
+    local scenario="$1"
     info "Soaking for ${SOAK_DURATION}s (poll ${POLL_INTERVAL}s, sustained-threshold ${SUSTAINED_NOTREADY}s)"
 
     local closes_base accepts_base watchers_base streams_base
+    WATCH_METRIC_FAILURES=0
     closes_base="$(metric '.grpcconn.total_closes' || echo 0)"; closes_base="${closes_base:-0}"
     accepts_base="$(metric '.grpcconn.total_accepts' || echo 0)"; accepts_base="${accepts_base:-0}"
-    watchers_base="$(metric '.watch.active_watchers' || echo 0)"; watchers_base="${watchers_base:-0}"
+    if ! watchers_base="$(metric '.watch.active_watchers')"; then
+        watchers_base=0
+        WATCH_METRIC_FAILURES=$((WATCH_METRIC_FAILURES + 1))
+    fi
+    watchers_base="${watchers_base:-0}"
     streams_base="$(metric '.grpcconn.watch_streams' || echo 0)"; streams_base="${streams_base:-0}"
     WATCH_BASE="$watchers_base"
     info "Baseline metrics: closes=$closes_base accepts=$accepts_base active_watchers=$watchers_base watch_streams=$streams_base"
@@ -234,27 +245,73 @@ soak_monitor() {
     SUSTAINED_HITS=0
     API_FAILS_MAX_STREAK=0
     WATCH_MIN="$watchers_base"
+    WATCH_FINAL="$watchers_base"
+    WATCH_ZERO_HITS=0
+    WATCH_RECOVERY_SECONDS="null"
+    UNEXPECTED_CONTAINER_EXIT=0
+    if [ "$STRICT" = "1" ] && [ "$watchers_base" -le 0 ] 2>/dev/null; then
+        WATCH_ZERO_HITS=$((WATCH_ZERO_HITS + 1))
+    fi
     TRANSIENT_FLAPS=0
 
     local prev_closes="$closes_base"
     local -A notready_since=()      # node -> epoch when it first went NotReady
     local api_fail_streak=0
     local deadline=$(( $(date +%s) + SOAK_DURATION ))
-    local now closes accepts watchers states st node status
+    local last_rotation_at=0 recovery_consecutive=0
+    local now closes accepts watchers watchers_valid states st node status
 
-    while [ "$(date +%s)" -lt "$deadline" ]; do
+    while true; do
         now="$(date +%s)"
+        if [ "$now" -ge "$deadline" ]; then
+            if [ "$STRICT" != "1" ] || [ "$scenario" = "control" ] || [ "$ROTATIONS" -eq 0 ] \
+                || [ "$WATCH_RECOVERY_SECONDS" != "null" ] \
+                || [ $((now - last_rotation_at)) -ge 30 ]; then
+                break
+            fi
+        fi
 
         # ---- connection rotation / watch metrics ----
         closes="$(metric '.grpcconn.total_closes' || echo "$prev_closes")"; closes="${closes:-$prev_closes}"
         accepts="$(metric '.grpcconn.total_accepts' || echo "$accepts_base")"; accepts="${accepts:-$accepts_base}"
-        watchers="$(metric '.watch.active_watchers' || echo "$WATCH_MIN")"; watchers="${watchers:-$WATCH_MIN}"
+        watchers_valid=1
+        if ! watchers="$(metric '.watch.active_watchers')"; then
+            watchers="$WATCH_MIN"
+            watchers_valid=0
+            WATCH_METRIC_FAILURES=$((WATCH_METRIC_FAILURES + 1))
+        fi
+        watchers="${watchers:-$WATCH_MIN}"
+        WATCH_FINAL="$watchers"
         if [ "$closes" -gt "$prev_closes" ] 2>/dev/null; then
             ROTATIONS=$((ROTATIONS + 1))
             info "  rotation observed: total_closes $prev_closes -> $closes (accepts=$accepts, active_watchers=$watchers)"
             prev_closes="$closes"
+            if [ "$scenario" != "control" ]; then
+                last_rotation_at="$now"
+                recovery_consecutive=0
+                WATCH_RECOVERY_SECONDS="null"
+            fi
         fi
-        if [ "$watchers" -lt "$WATCH_MIN" ] 2>/dev/null; then WATCH_MIN="$watchers"; fi
+        if [ "$watchers_valid" -eq 1 ]; then
+            if [ "$watchers" -lt "$WATCH_MIN" ] 2>/dev/null; then WATCH_MIN="$watchers"; fi
+            if [ "$STRICT" = "1" ] && [ "$watchers" -le 0 ] 2>/dev/null; then
+                WATCH_ZERO_HITS=$((WATCH_ZERO_HITS + 1))
+            fi
+            if [ "$last_rotation_at" -gt 0 ] && [ "$WATCH_BASE" -gt 0 ] \
+                && [ "$watchers" -ge "$WATCH_BASE" ] 2>/dev/null; then
+                recovery_consecutive=$((recovery_consecutive + 1))
+                if [ "$recovery_consecutive" -ge 3 ] && [ "$WATCH_RECOVERY_SECONDS" = "null" ]; then
+                    WATCH_RECOVERY_SECONDS=$((now - last_rotation_at))
+                    info "  active watchers recovered to baseline for 3 consecutive polls in ${WATCH_RECOVERY_SECONDS}s"
+                fi
+            elif [ "$last_rotation_at" -gt 0 ]; then
+                recovery_consecutive=0
+                WATCH_RECOVERY_SECONDS="null"
+            fi
+        elif [ "$last_rotation_at" -gt 0 ]; then
+            recovery_consecutive=0
+            WATCH_RECOVERY_SECONDS="null"
+        fi
 
         # ---- node readiness ----
         if states="$(node_states)"; then
@@ -289,22 +346,35 @@ soak_monitor() {
         # ---- fail-fast on container exit ----
         if docker compose -f "$KUBE_COMPOSE" ps --status exited --quiet 2>/dev/null | grep -q .; then
             warn "  a kube node container exited unexpectedly"
+            UNEXPECTED_CONTAINER_EXIT=1
+        fi
+        if docker compose -f "$DOVETAIL_BASE" -f "$DOVETAIL_OVERLAY" ps --status exited --quiet 2>/dev/null | grep -q .; then
+            warn "  a Dovetail stack container exited unexpectedly"
+            UNEXPECTED_CONTAINER_EXIT=1
         fi
 
         sleep "$POLL_INTERVAL"
     done
 
-    local final_watchers final_closes
-    final_watchers="$(metric '.watch.active_watchers' || echo "$WATCH_MIN")"; final_watchers="${final_watchers:-$WATCH_MIN}"
+    local final_closes
+    if ! WATCH_FINAL="$(metric '.watch.active_watchers')"; then
+        WATCH_FINAL="$WATCH_MIN"
+        WATCH_METRIC_FAILURES=$((WATCH_METRIC_FAILURES + 1))
+    fi
+    WATCH_FINAL="${WATCH_FINAL:-$WATCH_MIN}"
+    if [ "$WATCH_FINAL" -lt "$WATCH_MIN" ] 2>/dev/null; then WATCH_MIN="$WATCH_FINAL"; fi
+    if [ "$STRICT" = "1" ] && [ "$WATCH_FINAL" -le 0 ] 2>/dev/null; then
+        WATCH_ZERO_HITS=$((WATCH_ZERO_HITS + 1))
+    fi
     final_closes="$(metric '.grpcconn.total_closes' || echo "$prev_closes")"; final_closes="${final_closes:-$prev_closes}"
-    info "Soak complete: rotations=$ROTATIONS max_notready_streak=${MAX_NOTREADY_STREAK}s sustained_hits=$SUSTAINED_HITS transient_flaps=$TRANSIENT_FLAPS api_fail_streak_max=$API_FAILS_MAX_STREAK watch_min=$WATCH_MIN final_watchers=$final_watchers final_closes=$final_closes"
+    info "Soak complete: rotations=$ROTATIONS max_notready_streak=${MAX_NOTREADY_STREAK}s sustained_hits=$SUSTAINED_HITS transient_flaps=$TRANSIENT_FLAPS api_fail_streak_max=$API_FAILS_MAX_STREAK watch_min=$WATCH_MIN final_watchers=$WATCH_FINAL watcher_recovery_seconds=$WATCH_RECOVERY_SECONDS final_closes=$final_closes"
 
     # ---- verdict ----
-    determine_verdict "$final_watchers"
+    determine_verdict "$WATCH_FINAL" "$scenario"
 }
 
 determine_verdict() {
-    local final_watchers="$1"
+    local final_watchers="$1" scenario="$2"
     VERDICT_REASON=""
 
     if [ "$API_FAILS_MAX_STREAK" -ge "$API_FAIL_THRESHOLD" ]; then
@@ -317,9 +387,31 @@ determine_verdict() {
         VERDICT_REASON="node(s) held NotReady for >= ${SUSTAINED_NOTREADY}s (max streak ${MAX_NOTREADY_STREAK}s)"
         return
     fi
-    if [ "$ROTATIONS" -lt "$MIN_ROTATIONS" ]; then
+    if [ "$STRICT" = "1" ] && [ "$UNEXPECTED_CONTAINER_EXIT" -gt 0 ]; then
+        RESULT="REPRODUCED"
+        VERDICT_REASON="a monitored container exited unexpectedly"
+        return
+    fi
+    if [ "$STRICT" = "1" ] && [ "$WATCH_METRIC_FAILURES" -gt 0 ]; then
+        RESULT="INCONCLUSIVE"
+        VERDICT_REASON="active watcher metrics failed $WATCH_METRIC_FAILURES time(s); strict watcher assertions could not be verified"
+        return
+    fi
+    if [ "$STRICT" = "1" ] && [ "$WATCH_ZERO_HITS" -gt 0 ]; then
+        RESULT="REPRODUCED"
+        VERDICT_REASON="active watchers reached zero after initial cluster readiness"
+        return
+    fi
+    if [ "$ROTATIONS" -lt "$MIN_ROTATIONS" ] \
+        && { [ "$STRICT" != "1" ] || [ "$scenario" != "control" ]; }; then
         RESULT="INCONCLUSIVE"
         VERDICT_REASON="only $ROTATIONS connection rotations observed (< MIN_ROTATIONS=$MIN_ROTATIONS); increase SOAK_DURATION or lower AGE"
+        return
+    fi
+    if [ "$STRICT" = "1" ] && [ "$scenario" != "control" ] && [ "$ROTATIONS" -gt 0 ] \
+        && { [ "$WATCH_RECOVERY_SECONDS" = "null" ] || [ "$WATCH_RECOVERY_SECONDS" -gt 30 ]; }; then
+        RESULT="REPRODUCED"
+        VERDICT_REASON="active watchers did not recover to baseline for 3 consecutive polls within 30s after the final rotation"
         return
     fi
     if [ "${WATCH_BASE:-0}" -gt 0 ] && [ "$final_watchers" -le 0 ] 2>/dev/null; then
@@ -370,6 +462,8 @@ write_summary() {
         --argjson api_fail_streak_max "${API_FAILS_MAX_STREAK:-0}" \
         --argjson watch_base "${WATCH_BASE:-0}" \
         --argjson watch_min "${WATCH_MIN:-0}" \
+        --argjson watch_final "${WATCH_FINAL:-0}" \
+        --argjson watch_recovery_seconds "${WATCH_RECOVERY_SECONDS:-null}" \
         '{scenario:$scenario, dovetail_sha:$sha,
           grpc_max_connection_age:$age, grpc_max_connection_age_grace:$grace,
           expected_nodes:$expected_nodes, soak_seconds:$soak,
@@ -380,6 +474,8 @@ write_summary() {
           transient_flaps:$transient_flaps,
           api_fail_max_consecutive:$api_fail_streak_max,
           watch_active_baseline:$watch_base, watch_active_min:$watch_min,
+          watch_active_final:$watch_final,
+          watch_recovery_seconds:$watch_recovery_seconds,
           result:$result, reason:$reason}' > "$file"
     info "Summary written: $file"
     cat "$file"
@@ -394,7 +490,9 @@ run_scenario() {
     local name="$1" age="$2" grace="$3"
     RESULT="INCONCLUSIVE"; VERDICT_REASON="setup did not complete"
     ROTATIONS=0; SUSTAINED_HITS=0; MAX_NOTREADY_STREAK=0; TRANSIENT_FLAPS=0
-    API_FAILS_MAX_STREAK=0; WATCH_MIN=0; WATCH_BASE=0
+    API_FAILS_MAX_STREAK=0; WATCH_MIN=0; WATCH_BASE=0; WATCH_FINAL=0
+    WATCH_RECOVERY_SECONDS="null"; WATCH_ZERO_HITS=0; WATCH_METRIC_FAILURES=0
+    UNEXPECTED_CONTAINER_EXIT=0
 
     echo ""
     info "======================================================================"
@@ -412,12 +510,16 @@ run_scenario() {
         collect_diagnostics "$name"; write_summary "$name" "$age" "$grace"; teardown; return 1
     fi
 
-    soak_monitor
+    soak_monitor "$name"
     collect_diagnostics "$name"
     write_summary "$name" "$age" "$grace"
     teardown
 
     info "SCENARIO $name RESULT: $RESULT — $VERDICT_REASON"
+    if [ "$STRICT" = "1" ]; then
+        [ "$RESULT" = "NOT_REPRODUCED" ]
+        return
+    fi
     case "$RESULT" in
         REPRODUCED|NOT_REPRODUCED) return 0 ;;
         *) return 1 ;;
@@ -428,8 +530,19 @@ run_scenario() {
 # Main
 # --------------------------------------------------------------------------- #
 main() {
+    case "$STRICT" in
+        0|1) ;;
+        *) err "invalid STRICT '$STRICT' (want: 0 | 1)"; exit 2 ;;
+    esac
+    if [ "$STRICT" = "1" ] && [ "$MODE" != "both" ]; then
+        err "STRICT=1 requires MODE=both so short and control scenarios are verified"
+        exit 2
+    fi
     check_prereqs || exit 1
     record_revision
+    # Start each invocation with a clean result set while allowing the short
+    # scenario's artifacts to survive until the control scenario completes.
+    rm -rf "$OUT_DIR"
     mkdir -p "$OUT_DIR"
 
     # Always leave the environment clean, even on Ctrl-C / failure.
@@ -458,6 +571,13 @@ main() {
         [ -f "$f" ] || continue
         jq -r '"  \(.scenario): \(.result) — \(.reason)"' "$f" 2>/dev/null || cat "$f"
     done
+    if [ "$STRICT" = "1" ]; then
+        for scenario in short control; do
+            if [ "$(jq -r '.result // empty' "$OUT_DIR/summary-$scenario.json" 2>/dev/null)" != "NOT_REPRODUCED" ]; then
+                overall=1
+            fi
+        done
+    fi
     info "==============================================================="
     exit "$overall"
 }

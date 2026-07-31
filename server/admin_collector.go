@@ -299,8 +299,10 @@ type WatchSnapshot struct {
 	EventsDelivered int64 `json:"events_delivered"`
 	// DeliveryErrors is the cumulative count of w.Send() failures.
 	DeliveryErrors int64 `json:"delivery_errors"`
-	// ReplayErrors is reserved for future use; always 0 in this version.
+	// ReplayErrors is the cumulative count of non-timeout historical replay failures.
 	ReplayErrors int64 `json:"replay_errors"`
+	// ReplayDeliveryTimeouts is the cumulative count of stalled replay deliveries.
+	ReplayDeliveryTimeouts int64 `json:"replay_delivery_timeouts"`
 	// EventsDropped is the cumulative count of events filtered by stream().
 	EventsDropped int64              `json:"events_dropped"`
 	Patterns      []WatchPatternSnap `json:"patterns,omitempty"`
@@ -355,6 +357,11 @@ func (c *AdminCollector) collectWatchStats() {
 		}
 		if len(all) > 0 {
 			snap.Watchers = all
+		}
+		if provider, ok := c.server.broadcaster.(ReplayStatsProvider); ok {
+			replayStats := provider.ReplayStats()
+			snap.ReplayErrors = replayStats.ReplayErrors
+			snap.ReplayDeliveryTimeouts = replayStats.ReplayDeliveryTimeouts
 		}
 	}
 

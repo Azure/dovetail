@@ -3325,6 +3325,7 @@ func TestReplayHistoricalEvents_ScanErrorCancelsWithoutLiveTransition(t *testing
 
 	_, live := b.patternPollers.Get(w.patternKey)
 	assert.False(t, live, "failed replay must not transition to live polling")
+	assert.Equal(t, ReplayStats{ReplayErrors: 1}, b.ReplayStats())
 }
 
 func TestWatcherLoop_PollEventsError(t *testing.T) {
@@ -3855,8 +3856,8 @@ func TestSendHistoricalEvents_FastPathClampsToStartRevMinus1(t *testing.T) {
 func TestSendHistoricalEvents_ReplayDeliveryTimeout(t *testing.T) {
 	t.Parallel()
 
-	// Verify that a watcher whose consumer is completely stalled is
-	// eventually unregistered after the replay delivery timeout expires.
+	// Verify that a stalled replay returns a classified, contextual error and
+	// leaves cancellation and watcher lifecycle policy to the coordinator.
 	mockBackend := &mockBackendSnapshot{
 		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			// Return enough events to overflow a tiny buffer.
@@ -3911,30 +3912,121 @@ func TestSendHistoricalEvents_ReplayDeliveryTimeout(t *testing.T) {
 		watcher.EventCh() <- watchEvent{}
 	}
 
-	// Register the watcher directly in the broadcaster's map so that the
-	// Unregister call inside sendHistoricalEvents can find and cancel it.
+	// Register the watcher directly to prove this lower-level method does not
+	// unregister it or cancel its context.
 	b.watchers.Store(watcher.WatchID(), watcher)
 
 	start := time.Now()
 	err = b.sendHistoricalEvents(ctx, watcher)
 	elapsed := time.Since(start)
 
-	// Should return nil (timeout triggers Unregister, not an error return).
-	if err != nil {
-		t.Fatalf("sendHistoricalEvents() error = %v, want nil", err)
-	}
+	require.ErrorIs(t, err, errReplayDeliveryTimeout)
+	assert.ErrorContains(t, err, "revision 1")
+	assert.ErrorContains(t, err, "100ms")
 
 	// Should have taken at least the timeout duration.
 	if elapsed < 80*time.Millisecond {
 		t.Errorf("sendHistoricalEvents() returned in %v, expected >= 80ms (timeout path)", elapsed)
 	}
 
-	// Give time for async Unregister to complete.
-	time.Sleep(50 * time.Millisecond)
+	assert.Same(t, watcher, b.Get(watcher.WatchID()))
+	assert.NoError(t, watcher.Context().Err())
+	select {
+	case cancelErr := <-watcher.CancelCh():
+		t.Fatalf("sendHistoricalEvents unexpectedly signaled cancellation: %v", cancelErr)
+	default:
+	}
+}
 
-	// Watcher should have been unregistered.
-	if w := b.Get(watcher.WatchID()); w != nil {
-		t.Error("watcher should have been unregistered after replay delivery timeout")
+func TestReplayHistoricalEvents_DeliveryTimeoutCancelsWithoutLiveTransition(t *testing.T) {
+	t.Parallel()
+
+	mockBackend := &mockBackendSnapshot{
+		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
+			fn(&backend.Event{
+				EventID: 1, Revision: 1, Key: []byte("key"), Value: []byte("value"),
+				EventType: backend.EventTypePut, CreateRevision: 1, ModRevision: 1, Version: 1,
+			})
+			return nil
+		},
+	}
+	store := &mockBroadcasterStorer{
+		revisionFn:     func() int64 { return 1 },
+		safeRevisionFn: func() int64 { return 1 },
+		snapshotFn: func(context.Context) (*Snapshot, error) {
+			return NewSnapshot(mockBackend), nil
+		},
+	}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.replayDeliveryTimeoutDuration = 20 * time.Millisecond
+	b.replaySem = make(chan struct{}, 1)
+	b.ctx = context.Background()
+
+	w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+	w.ch = make(chan watchEvent, 1)
+	w.ch <- watchEvent{}
+	w.setReplaying(true)
+	b.watchers.Store(w.WatchID(), w)
+	b.wg.Add(1)
+	b.replayHistoricalEvents(b.ctx, w)
+
+	require.False(t, w.isReplaying())
+	select {
+	case cancelErr := <-w.CancelCh():
+		require.ErrorIs(t, cancelErr, etcderrors.ErrGRPCWatchCanceled)
+	default:
+		t.Fatal("replay timeout did not signal watcher cancellation")
+	}
+	_, live := b.patternPollers.Get(w.patternKey)
+	assert.False(t, live, "timed-out replay must not transition to live polling")
+	assert.Equal(t, ReplayStats{ReplayDeliveryTimeouts: 1}, b.ReplayStats())
+}
+
+func TestReplayHistoricalEvents_ContextCancellationDoesNotIncrementMetrics(t *testing.T) {
+	t.Parallel()
+
+	b := NewBroadcaster(&mockBroadcasterStorer{}).(*DefaultBroadcaster)
+	b.replaySem = make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+	w.setReplaying(true)
+	b.wg.Add(1)
+
+	b.replayHistoricalEvents(ctx, w)
+
+	assert.Equal(t, ReplayStats{}, b.ReplayStats())
+	select {
+	case cancelErr := <-w.CancelCh():
+		t.Fatalf("shutdown unexpectedly signaled watcher cancellation: %v", cancelErr)
+	default:
+	}
+}
+
+func TestReplayHistoricalEvents_StandaloneDeadlineIsReplayError(t *testing.T) {
+	t.Parallel()
+
+	store := &mockBroadcasterStorer{
+		revisionFn:     func() int64 { return 1 },
+		safeRevisionFn: func() int64 { return 1 },
+		snapshotFn: func(context.Context) (*Snapshot, error) {
+			return nil, context.DeadlineExceeded
+		},
+	}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.replaySem = make(chan struct{}, 1)
+	w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+	w.setReplaying(true)
+	b.wg.Add(1)
+
+	b.replayHistoricalEvents(context.Background(), w)
+
+	assert.Equal(t, ReplayStats{ReplayErrors: 1}, b.ReplayStats())
+	select {
+	case cancelErr := <-w.CancelCh():
+		require.ErrorIs(t, cancelErr, etcderrors.ErrGRPCWatchCanceled)
+	default:
+		t.Fatal("standalone deadline error did not signal watcher cancellation")
 	}
 }
 

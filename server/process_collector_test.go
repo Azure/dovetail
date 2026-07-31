@@ -179,3 +179,30 @@ func TestCollectProcessStats_Idempotent(t *testing.T) {
 	// The stored snapshot should be recent (from the last call).
 	assert.WithinDuration(t, time.Now(), snap.Timestamp, 5*time.Second)
 }
+
+func TestCollectWatchStats_ReplayMetrics(t *testing.T) {
+	t.Parallel()
+
+	adminStore := openTestAdminStore(t)
+	storer := &mockBroadcasterStorer{}
+	broadcaster := NewBroadcaster(storer).(*DefaultBroadcaster)
+	broadcaster.replayErrors.Store(3)
+	broadcaster.replayDeliveryTimeouts.Store(5)
+	collector := &AdminCollector{
+		store: adminStore,
+		server: &Server{
+			store:       storer,
+			broadcaster: broadcaster,
+		},
+	}
+
+	collector.collectWatchStats()
+
+	raw, err := adminStore.ReadLatest(categoryWatch)
+	require.NoError(t, err)
+	require.NotNil(t, raw)
+	var snap WatchSnapshot
+	require.NoError(t, json.Unmarshal(raw, &snap))
+	assert.Equal(t, int64(3), snap.ReplayErrors)
+	assert.Equal(t, int64(5), snap.ReplayDeliveryTimeouts)
+}
