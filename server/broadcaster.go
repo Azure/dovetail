@@ -111,6 +111,8 @@ const (
 	stuckWatcherThreshold = 1 * time.Minute
 )
 
+var errReplayDeliveryTimeout = errors.New("replay delivery timeout")
+
 func init() {
 	NewBroadcasterFn = NewBroadcaster
 }
@@ -242,6 +244,19 @@ type Broadcaster interface {
 	// written keys are known; use Notify() for remote watermark advances
 	// where key information is unavailable.
 	NotifyKeys(matchedPatternKeys map[string]struct{})
+}
+
+// ReplayStats is a broadcaster-lifetime snapshot of historical replay failures.
+type ReplayStats struct {
+	ReplayErrors           int64
+	ReplayDeliveryTimeouts int64
+}
+
+// ReplayStatsProvider is implemented by broadcasters that expose replay metrics.
+// It remains separate from Broadcaster so alternate implementations are not
+// required to provide these optional diagnostics.
+type ReplayStatsProvider interface {
+	ReplayStats() ReplayStats
 }
 
 // WatcherHealthSnap is a point-in-time health snapshot for a single watcher.
@@ -1003,6 +1018,11 @@ type DefaultBroadcaster struct {
 	// count). Nil (default) keeps the legacy per-watch stream() delivery path,
 	// where each watcher's own goroutine drains its channel.
 	sendReadyHook func(*WatcherInfo)
+
+	// replayErrors and replayDeliveryTimeouts are disjoint broadcaster-lifetime
+	// counters. Context cancellation and shutdown do not increment either.
+	replayErrors           atomic.Int64
+	replayDeliveryTimeouts atomic.Int64
 }
 
 // NewBroadcaster creates a new DefaultBroadcaster instance for the given store.
@@ -1122,6 +1142,14 @@ func (b *DefaultBroadcaster) watcherCount() int {
 		return true
 	})
 	return n
+}
+
+// ReplayStats returns a point-in-time snapshot of broadcaster-lifetime replay metrics.
+func (b *DefaultBroadcaster) ReplayStats() ReplayStats {
+	return ReplayStats{
+		ReplayErrors:           b.replayErrors.Load(),
+		ReplayDeliveryTimeouts: b.replayDeliveryTimeouts.Load(),
+	}
 }
 
 // WatcherHealthStats returns a point-in-time health snapshot for all registered watchers.
@@ -1885,8 +1913,16 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 	}
 
 	if err := b.sendHistoricalEvents(ctx, w); err != nil {
+		// Only suppress shutdown caused by an owning context. Snapshot/page/scan
+		// APIs may return standalone context errors while both contexts are live;
+		// those are real replay failures and must cancel the watcher.
 		if ctx.Err() != nil || w.ctx.Err() != nil {
 			return
+		}
+		if errors.Is(err, errReplayDeliveryTimeout) {
+			b.replayDeliveryTimeouts.Add(1)
+		} else {
+			b.replayErrors.Add(1)
 		}
 		logger.Warn("Failed to send historical events",
 			"watchID", w.WatchID(),
@@ -2150,13 +2186,8 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 						b.sendReadyHook(w)
 					}
 				case <-deliveryTimer.C:
-					logger.Warn("Watcher replay delivery timeout, unregistering",
-						"watchID", w.WatchID(),
-						"timeout", b.replayDeliveryTimeoutDuration,
-						"revision", info.revision)
-					b.Unregister(w.WatchID())
-					deliveryTimer.Stop()
-					return nil
+					return fmt.Errorf("failed to deliver historical event at revision %d within %s: %w",
+						info.revision, b.replayDeliveryTimeoutDuration, errReplayDeliveryTimeout)
 				}
 			}
 

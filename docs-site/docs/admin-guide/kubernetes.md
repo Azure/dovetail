@@ -246,6 +246,9 @@ make e2e-kubeadm-watch-rotation
 
 # A/B: short-age run followed by a control run with rotation disabled
 MODE=both make e2e-kubeadm-watch-rotation
+
+# Strict A/B acceptance: both scenarios must pass all health assertions
+STRICT=1 MODE=both make e2e-kubeadm-watch-rotation
 ```
 
 The harness (`scripts/test-kubeadm-watch-rotation.sh`) pins the Dovetail source
@@ -254,6 +257,18 @@ observed connection rotations before drawing a conclusion, and reports
 `REPRODUCED`, `NOT_REPRODUCED`, or `INCONCLUSIVE`. A machine-readable summary and
 diagnostics (node descriptions, leases, events, Dovetail metrics, and per-node
 logs) are written under `./.kubeadm-watch-out/`.
+
+With `STRICT=1`, `MODE=both` is required and both the short-age and control
+scenarios must report `NOT_REPRODUCED`; `REPRODUCED` and `INCONCLUSIVE` both fail
+the command. The short-age run must observe at least `MIN_ROTATIONS` rotations
+(the rotation-disabled control is exempt), with no sustained `NotReady`, API
+failure threshold, unexpected monitored-container exit, or zero active-watcher
+sample.
+After the final observed rotation, active watchers must return to at least their
+post-readiness baseline for three consecutive polls within 30 seconds. Each JSON
+summary records the active-watcher baseline, minimum, final value, and recovery
+duration (`watch_recovery_seconds`, or `null` when no rotation occurred or
+recovery was not established).
 
 Tunable via environment variables — for example `AGE`, `GRACE`, `SOAK_DURATION`,
 `POLL_INTERVAL`, `SUSTAINED_NOTREADY`, and `MIN_ROTATIONS`. This test is heavy and

@@ -21,11 +21,14 @@ import (
 	"github.com/Azure/dovetail/pkg/etcderrors"
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // mockWatchStorer extends mockStorer with tracking for unregister calls.
 type mockWatchStorer struct {
+	mu                 sync.Mutex
 	exactUnregistered  []string
 	prefixUnregistered []string
 	rangeUnregistered  [][2]string
@@ -53,12 +56,18 @@ func (m *mockWatchStorer) RegisterExactWatch(_ []byte) int64              { retu
 func (m *mockWatchStorer) RegisterPrefixWatch(_ []byte) int64             { return 0 }
 func (m *mockWatchStorer) RegisterRangeWatch(_, _ []byte) int64           { return 0 }
 func (m *mockWatchStorer) UnregisterExactWatch(key []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.exactUnregistered = append(m.exactUnregistered, string(key))
 }
 func (m *mockWatchStorer) UnregisterPrefixWatch(prefix []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.prefixUnregistered = append(m.prefixUnregistered, string(prefix))
 }
 func (m *mockWatchStorer) UnregisterRangeWatch(start, end []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.rangeUnregistered = append(m.rangeUnregistered, [2]string{string(start), string(end)})
 }
 func (m *mockWatchStorer) WatchRegistryStats() WatchStats                { return WatchStats{} }
@@ -703,6 +712,12 @@ type mockWatchStream struct {
 	// exercise the send-worker pool's slow-client spillover. Left zero by default.
 	slowSends     atomic.Int64
 	slowSendDelay time.Duration
+	sendErr       error
+	recvCh        chan watchRecvResult
+	recvEntered   chan struct{}
+	recvOnce      sync.Once
+	inSend        atomic.Int64
+	maxInSend     atomic.Int64
 }
 
 func (m *mockWatchStream) Send(resp *etcdserverpb.WatchResponse) error {
@@ -711,11 +726,24 @@ func (m *mockWatchStream) Send(resp *etcdserverpb.WatchResponse) error {
 	return m.SendMsg(resp)
 }
 
-func (m *mockWatchStream) Recv() (*etcdserverpb.WatchRequest, error) { return nil, nil }
-func (m *mockWatchStream) SetHeader(metadata.MD) error               { return nil }
-func (m *mockWatchStream) SendHeader(metadata.MD) error              { return nil }
-func (m *mockWatchStream) SetTrailer(metadata.MD)                    {}
-func (m *mockWatchStream) Context() context.Context                  { return m.ctx }
+func (m *mockWatchStream) Recv() (*etcdserverpb.WatchRequest, error) {
+	if m.recvEntered != nil {
+		m.recvOnce.Do(func() { close(m.recvEntered) })
+	}
+	if m.recvCh == nil {
+		return nil, nil
+	}
+	select {
+	case result := <-m.recvCh:
+		return result.req, result.err
+	case <-m.ctx.Done():
+		return nil, m.ctx.Err()
+	}
+}
+func (m *mockWatchStream) SetHeader(metadata.MD) error  { return nil }
+func (m *mockWatchStream) SendHeader(metadata.MD) error { return nil }
+func (m *mockWatchStream) SetTrailer(metadata.MD)       {}
+func (m *mockWatchStream) Context() context.Context     { return m.ctx }
 
 // SendMsg records the message sent through sendLoop. Production sends either a
 // *etcdserverpb.WatchResponse (per-watcher fallback path) or a *preEncodedMessage
@@ -723,6 +751,10 @@ func (m *mockWatchStream) Context() context.Context                  { return m.
 // latter we unmarshal the bytes back into a WatchResponse so test assertions on
 // recorded responses remain valid regardless of which send path was taken.
 func (m *mockWatchStream) SendMsg(msg interface{}) error {
+	inSend := m.inSend.Add(1)
+	defer m.inSend.Add(-1)
+	for old := m.maxInSend.Load(); inSend > old && !m.maxInSend.CompareAndSwap(old, inSend); old = m.maxInSend.Load() {
+	}
 	// Signal, exactly once, that a send goroutine has entered SendMsg. Tests use
 	// this to deterministically observe that sendLoop spawned the per-send
 	// goroutine without polling the global goroutine count.
@@ -743,6 +775,9 @@ func (m *mockWatchStream) SendMsg(msg interface{}) error {
 	// to exercise the send-worker pool's spillover path.
 	if m.slowSendDelay > 0 && m.slowSends.Add(-1) >= 0 {
 		time.Sleep(m.slowSendDelay)
+	}
+	if m.sendErr != nil {
+		return m.sendErr
 	}
 	var resp *etcdserverpb.WatchResponse
 	switch v := msg.(type) {
@@ -776,6 +811,7 @@ func (m *mockWatchStream) SendMsg(msg interface{}) error {
 		Header:          resp.Header,
 		WatchId:         resp.WatchId,
 		Events:          make([]*mvccpb.Event, len(resp.Events)),
+		Created:         resp.Created,
 		Canceled:        resp.Canceled,
 		CancelReason:    resp.CancelReason,
 		CompactRevision: resp.CompactRevision,
@@ -790,23 +826,56 @@ func (m *mockWatchStream) RecvMsg(interface{}) error { return nil }
 // newTestStreamSender builds a streamSender for the mock stream WITHOUT
 // registering it with the global send watchdog (tests that need timeout
 // behavior drive it explicitly).
-func newTestStreamSender(w etcdserverpb.Watch_WatchServer, cancel context.CancelFunc) *streamSender {
-	return &streamSender{w: w, streamCancel: cancel}
+func newTestStreamSender(w etcdserverpb.Watch_WatchServer, _ context.CancelFunc) *streamSender {
+	ctx, pumpCancel := context.WithCancel(w.Context())
+	snd := &streamSender{
+		w: w, ctx: ctx, cancel: pumpCancel,
+		requests: make(chan watchSendRequest), fatal: make(chan error, 1), done: make(chan struct{}),
+	}
+	go snd.run()
+	return snd
+}
+
+func testActiveWatch(snd *streamSender, watchID int64, watcher *WatcherInfo) *activeWatch {
+	aw := &activeWatch{
+		id: watchID, watcher: watcher, session: &watchSession{closeWake: make(chan struct{}, 1)},
+		streamDone: make(chan struct{}), cancelDone: make(chan struct{}),
+	}
+	aw.created.Store(true)
+	aw.delivering.Store(true)
+	snd.watches.Store(watchID, aw)
+	return aw
 }
 
 // mockStreamBroadcaster implements Broadcaster for stream() unit tests.
 // It provides a simple Get/Unregister with pre-created WatcherInfo instances.
 type mockStreamBroadcaster struct {
-	mu       sync.RWMutex
-	watchers map[int64]*WatcherInfo
+	mu           sync.RWMutex
+	watchers     map[int64]*WatcherInfo
+	unregistered map[int64]int
 }
 
 func (b *mockStreamBroadcaster) Open(_ context.Context) error { return nil }
 func (b *mockStreamBroadcaster) Close()                       {}
 func (b *mockStreamBroadcaster) RegisterWithFilter(_ int64, _, _ []byte, _ bool, _ bool, _ []mvccpb.Event_EventType) int64 {
-	return 0
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	id := int64(len(b.watchers) + 1)
+	b.watchers[id] = NewWatcherInfo(id, 1, nil, nil, false, false, nil)
+	return id
 }
-func (b *mockStreamBroadcaster) Unregister(_ int64) {}
+func (b *mockStreamBroadcaster) Unregister(id int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.unregistered == nil {
+		b.unregistered = make(map[int64]int)
+	}
+	b.unregistered[id]++
+	if watcher := b.watchers[id]; watcher != nil {
+		watcher.Cancel()
+	}
+	delete(b.watchers, id)
+}
 func (b *mockStreamBroadcaster) Get(watchID int64) *WatcherInfo {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -872,20 +941,13 @@ func TestStreamBatchesPendingEvents(t *testing.T) {
 
 	// Direct-send sender (replaces the old sendCh+sendLoop)
 	snd := newTestStreamSender(mockStream, streamCancel)
-
-	// Create the watch request
-	req := &etcdserverpb.WatchRequest_CreateRequest{
-		CreateRequest: &etcdserverpb.WatchCreateRequest{
-			Key:      []byte("/test/"),
-			RangeEnd: []byte("/test0"),
-		},
-	}
+	aw := testActiveWatch(snd, watchID, watcherInfo)
 
 	// Run stream() in a goroutine — it will process all buffered events then block
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		srv.stream(streamCtx, streamCancel, watchID, snd, req, nil, nil, false)
+		srv.stream(streamCtx, aw, snd, false)
 	}()
 
 	// Give stream() time to process all buffered events.
@@ -964,6 +1026,7 @@ func TestWatchSendPoolDeliversInOrder(t *testing.T) {
 	defer streamCancel()
 	mockStream := &mockWatchStream{ctx: streamCtx}
 	snd := newTestStreamSender(mockStream, streamCancel)
+	testActiveWatch(snd, watchID, watcherInfo)
 	watcherInfo.snd.Store(snd)
 
 	// Start the pool and enqueue the watcher (as the fan-out hook would).
@@ -1026,6 +1089,7 @@ func TestWatchSendPoolSpilloverDelivers(t *testing.T) {
 	mockStream := &mockWatchStream{ctx: streamCtx, slowSendDelay: 2 * spilloverSendThreshold}
 	mockStream.slowSends.Store(1)
 	snd := newTestStreamSender(mockStream, streamCancel)
+	testActiveWatch(snd, watchID, watcherInfo)
 	watcherInfo.snd.Store(snd)
 
 	srv.startWatchSendPool(ctx, 4)
@@ -1120,18 +1184,12 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 
 	// Direct-send sender (replaces the old sendCh+sendLoop)
 	snd := newTestStreamSender(mockStream, streamCancel2)
-
-	req := &etcdserverpb.WatchRequest_CreateRequest{
-		CreateRequest: &etcdserverpb.WatchCreateRequest{
-			Key:      []byte("/test/"),
-			RangeEnd: []byte("/test0"),
-		},
-	}
+	aw := testActiveWatch(snd, watchID, watcherInfo)
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		srv.stream(streamCtx2, streamCancel2, watchID, snd, req, nil, nil, false)
+		srv.stream(streamCtx2, aw, snd, false)
 	}()
 
 	// Send events one at a time with delays to ensure no batching opportunity
@@ -1420,13 +1478,12 @@ func TestMinLastDeliveredRevision(t *testing.T) {
 				broadcaster: broadcaster,
 			}
 
-			activeWatches := make(map[int64]bool)
+			activeWatches := make(map[int64]*activeWatch)
 			for _, id := range tt.activeIDs {
-				activeWatches[id] = true
+				activeWatches[id] = &activeWatch{watcher: watcherMap[id]}
 			}
-			var mu sync.RWMutex
 
-			got := srv.minLastDeliveredRevision(activeWatches, &mu)
+			got := srv.minLastDeliveredRevision(activeWatches)
 			assert.Equal(t, tt.want, got)
 		})
 	}
@@ -1518,18 +1575,22 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 
 			// Direct-send sender (replaces the old sendCh+sendLoop)
 			snd := newTestStreamSender(mockStream, streamCancel)
-
-			req := &etcdserverpb.WatchRequest_CreateRequest{
-				CreateRequest: &etcdserverpb.WatchCreateRequest{
-					Key:      []byte("/test/"),
-					RangeEnd: []byte("/test0"),
-				},
-			}
+			aw := testActiveWatch(snd, watchID, watcherInfo)
+			aw.key = []byte("/test/")
+			aw.rangeEnd = []byte("/test0")
+			aw.session.server = srv
+			aw.session.sender = snd
+			aw.session.active = map[int64]*activeWatch{watchID: aw}
+			aw.session.ctx = streamCtx
+			aw.cancelReady = make(chan struct{})
+			aw.cancelBarrier = make(chan chan struct{})
+			go aw.session.watchCancelPump(aw)
+			<-aw.cancelReady
 
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				srv.stream(streamCtx, streamCancel, watchID, snd, req, nil, nil, false)
+				srv.stream(streamCtx, aw, snd, false)
 			}()
 
 			// Give stream() time to enter the select loop
@@ -1538,7 +1599,10 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 			// Send cancel signal via the watcher's cancelCh
 			watcherInfo.cancelCh <- tt.cancelErr
 
-			// Wait for stream() to exit
+			// The cancel pump requests closure; the supervisor sends the cancel
+			// response and unregisters, which stops the lifecycle stream.
+			require.Eventually(t, func() bool { return aw.closeRequest() != nil }, time.Second, time.Millisecond)
+			require.NoError(t, aw.session.processCloses())
 			select {
 			case <-done:
 			case <-time.After(2 * time.Second):
@@ -1651,21 +1715,441 @@ func TestStreamSender_SendUnblocksOnStreamCancel(t *testing.T) {
 func TestSendWatchdog_CancelsStuckSend(t *testing.T) {
 	t.Parallel()
 
-	stuckCancelled := make(chan struct{})
-	stuck := &streamSender{streamCancel: func() { close(stuckCancelled) }}
+	stuckCtx, stuckCancel := context.WithCancel(context.Background())
+	stuck := &streamSender{ctx: stuckCtx, cancel: stuckCancel, fatal: make(chan error, 1)}
 	stuck.deadline.Store(time.Now().Add(-time.Hour).UnixNano()) // long overdue
 
-	idleCancelled := false
-	idle := &streamSender{streamCancel: func() { idleCancelled = true }}
+	idleCtx, idleCancel := context.WithCancel(context.Background())
+	defer idleCancel()
+	idle := &streamSender{ctx: idleCtx, cancel: idleCancel, fatal: make(chan error, 1)}
 	// idle.deadline stays 0 (no send in flight)
 
 	wd := &sendWatchdog{senders: map[*streamSender]struct{}{stuck: {}, idle: {}}}
 	wd.scanOnce(time.Now().UnixNano())
 
 	select {
-	case <-stuckCancelled:
+	case <-stuck.fatal:
 	default:
 		t.Fatal("watchdog did not cancel the overdue send")
 	}
-	require.False(t, idleCancelled, "watchdog must not cancel an idle sender")
+	select {
+	case <-idle.fatal:
+		t.Fatal("watchdog must not fail an idle sender")
+	default:
+	}
+}
+
+func TestSendWatchdogReleasesBlockedCaller(t *testing.T) {
+	transportCtx, transportCancel := context.WithCancel(context.Background())
+	defer transportCancel()
+	mock := &mockWatchStream{ctx: transportCtx, blockCh: make(chan struct{}), enteredCh: make(chan struct{})}
+	snd := newTestStreamSender(mock, nil)
+	resp, _ := acquireWatchResponse()
+	sendDone := make(chan error, 1)
+	go func() { sendDone <- sendVia(snd, resp) }()
+	<-mock.enteredCh
+
+	snd.deadline.Store(time.Now().Add(-time.Second).UnixNano())
+	wd := &sendWatchdog{senders: map[*streamSender]struct{}{snd: {}}}
+	wd.scanOnce(time.Now().UnixNano())
+
+	select {
+	case err := <-sendDone:
+		require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	case <-time.After(time.Second):
+		t.Fatal("watchdog did not release sendWatch caller")
+	}
+	select {
+	case err := <-snd.fatal:
+		require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	default:
+		t.Fatal("watchdog fatal status was not preserved")
+	}
+	select {
+	case <-snd.done:
+		t.Fatal("sender pump exited before transport cancellation")
+	default:
+	}
+	transportCancel()
+	select {
+	case <-snd.done:
+	case <-time.After(time.Second):
+		t.Fatal("sender pump did not exit after transport cancellation")
+	}
+}
+
+func TestStreamSenderCreatedGateAndStaleDelivery(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mock := &mockWatchStream{ctx: ctx}
+	snd := newTestStreamSender(mock, cancel)
+	defer snd.closeSender()
+	aw := &activeWatch{id: 7}
+	snd.watches.Store(aw.id, aw)
+
+	event, _ := acquireWatchResponse()
+	event.WatchId = aw.id
+	event.Events = []*mvccpb.Event{{Kv: &mvccpb.KeyValue{Key: []byte("key"), ModRevision: 1}}}
+	require.ErrorIs(t, snd.sendWatch(aw, watchSendDelivery, event, event), errStaleWatchDelivery)
+
+	created, _ := acquireWatchResponse()
+	created.WatchId = aw.id
+	created.Created = true
+	require.NoError(t, snd.sendWatch(aw, watchSendCreated, created, created))
+	aw.created.Store(true)
+	aw.delivering.Store(true)
+
+	event, _ = acquireWatchResponse()
+	event.WatchId = aw.id
+	event.Events = []*mvccpb.Event{{Kv: &mvccpb.KeyValue{Key: []byte("key"), ModRevision: 2}}}
+	require.NoError(t, snd.sendWatch(aw, watchSendDelivery, event, event))
+	aw.delivering.Store(false)
+
+	event, _ = acquireWatchResponse()
+	event.WatchId = aw.id
+	require.ErrorIs(t, snd.sendWatch(aw, watchSendDelivery, event, event), errStaleWatchDelivery)
+
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	require.Len(t, mock.responses, 2)
+	require.True(t, mock.responses[0].Created)
+	require.Len(t, mock.responses[1].Events, 1)
+}
+
+func TestWatchSessionCancelIsLocalAndFinalizesOnce(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mock := &mockWatchStream{ctx: ctx}
+	snd := newTestStreamSender(mock, cancel)
+	defer snd.closeSender()
+	broadcaster := &mockStreamBroadcaster{watchers: make(map[int64]*WatcherInfo)}
+	store := &mockWatchStorer{}
+	ws := &watchSession{
+		server: &Server{store: store, broadcaster: broadcaster}, w: mock, ctx: ctx,
+		sender: snd, closeWake: make(chan struct{}, 1), active: make(map[int64]*activeWatch),
+	}
+	for id := int64(1); id <= 2; id++ {
+		wi := NewWatcherInfo(id, 1, []byte(fmt.Sprintf("key-%d", id)), nil, false, false, nil)
+		broadcaster.watchers[id] = wi
+		aw := &activeWatch{id: id, key: wi.key, watcher: wi, session: ws}
+		aw.created.Store(true)
+		aw.delivering.Store(true)
+		ws.active[id] = aw
+		snd.watches.Store(id, aw)
+	}
+
+	ws.active[1].requestClose(etcderrors.ErrGRPCWatchCanceled, true)
+	require.NoError(t, ws.processCloses())
+	require.NotContains(t, ws.active, int64(1))
+	require.Contains(t, ws.active, int64(2))
+	require.NoError(t, ws.processCloses())
+	require.Equal(t, 1, broadcaster.unregistered[1])
+	require.Zero(t, broadcaster.unregistered[2])
+	require.Equal(t, []string{"key-1"}, store.exactUnregistered)
+
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	require.Len(t, mock.responses, 1)
+	require.True(t, mock.responses[0].Canceled)
+}
+
+func TestWatchLocalFinalizeStopsStreamGoroutine(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const watchID = int64(1)
+	wi := NewWatcherInfo(watchID, 1, []byte("key"), nil, false, false, nil)
+	broadcaster := &mockStreamBroadcaster{watchers: map[int64]*WatcherInfo{watchID: wi}}
+	store := &mockWatchStorer{}
+	mock := &mockWatchStream{ctx: ctx}
+	snd := newTestStreamSender(mock, nil)
+	defer snd.closeSender()
+	ws := &watchSession{
+		server: &Server{store: store, broadcaster: broadcaster, opts: &Options{}},
+		w:      mock, ctx: ctx, sender: snd, closeWake: make(chan struct{}, 1), active: make(map[int64]*activeWatch),
+	}
+	aw := &activeWatch{
+		id: watchID, key: []byte("key"), watcher: wi, session: ws,
+		streamDone: make(chan struct{}), cancelDone: make(chan struct{}),
+	}
+	aw.created.Store(true)
+	aw.delivering.Store(true)
+	aw.streamStarted.Store(true)
+	ws.active[watchID] = aw
+	snd.watches.Store(watchID, aw)
+	go ws.server.stream(ctx, aw, snd, false)
+
+	ws.finalize(aw)
+	select {
+	case <-aw.streamDone:
+	case <-time.After(time.Second):
+		t.Fatal("watch stream goroutine did not observe local unregister")
+	}
+	require.NoError(t, ctx.Err(), "local finalize must not terminate sibling/session context")
+}
+
+func TestEarlyBroadcasterCancelOrdersCreatedBeforeCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := &mockWatchStorer{}
+	broadcaster := &mockStreamBroadcaster{watchers: make(map[int64]*WatcherInfo)}
+	mock := &mockWatchStream{ctx: ctx}
+	srv := &Server{store: store, broadcaster: broadcaster, opts: &Options{}}
+	snd := newTestStreamSender(mock, nil)
+	defer snd.closeSender()
+	ws := &watchSession{
+		server: srv, w: mock, ctx: ctx, sender: snd,
+		recvCh: make(chan watchRecvResult), recvDone: make(chan struct{}),
+		closeWake: make(chan struct{}, 1), active: make(map[int64]*activeWatch),
+	}
+
+	// Block Created in SendMsg, then signal broadcaster cancellation before
+	// releasing it. The pre-Created cancel pump must consume this signal.
+	mock.blockCh = make(chan struct{})
+	mock.enteredCh = make(chan struct{})
+	req := &etcdserverpb.WatchRequest{RequestUnion: &etcdserverpb.WatchRequest_CreateRequest{
+		CreateRequest: &etcdserverpb.WatchCreateRequest{Key: []byte("key")},
+	}}
+	done := make(chan error, 1)
+	go func() { done <- ws.handleRequest(req) }()
+	<-mock.enteredCh
+	broadcaster.mu.RLock()
+	wi := broadcaster.watchers[1]
+	broadcaster.mu.RUnlock()
+	require.NotNil(t, wi)
+	wi.cancelCh <- etcderrors.ErrGRPCCompacted
+	close(mock.blockCh)
+	require.NoError(t, <-done)
+
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	require.Len(t, mock.responses, 2)
+	require.True(t, mock.responses[0].Created)
+	require.True(t, mock.responses[1].Canceled)
+	require.Empty(t, mock.responses[0].Events)
+	require.Empty(t, mock.responses[1].Events)
+	require.Empty(t, ws.active)
+}
+
+func TestCancelBarrierDoesNotDeadlockWhenPumpExits(t *testing.T) {
+	tests := []struct {
+		name  string
+		start func(*activeWatch)
+	}{
+		{
+			name: "before barrier send",
+			start: func(aw *activeWatch) {
+				close(aw.cancelDone)
+			},
+		},
+		{
+			name: "after barrier send",
+			start: func(aw *activeWatch) {
+				go func() {
+					<-aw.cancelBarrier
+					close(aw.cancelDone)
+				}()
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			store := &mockWatchStorer{}
+			broadcaster := &mockStreamBroadcaster{watchers: make(map[int64]*WatcherInfo)}
+			mock := &mockWatchStream{ctx: ctx}
+			snd := newTestStreamSender(mock, nil)
+			defer snd.closeSender()
+			ws := &watchSession{
+				server: &Server{store: store, broadcaster: broadcaster}, ctx: ctx, sender: snd,
+				closeWake: make(chan struct{}, 1), active: make(map[int64]*activeWatch),
+			}
+			wi := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+			broadcaster.watchers[1] = wi
+			aw := &activeWatch{
+				id: 1, key: []byte("key"), watcher: wi, session: ws, cancelDone: make(chan struct{}),
+				cancelBarrier: make(chan chan struct{}), streamDone: make(chan struct{}),
+			}
+			aw.created.Store(true)
+			ws.active[1] = aw
+			snd.watches.Store(1, aw)
+			tt.start(aw)
+
+			done := make(chan error, 1)
+			go func() { done <- ws.awaitCancelBarrier(aw, make(chan struct{})) }()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(time.Second):
+				t.Fatal("cancel barrier deadlocked after pump exit")
+			}
+			require.Empty(t, ws.active)
+			require.Equal(t, 1, broadcaster.unregistered[1])
+		})
+	}
+}
+
+func TestExternalWatcherCancelRequestsSessionCleanupWithoutResponse(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const watchID = int64(1)
+	wi := NewWatcherInfo(watchID, 1, []byte("key"), nil, false, false, nil)
+	broadcaster := &mockStreamBroadcaster{watchers: map[int64]*WatcherInfo{watchID: wi}}
+	store := &mockWatchStorer{}
+	mock := &mockWatchStream{ctx: ctx}
+	snd := newTestStreamSender(mock, nil)
+	defer snd.closeSender()
+	ws := &watchSession{
+		server: &Server{store: store, broadcaster: broadcaster, opts: &Options{}},
+		w:      mock, ctx: ctx, sender: snd, closeWake: make(chan struct{}, 1), active: make(map[int64]*activeWatch),
+	}
+	aw := &activeWatch{
+		id: watchID, key: []byte("key"), watcher: wi, session: ws,
+		streamDone: make(chan struct{}), cancelDone: make(chan struct{}),
+	}
+	aw.created.Store(true)
+	aw.delivering.Store(true)
+	aw.streamStarted.Store(true)
+	ws.active[watchID] = aw
+	snd.watches.Store(watchID, aw)
+	go ws.server.stream(ctx, aw, snd, false)
+
+	wi.Cancel()
+	select {
+	case <-ws.closeWake:
+	case <-time.After(time.Second):
+		t.Fatal("watcher context cancellation did not wake session owner")
+	}
+	require.NoError(t, ws.processCloses())
+	select {
+	case <-aw.streamDone:
+	case <-time.After(time.Second):
+		t.Fatal("stream did not exit after external watcher cancellation")
+	}
+	require.Empty(t, ws.active)
+	require.Equal(t, 1, broadcaster.unregistered[watchID])
+	store.mu.Lock()
+	require.Equal(t, []string{"key"}, store.exactUnregistered)
+	store.mu.Unlock()
+	mock.mu.Lock()
+	require.Empty(t, mock.responses, "external unregister must not emit a duplicate cancel response")
+	mock.mu.Unlock()
+}
+
+func TestStreamSenderFatalSendKinds(t *testing.T) {
+	tests := []struct {
+		name string
+		kind watchSendKind
+	}{
+		{name: "created", kind: watchSendCreated},
+		{name: "progress", kind: watchSendDelivery},
+		{name: "event", kind: watchSendDelivery},
+		{name: "cancel", kind: watchSendCancel},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			wantErr := errors.New("send failed")
+			mock := &mockWatchStream{ctx: ctx, sendErr: wantErr}
+			snd := newTestStreamSender(mock, cancel)
+			defer snd.closeSender()
+			aw := &activeWatch{id: 1}
+			if tt.kind != watchSendCreated {
+				aw.created.Store(true)
+				aw.delivering.Store(true)
+			}
+			resp, _ := acquireWatchResponse()
+			err := snd.sendWatch(aw, tt.kind, resp, resp)
+			require.ErrorIs(t, err, wantErr)
+			require.ErrorIs(t, <-snd.fatal, wantErr)
+		})
+	}
+}
+
+func TestWatchSupervisorFatalSendWhileRecvBlocked(t *testing.T) {
+	transportCtx, transportCancel := context.WithCancel(context.Background())
+	defer transportCancel()
+	wantErr := errors.New("fatal send")
+	mock := &mockWatchStream{
+		ctx: transportCtx, recvCh: make(chan watchRecvResult), recvEntered: make(chan struct{}), sendErr: wantErr,
+	}
+	srv := &Server{}
+	done := make(chan error, 1)
+	go func() { done <- srv.watch(mock) }()
+	<-mock.recvEntered
+
+	var sender *streamSender
+	require.Eventually(t, func() bool {
+		globalSendWatchdog.mu.Lock()
+		defer globalSendWatchdog.mu.Unlock()
+		for snd := range globalSendWatchdog.senders {
+			if snd.w == mock {
+				sender = snd
+				resp, _ := acquireWatchResponse()
+				go snd.send(resp, resp)
+				return true
+			}
+		}
+		return false
+	}, time.Second, time.Millisecond)
+	require.ErrorIs(t, <-done, wantErr)
+	select {
+	case <-sender.done:
+	case <-time.After(time.Second):
+		t.Fatal("sender pump did not exit after fatal SendMsg")
+	}
+	select {
+	case <-transportCtx.Done():
+		t.Fatal("handler return must not pretend to cancel the transport context")
+	default:
+	}
+	transportCancel()
+	// Recv remains blocked until actual transport cancellation, then its tracked
+	// pump completion becomes observable.
+	require.Eventually(t, func() bool { return mock.ctx.Err() != nil }, time.Second, time.Millisecond)
+}
+
+func TestReceivePumpDoneAfterTransportCancellation(t *testing.T) {
+	transportCtx, transportCancel := context.WithCancel(context.Background())
+	mock := &mockWatchStream{ctx: transportCtx, recvCh: make(chan watchRecvResult), recvEntered: make(chan struct{})}
+	wsCtx, wsCancel := context.WithCancel(transportCtx)
+	ws := &watchSession{
+		w: mock, ctx: wsCtx, recvCh: make(chan watchRecvResult), recvDone: make(chan struct{}),
+	}
+	go ws.receivePump()
+	<-mock.recvEntered
+	wsCancel()
+	select {
+	case <-ws.recvDone:
+		t.Fatal("receive pump exited before blocked Recv transport was cancelled")
+	default:
+	}
+	transportCancel()
+	select {
+	case <-ws.recvDone:
+	case <-time.After(time.Second):
+		t.Fatal("receive pump did not exit after transport cancellation")
+	}
+}
+
+func TestStreamSenderSoleSendMsgCaller(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mock := &mockWatchStream{ctx: ctx, slowSendDelay: 5 * time.Millisecond}
+	mock.slowSends.Store(20)
+	snd := newTestStreamSender(mock, cancel)
+	defer snd.closeSender()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, _ := acquireWatchResponse()
+			require.NoError(t, sendVia(snd, resp))
+		}()
+	}
+	wg.Wait()
+	require.Equal(t, int64(1), mock.maxInSend.Load())
 }
