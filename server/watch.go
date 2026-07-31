@@ -805,6 +805,14 @@ func isStreamClosedErr(err error) bool {
 		strings.Contains(err.Error(), "context canceled")
 }
 
+// isWatchDeliveryClosedErr reports errors caused by expected watch or stream
+// teardown. A stale delivery means the session already disabled or finalized
+// that watch; it is not a transport failure and must not produce error logs or
+// inflate delivery-error metrics.
+func isWatchDeliveryClosedErr(err error) bool {
+	return isStreamClosedErr(err) || errors.Is(err, errStaleWatchDelivery)
+}
+
 // sendVia sends a pooled WatchResponse directly on the stream (serialized by the
 // streamSender) and returns the pooled response to the pool afterward. Returns
 // the Send error (nil on success).
@@ -949,7 +957,7 @@ func (s *Server) stream(ctx context.Context, aw *activeWatch, snd *streamSender,
 			for len(batch) > s.opts.MaxWatchBatchSize && s.opts.MaxWatchBatchSize > 0 {
 				sendStart := time.Now()
 				if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch[:s.opts.MaxWatchBatchSize]), batch[:s.opts.MaxWatchBatchSize], framedBatch[:s.opts.MaxWatchBatchSize]); err != nil {
-					if isStreamClosedErr(err) {
+					if isWatchDeliveryClosedErr(err) {
 						logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
 						return
 					}
@@ -968,7 +976,7 @@ func (s *Server) stream(ctx context.Context, aw *activeWatch, snd *streamSender,
 
 			sendStart := time.Now()
 			if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch), batch, framedBatch); err != nil {
-				if isStreamClosedErr(err) {
+				if isWatchDeliveryClosedErr(err) {
 					logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
 					return
 				}
@@ -999,7 +1007,7 @@ func (s *Server) stream(ctx context.Context, aw *activeWatch, snd *streamSender,
 				s.setCommonHeaders(response.Header)
 				sendStart := time.Now()
 				if err := snd.sendWatch(aw, watchSendDelivery, response, response); err != nil {
-					if isStreamClosedErr(err) {
+					if isWatchDeliveryClosedErr(err) {
 						logger.DebugContext(ctx, "watch stream closed during progress notify", "watchID", watchID, "error", err)
 						return
 					}
@@ -1037,7 +1045,7 @@ func (s *Server) stream(ctx context.Context, aw *activeWatch, snd *streamSender,
 						if len(batch) > 0 {
 							sendStart := time.Now()
 							if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch), batch, framedBatch); err != nil {
-								if isStreamClosedErr(err) {
+								if isWatchDeliveryClosedErr(err) {
 									logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
 									return
 								}
@@ -1057,7 +1065,7 @@ func (s *Server) stream(ctx context.Context, aw *activeWatch, snd *streamSender,
 						s.setCommonHeaders(response.Header)
 						sendStart := time.Now()
 						if err := snd.sendWatch(aw, watchSendDelivery, response, response); err != nil {
-							if isStreamClosedErr(err) {
+							if isWatchDeliveryClosedErr(err) {
 								logger.DebugContext(ctx, "watch stream closed during progress notify", "watchID", watchID, "error", err)
 								return
 							}
@@ -1093,7 +1101,7 @@ func (s *Server) stream(ctx context.Context, aw *activeWatch, snd *streamSender,
 
 					sendStart := time.Now()
 					if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch[:end]), batch[:end], framedBatch[:end]); err != nil {
-						if isStreamClosedErr(err) {
+						if isWatchDeliveryClosedErr(err) {
 							logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
 							return
 						}
@@ -1266,7 +1274,7 @@ func (s *Server) deliverWatchBatch(w *WatcherInfo, first *watchEvent) (ok bool, 
 			}
 			sendStart := time.Now()
 			if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch[:end]), batch[:end], framedBatch[:end]); err != nil {
-				if !isStreamClosedErr(err) {
+				if !isWatchDeliveryClosedErr(err) {
 					logger.ErrorContext(ctx, "Failed watch send (pool)", "watchID", watchID, "error", err)
 					w.IncrDeliveryErrors()
 				}
@@ -1296,7 +1304,7 @@ func (s *Server) deliverWatchBatch(w *WatcherInfo, first *watchEvent) (ok bool, 
 		s.setCommonHeaders(response.Header)
 		sendStart := time.Now()
 		if err := snd.sendWatch(aw, watchSendDelivery, response, response); err != nil {
-			if !isStreamClosedErr(err) {
+			if !isWatchDeliveryClosedErr(err) {
 				logger.ErrorContext(ctx, "Failed watch progress notify (pool)", "watchID", watchID, "error", err)
 			}
 			return false

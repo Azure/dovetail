@@ -1816,6 +1816,29 @@ func TestStreamSenderCreatedGateAndStaleDelivery(t *testing.T) {
 	require.Len(t, mock.responses[1].Events, 1)
 }
 
+func TestIsWatchDeliveryClosedErr(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "stale delivery", err: errStaleWatchDelivery, want: true},
+		{name: "wrapped stale delivery", err: fmt.Errorf("delivery stopped: %w", errStaleWatchDelivery), want: true},
+		{name: "context canceled", err: context.Canceled, want: true},
+		{name: "ordinary failure", err: errors.New("send failed"), want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, isWatchDeliveryClosedErr(tt.err))
+		})
+	}
+}
+
 func TestWatchSessionCancelIsLocalAndFinalizesOnce(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
