@@ -103,14 +103,7 @@ func validateTxnWriteIntervals(request *etcdserverpb.TxnRequest) error {
 // Delete/Delete overlap is valid, while a Put may not overlap another Put or
 // Delete in any operations that can execute in the same selected branch.
 func collectTxnWriteIntervals(ops []*etcdserverpb.RequestOp) (map[string]struct{}, []txnDeleteInterval, error) {
-	deletes := make([]txnDeleteInterval, 0)
-	for _, op := range ops {
-		request := op.GetRequestDeleteRange()
-		if request == nil {
-			continue
-		}
-		deletes = append(deletes, txnDeleteInterval{start: request.Key, end: request.RangeEnd})
-	}
+	deletes := collectDeleteIntervals(ops)
 
 	puts := make(map[string]struct{})
 	for _, op := range ops {
@@ -128,22 +121,8 @@ func collectTxnWriteIntervals(ops []*etcdserverpb.RequestOp) (map[string]struct{
 			return nil, nil, err
 		}
 
-		for key := range thenPuts {
-			if _, exists := puts[key]; exists || txnDeleteIntervalsContain(deletes, []byte(key)) {
-				return nil, nil, etcderrors.ErrGRPCDuplicateKey
-			}
-			puts[key] = struct{}{}
-		}
-		for key := range elsePuts {
-			if _, exists := puts[key]; exists {
-				if _, mutuallyExclusive := thenPuts[key]; !mutuallyExclusive {
-					return nil, nil, etcderrors.ErrGRPCDuplicateKey
-				}
-			}
-			if txnDeleteIntervalsContain(deletes, []byte(key)) {
-				return nil, nil, etcderrors.ErrGRPCDuplicateKey
-			}
-			puts[key] = struct{}{}
+		if err := mergeNestedTxnPuts(puts, deletes, thenPuts, elsePuts); err != nil {
+			return nil, nil, err
 		}
 		deletes = append(deletes, thenDeletes...)
 		deletes = append(deletes, elseDeletes...)
@@ -162,6 +141,43 @@ func collectTxnWriteIntervals(ops []*etcdserverpb.RequestOp) (map[string]struct{
 	}
 
 	return puts, deletes, nil
+}
+
+// collectDeleteIntervals extracts delete-range intervals from the given request ops.
+func collectDeleteIntervals(ops []*etcdserverpb.RequestOp) []txnDeleteInterval {
+	deletes := make([]txnDeleteInterval, 0)
+	for _, op := range ops {
+		request := op.GetRequestDeleteRange()
+		if request == nil {
+			continue
+		}
+		deletes = append(deletes, txnDeleteInterval{start: request.Key, end: request.RangeEnd})
+	}
+	return deletes
+}
+
+// mergeNestedTxnPuts merges put keys from nested then/else branches into the
+// accumulated puts map. It returns ErrGRPCDuplicateKey if a key conflict is detected.
+// Keys appearing in both thenPuts and elsePuts are allowed (mutually exclusive branches).
+func mergeNestedTxnPuts(puts map[string]struct{}, deletes []txnDeleteInterval, thenPuts, elsePuts map[string]struct{}) error {
+	for key := range thenPuts {
+		if _, exists := puts[key]; exists || txnDeleteIntervalsContain(deletes, []byte(key)) {
+			return etcderrors.ErrGRPCDuplicateKey
+		}
+		puts[key] = struct{}{}
+	}
+	for key := range elsePuts {
+		if _, exists := puts[key]; exists {
+			if _, mutuallyExclusive := thenPuts[key]; !mutuallyExclusive {
+				return etcderrors.ErrGRPCDuplicateKey
+			}
+		}
+		if txnDeleteIntervalsContain(deletes, []byte(key)) {
+			return etcderrors.ErrGRPCDuplicateKey
+		}
+		puts[key] = struct{}{}
+	}
+	return nil
 }
 
 func txnDeleteIntervalsContain(intervals []txnDeleteInterval, key []byte) bool {
