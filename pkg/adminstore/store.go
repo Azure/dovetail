@@ -211,7 +211,6 @@ func (s *Store) ReadRange(category string, since time.Time) ([]Entry, error) {
 	return entries, nil
 }
 
-// Close stops the background goroutine and closes the PebbleDB.
 // DiskUsage returns the current on-disk size of the adminstore in bytes.
 func (s *Store) DiskUsage() int64 {
 	if s.closed.Load() {
@@ -220,6 +219,7 @@ func (s *Store) DiskUsage() int64 {
 	return int64(s.db.Metrics().DiskSpaceUsage())
 }
 
+// Close stops the background goroutine and closes the PebbleDB.
 func (s *Store) Close() error {
 	if s.closed.Swap(true) {
 		return nil // Already closed
