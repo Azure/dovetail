@@ -382,16 +382,12 @@ func (s *canonicalPrefixShadow) advance() {
 	// WasLive state can already include that higher revision. Wait until the
 	// watermark covers every staged transition before netting the window;
 	// publishing only a prefix of the physical transition chain is unsafe.
+	revisions := make([]int64, 0, len(s.pending))
 	for revision := range s.pending {
 		if revision > target {
 			return
 		}
-	}
-	revisions := make([]int64, 0, len(s.pending))
-	for revision := range s.pending {
-		if revision <= target {
-			revisions = append(revisions, revision)
-		}
+		revisions = append(revisions, revision)
 	}
 	sort.Slice(revisions, func(i, j int) bool { return revisions[i] < revisions[j] })
 	type netDelta struct {
