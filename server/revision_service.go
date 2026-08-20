@@ -169,7 +169,7 @@ func (s *RevisionService) AllocateRevisions(ctx context.Context, req *pb.Allocat
 
 // MarkComplete implements the gRPC MarkComplete method.
 // It marks the given revisions as complete in the local sequencer.
-func (s *RevisionService) MarkComplete(ctx context.Context, req *pb.MarkCompleteRequest) (*pb.MarkCompleteResponse, error) {
+func (s *RevisionService) MarkComplete(_ context.Context, req *pb.MarkCompleteRequest) (*pb.MarkCompleteResponse, error) {
 	s.sequencer.MarkCompleteBatch(req.Revisions)
 
 	return &pb.MarkCompleteResponse{
@@ -179,7 +179,7 @@ func (s *RevisionService) MarkComplete(ctx context.Context, req *pb.MarkComplete
 
 // GetWatermark implements the gRPC GetWatermark method.
 // It returns the current visible revision from the local sequencer.
-func (s *RevisionService) GetWatermark(ctx context.Context, req *pb.GetWatermarkRequest) (*pb.GetWatermarkResponse, error) {
+func (s *RevisionService) GetWatermark(_ context.Context, _ *pb.GetWatermarkRequest) (*pb.GetWatermarkResponse, error) {
 	return &pb.GetWatermarkResponse{
 		Watermark: s.sequencer.GetVisibleRevision(),
 	}, nil

@@ -62,13 +62,13 @@ func (c *LocalRevisionClient) AllocateRevisions(ctx context.Context, count int) 
 }
 
 // MarkComplete marks revisions as complete in the local sequencer.
-func (c *LocalRevisionClient) MarkComplete(ctx context.Context, revisions []int64) error {
+func (c *LocalRevisionClient) MarkComplete(_ context.Context, revisions []int64) error {
 	c.sequencer.MarkCompleteBatch(revisions)
 	return nil
 }
 
 // GetWatermark returns the current watermark from the local sequencer.
-func (c *LocalRevisionClient) GetWatermark(ctx context.Context) (int64, error) {
+func (c *LocalRevisionClient) GetWatermark(_ context.Context) (int64, error) {
 	return c.sequencer.GetVisibleRevision(), nil
 }
 
