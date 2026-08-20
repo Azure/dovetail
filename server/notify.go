@@ -173,7 +173,7 @@ func NewPollNotifier(interval time.Duration) Notifier {
 
 // Broadcast is a no-op; pollNotifier does not perform cross-instance signalling.
 // Callers should not treat a nil return as delivery confirmation.
-func (p *pollNotifier) Broadcast(ctx context.Context, channel, payload string) error {
+func (p *pollNotifier) Broadcast(_ context.Context, _, _ string) error {
 	return nil
 }
 
