@@ -311,13 +311,7 @@ func (ws *watchSession) handleRequest(req *etcdserverpb.WatchRequest) error {
 			// Single key watch (exact match)
 			patternVersion = s.store.RegisterExactWatch(t.CreateRequest.Key)
 		} else {
-			// Check if this is a prefix watch (rangeEnd = key + 1 in last byte)
-			isPrefix := len(t.CreateRequest.Key) > 0 &&
-				len(t.CreateRequest.RangeEnd) == len(t.CreateRequest.Key) &&
-				bytes.Equal(t.CreateRequest.RangeEnd[:len(t.CreateRequest.RangeEnd)-1], t.CreateRequest.Key[:len(t.CreateRequest.Key)-1]) &&
-				t.CreateRequest.RangeEnd[len(t.CreateRequest.RangeEnd)-1] == t.CreateRequest.Key[len(t.CreateRequest.Key)-1]+1
-
-			if isPrefix {
+			if isPrefixWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd) {
 				// This is a prefix watch
 				patternVersion = s.store.RegisterPrefixWatch(t.CreateRequest.Key)
 			} else {
@@ -1556,7 +1550,19 @@ func (s *Server) eventMatchesWatcher(evt *mvccpb.Event, watcher *WatcherInfo) bo
 	return true
 }
 
-// parseWatchFilters converts etcd WatchCreateRequest filter types to the
+// isPrefixWatch reports whether the key/rangeEnd pair represents a prefix watch.
+// A prefix watch has rangeEnd equal to key with the last byte incremented by one.
+func isPrefixWatch(key, rangeEnd []byte) bool {
+	if len(key) == 0 || len(rangeEnd) != len(key) {
+		return false
+	}
+	if !bytes.Equal(rangeEnd[:len(rangeEnd)-1], key[:len(key)-1]) {
+		return false
+	}
+	return rangeEnd[len(rangeEnd)-1] == key[len(key)-1]+1
+}
+
+// parseWatchFilters converts etcd watch filter types
 // mvccpb event type allow-list used by eventMatchesWatcher.
 //
 //   - No filters specified → allow PUT and DELETE (all events)

@@ -656,17 +656,6 @@ func TestIsPrefixWatch(t *testing.T) {
 	}
 }
 
-// isPrefixWatch checks if the key/rangeEnd pattern represents a prefix watch
-func isPrefixWatch(key, rangeEnd []byte) bool {
-	if len(key) == 0 || len(rangeEnd) != len(key) {
-		return false
-	}
-	if !bytes.Equal(rangeEnd[:len(rangeEnd)-1], key[:len(key)-1]) {
-		return false
-	}
-	return rangeEnd[len(rangeEnd)-1] == key[len(key)-1]+1
-}
-
 func BenchmarkEventMatchesWatcher_SingleKey(b *testing.B) {
 	s := &Server{}
 	watcher := &WatcherInfo{
