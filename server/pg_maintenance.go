@@ -182,10 +182,6 @@ type PGMaintenanceWorker struct {
 	// For index bloat: track consecutive high-bloat readings
 	bloatReadings map[string]int // index_name → consecutive high readings
 
-	// pgstattuple extension availability (checked once)
-	hasPgstattupleOnce sync.Once
-	hasPgstattuple     bool
-
 	// Latest bloat measurements (exposed for recommendations).
 	lastBloat       []postgres.PGTableBloat
 	bloatLeafCursor int
@@ -392,17 +388,15 @@ func (w *PGMaintenanceWorker) runCycle(ctx context.Context) {
 		logger.InfoContext(ctx, "bloat measurement skipped: backend not configured")
 	} else {
 		feats := w.backend.Features(ctx)
-		if feats.HasPgstattuple {
-			bloat, nextCursor := w.backend.CollectTableBloatRoundRobin(ctx, feats, maintenanceTables[:3], 2, w.bloatLeafCursor)
-			w.bloatLeafCursor = nextCursor
-			w.mu.Lock()
-			w.lastBloat = bloat
-			w.mu.Unlock()
-			logger.InfoContext(ctx, "bloat measurement complete",
-				"tables_measured", len(bloat), "has_pg_repack", feats.HasPgRepack)
-		} else {
-			logger.InfoContext(ctx, "bloat measurement skipped: pgstattuple extension missing")
-		}
+		bloat, nextCursor := w.backend.CollectTableBloatRoundRobin(ctx, feats, maintenanceTables[:3], 2, w.bloatLeafCursor)
+		w.bloatLeafCursor = nextCursor
+		w.mu.Lock()
+		w.lastBloat = bloat
+		w.mu.Unlock()
+		logger.InfoContext(ctx, "bloat measurement complete",
+			"tables_measured", len(bloat),
+			"has_pgstattuple_approx", feats.HasPgstattupleApprox,
+			"has_pg_repack", feats.HasPgRepack)
 	}
 
 	elapsed := time.Since(start)
@@ -486,8 +480,9 @@ func (w *PGMaintenanceWorker) collectIndexStats(ctx context.Context) ([]IndexSta
 		FROM pg_class c
 		JOIN pg_index i ON c.oid = i.indexrelid
 		JOIN pg_class t ON t.oid = i.indrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
 		LEFT JOIN pg_stat_user_indexes s ON s.indexrelid = c.oid
-		WHERE c.relname = ANY($1)
+		WHERE n.nspname = 'public' AND c.relname = ANY($1)
 		ORDER BY c.relname`
 
 	rows, err := w.pool.Query(ctx, query, maintenanceIndexes)
@@ -518,38 +513,24 @@ func (w *PGMaintenanceWorker) collectIndexStats(ctx context.Context) ([]IndexSta
 
 // estimateIndexBloat estimates index bloat ratio (0-1).
 func (w *PGMaintenanceWorker) estimateIndexBloat(ctx context.Context, indexName string) float64 {
-	w.hasPgstattupleOnce.Do(func() {
-		var exists bool
-		err := w.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pgstattuple')`).Scan(&exists)
-		if err == nil {
-			w.hasPgstattuple = exists
-		}
-	})
-
-	if w.hasPgstattuple {
-		return w.estimateBloatPgstattuple(ctx, indexName)
+	if w.backend != nil {
+		return w.backend.EstimateIndexBloat(ctx, indexName)
 	}
 	return w.estimateBloatHeuristic(ctx, indexName)
 }
 
-// estimateBloatPgstattuple uses pgstatindex for accurate bloat estimation.
-func (w *PGMaintenanceWorker) estimateBloatPgstattuple(ctx context.Context, indexName string) float64 {
-	var leafFragmentation float64
-	err := w.pool.QueryRow(ctx, fmt.Sprintf(`SELECT leaf_fragmentation FROM pgstatindex('%s')`, indexName)).Scan(&leafFragmentation)
-	if err != nil {
-		return 0
-	}
-	// leaf_fragmentation is percentage of empty space in leaf pages
-	return leafFragmentation / 100.0
-}
-
 // estimateBloatHeuristic uses pg_class stats as a rough estimate.
 func (w *PGMaintenanceWorker) estimateBloatHeuristic(ctx context.Context, indexName string) float64 {
+	if w.pool == nil {
+		return 0
+	}
 	var actualSize int64
 	var reltuples float64
 	err := w.pool.QueryRow(ctx, `
 		SELECT pg_relation_size(c.oid), c.reltuples
-		FROM pg_class c WHERE c.relname = $1`, indexName).Scan(&actualSize, &reltuples)
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relname = $1`, indexName).Scan(&actualSize, &reltuples)
 	if err != nil || actualSize == 0 || reltuples <= 0 {
 		return 0
 	}
