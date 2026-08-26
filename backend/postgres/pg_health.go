@@ -1424,9 +1424,9 @@ func (b *Backend) EstimateLogicalTableRows(ctx context.Context, table string) (i
 	err := b.readPool.QueryRow(queryCtx, pgHealthQueryTag+`
 		SELECT COALESCE(SUM(GREATEST(c.reltuples, 0)), 0)::bigint
 		FROM (
-			SELECT relid FROM pg_partition_tree(to_regclass(format('%I.%I', 'public', $1))) WHERE isleaf
+			SELECT relid FROM pg_partition_tree(to_regclass(format('%I.%I', 'public', $1::text))) WHERE isleaf
 			UNION
-			SELECT oid FROM pg_class WHERE oid = to_regclass(format('%I.%I', 'public', $1)) AND relkind = 'r'
+			SELECT oid FROM pg_class WHERE oid = to_regclass(format('%I.%I', 'public', $1::text)) AND relkind = 'r'
 		) tree
 		JOIN pg_class c ON c.oid = tree.relid
 	`, table).Scan(&rows)
@@ -1540,9 +1540,9 @@ func (b *Backend) CollectTableBloatRoundRobin(ctx context.Context, feats PGFeatu
 			SELECT c.oid::bigint, pg_total_relation_size(c.oid), pg_relation_size(c.oid),
 			       COALESCE(s.n_live_tup, 0), COALESCE(s.n_dead_tup, 0)
 			FROM (
-				SELECT relid FROM pg_partition_tree(to_regclass(format('%I.%I', 'public', $1))) WHERE isleaf
+				SELECT relid FROM pg_partition_tree(to_regclass(format('%I.%I', 'public', $1::text))) WHERE isleaf
 				UNION
-				SELECT oid FROM pg_class WHERE oid = to_regclass(format('%I.%I', 'public', $1)) AND relkind = 'r'
+				SELECT oid FROM pg_class WHERE oid = to_regclass(format('%I.%I', 'public', $1::text)) AND relkind = 'r'
 			) tree
 			JOIN pg_class c ON c.oid = tree.relid
 			LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid

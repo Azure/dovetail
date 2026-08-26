@@ -4,8 +4,12 @@
 package postgres
 
 import (
+	"context"
+	"fmt"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -76,6 +80,39 @@ func TestPgHealthQueryTagPrefix(t *testing.T) {
 	assert.Contains(t, pgHealthQueryTag, "/*")
 	assert.Contains(t, pgHealthQueryTag, "*/")
 	assert.Contains(t, pgHealthQueryTag, "dovetail:pg_health")
+}
+
+func TestPGHealthTableNameParameter_LivePostgres(t *testing.T) {
+	pool := testPool(t)
+	t.Cleanup(pool.Close)
+
+	tableName := fmt.Sprintf("pg_health format test %d", time.Now().UnixNano())
+	qualifiedTable := pgx.Identifier{"public", tableName}.Sanitize()
+	_, err := pool.Exec(t.Context(), "CREATE TABLE "+qualifiedTable+" (id bigint)")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := pool.Exec(ctx, "DROP TABLE IF EXISTS "+qualifiedTable)
+		assert.NoError(t, err)
+	})
+
+	backend := &Backend{readPool: pool}
+	t.Run("estimate logical rows", func(t *testing.T) {
+		rows, err := backend.EstimateLogicalTableRows(t.Context(), tableName)
+		require.NoError(t, err)
+		assert.Zero(t, rows)
+	})
+	t.Run("collect table bloat", func(t *testing.T) {
+		results, nextCursor := backend.CollectTableBloatRoundRobin(t.Context(), PGFeatures{}, []string{tableName}, 1, 0)
+		require.Len(t, results, 1)
+		assert.Equal(t, tableName, results[0].TableName)
+		assert.True(t, results[0].Available)
+		assert.Equal(t, "pg_stat_user_tables", results[0].Method)
+		assert.Equal(t, 1, results[0].LeafCount)
+		assert.Equal(t, 1, results[0].SampledLeafCount)
+		assert.Zero(t, nextCursor)
+	})
 }
 
 func TestPGSlowQueriesFeatureMissing(t *testing.T) {
