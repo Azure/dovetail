@@ -393,6 +393,7 @@ func (w *PGMaintenanceWorker) runCycle(ctx context.Context) {
 		w.mu.Lock()
 		w.lastBloat = bloat
 		w.mu.Unlock()
+		feats = w.backend.Features(ctx)
 		logger.InfoContext(ctx, "bloat measurement complete",
 			"tables_measured", len(bloat),
 			"has_pgstattuple_approx", feats.HasPgstattupleApprox,

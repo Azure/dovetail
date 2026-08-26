@@ -583,10 +583,6 @@ func detectFeatures(ctx context.Context, pool *pgxpool.Pool) (PGFeatures, pgstat
 
 	_ = pool.QueryRow(featureCtx, pgHealthQueryTag+
 		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements')").Scan(&f.HasPgStatStatements)
-	capabilities := detectPgstattupleCapabilitiesWithRetry(ctx, pool)
-	f.HasPgstatindex = capabilities.hasPgstatindex
-	f.HasPgstattupleApprox = capabilities.hasPgstattupleApprox
-	f.HasPgstattuple = f.HasPgstatindex && f.HasPgstattupleApprox
 	_ = pool.QueryRow(featureCtx, pgHealthQueryTag+
 		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'system_stats')").Scan(&f.HasSystemStats)
 	_ = pool.QueryRow(featureCtx, pgHealthQueryTag+
@@ -603,6 +599,11 @@ func detectFeatures(ctx context.Context, pool *pgxpool.Pool) (PGFeatures, pgstat
 	// affects pg_stat_activity visibility, not correctness.
 	_ = pool.QueryRow(featureCtx, pgHealthQueryTag+
 		"SELECT pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')").Scan(&f.HasReadAllStats)
+
+	capabilities := detectPgstattupleCapabilitiesWithRetry(ctx, pool)
+	f.HasPgstatindex = capabilities.hasPgstatindex
+	f.HasPgstattupleApprox = capabilities.hasPgstattupleApprox
+	f.HasPgstattuple = f.HasPgstatindex && f.HasPgstattupleApprox
 
 	return f, capabilities
 }
