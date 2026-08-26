@@ -5,7 +5,9 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -243,4 +245,240 @@ func TestSummarizeBloatMetadata(t *testing.T) {
 
 	estimated := summarizeBloat([]string{"ordinary"}, leaves[1:2], []pgBloatSample{{table: 0, totalBytes: 200}}, "pg_stat_user_tables")
 	assert.True(t, estimated[0].Estimated)
+}
+
+type pgHealthQueryRowerFunc func(context.Context, string, ...any) pgx.Row
+
+func (query pgHealthQueryRowerFunc) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return query(ctx, sql, args...)
+}
+
+type pgHealthRowFunc func(...any) error
+
+func (row pgHealthRowFunc) Scan(dest ...any) error {
+	return row(dest...)
+}
+
+func TestDetectPGStatWALSchema(t *testing.T) {
+	t.Parallel()
+
+	probeErr := errors.New("probe failed")
+	tests := []struct {
+		name              string
+		legacyColumnCount int64
+		probeErr          error
+		serverVersionNum  int
+		want              pgStatWALSchema
+	}{
+		{name: "legacy catalog shape", legacyColumnCount: 4, serverVersionNum: 180000, want: pgStatWALSchemaLegacy},
+		{name: "modern catalog shape", serverVersionNum: 170000, want: pgStatWALSchemaModern},
+		{name: "partial catalog shape", legacyColumnCount: 2, serverVersionNum: 170000, want: pgStatWALSchemaUnknown},
+		{name: "dropped legacy attribute excluded", legacyColumnCount: 3, serverVersionNum: 170000, want: pgStatWALSchemaUnknown},
+		{name: "probe failure falls back to PG17", probeErr: probeErr, serverVersionNum: 170005, want: pgStatWALSchemaLegacy},
+		{name: "probe failure falls back to PG18", probeErr: probeErr, serverVersionNum: 180001, want: pgStatWALSchemaModern},
+		{name: "probe and version unknown", probeErr: probeErr, want: pgStatWALSchemaUnknown},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var queryText string
+			queryer := pgHealthQueryRowerFunc(func(_ context.Context, sql string, args ...any) pgx.Row {
+				queryText = sql
+				require.Empty(t, args)
+				return pgHealthRowFunc(func(dest ...any) error {
+					if tc.probeErr != nil {
+						return tc.probeErr
+					}
+					if len(dest) != 1 {
+						return fmt.Errorf("got %d scan destinations, want 1", len(dest))
+					}
+					columnCount, ok := dest[0].(*int64)
+					if !ok {
+						return fmt.Errorf("scan destination is %T, want *int64", dest[0])
+					}
+					*columnCount = tc.legacyColumnCount
+					return nil
+				})
+			})
+
+			got := detectPGStatWALSchema(t.Context(), queryer, tc.serverVersionNum)
+			assert.Equal(t, tc.want, got)
+
+			queryText = compactPGHealthSQL(queryText)
+			assert.Contains(t, queryText, "dovetail:pg_health")
+			assert.Contains(t, queryText, "FROM pg_catalog.pg_attribute")
+			assert.Contains(t, queryText, "NOT attisdropped")
+			assert.Contains(t, queryText, "attnum > 0")
+			for _, column := range []string{"wal_write", "wal_sync", "wal_write_time", "wal_sync_time"} {
+				assert.Contains(t, queryText, "'"+column+"'")
+			}
+		})
+	}
+}
+
+func TestCollectPGStatWALSchemaShapes(t *testing.T) {
+	t.Parallel()
+
+	legacyStats := pgStatWALStats{
+		records: 11, fullPageImgs: 12, bytes: 13, buffersFull: 14,
+		writes: 15, syncs: 16, writeTimeMs: 17.5, syncTimeMs: 18.5,
+	}
+	modernStats := pgStatWALStats{
+		records: 21, fullPageImgs: 22, bytes: 23, buffersFull: 24,
+		writes: 25, syncs: 26, writeTimeMs: 27.5, syncTimeMs: 28.5,
+	}
+	modernEmptyStats := pgStatWALStats{records: 31, fullPageImgs: 32, bytes: 33, buffersFull: 34}
+	coreStats := pgStatWALStats{records: 41, fullPageImgs: 42, bytes: 43, buffersFull: 44}
+
+	tests := []struct {
+		name     string
+		features PGFeatures
+		row      pgStatWALStats
+		query    string
+	}{
+		{
+			name:     "PG14 through PG17 legacy columns",
+			features: PGFeatures{statWALSchema: pgStatWALSchemaLegacy},
+			row:      legacyStats,
+			query:    "legacy",
+		},
+		{
+			name:     "PG18 WAL IO columns",
+			features: PGFeatures{statWALSchema: pgStatWALSchemaModern, HasPgStatIO: true},
+			row:      modernStats,
+			query:    "modern",
+		},
+		{
+			name:     "PG18 empty WAL IO aggregate",
+			features: PGFeatures{statWALSchema: pgStatWALSchemaModern, HasPgStatIO: true},
+			row:      modernEmptyStats,
+			query:    "modern",
+		},
+		{
+			name:     "modern schema without pg_stat_io",
+			features: PGFeatures{statWALSchema: pgStatWALSchemaModern},
+			row:      coreStats,
+			query:    "core",
+		},
+		{
+			name:     "unknown schema stays on core query",
+			features: PGFeatures{statWALSchema: pgStatWALSchemaUnknown, HasPgStatIO: true},
+			row:      coreStats,
+			query:    "core",
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var queryText string
+			queryer := pgHealthQueryRowerFunc(func(_ context.Context, sql string, args ...any) pgx.Row {
+				queryText = sql
+				require.Empty(t, args)
+				return pgHealthRowFunc(func(dest ...any) error {
+					return scanPGStatWALStats(dest, tc.row)
+				})
+			})
+
+			got, err := collectPGStatWAL(t.Context(), queryer, tc.features)
+			require.NoError(t, err)
+			assert.Equal(t, tc.row, got)
+
+			queryText = compactPGHealthSQL(queryText)
+			assert.Contains(t, queryText, "dovetail:pg_health")
+			switch tc.query {
+			case "legacy":
+				for _, column := range []string{"wal_write", "wal_sync", "wal_write_time", "wal_sync_time"} {
+					assert.Contains(t, queryText, "COALESCE("+column+", 0)")
+				}
+				assert.NotContains(t, queryText, "pg_catalog.pg_stat_io")
+			case "modern":
+				assertModernPGStatWALQuery(t, queryText)
+			case "core":
+				assert.NotContains(t, queryText, "pg_catalog.pg_stat_io")
+				assert.Contains(t, queryText, "0::bigint")
+				assert.Contains(t, queryText, "0::double precision")
+				assertNoLegacyPGStatWALColumns(t, queryText)
+			default:
+				t.Fatalf("unknown query kind %q", tc.query)
+			}
+		})
+	}
+}
+
+func TestCollectPGStatWALWrapsQueryError(t *testing.T) {
+	t.Parallel()
+
+	queryErr := errors.New("query failed")
+	queryer := pgHealthQueryRowerFunc(func(_ context.Context, _ string, _ ...any) pgx.Row {
+		return pgHealthRowFunc(func(_ ...any) error { return queryErr })
+	})
+
+	_, err := collectPGStatWAL(t.Context(), queryer, PGFeatures{})
+	require.ErrorIs(t, err, queryErr)
+	assert.Contains(t, err.Error(), "query pg_stat_wal")
+}
+
+func TestPGStatIOByBackendQueryExcludesWAL(t *testing.T) {
+	t.Parallel()
+
+	queryText := compactPGHealthSQL(pgStatIOByBackendQuery)
+	assert.Contains(t, queryText, "WHERE object IS DISTINCT FROM 'wal'")
+}
+
+func assertModernPGStatWALQuery(t *testing.T, queryText string) {
+	t.Helper()
+	assert.Contains(t, queryText, "FROM pg_catalog.pg_stat_io")
+	assert.Contains(t, queryText, "WHERE object = 'wal'")
+	assert.Contains(t, queryText, "COALESCE(SUM(writes), 0)::bigint")
+	assert.Contains(t, queryText, "COALESCE(SUM(fsyncs), 0)::bigint")
+	assert.Contains(t, queryText, "COALESCE(SUM(write_time), 0::double precision)")
+	assert.Contains(t, queryText, "COALESCE(SUM(fsync_time), 0::double precision)")
+	assertNoLegacyPGStatWALColumns(t, queryText)
+}
+
+func assertNoLegacyPGStatWALColumns(t *testing.T, queryText string) {
+	t.Helper()
+	for _, column := range []string{"wal_write", "wal_sync", "wal_write_time", "wal_sync_time"} {
+		assert.NotContains(t, queryText, column)
+	}
+}
+
+func scanPGStatWALStats(dest []any, stats pgStatWALStats) error {
+	if len(dest) != 8 {
+		return fmt.Errorf("got %d scan destinations, want 8", len(dest))
+	}
+	integerValues := []int64{
+		stats.records,
+		stats.fullPageImgs,
+		stats.bytes,
+		stats.buffersFull,
+		stats.writes,
+		stats.syncs,
+	}
+	for index, value := range integerValues {
+		target, ok := dest[index].(*int64)
+		if !ok {
+			return fmt.Errorf("scan destination %d is %T, want *int64", index, dest[index])
+		}
+		*target = value
+	}
+	for index, value := range []float64{stats.writeTimeMs, stats.syncTimeMs} {
+		destIndex := index + len(integerValues)
+		target, ok := dest[destIndex].(*float64)
+		if !ok {
+			return fmt.Errorf("scan destination %d is %T, want *float64", destIndex, dest[destIndex])
+		}
+		*target = value
+	}
+	return nil
+}
+
+func compactPGHealthSQL(query string) string {
+	return strings.Join(strings.Fields(query), " ")
 }
