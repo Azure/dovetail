@@ -192,7 +192,7 @@ func TestIsPgstattupleCapabilityError(t *testing.T) {
 		{name: "insufficient privilege", err: &pgconn.PgError{Code: "42501"}, want: true},
 		{name: "wrapped undefined function", err: fmt.Errorf("query failed: %w", &pgconn.PgError{Code: "42883"}), want: true},
 		{name: "indeterminate datatype", err: &pgconn.PgError{Code: "42P18"}},
-		{name: "non postgres", err: fmt.Errorf("timeout")},
+		{name: "non postgres", err: errors.New("timeout")},
 		{name: "nil"},
 	}
 	for _, tc := range tests {
@@ -289,7 +289,7 @@ func TestEstimateIndexBloatNonCapabilityError(t *testing.T) {
 	var heuristicCalls int
 	queryer := pgHealthQueryFunc(func(_ context.Context, sql string, _ ...any) pgx.Row {
 		if strings.Contains(sql, "pgstatindex") {
-			return pgHealthTestRow{err: fmt.Errorf("connection reset")}
+			return pgHealthTestRow{err: errors.New("connection reset")}
 		}
 		heuristicCalls++
 		return pgHealthTestRow{values: []any{int64(100), float64(5)}}
@@ -363,7 +363,7 @@ func TestCollectBloatSamplesNonCapabilityError(t *testing.T) {
 	queryer := pgHealthQueryFunc(func(_ context.Context, _ string, _ ...any) pgx.Row {
 		calls++
 		if calls == 1 {
-			return pgHealthTestRow{err: fmt.Errorf("temporary failure")}
+			return pgHealthTestRow{err: errors.New("temporary failure")}
 		}
 		return pgHealthTestRow{values: []any{float64(12), float64(8)}}
 	})
