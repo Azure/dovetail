@@ -160,37 +160,25 @@ func (r *Reader) GetMetadata() (*Metadata, error) {
 
 // GetKeyCount returns the number of keys in the snapshot.
 func (r *Reader) GetKeyCount() (int64, error) {
-	var count int64
-
-	err := r.db.View(func(tx *bbolt.Tx) error {
-		keyBkt := tx.Bucket([]byte(BucketKey))
-		if keyBkt == nil {
-			return nil
-		}
-
-		stats := keyBkt.Stats()
-		count = int64(stats.KeyN)
-		return nil
-	})
-
-	if err != nil {
-		return 0, err
-	}
-
-	return count, nil
+	return r.getBucketCount(BucketKey)
 }
 
 // GetLeaseCount returns the number of leases in the snapshot.
 func (r *Reader) GetLeaseCount() (int64, error) {
+	return r.getBucketCount(BucketLease)
+}
+
+// getBucketCount returns the number of entries in the named bucket.
+func (r *Reader) getBucketCount(bucket string) (int64, error) {
 	var count int64
 
 	err := r.db.View(func(tx *bbolt.Tx) error {
-		leaseBkt := tx.Bucket([]byte(BucketLease))
-		if leaseBkt == nil {
+		bkt := tx.Bucket([]byte(bucket))
+		if bkt == nil {
 			return nil
 		}
 
-		stats := leaseBkt.Stats()
+		stats := bkt.Stats()
 		count = int64(stats.KeyN)
 		return nil
 	})
