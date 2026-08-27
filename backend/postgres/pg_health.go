@@ -37,6 +37,10 @@ const pgHealthDefaultBloatLeafBudget = 3
 // Truncation length for normalized query text returned to the admin UI.
 const pgHealthQueryTextMaxLen = 200
 
+type pgHealthQueryRower interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
 // PGFlavor identifies the variety of Postgres-compatible database in use.
 // Most rule-based recommendations apply only to vanilla Postgres because
 // thresholds and view semantics differ on distributed forks.
@@ -49,6 +53,25 @@ const (
 	PGFlavorYugabyte  PGFlavor = "yugabyte"
 	PGFlavorUnknown   PGFlavor = "unknown"
 )
+
+type pgStatWALSchema uint8
+
+const (
+	pgStatWALSchemaUnknown pgStatWALSchema = iota
+	pgStatWALSchemaLegacy
+	pgStatWALSchemaModern
+)
+
+func (schema pgStatWALSchema) String() string {
+	switch schema {
+	case pgStatWALSchemaLegacy:
+		return "legacy"
+	case pgStatWALSchemaModern:
+		return "modern"
+	default:
+		return "unknown"
+	}
+}
 
 // classifyPGFlavor classifies a Postgres-compatible backend from its version
 // string and the optional Citus extension probe. Keep this pure so schema
@@ -106,6 +129,7 @@ type PGFeatures struct {
 	HasSystemStats      bool     `json:"has_system_stats"`
 	HasPgRepack         bool     `json:"has_pg_repack"`
 	HasReadAllStats     bool     `json:"has_read_all_stats"`
+	statWALSchema       pgStatWALSchema
 }
 
 // IsVanilla reports whether the engine is plain Postgres (not Citus/CRDB/YB).
@@ -252,7 +276,7 @@ type PGSlowQueries struct {
 }
 
 // PGBGWriterWAL is the 30s snapshot of bgwriter/checkpointer/WAL counters.
-// Schema differences between PG14-17 are normalized here; missing fields are
+// Schema differences across PG14+ are normalized here; missing fields are
 // left at zero.
 type PGBGWriterWAL struct {
 	// Checkpoint counters
@@ -430,6 +454,7 @@ func (b *Backend) Features(ctx context.Context) PGFeatures {
 		logger.InfoContext(ctx, "PG health: detected features",
 			"flavor", cache.features.Flavor,
 			"version", cache.features.ServerVersionString,
+			"pg_stat_wal_schema", cache.features.statWALSchema.String(),
 			"pg_stat_statements", cache.features.HasPgStatStatements,
 			"pg_stat_io", cache.features.HasPgStatIO,
 			"pg_stat_checkpointer", cache.features.HasPgStatCheckpoint,
@@ -461,6 +486,37 @@ func ResetFeatureCache(pool *pgxpool.Pool) {
 	delete(pgFeatureCaches, pool)
 }
 
+const pgStatWALSchemaProbeQuery = `
+	SELECT COUNT(*)
+	FROM pg_catalog.pg_attribute
+	WHERE attrelid = pg_catalog.to_regclass('pg_catalog.pg_stat_wal')
+	  AND attnum > 0
+	  AND NOT attisdropped
+	  AND attname IN ('wal_write', 'wal_sync', 'wal_write_time', 'wal_sync_time')`
+
+func detectPGStatWALSchema(ctx context.Context, queryer pgHealthQueryRower, serverVersionNum int) pgStatWALSchema {
+	var legacyColumnCount int64
+	if err := queryer.QueryRow(ctx, pgHealthQueryTag+pgStatWALSchemaProbeQuery).Scan(&legacyColumnCount); err == nil {
+		switch legacyColumnCount {
+		case 4:
+			return pgStatWALSchemaLegacy
+		case 0:
+			return pgStatWALSchemaModern
+		default:
+			return pgStatWALSchemaUnknown
+		}
+	}
+
+	switch {
+	case serverVersionNum >= 140000 && serverVersionNum < 180000:
+		return pgStatWALSchemaLegacy
+	case serverVersionNum >= 180000:
+		return pgStatWALSchemaModern
+	default:
+		return pgStatWALSchemaUnknown
+	}
+}
+
 func detectFeatures(ctx context.Context, pool *pgxpool.Pool) PGFeatures {
 	ctx, cancel := context.WithTimeout(ctx, pgHealthFastQueryTimeout)
 	defer cancel()
@@ -475,6 +531,7 @@ func detectFeatures(ctx context.Context, pool *pgxpool.Pool) PGFeatures {
 		fmt.Sscanf(versionStr, "%d", &f.ServerVersionNum)
 	}
 	f.Flavor, f.ServerVersionString = detectPGFlavor(ctx, pool)
+	f.statWALSchema = detectPGStatWALSchema(ctx, pool, f.ServerVersionNum)
 
 	// Extension presence — fail silently on each probe.
 	// First, attempt to auto-install extensions that are available (present in
@@ -1079,6 +1136,107 @@ func (b *Backend) collectSlowQueries(ctx context.Context, feats PGFeatures) PGSl
 	return out
 }
 
+type pgStatWALStats struct {
+	records      int64
+	fullPageImgs int64
+	bytes        int64
+	buffersFull  int64
+	writes       int64
+	syncs        int64
+	writeTimeMs  float64
+	syncTimeMs   float64
+}
+
+const pgStatWALLegacyQuery = `
+	SELECT
+		COALESCE(wal_records, 0),
+		COALESCE(wal_fpi, 0),
+		COALESCE(wal_bytes::bigint, 0),
+		COALESCE(wal_buffers_full, 0),
+		COALESCE(wal_write, 0),
+		COALESCE(wal_sync, 0),
+		COALESCE(wal_write_time, 0),
+		COALESCE(wal_sync_time, 0)
+	FROM pg_catalog.pg_stat_wal`
+
+// PostgreSQL 18 moved WAL write/fsync statistics to pg_stat_io. The operation
+// semantics match the legacy fields, but the counters use the I/O reset epoch.
+const pgStatWALModernQuery = `
+	SELECT
+		COALESCE(wal.wal_records, 0),
+		COALESCE(wal.wal_fpi, 0),
+		COALESCE(wal.wal_bytes::bigint, 0),
+		COALESCE(wal.wal_buffers_full, 0),
+		wal_io.writes,
+		wal_io.syncs,
+		wal_io.write_time,
+		wal_io.sync_time
+	FROM pg_catalog.pg_stat_wal AS wal
+	CROSS JOIN (
+		SELECT
+			COALESCE(SUM(writes), 0)::bigint AS writes,
+			COALESCE(SUM(fsyncs), 0)::bigint AS syncs,
+			COALESCE(SUM(write_time), 0::double precision) AS write_time,
+			COALESCE(SUM(fsync_time), 0::double precision) AS sync_time
+		FROM pg_catalog.pg_stat_io
+		WHERE object = 'wal'
+	) AS wal_io`
+
+const pgStatWALCoreQuery = `
+	SELECT
+		COALESCE(wal_records, 0),
+		COALESCE(wal_fpi, 0),
+		COALESCE(wal_bytes::bigint, 0),
+		COALESCE(wal_buffers_full, 0),
+		0::bigint,
+		0::bigint,
+		0::double precision,
+		0::double precision
+	FROM pg_catalog.pg_stat_wal`
+
+const pgStatIOByBackendQuery = `
+	SELECT
+		backend_type,
+		COALESCE(SUM(reads), 0),
+		COALESCE(SUM(writes), 0),
+		COALESCE(SUM(extends), 0),
+		COALESCE(SUM(hits), 0),
+		COALESCE(SUM(reads), 0) * current_setting('block_size')::bigint AS read_bytes,
+		COALESCE(SUM(writes), 0) * current_setting('block_size')::bigint AS write_bytes
+	FROM pg_stat_io
+	WHERE object IS DISTINCT FROM 'wal'
+	GROUP BY backend_type
+	ORDER BY backend_type`
+
+func pgStatWALQuery(feats PGFeatures) string {
+	switch feats.statWALSchema {
+	case pgStatWALSchemaLegacy:
+		return pgStatWALLegacyQuery
+	case pgStatWALSchemaModern:
+		if feats.HasPgStatIO {
+			return pgStatWALModernQuery
+		}
+	}
+	return pgStatWALCoreQuery
+}
+
+func collectPGStatWAL(ctx context.Context, queryer pgHealthQueryRower, feats PGFeatures) (pgStatWALStats, error) {
+	var stats pgStatWALStats
+	if err := queryer.QueryRow(ctx, pgHealthQueryTag+pgStatWALQuery(feats)).Scan(
+		&stats.records,
+		&stats.fullPageImgs,
+		&stats.bytes,
+		&stats.buffersFull,
+		&stats.writes,
+		&stats.syncs,
+		&stats.writeTimeMs,
+		&stats.syncTimeMs,
+	); err != nil {
+		return pgStatWALStats{}, fmt.Errorf("query pg_stat_wal: %w", err)
+	}
+	return stats, nil
+}
+
 func (b *Backend) collectBGWriterWAL(ctx context.Context, feats PGFeatures) PGBGWriterWAL {
 	ctx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
 	defer cancel()
@@ -1121,19 +1279,16 @@ func (b *Backend) collectBGWriterWAL(ctx context.Context, feats PGFeatures) PGBG
 			&w.BuffersBackend, &w.BuffersBackendFsync)
 	}
 
-	// pg_stat_wal (PG14+)
-	_ = b.readPool.QueryRow(ctx, pgHealthQueryTag+`
-		SELECT
-			COALESCE(wal_records, 0),
-			COALESCE(wal_fpi, 0),
-			COALESCE(wal_bytes::bigint, 0),
-			COALESCE(wal_buffers_full, 0),
-			COALESCE(wal_write, 0),
-			COALESCE(wal_sync, 0),
-			COALESCE(wal_write_time, 0),
-			COALESCE(wal_sync_time, 0)
-		FROM pg_stat_wal`).Scan(&w.WalRecords, &w.WalFpi, &w.WalBytes,
-		&w.WalBuffersFull, &w.WalWrite, &w.WalSync, &w.WalWriteTimeMs, &w.WalSyncTimeMs)
+	if wal, err := collectPGStatWAL(ctx, b.readPool, feats); err == nil {
+		w.WalRecords = wal.records
+		w.WalFpi = wal.fullPageImgs
+		w.WalBytes = wal.bytes
+		w.WalBuffersFull = wal.buffersFull
+		w.WalWrite = wal.writes
+		w.WalSync = wal.syncs
+		w.WalWriteTimeMs = wal.writeTimeMs
+		w.WalSyncTimeMs = wal.syncTimeMs
+	}
 
 	return w
 }
@@ -1175,8 +1330,9 @@ func (b *Backend) collectReplication(ctx context.Context) PGReplication {
 //
 // pg_stat_database supplies blocks-hit, blocks-read, temp_bytes, deadlocks, and
 // transaction counters across every release we support. pg_stat_wal (PG14+)
-// supplies WAL byte/time counters. pg_stat_io (PG16+) supplies per-backend-type
-// I/O, which we expose only when present so callers can render a breakdown.
+// supplies WAL volume counters; PG18 supplies WAL write/fsync counters through
+// pg_stat_io. pg_stat_io (PG16+) also supplies per-backend-type relation I/O,
+// which we expose only when present so callers can render a breakdown.
 //
 // All counters are cumulative; the collector layer turns them into rates.
 func (b *Backend) collectIO(ctx context.Context, feats PGFeatures) PGIO {
@@ -1202,33 +1358,20 @@ func (b *Backend) collectIO(ctx context.Context, feats PGFeatures) PGIO {
 		logger.DebugContext(ctx, "pg_health: pg_stat_database (io) query failed", "error", err)
 	}
 
-	if err := b.readPool.QueryRow(ctx, pgHealthQueryTag+`
-		SELECT
-			COALESCE(wal_bytes::bigint, 0),
-			COALESCE(wal_buffers_full, 0),
-			COALESCE(wal_write_time, 0),
-			COALESCE(wal_sync_time, 0)
-		FROM pg_stat_wal`).Scan(
-		&io.WALBytes, &io.WALBuffersFull, &io.WALWriteTimeMs, &io.WALSyncTimeMs,
-	); err != nil {
+	wal, err := collectPGStatWAL(ctx, b.readPool, feats)
+	if err != nil {
 		logger.DebugContext(ctx, "pg_health: pg_stat_wal (io) query failed", "error", err)
+	} else {
+		io.WALBytes = wal.bytes
+		io.WALBuffersFull = wal.buffersFull
+		io.WALWriteTimeMs = wal.writeTimeMs
+		io.WALSyncTimeMs = wal.syncTimeMs
 	}
 
 	if feats.HasPgStatIO {
-		// Column subset shared by PG16 and PG17. Multiply ops by the cluster
-		// block size so the UI can show byte rates.
-		rows, err := b.readPool.Query(ctx, pgHealthQueryTag+`
-			SELECT
-				backend_type,
-				COALESCE(SUM(reads), 0),
-				COALESCE(SUM(writes), 0),
-				COALESCE(SUM(extends), 0),
-				COALESCE(SUM(hits), 0),
-				COALESCE(SUM(reads), 0) * current_setting('block_size')::bigint AS read_bytes,
-				COALESCE(SUM(writes), 0) * current_setting('block_size')::bigint AS write_bytes
-			FROM pg_stat_io
-			GROUP BY backend_type
-			ORDER BY backend_type`)
+		// Multiply relation ops by the cluster block size so the UI can show
+		// byte rates. PG18 WAL objects are collected separately above.
+		rows, err := b.readPool.Query(ctx, pgHealthQueryTag+pgStatIOByBackendQuery)
 		if err != nil {
 			logger.DebugContext(ctx, "pg_health: pg_stat_io query failed", "error", err)
 		} else {
