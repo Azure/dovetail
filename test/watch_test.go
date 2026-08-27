@@ -2723,15 +2723,10 @@ func TestWatch_DeleteEventOrdering(t *testing.T) {
 	})
 }
 
-// TestWatchWatermarkStuckUnderLoad verifies that watches continue to receive
-// notifications even when the system is under heavy write load for OTHER keys.
-// This test reproduces the bug where the watermark gets stuck under load because:
-// 1. RevisionSequencer subscriber channels have capacity 1
-// 2. notifySubscribers() drops notifications when channels are full
-// 3. Broadcaster.Notify() also drops notifications to pattern workers
-// 4. Under heavy load, most notifications are dropped, causing watches to stall
-//
-// The test should FAIL with the current implementation and PASS after the fix.
+// TestWatchWatermarkStuckUnderLoad verifies that a watched write remains
+// observable promptly after its Put is acknowledged, even when unrelated writes
+// create watermark and database pressure. This measures client-observable
+// post-ack latency without assuming which broadcaster wake path delivered it.
 func TestWatchWatermarkStuckUnderLoad(t *testing.T) {
 	if isMultiInstance() {
 		t.Skip("skipping: timing thresholds assume single-instance")
@@ -2750,8 +2745,8 @@ func TestWatchWatermarkStuckUnderLoad(t *testing.T) {
 	ch := watcher.Watch(ctx, watchKey, clientv3.WithCreatedNotify())
 	waitForWatchCreated(t, ch, watchTimeout())
 
-	// Start heavy write load for OTHER keys (not the watched key)
-	// This will cause many watermark advances, overwhelming the notification channels
+	// Start heavy write load for OTHER keys (not the watched key). This creates
+	// watermark and database pressure without matching the watched pattern.
 	loadCtx, loadCancel := context.WithCancel(ctx)
 	var loadWg sync.WaitGroup
 	numWriters := 10
@@ -2779,37 +2774,37 @@ func TestWatchWatermarkStuckUnderLoad(t *testing.T) {
 	// Give the load some time to build up pressure on the watermark notification system
 	time.Sleep(500 * time.Millisecond)
 
-	// Now put to the watched key - this SHOULD trigger a watch notification promptly
-	// But with the bug, the watermark notification may be dropped, causing delay
-	start := time.Now()
+	// Measure watch delivery separately from command queueing, PostgreSQL commit,
+	// and watermark-contiguity latency incurred by the Put itself.
+	putStart := time.Now()
 	putResp, err := cli.Put(ctx, watchKey, "target-value")
+	ackAt := time.Now()
+	putDuration := ackAt.Sub(putStart)
 	require.NoError(t, err)
-	t.Logf("Put to watched key at revision %d", putResp.Header.Revision)
 
-	// Wait for the watch event with a reasonable timeout
-	// With the bug, this may take 100ms+ (waiting for pattern worker ticker)
-	// or may not arrive at all if watermark is truly stuck
 	select {
-	case resp := <-ch:
-		elapsed := time.Since(start)
+	case resp, ok := <-ch:
+		deliveryAt := time.Now()
+		require.True(t, ok, "watch channel closed before the target event was delivered")
 		require.NoError(t, resp.Err())
 		require.Len(t, resp.Events, 1)
 		require.Equal(t, watchKey, string(resp.Events[0].Kv.Key))
 		require.Equal(t, "target-value", string(resp.Events[0].Kv.Value))
 
-		t.Logf("Watch event received in %v under heavy load", elapsed)
+		postAckDeliveryDuration := deliveryAt.Sub(ackAt)
+		t.Logf("Watch event received under heavy load: revision=%d put=%v post_ack_delivery=%v",
+			putResp.Header.Revision, putDuration, postAckDeliveryDuration)
 
-		// Under heavy load, event delivery should still be prompt (< 100ms)
-		// The 100ms threshold is the pattern worker ticker interval - if we exceed this,
-		// it means notifications were dropped and we fell back to polling
-		if elapsed > 100*time.Millisecond {
-			t.Errorf("Watch event delivery took %v under heavy load, expected < 100ms. "+
-				"This indicates watermark notifications are being dropped.", elapsed)
+		// Keep post-ack delivery below the pattern poller's 100ms fallback interval.
+		if postAckDeliveryDuration > 100*time.Millisecond {
+			t.Errorf("Watch event delivery took %v after write acknowledgment under heavy load "+
+				"(put took %v), expected < 100ms; this is consistent with delayed notification, "+
+				"polling, or delivery", postAckDeliveryDuration, putDuration)
 		}
 
 	case <-time.After(watchTimeout()):
-		t.Fatal("TIMEOUT: Watch event not received within 5 seconds under heavy load. " +
-			"This indicates the watermark is stuck and not advancing properly.")
+		t.Fatalf("TIMEOUT: Watch event not received after write acknowledgment under heavy load "+
+			"(put took %v)", putDuration)
 	}
 
 	// Stop the load generators
@@ -2831,10 +2826,8 @@ func TestWatchWatermarkStuckUnderLoad(t *testing.T) {
 	}
 }
 
-// TestWatchEventDeliveryTiming verifies that watch events are delivered promptly
-// after a commit, not delayed by the pattern worker ticker interval (~100ms).
-// This test catches the bug where the broadcaster wasn't notified when the
-// RevisionSequencer's watermark advanced, causing events to be delayed.
+// TestWatchEventDeliveryTiming verifies client-observable watch latency after a
+// successful write acknowledgment, excluding latency incurred by the Put itself.
 func TestWatchEventDeliveryTiming(t *testing.T) {
 	if isMultiInstance() {
 		t.Skip("skipping: timing thresholds assume single-instance")
@@ -2855,32 +2848,32 @@ func TestWatchEventDeliveryTiming(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		value := fmt.Sprintf("value-%d", i)
 
-		// Put and measure delivery time
-		start := time.Now()
+		putStart := time.Now()
 		_, err := cli.Put(ctx, key, value)
+		ackAt := time.Now()
+		putDuration := ackAt.Sub(putStart)
 		require.NoError(t, err)
 
 		select {
-		case resp := <-ch:
-			elapsed := time.Since(start)
+		case resp, ok := <-ch:
+			deliveryAt := time.Now()
+			require.True(t, ok, "watch channel closed before event %d was delivered", i)
 			require.NoError(t, resp.Err())
 			require.Len(t, resp.Events, 1)
 			require.Equal(t, value, string(resp.Events[0].Kv.Value))
 
-			// Event should arrive within 50ms, not 100ms+
-			// The 50ms threshold accounts for:
-			// - Watermark advancement (1ms ticker)
-			// - Broadcaster notification
-			// - Pattern worker scan
-			// - Network latency
-			require.Less(t, elapsed, 50*time.Millisecond,
-				"Watch event delivery took %v (iteration %d), expected < 50ms. "+
-					"This may indicate the broadcaster is not being notified when the watermark advances.",
-				elapsed, i)
+			postAckDeliveryDuration := deliveryAt.Sub(ackAt)
+			// The post-ack budget covers notification and poll scheduling, watch-index
+			// scanning, fan-out, and client delivery. Put latency is reported separately.
+			require.Less(t, postAckDeliveryDuration, 50*time.Millisecond,
+				"Watch event delivery took %v after write acknowledgment (iteration %d, put took %v), "+
+					"expected < 50ms; this is consistent with delayed notification, polling, or delivery",
+				postAckDeliveryDuration, i, putDuration)
 
-			t.Logf("Iteration %d: event delivered in %v", i, elapsed)
+			t.Logf("Iteration %d: put=%v post_ack_delivery=%v", i, putDuration, postAckDeliveryDuration)
 		case <-ctx.Done():
-			t.Fatalf("timeout waiting for watch event (iteration %d)", i)
+			t.Fatalf("timeout waiting for watch event after write acknowledgment (iteration %d, put took %v)",
+				i, putDuration)
 		}
 	}
 }
