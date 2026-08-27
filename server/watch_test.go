@@ -1173,7 +1173,8 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 		store:       store,
 		broadcaster: broadcaster,
 		opts: &Options{
-			MaxWatchBatchSize: maxWatchBatchSize,
+			MaxWatchBatchSize:  maxWatchBatchSize,
+			WatchFlushInterval: 10 * time.Second,
 		},
 	}
 
@@ -1192,7 +1193,8 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 		srv.stream(streamCtx2, aw, snd, false)
 	}()
 
-	// Send events one at a time with delays to ensure no batching opportunity
+	// Observe each completed delivery before queuing the next event. The long
+	// flush interval ensures the immediate event path drives delivery.
 	for i := 0; i < numEvents; i++ {
 		key := fmt.Sprintf("/test/key-%03d", i)
 		watcherInfo.ch <- watchEvent{event: &mvccpb.Event{
@@ -1205,8 +1207,13 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 				Version:        1,
 			},
 		}}
-		// Wait long enough for stream() to process and send the event
-		time.Sleep(50 * time.Millisecond)
+
+		expectedDeliveries := int64(i + 1)
+		require.Eventually(t, func() bool {
+			return atomic.LoadInt64(&watcherInfo.eventsDelivered) >= expectedDeliveries &&
+				atomic.LoadInt64(&watcherInfo.batchesSent) >= expectedDeliveries
+		}, 3*time.Second, 5*time.Millisecond,
+			"event %d must be delivered before the next event is queued", i+1)
 	}
 
 	cancel()
