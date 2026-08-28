@@ -147,19 +147,57 @@ Log level controlled via `LOG_LEVEL` env var (`DEBUG`, `INFO`, `WARN`, `ERROR`).
 
 ---
 
-## Dual-Agent Workflow (Non-Negotiable)
+## Risk-Based Workflow
 
-This repo uses a **Planner → Reviewer → Execution** model. **No code or file changes without explicit approval.**
+This repository uses direct execution for routine work and a **Planner → Reviewer → Execution** model for elevated-risk work. Routine work does not require explicit approval before commands or file changes.
 
 ### Global Rules
 
-1. No code, config, or file changes without explicit user approval.
-2. Every request must go through Planner → Reviewer before execution.
-3. Never mix planning, review, and implementation in the same response.
-4. If requirements are unclear, ask questions instead of guessing.
+1. Classify work by impact before making changes. Size or line count alone does not determine risk.
+2. Use direct execution only when all routine-work criteria apply.
+3. If any escalation trigger applies, the classification is uncertain, or the observed scope exceeds the stated intent, stop and use the elevated-risk workflow.
+4. Use the elevated-risk workflow when the user explicitly requests planning or review.
 5. Assume the repository is production-critical.
 
-### Agent Roles
+### Routine Work
+
+Work is routine only when all of these conditions hold:
+
+- The task and affected surface are clear, bounded, and understood.
+- Effects are repository-local and reversible, with no production operation or destructive command.
+- The change does not alter a public or operational contract.
+- The change has no security, authentication, cryptography, permissions, persistence, schema, migration, data-integrity, protocol, generated-artifact, cross-package architectural, or concurrency-design impact.
+- A proportional validation command is identified before editing.
+
+Routine work includes:
+
+- Focused documentation, formatting, test, small code, and small configuration changes that meet every criterion above.
+- Compatible non-sensitive dependency updates with expected module-file churn.
+- Branch maintenance and rebases on an agent-owned branch, including conflict resolution under the Multi-Agent Coordination Rules.
+
+For routine work:
+
+1. Briefly state the intent and planned validation.
+2. Execute without a Planner, Reviewer, or approval stop.
+3. Run the identified validation and summarize the result.
+4. Escalate before continuing if the scope expands or a routine-work criterion stops being true.
+
+Direct execution does not waive worktree isolation, branch ownership, conflict-handling rules, proportional validation, full pre-push tests, or separate approval before committing.
+
+### Escalation Triggers
+
+Use the elevated-risk workflow when any of these conditions apply:
+
+- Requirements, ownership, intended behavior, risk, or scope are unclear.
+- The change affects public APIs, protocols, generated code, or compatibility guarantees.
+- The change affects security, authentication, cryptography, permissions, persistence, schemas, migrations, or data integrity.
+- The change alters concurrency architecture, spans packages broadly, or requires a substantial refactor.
+- The change affects CI/CD, build or release systems, deployment, infrastructure, or production resources.
+- The action is destructive, has external side effects, or cannot be readily reversed.
+- A dependency update changes a major version, a security/authentication/cryptography/database package, the Go version or toolchain, compatibility behavior, or produces unexpected transitive churn.
+- A conflict resolution requires choosing between competing behavior or product intentions, touches an elevated-risk surface, or overlaps another agent's active ownership.
+
+### Elevated-Risk Agent Roles
 
 **Planner Agent (default mode)**
 - Analyze the request and repo context
@@ -174,8 +212,10 @@ This repo uses a **Planner → Reviewer → Execution** model. **No code or file
 
 ### Required Workflow
 
+For elevated-risk work:
+
 1. **Planner Phase** — produce a plan in the format below
-2. **Reviewer Phase** — independent critique of the plan
+2. **Reviewer Phase** — independently critique the plan
 3. **Approval Gate** — stop and wait for the user to say `"Approve plan"`, `"Revise plan"`, or `"Reject plan"`
 
 ### Planner Output Format
@@ -189,7 +229,7 @@ This repo uses a **Planner → Reviewer → Execution** model. **No code or file
 **Overall Assessment** (Approve / Needs Revision / Reject)  
 **Strengths** | **Issues & Risks** | **Required Changes** | **Optional Suggestions**
 
-### Execution Mode (after approval only)
+### Elevated-Risk Execution (after approval only)
 
 - Make minimal, scoped changes
 - Prefer small commits over large refactors
@@ -200,7 +240,7 @@ This repo uses a **Planner → Reviewer → Execution** model. **No code or file
 
 ### Conflict Resolution
 
-If user instructions conflict with this document: pause, explain the conflict, and ask for confirmation before proceeding.
+If user instructions conflict with this document, pause, explain the conflict, and ask for confirmation before proceeding. If risk classification is uncertain, use the elevated-risk workflow instead of guessing.
 
 ---
 
@@ -222,10 +262,12 @@ STRICT ISOLATION RULES:
    - Rebase your branch onto origin/main
 5. Before pushing:
    - Run full test suite
-   - Ensure no merge conflicts
-6. If conflicts exist:
-   - Stop and report
-   - Do not auto-resolve silently
+   - Ensure no unresolved merge conflicts
+6. During rebases on an agent-owned branch:
+   - Conflicts may be resolved after inspecting both sides and understanding the intended combined behavior
+   - Validate the resolved result before continuing
+   - Stop and coordinate when intent is ambiguous, an escalation trigger applies, another agent actively owns the affected work, or resolution requires a behavior or product decision
+   - Do not silently choose an uncertain resolution
 7. Generated files must not be committed unless explicitly required.
 8. Database migrations must be coordinated and serialized.
 9. Long-running tasks must not assume exclusive repository ownership.
