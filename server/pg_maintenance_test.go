@@ -94,6 +94,13 @@ func TestShouldReindex_ConsecutiveReadings(t *testing.T) {
 	assert.True(t, w.shouldReindex(idx))
 }
 
+func TestEstimateIndexBloatWithoutBackend(t *testing.T) {
+	t.Parallel()
+
+	w := &PGMaintenanceWorker{}
+	assert.Zero(t, w.estimateIndexBloat(t.Context(), "test_idx"))
+}
+
 func TestCooldownExpired(t *testing.T) {
 	t.Parallel()
 

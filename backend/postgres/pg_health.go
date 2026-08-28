@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Azure/dovetail/pkg/logger"
@@ -119,17 +121,19 @@ func detectPGFlavor(ctx context.Context, pool *pgxpool.Pool) (PGFlavor, string) 
 // PGFeatures captures one-shot probes of server version, extensions, and
 // flavor. The values are cached for the lifetime of the Backend.
 type PGFeatures struct {
-	ServerVersionNum    int      `json:"server_version_num"`
-	ServerVersionString string   `json:"server_version_string"`
-	Flavor              PGFlavor `json:"flavor"`
-	HasPgStatStatements bool     `json:"has_pg_stat_statements"`
-	HasPgStatIO         bool     `json:"has_pg_stat_io"`           // PG16+
-	HasPgStatCheckpoint bool     `json:"has_pg_stat_checkpointer"` // PG17+
-	HasPgstattuple      bool     `json:"has_pgstattuple"`
-	HasSystemStats      bool     `json:"has_system_stats"`
-	HasPgRepack         bool     `json:"has_pg_repack"`
-	HasReadAllStats     bool     `json:"has_read_all_stats"`
-	statWALSchema       pgStatWALSchema
+	ServerVersionNum     int      `json:"server_version_num"`
+	ServerVersionString  string   `json:"server_version_string"`
+	Flavor               PGFlavor `json:"flavor"`
+	HasPgStatStatements  bool     `json:"has_pg_stat_statements"`
+	HasPgStatIO          bool     `json:"has_pg_stat_io"`           // PG16+
+	HasPgStatCheckpoint  bool     `json:"has_pg_stat_checkpointer"` // PG17+
+	HasPgstattuple       bool     `json:"has_pgstattuple"`          // Both bloat functions are executable.
+	HasPgstatindex       bool     `json:"has_pgstatindex"`
+	HasPgstattupleApprox bool     `json:"has_pgstattuple_approx"`
+	HasSystemStats       bool     `json:"has_system_stats"`
+	HasPgRepack          bool     `json:"has_pg_repack"`
+	HasReadAllStats      bool     `json:"has_read_all_stats"`
+	statWALSchema        pgStatWALSchema
 }
 
 // IsVanilla reports whether the engine is plain Postgres (not Citus/CRDB/YB).
@@ -429,8 +433,17 @@ type PGHealthSnapshot struct {
 
 // pgHealthFeatureCache holds the one-shot feature detection result.
 type pgHealthFeatureCache struct {
-	once     sync.Once
-	features PGFeatures
+	once                      sync.Once
+	features                  PGFeatures
+	pgstattupleSchema         string
+	pgstatindexDisabled       atomic.Bool
+	pgstattupleApproxDisabled atomic.Bool
+}
+
+type pgstattupleCapabilities struct {
+	schema               string
+	hasPgstatindex       bool
+	hasPgstattupleApprox bool
 }
 
 // Package-level cache keyed by pool pointer is unnecessary; the Backend struct
@@ -448,9 +461,15 @@ var (
 // Features returns cached, one-shot feature detection results. Safe for
 // concurrent use.
 func (b *Backend) Features(ctx context.Context) PGFeatures {
+	return b.loadFeatureCache(ctx).effectiveFeatures()
+}
+
+func (b *Backend) loadFeatureCache(ctx context.Context) *pgHealthFeatureCache {
 	cache := getFeatureCache(b.readPool)
 	cache.once.Do(func() {
-		cache.features = detectFeatures(ctx, b.readPool)
+		var capabilities pgstattupleCapabilities
+		cache.features, capabilities = detectFeatures(ctx, b.readPool)
+		cache.pgstattupleSchema = capabilities.schema
 		logger.InfoContext(ctx, "PG health: detected features",
 			"flavor", cache.features.Flavor,
 			"version", cache.features.ServerVersionString,
@@ -459,12 +478,26 @@ func (b *Backend) Features(ctx context.Context) PGFeatures {
 			"pg_stat_io", cache.features.HasPgStatIO,
 			"pg_stat_checkpointer", cache.features.HasPgStatCheckpoint,
 			"pgstattuple", cache.features.HasPgstattuple,
+			"pgstatindex", cache.features.HasPgstatindex,
+			"pgstattuple_approx", cache.features.HasPgstattupleApprox,
 			"pg_repack", cache.features.HasPgRepack,
 			"system_stats", cache.features.HasSystemStats,
 			"read_all_stats", cache.features.HasReadAllStats,
 		)
 	})
-	return cache.features
+	return cache
+}
+
+func (c *pgHealthFeatureCache) effectiveFeatures() PGFeatures {
+	features := c.features
+	if c.pgstatindexDisabled.Load() {
+		features.HasPgstatindex = false
+	}
+	if c.pgstattupleApproxDisabled.Load() {
+		features.HasPgstattupleApprox = false
+	}
+	features.HasPgstattuple = features.HasPgstatindex && features.HasPgstattupleApprox
+	return features
 }
 
 func getFeatureCache(pool *pgxpool.Pool) *pgHealthFeatureCache {
@@ -517,8 +550,8 @@ func detectPGStatWALSchema(ctx context.Context, queryer pgHealthQueryRower, serv
 	}
 }
 
-func detectFeatures(ctx context.Context, pool *pgxpool.Pool) PGFeatures {
-	ctx, cancel := context.WithTimeout(ctx, pgHealthFastQueryTimeout)
+func detectFeatures(ctx context.Context, pool *pgxpool.Pool) (PGFeatures, pgstattupleCapabilities) {
+	featureCtx, cancel := context.WithTimeout(ctx, pgHealthFastQueryTimeout)
 	defer cancel()
 
 	var f PGFeatures
@@ -527,11 +560,11 @@ func detectFeatures(ctx context.Context, pool *pgxpool.Pool) PGFeatures {
 	// server_version_num and version() — also use the version() string to sniff
 	// non-vanilla flavors.
 	var versionStr string
-	if err := pool.QueryRow(ctx, pgHealthQueryTag+"SHOW server_version_num").Scan(&versionStr); err == nil {
+	if err := pool.QueryRow(featureCtx, pgHealthQueryTag+"SHOW server_version_num").Scan(&versionStr); err == nil {
 		fmt.Sscanf(versionStr, "%d", &f.ServerVersionNum)
 	}
-	f.Flavor, f.ServerVersionString = detectPGFlavor(ctx, pool)
-	f.statWALSchema = detectPGStatWALSchema(ctx, pool, f.ServerVersionNum)
+	f.Flavor, f.ServerVersionString = detectPGFlavor(featureCtx, pool)
+	f.statWALSchema = detectPGStatWALSchema(featureCtx, pool, f.ServerVersionNum)
 
 	// Extension presence — fail silently on each probe.
 	// First, attempt to auto-install extensions that are available (present in
@@ -540,36 +573,114 @@ func detectFeatures(ctx context.Context, pool *pgxpool.Pool) PGFeatures {
 	// is not in shared_preload_libraries, the CREATE will fail silently.
 	for _, ext := range []string{"pg_stat_statements", "pgstattuple", "system_stats", "pg_repack"} {
 		var available bool
-		_ = pool.QueryRow(ctx, pgHealthQueryTag+
+		_ = pool.QueryRow(featureCtx, pgHealthQueryTag+
 			"SELECT EXISTS(SELECT 1 FROM pg_available_extensions WHERE name = $1) "+
 			"AND NOT EXISTS(SELECT 1 FROM pg_extension WHERE extname = $1)", ext).Scan(&available)
 		if available {
-			_, _ = pool.Exec(ctx, pgHealthQueryTag+"CREATE EXTENSION IF NOT EXISTS "+ext)
+			_, _ = pool.Exec(featureCtx, pgHealthQueryTag+"CREATE EXTENSION IF NOT EXISTS "+ext)
 		}
 	}
 
-	_ = pool.QueryRow(ctx, pgHealthQueryTag+
+	_ = pool.QueryRow(featureCtx, pgHealthQueryTag+
 		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements')").Scan(&f.HasPgStatStatements)
-	_ = pool.QueryRow(ctx, pgHealthQueryTag+
-		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pgstattuple')").Scan(&f.HasPgstattuple)
-	_ = pool.QueryRow(ctx, pgHealthQueryTag+
+	_ = pool.QueryRow(featureCtx, pgHealthQueryTag+
 		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'system_stats')").Scan(&f.HasSystemStats)
-	_ = pool.QueryRow(ctx, pgHealthQueryTag+
+	_ = pool.QueryRow(featureCtx, pgHealthQueryTag+
 		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pg_repack')").Scan(&f.HasPgRepack)
 
 	// pg_stat_io is PG16+ — check by class catalog rather than version so we
 	// also handle backports.
-	_ = pool.QueryRow(ctx, pgHealthQueryTag+
+	_ = pool.QueryRow(featureCtx, pgHealthQueryTag+
 		"SELECT EXISTS(SELECT 1 FROM pg_class WHERE relname = 'pg_stat_io')").Scan(&f.HasPgStatIO)
-	_ = pool.QueryRow(ctx, pgHealthQueryTag+
+	_ = pool.QueryRow(featureCtx, pgHealthQueryTag+
 		"SELECT EXISTS(SELECT 1 FROM pg_class WHERE relname = 'pg_stat_checkpointer')").Scan(&f.HasPgStatCheckpoint)
 
 	// pg_read_all_stats role-membership check — a missing membership only
 	// affects pg_stat_activity visibility, not correctness.
-	_ = pool.QueryRow(ctx, pgHealthQueryTag+
+	_ = pool.QueryRow(featureCtx, pgHealthQueryTag+
 		"SELECT pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')").Scan(&f.HasReadAllStats)
 
-	return f
+	capabilities := detectPgstattupleCapabilitiesWithRetry(ctx, pool)
+	f.HasPgstatindex = capabilities.hasPgstatindex
+	f.HasPgstattupleApprox = capabilities.hasPgstattupleApprox
+	f.HasPgstattuple = f.HasPgstatindex && f.HasPgstattupleApprox
+
+	return f, capabilities
+}
+
+func detectPgstattupleCapabilitiesWithRetry(ctx context.Context, queryer pgHealthQueryRower) pgstattupleCapabilities {
+	for range 2 {
+		probeCtx, cancel := context.WithTimeout(ctx, pgHealthFastQueryTimeout)
+		capabilities, err := detectPgstattupleCapabilities(probeCtx, queryer)
+		cancel()
+		if err == nil {
+			return capabilities
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return pgstattupleCapabilities{}
+}
+
+func detectPgstattupleCapabilities(ctx context.Context, queryer pgHealthQueryRower) (pgstattupleCapabilities, error) {
+	var capabilities pgstattupleCapabilities
+	err := queryer.QueryRow(ctx, pgHealthQueryTag+`
+		SELECT n.nspname,
+		       COALESCE(bool_or(
+		           has_schema_privilege(n.oid, 'USAGE')
+		           AND has_function_privilege(p.oid, 'EXECUTE')
+		       ) FILTER (
+		           WHERE p.proname = 'pgstatindex' AND p.prokind = 'f'
+		             AND p.pronargs = 1 AND p.proargtypes[0] = 'regclass'::regtype
+		       ), false),
+		       COALESCE(bool_or(
+		           has_schema_privilege(n.oid, 'USAGE')
+		           AND has_function_privilege(p.oid, 'EXECUTE')
+		       ) FILTER (
+		           WHERE p.proname = 'pgstattuple_approx' AND p.prokind = 'f'
+		             AND p.pronargs = 1 AND p.proargtypes[0] = 'regclass'::regtype
+		       ), false)
+		FROM pg_extension e
+		JOIN pg_namespace n ON n.oid = e.extnamespace
+		LEFT JOIN pg_depend d
+		  ON d.refclassid = 'pg_extension'::regclass
+		 AND d.refobjid = e.oid
+		 AND d.classid = 'pg_proc'::regclass
+		 AND d.deptype = 'e'
+		LEFT JOIN pg_proc p
+		  ON p.oid = d.objid
+		 AND p.pronamespace = e.extnamespace
+		WHERE e.extname = 'pgstattuple'
+		GROUP BY n.nspname`).Scan(
+		&capabilities.schema,
+		&capabilities.hasPgstatindex,
+		&capabilities.hasPgstattupleApprox,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return pgstattupleCapabilities{}, nil
+	}
+	return capabilities, err
+}
+
+func isPgstattupleCapabilityError(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return pgErr.Code == "42501" || pgErr.Code == "42883"
+}
+
+func (c *pgHealthFeatureCache) disablePgstatindex(ctx context.Context, err error) {
+	if c.pgstatindexDisabled.CompareAndSwap(false, true) {
+		logger.WarnContext(ctx, "pg_health: pgstatindex unavailable; using heuristic index bloat", "error", err)
+	}
+}
+
+func (c *pgHealthFeatureCache) disablePgstattupleApprox(ctx context.Context, err error) {
+	if c.pgstattupleApproxDisabled.CompareAndSwap(false, true) {
+		logger.WarnContext(ctx, "pg_health: pgstattuple_approx unavailable; using heuristic table bloat", "error", err)
+	}
 }
 
 // PGHealth gathers a full snapshot. Callers that only need a section may use
@@ -587,6 +698,7 @@ func (b *Backend) PGHealth(ctx context.Context) PGHealthSnapshot {
 	snap.Replication = b.collectReplication(ctx)
 	snap.IO = b.collectIO(ctx, feats)
 	snap.Host = b.collectHost(ctx, feats)
+	snap.Features = b.Features(ctx)
 	return snap
 }
 
@@ -900,6 +1012,7 @@ func (b *Backend) collectVacuum(ctx context.Context) PGVacuum {
 func (b *Backend) collectIndexes(ctx context.Context, feats PGFeatures) PGIndexes {
 	ctx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
 	defer cancel()
+	cache := b.loadFeatureCache(ctx)
 
 	var out PGIndexes
 	rows, err := b.readPool.Query(ctx, pgHealthQueryTag+`
@@ -926,33 +1039,56 @@ func (b *Backend) collectIndexes(ctx context.Context, feats PGFeatures) PGIndexe
 		if err := rows.Scan(&ih.IndexName, &ih.TableName, &ih.SizeBytes, &ih.IndexScans, &ih.IsValid); err != nil {
 			continue
 		}
-		if feats.HasPgstattuple {
-			ih.BloatEstimate = pgstattupleIndexBloat(ctx, b.readPool, ih.IndexName)
-		} else {
-			ih.BloatEstimate = heuristicIndexBloat(ctx, b.readPool, ih.IndexName)
-		}
+		ih.BloatEstimate = estimateIndexBloat(ctx, b.readPool, cache, feats, ih.IndexName)
 		out.Indexes = append(out.Indexes, ih)
 	}
 	return out
 }
 
-func pgstattupleIndexBloat(ctx context.Context, pool *pgxpool.Pool, indexName string) float64 {
-	var leafFrag float64
-	// Argument must be a regclass; use quote_ident to be safe.
-	err := pool.QueryRow(ctx, pgHealthQueryTag+
-		"SELECT leaf_fragmentation FROM pgstatindex(quote_ident($1)::regclass)", indexName).Scan(&leafFrag)
-	if err != nil {
-		return 0
-	}
-	return leafFrag / 100.0
+// EstimateIndexBloat estimates bloat for one public index using pgstatindex
+// when available and the pg_class heuristic otherwise.
+func (b *Backend) EstimateIndexBloat(ctx context.Context, indexName string) float64 {
+	feats := b.Features(ctx)
+	return estimateIndexBloat(ctx, b.readPool, getFeatureCache(b.readPool), feats, indexName)
 }
 
-func heuristicIndexBloat(ctx context.Context, pool *pgxpool.Pool, indexName string) float64 {
+func estimateIndexBloat(ctx context.Context, queryer pgHealthQueryRower, cache *pgHealthFeatureCache, feats PGFeatures, indexName string) float64 {
+	effective := cache.effectiveFeatures()
+	if !feats.HasPgstatindex || !effective.HasPgstatindex || cache.pgstattupleSchema == "" {
+		return heuristicIndexBloat(ctx, queryer, indexName)
+	}
+
+	function := pgx.Identifier{cache.pgstattupleSchema, "pgstatindex"}.Sanitize()
+	bloat, err := pgstattupleIndexBloat(ctx, queryer, function, indexName)
+	if err == nil {
+		return bloat
+	}
+	if isPgstattupleCapabilityError(err) {
+		cache.disablePgstatindex(ctx, err)
+		return heuristicIndexBloat(ctx, queryer, indexName)
+	}
+	return 0
+}
+
+func pgstattupleIndexBloat(ctx context.Context, queryer pgHealthQueryRower, function, indexName string) (float64, error) {
+	var leafFrag float64
+	indexRegclass := pgx.Identifier{"public", indexName}.Sanitize()
+	err := queryer.QueryRow(ctx, pgHealthQueryTag+
+		"SELECT leaf_fragmentation FROM "+function+"($1::regclass)", indexRegclass).Scan(&leafFrag)
+	if err != nil {
+		return 0, err
+	}
+	return leafFrag / 100.0, nil
+}
+
+func heuristicIndexBloat(ctx context.Context, queryer pgHealthQueryRower, indexName string) float64 {
 	var actualSize int64
 	var reltuples float64
-	err := pool.QueryRow(ctx, pgHealthQueryTag+`
+	err := queryer.QueryRow(ctx, pgHealthQueryTag+`
 		SELECT pg_relation_size(c.oid), c.reltuples
-		FROM pg_class c WHERE c.relname = $1`, indexName).Scan(&actualSize, &reltuples)
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relname = $1`, indexName).Scan(&actualSize, &reltuples)
 	if err != nil || actualSize == 0 || reltuples <= 0 {
 		return 0
 	}
@@ -1594,6 +1730,46 @@ type pgBloatSample struct {
 	reclaimable int64
 }
 
+func heuristicBloatSamples(leaves []pgBloatLeaf) []pgBloatSample {
+	samples := make([]pgBloatSample, 0, len(leaves))
+	for _, leaf := range leaves {
+		sample := pgBloatSample{table: leaf.table, totalBytes: leaf.totalBytes}
+		if total := leaf.liveTuples + leaf.deadTuples; total > 0 {
+			sample.reclaimable = int64(float64(leaf.heapBytes) * float64(leaf.deadTuples) / float64(total))
+		}
+		samples = append(samples, sample)
+	}
+	return samples
+}
+
+func collectBloatSamples(ctx context.Context, queryer pgHealthQueryRower, cache *pgHealthFeatureCache, feats PGFeatures, leaves []pgBloatLeaf) ([]pgBloatSample, string) {
+	effective := cache.effectiveFeatures()
+	if !feats.HasPgstattupleApprox || !effective.HasPgstattupleApprox || cache.pgstattupleSchema == "" {
+		return heuristicBloatSamples(leaves), "pg_stat_user_tables"
+	}
+
+	function := pgx.Identifier{cache.pgstattupleSchema, "pgstattuple_approx"}.Sanitize()
+	samples := make([]pgBloatSample, 0, len(leaves))
+	for _, leaf := range leaves {
+		sample := pgBloatSample{table: leaf.table, totalBytes: leaf.totalBytes}
+		queryCtx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
+		var dead, free float64
+		err := queryer.QueryRow(queryCtx, pgHealthQueryTag+
+			"SELECT dead_tuple_len, approx_free_space FROM "+function+"($1::regclass)", leaf.oid).Scan(&dead, &free)
+		cancel()
+		if err != nil {
+			if isPgstattupleCapabilityError(err) {
+				cache.disablePgstattupleApprox(ctx, err)
+				return heuristicBloatSamples(leaves), "pg_stat_user_tables"
+			}
+			continue
+		}
+		sample.reclaimable = int64(dead + free)
+		samples = append(samples, sample)
+	}
+	return samples, "pgstattuple_approx"
+}
+
 // selectBloatLeaves chooses physical leaves in stable table/leaf round-robin
 // order. The budget is global, including unpartitioned tables.
 func selectBloatLeaves(leaves [][]pgBloatLeaf, budget, cursor int) ([]pgBloatLeaf, int) {
@@ -1710,25 +1886,7 @@ func (b *Backend) CollectTableBloatRoundRobin(ctx context.Context, feats PGFeatu
 	}
 
 	selected, nextCursor := selectBloatLeaves(leaves, partitionLeafBudget, cursor)
-	samples := make([]pgBloatSample, 0, len(selected))
-	method := "pg_stat_user_tables"
-	for _, leaf := range selected {
-		sample := pgBloatSample{table: leaf.table, totalBytes: leaf.totalBytes}
-		if feats.HasPgstattuple {
-			method = "pgstattuple_approx"
-			queryCtx, cancel := context.WithTimeout(ctx, pgHealthSlowQueryTimeout)
-			var dead, free float64
-			err := b.readPool.QueryRow(queryCtx, pgHealthQueryTag+
-				"SELECT dead_tuple_len, approx_free_space FROM pgstattuple_approx($1::oid)", leaf.oid).Scan(&dead, &free)
-			cancel()
-			if err != nil {
-				continue
-			}
-			sample.reclaimable = int64(dead + free)
-		} else if total := leaf.liveTuples + leaf.deadTuples; total > 0 {
-			sample.reclaimable = int64(float64(leaf.heapBytes) * float64(leaf.deadTuples) / float64(total))
-		}
-		samples = append(samples, sample)
-	}
+	cache := b.loadFeatureCache(ctx)
+	samples, method := collectBloatSamples(ctx, b.readPool, cache, feats, selected)
 	return summarizeBloat(tables, leaves, samples, method), nextCursor
 }

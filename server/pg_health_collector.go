@@ -176,7 +176,7 @@ func (c *PGHealthCollector) collectSlow(ctx context.Context) {
 	// goroutine before the ticker loop begins.
 	c.slowTickCount++
 	if c.slowTickCount > 1 && c.slowTickCount%4 == 1 {
-		logger.Info("collecting table bloat via pgstattuple", "has_pgstattuple", feats.HasPgstattuple)
+		logger.Info("collecting table bloat", "has_pgstattuple_approx", feats.HasPgstattupleApprox)
 		var bloat []postgres.PGTableBloat
 		bloat, c.bloatLeafCursor = c.backend.CollectTableBloatRoundRobin(
 			ctx,
@@ -197,6 +197,7 @@ func (c *PGHealthCollector) collectSlow(ctx context.Context) {
 	c.writeJSON(categoryPGBGWriterWAL, withTimestamp(bgw))
 	c.writeJSON(categoryPGReplication, withTimestamp(repl))
 	c.writeJSON(categoryPGIO, withTimestamp(io))
+	c.writeFeatures(ctx)
 }
 
 // computeHostRates fills in disk/network per-second rates by diffing against
