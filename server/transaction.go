@@ -20,7 +20,7 @@ import (
 var (
 	// watchIndexWritesPool holds []*backend.WatchIndexEntry slices for watch index operations
 	watchIndexWritesPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			s := make([]*backend.WatchIndexEntry, 0, 192) // 64 * 3 typical multiplier
 			return &s
 		},
