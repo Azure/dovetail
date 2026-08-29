@@ -129,18 +129,19 @@ func writeJSON(w http.ResponseWriter, v any) {
 	}
 }
 
-// handleMetrics returns the latest snapshot for all categories.
-// GET /admin/api/metrics
-func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request) {
+// respondLatestSnapshots handles method validation and writes a JSON object
+// mapping each category name to its latest snapshot. It handles method
+// validation and nil-store gracefully.
+func (h *Handler) respondLatestSnapshots(w http.ResponseWriter, r *http.Request, cats []string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	result := make(map[string]json.RawMessage, len(categories))
+	result := make(map[string]json.RawMessage, len(cats))
 
 	if h.store != nil {
-		for _, cat := range categories {
+		for _, cat := range cats {
 			data, err := h.store.ReadLatest(cat)
 			if err != nil || data == nil {
 				continue
@@ -150,6 +151,12 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, result)
+}
+
+// handleMetrics returns the latest snapshot for all categories.
+// GET /admin/api/metrics
+func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	h.respondLatestSnapshots(w, r, categories)
 }
 
 // handleHistory returns time-series data for a category over a duration.
@@ -239,21 +246,5 @@ func (h *Handler) handleMaintenanceStatus(w http.ResponseWriter, r *http.Request
 // trip instead of nine.
 // GET /admin/api/pg/health
 func (h *Handler) handlePGHealth(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	result := make(map[string]json.RawMessage, len(pgCategories))
-	if h.store != nil {
-		for _, cat := range pgCategories {
-			data, err := h.store.ReadLatest(cat)
-			if err != nil || data == nil {
-				continue
-			}
-			result[cat] = json.RawMessage(data)
-		}
-	}
-
-	writeJSON(w, result)
+	h.respondLatestSnapshots(w, r, pgCategories)
 }
