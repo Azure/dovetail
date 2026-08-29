@@ -69,8 +69,8 @@ func TestClusterHandler_MemberList(t *testing.T) {
 				Port: "2379",
 			},
 			clusterInfo: clusterInfo{
-				clusterId: 123,
-				memberId:  456,
+				clusterID: 123,
+				memberID:  456,
 				raftTerm:  789,
 			},
 			storeRevision:   100,
@@ -82,8 +82,8 @@ func TestClusterHandler_MemberList(t *testing.T) {
 				Port: "8080",
 			},
 			clusterInfo: clusterInfo{
-				clusterId: 1,
-				memberId:  2,
+				clusterID: 1,
+				memberID:  2,
 				raftTerm:  3,
 			},
 			storeRevision:   50,
@@ -108,11 +108,11 @@ func TestClusterHandler_MemberList(t *testing.T) {
 			}
 
 			// Check header
-			if resp.Header.ClusterId != tt.clusterInfo.clusterId {
-				t.Errorf("Header.ClusterId = %d, want %d", resp.Header.ClusterId, tt.clusterInfo.clusterId)
+			if resp.Header.ClusterId != tt.clusterInfo.clusterID {
+				t.Errorf("Header.ClusterId = %d, want %d", resp.Header.ClusterId, tt.clusterInfo.clusterID)
 			}
-			if resp.Header.MemberId != tt.clusterInfo.memberId {
-				t.Errorf("Header.MemberId = %d, want %d", resp.Header.MemberId, tt.clusterInfo.memberId)
+			if resp.Header.MemberId != tt.clusterInfo.memberID {
+				t.Errorf("Header.MemberId = %d, want %d", resp.Header.MemberId, tt.clusterInfo.memberID)
 			}
 			if resp.Header.Revision != tt.storeRevision {
 				t.Errorf("Header.Revision = %d, want %d", resp.Header.Revision, tt.storeRevision)
@@ -128,8 +128,8 @@ func TestClusterHandler_MemberList(t *testing.T) {
 
 			if len(resp.Members) > 0 {
 				member := resp.Members[0]
-				if member.ID != tt.clusterInfo.memberId {
-					t.Errorf("Member.ID = %d, want %d", member.ID, tt.clusterInfo.memberId)
+				if member.ID != tt.clusterInfo.memberID {
+					t.Errorf("Member.ID = %d, want %d", member.ID, tt.clusterInfo.memberID)
 				}
 				if member.Name != "dovetail-member" {
 					t.Errorf("Member.Name = %q, want %q", member.Name, "dovetail-member")

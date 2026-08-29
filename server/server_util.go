@@ -250,8 +250,8 @@ func effectiveRevision(store Storer) int64 {
 
 func newResponseHeaderRevision(clusterInfo clusterInfo, rev int64) *etcdserverpb.ResponseHeader {
 	return &etcdserverpb.ResponseHeader{
-		ClusterId: clusterInfo.clusterId,
-		MemberId:  clusterInfo.memberId,
+		ClusterId: clusterInfo.clusterID,
+		MemberId:  clusterInfo.memberID,
 		Revision:  rev,
 		RaftTerm:  clusterInfo.raftTerm,
 	}

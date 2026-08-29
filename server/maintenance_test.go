@@ -214,7 +214,7 @@ func TestSnapshot_SendsSHA256Checksum(t *testing.T) {
 	// Create handler
 	handler := &maintenanceHandler{
 		clusterInfo: clusterInfo{
-			memberId: 1,
+			memberID: 1,
 			raftTerm: 1,
 		},
 		store: mockStore,

@@ -227,8 +227,8 @@ type Options struct {
 }
 
 type clusterInfo struct {
-	clusterId uint64
-	memberId  uint64
+	clusterID uint64
+	memberID  uint64
 	raftTerm  uint64
 }
 
@@ -342,8 +342,8 @@ func NewServer(opts *Options) (*Server, error) {
 		return nil, err
 	}
 	info := clusterInfo{
-		clusterId: opts.Backend.GetClusterID(),
-		memberId:  rand.Uint64(),
+		clusterID: opts.Backend.GetClusterID(),
+		memberID:  rand.Uint64(),
 		raftTerm:  1,
 	}
 
@@ -1403,8 +1403,8 @@ func (s *Server) errorLoggingStreamInterceptor(
 
 func (s *Server) setCommonHeaders(hdr *etcdserverpb.ResponseHeader) {
 	hdr.RaftTerm = s.clusterInfo.raftTerm
-	hdr.ClusterId = s.clusterInfo.clusterId
-	hdr.MemberId = s.clusterInfo.memberId
+	hdr.ClusterId = s.clusterInfo.clusterID
+	hdr.MemberId = s.clusterInfo.memberID
 }
 
 // slowOperationThresholdValue returns the configured slow operation threshold,
