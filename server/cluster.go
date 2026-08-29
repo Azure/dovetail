@@ -22,7 +22,7 @@ type clusterHandler struct {
 func (s *clusterHandler) MemberList(_ context.Context, _ *etcdserverpb.MemberListRequest) (*etcdserverpb.MemberListResponse, error) {
 	// Return a fake but valid member list for Kubernetes compatibility
 	member := &etcdserverpb.Member{
-		ID:         s.clusterInfo.memberId,
+		ID:         s.clusterInfo.memberID,
 		Name:       "dovetail-member",
 		PeerURLs:   []string{"http://localhost:2380"},
 		ClientURLs: []string{"http://localhost:" + s.opts.Port},

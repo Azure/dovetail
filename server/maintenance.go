@@ -59,7 +59,7 @@ func (s *maintenanceHandler) Status(ctx context.Context, _ *etcdserverpb.StatusR
 		Header:           newResponseHeaderRevision(s.clusterInfo, revision),
 		Version:          "3.6.12",
 		DbSize:           dbSize,
-		Leader:           s.clusterInfo.memberId,
+		Leader:           s.clusterInfo.memberID,
 		RaftIndex:        uint64(revision),
 		RaftTerm:         s.clusterInfo.raftTerm,
 		RaftAppliedIndex: uint64(revision),
@@ -113,7 +113,7 @@ func (s *maintenanceHandler) Snapshot(req *etcdserverpb.SnapshotRequest, stream 
 
 	// Export to bbolt file
 	result, err := snapshot.Export(ctx, source, tmpPath, snapshot.ExportOptions{
-		MemberID: s.clusterInfo.memberId,
+		MemberID: s.clusterInfo.memberID,
 		RaftTerm: s.clusterInfo.raftTerm,
 	})
 	if err != nil {

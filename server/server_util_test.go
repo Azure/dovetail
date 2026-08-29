@@ -137,8 +137,8 @@ func TestNewResponseHeaderRevision(t *testing.T) {
 		{
 			name: "basic cluster info",
 			cluster: clusterInfo{
-				clusterId: 123,
-				memberId:  456,
+				clusterID: 123,
+				memberID:  456,
 				raftTerm:  789,
 			},
 			revision: 100,
@@ -146,8 +146,8 @@ func TestNewResponseHeaderRevision(t *testing.T) {
 		{
 			name: "zero values",
 			cluster: clusterInfo{
-				clusterId: 0,
-				memberId:  0,
+				clusterID: 0,
+				memberID:  0,
 				raftTerm:  0,
 			},
 			revision: 0,
@@ -155,8 +155,8 @@ func TestNewResponseHeaderRevision(t *testing.T) {
 		{
 			name: "large values",
 			cluster: clusterInfo{
-				clusterId: 0xFFFFFFFFFFFFFFFF,
-				memberId:  0xFFFFFFFFFFFFFFFF,
+				clusterID: 0xFFFFFFFFFFFFFFFF,
+				memberID:  0xFFFFFFFFFFFFFFFF,
 				raftTerm:  0xFFFFFFFFFFFFFFFF,
 			},
 			revision: 9223372036854775807,
@@ -168,11 +168,11 @@ func TestNewResponseHeaderRevision(t *testing.T) {
 			t.Parallel()
 			header := newResponseHeaderRevision(tt.cluster, tt.revision)
 
-			if header.ClusterId != tt.cluster.clusterId {
-				t.Errorf("ClusterId = %d, want %d", header.ClusterId, tt.cluster.clusterId)
+			if header.ClusterId != tt.cluster.clusterID {
+				t.Errorf("ClusterId = %d, want %d", header.ClusterId, tt.cluster.clusterID)
 			}
-			if header.MemberId != tt.cluster.memberId {
-				t.Errorf("MemberId = %d, want %d", header.MemberId, tt.cluster.memberId)
+			if header.MemberId != tt.cluster.memberID {
+				t.Errorf("MemberId = %d, want %d", header.MemberId, tt.cluster.memberID)
 			}
 			if header.Revision != tt.revision {
 				t.Errorf("Revision = %d, want %d", header.Revision, tt.revision)
