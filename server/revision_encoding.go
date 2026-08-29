@@ -24,7 +24,7 @@ const (
 
 // packBufPool provides reusable buffers for packing RevisionEntry structs.
 var packBufPool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		buf := make([]byte, packBufferPoolSize)
 		return &buf
 	},
@@ -54,7 +54,7 @@ type RevisionEntry struct {
 // revisionEntryPool provides reusable RevisionEntry structs to reduce allocations.
 // Used in Unpack() and UnpackPooled() for temporary RevisionEntry structs.
 var revisionEntryPool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		return &RevisionEntry{}
 	},
 }
@@ -296,7 +296,7 @@ func (p PackedRevisionEntry) Unpack() (*RevisionEntry, error) {
 
 // unpackVarDataPool provides reusable byte slices for variable-length data in Unpack.
 var unpackVarDataPool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		buf := make([]byte, unpackVarDataPoolSize)
 		return &buf
 	},
