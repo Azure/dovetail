@@ -11,7 +11,7 @@
 #
 # Kubernetes version is pinned to match the other e2e stacks (v1.33.0).
 
-FROM ubuntu:22.04
+FROM ubuntu:26.04
 
 ARG K8S_VERSION=1.33.0
 ARG K8S_APT_MINOR=v1.33
