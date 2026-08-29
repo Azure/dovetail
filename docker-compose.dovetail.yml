@@ -19,7 +19,7 @@
 
 services:
   postgres:
-    image: postgres:15
+    image: postgres:18
     container_name: dovetail-postgres
     ports:
       - "5432:5432"
