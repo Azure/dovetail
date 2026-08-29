@@ -267,15 +267,7 @@ func buildDirectLatestQuery(opts *backend.RangeQueryOptions, safeRevision int64)
 }
 
 func buildDirectLatestQueryWithBranchOrder(opts *backend.RangeQueryOptions, safeRevision int64, orderedBranches bool) (string, []interface{}) {
-	whereClause := "l.key >= $1 AND l.event_type = 0"
-	args := []interface{}{opts.StartKey}
-	argNum := 2
-
-	if len(opts.EndKey) > 0 {
-		whereClause += fmt.Sprintf(" AND l.key < $%d", argNum)
-		args = append(args, opts.EndKey)
-		argNum++
-	}
+	whereClause, args, argNum := buildWhereClause(opts)
 
 	// Resolve the value source and FROM clause. kv_latest is metadata-only; the
 	// value lives in kv_events (source of truth).
@@ -347,8 +339,13 @@ func buildDirectLatestQueryWithBranchOrder(opts *backend.RangeQueryOptions, safe
 	return query, args
 }
 
-// buildCountQuery builds a COUNT(*) query for CountOnly mode and pagination totals.
-func buildCountQuery(opts *backend.RangeQueryOptions, safeRevision int64) (string, []interface{}) {
+// buildWhereClause constructs the shared WHERE clause, args, and next arg
+// index for range queries. It handles key bounds common to both
+// buildDirectLatestQueryWithBranchOrder and buildCountQuery.
+//
+// Lease expiration is NOT filtered — expired-lease keys remain visible until
+// the background expiration worker generates a DELETE event, matching etcd semantics.
+func buildWhereClause(opts *backend.RangeQueryOptions) (string, []interface{}, int) {
 	whereClause := "l.key >= $1 AND l.event_type = 0"
 	args := []interface{}{opts.StartKey}
 	argNum := 2
@@ -358,6 +355,13 @@ func buildCountQuery(opts *backend.RangeQueryOptions, safeRevision int64) (strin
 		args = append(args, opts.EndKey)
 		argNum++
 	}
+
+	return whereClause, args, argNum
+}
+
+// buildCountQuery builds a COUNT(*) query for CountOnly mode and pagination totals.
+func buildCountQuery(opts *backend.RangeQueryOptions, safeRevision int64) (string, []interface{}) {
+	whereClause, args, argNum := buildWhereClause(opts)
 
 	cteClause := ""
 	fromClause := "kv_latest l"
