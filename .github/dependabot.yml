@@ -1,25 +1,109 @@
-# To get started with Dependabot version updates, you'll need to specify which
-# package ecosystems to update and where the package manifests are located.
-# Please see the documentation for all configuration options:
-# https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
-
 version: 2
 updates:
   - package-ecosystem: "gomod"
     directory: "/"
     schedule:
       interval: "daily"
+      time: "05:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 10
+    groups:
+      etcd-modules:
+        applies-to: "version-updates"
+        patterns:
+          - "go.etcd.io/etcd/*"
+      grpc-protobuf:
+        applies-to: "version-updates"
+        patterns:
+          - "google.golang.org/grpc"
+          - "google.golang.org/protobuf"
+          - "google.golang.org/genproto/googleapis/api"
+          - "google.golang.org/genproto/googleapis/rpc"
+        update-types:
+          - "minor"
+          - "patch"
+      opentelemetry:
+        applies-to: "version-updates"
+        patterns:
+          - "go.opentelemetry.io/*"
+        update-types:
+          - "minor"
+          - "patch"
+      golang-x:
+        applies-to: "version-updates"
+        patterns:
+          - "golang.org/x/*"
+        update-types:
+          - "minor"
+          - "patch"
+      go-minor-patch:
+        applies-to: "version-updates"
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "npm"
+    directory: "/docs-site"
+    schedule:
+      interval: "daily"
+      time: "06:00"
+      timezone: "Etc/UTC"
+    groups:
+      docusaurus:
+        applies-to: "version-updates"
+        patterns:
+          - "@docusaurus/*"
+      react:
+        applies-to: "version-updates"
+        patterns:
+          - "react"
+          - "react-dom"
+      docs-minor-patch:
+        applies-to: "version-updates"
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "daily"
+      time: "07:00"
+      timezone: "Etc/UTC"
     groups:
-      codeql-action:
+      actions-minor-patch:
+        applies-to: "version-updates"
         patterns:
-          - "github/codeql-action/*"
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
 
-  - package-ecosystem: "docker"
+  - package-ecosystem: "docker-compose"
     directory: "/"
     schedule:
       interval: "daily"
+      time: "08:00"
+      timezone: "Etc/UTC"
+    groups:
+      # Image-only PRs must also coordinate every Kubernetes version pin in the
+      # Compose files and the kubeadm-watch harness before they are merged.
+      kubernetes-control-plane:
+        applies-to: "version-updates"
+        patterns:
+          - "kube-apiserver"
+          - "kube-controller-manager"
+          - "kube-scheduler"
+
+  - package-ecosystem: "docker"
+    directories:
+      - "/"
+      - "/packaging/kubeadm-watch"
+    schedule:
+      interval: "daily"
+      time: "09:00"
+      timezone: "Etc/UTC"
