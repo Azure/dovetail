@@ -149,7 +149,7 @@ services:
       - k8s-control-plane
 
   kube-apiserver:
-    image: registry.k8s.io/kube-apiserver:v1.33.0
+    image: registry.k8s.io/kube-apiserver:v1.37.0
     container_name: dovetail-kube-apiserver
     ports:
       - "6444:6443"
@@ -214,7 +214,7 @@ services:
         condition: service_completed_successfully
 
   kube-controller-manager:
-    image: registry.k8s.io/kube-controller-manager:v1.33.0
+    image: registry.k8s.io/kube-controller-manager:v1.37.0
     container_name: dovetail-kube-controller-manager
     ports:
       - "10257:10257"
@@ -243,7 +243,7 @@ services:
       - k8s-control-plane
 
   kube-scheduler:
-    image: registry.k8s.io/kube-scheduler:v1.33.0
+    image: registry.k8s.io/kube-scheduler:v1.37.0
     container_name: dovetail-kube-scheduler
     ports:
       - "10259:10259"
