@@ -538,8 +538,8 @@ func NewWatcherInfo(watchID, startRev int64, key []byte, rangeEnd []byte, prevKv
 		cancelFn:              cancel,
 		ch:                    make(chan watchEvent, watcherEventChannelBufferSize), // Buffered channel to handle bursts
 		startRev:              startRev,
-		key:                   append([]byte(nil), key...),
-		rangeEnd:              append([]byte(nil), rangeEnd...),
+		key:                   bytes.Clone(key),
+		rangeEnd:              bytes.Clone(rangeEnd),
 		prevKv:                prevKv,
 		progressNotify:        progressNotify,
 		filters:               filters,
@@ -2318,8 +2318,8 @@ func (b *DefaultBroadcaster) buildEventFromWatchIndexEntry(ctx context.Context, 
 		}
 		if prevEvent != nil {
 			event.PrevKv = &mvccpb.KeyValue{
-				Key:            append([]byte(nil), prevEvent.Key...),
-				Value:          append([]byte(nil), prevEvent.Value...),
+				Key:            bytes.Clone(prevEvent.Key),
+				Value:          bytes.Clone(prevEvent.Value),
 				CreateRevision: prevEvent.CreateRevision,
 				ModRevision:    prevEvent.ModRevision,
 				Version:        prevEvent.Version,
