@@ -1,6 +1,6 @@
 services:
   k8s-init:
-    image: ubuntu:22.04
+    image: ubuntu:26.04
     container_name: dovetail-k8s-init
     volumes:
       - k8s-certs:/etc/kubernetes/pki

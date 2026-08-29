@@ -3,7 +3,7 @@
 # can be reused when switching from etcd to dovetail.
 services:
   k8s-init:
-    image: ubuntu:22.04
+    image: ubuntu:26.04
     container_name: etcd-k8s-init
     volumes:
       - k8s-certs:/etc/kubernetes/pki
