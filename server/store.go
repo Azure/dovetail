@@ -831,6 +831,17 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 	// Broadcast compaction advance to other instances via pg_notify
 	s.broadcastCompaction(revision)
 
+	// Wait for all active peer instances to acknowledge the new compacted revision.
+	// This ensures Compact does not return until every live peer has applied the
+	// new value in its own watch_registry_ack heartbeat, preventing a race where
+	// a Range request routed to a peer returns pre-compaction data.
+	if s.watchRegistry != nil {
+		if err := s.watchRegistry.WaitForPeerCompactionAck(ctx, revision, compactionTimeout); err != nil {
+			logger.WarnContext(ctx, "Failed to wait for peer compaction ack",
+				"revision", revision, "error", err)
+		}
+	}
+
 	return nil
 }
 

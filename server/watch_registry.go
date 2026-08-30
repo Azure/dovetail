@@ -1285,7 +1285,7 @@ func (wr *WatchRegistry) ackCurrentVersion(version int64) {
 	}
 	defer txn.Rollback()
 
-	if err := txn.UpdateWatchRegistryAck(ctx, wr.instanceID, version, wr.startupEpoch); err != nil {
+	if err := txn.UpdateWatchRegistryAck(ctx, wr.instanceID, version, wr.startupEpoch, wr.store.CompactedRevision()); err != nil {
 		logger.Warn("WatchRegistry: Failed to update ack", "error", err, "version", version)
 		return
 	}
@@ -1425,6 +1425,109 @@ func (wr *WatchRegistry) checkPeerAcks(ctx context.Context, version int64) (bool
 	}
 
 	return pendingPeers == 0, nil
+}
+
+// checkPeerCompactionAcks determines whether all active peer instances have
+// acknowledged a compacted revision >= the given target. Active peers are
+// discovered from watch_registry_ack (fresh heartbeats, excluding self).
+// Returns true if there are no active peers or all active peers have
+// compacted_revision >= target.
+func (wr *WatchRegistry) checkPeerCompactionAcks(ctx context.Context, revision int64) (bool, error) {
+	if wr.pool == nil {
+		return true, nil // No pool — cannot check, assume all acked
+	}
+
+	rows, err := wr.pool.Query(ctx, `
+		SELECT instance_id, compacted_revision,
+		       EXTRACT(EPOCH FROM heartbeat_at) * 1000000000
+		FROM watch_registry_ack
+	`)
+	if err != nil {
+		return false, fmt.Errorf("failed to query peer compaction acks: %w", err)
+	}
+	defer rows.Close()
+
+	now := time.Now().UnixNano()
+	pendingPeers := 0
+	for rows.Next() {
+		var instanceID string
+		var compactedRevision int64
+		var heartbeatNanos float64
+		if err := rows.Scan(&instanceID, &compactedRevision, &heartbeatNanos); err != nil {
+			return false, fmt.Errorf("failed to scan peer compaction ack: %w", err)
+		}
+		if instanceID == wr.instanceID {
+			continue // Skip self
+		}
+		age := time.Duration(now - int64(heartbeatNanos))
+		if age >= wr.registryTTL {
+			continue // Stale entry — peer is dead or silent, skip
+		}
+		if compactedRevision < revision {
+			pendingPeers++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("peer compaction ack iteration error: %w", err)
+	}
+
+	return pendingPeers == 0, nil
+}
+
+// WaitForPeerCompactionAck blocks until all active peer instances have reported
+// a compacted_revision >= the given revision in watch_registry_ack, or the
+// context deadline expires. This is called by SetCompactedRevision after
+// committing the new compacted revision and broadcasting via pg_notify, ensuring
+// that Compact does not return until all live peers have applied the new value.
+//
+// The wait relies on peers' regular UpdateWatchRegistryAck heartbeats (fired on
+// every commit pipeline tick) which now include the current compacted_revision.
+// Typical lag is a single tick interval (single-digit milliseconds).
+//
+// On timeout or error the function fails-open (logs a warning, returns nil)
+// so that a slow or unresponsive peer does not block the caller indefinitely.
+func (wr *WatchRegistry) WaitForPeerCompactionAck(ctx context.Context, revision int64, timeout time.Duration) error {
+	if wr.store == nil {
+		return nil // Test mode
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	for {
+		allAcked, err := wr.checkPeerCompactionAcks(waitCtx, revision)
+		if err != nil {
+			if waitCtx.Err() != nil {
+				logger.WarnContext(ctx, "WatchRegistry: Peer compaction ack wait timed out, proceeding anyway",
+					"compactedRevision", revision,
+					"timeout", timeout)
+				return nil // Fail-open
+			}
+			logger.WarnContext(ctx, "WatchRegistry: Error checking peer compaction acks, proceeding anyway",
+				"compactedRevision", revision,
+				"error", err)
+			return nil // Fail-open on transient errors
+		}
+		if allAcked {
+			return nil
+		}
+
+		// Wait for an ack notification (reuse the same channel as watch registry acks
+		// since peers broadcast on every heartbeat tick) or a short poll interval.
+		select {
+		case <-waitCtx.Done():
+			logger.WarnContext(ctx, "WatchRegistry: Peer compaction ack wait timed out, proceeding anyway",
+				"compactedRevision", revision,
+				"timeout", timeout)
+			return nil // Fail-open
+		case <-wr.ackNotifyCh:
+			// A peer heartbeated — re-check compaction acks.
+		case <-time.After(10 * time.Millisecond):
+			// Poll interval: don't rely solely on ack notifications since
+			// compaction acks are piggy-backed on the heartbeat, not signalled
+			// separately. This bounds worst-case wait to one heartbeat interval.
+		}
+	}
 }
 
 // startCleanupLoop periodically removes stale pattern registrations

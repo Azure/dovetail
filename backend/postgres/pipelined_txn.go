@@ -389,14 +389,19 @@ func (t *PipelinedTxn) IncrementWatchRegistryVersion(ctx context.Context) (int64
 	return version, nil
 }
 
-// UpdateWatchRegistryAck records that an instance has acknowledged a watch registry version.
-func (t *PipelinedTxn) UpdateWatchRegistryAck(ctx context.Context, instanceID string, version int64, startupEpoch int64) error {
+// UpdateWatchRegistryAck records that an instance has acknowledged a watch registry version
+// and its current compacted revision. The compacted_revision is used by SetCompactedRevision
+// to wait for all peers to acknowledge a new compaction before returning.
+func (t *PipelinedTxn) UpdateWatchRegistryAck(ctx context.Context, instanceID string, version int64, startupEpoch int64, compactedRevision int64) error {
 	_, err := t.conn.Exec(ctx, `
-		INSERT INTO watch_registry_ack (instance_id, acked_version, startup_epoch, heartbeat_at)
-		VALUES ($1, $2, $3, now())
+		INSERT INTO watch_registry_ack (instance_id, acked_version, startup_epoch, heartbeat_at, compacted_revision)
+		VALUES ($1, $2, $3, now(), $4)
 		ON CONFLICT (instance_id)
-		DO UPDATE SET acked_version = GREATEST(watch_registry_ack.acked_version, $2), startup_epoch = $3, heartbeat_at = now()
-	`, instanceID, version, startupEpoch)
+		DO UPDATE SET acked_version = GREATEST(watch_registry_ack.acked_version, $2),
+		              startup_epoch = $3,
+		              heartbeat_at = now(),
+		              compacted_revision = GREATEST(watch_registry_ack.compacted_revision, $4)
+	`, instanceID, version, startupEpoch, compactedRevision)
 	if err != nil {
 		return fmt.Errorf("failed to update watch registry ack: %w", err)
 	}
