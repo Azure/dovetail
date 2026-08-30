@@ -861,17 +861,33 @@ func createWatchRegistryVersionTables(ctx context.Context, pool *pgxpool.Pool) e
 		return fmt.Errorf("failed to seed watch_registry_version: %w", err)
 	}
 
-	// Per-instance ack table: each instance records the latest version it has loaded.
+	// Per-instance ack table: each instance records the latest version it has loaded
+	// and the compacted revision it has applied. The compacted_revision column is used
+	// by SetCompactedRevision to wait for all peers to acknowledge the new compaction
+	// before returning, ensuring no peer serves pre-compaction data after Compact returns.
 	_, err = pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS watch_registry_ack (
 			instance_id TEXT PRIMARY KEY,
 			acked_version BIGINT NOT NULL DEFAULT 0,
 			startup_epoch BIGINT NOT NULL DEFAULT 0,
-			heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT now()
+			heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			compacted_revision BIGINT NOT NULL DEFAULT 0
 		)
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to create watch_registry_ack table: %w", err)
+	}
+
+	// Migration: add compacted_revision column to existing watch_registry_ack tables.
+	// ALTER TABLE IF EXISTS ... ADD COLUMN IF NOT EXISTS is idempotent — safe to run
+	// on fresh databases (where the CREATE TABLE above already includes the column)
+	// and on existing databases that pre-date this column.
+	_, err = pool.Exec(ctx, `
+		ALTER TABLE watch_registry_ack
+		ADD COLUMN IF NOT EXISTS compacted_revision BIGINT NOT NULL DEFAULT 0
+	`)
+	if err != nil {
+		return fmt.Errorf("failed to add compacted_revision to watch_registry_ack: %w", err)
 	}
 
 	return nil

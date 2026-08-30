@@ -414,9 +414,10 @@ type Txn interface {
 	// and returns the new version. Called within the same transaction as pattern registration.
 	IncrementWatchRegistryVersion(ctx context.Context) (int64, error)
 
-	// UpdateWatchRegistryAck records that this instance has acknowledged a watch registry version.
-	// Uses upsert semantics (INSERT ... ON CONFLICT DO UPDATE).
-	UpdateWatchRegistryAck(ctx context.Context, instanceID string, version int64, startupEpoch int64) error
+	// UpdateWatchRegistryAck records that this instance has acknowledged a watch registry version
+	// and its current compacted revision. The compacted_revision field is polled by
+	// SetCompactedRevision to ensure all peers have applied a new compaction before returning.
+	UpdateWatchRegistryAck(ctx context.Context, instanceID string, version int64, startupEpoch int64, compactedRevision int64) error
 
 	// CleanupStaleWatchRegistryAcks removes ack entries with heartbeat older than the given time.
 	// Returns the number of entries removed.
