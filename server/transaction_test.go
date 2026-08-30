@@ -20,19 +20,43 @@ func TestEventToPackedEntry(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name      string
-		eventType int8
-		wantType  mvccpb.Event_EventType
+		name          string
+		eventType     backend.EventType
+		wantType      mvccpb.Event_EventType
+		wantKey       []byte
+		wantRevision  int64
+		wantCreateRev int64
+		wantModRev    int64
+		wantVersion   int64
+		wantLease     int64
+		wantEventID   int64
+		wantValue     []byte
 	}{
 		{
-			name:      "PUT event",
-			eventType: 0, // EventTypePut
-			wantType:  mvccpb.PUT,
+			name:          "PUT event",
+			eventType:     backend.EventTypePut,
+			wantType:      mvccpb.PUT,
+			wantKey:       []byte("testkey"),
+			wantRevision:  100,
+			wantCreateRev: 50,
+			wantModRev:    100,
+			wantVersion:   2,
+			wantLease:     7,
+			wantEventID:   123,
+			wantValue:     []byte("testvalue"),
 		},
 		{
-			name:      "DELETE event",
-			eventType: 1, // EventTypeDelete
-			wantType:  mvccpb.DELETE,
+			name:          "DELETE event",
+			eventType:     backend.EventTypeDelete,
+			wantType:      mvccpb.DELETE,
+			wantKey:       []byte("delkey"),
+			wantRevision:  200,
+			wantCreateRev: 10,
+			wantModRev:    200,
+			wantVersion:   5,
+			wantLease:     0,
+			wantEventID:   456,
+			wantValue:     []byte{},
 		},
 	}
 
@@ -40,33 +64,29 @@ func TestEventToPackedEntry(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			event := &struct {
-				EventID        int64
-				Key            []byte
-				EventKey       []byte
-				Revision       int64
-				CreateRevision int64
-				ModRevision    int64
-				Version        int64
-				LeaseID        int64
-				Value          []byte
-				EventType      int8
-			}{
-				EventID:        123,
-				Key:            []byte("testkey"),
-				EventKey:       []byte("eventkey"),
-				Revision:       100,
-				CreateRevision: 50,
-				ModRevision:    100,
-				Version:        2,
-				LeaseID:        0,
-				Value:          []byte("testvalue"),
+			event := &backend.Event{
+				EventID:        tt.wantEventID,
+				Key:            tt.wantKey,
+				Revision:       tt.wantRevision,
+				CreateRevision: tt.wantCreateRev,
+				ModRevision:    tt.wantModRev,
+				Version:        tt.wantVersion,
+				LeaseID:        tt.wantLease,
+				Value:          tt.wantValue,
 				EventType:      tt.eventType,
 			}
 
-			// Note: eventToPackedEntry is tested indirectly through Transaction.GetLatest
-			// Since it's a conversion function, we verify the inputs match the output format
-			_ = event
+			packed := eventToPackedEntry(event)
+
+			assert.Equal(t, tt.wantType, packed.EventType(), "event type mismatch")
+			assert.Equal(t, tt.wantKey, packed.Key(), "key mismatch")
+			assert.Equal(t, tt.wantRevision, packed.Revision(), "revision mismatch")
+			assert.Equal(t, tt.wantCreateRev, packed.CreateRevision(), "create revision mismatch")
+			assert.Equal(t, tt.wantModRev, packed.ModRevision(), "mod revision mismatch")
+			assert.Equal(t, tt.wantVersion, packed.Version(), "version mismatch")
+			assert.Equal(t, tt.wantLease, packed.Lease(), "lease mismatch")
+			assert.Equal(t, tt.wantEventID, packed.EventID(), "event ID mismatch")
+			assert.Equal(t, tt.wantValue, packed.Value(), "value mismatch")
 		})
 	}
 }
