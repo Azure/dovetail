@@ -122,6 +122,26 @@ func DefaultConfig() *Config {
 	}
 }
 
+// formatLevelLabel converts a zerolog level string to a short 3-character label.
+// It is used as zerolog.ConsoleWriter.FormatLevel to match the tint output style.
+func formatLevelLabel(i interface{}) string {
+	if ll, ok := i.(string); ok {
+		switch ll {
+		case zerolog.LevelDebugValue:
+			return "DBG"
+		case zerolog.LevelInfoValue:
+			return "INF"
+		case zerolog.LevelWarnValue:
+			return "WRN"
+		case zerolog.LevelErrorValue:
+			return "ERR"
+		default:
+			return strings.ToUpper(ll)[:3]
+		}
+	}
+	return "???"
+}
+
 // New creates a new logger with the given configuration
 func New(config *Config) *Logger {
 	if config == nil {
@@ -169,23 +189,7 @@ func New(config *Config) *Logger {
 		}
 
 		// Configure level format to match tint output (DBG, INF, WRN, ERR)
-		cw.FormatLevel = func(i interface{}) string {
-			if ll, ok := i.(string); ok {
-				switch ll {
-				case zerolog.LevelDebugValue:
-					return "DBG"
-				case zerolog.LevelInfoValue:
-					return "INF"
-				case zerolog.LevelWarnValue:
-					return "WRN"
-				case zerolog.LevelErrorValue:
-					return "ERR"
-				default:
-					return strings.ToUpper(ll)[:3]
-				}
-			}
-			return "???"
-		}
+		cw.FormatLevel = formatLevelLabel
 		baseWriter = cw
 	}
 
