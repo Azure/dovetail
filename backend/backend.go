@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+// Package backend defines the storage interfaces and types used by the Dovetail
+// server. Concrete implementations (e.g. the PostgreSQL backend) satisfy these
+// interfaces to provide pluggable persistence layers.
 package backend
 
 import (
@@ -86,7 +89,9 @@ type LeaseGrant struct {
 type EventType int16
 
 const (
-	EventTypePut    EventType = 0
+	// EventTypePut indicates a key was created or updated.
+	EventTypePut EventType = 0
+	// EventTypeDelete indicates a key was deleted.
 	EventTypeDelete EventType = 1
 )
 
@@ -156,9 +161,12 @@ type DeleteCandidate struct {
 type WatchPatternType int16
 
 const (
-	WatchPatternExact  WatchPatternType = 0
+	// WatchPatternExact matches a single exact key.
+	WatchPatternExact WatchPatternType = 0
+	// WatchPatternPrefix matches all keys with a given prefix.
 	WatchPatternPrefix WatchPatternType = 1
-	WatchPatternRange  WatchPatternType = 2
+	// WatchPatternRange matches all keys in a half-open [start, end) range.
+	WatchPatternRange WatchPatternType = 2
 )
 
 // DefaultWatchIndexScanLimit is the default maximum number of entries returned
@@ -697,10 +705,15 @@ type LeasePoolBackend interface {
 type SortTarget int
 
 const (
+	// SortByKey sorts results by the key field.
 	SortByKey SortTarget = iota
+	// SortByCreate sorts results by creation revision.
 	SortByCreate
+	// SortByMod sorts results by modification revision.
 	SortByMod
+	// SortByVersion sorts results by version count.
 	SortByVersion
+	// SortByValue sorts results by the value field.
 	SortByValue
 )
 
@@ -708,7 +721,9 @@ const (
 type SortOrder int
 
 const (
+	// SortAscend sorts results in ascending order.
 	SortAscend SortOrder = iota
+	// SortDescend sorts results in descending order.
 	SortDescend
 )
 
