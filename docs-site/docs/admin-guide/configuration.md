@@ -47,6 +47,7 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | `--trusted-ca-file` | `DOVETAIL_TRUSTED_CA_FILE` | | Path to CA certificate for client verification. |
 | `--trusted-ca-key` | `DOVETAIL_TRUSTED_CA_KEY` | | Path to the trusted CA private key (PEM, PKCS8) used to issue intra-cluster peer certificates. |
 | `--client-cert-auth` | `DOVETAIL_CLIENT_CERT_AUTH` | `false` | Enable client certificate authentication. |
+| `--client-cert-expected-uri-san` | `DOVETAIL_CLIENT_CERT_EXPECTED_URI_SAN` | | Require this exact URI SAN in verified client certificates. Requires `--client-cert-auth`. |
 
 ### Admin Dashboard Flags
 

@@ -27,6 +27,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&certFile, "cert-file", "", "")
 	cmd.Flags().StringVar(&keyFile, "key-file", "", "")
 	cmd.Flags().BoolVar(&clientCertAuth, "client-cert-auth", false, "")
+	cmd.Flags().StringVar(&clientCertExpectedURISAN, "client-cert-expected-uri-san", "", "")
 	cmd.Flags().StringVar(&trustedCAFile, "trusted-ca-file", "", "")
 	cmd.Flags().StringVar(&trustedCAKeyFile, "trusted-ca-key", "", "")
 	cmd.Flags().StringVar(&backendType, "backend", "postgres", "")
@@ -227,6 +228,7 @@ func resetFlags() {
 	certFile = ""
 	keyFile = ""
 	clientCertAuth = false
+	clientCertExpectedURISAN = ""
 	trustedCAFile = ""
 	trustedCAKeyFile = ""
 	backendType = ""
@@ -421,6 +423,19 @@ func TestResolveEnvVars(t *testing.T) {
 			envVars:   map[string]string{"DOVETAIL_CLIENT_CERT_AUTH": "false"},
 			checkFlag: "client-cert-auth",
 			want:      "false",
+		},
+		{
+			name:      "expected client URI SAN env var",
+			envVars:   map[string]string{"DOVETAIL_CLIENT_CERT_EXPECTED_URI_SAN": "spiffe://example.org/ns/default/sa/dovetail"},
+			checkFlag: "client-cert-expected-uri-san",
+			want:      "spiffe://example.org/ns/default/sa/dovetail",
+		},
+		{
+			name:      "expected client URI SAN CLI overrides env var",
+			envVars:   map[string]string{"DOVETAIL_CLIENT_CERT_EXPECTED_URI_SAN": "spiffe://example.org/env"},
+			cliArgs:   []string{"--client-cert-expected-uri-san=spiffe://example.org/cli"},
+			checkFlag: "client-cert-expected-uri-san",
+			want:      "spiffe://example.org/cli",
 		},
 		{
 			name:      "int64 env var for max-request-bytes",

@@ -68,11 +68,12 @@ type Options struct {
 	MaxWatchBatchSize int
 
 	// TLS configuration
-	CertFile         string // Path to server TLS certificate
-	KeyFile          string // Path to server TLS private key
-	ClientCertAuth   bool   // Enable client certificate authentication
-	TrustedCAFile    string // Path to trusted CA certificate for client cert verification
-	TrustedCAKeyFile string // Path to trusted CA private key (used to issue intra-cluster peer certs)
+	CertFile                 string // Path to server TLS certificate
+	KeyFile                  string // Path to server TLS private key
+	ClientCertAuth           bool   // Enable client certificate authentication
+	ClientCertExpectedURISAN string // Required URI SAN in verified client certificates (empty disables the restriction)
+	TrustedCAFile            string // Path to trusted CA certificate for client cert verification
+	TrustedCAKeyFile         string // Path to trusted CA private key (used to issue intra-cluster peer certs)
 
 	// Batching configuration
 	WriteBatchSize      int  // Maximum commands per write batch
@@ -494,8 +495,11 @@ func resolveNotifier(opts *Options, pgBackend *postgres.Backend) Notifier {
 	}
 }
 
-// configureTLS creates a TLS configuration based on the server options
+// configureTLS creates a TLS configuration based on the server options.
 func (s *Server) configureTLS() (*tls.Config, error) {
+	if err := validateExpectedClientCertURISANOptions(s.opts); err != nil {
+		return nil, err
+	}
 	if s.opts.CertFile == "" || s.opts.KeyFile == "" {
 		return nil, nil // No TLS configuration
 	}
@@ -532,6 +536,12 @@ func (s *Server) configureTLS() (*tls.Config, error) {
 		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
 		tlsConfig.ClientCAs = caCertPool
 		s.trustedCAPool = caCertPool
+	}
+	if s.opts.ClientCertExpectedURISAN != "" {
+		expected := s.opts.ClientCertExpectedURISAN
+		tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
+			return requireExpectedClientCertURISAN(state, expected)
+		}
 	}
 
 	return tlsConfig, nil

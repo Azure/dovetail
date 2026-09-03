@@ -18,6 +18,7 @@ Use these flags to configure TLS on the Dovetail server.
 | `--trusted-ca-file` | | Path to the CA certificate for client verification. |
 | `--trusted-ca-key` | | Path to the trusted CA private key (PEM, PKCS8) used to issue intra-cluster peer certificates. |
 | `--client-cert-auth` | `false` | Enable client certificate authentication (mTLS). |
+| `--client-cert-expected-uri-san` | | Require this exact URI SAN in verified client certificates. |
 
 ## Deployment Modes
 
@@ -61,6 +62,30 @@ etcdctl \
   --key=/path/to/client.key \
   get /key
 ```
+
+### Restrict Clients by URI SAN
+
+To admit only clients with a specific URI identity, set
+`--client-cert-expected-uri-san` in addition to the normal mTLS flags:
+
+```bash
+dovetail \
+  --postgres-dsn="..." \
+  --cert-file=/etc/dovetail/server.crt \
+  --key-file=/etc/dovetail/server.key \
+  --trusted-ca-file=/etc/dovetail/ca.crt \
+  --client-cert-auth \
+  --client-cert-expected-uri-san=spiffe://example.org/ns/default/sa/dovetail
+```
+
+The option is disabled by default. When set, Dovetail first performs normal
+client certificate verification and then requires an exact, case-sensitive
+match in a URI SAN on the verified leaf certificate. DNS SANs, common names,
+and SANs on intermediate certificates do not satisfy the requirement.
+
+The URI must be an absolute ASCII URI, such as a SPIFFE ID. The current
+`dovetail-ctl tls create-client-cert` command does not add URI SANs; use a
+client certificate issued by an external PKI when enabling this restriction.
 
 ## Intra-Cluster TLS
 

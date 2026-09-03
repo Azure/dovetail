@@ -69,6 +69,11 @@
 # CLI flag: --client-cert-auth
 #DOVETAIL_CLIENT_CERT_AUTH=false
 
+# Optional exact URI SAN required in verified client certificates. This is
+# disabled when empty and requires DOVETAIL_CLIENT_CERT_AUTH=true.
+# CLI flag: --client-cert-expected-uri-san
+#DOVETAIL_CLIENT_CERT_EXPECTED_URI_SAN=
+
 # Path to CA certificate for verifying client certificates.
 # CLI flag: --trusted-ca-file
 #DOVETAIL_TRUSTED_CA_FILE=
