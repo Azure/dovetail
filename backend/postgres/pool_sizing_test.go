@@ -65,3 +65,110 @@ func TestComputePoolBudget_LeavesLargeHeadroomForDirectReads(t *testing.T) {
 	// Headroom should be well over half the pool.
 	assert.Greater(t, budget.Headroom, budget.PoolSize/2, "headroom should dominate the pool")
 }
+
+func TestResolvePoolSizing(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		total     int32
+		overrides PoolSizingOverrides
+		want      ResolvedPoolSizing
+		wantErr   string
+	}{
+		{
+			name:  "current default budget preserves current pool sizes",
+			total: 378,
+			want: ResolvedPoolSizing{
+				Total: 378, WriteMax: 100, WriteMin: 10, ReadEnvelopeMax: 150,
+				ReadMax: 113, ReadMin: 10, WatchMax: 37, WatchMin: 18,
+				LeaseMax: 128, LeaseMin: 5, ReplayConcurrency: 11, Allocated: 378,
+			},
+		},
+		{
+			name:  "rounding preserves total",
+			total: 100,
+			want: ResolvedPoolSizing{
+				Total: 100, WriteMax: 26, WriteMin: 10, ReadEnvelopeMax: 40,
+				ReadMax: 30, ReadMin: 10, WatchMax: 10, WatchMin: 5,
+				LeaseMax: 34, LeaseMin: 5, ReplayConcurrency: 4, Allocated: 100,
+			},
+		},
+		{
+			name:  "explicit maxima overlay generated defaults without rebalancing",
+			total: 100,
+			overrides: PoolSizingOverrides{
+				WriteMax: PoolSizeOverride{Value: 20, Set: true},
+				LeaseMax: PoolSizeOverride{Value: 0, Set: true},
+			},
+			want: ResolvedPoolSizing{
+				Total: 100, WriteMax: 20, WriteMin: 10, ReadEnvelopeMax: 40,
+				ReadMax: 30, ReadMin: 10, WatchMax: 10, WatchMin: 5,
+				LeaseMax: 0, LeaseMin: 0, ReplayConcurrency: 4, Allocated: 60, Unused: 40,
+			},
+		},
+		{
+			name:  "explicit watch replay and minima overlay generated defaults",
+			total: 100,
+			overrides: PoolSizingOverrides{
+				WatchMax: PoolIntOverride{Value: 8, Set: true},
+				WatchMin: PoolIntOverride{Value: 3, Set: true},
+				Replay:   PoolIntOverride{Value: 5, Set: true},
+				ReadMin:  PoolSizeOverride{Value: 7, Set: true},
+			},
+			want: ResolvedPoolSizing{
+				Total: 100, WriteMax: 26, WriteMin: 10, ReadEnvelopeMax: 40,
+				ReadMax: 32, ReadMin: 7, WatchMax: 8, WatchMin: 3,
+				LeaseMax: 34, LeaseMin: 5, ReplayConcurrency: 5, Allocated: 100,
+			},
+		},
+		{
+			name:  "over budget override fails",
+			total: 100,
+			overrides: PoolSizingOverrides{
+				WriteMax: PoolSizeOverride{Value: 50, Set: true},
+			},
+			wantErr: "connection pool budget exceeds --postgres-max-connections",
+		},
+		{
+			name:  "explicit minimum above resolved maximum fails",
+			total: 100,
+			overrides: PoolSizingOverrides{
+				LeaseMax: PoolSizeOverride{Value: 4, Set: true},
+				LeaseMin: PoolSizeOverride{Value: 5, Set: true},
+			},
+			wantErr: "lease pool minimum",
+		},
+		{name: "negative total fails", total: -1, wantErr: "must be positive"},
+		{
+			name:  "negative watch maximum fails",
+			total: 100,
+			overrides: PoolSizingOverrides{
+				WatchMax: PoolIntOverride{Value: -1, Set: true},
+			},
+			wantErr: "watch pool maximum",
+		},
+		{
+			name:  "negative replay concurrency fails",
+			total: 100,
+			overrides: PoolSizingOverrides{
+				Replay: PoolIntOverride{Value: -1, Set: true},
+			},
+			wantErr: "replay concurrency",
+		},
+		{name: "small total fails read headroom", total: 10, wantErr: "read pool budget"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ResolvePoolSizing(tt.total, tt.overrides)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}

@@ -94,9 +94,10 @@ var (
 	trustedCAFile            string
 	trustedCAKeyFile         string
 	// Backend configuration
-	backendType     string
-	postgresDSN     string
-	postgresDSNFile string
+	backendType            string
+	postgresDSN            string
+	postgresDSNFile        string
+	postgresMaxConnections int32
 	// Logging configuration
 	jsonLogs bool
 	// Request limits
@@ -274,6 +275,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "canonical-prefix-shadow-verify-interval", envVar: "DOVETAIL_CANONICAL_PREFIX_SHADOW_VERIFY_INTERVAL"},
 
 	// Connection pools
+	{flag: "postgres-max-connections", envVar: "DOVETAIL_POSTGRES_MAX_CONNECTIONS"},
 	{flag: "write-pool-max-conns", envVar: "DOVETAIL_WRITE_POOL_MAX_CONNS"},
 	{flag: "write-pool-min-conns", envVar: "DOVETAIL_WRITE_POOL_MIN_CONNS"},
 	{flag: "read-pool-max-conns", envVar: "DOVETAIL_READ_POOL_MAX_CONNS"},
@@ -465,6 +467,40 @@ func resolveEnvVars(cmd *cobra.Command) error {
 	return nil
 }
 
+func configuredFlagSource(cmd *cobra.Command, flagName, envVar string) (bool, string) {
+	if f := lookupFlag(cmd, flagName); f != nil && f.Changed {
+		return true, "flag"
+	}
+	if os.Getenv(envVar) != "" {
+		return true, "environment"
+	}
+	return false, "default"
+}
+
+func buildPoolSizingOverrides(cmd *cobra.Command) postgresbackend.PoolSizingOverrides {
+	writeMaxSet, _ := configuredFlagSource(cmd, "write-pool-max-conns", "DOVETAIL_WRITE_POOL_MAX_CONNS")
+	writeMinSet, _ := configuredFlagSource(cmd, "write-pool-min-conns", "DOVETAIL_WRITE_POOL_MIN_CONNS")
+	readMaxSet, _ := configuredFlagSource(cmd, "read-pool-max-conns", "DOVETAIL_READ_POOL_MAX_CONNS")
+	readMinSet, _ := configuredFlagSource(cmd, "read-pool-min-conns", "DOVETAIL_READ_POOL_MIN_CONNS")
+	leaseMaxSet, _ := configuredFlagSource(cmd, "lease-pool-max-conns", "DOVETAIL_LEASE_POOL_MAX_CONNS")
+	leaseMinSet, _ := configuredFlagSource(cmd, "lease-pool-min-conns", "DOVETAIL_LEASE_POOL_MIN_CONNS")
+	watchMaxSet, _ := configuredFlagSource(cmd, "watch-pool-max-conns", "DOVETAIL_WATCH_POOL_MAX_CONNS")
+	watchMinSet, _ := configuredFlagSource(cmd, "watch-pool-min-conns", "DOVETAIL_WATCH_POOL_MIN_CONNS")
+	replaySet, _ := configuredFlagSource(cmd, "max-replay-concurrency", "DOVETAIL_MAX_REPLAY_CONCURRENCY")
+
+	return postgresbackend.PoolSizingOverrides{
+		WriteMax: postgresbackend.PoolSizeOverride{Value: writePoolMaxConns, Set: writeMaxSet},
+		WriteMin: postgresbackend.PoolSizeOverride{Value: writePoolMinConns, Set: writeMinSet},
+		ReadMax:  postgresbackend.PoolSizeOverride{Value: readPoolMaxConns, Set: readMaxSet},
+		ReadMin:  postgresbackend.PoolSizeOverride{Value: readPoolMinConns, Set: readMinSet},
+		LeaseMax: postgresbackend.PoolSizeOverride{Value: leasePoolMaxConns, Set: leaseMaxSet},
+		LeaseMin: postgresbackend.PoolSizeOverride{Value: leasePoolMinConns, Set: leaseMinSet},
+		WatchMax: postgresbackend.PoolIntOverride{Value: watchPoolMaxConns, Set: watchMaxSet},
+		WatchMin: postgresbackend.PoolIntOverride{Value: watchPoolMinConns, Set: watchMinSet},
+		Replay:   postgresbackend.PoolIntOverride{Value: maxReplayConcurrency, Set: replaySet},
+	}
+}
+
 // resolvePostgresDSN resolves the PostgreSQL connection string from all possible
 // sources with conflict detection.
 //
@@ -574,6 +610,7 @@ func main() {
 	rootCmd.Flags().StringVar(&backendType, "backend", "postgres", "Backend type: postgres")
 	rootCmd.Flags().StringVar(&postgresDSN, "postgres-dsn", "", "PostgreSQL connection string (insecure: visible in ps)")
 	rootCmd.Flags().StringVar(&postgresDSNFile, "postgres-dsn-file", "", "Path to file containing PostgreSQL connection string")
+	rootCmd.Flags().Int32Var(&postgresMaxConnections, "postgres-max-connections", 0, "Total PostgreSQL connections available to this Dovetail instance (0 = detect, then fall back to compiled defaults)")
 
 	// Logging flags
 	rootCmd.PersistentFlags().BoolVar(&jsonLogs, "json-logs", false, "Output logs as JSON instead of human-readable format")
@@ -1043,36 +1080,64 @@ func runServer(cmd *cobra.Command, args []string) error {
 			return err
 		}
 
-		// Build pool configuration from resolved flag values.
-		// The PreRunE hook has already applied env var overrides to the flags.
-		//
-		// Compute the read pool connection budget. Latest reads (point-gets and
-		// prefix-range LISTs) are served directly from the read pool; the budget
-		// only carves out the dedicated watch pool and the replay semaphore,
-		// leaving the rest as headroom for direct reads.
-		poolBudget, budgetErr := postgresbackend.ComputePoolBudget(int(readPoolMaxConns), postgresbackend.PoolBudgetOverrides{
-			WatchConcurrency:  watchPoolMaxConns,
-			ReplayConcurrency: maxReplayConcurrency,
-		})
-		if budgetErr != nil {
-			return fmt.Errorf("read pool budget validation failed: %w", budgetErr)
+		configuredTotal, configuredTotalSource := configuredFlagSource(cmd, "postgres-max-connections", "DOVETAIL_POSTGRES_MAX_CONNECTIONS")
+		connectionLimit, connectionLimitSource, detectionErr := postgresbackend.ResolveConnectionLimit(
+			postgresMaxConnections,
+			configuredTotal,
+			func() (int32, error) {
+				detectCtx, cancel := context.WithTimeout(cmd.Context(), 5*time.Second)
+				defer cancel()
+				return postgresbackend.DetectConnectionLimit(detectCtx, dsn)
+			},
+		)
+		if connectionLimitSource == postgresbackend.ConnectionLimitExplicit {
+			connectionLimitSource = postgresbackend.ConnectionLimitSource(configuredTotalSource)
+		}
+		if detectionErr != nil && connectionLimitSource == "" {
+			return fmt.Errorf("resolve PostgreSQL connection limit: %w", detectionErr)
+		}
+		if detectionErr != nil {
+			logger.Warn("PostgreSQL connection limit detection failed; using compiled fallback",
+				"error", detectionErr,
+				"postgres_max_connections", connectionLimit,
+				"source", connectionLimitSource)
 		}
 
-		// Apply computed budget (overrides the CLI zero-defaults with auto-sized values).
-		watchPoolMaxConns = poolBudget.WatchConcurrency
-		maxReplayConcurrency = poolBudget.ReplayConcurrency
+		poolSizing, err := postgresbackend.ResolvePoolSizing(connectionLimit, buildPoolSizingOverrides(cmd))
+		if err != nil {
+			return fmt.Errorf("connection pool sizing failed: %w", err)
+		}
+		writePoolMaxConns = poolSizing.WriteMax
+		writePoolMinConns = poolSizing.WriteMin
+		readPoolMaxConns = poolSizing.ReadMax
+		readPoolMinConns = poolSizing.ReadMin
+		watchPoolMaxConns = poolSizing.WatchMax
+		watchPoolMinConns = poolSizing.WatchMin
+		leasePoolMaxConns = poolSizing.LeaseMax
+		leasePoolMinConns = poolSizing.LeaseMin
+		maxReplayConcurrency = poolSizing.ReplayConcurrency
 
-		logger.Info("Read pool budget",
-			"pool_size", poolBudget.PoolSize,
-			"read_pool_effective", poolBudget.ReadPoolEffectiveSize(),
-			"watch_pool", poolBudget.WatchPoolSize,
-			"watch", poolBudget.WatchConcurrency,
-			"replay", poolBudget.ReplayConcurrency,
-			"headroom", poolBudget.Headroom,
-		)
+		logger.Info("PostgreSQL connection pools resolved",
+			"postgres_max_connections", poolSizing.Total,
+			"source", connectionLimitSource,
+			"allocated", poolSizing.Allocated,
+			"unused", poolSizing.Unused,
+			"write_pool", poolSizing.WriteMax,
+			"read_envelope", poolSizing.ReadEnvelopeMax,
+			"read_pool", poolSizing.ReadMax,
+			"watch_pool", poolSizing.WatchMax,
+			"lease_pool", poolSizing.LeaseMax,
+			"replay", poolSizing.ReplayConcurrency)
+		if requiredWriteConnections := writeExecutors * writeMaxInflightBatches; int(poolSizing.WriteMax) < requiredWriteConnections {
+			logger.Warn("Write pool is smaller than configured in-flight write capacity",
+				"write_pool", poolSizing.WriteMax,
+				"write_executors", writeExecutors,
+				"write_max_inflight_batches", writeMaxInflightBatches,
+				"configured_inflight_capacity", requiredWriteConnections)
+		}
 
 		rangeMaxInflight, rangeCountMaxInflight = resolveRangeInflightLimits(
-			poolBudget.ReadPoolEffectiveSize(), rangeMaxInflight, rangeCountMaxInflight,
+			int(poolSizing.ReadMax), rangeMaxInflight, rangeCountMaxInflight,
 		)
 		logger.Info("Range inflight guards resolved",
 			"range_max_inflight", rangeMaxInflight,
@@ -1089,27 +1154,15 @@ func runServer(cmd *cobra.Command, args []string) error {
 			)
 		}
 
-		// Watch pool min connections default to half the watch pool max
-		// (the historical default). An explicit --watch-pool-min-conns
-		// overrides this as an opt-in tuning knob, clamped to the pool max
-		// since pgx rejects MinConns > MaxConns.
-		watchPoolMin := poolBudget.WatchPoolSize / 2
-		if watchPoolMinConns > 0 {
-			watchPoolMin = watchPoolMinConns
-			if watchPoolMin > poolBudget.WatchPoolSize {
-				watchPoolMin = poolBudget.WatchPoolSize
-			}
-		}
-
 		poolCfg := postgresbackend.PoolConfig{
-			WriteMaxConns:           writePoolMaxConns,
-			WriteMinConns:           writePoolMinConns,
-			ReadMaxConns:            int32(poolBudget.ReadPoolEffectiveSize()),
-			ReadMinConns:            readPoolMinConns,
-			WatchPoolMaxConns:       int32(poolBudget.WatchPoolSize),
-			WatchPoolMinConns:       int32(watchPoolMin),
-			LeasePoolMaxConns:       leasePoolMaxConns,
-			LeasePoolMinConns:       leasePoolMinConns,
+			WriteMaxConns:           poolSizing.WriteMax,
+			WriteMinConns:           poolSizing.WriteMin,
+			ReadMaxConns:            poolSizing.ReadMax,
+			ReadMinConns:            poolSizing.ReadMin,
+			WatchPoolMaxConns:       int32(poolSizing.WatchMax),
+			WatchPoolMinConns:       int32(poolSizing.WatchMin),
+			LeasePoolMaxConns:       poolSizing.LeaseMax,
+			LeasePoolMinConns:       poolSizing.LeaseMin,
 			SyncCommit:              syncCommit,
 			MaxConnLifetime:         poolMaxConnLifetimeDuration,
 			MaxConnLifetimeJitter:   poolMaxConnLifetimeJitterDuration,

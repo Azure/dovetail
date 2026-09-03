@@ -5,6 +5,196 @@ package postgres
 
 import "fmt"
 
+const (
+	defaultPoolWeightTotal = int64(DefaultWriteMaxConns + DefaultReadMaxConns + DefaultLeasePoolMaxConns)
+)
+
+// PoolSizeOverride represents an optional int32 pool-size override.
+type PoolSizeOverride struct {
+	Value int32
+	Set   bool
+}
+
+// PoolIntOverride represents an optional int pool-size or concurrency override.
+type PoolIntOverride struct {
+	Value int
+	Set   bool
+}
+
+// PoolSizingOverrides contains operator-provided values applied after automatic sizing.
+type PoolSizingOverrides struct {
+	WriteMax PoolSizeOverride
+	WriteMin PoolSizeOverride
+	ReadMax  PoolSizeOverride
+	ReadMin  PoolSizeOverride
+	LeaseMax PoolSizeOverride
+	LeaseMin PoolSizeOverride
+	WatchMax PoolIntOverride
+	WatchMin PoolIntOverride
+	Replay   PoolIntOverride
+}
+
+// ResolvedPoolSizing is the validated pool configuration derived from one total budget.
+// ReadEnvelopeMax includes ReadMax and WatchMax; it is counted once in Allocated.
+type ResolvedPoolSizing struct {
+	Total             int32
+	WriteMax          int32
+	WriteMin          int32
+	ReadEnvelopeMax   int32
+	ReadMax           int32
+	ReadMin           int32
+	WatchMax          int
+	WatchMin          int
+	LeaseMax          int32
+	LeaseMin          int32
+	ReplayConcurrency int
+	Allocated         int32
+	Unused            int32
+}
+
+// ResolvePoolSizing derives pool defaults from total, overlays explicit settings,
+// and validates that the final pool footprint fits within total.
+func ResolvePoolSizing(total int32, overrides PoolSizingOverrides) (ResolvedPoolSizing, error) {
+	if total <= 0 {
+		return ResolvedPoolSizing{}, fmt.Errorf("postgres max connections must be positive: %d", total)
+	}
+
+	maxima := apportionPoolMaxima(total)
+	writeMax, readEnvelopeMax, leaseMax := maxima[0], maxima[1], maxima[2]
+	if overrides.WriteMax.Set {
+		writeMax = overrides.WriteMax.Value
+	}
+	if overrides.ReadMax.Set {
+		readEnvelopeMax = overrides.ReadMax.Value
+	}
+	if overrides.LeaseMax.Set {
+		leaseMax = overrides.LeaseMax.Value
+	}
+	if writeMax <= 0 {
+		return ResolvedPoolSizing{}, fmt.Errorf("write pool maximum must be positive: %d", writeMax)
+	}
+	if readEnvelopeMax <= 0 {
+		return ResolvedPoolSizing{}, fmt.Errorf("read pool maximum must be positive: %d", readEnvelopeMax)
+	}
+	if leaseMax < 0 {
+		return ResolvedPoolSizing{}, fmt.Errorf("lease pool maximum must not be negative: %d", leaseMax)
+	}
+
+	allocated64 := int64(writeMax) + int64(readEnvelopeMax) + int64(leaseMax)
+	if allocated64 > int64(total) {
+		return ResolvedPoolSizing{}, fmt.Errorf(
+			"connection pool budget exceeds --postgres-max-connections: total=%d allocated=%d (write=%d read_envelope=%d lease=%d)",
+			total, allocated64, writeMax, readEnvelopeMax, leaseMax,
+		)
+	}
+
+	budgetOverrides := PoolBudgetOverrides{}
+	if overrides.WatchMax.Set {
+		if overrides.WatchMax.Value < 0 {
+			return ResolvedPoolSizing{}, fmt.Errorf("watch pool maximum must not be negative: %d", overrides.WatchMax.Value)
+		}
+		budgetOverrides.WatchConcurrency = overrides.WatchMax.Value
+	}
+	if overrides.Replay.Set {
+		if overrides.Replay.Value < 0 {
+			return ResolvedPoolSizing{}, fmt.Errorf("replay concurrency must not be negative: %d", overrides.Replay.Value)
+		}
+		budgetOverrides.ReplayConcurrency = overrides.Replay.Value
+	}
+	budget, err := ComputePoolBudget(int(readEnvelopeMax), budgetOverrides)
+	if err != nil {
+		return ResolvedPoolSizing{}, err
+	}
+
+	writeMin := minInt32(DefaultWriteMinConns, writeMax)
+	readMin := minInt32(DefaultReadMinConns, int32(budget.ReadPoolEffectiveSize()))
+	leaseMin := minInt32(DefaultLeasePoolMinConns, leaseMax)
+	watchMin := budget.WatchPoolSize / 2
+	if overrides.WriteMin.Set {
+		writeMin = overrides.WriteMin.Value
+	}
+	if overrides.ReadMin.Set {
+		readMin = overrides.ReadMin.Value
+	}
+	if overrides.LeaseMin.Set {
+		leaseMin = overrides.LeaseMin.Value
+	}
+	if overrides.WatchMin.Set {
+		watchMin = overrides.WatchMin.Value
+	}
+
+	if err := validatePoolMinimum("write", writeMin, writeMax); err != nil {
+		return ResolvedPoolSizing{}, err
+	}
+	if err := validatePoolMinimum("read", readMin, int32(budget.ReadPoolEffectiveSize())); err != nil {
+		return ResolvedPoolSizing{}, err
+	}
+	if err := validatePoolMinimum("watch", int32(watchMin), int32(budget.WatchPoolSize)); err != nil {
+		return ResolvedPoolSizing{}, err
+	}
+	if err := validatePoolMinimum("lease", leaseMin, leaseMax); err != nil {
+		return ResolvedPoolSizing{}, err
+	}
+
+	allocated := int32(allocated64)
+	return ResolvedPoolSizing{
+		Total:             total,
+		WriteMax:          writeMax,
+		WriteMin:          writeMin,
+		ReadEnvelopeMax:   readEnvelopeMax,
+		ReadMax:           int32(budget.ReadPoolEffectiveSize()),
+		ReadMin:           readMin,
+		WatchMax:          budget.WatchPoolSize,
+		WatchMin:          watchMin,
+		LeaseMax:          leaseMax,
+		LeaseMin:          leaseMin,
+		ReplayConcurrency: budget.ReplayConcurrency,
+		Allocated:         allocated,
+		Unused:            total - allocated,
+	}, nil
+}
+
+func apportionPoolMaxima(total int32) [3]int32 {
+	weights := [3]int64{int64(DefaultWriteMaxConns), int64(DefaultReadMaxConns), int64(DefaultLeasePoolMaxConns)}
+	var result [3]int32
+	var remainders [3]int64
+	var allocated int32
+	for i, weight := range weights {
+		scaled := int64(total) * weight
+		result[i] = int32(scaled / defaultPoolWeightTotal)
+		remainders[i] = scaled % defaultPoolWeightTotal
+		allocated += result[i]
+	}
+	for remaining := total - allocated; remaining > 0; remaining-- {
+		best := 0
+		for i := 1; i < len(remainders); i++ {
+			if remainders[i] > remainders[best] {
+				best = i
+			}
+		}
+		result[best]++
+		remainders[best] = -1
+	}
+	return result
+}
+
+func minInt32(a, b int32) int32 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func validatePoolMinimum(name string, minimum, maximum int32) error {
+	if minimum < 0 {
+		return fmt.Errorf("%s pool minimum must not be negative: %d", name, minimum)
+	}
+	if minimum > maximum {
+		return fmt.Errorf("%s pool minimum (%d) exceeds maximum (%d)", name, minimum, maximum)
+	}
+	return nil
+}
+
 // Read pool connection budget sizing.
 //
 // Latest reads (both single-key GETs and prefix-range LISTs) are served by

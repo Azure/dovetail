@@ -215,15 +215,17 @@ default_pool_size = 50
 
 ### Connection Pool Sizing
 
-Calculate your required connections based on the number of Dovetail instances and their worker counts.
+Use `--postgres-max-connections` (or `DOVETAIL_POSTGRES_MAX_CONNECTIONS`) to give each Dovetail instance its usable connection budget. Dovetail divides that total among its write, read, watch, and lease pools. For example, if PostgreSQL can spare 270 connections for three Dovetail instances, configure each instance with 90:
 
-**Formula:**
-`min_connections = instances × (write_executors + read_workers + 10)`
+```bash
+dovetail --postgres-max-connections=90
+```
 
-For example, 3 instances using defaults (4 writers, 4 readers) need:
-`3 × (4 + 4 + 10) = 54 connections`
+Reserve PostgreSQL capacity for administrative access, other applications, and reserved connection classes before dividing the remainder among instances. Do not give every instance the server-wide `max_connections` value.
 
-We recommend doubling this number to allow for maintenance tasks and headroom.
+Individual pool flags remain available for workload tuning. They override the automatically calculated value after sizing; Dovetail does not rebalance the remaining pools. Startup fails if the final write + read envelope + lease maxima exceed the per-instance budget. The watch pool is carved from the read envelope and is not counted twice.
+
+When the setting is zero, Dovetail detects PostgreSQL's limit and subtracts reserved connection classes. Explicitly setting a positive budget is recommended for shared and multi-instance databases because server-wide detection cannot determine how much capacity belongs to one process.
 
 ## High Availability
 
