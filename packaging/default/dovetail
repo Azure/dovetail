@@ -133,6 +133,13 @@
 # CONNECTION POOL TUNING
 # =============================================================================
 
+# Total connection budget for this Dovetail instance. When set, Dovetail
+# skips PostgreSQL max_connections detection and automatically sizes all pools.
+# Per-pool settings below override the calculated values. Reserve capacity for
+# administrators, other applications, and other Dovetail instances yourself.
+# CLI flag: --postgres-max-connections
+#DOVETAIL_POSTGRES_MAX_CONNECTIONS=100
+
 # Write pool — used for transactions and write operations.
 # CLI flag: --write-pool-max-conns
 #DOVETAIL_WRITE_POOL_MAX_CONNS=30

@@ -32,6 +32,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&backendType, "backend", "postgres", "")
 	cmd.Flags().StringVar(&postgresDSN, "postgres-dsn", "", "")
 	cmd.Flags().StringVar(&postgresDSNFile, "postgres-dsn-file", "", "")
+	cmd.Flags().Int32Var(&postgresMaxConnections, "postgres-max-connections", 0, "")
 	cmd.PersistentFlags().BoolVar(&jsonLogs, "json-logs", false, "")
 	cmd.Flags().Int64Var(&maxRequestBytes, "max-request-bytes", defaultMaxRequestBytes, "")
 	cmd.Flags().Int64Var(&maxDeleteRange, "max-delete-range", defaultMaxDeleteRange, "")
@@ -232,6 +233,7 @@ func resetFlags() {
 	backendType = ""
 	postgresDSN = ""
 	postgresDSNFile = ""
+	postgresMaxConnections = 0
 	jsonLogs = false
 	maxRequestBytes = 0
 	maxDeleteRange = 0
@@ -502,6 +504,12 @@ func TestResolveEnvVars(t *testing.T) {
 			want:      "50000",
 		},
 		{
+			name:      "postgres max connections env var",
+			envVars:   map[string]string{"DOVETAIL_POSTGRES_MAX_CONNECTIONS": "120"},
+			checkFlag: "postgres-max-connections",
+			want:      "120",
+		},
+		{
 			name:      "read-pool-max-conns env var",
 			envVars:   map[string]string{"DOVETAIL_READ_POOL_MAX_CONNS": "60"},
 			checkFlag: "read-pool-max-conns",
@@ -602,6 +610,66 @@ func TestResolveEnvVars_AllBindings(t *testing.T) {
 			require.NotNil(t, f, "flag %q referenced in envVarBindings but not registered on command", b.flag)
 		})
 	}
+}
+
+func TestConfiguredFlagSource(t *testing.T) {
+	tests := []struct {
+		name       string
+		envValue   string
+		cliArgs    []string
+		wantSet    bool
+		wantSource string
+	}{
+		{name: "default", wantSource: "default"},
+		{name: "environment", envValue: "50", wantSet: true, wantSource: "environment"},
+		{name: "flag", cliArgs: []string{"--lease-pool-max-conns=0"}, wantSet: true, wantSource: "flag"},
+		{name: "flag wins", envValue: "50", cliArgs: []string{"--lease-pool-max-conns=0"}, wantSet: true, wantSource: "flag"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetFlags()
+			cmd := newTestCmd()
+			if tt.envValue != "" {
+				t.Setenv("DOVETAIL_LEASE_POOL_MAX_CONNS", tt.envValue)
+			}
+			if len(tt.cliArgs) > 0 {
+				require.NoError(t, cmd.ParseFlags(tt.cliArgs))
+			}
+			require.NoError(t, resolveEnvVars(cmd))
+			set, source := configuredFlagSource(cmd, "lease-pool-max-conns", "DOVETAIL_LEASE_POOL_MAX_CONNS")
+			assert.Equal(t, tt.wantSet, set)
+			assert.Equal(t, tt.wantSource, source)
+		})
+	}
+}
+
+func TestBuildPoolSizingOverridesPreservesExplicitValues(t *testing.T) {
+	t.Run("explicit zero flag", func(t *testing.T) {
+		resetFlags()
+		cmd := newTestCmd()
+		require.NoError(t, cmd.ParseFlags([]string{"--lease-pool-max-conns=0", "--write-pool-min-conns=4"}))
+		require.NoError(t, resolveEnvVars(cmd))
+
+		overrides := buildPoolSizingOverrides(cmd)
+		assert.True(t, overrides.LeaseMax.Set)
+		assert.Zero(t, overrides.LeaseMax.Value)
+		assert.True(t, overrides.WriteMin.Set)
+		assert.Equal(t, int32(4), overrides.WriteMin.Value)
+		assert.False(t, overrides.ReadMax.Set)
+	})
+
+	t.Run("environment override", func(t *testing.T) {
+		resetFlags()
+		cmd := newTestCmd()
+		t.Setenv("DOVETAIL_READ_POOL_MAX_CONNS", "60")
+		require.NoError(t, resolveEnvVars(cmd))
+
+		overrides := buildPoolSizingOverrides(cmd)
+		assert.True(t, overrides.ReadMax.Set)
+		assert.Equal(t, int32(60), overrides.ReadMax.Value)
+		assert.False(t, overrides.WriteMax.Set)
+	})
 }
 
 func TestResolvePostgresDSN(t *testing.T) {

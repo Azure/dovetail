@@ -68,29 +68,33 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--write-pool-max-conns` | `DOVETAIL_WRITE_POOL_MAX_CONNS` | `100` | Maximum connections in write pool. |
-| `--write-pool-min-conns` | `DOVETAIL_WRITE_POOL_MIN_CONNS` | `10` | Minimum connections in write pool. |
-| `--read-pool-max-conns` | `DOVETAIL_READ_POOL_MAX_CONNS` | `150` | Maximum connections in read pool. |
-| `--read-pool-min-conns` | `DOVETAIL_READ_POOL_MIN_CONNS` | `10` | Minimum connections in read pool. |
-| `--lease-pool-max-conns` | `DOVETAIL_LEASE_POOL_MAX_CONNS` | `128` | Maximum connections in dedicated lease pool (0 = use write pool). |
-| `--lease-pool-min-conns` | `DOVETAIL_LEASE_POOL_MIN_CONNS` | `5` | Minimum connections kept warm in lease pool. |
+| `--postgres-max-connections` | `DOVETAIL_POSTGRES_MAX_CONNECTIONS` | `0` | Total usable PostgreSQL connections for this Dovetail instance. `0` detects the server limit; detection failure uses compiled defaults. |
+| `--write-pool-max-conns` | `DOVETAIL_WRITE_POOL_MAX_CONNS` | auto (`100` with fallback budget) | Maximum connections in write pool. |
+| `--write-pool-min-conns` | `DOVETAIL_WRITE_POOL_MIN_CONNS` | auto (up to `10`) | Minimum connections in write pool. |
+| `--read-pool-max-conns` | `DOVETAIL_READ_POOL_MAX_CONNS` | auto (`150` with fallback budget) | Read-side connection envelope before the watch pool is carved out. |
+| `--read-pool-min-conns` | `DOVETAIL_READ_POOL_MIN_CONNS` | auto (up to `10`) | Minimum connections in the shared read pool. |
+| `--lease-pool-max-conns` | `DOVETAIL_LEASE_POOL_MAX_CONNS` | auto (`128` with fallback budget) | Maximum connections in dedicated lease pool (0 = use write pool). |
+| `--lease-pool-min-conns` | `DOVETAIL_LEASE_POOL_MIN_CONNS` | auto (up to `5`) | Minimum connections kept warm in lease pool. |
 | `--pool-acquire-timeout` | `DOVETAIL_POOL_ACQUIRE_TIMEOUT` | `30s` | Max time to wait for a pool connection when caller has no deadline. |
 
-:::warning PostgreSQL `max_connections` sizing
-With default pool sizes, a single Dovetail instance can open up to **378 backend connections** to PostgreSQL (150 read + 100 write + 128 lease). PostgreSQL `max_connections` must be provisioned above this (plus headroom for other clients and `superuser_reserved_connections`). Managed Postgres offerings often default high enough; **stock PostgreSQL ships with `max_connections=100`**, which is far too low for the defaults.
-
-If you cannot raise `max_connections`, lower the Dovetail pool footprint instead. For example, a small-Postgres profile that fits within `max_connections=100`:
+:::tip Automatic connection-pool sizing
+Set one per-instance budget and let Dovetail size the write, read, watch, and lease pools:
 
 ```
-dovetail \
-  --write-executors=4 \
-  --write-max-inflight-batches=5 \
-  --write-pool-max-conns=30 \
-  --read-pool-max-conns=40 \
-  --lease-pool-max-conns=20   # 30 + 40 + 20 = 90 connections
+dovetail --postgres-max-connections=90
 ```
 
-Keep `--write-pool-max-conns` at least `--write-executors × --write-max-inflight-batches` so every in-flight batch can acquire a connection.
+This value is the capacity available to **one Dovetail instance**, not necessarily PostgreSQL's raw `max_connections`. Reserve slots for administrators, other applications, and other Dovetail instances before choosing it. A positive value bypasses detection. With zero, Dovetail detects `max_connections`, subtracts PostgreSQL's reserved connection classes, and falls back to the compiled 378-connection profile if detection fails.
+
+Pool defaults are calculated first. Explicit pool flags or environment variables then replace individual calculated values without rebalancing the others:
+
+```
+dovetail --postgres-max-connections=120 --lease-pool-max-conns=20
+```
+
+If the resulting write + read envelope + lease maxima exceed 120, startup fails with a breakdown. A lower override leaves capacity unused. The dedicated watch pool is carved from the read envelope, so it is not counted a second time.
+
+Keep `--write-pool-max-conns` near `--write-executors × --write-max-inflight-batches` when the database budget permits it. Dovetail logs a warning when the resolved write pool is smaller.
 :::
 
 ### Batching Flags
