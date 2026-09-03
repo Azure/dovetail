@@ -84,14 +84,15 @@ var (
 )
 
 var (
-	port             string
-	pprofPort        string
-	pprofAddress     string
-	certFile         string
-	keyFile          string
-	clientCertAuth   bool
-	trustedCAFile    string
-	trustedCAKeyFile string
+	port                     string
+	pprofPort                string
+	pprofAddress             string
+	certFile                 string
+	keyFile                  string
+	clientCertAuth           bool
+	clientCertExpectedURISAN string
+	trustedCAFile            string
+	trustedCAKeyFile         string
 	// Backend configuration
 	backendType     string
 	postgresDSN     string
@@ -251,6 +252,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "cert-file", envVar: "DOVETAIL_CERT_FILE"},
 	{flag: "key-file", envVar: "DOVETAIL_KEY_FILE"},
 	{flag: "client-cert-auth", envVar: "DOVETAIL_CLIENT_CERT_AUTH"},
+	{flag: "client-cert-expected-uri-san", envVar: "DOVETAIL_CLIENT_CERT_EXPECTED_URI_SAN"},
 	{flag: "trusted-ca-file", envVar: "DOVETAIL_TRUSTED_CA_FILE"},
 	{flag: "trusted-ca-key", envVar: "DOVETAIL_TRUSTED_CA_KEY"},
 
@@ -564,6 +566,7 @@ func main() {
 	rootCmd.Flags().StringVar(&certFile, "cert-file", "", "TLS certificate file")
 	rootCmd.Flags().StringVar(&keyFile, "key-file", "", "TLS key file")
 	rootCmd.Flags().BoolVar(&clientCertAuth, "client-cert-auth", false, "Enable client certificate authentication")
+	rootCmd.Flags().StringVar(&clientCertExpectedURISAN, "client-cert-expected-uri-san", "", "Required URI SAN in verified client certificates (requires client certificate authentication)")
 	rootCmd.Flags().StringVar(&trustedCAFile, "trusted-ca-file", "", "Trusted CA file for client certificates")
 	rootCmd.Flags().StringVar(&trustedCAKeyFile, "trusted-ca-key", "", "Trusted CA private key file (PEM, PKCS8) used to issue intra-cluster peer certificates")
 
@@ -1143,11 +1146,12 @@ func runServer(cmd *cobra.Command, args []string) error {
 		Backend:           backendImpl,
 		MaxWatchBatchSize: maxWatchBatchSize,
 		// TLS configuration
-		CertFile:         certFile,
-		KeyFile:          keyFile,
-		ClientCertAuth:   clientCertAuth,
-		TrustedCAFile:    trustedCAFile,
-		TrustedCAKeyFile: trustedCAKeyFile,
+		CertFile:                 certFile,
+		KeyFile:                  keyFile,
+		ClientCertAuth:           clientCertAuth,
+		ClientCertExpectedURISAN: clientCertExpectedURISAN,
+		TrustedCAFile:            trustedCAFile,
+		TrustedCAKeyFile:         trustedCAKeyFile,
 		// Batching configuration (resolved by PreRunE hook)
 		WriteBatchSize:      writeBatchSize,
 		WriteBatchWaitMs:    writeBatchWaitMs,
