@@ -180,6 +180,22 @@ _e2e-certs:
 		echo "  wrote ./certs/{ca,server,client}.{crt,key}"; \
 	fi
 
+# Opt-in storage compatibility probe. Run only on an idle Docker host: these
+# stacks use fixed container names and ports. Version inputs are Compose env vars.
+.PHONY: e2e-kubernetes-compat
+e2e-kubernetes-compat: _e2e-certs
+	@env -u GOLANG_PROTOBUF_REGISTRATION_CONFLICT bash -eu -o pipefail -c '\
+		trap '\''status=$$?; trap - EXIT; if [ $$status -ne 0 ]; then timeout 30 docker compose -f docker-compose.k8s.yml logs --tail=100 || true; timeout 30 docker compose -f $(DOVETAIL_COMPOSE) logs --tail=100 || true; fi; timeout --kill-after=10s 90 docker compose -f docker-compose.k8s.yml down -v || { echo "Kubernetes teardown failed" >&2; test $$status -ne 0 || status=1; }; timeout --kill-after=10s 90 docker compose -f $(DOVETAIL_COMPOSE) down -v || { echo "Dovetail teardown failed" >&2; test $$status -ne 0 || status=1; }; exit $$status'\'' EXIT; \
+		docker compose -f docker-compose.k8s.yml config --quiet; \
+		timeout --kill-after=10s 90 docker compose -f docker-compose.k8s.yml down -v; \
+		timeout --kill-after=10s 90 docker compose -f $(DOVETAIL_COMPOSE) down -v; \
+		mkdir -p kubeconfig; rm -f kubeconfig/config; \
+		timeout --kill-after=10s 300 docker compose -f $(DOVETAIL_COMPOSE) up -d --build --wait --wait-timeout 180; \
+		timeout --kill-after=10s 300 docker compose -f docker-compose.k8s.yml up -d; \
+		for i in $$(seq 1 90); do test ! -s kubeconfig/config || break; sleep 2; done; \
+		test -s kubeconfig/config; \
+		KUBECONFIG=./kubeconfig/config timeout --kill-after=90s 600 bash scripts/verify-kubernetes-etcd-behavior.sh'
+
 # E2E: Kubernetes via kubeadm
 # Builds Dovetail, starts it with PostgreSQL, boots a kubeadm control plane,
 # verifies the cluster is operational, then tears everything down.
