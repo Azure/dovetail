@@ -1,0 +1,73 @@
+name: Kubernetes Compatibility
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kubernetes-compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kubeadm:
+    name: Kubernetes Compatibility / kubeadm ${{ matrix.minor }}
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.pull_request.labels.*.name, 'run-k8s-compat')
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: v1.35.8
+            minor: v1.35
+            package: 1.35.8-1.1
+          - version: v1.36.4
+            minor: v1.36
+            package: 1.36.4-1.1
+          - version: v1.37.0
+            minor: v1.37
+            package: 1.37.0-1.1
+    env:
+      KUBERNETES_VERSION: ${{ matrix.version }}
+      KUBERNETES_MINOR: ${{ matrix.minor }}
+      KUBEADM_PACKAGE_VERSION: ${{ matrix.package }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: Install matching kubectl
+        run: |
+          mkdir -p bin
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://dl.k8s.io/release/${KUBERNETES_VERSION}/bin/linux/amd64/kubectl" -o bin/kubectl
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://dl.k8s.io/release/${KUBERNETES_VERSION}/bin/linux/amd64/kubectl.sha256" -o bin/kubectl.sha256
+          printf '%s  bin/kubectl\n' "$(cat bin/kubectl.sha256)" | sha256sum --check
+          chmod +x bin/kubectl
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+      - name: Validate Compose configuration
+        run: docker compose -f docker-compose.k8s.yml config --quiet
+      - name: Verify Kubernetes storage compatibility
+        run: make e2e-kubernetes-compat
+      - name: Collect failure logs
+        if: failure()
+        run: |
+          timeout 30 docker compose -f docker-compose.k8s.yml logs --tail=100 || true
+          timeout 30 docker compose -f docker-compose.dovetail.yml logs --tail=100 || true
+      - name: Teardown
+        if: always()
+        run: |
+          status=0
+          timeout --kill-after=10s 90 docker compose -f docker-compose.k8s.yml down -v || status=1
+          timeout --kill-after=10s 90 docker compose -f docker-compose.dovetail.yml down -v || status=1
+          exit "$status"
