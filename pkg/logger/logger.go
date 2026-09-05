@@ -346,10 +346,6 @@ func (l *Logger) addArgsToEvent(event *zerolog.Event, args ...any) *zerolog.Even
 
 // addValueToEvent adds a single value to a zerolog event based on its type
 func addValueToEvent(event *zerolog.Event, key string, value any) *zerolog.Event {
-	if value == nil {
-		return event.Interface(key, nil)
-	}
-
 	switch v := value.(type) {
 	case string:
 		return event.Str(key, v)
