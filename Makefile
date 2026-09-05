@@ -93,6 +93,10 @@ test-race:
 	CGO_ENABLED=1 go test ./... -short -race -count=1
 
 # Run integration tests (no etcd)
+.PHONY: test-etcd-client-compat
+test-etcd-client-compat:
+	@bash scripts/test-etcd-client-compat.sh
+
 test-int:
 	ETCD=0 go test ./test -v -count=1
 

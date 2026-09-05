@@ -20,6 +20,21 @@ env:
   GOLANG_PROTOBUF_REGISTRATION_CONFLICT: warn
 
 jobs:
+  etcd-client-compat:
+    name: Etcd Client Compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: Verify isolated clients and release binaries
+        run: env -u GOLANG_PROTOBUF_REGISTRATION_CONFLICT bash scripts/test-etcd-client-compat.sh
+      - name: Teardown
+        if: always()
+        run: timeout -k 10s 90 docker compose -f docker-compose.dovetail.yml down -v
+
   build:
     name: Build
     runs-on: ubuntu-latest

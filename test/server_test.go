@@ -885,13 +885,22 @@ func TestServer_Delete(t *testing.T) {
 func TestServer_Status(t *testing.T) {
 	cli := mustSetup(t)
 	ctx := context.Background()
+	expectedVersion := "3.6.12"
+	// Match mustSetup: multi-instance mode always runs Dovetail, and unknown
+	// BACKEND values fall back to PostgreSQL even when ETCD=1.
+	instances := os.Getenv("DOVETAIL_INSTANCES")
+	backend := os.Getenv("BACKEND")
+	if instances != "2" && instances != "3" &&
+		(backend == "etcd" || ((backend == "" || backend == "postgres") && os.Getenv("ETCD") == "1")) {
+		expectedVersion = "3.7.1"
+	}
 
 	t.Run("Status", func(t *testing.T) {
 		resp, err := cli.Status(ctx, cli.Endpoints()[0])
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		require.Greater(t, resp.Header.MemberId, uint64(0))
-		require.Equal(t, "3.6.12", resp.Version)
+		require.Equal(t, expectedVersion, resp.Version)
 	})
 }
 
