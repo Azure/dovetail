@@ -188,62 +188,28 @@ func NewRevisionSequencer(pool *pgxpool.Pool, instanceID string) *RevisionSequen
 	return s
 }
 
-// Initialize sets up the RevisionSequencer by loading the current max revision from kv_events
-// and ensuring the revision counter is synced past that point.
+// Initialize loads follower visibility from the durable safe watermark.
+// Allocation state is initialized separately by ReInitialize on activation.
 func (s *RevisionSequencer) Initialize(ctx context.Context) error {
-	// Query max revision from events table - this is the highest committed revision
-	var maxRevision int64
+	var visibleRevision int64
 	err := s.pool.QueryRow(ctx, `
-		SELECT COALESCE(MAX(revision), 0) FROM kv_events
-	`).Scan(&maxRevision)
+		SELECT visible_revision FROM revision_watermark WHERE id = true
+	`).Scan(&visibleRevision)
 	if err != nil {
-		return fmt.Errorf("failed to query max revision: %w", err)
+		return fmt.Errorf("failed to query durable revision watermark: %w", err)
 	}
 
-	// Ensure revision is at least 1 (etcd convention)
-	if maxRevision == 0 {
-		maxRevision = 1
+	if visibleRevision == 0 {
+		visibleRevision = 1
 	}
 
-	// Set watermark and allocation counter
-	s.visibleRevision.Store(maxRevision)
-	s.nextRevision.Store(maxRevision)
-	s.lastVisibleRevision = maxRevision
+	s.visibleRevision.Store(visibleRevision)
+	s.lastVisibleRevision = visibleRevision
 	s.lastAdvanceTime = time.Now()
-
-	// Ensure sequence is at least maxRevision, then get initial upper bound.
-	// Uses GREATEST to avoid resetting the sequence backwards when multiple instances
-	// call Initialize() concurrently on the same shared PostgreSQL sequence.
-	// On restart, setting to maxRevision is safe because any uncommitted transactions
-	// from before the crash were rolled back by PostgreSQL, so re-allocating those
-	// revision numbers is safe (no transaction will ever commit them).
-	_, err = s.pool.Exec(ctx, `SELECT setval('revision_seq', GREATEST($1::bigint, (SELECT last_value FROM revision_seq)))`, maxRevision)
-	if err != nil {
-		return fmt.Errorf("failed to sync revision sequence: %w", err)
-	}
-
-	// Get initial upper bound from sequence by advancing it once
-	var upperBound int64
-	err = s.pool.QueryRow(ctx, `SELECT nextval('revision_seq')`).Scan(&upperBound)
-	if err != nil {
-		return fmt.Errorf("failed to get initial upper bound: %w", err)
-	}
-	s.upperBound.Store(upperBound)
-
-	// Sync the watermark table for readers
-	_, err = s.pool.Exec(ctx, `
-		UPDATE revision_watermark
-		SET visible_revision = GREATEST(visible_revision, $1), updated_at = now()
-		WHERE id = true
-	`, maxRevision)
-	if err != nil {
-		return fmt.Errorf("failed to sync revision watermark: %w", err)
-	}
 
 	logger.Info("RevisionSequencer initialized",
 		"instanceID", s.instanceID,
-		"maxRevision", maxRevision,
-		"upperBound", upperBound)
+		"visibleRevision", visibleRevision)
 
 	return nil
 }

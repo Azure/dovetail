@@ -436,8 +436,6 @@ func (s *Store) Open(ctx context.Context) error {
 	if s.MaxCommittedRevision() == 0 {
 		s.SetMaxCommittedRevision(1)
 		logger.InfoContext(ctx, "Initialized revision to 1 (empty database)")
-		// Note: RevisionSequencer.Initialize() handles syncing the counter and watermark
-		// based on max(revision) from kv_events, so no manual sequencer advancement needed.
 	}
 
 	// Load compacted revision from backend
@@ -494,10 +492,21 @@ func (s *Store) Open(ctx context.Context) error {
 		}
 
 		if err := s.revisionSequencer.Initialize(ctx); err != nil {
+			cancelFn()
 			return fmt.Errorf("failed to initialize revision sequencer: %w", err)
 		}
+		if s.leaderElection == nil {
+			if err := s.revisionSequencer.ReInitialize(ctx); err != nil {
+				cancelFn()
+				return fmt.Errorf("failed to reinitialize revision sequencer: %w", err)
+			}
+		}
 		if err := s.revisionSequencer.Start(ctx); err != nil {
+			cancelFn()
 			return fmt.Errorf("failed to start revision sequencer: %w", err)
+		}
+		if s.leaderElection == nil {
+			s.revisionSequencer.StartLeaderWorkers()
 		}
 
 		// Initialize RevisionClient using local sequencer.
@@ -1078,27 +1087,28 @@ func (s *Store) startWatermarkRevisionSyncer(ctx context.Context) {
 		return
 	}
 
+	ch := s.revisionSequencer.Subscribe()
+	s.SetMaxCommittedRevision(s.revisionSequencer.GetVisibleRevision())
 	s.wg.Add(1)
-	go s.watermarkRevisionSyncer(ctx)
+	go s.watermarkRevisionSyncer(ctx, ch)
 }
 
-// watermarkRevisionSyncer subscribes to watermark updates from the RevisionSequencer
+// watermarkRevisionSyncer consumes watermark wakeups from the RevisionSequencer
 // and advances maxCommittedRevision accordingly. Runs until the context is cancelled.
-func (s *Store) watermarkRevisionSyncer(ctx context.Context) {
+func (s *Store) watermarkRevisionSyncer(ctx context.Context, ch chan int64) {
 	defer s.wg.Done()
 
-	ch := s.revisionSequencer.Subscribe()
 	defer s.revisionSequencer.Unsubscribe(ch)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case watermark, ok := <-ch:
+		case _, ok := <-ch:
 			if !ok {
 				return // Channel closed
 			}
-			s.SetMaxCommittedRevision(watermark)
+			s.SetMaxCommittedRevision(s.revisionSequencer.GetVisibleRevision())
 		}
 	}
 }
