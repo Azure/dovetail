@@ -5,7 +5,25 @@ title: "etcd API Reference"
 
 # etcd API Reference
 
-Dovetail implements the etcd v3 gRPC API on port 3379 by default (configurable via `--port`). This compatibility allows standard etcd client libraries and `etcdctl` to interact with Dovetail. gRPC and HTTP are multiplexed on the same port.
+Dovetail implements the **Kubernetes-required subset of the etcd v3.6 gRPC API** on port 3379 by default (configurable via `--port`). It is not a complete implementation of etcd's administrative APIs. Standard etcd clients and `etcdctl` can use the supported operations described below. gRPC and HTTP are multiplexed on the same port.
+
+## Compatibility Contract
+
+| Category | Operations and limits |
+| --- | --- |
+| Kubernetes storage subset | KV reads and writes, conditional transactions, watches and revision resume, lease grant/renewal/revocation, compaction, and Maintenance Status |
+| Additional tooling APIs | Snapshot export, lease inspection/listing, and single-member `MemberList` reporting; these are not all Kubernetes requirements |
+| Stub behavior | `Alarm` returns an empty list; it does not provide etcd alarm management |
+| Unsupported administrative APIs | Auth, cluster membership mutation, and the Maintenance operations listed below |
+| Deferred etcd v3.7 functionality | `KV.RangeStream`; calls return gRPC `Unimplemented` |
+
+The gRPC `Maintenance.Status` response advertises `3.6.12`. Updating upstream etcd Go dependencies does not change this server contract or automatically implement new RPCs. etcd 3.6 and 3.7 clients can use the supported v3.6 operations; a 3.7 client must not assume that `RangeStream` is available. Implementing streaming Range and advertising v3.7 support are separate future work.
+
+The Kubernetes compatibility target is the upstream-supported minor-release window: the current release and the previous two (N through N-2). The pinned compatibility matrix currently exercises **v1.35.8, v1.36.4, and v1.37.0** using authenticated ConfigMap CRUD/watch, coordination Lease renewal, and persistence across API-server restart. Kubernetes coordination Lease objects are not etcd TTL leases. These checks validate the tested storage behavior, not every etcd API or Kubernetes deployment configuration.
+
+:::note CLI protobuf workaround
+`dovetail-ctl` links both local and upstream etcd protobuf definitions. It currently requires `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` to avoid a duplicate-registration startup panic. This is a CLI limitation, not a requirement for the main Dovetail server or standalone etcd clients. Snapshot save/status/verify are tested with the CLI workaround; the CLI is not claimed to work without it. Its gRPC snapshot-save command currently has no TLS credential flags, so it cannot authenticate directly to an mTLS endpoint.
+:::
 
 ## Key-Value (KV) API
 
@@ -79,6 +97,7 @@ Administrative operations for querying the Dovetail instance.
 
 ### Status
 Returns server information including the current revision, database size, and leader/member IDs.
+The reported compatibility version is `3.6.12`, independently of the upstream Go client dependency version.
 
 ### Alarm
 Stub implementation for alarm management. Returns an empty alarm list.
@@ -116,6 +135,8 @@ Dovetail provides HTTP endpoints on the same port as gRPC for health and version
 ### Version
 `GET /version`
 * **Response**: `{"etcdserver":"3.5.0","etcdcluster":"3.5.0"}`
+
+This legacy HTTP value differs from gRPC Status (`3.6.12`). The discrepancy is known and remains unchanged; use the compatibility contract above rather than inferring additional capabilities from either version string.
 
 ## Protocol Notes
 
