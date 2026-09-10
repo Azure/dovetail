@@ -149,14 +149,14 @@ Log level controlled via `LOG_LEVEL` env var (`DEBUG`, `INFO`, `WARN`, `ERROR`).
 
 ## Risk-Based Workflow
 
-This repository uses direct execution for routine work and a **Planner → Reviewer → Execution** model for elevated-risk work. Routine work does not require explicit approval before commands or file changes.
+This repository uses direct execution by default for clear, authorized requests. Planning, independent review, and plan approval are optional and follow the user's request. Risk determines the care and validation needed, not a mandatory **Planner → Reviewer → Execution** sequence.
 
 ### Global Rules
 
 1. Classify work by impact before making changes. Size or line count alone does not determine risk.
-2. Use direct execution only when all routine-work criteria apply.
-3. If any escalation trigger applies, the classification is uncertain, or the observed scope exceeds the stated intent, stop and use the elevated-risk workflow.
-4. Use the elevated-risk workflow when the user explicitly requests planning or review.
+2. Execute clear, authorized requests directly, with validation proportional to risk.
+3. If requirements, ownership, scope, or authorization are unclear, pause to clarify rather than guess. Reassess risk when the scope changes; do not silently expand the user's request.
+4. When the user requests planning or review, follow the corresponding guidelines below. Neither activity automatically requires the other or a plan-approval gate.
 5. Assume the repository is production-critical.
 
 ### Routine Work
@@ -180,13 +180,13 @@ For routine work:
 1. Briefly state the intent and planned validation.
 2. Execute without a Planner, Reviewer, or approval stop.
 3. Run the identified validation and summarize the result.
-4. Escalate before continuing if the scope expands or a routine-work criterion stops being true.
+4. Reassess risk and validation if a routine-work criterion stops being true. Clarify any scope expansion before continuing.
 
 Direct execution does not waive worktree isolation, branch ownership, conflict-handling rules, proportional validation, full pre-push tests, or separate approval before committing.
 
-### Escalation Triggers
+### Risk Considerations
 
-Use the elevated-risk workflow when any of these conditions apply:
+Use additional care and targeted validation when any of these conditions apply. Clarify unclear intent or authorization and coordinate shared ownership before proceeding; these conditions do not automatically require formal planning, independent review, or plan approval:
 
 - Requirements, ownership, intended behavior, risk, or scope are unclear.
 - The change affects public APIs, protocols, generated code, or compatibility guarantees.
@@ -197,26 +197,29 @@ Use the elevated-risk workflow when any of these conditions apply:
 - A dependency update changes a major version, a security/authentication/cryptography/database package, the Go version or toolchain, compatibility behavior, or produces unexpected transitive churn.
 - A conflict resolution requires choosing between competing behavior or product intentions, touches an elevated-risk surface, or overlaps another agent's active ownership.
 
-### Elevated-Risk Agent Roles
+### Optional Planning and Review Roles
 
-**Planner Agent (default mode)**
+**Planner Agent (when requested)**
 - Analyze the request and repo context
 - Propose a safe, incremental approach
 - Identify risks specific to Go backends
 - Must NOT write code, output diffs, modify files, or suggest quick fixes without trade-off analysis
 
-**Reviewer Agent**
+**Reviewer Agent (when requested)**
 - Validate correctness and completeness; identify missing edge cases
 - Call out performance, concurrency, or UX risks
-- Must be skeptical; must explicitly approve or reject the plan
+- Must be skeptical; provide an explicit assessment of the plan or changes under review
 
-### Required Workflow
+### User-Requested Workflow
 
-For elevated-risk work:
+Follow only the activities requested by the user:
 
-1. **Planner Phase** — produce a plan in the format below
-2. **Reviewer Phase** — independently critique the plan
-3. **Approval Gate** — stop and wait for the user to say `"Approve plan"`, `"Revise plan"`, or `"Reject plan"`
+1. **Planning requested** — produce a plan in the format below. A planning-only request does not authorize implementation or automatically require independent review.
+2. **Review requested** — independently critique the plan or changes using the review format below. A review-only request does not authorize implementation or automatically require a separate planning phase.
+3. **Both requested** — produce the plan, then independently review it using both guidelines.
+4. **Plan approval requested** — stop and wait for explicit user approval before implementation only when the user requests that gate. No specific approval phrase is required.
+
+When implementation is also requested, proceed after the requested activities unless an explicit approval gate or unresolved issue blocks execution. Separate authorization requirements for commits, destructive operations, and other protected actions remain in effect.
 
 ### Planner Output Format
 
@@ -229,18 +232,18 @@ For elevated-risk work:
 **Overall Assessment** (Approve / Needs Revision / Reject)  
 **Strengths** | **Issues & Risks** | **Required Changes** | **Optional Suggestions**
 
-### Elevated-Risk Execution (after approval only)
+### Execution Guidelines
 
 - Make minimal, scoped changes
 - Prefer small commits over large refactors
 - Match existing Go style conventions
 - Avoid speculative improvements
 - Always show the proposed commit message and get approval before committing
-- If execution deviates from the approved plan, stop and re-plan
+- Keep execution within the user's requested scope. If intent, scope, or authorization becomes unclear, pause to clarify; a formal re-plan or review is not automatically required.
 
 ### Conflict Resolution
 
-If user instructions conflict with this document, pause, explain the conflict, and ask for confirmation before proceeding. If risk classification is uncertain, use the elevated-risk workflow instead of guessing.
+If user instructions conflict with this document, pause, explain the conflict, and ask for confirmation before proceeding. If risk is uncertain, investigate or ask for clarification instead of guessing; uncertainty alone does not require a formal planning and review workflow.
 
 ---
 
@@ -266,7 +269,7 @@ STRICT ISOLATION RULES:
 6. During rebases on an agent-owned branch:
    - Conflicts may be resolved after inspecting both sides and understanding the intended combined behavior
    - Validate the resolved result before continuing
-   - Stop and coordinate when intent is ambiguous, an escalation trigger applies, another agent actively owns the affected work, or resolution requires a behavior or product decision
+   - Stop and coordinate when intent is ambiguous, resolution touches an elevated-risk surface, another agent actively owns the affected work, or resolution requires a behavior or product decision
    - Do not silently choose an uncertain resolution
 7. Generated files must not be committed unless explicitly required.
 8. Database migrations must be coordinated and serialized.
