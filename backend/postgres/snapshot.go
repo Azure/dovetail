@@ -8,11 +8,11 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/Azure/dovetail/backend"
-	"github.com/Azure/dovetail/pkg/logger"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/pkg/logger"
 )
 
 var _ backend.Snapshot = (*Snapshot)(nil)
@@ -21,15 +21,16 @@ var _ backend.Snapshot = (*Snapshot)(nil)
 // It holds a dedicated connection and REPEATABLE READ transaction to ensure
 // consistent reads across multiple operations.
 type Snapshot struct {
-	backend *Backend      // Reference to parent backend for async cleanup
-	conn    *pgxpool.Conn // Dedicated connection from the pool
-	tx      pgx.Tx        // REPEATABLE READ read-only transaction
-	ctx     context.Context
-	closed  bool // Tracks whether Close() has been called
+	syncCleanup bool          // Marked Range calls release synchronously, including cancellation.
+	backend     *Backend      // Reference to parent backend for async cleanup
+	conn        *pgxpool.Conn // Dedicated connection from the pool
+	tx          pgx.Tx        // REPEATABLE READ read-only transaction
+	ctx         context.Context
+	closed      bool // Tracks whether Close() has been called
 }
 
 // Close releases the snapshot's database connection back to the pool.
-// This uses async cleanup to avoid blocking the caller on the Rollback() network RTT.
+// Non-Range snapshots use async cleanup to avoid the Rollback() network RTT.
 func (s *Snapshot) Close() error {
 	if s.closed {
 		return nil
@@ -38,7 +39,7 @@ func (s *Snapshot) Close() error {
 
 	// If backend is closed, the cleanup channel is closed - do synchronous cleanup.
 	// Check this before trying to send to avoid panic on closed channel.
-	if s.backend.closed.Load() {
+	if s.syncCleanup || s.backend.closed.Load() {
 		rollbackWithTimeout(s.tx)
 		s.conn.Release()
 		return nil

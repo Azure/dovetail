@@ -296,6 +296,31 @@ Set a timeout to prevent runaway queries from consuming resources.
 statement_timeout = '30s'
 ```
 
+Unary Range RPCs also have an ingress deadline: `--range-request-timeout=30s`
+is used only when the client supplies no deadline (`0` selects the same compiled
+default). `--range-request-max-timeout=0` leaves client deadlines uncapped; a
+positive value clamps the request deadline. Both settings reject negatives and
+exclude Txn operations containing Range, Watch, and other streams.
+
+On vanilla PostgreSQL and Citus, marked unary Range work uses a transaction-local
+`statement_timeout` as a SQL backstop. Each statement's budget is recomputed from
+the remaining request deadline and clamped to PostgreSQL's signed 32-bit
+millisecond range, with a minimum positive value of 1 ms (never `0`, which would
+disable the timeout). A stricter existing administrator-configured timeout is
+preserved. The request context still bounds the whole operation, including
+connection acquisition and multiple statements; the SQL timeout is not a fresh
+whole-request budget.
+
+CockroachDB, YugabyteDB, and other unsupported PostgreSQL forks use context-only
+cancellation for this policy, without the SQL backstop. Cancellation effectiveness
+therefore depends on the driver's and database's cancellation support.
+
+PostgreSQL SQLSTATE `57014` with the exact message
+`canceling statement due to statement timeout` maps to gRPC `DeadlineExceeded`;
+other `57014` cancellations map to `Canceled`, unless the request context already
+identifies the failure as a deadline or cancellation. Successful handler results
+are preserved, even if the deadline races with completion.
+
 ## Monitoring PostgreSQL
 
 ### Key Metrics

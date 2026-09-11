@@ -11,11 +11,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Azure/dovetail/backend"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/Azure/dovetail/backend"
 )
 
 // DirectLatestRow contains all fields needed to serve a latest Range response:
@@ -92,7 +92,7 @@ func (b *Backend) queryRangeCount(ctx context.Context, opts *backend.RangeQueryO
 	metrics := &b.rangeCountMetrics[bucket]
 	started := time.Now()
 	var count int64
-	err := b.readPool.QueryRow(ctx, query, args...).Scan(&count)
+	err := b.queryRangeRow(ctx, query, args...).Scan(&count)
 	metrics.calls.Add(1)
 	metrics.durationNanos.Add(uint64(time.Since(started)))
 	if err != nil {
@@ -130,7 +130,7 @@ func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQuer
 	keyHint := clampArenaHint(b.rangeKeyArenaHint.Load(), maxRangeKeyArenaHint)
 	rowHint := directLatestRowCapacityHint(opts.Limit)
 
-	rows, err := b.readPool.Query(ctx, query, args...)
+	rows, err := b.queryRange(ctx, query, args...)
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("range query failed: %w", err)
 	}
@@ -171,7 +171,7 @@ func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQuer
 // buffers are valid, avoiding a second in-memory copy of large Range values.
 func (b *Backend) RangeLatestDirectEncoded(ctx context.Context, opts *backend.RangeQueryOptions, safeRevision int64, dst backend.DirectRangeEncoder) (int64, bool, error) {
 	query, args := buildDirectLatestQuery(opts, safeRevision)
-	rows, err := b.readPool.Query(ctx, query, args...)
+	rows, err := b.queryRange(ctx, query, args...)
 	if err != nil {
 		return 0, false, fmt.Errorf("range query failed: %w", err)
 	}
@@ -188,7 +188,9 @@ func (b *Backend) RangeLatestDirectEncoded(ctx context.Context, opts *backend.Ra
 		}
 		if opts.Limit > 0 && encoded == opts.Limit {
 			hasMore = true
-			break
+			// SQL limits the result to Limit+1. Consume protocol completion under
+			// the request deadline so Close does not cancel a successful query.
+			continue
 		}
 		raw := rows.RawValues()
 		if err := validateDirectLatestRawRow(raw, opts.KeysOnly); err != nil {

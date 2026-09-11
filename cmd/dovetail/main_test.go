@@ -8,10 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Azure/dovetail/server"
 )
 
 // newTestCmd creates a cobra command with all dovetail flags registered,
@@ -132,6 +135,8 @@ func newTestCmd() *cobra.Command {
 	// RPC timeouts (C8)
 	cmd.Flags().StringVar(&putTimeout, "put-timeout", "10s", "")
 	cmd.Flags().StringVar(&txnTimeout, "txn-timeout", "10s", "")
+	cmd.Flags().StringVar(&rangeRequestTimeout, "range-request-timeout", server.DefaultRangeRequestTimeout.String(), "")
+	cmd.Flags().StringVar(&rangeRequestMaxTimeout, "range-request-max-timeout", "0", "")
 
 	// Profiling and logging (C16/C17)
 	cmd.Flags().IntVar(&blockProfileRate, "block-profile-rate", defaultBlockProfileRate, "")
@@ -386,6 +391,86 @@ func TestValidateLatestDirectRangeEncodingConfig(t *testing.T) {
 
 // Note: Tests that use t.Setenv cannot use t.Parallel() — this is a Go testing
 // framework restriction. Only tests that don't modify the environment use t.Parallel().
+
+func TestRangeRequestTimeoutConfig(t *testing.T) {
+	// Flag bindings and environment variables are process-global, so keep these serial.
+	tests := []struct {
+		name    string
+		flag    string
+		env     string
+		value   string
+		cli     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "fallback default", flag: "range-request-timeout", want: 30 * time.Second},
+		{name: "maximum default", flag: "range-request-max-timeout"},
+		{name: "fallback env", flag: "range-request-timeout", env: "DOVETAIL_RANGE_REQUEST_TIMEOUT", value: "45s", want: 45 * time.Second},
+		{name: "maximum env", flag: "range-request-max-timeout", env: "DOVETAIL_RANGE_REQUEST_MAX_TIMEOUT", value: "2m", want: 2 * time.Minute},
+		{name: "fallback cli wins", flag: "range-request-timeout", env: "DOVETAIL_RANGE_REQUEST_TIMEOUT", value: "45s", cli: "5s", want: 5 * time.Second},
+		{name: "maximum cli wins", flag: "range-request-max-timeout", env: "DOVETAIL_RANGE_REQUEST_MAX_TIMEOUT", value: "2m", cli: "0"},
+		{name: "zero fallback accepted", flag: "range-request-timeout", cli: "0"},
+		{name: "invalid fallback env", flag: "range-request-timeout", env: "DOVETAIL_RANGE_REQUEST_TIMEOUT", value: "invalid", wantErr: true},
+		{name: "invalid maximum cli", flag: "range-request-max-timeout", cli: "invalid", wantErr: true},
+		{name: "negative fallback cli", flag: "range-request-timeout", cli: "-1s", wantErr: true},
+		{name: "negative maximum env", flag: "range-request-max-timeout", env: "DOVETAIL_RANGE_REQUEST_MAX_TIMEOUT", value: "-1s", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetFlags()
+			cmd := newTestCmd()
+			t.Setenv("DOVETAIL_RANGE_REQUEST_TIMEOUT", "")
+			t.Setenv("DOVETAIL_RANGE_REQUEST_MAX_TIMEOUT", "")
+			if tt.env != "" {
+				t.Setenv(tt.env, tt.value)
+			}
+			if tt.cli != "" {
+				require.NoError(t, cmd.ParseFlags([]string{"--" + tt.flag + "=" + tt.cli}))
+			}
+			require.NoError(t, resolveEnvVars(cmd))
+			value := rangeRequestTimeout
+			if tt.flag == "range-request-max-timeout" {
+				value = rangeRequestMaxTimeout
+			}
+			got, err := parseNonNegativeDuration(tt.flag, value)
+			if tt.wantErr {
+				require.ErrorContains(t, err, tt.flag)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestParseNonNegativeDuration(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		value   string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "zero", value: "0"},
+		{name: "positive", value: "1m30s", want: 90 * time.Second},
+		{name: "sub-millisecond", value: "1us", want: time.Microsecond},
+		{name: "negative", value: "-1ns", wantErr: true},
+		{name: "malformed", value: "invalid", wantErr: true},
+		{name: "overflow", value: "999999999999999h", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := parseNonNegativeDuration("range-request-timeout", tt.value)
+			if tt.wantErr {
+				require.ErrorContains(t, err, "range-request-timeout")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
 
 func TestResolveEnvVars(t *testing.T) {
 	tests := []struct {

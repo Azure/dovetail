@@ -17,14 +17,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+
 	"github.com/Azure/dovetail/backend"
 	postgresbackend "github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
 	"github.com/Azure/dovetail/server"
 	"github.com/Azure/dovetail/server/admin"
-
-	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
 )
 
 const (
@@ -193,8 +193,10 @@ var (
 	maxLeaseTTL              int64
 	maxExpiredLeasesPerCycle int
 	// RPC timeouts (C8)
-	putTimeout string
-	txnTimeout string
+	putTimeout             string
+	txnTimeout             string
+	rangeRequestTimeout    string
+	rangeRequestMaxTimeout string
 	// Profiling and logging (C16/C17)
 	blockProfileRate     int
 	mutexProfileFraction int
@@ -372,6 +374,8 @@ var envVarBindings = []envVarBinding{
 	// RPC timeouts (C8)
 	{flag: "put-timeout", envVar: "DOVETAIL_PUT_TIMEOUT"},
 	{flag: "txn-timeout", envVar: "DOVETAIL_TXN_TIMEOUT"},
+	{flag: "range-request-timeout", envVar: "DOVETAIL_RANGE_REQUEST_TIMEOUT"},
+	{flag: "range-request-max-timeout", envVar: "DOVETAIL_RANGE_REQUEST_MAX_TIMEOUT"},
 
 	// Profiling and logging (C16/C17)
 	{flag: "block-profile-rate", envVar: "DOVETAIL_BLOCK_PROFILE_RATE"},
@@ -724,6 +728,8 @@ func main() {
 	// RPC timeout flags (C8)
 	rootCmd.Flags().StringVar(&putTimeout, "put-timeout", "10s", "Context timeout for Put RPC (default: 10s)")
 	rootCmd.Flags().StringVar(&txnTimeout, "txn-timeout", "10s", "Context timeout for Txn RPC (default: 10s)")
+	rootCmd.Flags().StringVar(&rangeRequestTimeout, "range-request-timeout", server.DefaultRangeRequestTimeout.String(), "Fallback timeout for unary Range RPCs without a client deadline (0 = default 30s)")
+	rootCmd.Flags().StringVar(&rangeRequestMaxTimeout, "range-request-max-timeout", "0", "Maximum timeout for unary Range RPCs, including client deadlines (0 = disabled)")
 
 	// Profiling and logging flags (C16/C17)
 	rootCmd.Flags().IntVar(&blockProfileRate, "block-profile-rate", defaultBlockProfileRate, "Nanosecond threshold for block profiling; events shorter than this are not recorded (default: 1000000)")
@@ -817,6 +823,17 @@ func parseDuration(flagName, value string) (time.Duration, error) {
 	d, err := time.ParseDuration(value)
 	if err != nil {
 		return 0, fmt.Errorf("invalid %s %q: %w", flagName, value, err)
+	}
+	return d, nil
+}
+
+func parseNonNegativeDuration(flagName, value string) (time.Duration, error) {
+	d, err := parseDuration(flagName, value)
+	if err != nil {
+		return 0, err
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("--%s (%s) must not be negative", flagName, d)
 	}
 	return d, nil
 }
@@ -1028,6 +1045,14 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	txnTimeoutDuration, err := parseDuration("txn-timeout", txnTimeout)
+	if err != nil {
+		return err
+	}
+	rangeRequestTimeoutDuration, err := parseNonNegativeDuration("range-request-timeout", rangeRequestTimeout)
+	if err != nil {
+		return err
+	}
+	rangeRequestMaxTimeoutDuration, err := parseNonNegativeDuration("range-request-max-timeout", rangeRequestMaxTimeout)
 	if err != nil {
 		return err
 	}
@@ -1284,8 +1309,10 @@ func runServer(cmd *cobra.Command, args []string) error {
 		MaxLeaseTTL:              maxLeaseTTL,
 		MaxExpiredLeasesPerCycle: maxExpiredLeasesPerCycle,
 		// RPC timeouts (C8)
-		PutTimeout: putTimeoutDuration,
-		TxnTimeout: txnTimeoutDuration,
+		PutTimeout:             putTimeoutDuration,
+		TxnTimeout:             txnTimeoutDuration,
+		RangeRequestTimeout:    rangeRequestTimeoutDuration,
+		RangeRequestMaxTimeout: rangeRequestMaxTimeoutDuration,
 		// Profiling and logging (C16/C17)
 		SlowRequestLogRate: slowRequestLogRate,
 		// Connection pool lifetime/health (C9)
