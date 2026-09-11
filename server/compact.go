@@ -260,42 +260,94 @@ func (s *Store) recordCompactionBatch(ctx context.Context, phase string, elapsed
 	}
 }
 
-func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.Pool, lastCleaned, compactedRev int64, batchSize int) {
+// compactLatestTombstones returns complete=false without error when eligible
+// rows remain locked. The caller must retry without advancing the frontier.
+func (s *Store) compactLatestTombstones(ctx context.Context, pool *pgxpool.Pool, compactedRev int64, batchSize int) (complete bool, err error) {
 	// Phase 1: Delete tombstones from kv_latest
 	// Tombstones (event_type=1) below compacted revision can be safely removed.
 	atomic.StoreInt64(&s.compactionPhase, 1)
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return false, ctx.Err()
 		default:
 		}
 
 		start := time.Now()
 		result, err := s.execCompactionDeleteBatch(ctx, pool, `
-			DELETE FROM kv_latest WHERE ctid IN (
-				SELECT ctid FROM kv_latest WHERE event_type = 1 AND revision < $1 LIMIT $2
+			WITH candidates AS MATERIALIZED (
+				SELECT ctid FROM kv_latest
+				WHERE event_type = 1 AND revision < $1
+				ORDER BY key LIMIT $2
+				FOR UPDATE SKIP LOCKED
 			)
+			DELETE FROM kv_latest AS l USING candidates AS c
+			WHERE l.ctid = c.ctid
 		`, compactedRev, batchSize)
 		elapsed := time.Since(start)
 		if err != nil {
-			if isCompactionTimeoutErr(err) {
-				logger.WarnContext(ctx, "Compaction: kv_latest tombstone batch aborted by timeout, will retry",
-					"error", err, "compacted_revision", compactedRev, "duration", elapsed)
-			} else {
-				logger.WarnContext(ctx, "Compaction: failed to delete kv_latest tombstones",
-					"error", err, "compacted_revision", compactedRev)
-			}
-			return
+			return false, fmt.Errorf("failed to delete kv_latest tombstones: %w", err)
 		}
 		s.recordCompactionBatch(ctx, "1", elapsed, batchSize, result.RowsAffected(), compactedRev)
+		atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
 
 		if result.RowsAffected() < int64(batchSize) {
-			atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
-			break // Done with this phase
+			// SKIP LOCKED can produce a partial (even empty) batch while old
+			// tombstones remain. Check a fresh snapshot AFTER committing deletes;
+			// this non-locking read also sees writer-held committed tombstones.
+			remaining, err := s.latestTombstonesRemain(ctx, pool, compactedRev)
+			return !remaining && err == nil, err
 		}
-		atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
 		time.Sleep(compactionBatchSleep)
+	}
+}
+
+func (s *Store) latestTombstonesRemain(ctx context.Context, pool *pgxpool.Pool, compactedRev int64) (bool, error) {
+	timeout := s.compactionStatementTimeout
+	if timeout <= 0 {
+		timeout = time.Minute // The completion probe must never wait indefinitely.
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("failed to begin tombstone completion probe: %w", err)
+	}
+	defer func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		_ = tx.Rollback(cleanupCtx)
+	}()
+	for _, guc := range s.compactionTimeoutGUCs() {
+		if _, err := tx.Exec(ctx, guc); err != nil {
+			return false, fmt.Errorf("failed to configure tombstone completion probe: %w", err)
+		}
+	}
+	var remaining bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM kv_latest WHERE event_type = 1 AND revision < $1
+	)`, compactedRev).Scan(&remaining); err != nil {
+		return false, fmt.Errorf("failed to check remaining kv_latest tombstones: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("failed to commit tombstone completion probe: %w", err)
+	}
+	return remaining, nil
+}
+
+func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.Pool, lastCleaned, compactedRev int64, batchSize int) {
+	complete, err := s.compactLatestTombstones(ctx, pool, compactedRev, batchSize)
+	if err != nil {
+		if ctx.Err() == nil {
+			logger.WarnContext(ctx, "Compaction: kv_latest tombstone cleanup failed, will retry",
+				"error", err, "compacted_revision", compactedRev)
+		}
+		return
+	}
+	if !complete {
+		logger.DebugContext(ctx, "Compaction: kv_latest tombstones remain, deferring incremental cleanup",
+			"compacted_revision", compactedRev)
+		return
 	}
 
 	// Phase 2: Delete old watch index entries (BEFORE kv_events deletion)
