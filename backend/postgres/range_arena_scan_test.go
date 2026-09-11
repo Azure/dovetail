@@ -368,11 +368,11 @@ func TestBuildDirectLatestQuery_OrdersSafeRevisionBranchesOnlyForKeyAscending(t 
 			if tt.wantOrdered {
 				require.Contains(t, query, "(SELECT l.key")
 				require.Contains(t, query, "ORDER BY l.key ASC)")
-				require.Contains(t, query, "ORDER BY prior.key ASC)")
+				require.Contains(t, query, "ORDER BY current.key ASC)")
 				return
 			}
 			require.NotContains(t, query, "(SELECT l.key")
-			require.NotContains(t, query, "ORDER BY prior.key ASC)")
+			require.NotContains(t, query, "ORDER BY current.key ASC)")
 		})
 	}
 }
@@ -390,7 +390,7 @@ func TestBuildCountQuery_SafeRevisionReconstructsBeforeFiltering(t *testing.T) {
 	require.Contains(t, q, "FROM reconstructed l")
 	require.NotContains(t, q, "create_revision >=")
 	require.NotContains(t, q, "(SELECT l.key")
-	require.NotContains(t, q, "ORDER BY prior.key ASC)")
+	require.NotContains(t, q, "ORDER BY current.key ASC)")
 	require.Equal(t, []interface{}{opts.StartKey, int64(90)}, args)
 }
 
