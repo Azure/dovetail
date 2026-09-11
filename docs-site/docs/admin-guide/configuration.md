@@ -235,6 +235,24 @@ Controls how Dovetail propagates cross-instance wake-up signals (leader changes,
 |:---|:---|:---|:---|
 | `--put-timeout` | `DOVETAIL_PUT_TIMEOUT` | `10s` | Context timeout for Put RPC. |
 | `--txn-timeout` | `DOVETAIL_TXN_TIMEOUT` | `10s` | Context timeout for Txn RPC. |
+| `--range-request-timeout` | `DOVETAIL_RANGE_REQUEST_TIMEOUT` | `30s` | Fallback timeout for unary Range RPCs without a client deadline. `0` resolves to the compiled `30s` default; negatives are rejected. |
+| `--range-request-max-timeout` | `DOVETAIL_RANGE_REQUEST_MAX_TIMEOUT` | `0` | Optional maximum duration for unary Range RPCs, including client deadlines. `0` disables the maximum; negatives are rejected. |
+
+The Range policy applies only to `/etcdserverpb.KV/Range` on both public and
+internal listeners, before leader forwarding and Range encoding. A supplied
+client deadline is preserved, even when longer than the fallback. A positive
+maximum clamps either the fallback or client deadline but never extends it.
+The same request context governs admission waits, forwarding, backend queries,
+and cancellation-aware in-handler encoding. Cancellation is cooperative rather
+than preemption of CPU-only work. Database rollback/release uses a separate
+bounded cleanup allowance (up to five seconds per transaction), so handler and
+resource cleanup can finish after the request deadline. It does not impose a separate transport-send
+timeout, change successful handler results, or apply to Txn operations containing
+Range or to streams such as Watch.
+
+Deadline failures return gRPC `DeadlineExceeded`; cancellation returns `Canceled`.
+See [Statement Timeout](postgresql.md#statement-timeout) for the PostgreSQL SQL
+backstop and compatibility limitations.
 
 ### Profiling & Logging Flags
 

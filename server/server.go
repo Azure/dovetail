@@ -20,19 +20,19 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Azure/dovetail/backend"
-	"github.com/Azure/dovetail/backend/postgres"
-	"github.com/Azure/dovetail/pkg/adminstore"
-	"github.com/Azure/dovetail/pkg/logger"
-	pb "github.com/Azure/dovetail/proto"
-
-	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 	"github.com/soheilhy/cmux"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
+
+	"github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/backend/postgres"
+	"github.com/Azure/dovetail/pkg/adminstore"
+	"github.com/Azure/dovetail/pkg/logger"
+	pb "github.com/Azure/dovetail/proto"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 )
 
 const (
@@ -179,8 +179,10 @@ type Options struct {
 	MaxExpiredLeasesPerCycle int   // Max expired leases processed per expiry cycle (default 1000)
 
 	// RPC timeouts (C8)
-	PutTimeout time.Duration // Context timeout for Put RPC (default 10s)
-	TxnTimeout time.Duration // Context timeout for Txn RPC (default 10s)
+	PutTimeout             time.Duration // Context timeout for Put RPC (default 10s)
+	TxnTimeout             time.Duration // Context timeout for Txn RPC (default 10s)
+	RangeRequestTimeout    time.Duration // Unary Range fallback when no client deadline (0 = default 30s)
+	RangeRequestMaxTimeout time.Duration // Optional maximum unary Range duration, including client deadlines (0 = disabled)
 
 	// Logging (C17)
 	SlowRequestLogRate int // Log every Nth slow request to reduce log volume (default 100)
@@ -339,6 +341,12 @@ type Server struct {
 }
 
 func NewServer(opts *Options) (*Server, error) {
+	if opts.RangeRequestTimeout < 0 {
+		return nil, fmt.Errorf("range-request-timeout must not be negative")
+	}
+	if opts.RangeRequestMaxTimeout < 0 {
+		return nil, fmt.Errorf("range-request-max-timeout must not be negative")
+	}
 	if err := validateRangeEncodingOptions(opts); err != nil {
 		return nil, err
 	}
@@ -710,13 +718,14 @@ func (s *Server) Open(ctx context.Context) error {
 
 	// Build interceptor chains. When client-cert-auth is enabled, prepend
 	// a defense-in-depth interceptor that rejects unauthenticated peers.
-	// The leader-forward interceptor runs after auth/error-logging so a
+	// The Range deadline bounds forwarding and encoding after auth/error-logging.
+	// The leader-forward interceptor runs after the deadline policy so a
 	// follower forwards mutating RPCs to the leader; it is a no-op on the
 	// leader/single-instance.
-	unaryInterceptors := []grpc.UnaryServerInterceptor{s.errorLoggingUnaryInterceptor, s.leaderForwardUnaryInterceptor, s.rangeEncodingUnaryInterceptor}
+	unaryInterceptors := []grpc.UnaryServerInterceptor{s.errorLoggingUnaryInterceptor, s.rangeRequestTimeoutUnaryInterceptor, s.leaderForwardUnaryInterceptor, s.rangeEncodingUnaryInterceptor}
 	streamInterceptors := []grpc.StreamServerInterceptor{s.errorLoggingStreamInterceptor}
 	if s.opts.ClientCertAuth {
-		unaryInterceptors = []grpc.UnaryServerInterceptor{peerCertUnaryInterceptor, s.errorLoggingUnaryInterceptor, s.leaderForwardUnaryInterceptor, s.rangeEncodingUnaryInterceptor}
+		unaryInterceptors = append([]grpc.UnaryServerInterceptor{peerCertUnaryInterceptor}, unaryInterceptors...)
 		streamInterceptors = append([]grpc.StreamServerInterceptor{peerCertStreamInterceptor}, streamInterceptors...)
 	}
 
@@ -917,6 +926,7 @@ func (s *Server) Open(ctx context.Context) error {
 				grpc.ForceServerCodecV2(&passthroughCodecV2{}),
 				grpc.ChainUnaryInterceptor(
 					s.errorLoggingUnaryInterceptor,
+					s.rangeRequestTimeoutUnaryInterceptor,
 					s.leaderForwardUnaryInterceptor,
 					s.rangeEncodingUnaryInterceptor,
 				),

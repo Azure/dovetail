@@ -408,6 +408,18 @@
 # CLI flag: --txn-timeout
 #DOVETAIL_TXN_TIMEOUT=10s
 
+# Fallback for unary Range RPCs without a client deadline (Go duration syntax).
+# 0 = compiled default 30s; negative values are rejected. Does not affect Txn
+# containing Range or streams. Existing client deadlines are preserved unless
+# the optional maximum below is configured.
+# CLI flag: --range-request-timeout
+#DOVETAIL_RANGE_REQUEST_TIMEOUT=30s
+
+# Maximum duration for unary Range RPCs, including those with client deadlines.
+# 0 = disabled; negative values are rejected. Clamps but never extends deadlines.
+# CLI flag: --range-request-max-timeout
+#DOVETAIL_RANGE_REQUEST_MAX_TIMEOUT=0
+
 # =============================================================================
 # PROFILING & LOGGING
 # =============================================================================

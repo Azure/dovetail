@@ -5,17 +5,18 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/Azure/dovetail/backend"
-	"github.com/Azure/dovetail/pkg/logger"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/pkg/logger"
 )
 
 // Revision block allocation constants.
@@ -274,6 +275,8 @@ func prewarmPool(ctx context.Context, pool *pgxpool.Pool, count int32) error {
 
 // Backend implements the backend.Backend interface for PostgreSQL
 type Backend struct {
+	rangeStatementTimeouts bool // Vanilla PostgreSQL and Citus support SET LOCAL statement_timeout.
+
 	pool               *pgxpool.Pool // Write pool - for transactions and writes
 	readPool           *pgxpool.Pool // Read pool - dedicated for snapshots/reads (higher concurrency)
 	watchPool          *pgxpool.Pool // Watch pool - dedicated for watch snapshot queries (nil if not configured)
@@ -629,6 +632,10 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	}
 
 	flavor, serverVersion := detectPGFlavor(context.Background(), writePool)
+	rangeStatementTimeouts := flavor == PGFlavorVanilla || flavor == PGFlavorCitus
+	if !rangeStatementTimeouts {
+		logger.Info("Range database statement timeouts unavailable; using context-only cancellation", "flavor", flavor)
+	}
 	kvEventsLayout := kvEventsLayoutForFlavor(flavor)
 	logger.Info("PostgreSQL backend detected",
 		"flavor", flavor,
@@ -671,6 +678,8 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	}
 
 	b := &Backend{
+		rangeStatementTimeouts: rangeStatementTimeouts,
+
 		pool:               writePool,
 		readPool:           readPool,
 		watchPool:          watchPool,
@@ -923,11 +932,15 @@ func (b *Backend) getSnapshotFromPool(ctx context.Context, pool *pgxpool.Pool, l
 		return nil, fmt.Errorf("failed to begin %s transaction: %w", label, err)
 	}
 
+	if b.rangeStatementTimeouts && backend.IsRangeRequest(ctx) {
+		tx = &rangeTimeoutTx{Tx: tx}
+	}
 	return &Snapshot{
-		backend: b,
-		conn:    conn,
-		tx:      tx,
-		ctx:     b.ctx, // Use backend context for ongoing operations
+		syncCleanup: backend.IsRangeRequest(ctx),
+		backend:     b,
+		conn:        conn,
+		tx:          tx,
+		ctx:         b.ctx, // Use backend context for ongoing operations
 	}, nil
 }
 
@@ -1041,7 +1054,7 @@ func (b *Backend) GetLatestEventDirect(ctx context.Context, key []byte) (*backen
 	// kv_events event_id index and is safe because compaction never deletes a
 	// kv_events row referenced by a live kv_latest.event_id.
 	var event backend.Event
-	err := b.readPool.QueryRow(ctx, `
+	err := b.queryRangeRow(ctx, `
 		SELECT l.event_id, l.revision, l.key, e.value, l.event_type,
 		       COALESCE(l.lease_id, 0), l.create_revision, l.mod_revision, l.version, COALESCE(l.prev_event_id, 0)
 		FROM kv_latest l
@@ -1050,7 +1063,7 @@ func (b *Backend) GetLatestEventDirect(ctx context.Context, key []byte) (*backen
 	`, key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
 		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
 
-	if err == pgx.ErrNoRows {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, false, nil
 	}
 	if err != nil {
@@ -1071,7 +1084,7 @@ func (b *Backend) GetLatestEventDirect(ctx context.Context, key []byte) (*backen
 // Returns (event, error). Returns (nil, nil) if no event found at or before the revision.
 func (b *Backend) GetEventAtRevisionDirect(ctx context.Context, key []byte, revision int64) (*backend.Event, error) {
 	var event backend.Event
-	err := b.readPool.QueryRow(ctx, `
+	err := b.queryRangeRow(ctx, `
 		SELECT event_id, revision, key, value, event_type,
 		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
 		FROM kv_events
@@ -1081,7 +1094,7 @@ func (b *Backend) GetEventAtRevisionDirect(ctx context.Context, key []byte, revi
 	`, key, revision).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
 		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
 
-	if err == pgx.ErrNoRows {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
