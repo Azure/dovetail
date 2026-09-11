@@ -547,34 +547,7 @@ func (s *Store) sweepOrphanEventRows(ctx context.Context, pool compactionPool, t
 		}
 	}
 
-	query := fmt.Sprintf(`
-		WITH candidates AS MATERIALIZED (
-			SELECT e.revision, e.event_id
-			FROM %s e
-			WHERE e.revision < $1
-			  AND (e.revision, e.event_id) > ($2, $3)
-			ORDER BY e.revision, e.event_id
-			LIMIT $4
-		), deleted AS (
-			DELETE FROM %s e
-			USING candidates c
-			WHERE e.revision = c.revision
-			  AND e.event_id = c.event_id
-			  AND NOT EXISTS (
-			      SELECT 1 FROM %s l
-			      WHERE l.key = e.key
-			        AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id)
-			  )
-			  AND NOT EXISTS (SELECT 1 FROM %s w WHERE w.prev_event_id = e.event_id)
-			RETURNING e.revision, e.event_id
-		)
-		SELECT
-			(SELECT revision FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1),
-			(SELECT event_id FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1),
-			(SELECT COUNT(*) FROM candidates),
-			(SELECT COUNT(*) FROM deleted)
-	`, tables.events, tables.events, tables.latest, tables.watchIndex)
-
+	query := buildOrphanSweepQuery(tables)
 	var lastRevision pgtype.Int8
 	var lastEventID pgtype.Int8
 	var candidateCount int64
@@ -599,4 +572,39 @@ func (s *Store) sweepOrphanEventRows(ctx context.Context, pool compactionPool, t
 	s.orphanSweepRevision = lastRevision.Int64
 	s.orphanSweepEventID = lastEventID.Int64
 	return nil
+}
+
+func buildOrphanSweepQuery(tables compactionTables) string {
+	// Keep reference filtering on the bounded candidate set before locating
+	// DELETE targets. Both materialization boundaries are intentional; cursor
+	// progress must include protected candidates, not just eligible/deleted rows.
+	return fmt.Sprintf(`
+		WITH candidates AS MATERIALIZED (
+			SELECT e.revision, e.event_id, e.key
+			FROM %s e
+			WHERE e.revision < $1
+			  AND (e.revision, e.event_id) > ($2, $3)
+			ORDER BY e.revision, e.event_id
+			LIMIT $4
+		), eligible AS MATERIALIZED (
+			SELECT c.* FROM candidates c
+			WHERE NOT EXISTS (
+			      SELECT 1 FROM %s l
+			      WHERE l.key = c.key
+			        AND (l.event_id = c.event_id OR l.prev_event_id = c.event_id)
+			  )
+			  AND NOT EXISTS (SELECT 1 FROM %s w WHERE w.prev_event_id = c.event_id)
+		), deleted AS (
+			DELETE FROM %s e
+			USING eligible c
+			WHERE e.revision = c.revision
+			  AND e.event_id = c.event_id
+			RETURNING e.revision, e.event_id
+		)
+		SELECT
+			(SELECT revision FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1),
+			(SELECT event_id FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1),
+			(SELECT COUNT(*) FROM candidates),
+			(SELECT COUNT(*) FROM deleted)
+	`, tables.events, tables.latest, tables.watchIndex, tables.events)
 }
