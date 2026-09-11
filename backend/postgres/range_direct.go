@@ -395,6 +395,9 @@ func buildSafeLatestCTE(safeRevisionArg int, hasEndKey, orderedBranches bool) st
 	}
 
 	if orderedBranches {
+		// The lateral equality guarantees prior.key == current.key. Expose
+		// the outer key's ordering so a limited page can stop reconstruction
+		// early instead of sorting every reconstructed historical row first.
 		return fmt.Sprintf(`
 		WITH reconstructed AS (
 			(SELECT l.key,
@@ -405,7 +408,7 @@ func buildSafeLatestCTE(safeRevisionArg int, hasEndKey, orderedBranches bool) st
 			 WHERE %[2]s AND l.revision <= $%[1]d
 			 ORDER BY l.key ASC)
 			UNION ALL
-			(SELECT prior.key, prior.value, prior.event_id, prior.revision,
+			(SELECT current.key AS key, prior.value, prior.event_id, prior.revision,
 			        prior.mod_revision, prior.create_revision, prior.lease_id,
 			        prior.version, prior.event_type
 			 FROM kv_latest current
@@ -418,7 +421,7 @@ func buildSafeLatestCTE(safeRevisionArg int, hasEndKey, orderedBranches bool) st
 				LIMIT 1
 			 ) prior ON true
 			 WHERE %[3]s AND current.revision > $%[1]d
-			 ORDER BY prior.key ASC)
+			 ORDER BY current.key ASC)
 		)`, safeRevisionArg, keyBounds, currentKeyBounds)
 	}
 
