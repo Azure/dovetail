@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -425,8 +426,7 @@ func TestCompaction_Phase3_PreservesWatchIndexPrevEvent(t *testing.T) {
 
 // TestCompactionAutoAdvance_CappedByMinWatcherRevision verifies that the
 // compaction auto-advance logic caps newCompactRev at minActiveRevision - 1
-// when active watchers exist. This is a unit test exercising the Store fields
-// and capping logic without running the full background worker.
+// when active watchers exist and only the legacy callback is installed.
 func TestCompactionAutoAdvance_CappedByMinWatcherRevision(t *testing.T) {
 	t.Parallel()
 
@@ -490,19 +490,122 @@ func TestCompactionAutoAdvance_CappedByMinWatcherRevision(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			// Simulate the auto-advance logic from backgroundCompactionWorker
-			gap := tt.gap
-			newCompactRev := tt.currentRev - gap
-
-			// Cap at min watcher cursor (mirrors compact.go logic)
-			if tt.minActiveRev > 0 && newCompactRev >= tt.minActiveRev {
-				newCompactRev = tt.minActiveRev - 1
-			}
+			s := &Store{}
+			s.SetMinActiveRevisionFn(func() int64 { return tt.minActiveRev })
+			newCompactRev := s.capAutoCompactionRevision(tt.currentRev - tt.gap)
 
 			assert.Equal(t, tt.wantCompactRev, newCompactRev)
 			assert.Equal(t, tt.shouldAdvance, newCompactRev > tt.compactedRev)
 		})
 	}
+}
+
+func TestCapAutoCompactionRevision(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		candidate int64
+		bound     int64
+		present   bool
+		newAPI    bool
+		legacy    int64
+		want      int64
+	}{
+		{name: "no callbacks", candidate: 100, want: 100},
+		{name: "new absent", candidate: 100, newAPI: true, want: 100},
+		{name: "new absent ignores legacy", candidate: 100, newAPI: true, legacy: 10, want: 100},
+		{name: "active zero ignores legacy", candidate: 100, newAPI: true, present: true, legacy: 10, want: 0},
+		{name: "inclusive positive", candidate: 100, newAPI: true, present: true, bound: 40, want: 40},
+		{name: "equal bound no subtraction", candidate: 40, newAPI: true, present: true, bound: 40, want: 40},
+		{name: "candidate below bound", candidate: 30, newAPI: true, present: true, bound: 40, want: 30},
+		{name: "new positive precedes lower legacy", candidate: 100, newAPI: true, present: true, bound: 40, legacy: 10, want: 40},
+		{name: "legacy positive", candidate: 100, legacy: 40, want: 39},
+		{name: "legacy zero", candidate: 100, want: 100},
+		{name: "legacy negative", candidate: 100, legacy: -1, want: 100},
+		{name: "negative candidate stays negative", candidate: -5, newAPI: true, present: true, want: -5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := &Store{}
+			if tt.name != "no callbacks" {
+				s.SetMinActiveRevisionFn(func() int64 {
+					assert.False(t, tt.newAPI, "new callback must prevent even invoking legacy")
+					return tt.legacy
+				})
+			}
+			if tt.newAPI {
+				s.SetMinActiveCompactionBoundFn(func() (int64, bool) { return tt.bound, tt.present })
+			}
+			assert.Equal(t, tt.want, s.capAutoCompactionRevision(tt.candidate))
+		})
+	}
+}
+
+func TestCompactionAutoAdvance_PersistedRevisionMonotonic(t *testing.T) {
+	t.Parallel()
+	for _, bound := range []int64{0, 40, 50, 60} {
+		t.Run(fmt.Sprint(bound), func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s := &Store{maxCommittedRevision: 200, compactedRevision: 50, compactionGap: 100, compactionInterval: time.Millisecond}
+			var samples, writes atomic.Int64
+			s.SetMinActiveCompactionBoundFn(func() (int64, bool) {
+				if samples.Add(1) == 3 {
+					cancel()
+				}
+				return bound, true
+			})
+			s.setCompactedRevisionFn = func(context.Context, int64) error { writes.Add(1); return nil }
+			s.wg.Add(1)
+			s.backgroundCompactionWorker(ctx)
+			s.wg.Wait()
+			assert.Equal(t, max(int64(50), bound), s.CompactedRevision())
+			wantWrites := int64(0)
+			if bound > 50 {
+				wantWrites = 1
+			}
+			assert.Equal(t, wantWrites, writes.Load(), "equal or lower bounds must not rewrite persisted compaction")
+			require.ErrorIs(t, s.SetCompactedRevision(t.Context(), 49), errAlreadyCompacted)
+		})
+	}
+}
+
+func TestCapAutoCompactionRevision_DefaultBroadcasterObligations(t *testing.T) {
+	t.Parallel()
+	var safe atomic.Int64
+	safe.Store(20)
+	b := NewBroadcaster(&mockBroadcasterStorer{safeRevisionFn: safe.Load}).(*DefaultBroadcaster)
+	s := &Store{}
+	s.SetMinActiveCompactionBoundFn(b.MinActiveCompactionBound)
+	s.SetMinActiveRevisionFn(b.MinActiveRevision)
+	assert.Equal(t, int64(100), s.capAutoCompactionRevision(100), "absent")
+	w := NewWatcherInfo(1, 1, nil, nil, false, false, nil)
+	defer w.Cancel()
+	b.watchers.Store(w.watchID, w)
+	assert.Zero(t, s.capAutoCompactionRevision(100), "active without producer proof")
+	// Two events at one storage revision, with a different client ModRevision.
+	for range 2 {
+		require.True(t, w.tryPublish(frontierEvent(10, 8)))
+	}
+	w.SetLastDeliveredRevision(20)
+	w.advanceProducerComplete(20)
+	assert.Equal(t, int64(9), s.capAutoCompactionRevision(100), "queued obligations cap below storage revision")
+	for range 2 {
+		_, ok := w.tryReceive()
+		require.True(t, ok)
+	}
+	assert.Empty(t, w.ch)
+	assert.Equal(t, int64(9), s.capAutoCompactionRevision(100), "in-flight obligations survive dequeue")
+	w.completeDelivery([]int64{10})
+	assert.Equal(t, int64(9), s.capAutoCompactionRevision(100), "one same-revision obligation remains")
+	w.completeDelivery([]int64{10})
+	assert.Equal(t, int64(20), s.capAutoCompactionRevision(100), "inclusive completion, no subtraction")
+	safe.Store(0)
+	assert.Zero(t, s.capAutoCompactionRevision(100), "active safe zero")
+	b.Unregister(w.watchID)
+	assert.Equal(t, int64(100), s.capAutoCompactionRevision(100), "no retention after unregister")
 }
 
 // TestCompactionDisableNegativeInterval verifies that a Store with a negative

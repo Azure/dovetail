@@ -285,7 +285,7 @@ type Server struct {
 	// delivers to gRPC. This bounds watch-delivery wakeups to the worker count
 	// instead of the watcher count. Nil when the pool is disabled (legacy
 	// per-watch stream() delivery).
-	watchSendShards []chan *WatcherInfo
+	watchSendShards []*watchSendShard
 
 	// metricsRecorder tracks per-RPC latency and error data for the admin dashboard.
 	// Nil when the admin UI is disabled.
@@ -875,12 +875,16 @@ func (s *Server) Open(ctx context.Context) error {
 		}
 	}
 
-	// Wire compaction guard: cap auto-advance at the minimum active watcher cursor.
-	// This prevents compaction from deleting watch index entries and events that
-	// active watchers still need for PrevKv lookups.
-	if store, ok := s.store.(*Store); ok {
-		if db, ok := broadcaster.(*DefaultBroadcaster); ok {
-			store.SetMinActiveRevisionFn(db.MinActiveRevision)
+	// Optional capabilities keep custom stores/broadcasters compatible without
+	// expanding Storer or Broadcaster. Prefer inclusive local delivery bounds.
+	if store, ok := s.store.(interface{ SetMinActiveCompactionBoundFn(func() (int64, bool)) }); ok {
+		if provider, ok := broadcaster.(interface{ MinActiveCompactionBound() (int64, bool) }); ok {
+			store.SetMinActiveCompactionBoundFn(provider.MinActiveCompactionBound)
+		}
+	}
+	if store, ok := s.store.(interface{ SetMinActiveRevisionFn(func() int64) }); ok {
+		if provider, ok := broadcaster.(interface{ MinActiveRevision() int64 }); ok {
+			store.SetMinActiveRevisionFn(provider.MinActiveRevision)
 		}
 	}
 

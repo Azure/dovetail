@@ -532,7 +532,9 @@
     setText('rev-last-cleaned', fmtNum(data.last_cleaned_revision));
     setText('rev-compact-pending', fmtNum(data.compaction_pending));
     if (pendingRowsKnown) setText('rev-compact-pending-rows', fmtCompact(data.compaction_pending_rows || 0));
-    setText('rev-watcher-cap', data.watcher_cap_revision > 0 ? fmtNum(data.watcher_cap_revision) : 'None');
+    setText('rev-watcher-cap', data.watcher_cap_revision > 0 ? fmtNum(data.watcher_cap_revision) : '0 / no known cap');
+    const watcherCapLabel = document.querySelector('#rev-watcher-cap')?.closest('tr')?.querySelector('[data-tip]');
+    if (watcherCapLabel) watcherCapLabel.dataset.tip = 'Inclusive local active-watch cap for automatic compaction only. Zero can mean an active zero bound or no known cap; it does not mean no watches are blocking. Not a client ACK or a reconnect retention guarantee.';
     const phaseNames = ['Idle', 'Tombstones', 'Watch Index', 'Events'];
     setText('rev-compact-phase', phaseNames[data.compaction_phase] || 'Unknown');
     setText('rev-compact-deleted', fmtCompact(data.compaction_deleted || 0));

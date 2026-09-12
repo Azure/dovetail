@@ -14,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -28,7 +29,9 @@ import (
 // Preserve registration arguments and never reuse IDs while another RPC survives.
 type recoveryBroadcaster struct {
 	mockStreamBroadcaster
-	nextID int64
+	nextID     int64
+	channelCap int
+	registered []*WatcherInfo
 }
 
 func (b *recoveryBroadcaster) RegisterWithFilter(rev int64, key, end []byte, prev, progress bool, filters []mvccpb.Event_EventType) int64 {
@@ -36,10 +39,18 @@ func (b *recoveryBroadcaster) RegisterWithFilter(rev int64, key, end []byte, pre
 	defer b.mu.Unlock()
 	b.nextID++
 	wi := NewWatcherInfo(b.nextID, rev, key, end, prev, progress, filters)
-	wi.ch = make(chan watchEvent, 2)
+	wi.ch = make(chan watchEvent, b.channelCap)
 	b.watchers[wi.watchID] = wi
+	b.registered = append(b.registered, wi)
 	return wi.watchID
 }
+
+type recoveryStorer struct {
+	mockWatchStorer
+	compacted atomic.Int64
+}
+
+func (s *recoveryStorer) CompactedRevision() int64 { return s.compacted.Load() }
 
 type recoveryCreate struct {
 	rpc int64
@@ -72,16 +83,40 @@ func (s *recoveryStream) RecvMsg(msg any) error {
 // Both protobuf namespaces are loaded; run with GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn.
 func TestWatchRecoveryClientV3DeliveryStall(t *testing.T) {
 	t.Parallel()
+	testWatchRecoveryClientV3DeliveryStall(t, false, false)
+}
+
+// Characterizes a known bug, not desired semantics: queued cursors allow
+// compaction past B's client resume revision before a shared delivery stall.
+func TestWatchRecoveryCharacterizationQueuedCursorExposesCompaction(t *testing.T) {
+	t.Parallel()
+	testWatchRecoveryClientV3DeliveryStall(t, true, false)
+}
+
+// The local active bound prevents the pre-stall over-advance characterized above.
+// Artificial compaction stays fixed during the unregistered retry window: this
+// test does not establish reconnect retention or event-source/index completeness.
+func TestWatchRecoveryDeliveryBoundWithFixedCompaction(t *testing.T) {
+	t.Parallel()
+	testWatchRecoveryClientV3DeliveryStall(t, true, true)
+}
+
+func testWatchRecoveryClientV3DeliveryStall(t *testing.T, compactQueued, deliveryBound bool) {
+	t.Helper()
+	legacyCompacted := compactQueued && !deliveryBound
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	store := &mockWatchStorer{}
+	store := &recoveryStorer{}
 	broadcaster := &recoveryBroadcaster{mockStreamBroadcaster: mockStreamBroadcaster{
 		watchers: make(map[int64]*WatcherInfo),
-	}}
+	}, channelCap: 2}
+	if compactQueued {
+		broadcaster.channelCap = 3
+	}
 	srv := &Server{
 		store: store, broadcaster: broadcaster, opts: &Options{MaxWatchBatchSize: 1},
 		// The test is the sole drain worker, so queued-but-unsent events are
 		// deterministic rather than dependent on HTTP/2 buffer sizes or sleeps.
-		watchSendShards: []chan *WatcherInfo{make(chan *WatcherInfo, 16)},
+		watchSendShards: []*watchSendShard{{wake: make(chan struct{}, 1)}},
 	}
 	creates := make(chan recoveryCreate, 16)
 	type rpcResult struct {
@@ -141,7 +176,7 @@ func TestWatchRecoveryClientV3DeliveryStall(t *testing.T) {
 			return clientv3.WatchResponse{}
 		}
 	}
-	nextCreate := func() (recoveryCreate, *activeWatch) {
+	nextCreate := func() recoveryCreate {
 		t.Helper()
 		var create recoveryCreate
 		select {
@@ -149,6 +184,10 @@ func TestWatchRecoveryClientV3DeliveryStall(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("client did not create/resume watch: ", ctx.Err())
 		}
+		return create
+	}
+	readyWatch := func(create recoveryCreate) *activeWatch {
+		t.Helper()
 		var aw *activeWatch
 		require.Eventually(t, func() bool {
 			broadcaster.mu.RLock()
@@ -163,21 +202,22 @@ func TestWatchRecoveryClientV3DeliveryStall(t *testing.T) {
 			}
 			return false
 		}, 5*time.Second, time.Millisecond, "watch delivery never became ready")
-		return create, aw
+		return aw
 	}
 	queue := func(aw *activeWatch, rev int64) {
 		t.Helper()
-		select {
-		case aw.watcher.ch <- watchEvent{event: &mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{
+		require.True(t, aw.watcher.tryPublish(watchEvent{storageRevision: rev, event: &mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{
 			Key: aw.key, Value: []byte(fmt.Sprintf("value-%d", rev)), CreateRevision: 1, ModRevision: rev, Version: rev,
-		}}}:
-		default:
-			t.Fatal("unexpectedly full event queue")
+		}}}), "unexpectedly full event queue")
+		aw.watcher.advanceProducerComplete(rev)
+		if compactQueued {
+			// Model the broadcaster cursor advancing after enqueue, not client receipt.
+			aw.watcher.SetLastDeliveredRevision(rev)
 		}
 	}
 	drain := func(aw *activeWatch) {
 		t.Helper()
-		ok, _ := srv.deliverWatchBatch(aw.watcher, nil)
+		ok, _ := srv.deliverWatchBatch(aw.watcher)
 		require.True(t, ok, "event delivery failed")
 	}
 	expectEvent := func(ch clientv3.WatchChan, key string, rev int64) {
@@ -199,7 +239,8 @@ func TestWatchRecoveryClientV3DeliveryStall(t *testing.T) {
 	for _, key := range []string{"key-a", "key-b"} {
 		ch := cli.Watch(ctx, key, clientv3.WithRev(1), clientv3.WithCreatedNotify())
 		require.True(t, receive(ch).Created)
-		create, aw := nextCreate()
+		create := nextCreate()
+		aw := readyWatch(create)
 		require.Equal(t, key, create.key)
 		require.Equal(t, int64(1), create.rev)
 		if failedRPC == 0 {
@@ -216,11 +257,16 @@ func TestWatchRecoveryClientV3DeliveryStall(t *testing.T) {
 	t.Cleanup(func() { assert.NoError(t, survivor.Close()) })
 	survivorCh := survivor.Watch(ctx, "survivor", clientv3.WithRev(1), clientv3.WithCreatedNotify())
 	require.True(t, receive(survivorCh).Created)
-	survivorCreate, surviving := nextCreate()
+	survivorCreate := nextCreate()
+	surviving := readyWatch(survivorCreate)
 	require.NotEqual(t, failedRPC, survivorCreate.rpc)
-	queue(surviving, 1)
+	survivorRev := int64(1)
+	if compactQueued {
+		survivorRev = 4 // Do not let the separate RPC pin MinActiveRevision at 1.
+	}
+	queue(surviving, survivorRev)
 	drain(surviving)
-	expectEvent(survivorCh, "survivor", 1)
+	expectEvent(survivorCh, "survivor", survivorRev)
 
 	// Different last-received revisions catch accidental stream-wide cursors.
 	for _, key := range []string{"key-a", "key-b"} {
@@ -235,13 +281,42 @@ func TestWatchRecoveryClientV3DeliveryStall(t *testing.T) {
 	queue(original["key-a"], 4)
 	queue(original["key-b"], 2)
 
+	health := NewBroadcaster(&mockSafeRevStorer{safeRev: 5}).(*DefaultBroadcaster)
+	currentRevision := int64(4)
+	if compactQueued {
+		currentRevision = 5
+		queue(original["key-a"], 5)
+		queue(original["key-b"], 3)
+		queue(original["key-b"], 4)
+		for _, aw := range []*activeWatch{original["key-a"], original["key-b"], surviving} {
+			health.watchers.Store(aw.id, aw.watcher)
+		}
+		require.Len(t, original["key-b"].watcher.ch, 3)
+		require.Equal(t, int64(5), original["key-a"].watcher.LastDeliveredRevision())
+		require.Equal(t, int64(4), original["key-b"].watcher.LastDeliveredRevision())
+		minRev := health.MinActiveRevision()
+		require.Equal(t, int64(4), minRev)
+		guard := &Store{}
+		guard.SetMinActiveRevisionFn(health.MinActiveRevision)
+		want := int64(3)
+		if deliveryBound {
+			guard.SetMinActiveCompactionBoundFn(health.MinActiveCompactionBound)
+			want = 1 // B received 1; queued revision 2 remains outstanding.
+			require.Equal(t, int64(1), original["key-b"].watcher.DeliveryCertificate(5))
+		}
+		candidate := guard.capAutoCompactionRevision(5)
+		require.Equal(t, want, candidate)
+		store.compacted.Store(candidate) // Compaction precedes the stall/reconnect.
+		// Never advance this artificial compaction again, including while the
+		// failed watches are unregistered and clientv3 is retrying the RPC.
+	}
+
 	stalled := original["key-a"].watcher
 	require.Len(t, stalled.ch, cap(stalled.ch))
 	stalled.deliveryMu.Lock()
 	atomic.StoreInt64(&stalled.channelFullSince, time.Now().Add(-2*stuckWatcherThreshold).UnixNano())
 	stalled.deliveryMu.Unlock()
-	health := NewBroadcaster(store).(*DefaultBroadcaster)
-	health.handleWatcherChannelFull(ctx, stalled.watchID, stalled, 4)
+	health.handleWatcherChannelFull(ctx, stalled.watchID, stalled, currentRevision)
 	require.Equal(t, int64(1), health.WatchDeliveryStats().DeliveryStalls)
 	select {
 	case result := <-results:
@@ -253,11 +328,13 @@ func TestWatchRecoveryClientV3DeliveryStall(t *testing.T) {
 	}
 
 	resumed := make(map[string]*activeWatch)
+	seen := make(map[string]bool)
 	var resumedRPC int64
 	for range 2 {
-		create, aw := nextCreate()
+		create := nextCreate()
 		require.Contains(t, original, create.key)
-		require.NotContains(t, resumed, create.key)
+		require.False(t, seen[create.key])
+		seen[create.key] = true
 		require.Equal(t, map[string]int64{"key-a": 3, "key-b": 2}[create.key], create.rev)
 		require.NotEqual(t, failedRPC, create.rpc)
 		require.NotEqual(t, survivorCreate.rpc, create.rpc)
@@ -265,7 +342,49 @@ func TestWatchRecoveryClientV3DeliveryStall(t *testing.T) {
 			resumedRPC = create.rpc
 		}
 		require.Equal(t, resumedRPC, create.rpc)
-		resumed[create.key] = aw
+		if !legacyCompacted || create.key == "key-a" {
+			resumed[create.key] = readyWatch(create)
+		}
+	}
+	if legacyCompacted {
+		select {
+		case response, ok := <-channels["key-b"]:
+			require.True(t, ok, "B must report compaction before closing")
+			require.True(t, response.Canceled)
+			require.ErrorIs(t, response.Err(), rpctypes.ErrCompacted)
+			require.Equal(t, int64(3), response.CompactRevision)
+			require.Empty(t, response.Events)
+		case <-ctx.Done():
+			t.Fatal("B did not report compaction")
+		}
+		select {
+		case _, ok := <-channels["key-b"]:
+			require.False(t, ok, "B must close after its terminal compaction response")
+		case <-ctx.Done():
+			t.Fatal("compacted B channel did not close")
+		}
+		// Rejected B never starts delivery. Inspect its retained registration and
+		// final cleanup instead of waiting for readiness or a stream goroutine.
+		var rejected *WatcherInfo
+		require.Eventually(t, func() bool {
+			broadcaster.mu.RLock()
+			defer broadcaster.mu.RUnlock()
+			for _, wi := range broadcaster.registered {
+				if string(wi.key) == "key-b" && wi.startRev == 2 {
+					rejected = wi
+					return broadcaster.unregistered[wi.watchID] == 1
+				}
+			}
+			return false
+		}, time.Second, time.Millisecond)
+		require.ErrorIs(t, rejected.ctx.Err(), context.Canceled)
+		require.Nil(t, rejected.snd.Load())
+		require.Nil(t, resumed["key-a"].session.sender.watch(rejected.watchID))
+		require.Eventually(t, func() bool {
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			return len(store.exactUnregistered) == 3
+		}, time.Second, time.Millisecond, "rejected B must also release its watch pattern")
 	}
 
 	waitDone := func(done <-chan struct{}) {
@@ -293,20 +412,34 @@ func TestWatchRecoveryClientV3DeliveryStall(t *testing.T) {
 	store.mu.Lock()
 	unregistered := append([]string(nil), store.exactUnregistered...)
 	store.mu.Unlock()
-	require.ElementsMatch(t, []string{"key-a", "key-b"}, unregistered)
+	wantUnregistered := []string{"key-a", "key-b"}
+	if legacyCompacted {
+		wantUnregistered = append(wantUnregistered, "key-b")
+	}
+	require.ElementsMatch(t, wantUnregistered, unregistered)
 
 	// Replay includes every queued-but-unsent event, followed by new live events.
 	// Exactly one event per revision deliberately excludes fragmented revisions.
+	lastRev := int64(5)
+	if compactQueued {
+		lastRev = 6 // A queued through 5; also verify a new event after replay.
+	}
 	for _, key := range []string{"key-a", "key-b"} {
-		for rev := resumed[key].watcher.startRev; rev <= 5; rev++ {
+		if legacyCompacted && key == "key-b" {
+			continue
+		}
+		for rev := resumed[key].watcher.startRev; rev <= lastRev; rev++ {
 			queue(resumed[key], rev)
 			drain(resumed[key])
 			expectEvent(channels[key], key, rev)
 		}
 	}
-	queue(surviving, 2)
+	if deliveryBound {
+		require.Equal(t, int64(1), store.CompactedRevision(), "artificial compaction remained fixed throughout retry/replay")
+	}
+	queue(surviving, survivorRev+1)
 	drain(surviving)
-	expectEvent(survivorCh, "survivor", 2)
+	expectEvent(survivorCh, "survivor", survivorRev+1)
 	require.False(t, surviving.finalized.Load())
 	require.NoError(t, surviving.session.ctx.Err())
 	require.Equal(t, int64(3), rpcCount.Load(), "surviving RPC must not reconnect")
@@ -316,6 +449,9 @@ func TestWatchRecoveryClientV3DeliveryStall(t *testing.T) {
 	require.NoError(t, survivor.Close())
 	require.NoError(t, cli.Watcher.Close())
 	for _, aw := range []*activeWatch{resumed["key-a"], resumed["key-b"], surviving} {
+		if aw == nil {
+			continue // Compacted B did not start delivery.
+		}
 		waitDone(aw.cancelDone)
 		waitDone(aw.streamDone)
 		waitDone(aw.session.sender.done)

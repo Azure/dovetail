@@ -63,6 +63,32 @@ func (s *Store) CompactEvents(ctx context.Context, compactRevision int64) error 
 	return s.SetCompactedRevision(ctx, compactRevision)
 }
 
+// activeCompactionBound returns the effective inclusive local watcher cap.
+// Snapshot callbacks under the lock, but never invoke external code with it held.
+func (s *Store) activeCompactionBound() (int64, bool) {
+	s.compactionGuardMu.RLock()
+	boundFn, legacyFn := s.minActiveCompactionBoundFn, s.minActiveRevisionFn
+	s.compactionGuardMu.RUnlock()
+	if boundFn != nil {
+		return boundFn()
+	}
+	if legacyFn != nil {
+		if revision := legacyFn(); revision > 0 {
+			return revision - 1, true
+		}
+	}
+	return 0, false
+}
+
+// capAutoCompactionRevision only limits a new automatic candidate. It cannot
+// undo persisted compaction and does not constrain explicit Compact requests.
+func (s *Store) capAutoCompactionRevision(candidate int64) int64 {
+	if bound, present := s.activeCompactionBound(); present {
+		return min(candidate, bound)
+	}
+	return candidate
+}
+
 // backgroundCompactionWorker runs periodic maintenance tasks including
 // row-level compaction and auto-compaction revision updates.
 func (s *Store) backgroundCompactionWorker(ctx context.Context) {
@@ -101,18 +127,10 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 			}
 			newCompactRev := s.Revision() - gap
 
-			// Cap at minimum active watcher cursor to avoid compacting data
-			// that watchers still need for PrevKv lookups. Watch index entries
-			// and their referenced kv_events rows must survive until all
-			// watchers have delivered them.
-			if fn := s.minActiveRevisionFn; fn != nil {
-				if minRev := fn(); minRev > 0 && newCompactRev >= minRev {
-					newCompactRev = minRev - 1
-					if logger.IsDebug() {
-						logger.DebugContext(ctx, "Compaction auto-advance capped by active watcher",
-							"cappedRevision", newCompactRev, "minWatcherRevision", minRev)
-					}
-				}
+			if capped := s.capAutoCompactionRevision(newCompactRev); capped < newCompactRev {
+				logger.DebugContext(ctx, "Compaction auto-advance capped by active watcher",
+					"cappedRevision", capped, "candidateRevision", newCompactRev)
+				newCompactRev = capped
 			}
 
 			if newCompactRev > s.CompactedRevision() {

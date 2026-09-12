@@ -367,8 +367,10 @@ type WatcherHealthSnap struct {
 // send path falls back to marshalling event the usual way — identical to the
 // pre-optimization behavior.
 type watchEvent struct {
-	event  *mvccpb.Event
-	framed []byte
+	event            *mvccpb.Event
+	framed           []byte
+	storageRevision  int64
+	progressComplete int64
 }
 
 // WatcherInfo contains the state and configuration of an active watcher.
@@ -393,10 +395,16 @@ type WatcherInfo struct {
 	// Used for watch-local cancellation and stream-fatal delivery stalls.
 	cancelCh chan error
 
-	// deliveryMu serializes blocked episodes, drains, and terminal claims.
+	// deliveryMu serializes publication, certificates, completion, drains, and
+	// terminal claims. producerComplete is source proof, not an enqueue cursor.
 	// cancelSignaled persists after cancelCh is consumed: first reason wins.
-	deliveryMu     sync.Mutex
-	cancelSignaled bool
+	deliveryMu       sync.Mutex
+	cancelSignaled   bool
+	producerComplete int64
+	outstanding      map[int64]*outstandingRevision
+	outstandingHeap  revisionHeap
+	capacityReadyCh  chan struct{}
+	createdRevision  int64 // Captured once before registration publishes the watch.
 	// owner is assigned before registration publishes this watcher. Nil for
 	// standalone watchers; metrics never depend on process-global state.
 	owner *DefaultBroadcaster
@@ -522,6 +530,11 @@ type WatcherInfo struct {
 	// the dedicated goroutine drains its channel directly.
 	spilled atomic.Bool
 
+	// pendingProgress retains a dequeued marker behind an event batch. Only the
+	// delivery owner (shard worker or spill goroutine) may access it. Spillover
+	// finishes all owner-state access before publishing spilled=false.
+	pendingProgress *watchEvent
+
 	// snd is the stream sender the pool worker uses to deliver this watcher's
 	// events. Stored atomically because RegisterWithFilter publishes the watcher
 	// to its pattern poller (which may fan out and read snd via the send hook)
@@ -567,6 +580,7 @@ func NewWatcherInfo(watchID, startRev int64, key []byte, rangeEnd []byte, prevKv
 		cancelFn:              cancel,
 		ch:                    make(chan watchEvent, watcherEventChannelBufferSize), // Buffered channel to handle bursts
 		eventReadyCh:          make(chan struct{}, 1),
+		capacityReadyCh:       make(chan struct{}, 1),
 		startRev:              startRev,
 		key:                   bytes.Clone(key),
 		rangeEnd:              bytes.Clone(rangeEnd),
@@ -574,7 +588,7 @@ func NewWatcherInfo(watchID, startRev int64, key []byte, rangeEnd []byte, prevKv
 		progressNotify:        progressNotify,
 		filters:               filters,
 		lastDeliveredRevision: startRev - 1, // Initialize to startRev-1 so events at startRev are delivered
-		lastDeliveredSequence: 0,            // Zero means "start of revision", sequence is Snowflake ID
+		lastDeliveredSequence: 0,            // Zero means the revision is complete.
 		notifyCh:              make(chan struct{}, 1),
 		createdAtNano:         time.Now().UnixNano(),
 		patternKey:            computePatternKey(key, rangeEnd),
@@ -625,27 +639,10 @@ func (w *WatcherInfo) LastDeliveredCursor() (int64, int64) {
 	return rev, seq
 }
 
-// SetLastDeliveredRevision updates the highest revision delivered to this watcher.
-// Uses compare-and-swap to ensure we only advance, never go backwards.
-// Thread-safe using atomic operations.
-// Bounded retry with sleep to prevent potential livelock under extreme contention.
+// SetLastDeliveredRevision advances the complete enqueue cursor, not the
+// producer-complete frontier or delivery certificate.
 func (w *WatcherInfo) SetLastDeliveredRevision(rev int64) {
-	for i := 0; i < maxCASRetries; i++ {
-		current := atomic.LoadInt64(&w.lastDeliveredRevision)
-		if rev <= current {
-			return // Don't go backwards
-		}
-		if atomic.CompareAndSwapInt64(&w.lastDeliveredRevision, current, rev) {
-			return
-		}
-		// Brief sleep to reduce contention
-		if i > casContentionSleepThreshold {
-			time.Sleep(time.Microsecond * time.Duration(i-casContentionSleepThreshold))
-		}
-	}
-	// Log warning but don't fail - the value will be set eventually by another goroutine
-	logger.Warn("SetLastDeliveredRevision: CAS loop exceeded max retries",
-		"watchID", w.watchID, "targetRev", rev, "currentRev", atomic.LoadInt64(&w.lastDeliveredRevision))
+	w.SetLastDeliveredCursor(rev, 0)
 }
 
 // SetClientAddr records the remote address of the gRPC client that owns this
@@ -667,7 +664,7 @@ func (w *WatcherInfo) SetLastDeliveredCursor(rev, seq int64) {
 	w.seqMu.Lock()
 	defer w.seqMu.Unlock()
 	curRev := atomic.LoadInt64(&w.lastDeliveredRevision)
-	if rev > curRev || (rev == curRev && seq > w.lastDeliveredSequence) {
+	if cursorBefore(curRev, w.lastDeliveredSequence, rev, seq) {
 		atomic.StoreInt64(&w.lastDeliveredRevision, rev)
 		w.lastDeliveredSequence = seq
 	}
@@ -786,6 +783,10 @@ func (w *WatcherInfo) RecordDrain() {
 }
 
 func (w *WatcherInfo) recordDrainLocked() {
+	select {
+	case w.capacityReadyCh <- struct{}{}:
+	default:
+	}
 	atomic.StoreInt64(&w.lastDrainNano, time.Now().UnixNano())
 	w.drainGeneration.Add(1)
 	if since := atomic.SwapInt64(&w.channelFullSince, 0); since != 0 {
@@ -1201,10 +1202,17 @@ func (b *DefaultBroadcaster) Open(ctx context.Context) error {
 }
 
 func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rangeEnd []byte, prevKv bool, progressNotify bool, filters []mvccpb.Event_EventType) int64 {
+	r0 := b.store.SafeRevision()
+	needsReplay := startRev > 0
+	if startRev == 0 {
+		startRev = r0 + 1
+	}
 	// Pre-allocate watcher outside the lock — pure constructor, no shared state.
 	// watchID is assigned below under the lock before the struct becomes visible.
 	watcherInfo := NewWatcherInfo(0, startRev, key, rangeEnd, prevKv, progressNotify, filters)
 	watcherInfo.owner = b
+	watcherInfo.createdRevision = r0
+	watcherInfo.producerComplete = max(0, min(r0, startRev-1))
 
 	// Override the default channel buffer size with the broadcaster's configured value.
 	// watcherEventBufSize is immutable after construction, safe to read without lock.
@@ -1214,7 +1222,6 @@ func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rang
 
 	// Mark replaying before inserting into the map so concurrent readers
 	// (e.g., pollLoop) never observe the watcher in a live state prematurely.
-	needsReplay := startRev > 0
 	if needsReplay {
 		watcherInfo.setReplaying(true)
 	}
@@ -1367,11 +1374,9 @@ func (b *DefaultBroadcaster) WatcherHealthStats() []WatcherHealthSnap {
 	return snaps
 }
 
-// MinActiveRevision returns the minimum LastDeliveredRevision across all active
-// watchers, or 0 if no watchers are registered. This is used by the compaction
-// worker to avoid advancing the compacted revision past active watcher cursors,
-// which would cause PrevKv=nil errors when watch index entries and their
-// referenced events are deleted before the watcher processes them.
+// MinActiveRevision retains the legacy enqueue-cursor API. It is not a delivery
+// certificate. Compaction integrations should use MinActiveCompactionBound,
+// whose presence result distinguishes an active zero bound from absence.
 func (b *DefaultBroadcaster) MinActiveRevision() int64 {
 	var minRev int64
 	first := true
@@ -1657,7 +1662,11 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 		}
 	}
 
-	if safeRev <= minRev {
+	for _, w := range watchers {
+		// The prefix below a future start is excluded by the watch contract.
+		w.advanceProducerComplete(min(safeRev, w.startRev-1))
+	}
+	if safeRev < minRev || (safeRev == minRev && minSeq == 0) {
 		return patternPollResult{}, nil // nothing new
 	}
 
@@ -1782,7 +1791,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 			ie := &events[i]
 
 			// Skip events below this watcher's cursor.
-			if ie.revision < wLastRev || (ie.revision == wLastRev && ie.sequence <= wLastSeq) {
+			if ie.revision < wLastRev || (ie.revision == wLastRev && (wLastSeq == 0 || ie.sequence <= wLastSeq)) {
 				continue
 			}
 
@@ -1819,12 +1828,11 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 			}
 
 			drainGeneration := w.drainGeneration.Load()
-			select {
-			case w.ch <- watchEvent{event: eventToSend, framed: framed}:
+			if w.tryPublish(watchEvent{event: eventToSend, framed: framed, storageRevision: ie.revision}) {
 				// Advance cursor per-event so partial delivery is resumable.
 				w.SetLastDeliveredCursor(ie.revision, ie.sequence)
 				delivered++
-			default:
+			} else {
 				// Channel full — stop delivering to this watcher.
 				// Cursor already reflects the last successfully delivered event,
 				// so the next poll re-fetches from the correct position.
@@ -1842,16 +1850,12 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 
 		// Advance cursor past the scanned range when all events were delivered.
 		if !channelFull {
-			if len(events) == 0 {
-				if entriesScanned == 0 {
-					w.SetLastDeliveredCursor(safeRev, 0)
-				} else {
-					w.SetLastDeliveredCursor(lastEntryRev, lastEntrySeq)
-				}
-			} else if !hitLimit {
+			if !hitLimit {
 				w.SetLastDeliveredCursor(safeRev, 0)
+				w.advanceProducerComplete(safeRev)
 			} else {
 				w.SetLastDeliveredCursor(lastEntryRev, lastEntrySeq)
+				w.advanceProducerComplete(lastEntryRev - 1)
 			}
 		}
 
@@ -1867,7 +1871,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 	}
 
 	afterRev, afterSeq := minimumWatcherCursor(p.snapshotWatchers())
-	advanced := afterRev > minRev || (afterRev == minRev && afterSeq > minSeq)
+	advanced := cursorBefore(minRev, minSeq, afterRev, afterSeq)
 	blockedMinimum := fullWatchers[:0]
 	for _, state := range fullWatchers {
 		rev, seq := state.watcher.LastDeliveredCursor()
@@ -1894,7 +1898,7 @@ func minimumWatcherCursor(watchers []*WatcherInfo, _ bool) (int64, int64) {
 			rev = w.startRev - 1
 			seq = 0
 		}
-		if rev < minRev || (rev == minRev && seq < minSeq) {
+		if cursorBefore(rev, seq, minRev, minSeq) {
 			minRev, minSeq = rev, seq
 		}
 	}
@@ -1982,7 +1986,7 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 	defer b.wg.Done()
 	replaySucceeded := false
 	defer func() {
-		w.setReplaying(false)
+		defer w.setReplaying(false)
 		// Spawn a live watcherLoop for this watcher now that replay is complete,
 		// but only if neither the broadcaster nor the watcher has been cancelled.
 		if replaySucceeded && w.ctx.Err() == nil && ctx.Err() == nil {
@@ -1993,18 +1997,17 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 			// The event is queued behind any buffered replay events, ensuring
 			// in-order delivery when stream() drains the channel.
 			if w.ProgressNotify() {
-				select {
-				case w.ch <- watchEvent{event: &mvccpb.Event{Type: mvccpb.PUT, Kv: nil}}:
-					w.signalEventReady()
-					if b.sendReadyHook != nil {
-						b.sendReadyHook(w)
+				if err := b.publishReplay(ctx, w, progressEvent()); err != nil {
+					if ctx.Err() == nil && w.ctx.Err() == nil {
+						b.replayDeliveryTimeouts.Add(1)
+						w.signalCancel(etcderrors.ErrGRPCWatchCanceled)
 					}
-				case <-w.ctx.Done():
-				case <-ctx.Done():
+					return
 				}
 			}
 
 			// Add to pattern poller for live polling now that replay is done.
+			w.setReplaying(false)
 			b.addToPatternPoller(w)
 		}
 	}()
@@ -2052,37 +2055,12 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 // reach startRev before scanning, so that the full historical range is available.
 func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *WatcherInfo) error {
 
-	// Fast path: if startRev is beyond the highest committed revision, there are
-	// no historical events to deliver. This handles clients reconnecting with
-	// stale cached revisions after a database reset (e.g., docker-compose down -v).
-	// Without this check, waitForSafeRevision blocks for 30s then times out,
-	// leaving the watcher with lastDeliveredRevision = startRev-1 which makes it
-	// deaf to all live events until the database revision catches up.
-	if w.startRev > b.store.Revision() {
-		// Clamp to max(SafeRevision, startRev-1). SafeRevision may transiently
-		// lag startRev-1; without this clamp, pollEvents would scan kv_watch_index
-		// below startRev and re-deliver stale entries from prior watches on the
-		// same pattern, causing kube-apiserver "Cache consistency check failed".
-		// SetLastDeliveredRevision is CAS-only-advance, so if lastDeliveredRevision
-		// is already at startRev-1, this is a safe no-op.
-		target := b.store.SafeRevision()
-		if target < w.startRev-1 {
-			target = w.startRev - 1
-		}
-		w.SetLastDeliveredRevision(target)
-		return nil
-	}
-
-	// Wait for SafeRevision to reach startRev before scanning.
-	// On the leader this is typically already satisfied; on followers the watermark
-	// propagates asynchronously via pg_notify so we may need to wait.
+	// Resolve the excluded future prefix against one captured safe revision.
+	// A newer safe revision must be scanned, never treated as fast-path proof.
 	safeRev := b.store.SafeRevision()
+	w.advanceProducerComplete(min(safeRev, w.startRev-1))
 	if safeRev < w.startRev {
-		var err error
-		safeRev, err = b.waitForSafeRevision(ctx, w.startRev)
-		if err != nil {
-			return err
-		}
+		return nil
 	}
 
 	// Subscribe to watermark updates so we can wait efficiently for advances.
@@ -2112,11 +2090,6 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 	// updates arrive.
 	scanFrom := w.startRev
 	const settleWait = 200 * time.Millisecond
-
-	// Reusable delivery timer — allocated once, reset per event.
-	deliveryTimer := time.NewTimer(b.replayDeliveryTimeoutDuration)
-	deliveryTimer.Stop()
-	defer deliveryTimer.Stop()
 
 	for {
 		// Re-read SafeRevision to pick up any advances since the last check.
@@ -2169,26 +2142,14 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 			var scannedCount int
 			var lastScannedRev, lastScannedEID int64
 
-			// Use a generous SQL LIMIT (2× the scan budget) to prevent pgx from
-			// having to drain a potentially huge unconsumed result set on early
-			// exit. The 2× factor accounts for cursor dedup skipping rows at
-			// page boundaries without incrementing scannedCount.
-			pageLimit := b.watchIndexScanLimit * 2
-
 			// Per-page context timeout as defense-in-depth: ensures the goroutine
 			// unblocks even under pathological database conditions (lock contention,
 			// network partition). If triggered, pgx will destroy the connection
 			// (acceptable — this is an exceptional path).
 			pageCtx, pageCancel := context.WithTimeout(ctx, historicalEventsPageTimeout)
-			scanErr := snap.RevisionsFiltered(pageCtx, pageFrom, safeRev, pageLimit, w.Key(), w.RangeEnd(), func(key []byte, entry PackedRevisionEntry) (bool, error) {
-				// Skip events at the cursor revision that we already scanned
-				// in the previous page (resume mid-revision).
-				if cursorEventID > 0 && entry.ModRevision() == pageFrom && entry.EventID() <= cursorEventID {
-					return true, nil
-				}
-
+			scanErr := snap.RevisionsFilteredAfter(pageCtx, pageFrom, safeRev, cursorEventID, b.watchIndexScanLimit, w.Key(), w.RangeEnd(), func(key []byte, entry PackedRevisionEntry) (bool, error) {
 				scannedCount++
-				lastScannedRev = entry.ModRevision()
+				lastScannedRev = entry.Revision()
 				lastScannedEID = entry.EventID()
 
 				var currentValue []byte
@@ -2243,7 +2204,7 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 						event.PrevKv = nil
 					}
 					pageEvents = append(pageEvents, eventInfo{
-						revision: event.Kv.ModRevision,
+						revision: entry.Revision(),
 						eventID:  entry.EventID(),
 						event:    event,
 					})
@@ -2275,37 +2236,21 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 			// is safe and avoids killing watchers whose gRPC streams are temporarily
 			// slow (e.g., HTTP/2 flow control backpressure at scale).
 			for _, info := range pageEvents {
-				if !deliveryTimer.Stop() {
-					select {
-					case <-deliveryTimer.C:
-					default:
-					}
-				}
-				deliveryTimer.Reset(b.replayDeliveryTimeoutDuration)
-
-				select {
-				case <-ctx.Done():
-					deliveryTimer.Stop()
-					return ctx.Err()
-				case <-w.ctx.Done():
-					deliveryTimer.Stop()
-					return w.ctx.Err()
-				case w.ch <- watchEvent{event: info.event}:
-					w.signalEventReady()
-					w.SetLastDeliveredRevision(info.revision)
-					if b.sendReadyHook != nil {
-						b.sendReadyHook(w)
-					}
-				case <-deliveryTimer.C:
+				if err := b.publishReplay(ctx, w, watchEvent{event: info.event, storageRevision: info.revision}); err != nil {
 					return fmt.Errorf("failed to deliver historical event at revision %d within %s: %w",
-						info.revision, b.replayDeliveryTimeoutDuration, errReplayDeliveryTimeout)
+						info.revision, b.replayDeliveryTimeoutDuration, err)
 				}
 			}
 
 			// If we scanned fewer events than the limit, this pass is complete.
 			if scannedCount < b.watchIndexScanLimit {
+				w.advanceProducerComplete(safeRev)
+				// Only proven exhaustion may become a complete live cursor. SQL
+				// event IDs must never be interpreted as watch-index sequences.
+				w.SetLastDeliveredCursor(safeRev, 0)
 				break
 			}
+			w.advanceProducerComplete(lastScannedRev - 1)
 
 			// More events may exist — advance cursor to resume from where we left off.
 			pageFrom = lastScannedRev
@@ -2321,10 +2266,8 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 		advanced := false
 		select {
 		case <-ctx.Done():
-			deliveryTimer.Stop()
 			return ctx.Err()
 		case <-w.ctx.Done():
-			deliveryTimer.Stop()
 			return w.ctx.Err()
 		case <-subCh:
 			// Drain additional notifications.
@@ -2347,14 +2290,6 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 		if !advanced {
 			break
 		}
-	}
-
-	deliveryTimer.Stop()
-
-	// Update lastDeliveredRevision to safeRev so we transition smoothly to watch index.
-	// Only do this if no events were delivered (otherwise it was already set per-event).
-	if w.LastDeliveredRevision() < safeRev {
-		w.SetLastDeliveredRevision(safeRev)
 	}
 
 	return nil
@@ -2662,13 +2597,10 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 			}
 
 			// Send progress notification to this watcher
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return
-			case watcherInfo.EventCh() <- watchEvent{event: &mvccpb.Event{
-				Type: mvccpb.PUT, // Use PUT type but with nil Kv to indicate progress
-				Kv:   nil,        // Nil Kv indicates this is a progress notification
-			}}:
+			}
+			if watcherInfo.tryPublish(progressEvent()) {
 				watcherInfo.signalEventReady()
 				if b.sendReadyHook != nil {
 					b.sendReadyHook(watcherInfo)
@@ -2685,7 +2617,7 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 						"revisionGap", safeRev-lastDelRev,
 					)
 				}
-			default:
+			} else {
 				b.handleWatcherChannelFull(ctx, watchID, watcherInfo, currentRevision)
 			}
 		}
@@ -2710,7 +2642,7 @@ func minWatcherCursor(watchers []*WatcherInfo) (minRev, minSeq int64) {
 			lastSeq = 0
 		}
 
-		if lastRev < minRev || (lastRev == minRev && lastSeq < minSeq) {
+		if cursorBefore(lastRev, lastSeq, minRev, minSeq) {
 			minRev = lastRev
 			minSeq = lastSeq
 		}
