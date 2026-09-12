@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -4270,32 +4271,38 @@ func TestWatcherInfo_RecordSend(t *testing.T) {
 	assert.Equal(t, int64(20*time.Millisecond), atomic.LoadInt64(&w.lastSendNanos))
 }
 
-// TestWatcherInfo_ChannelFullTracking verifies markChannelFull and clearChannelFull.
+// TestWatcherInfo_ChannelFullTracking verifies that only drains reset an episode.
 func TestWatcherInfo_ChannelFullTracking(t *testing.T) {
 	t.Parallel()
 
 	w := NewWatcherInfo(1, 0, []byte("key"), nil, false, false, nil)
+	defer w.Cancel()
+	w.ch = make(chan watchEvent, 1)
+	w.ch <- watchEvent{}
 
 	// Initially zero
 	require.Equal(t, int64(0), atomic.LoadInt64(&w.channelFullSince))
 
 	// First call sets the timestamp
 	before := time.Now().UnixNano()
-	ts1 := w.markChannelFull()
+	ts1 := w.markChannelFull(w.drainGeneration.Load())
 	after := time.Now().UnixNano()
 	assert.GreaterOrEqual(t, ts1, before)
 	assert.LessOrEqual(t, ts1, after)
 
 	// Second call returns the same timestamp (does not advance it)
-	ts2 := w.markChannelFull()
+	ts2 := w.markChannelFull(w.drainGeneration.Load())
 	assert.Equal(t, ts1, ts2, "markChannelFull should not advance the timestamp once set")
 
-	// clearChannelFull resets to zero
-	w.clearChannelFull()
+	// A real drain resets the episode even if the channel is immediately refilled.
+	<-w.ch
+	w.RecordDrain()
 	assert.Equal(t, int64(0), atomic.LoadInt64(&w.channelFullSince))
+	w.ch <- watchEvent{}
+	require.Zero(t, w.markChannelFull(0), "an old full observation must not mark the refilled episode")
 
 	// markChannelFull sets a new timestamp after clear
-	ts3 := w.markChannelFull()
+	ts3 := w.markChannelFull(w.drainGeneration.Load())
 	assert.GreaterOrEqual(t, ts3, ts1, "new timestamp should be >= original")
 }
 
@@ -4376,7 +4383,7 @@ func TestDefaultBroadcaster_WatcherHealthStats(t *testing.T) {
 
 // TestDefaultBroadcaster_ChannelFullEscalation verifies that sendPeriodicProgress
 // sets channelFullSince when the channel is full, and that WatcherHealthStats
-// surfaces a non-zero ChannelFullFor. It also verifies that clearChannelFull
+// surfaces a non-zero ChannelFullFor. It also verifies that RecordDrain
 // resets the stuck timer when the channel drains.
 func TestDefaultBroadcaster_ChannelFullEscalation(t *testing.T) {
 	t.Parallel()
@@ -4426,9 +4433,10 @@ func TestDefaultBroadcaster_ChannelFullEscalation(t *testing.T) {
 	// Now drain the channel, which simulates stream() consuming events
 	for len(ch) > 0 {
 		<-ch
+		w.RecordDrain()
 	}
 
-	// Wait for sendPeriodicProgress to run again and clear channelFullSince
+	// RecordDrain clears channelFullSince, not successful progress enqueue.
 	require.Eventually(t, func() bool {
 		return atomic.LoadInt64(&w.channelFullSince) == 0
 	}, 2*time.Second, 10*time.Millisecond, "channelFullSince should be cleared after channel drains")
@@ -4461,10 +4469,9 @@ func TestDefaultBroadcaster_StuckWatcherThreshold(t *testing.T) {
 		"stuckFor (%v) should exceed the %v threshold, triggering ERROR log", stuckFor, stuckWatcherThreshold)
 }
 
-// TestSendPeriodicProgress_KillsStuckWatcher verifies that sendPeriodicProgress calls
-// b.Unregister() when both stuckFor and lastDrainAgo exceed stuckWatcherThreshold,
-// removing the watcher from the broadcaster and cancelling its context.
-func TestSendPeriodicProgress_KillsStuckWatcher(t *testing.T) {
+// A never-drained watch must fail even without ProgressNotify; cleanup belongs
+// to its session, not the broadcaster health scan.
+func TestSendPeriodicProgress_SignalsNeverDrainedNonProgressWatcher(t *testing.T) {
 	t.Parallel()
 
 	store := &mockBroadcasterStorer{
@@ -4480,10 +4487,10 @@ func TestSendPeriodicProgress_KillsStuckWatcher(t *testing.T) {
 	require.NoError(t, b.Open(ctx))
 	defer b.Close()
 
-	// Register a watcher with progressNotify=true so sendPeriodicProgress targets it.
-	id := b.RegisterWithFilter(0, []byte("key"), nil, false, true, nil)
+	id := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
 	w := b.Get(id)
 	require.NotNil(t, w)
+	idleID := b.RegisterWithFilter(0, []byte("idle"), nil, false, false, nil)
 
 	// Fill the channel so the progress notification path takes the "default" branch.
 	ch := w.EventCh()
@@ -4492,23 +4499,272 @@ func TestSendPeriodicProgress_KillsStuckWatcher(t *testing.T) {
 	}
 	require.Equal(t, cap(ch), len(ch), "channel should be full")
 
-	// Back-date both channelFullSince and lastDrainNano to exceed stuckWatcherThreshold.
+	// No lastDrainNano has ever been recorded.
 	twoMinutesAgo := time.Now().Add(-2 * time.Minute).UnixNano()
+	require.NotZero(t, w.markChannelFull(w.drainGeneration.Load()))
+	w.deliveryMu.Lock()
 	atomic.StoreInt64(&w.channelFullSince, twoMinutesAgo)
-	atomic.StoreInt64(&w.lastDrainNano, twoMinutesAgo)
+	w.deliveryMu.Unlock()
 
-	// sendPeriodicProgress should fire within a few ticks and call b.Unregister(),
-	// which removes the watcher from b.watchers and cancels its context.
-	require.Eventually(t, func() bool {
-		return b.Get(id) == nil
-	}, 2*time.Second, 10*time.Millisecond, "stuck watcher should be unregistered by sendPeriodicProgress")
-
-	// The watcher's context should also be cancelled as a result of Unregister().
 	select {
-	case <-w.ctx.Done():
-		// expected
-	default:
-		t.Fatal("watcher context should be cancelled after Unregister()")
+	case err := <-w.cancelCh:
+		require.ErrorIs(t, err, ErrWatchDeliveryStalled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("health scan did not signal stall")
+	}
+	require.Same(t, w, b.Get(id))
+	require.NoError(t, w.ctx.Err())
+	require.Zero(t, atomic.LoadInt64(&w.lastDrainNano))
+	require.Empty(t, b.Get(idleID).ch, "opted-out watchers must not receive progress")
+	require.Eventually(t, func() bool { return b.WatchDeliveryStats().DeliveryStalls == 1 }, time.Second, time.Millisecond)
+	b.handleWatcherChannelFull(ctx, id, w, 0)
+	require.Empty(t, w.cancelCh, "consumption must not permit another terminal signal")
+	require.Equal(t, int64(1), b.WatchDeliveryStats().DeliveryStalls)
+}
+
+func TestWatcherInfo_StallClaimRevalidatesEpisode(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		change func(*WatcherInfo)
+	}{
+		{name: "drain before record", change: func(w *WatcherInfo) { <-w.ch }},
+		{name: "drain and refill", change: func(w *WatcherInfo) {
+			<-w.ch
+			w.RecordDrain()
+			w.ch <- watchEvent{}
+			w.markChannelFull(w.drainGeneration.Load())
+		}},
+		{name: "replay", change: func(w *WatcherInfo) { w.setReplaying(true) }},
+		{name: "canceled", change: func(w *WatcherInfo) { w.Cancel() }},
+		{name: "local terminal consumed", change: func(w *WatcherInfo) {
+			w.signalCancel(etcderrors.ErrGRPCCompacted)
+			<-w.cancelCh
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			w := NewWatcherInfo(1, 0, nil, nil, false, false, nil)
+			defer w.Cancel()
+			w.ch = make(chan watchEvent, 1)
+			w.ch <- watchEvent{}
+			since := time.Now().Add(-2 * stuckWatcherThreshold).UnixNano()
+			atomic.StoreInt64(&w.channelFullSince, since)
+			generation := w.drainGeneration.Load()
+			tt.change(w)
+			require.False(t, w.claimDeliveryStall(since, generation))
+			require.Empty(t, w.cancelCh)
+		})
+	}
+}
+
+func TestSendPeriodicProgress_EnqueueDoesNotClearBlockedEpisode(t *testing.T) {
+	t.Parallel()
+	store := &mockBroadcasterStorer{revisionFn: func() int64 { return 0 }}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.progressInterval = time.Millisecond
+	w := NewWatcherInfo(1, 0, nil, nil, false, true, nil)
+	defer w.Cancel()
+	w.ch = make(chan watchEvent, 1)
+	w.ch <- watchEvent{}
+	since := w.markChannelFull(0)
+	require.NotZero(t, since)
+	<-w.ch // Receive has happened, but RecordDrain has not acquired deliveryMu yet.
+	b.watchers.Store(w.watchID, w)
+	ctx, cancel := context.WithCancel(context.Background())
+	b.wg.Add(1)
+	go b.sendPeriodicProgress(ctx)
+	defer func() { cancel(); b.wg.Wait() }()
+	require.Eventually(t, func() bool { return len(w.ch) == 1 }, time.Second, time.Millisecond)
+	require.Equal(t, since, atomic.LoadInt64(&w.channelFullSince), "enqueue is not evidence of consumer progress")
+	// Stop the health scan before inspecting the reset so it cannot mark a new episode.
+	cancel()
+	b.wg.Wait()
+	w.RecordDrain()
+	require.Zero(t, atomic.LoadInt64(&w.channelFullSince))
+}
+
+func TestWatcherInfo_TerminalSignalFirstWins(t *testing.T) {
+	t.Parallel()
+	for _, first := range []error{ErrWatchDeliveryStalled, etcderrors.ErrGRPCCompacted, errReplayDeliveryTimeout} {
+		t.Run(first.Error(), func(t *testing.T) {
+			t.Parallel()
+			w := NewWatcherInfo(1, 0, nil, nil, false, false, nil)
+			defer w.Cancel()
+			require.True(t, w.signalCancel(first))
+			require.ErrorIs(t, <-w.cancelCh, first)
+			var wg sync.WaitGroup
+			for range 20 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					assert.False(t, w.signalCancel(ErrWatchDeliveryStalled))
+				}()
+			}
+			wg.Wait()
+			require.Empty(t, w.cancelCh)
+		})
+	}
+}
+
+func TestWatchDeliveryStatsLifetimeEpisodes(t *testing.T) {
+	t.Parallel()
+	store := &mockBroadcasterStorer{
+		safeRevisionFn: func() int64 { return 0 },
+		revisionFn:     func() int64 { return 0 },
+	}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.watcherEventBufSize = 1
+	require.NoError(t, b.Open(t.Context()))
+	defer b.Close()
+	id := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
+	w := b.Get(id)
+	require.Same(t, b, w.owner)
+	w.ch <- watchEvent{}
+	for range 10 {
+		require.NotZero(t, w.markChannelFull(w.drainGeneration.Load()))
+	}
+	require.Equal(t, WatchDeliveryStats{ChannelFullEpisodes: 1, CurrentBlocked: 1}, b.WatchDeliveryStats())
+	<-w.ch
+	w.RecordDrain()
+	w.RecordDrain()
+	require.Equal(t, WatchDeliveryStats{ChannelFullEpisodes: 1, ChannelRecovered: 1}, b.WatchDeliveryStats())
+
+	w.ch <- watchEvent{}
+	require.NotZero(t, w.markChannelFull(w.drainGeneration.Load()))
+	require.Equal(t, WatchDeliveryStats{ChannelFullEpisodes: 2, ChannelRecovered: 1, CurrentBlocked: 1}, b.WatchDeliveryStats())
+	w.deliveryMu.Lock()
+	atomic.StoreInt64(&w.channelFullSince, time.Now().Add(-2*stuckWatcherThreshold).UnixNano())
+	w.deliveryMu.Unlock()
+	b.handleWatcherChannelFull(t.Context(), id, w, 0)
+	require.ErrorIs(t, <-w.cancelCh, ErrWatchDeliveryStalled)
+	require.Equal(t, WatchDeliveryStats{ChannelFullEpisodes: 2, ChannelRecovered: 1, CurrentBlocked: 1, DeliveryStalls: 1}, b.WatchDeliveryStats())
+	b.Unregister(id)
+	b.Unregister(id)
+	w.RecordDrain()
+	require.Zero(t, w.markChannelFull(w.drainGeneration.Load()))
+	require.Equal(t, WatchDeliveryStats{ChannelFullEpisodes: 2, ChannelRecovered: 1, DeliveryStalls: 1}, b.WatchDeliveryStats())
+	require.Equal(t, WatchDeliveryStats{}, NewBroadcaster(store).(*DefaultBroadcaster).WatchDeliveryStats())
+
+	otherID := b.RegisterWithFilter(0, []byte("other"), nil, false, false, nil)
+	other := b.Get(otherID)
+	other.ch <- watchEvent{}
+	require.NotZero(t, other.markChannelFull(0))
+	b.Close()
+	require.Equal(t, WatchDeliveryStats{ChannelFullEpisodes: 3, ChannelRecovered: 1, DeliveryStalls: 1}, b.WatchDeliveryStats())
+	other.RecordDrain()
+	require.Equal(t, int64(1), b.WatchDeliveryStats().ChannelRecovered)
+}
+
+func TestWatcherInfo_TryReceiveRefillInvalidatesExpiredClaim(t *testing.T) {
+	t.Parallel()
+	w := NewWatcherInfo(1, 0, nil, nil, false, false, nil)
+	b := &DefaultBroadcaster{}
+	w.owner = b
+	defer w.Cancel()
+	w.ch = make(chan watchEvent, 1)
+	w.ch <- watchEvent{}
+	require.NotZero(t, w.markChannelFull(0))
+	since := time.Now().Add(-2 * stuckWatcherThreshold).UnixNano()
+	atomic.StoreInt64(&w.channelFullSince, since)
+	generation := w.drainGeneration.Load()
+
+	// Pause the consumer at its first possible scheduling point after dequeue.
+	// Unlike a raw receive followed by RecordDrain, tryReceive must already have
+	// published the drain before exposing the event to the delivery caller.
+	received := make(chan bool, 1)
+	resume := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, ok := w.tryReceive()
+		received <- ok
+		<-resume
+	}()
+	defer func() { close(resume); wg.Wait() }()
+	require.True(t, <-received)
+	w.ch <- watchEvent{} // Refill while the consumer is paused.
+	require.Equal(t, cap(w.ch), len(w.ch))
+	require.False(t, w.claimDeliveryStall(since, generation))
+	require.Empty(t, w.cancelCh)
+	require.Equal(t, generation+1, w.drainGeneration.Load())
+	require.Equal(t, WatchDeliveryStats{ChannelFullEpisodes: 1, ChannelRecovered: 1}, b.WatchDeliveryStats())
+	newSince := w.markChannelFull(w.drainGeneration.Load())
+	require.Greater(t, newSince, since)
+	require.False(t, w.claimDeliveryStall(newSince, w.drainGeneration.Load()))
+}
+
+func TestWatcherInfo_EventReadyDoesNotLoseWakeup(t *testing.T) {
+	t.Parallel()
+	w := NewWatcherInfo(1, 0, nil, nil, false, false, nil)
+	defer w.Cancel()
+	w.ch = make(chan watchEvent, 2)
+	for range 100 {
+		// Arm the wait on an empty queue, then enqueue before the wait starts.
+		ready := w.eventReady()
+		w.ch <- watchEvent{}
+		w.ch <- watchEvent{}
+		w.signalEventReady()
+		w.signalEventReady()
+		require.Len(t, w.eventReadyCh, 1, "notifications must coalesce")
+		select {
+		case <-ready:
+		default:
+			t.Fatal("enqueue lost its wakeup")
+		}
+		_, ok := w.tryReceive()
+		require.True(t, ok)
+		// A batch-limited consumer must re-arm itself for buffered work.
+		select {
+		case <-w.eventReady():
+		default:
+			t.Fatal("buffered work was stranded")
+		}
+		_, ok = w.tryReceive()
+		require.True(t, ok)
+		_, ok = w.tryReceive()
+		require.False(t, ok)
+	}
+}
+
+func TestWatchDeliveryStatsDrainCancelRace(t *testing.T) {
+	t.Parallel()
+	for _, terminal := range []bool{false, true} {
+		t.Run(fmt.Sprint(terminal), func(t *testing.T) {
+			t.Parallel()
+			b := &DefaultBroadcaster{}
+			for range 100 {
+				w := NewWatcherInfo(1, 0, nil, nil, false, false, nil)
+				w.owner = b
+				w.ch = make(chan watchEvent, 1)
+				w.ch <- watchEvent{}
+				require.NotZero(t, w.markChannelFull(0))
+				if terminal {
+					w.signalCancel(etcderrors.ErrGRPCCompacted)
+				}
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				for _, action := range []func(){w.RecordDrain, w.Cancel, w.Cancel} {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						action()
+					}()
+				}
+				close(start)
+				wg.Wait()
+				require.Zero(t, b.WatchDeliveryStats().CurrentBlocked)
+			}
+			stats := b.WatchDeliveryStats()
+			require.Equal(t, int64(100), stats.ChannelFullEpisodes)
+			require.LessOrEqual(t, stats.ChannelRecovered, stats.ChannelFullEpisodes)
+			if terminal {
+				require.Zero(t, stats.ChannelRecovered)
+			}
+		})
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,15 +16,17 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/Azure/dovetail/backend"
-
 	"github.com/Azure/dovetail/pkg/etcderrors"
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 )
 
 // mockWatchStorer extends mockStorer with tracking for unregister calls.
@@ -1094,6 +1097,7 @@ func TestWatchSendPoolSpilloverDelivers(t *testing.T) {
 				Version:        1,
 			},
 		}}
+		watcherInfo.signalEventReady()
 		srv.enqueueWatchSend(watcherInfo)
 	}
 
@@ -1105,7 +1109,7 @@ func TestWatchSendPoolSpilloverDelivers(t *testing.T) {
 	}, 3*time.Second, 5*time.Millisecond, "slow send must spill the watcher")
 
 	// Fast events now arrive while spilled: the dedicated goroutine delivers them
-	// (waking on the channel send directly) and then returns the watcher to the
+	// (waking on the event-ready notification) and then returns the watcher to the
 	// pool.
 	for rev := int64(2); rev <= 6; rev++ {
 		send(rev)
@@ -1197,6 +1201,7 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 			},
 		}}
 
+		watcherInfo.signalEventReady()
 		expectedDeliveries := int64(i + 1)
 		require.Eventually(t, func() bool {
 			return atomic.LoadInt64(&watcherInfo.eventsDelivered) >= expectedDeliveries &&
@@ -1233,6 +1238,70 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 
 	t.Logf("No-batching result: %d events delivered in %d Send() calls",
 		totalEvents, eventSends)
+}
+
+func TestWatchDeliveryDequeueRefillClaimAllPaths(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"legacy", "pool", "spillover"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+			w.ch = make(chan watchEvent, 1)
+			w.ch <- watchEvent{event: &mvccpb.Event{Kv: &mvccpb.KeyValue{Key: []byte("key"), ModRevision: 1}}}
+			since := time.Now().Add(-2 * stuckWatcherThreshold).UnixNano()
+			atomic.StoreInt64(&w.channelFullSince, since)
+			mock := &mockWatchStream{ctx: ctx, blockCh: make(chan struct{}), enteredCh: make(chan struct{})}
+			snd := newTestStreamSender(mock, nil)
+			aw := testActiveWatch(snd, w.watchID, w)
+			w.snd.Store(snd)
+			srv := &Server{
+				store: &mockWatchStorer{}, opts: &Options{MaxWatchBatchSize: 1},
+				broadcaster: &mockStreamBroadcaster{watchers: map[int64]*WatcherInfo{w.watchID: w}},
+			}
+			var wg sync.WaitGroup
+			wg.Add(1)
+			if mode == "spillover" {
+				srv.wg.Add(1)
+			}
+			go func() {
+				defer wg.Done()
+				switch mode {
+				case "legacy":
+					srv.stream(ctx, aw, snd, false)
+				case "pool":
+					srv.poolPumpWatch(w)
+				case "spillover":
+					srv.spilledSendLoop(w)
+				}
+			}()
+			defer func() {
+				cancel()
+				w.Cancel()
+				snd.closeSender()
+				wg.Wait()
+				srv.wg.Wait()
+				<-snd.done
+			}()
+			select {
+			case <-mock.enteredCh:
+			case <-time.After(time.Second):
+				t.Fatal("delivery did not reach SendMsg")
+			}
+			w.ch <- watchEvent{event: &mvccpb.Event{Kv: &mvccpb.KeyValue{Key: []byte("key"), ModRevision: 2}}}
+			w.signalEventReady()
+			claim := make(chan bool, 1)
+			go func() { claim <- w.claimDeliveryStall(since, 0) }()
+			select {
+			case stalled := <-claim:
+				require.False(t, stalled)
+			case <-time.After(time.Second):
+				t.Fatal("delivery held deliveryMu across a blocked SendMsg")
+			}
+			require.Equal(t, uint64(1), w.drainGeneration.Load(), "first event must be recorded exactly once")
+			require.Empty(t, w.cancelCh)
+		})
+	}
 }
 
 func BenchmarkEventMatchesWatcher_Range(b *testing.B) {
@@ -1536,6 +1605,14 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 			wantCompactRevision: 0,
 			wantReasonContains:  "watcher cancelled by user",
 		},
+		{
+			name:                "replay delivery timeout stays watch local",
+			cancelErr:           errReplayDeliveryTimeout,
+			compactedRev:        500,
+			wantCanceled:        true,
+			wantCompactRevision: 0,
+			wantReasonContains:  "replay delivery timeout",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1599,6 +1676,7 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 			// response and unregisters, which stops the lifecycle stream.
 			require.Eventually(t, func() bool { return aw.closeRequest() != nil }, time.Second, time.Millisecond)
 			require.NoError(t, aw.session.processCloses())
+			require.Empty(t, snd.fatal, "watch-local cancellation must not fail the RPC")
 			select {
 			case <-done:
 			case <-time.After(2 * time.Second):
@@ -1949,10 +2027,55 @@ func TestEarlyBroadcasterCancelOrdersCreatedBeforeCancel(t *testing.T) {
 	require.Empty(t, ws.active)
 }
 
+func TestWatchDeliveryStallDuringCreationReleasesPumps(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	broadcaster := &mockStreamBroadcaster{watchers: make(map[int64]*WatcherInfo)}
+	mock := &mockWatchStream{ctx: ctx, blockCh: make(chan struct{}), enteredCh: make(chan struct{})}
+	snd := newTestStreamSender(mock, nil)
+	defer snd.closeSender()
+	ws := &watchSession{
+		server: &Server{store: &mockWatchStorer{}, broadcaster: broadcaster, opts: &Options{}},
+		w:      mock, ctx: ctx, sender: snd, closeWake: make(chan struct{}, 1), active: make(map[int64]*activeWatch),
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- ws.handleRequest(&etcdserverpb.WatchRequest{RequestUnion: &etcdserverpb.WatchRequest_CreateRequest{
+			CreateRequest: &etcdserverpb.WatchCreateRequest{Key: []byte("key")},
+		}})
+	}()
+	<-mock.enteredCh
+	aw := snd.watch(1)
+	require.NotNil(t, aw)
+	require.True(t, aw.watcher.signalCancel(ErrWatchDeliveryStalled))
+	select {
+	case err := <-done:
+		require.Equal(t, codes.Unavailable, status.Code(err))
+	case <-time.After(time.Second):
+		t.Fatal("creation remained blocked after cancel pump failed sender")
+	}
+	select {
+	case <-aw.cancelDone:
+	case <-time.After(time.Second):
+		t.Fatal("fatal cancel pump did not exit")
+	}
+	require.Empty(t, ws.active)
+	require.False(t, aw.delivering.Load())
+	cancel() // Real transport cancellation releases the existing blocked SendMsg.
+	select {
+	case <-snd.done:
+	case <-time.After(time.Second):
+		t.Fatal("sender pump did not exit after transport cancellation")
+	}
+	require.Equal(t, codes.Unavailable, status.Code(snd.failure()))
+}
+
 func TestCancelBarrierDoesNotDeadlockWhenPumpExits(t *testing.T) {
 	tests := []struct {
 		name  string
 		start func(*activeWatch)
+		fatal bool
 	}{
 		{
 			name: "before barrier send",
@@ -1965,6 +2088,25 @@ func TestCancelBarrierDoesNotDeadlockWhenPumpExits(t *testing.T) {
 			start: func(aw *activeWatch) {
 				go func() {
 					<-aw.cancelBarrier
+					close(aw.cancelDone)
+				}()
+			},
+		},
+		{
+			name:  "fatal before barrier send",
+			fatal: true,
+			start: func(aw *activeWatch) {
+				aw.session.handleWatchCancel(aw, ErrWatchDeliveryStalled)
+				close(aw.cancelDone)
+			},
+		},
+		{
+			name:  "fatal after barrier send",
+			fatal: true,
+			start: func(aw *activeWatch) {
+				go func() {
+					<-aw.cancelBarrier
+					aw.session.handleWatchCancel(aw, ErrWatchDeliveryStalled)
 					close(aw.cancelDone)
 				}()
 			},
@@ -1998,7 +2140,12 @@ func TestCancelBarrierDoesNotDeadlockWhenPumpExits(t *testing.T) {
 			go func() { done <- ws.awaitCancelBarrier(aw, make(chan struct{})) }()
 			select {
 			case err := <-done:
-				require.NoError(t, err)
+				if tt.fatal {
+					require.Equal(t, codes.Unavailable, status.Code(err))
+					ws.finalize(aw)
+				} else {
+					require.NoError(t, err)
+				}
 			case <-time.After(time.Second):
 				t.Fatal("cancel barrier deadlocked after pump exit")
 			}
@@ -2171,4 +2318,268 @@ func TestStreamSenderSoleSendMsgCaller(t *testing.T) {
 	}
 	wg.Wait()
 	require.Equal(t, int64(1), mock.maxInSend.Load())
+}
+
+func TestWatchDeliveryStallReturnsUnavailableAndCleansMultiplexer(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	store := &mockWatchStorer{}
+	broadcaster := &mockStreamBroadcaster{watchers: make(map[int64]*WatcherInfo)}
+	srv := &Server{
+		store: store, broadcaster: broadcaster, opts: &Options{},
+		// An intentionally unserviced pool simulates delivery that never drains.
+		watchSendShards: []chan *WatcherInfo{make(chan *WatcherInfo, 10)},
+	}
+	listener := bufconn.Listen(1024 * 1024)
+	gs := grpc.NewServer(grpc.StreamInterceptor(srv.errorLoggingStreamInterceptor))
+	etcdserverpb.RegisterWatchServer(gs, srv)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = gs.Serve(listener)
+	}()
+	defer func() { gs.Stop(); listener.Close(); wg.Wait() }()
+	conn, err := grpc.NewClient("passthrough:///watch-stall",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }))
+	require.NoError(t, err)
+	defer conn.Close()
+	stream, err := etcdserverpb.NewWatchClient(conn).Watch(ctx)
+	require.NoError(t, err)
+	keys := []string{"key-1", "key-2", "key-3"}
+	var watches []*WatcherInfo
+	var active []*activeWatch
+	var sender *streamSender
+	for _, key := range keys {
+		require.NoError(t, stream.Send(&etcdserverpb.WatchRequest{RequestUnion: &etcdserverpb.WatchRequest_CreateRequest{
+			CreateRequest: &etcdserverpb.WatchCreateRequest{Key: []byte(key)},
+		}}))
+		resp, err := stream.Recv()
+		require.NoError(t, err)
+		require.True(t, resp.Created)
+		wi := broadcaster.Get(resp.WatchId)
+		require.NotNil(t, wi)
+		require.Eventually(t, func() bool { return wi.snd.Load() != nil }, time.Second, time.Millisecond)
+		sender = wi.snd.Load()
+		watches = append(watches, wi)
+		active = append(active, sender.watch(wi.watchID))
+	}
+	wi := watches[0]
+	for range cap(wi.ch) {
+		wi.ch <- watchEvent{event: &mvccpb.Event{Kv: &mvccpb.KeyValue{ModRevision: 1}}}
+	}
+	wi.deliveryMu.Lock()
+	atomic.StoreInt64(&wi.channelFullSince, time.Now().Add(-2*stuckWatcherThreshold).UnixNano())
+	wi.deliveryMu.Unlock()
+	health := NewBroadcaster(store).(*DefaultBroadcaster)
+	health.handleWatcherChannelFull(ctx, wi.watchID, wi, 0)
+	_, err = stream.Recv()
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.Equal(t, "watch delivery stalled", status.Convert(err).Message())
+	require.Equal(t, int64(1), health.WatchDeliveryStats().DeliveryStalls)
+	for _, aw := range active {
+		require.Eventually(t, func() bool { return aw.finalized.Load() }, time.Second, time.Millisecond)
+		select {
+		case <-aw.cancelDone:
+		case <-ctx.Done():
+			t.Fatal("cancel pump did not exit")
+		}
+		select {
+		case <-aw.streamDone:
+		case <-ctx.Done():
+			t.Fatal("delivery lifecycle did not exit")
+		}
+		require.Nil(t, sender.watch(aw.id))
+		require.ErrorIs(t, aw.watcher.ctx.Err(), context.Canceled)
+		require.Nil(t, aw.watcher.snd.Load())
+	}
+	select {
+	case <-sender.done:
+	case <-ctx.Done():
+		t.Fatal("sender did not exit")
+	}
+	broadcaster.mu.RLock()
+	require.Empty(t, broadcaster.watchers)
+	require.Equal(t, map[int64]int{1: 1, 2: 1, 3: 1}, broadcaster.unregistered)
+	broadcaster.mu.RUnlock()
+	store.mu.Lock()
+	require.ElementsMatch(t, keys, store.exactUnregistered)
+	store.mu.Unlock()
+	require.Zero(t, srv.activeWatchStreams.Load())
+	require.Equal(t, watchStreamFailureStats{DeliveryStalls: 1}, srv.watchStreamFailureStats())
+}
+
+func TestStreamSenderStallAndWatchdogFirstWins(t *testing.T) {
+	t.Parallel()
+	for _, watchdogFirst := range []bool{false, true} {
+		t.Run(fmt.Sprint(watchdogFirst), func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			srv := &Server{}
+			snd := &streamSender{server: srv, ctx: ctx, cancel: cancel, fatal: make(chan error, 1)}
+			snd.deadline.Store(time.Now().Add(-time.Second).UnixNano())
+			wd := &sendWatchdog{senders: map[*streamSender]struct{}{snd: {}}}
+			stall := status.Error(codes.Unavailable, ErrWatchDeliveryStalled.Error())
+			want := codes.Unavailable
+			if watchdogFirst {
+				wd.scanOnce(time.Now().UnixNano())
+				want = codes.DeadlineExceeded
+			} else {
+				snd.fail(stall, watchStreamFailureDeliveryStall)
+			}
+			require.Equal(t, want, status.Code(<-snd.fatal))
+			snd.fail(stall, watchStreamFailureDeliveryStall)
+			wd.scanOnce(time.Now().UnixNano())
+			snd.fail(context.Canceled, watchStreamFailureSendError)
+			require.Equal(t, want, status.Code(snd.failure()))
+			require.Empty(t, snd.fatal)
+			if watchdogFirst {
+				require.Equal(t, watchStreamFailureStats{SendTimeouts: 1}, srv.watchStreamFailureStats())
+			} else {
+				require.Equal(t, watchStreamFailureStats{DeliveryStalls: 1}, srv.watchStreamFailureStats())
+			}
+		})
+	}
+}
+
+func TestWatchStreamFailureStatsSendErrorsAreNotTypedCauses(t *testing.T) {
+	t.Parallel()
+	srv := &Server{}
+	errs := []error{
+		status.Error(codes.Unavailable, "watch delivery stalled"),
+		status.Error(codes.DeadlineExceeded, "watch send timeout"),
+		errors.New("watch delivery stalled"),
+		context.Canceled,
+	}
+	for _, sendErr := range errs {
+		ctx, cancel := context.WithCancel(context.Background())
+		mock := &mockWatchStream{ctx: ctx, sendErr: sendErr}
+		snd := srv.newStreamSender(ctx, mock)
+		resp, _ := acquireWatchResponse()
+		require.ErrorIs(t, snd.send(resp, resp), sendErr)
+		<-snd.done
+		snd.fail(status.Error(codes.Unavailable, "watch delivery stalled"), watchStreamFailureDeliveryStall)
+		snd.fail(status.Error(codes.DeadlineExceeded, "watch send timeout"), watchStreamFailureSendTimeout)
+		snd.closeSender()
+		cancel()
+	}
+	require.Equal(t, watchStreamFailureStats{SendErrors: int64(len(errs))}, srv.watchStreamFailureStats())
+	require.Equal(t, watchStreamFailureStats{}, (&Server{}).watchStreamFailureStats())
+}
+
+func TestWatchStreamFailureStatsConcurrentFirstWins(t *testing.T) {
+	t.Parallel()
+	srv := &Server{}
+	for range 100 {
+		ctx, cancel := context.WithCancel(context.Background())
+		snd := &streamSender{server: srv, ctx: ctx, cancel: cancel, fatal: make(chan error, 1)}
+		before := srv.watchStreamFailureStats()
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for _, reason := range []watchStreamFailureReason{watchStreamFailureDeliveryStall, watchStreamFailureSendTimeout, watchStreamFailureSendError} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				switch reason {
+				case watchStreamFailureDeliveryStall:
+					snd.fail(status.Error(codes.Unavailable, "watch delivery stalled"), reason)
+				case watchStreamFailureSendTimeout:
+					snd.fail(status.Error(codes.DeadlineExceeded, "watch send timeout"), reason)
+				case watchStreamFailureSendError:
+					snd.fail(context.Canceled, reason)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		err := <-snd.fatal
+		require.Same(t, err, snd.failure())
+		after := srv.watchStreamFailureStats()
+		delta := watchStreamFailureStats{
+			DeliveryStalls: after.DeliveryStalls - before.DeliveryStalls,
+			SendTimeouts:   after.SendTimeouts - before.SendTimeouts,
+			SendErrors:     after.SendErrors - before.SendErrors,
+		}
+		switch status.Code(err) {
+		case codes.Unavailable:
+			require.Equal(t, watchStreamFailureStats{DeliveryStalls: 1}, delta)
+		case codes.DeadlineExceeded:
+			require.Equal(t, watchStreamFailureStats{SendTimeouts: 1}, delta)
+		default:
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, watchStreamFailureStats{SendErrors: 1}, delta)
+		}
+		snd.fail(context.Canceled, watchStreamFailureSendError)
+		require.Empty(t, snd.fatal)
+		cancel()
+	}
+	stats := srv.watchStreamFailureStats()
+	require.Equal(t, int64(100), stats.DeliveryStalls+stats.SendTimeouts+stats.SendErrors)
+}
+
+func TestWatchSupervisorPreservesFatalOnRecvContextRace(t *testing.T) {
+	t.Parallel()
+	for range 30 {
+		ctx, cancel := context.WithCancel(context.Background())
+		mock := &mockWatchStream{ctx: ctx, recvCh: make(chan watchRecvResult), recvEntered: make(chan struct{})}
+		srv := &Server{}
+		done := make(chan error, 1)
+		go func() { done <- srv.watch(mock) }()
+		<-mock.recvEntered
+		globalSendWatchdog.mu.Lock()
+		var sender *streamSender
+		for snd := range globalSendWatchdog.senders {
+			if snd.w == mock {
+				sender = snd
+				break
+			}
+		}
+		globalSendWatchdog.mu.Unlock()
+		require.NotNil(t, sender)
+		sender.fail(status.Error(codes.Unavailable, "watch delivery stalled"), watchStreamFailureDeliveryStall)
+		cancel()
+		select {
+		case err := <-done:
+			require.Equal(t, codes.Unavailable, status.Code(err))
+		case <-time.After(time.Second):
+			t.Fatal("supervisor did not exit")
+		}
+		<-sender.done
+	}
+}
+
+func TestErrorLoggingStreamInterceptorPreservesCause(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		err  error
+		code codes.Code
+	}{
+		{name: "raw canceled", err: context.Canceled, code: codes.Canceled},
+		{name: "wrapped canceled", err: fmt.Errorf("recv: %w", context.Canceled), code: codes.Canceled},
+		{name: "raw deadline", err: context.DeadlineExceeded, code: codes.DeadlineExceeded},
+		{name: "wrapped deadline", err: fmt.Errorf("recv: %w", context.DeadlineExceeded), code: codes.DeadlineExceeded},
+		{name: "stall", err: status.Error(codes.Unavailable, "watch delivery stalled"), code: codes.Unavailable},
+		{name: "watchdog", err: status.Error(codes.DeadlineExceeded, "watch send timeout"), code: codes.DeadlineExceeded},
+		{name: "handler error", err: errors.New("handler failed"), code: codes.Unknown},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			srv := &Server{opts: &Options{}}
+			err := srv.errorLoggingStreamInterceptor(nil, &mockWatchStream{ctx: ctx},
+				&grpc.StreamServerInfo{FullMethod: "/etcdserverpb.Watch/Watch"},
+				func(any, grpc.ServerStream) error { cancel(); return tt.err })
+			require.Equal(t, tt.code, status.Code(err))
+			if !errors.Is(tt.err, context.Canceled) && !errors.Is(tt.err, context.DeadlineExceeded) {
+				require.Same(t, tt.err, err, "cleanup cancellation must not replace handler error")
+			}
+		})
+	}
 }

@@ -46,4 +46,31 @@ etcdctl --endpoints=localhost:3379 watch /foo --rev=100
 
 If the requested `start_revision` has already been compacted, the watch will fail with an `ErrCompacted` error. See [Compaction](/concepts/compaction) for details.
 
+## Slow Consumers and Stream Failures
+
+One gRPC Watch stream can carry many logical subscriptions. A terminal live
+delivery stall fails the owning RPC with `Unavailable`, rather than sending a
+watch-local canceled response. This lets the etcd v3 client retry the stream and
+resume its subscriptions from its tracked revisions while their contexts remain
+active. Every subscription on that stream is affected, not only the stalled
+watch. Custom clients must implement retry/resume themselves; recovery still
+depends on the required history remaining available.
+
+Compaction is different: a canceled response with `CompactRevision` is terminal
+for that subscription. Retrying the same compacted revision cannot recover it.
+Read a fresh snapshot and start a new watch from the appropriate revision instead.
+Historical replay failures remain watch-local cancellations rather than live-stall
+RPC failures.
+
+An in-flight gRPC send that exceeds the server's five-second send deadline fails
+the stream with `DeadlineExceeded`. The watchdog scans once per second, so this
+is not an exact five-second wall-clock cutoff. This send deadline is distinct
+from the live delivery stall detector and from a benchmark's watch startup
+timeout. Successful server send completion is not an acknowledgement of client
+application receipt or processing.
+
+See [watch metrics and benchmark options](/admin-guide/monitoring#watch-metrics)
+for the distinction between active subscriptions, open streams, and stale client
+response channels.
+
 See the [etcd Watch API documentation](https://etcd.io/docs/v3.5/learning/api/#watch-api) for full protocol details.

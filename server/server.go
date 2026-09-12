@@ -309,6 +309,11 @@ type Server struct {
 	// activeWatchStreams counts the number of active Watch() gRPC streams.
 	activeWatchStreams atomic.Int64
 
+	// Lifetime counters incremented only by the winning streamSender.fail call.
+	watchStreamDeliveryStalls atomic.Int64
+	watchStreamSendTimeouts   atomic.Int64
+	watchStreamSendErrors     atomic.Int64
+
 	// leaderElection manages leader election for multi-instance support.
 	// Always initialized when LeaderElectionConfig is provided in Options.
 	leaderElection *LeaderElection
@@ -1360,10 +1365,14 @@ func (s *Server) errorLoggingStreamInterceptor(
 	duration := time.Since(start)
 
 	if err != nil {
-		grpcStatus := status.Convert(err)
+		grpcStatus, ok := status.FromError(err)
+		if !ok && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			grpcStatus = status.FromContextError(err)
+			err = grpcStatus.Err()
+		}
 		if grpcStatus.Code() == codes.Canceled {
 			// Suppress logging for context canceled errors
-			return nil
+			return err
 		}
 		// Only extract client info when we're going to log
 		clientAddr, userAgent, _ := getCallerInfo(ctx)

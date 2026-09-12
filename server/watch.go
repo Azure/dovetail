@@ -13,15 +13,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Azure/dovetail/pkg/logger"
-
-	"github.com/Azure/dovetail/pkg/etcderrors"
-	"github.com/Azure/dovetail/pkg/etcdutil"
-	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
-	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+
+	"github.com/Azure/dovetail/pkg/etcderrors"
+	"github.com/Azure/dovetail/pkg/etcdutil"
+	"github.com/Azure/dovetail/pkg/logger"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 const (
@@ -227,7 +227,7 @@ func (s *Server) minLastDeliveredRevision(activeWatches map[int64]*activeWatch) 
 	return minRev
 }
 
-func (s *Server) watch(w etcdserverpb.Watch_WatchServer) error {
+func (s *Server) watch(w etcdserverpb.Watch_WatchServer) (err error) {
 	ctx, cancel := context.WithCancel(w.Context())
 	ws := &watchSession{
 		server:    s,
@@ -238,8 +238,15 @@ func (s *Server) watch(w etcdserverpb.Watch_WatchServer) error {
 		closeWake: make(chan struct{}, 1),
 		active:    make(map[int64]*activeWatch),
 	}
-	ws.sender = newStreamSender(ctx, w)
+	ws.sender = s.newStreamSender(ctx, w)
 	defer func() {
+		// Recv/context completion can win the select after fail stored its cause.
+		// Preserve that cause rather than reporting a silent successful close.
+		ws.sender.failMu.RLock()
+		if ws.sender.failErr != nil {
+			err = ws.sender.failErr
+		}
+		ws.sender.failMu.RUnlock()
 		// The supervisor alone performs final cleanup. Returning from Watch then
 		// cancels the real gRPC transport, which releases blocked Recv/SendMsg calls.
 		cancel()
@@ -483,8 +490,13 @@ func (ws *watchSession) awaitCancelBarrier(aw *activeWatch, barrierDone chan str
 	select {
 	case aw.cancelBarrier <- barrierDone:
 	case <-aw.cancelDone:
+		if ws.sender.ctx.Err() != nil {
+			return ws.sender.failure()
+		}
 		aw.requestClose(etcderrors.ErrGRPCWatchCanceled, false)
 		return ws.processCloses()
+	case <-ws.sender.ctx.Done():
+		return ws.sender.failure()
 	case <-ws.ctx.Done():
 		return ws.ctx.Err()
 	}
@@ -492,11 +504,28 @@ func (ws *watchSession) awaitCancelBarrier(aw *activeWatch, barrierDone chan str
 	case <-barrierDone:
 		return nil
 	case <-aw.cancelDone:
+		if ws.sender.ctx.Err() != nil {
+			return ws.sender.failure()
+		}
 		aw.requestClose(etcderrors.ErrGRPCWatchCanceled, false)
 		return ws.processCloses()
+	case <-ws.sender.ctx.Done():
+		return ws.sender.failure()
 	case <-ws.ctx.Done():
 		return ws.ctx.Err()
 	}
+}
+
+// handleWatchCancel keeps compaction/replay failures local, but a live delivery
+// stall must fail the RPC so clients reconnect every watch sharing the stream.
+func (ws *watchSession) handleWatchCancel(aw *activeWatch, reason error) bool {
+	if errors.Is(reason, ErrWatchDeliveryStalled) {
+		aw.delivering.Store(false)
+		ws.sender.fail(status.Error(codes.Unavailable, ErrWatchDeliveryStalled.Error()), watchStreamFailureDeliveryStall)
+		return true
+	}
+	aw.requestClose(reason, true)
+	return false
 }
 
 func (ws *watchSession) watchCancelPump(aw *activeWatch) {
@@ -506,16 +535,22 @@ func (ws *watchSession) watchCancelPump(aw *activeWatch) {
 		// Prioritize cancellation over a creation barrier when both are ready.
 		select {
 		case reason := <-aw.watcher.cancelCh:
-			aw.requestClose(reason, true)
+			if ws.handleWatchCancel(aw, reason) {
+				return
+			}
 		default:
 		}
 		select {
 		case reason := <-aw.watcher.cancelCh:
-			aw.requestClose(reason, true)
+			if ws.handleWatchCancel(aw, reason) {
+				return
+			}
 		case barrierDone := <-aw.cancelBarrier:
 			select {
 			case reason := <-aw.watcher.cancelCh:
-				aw.requestClose(reason, true)
+				if ws.handleWatchCancel(aw, reason) {
+					return // cancelDone releases the creation barrier.
+				}
 			default:
 			}
 			close(barrierDone)
@@ -588,6 +623,31 @@ const (
 
 var errStaleWatchDelivery = errors.New("stale watch delivery")
 
+type watchStreamFailureReason uint8
+
+const (
+	watchStreamFailureSendError watchStreamFailureReason = iota
+	watchStreamFailureDeliveryStall
+	watchStreamFailureSendTimeout
+)
+
+// watchStreamFailureStats counts winning terminal causes over the Server lifetime.
+// SendErrors includes any SendMsg error, including transport cancellation, but
+// never a losing error during cleanup after a stall or watchdog timeout.
+type watchStreamFailureStats struct {
+	DeliveryStalls int64
+	SendTimeouts   int64
+	SendErrors     int64
+}
+
+func (s *Server) watchStreamFailureStats() watchStreamFailureStats {
+	return watchStreamFailureStats{
+		DeliveryStalls: s.watchStreamDeliveryStalls.Load(),
+		SendTimeouts:   s.watchStreamSendTimeouts.Load(),
+		SendErrors:     s.watchStreamSendErrors.Load(),
+	}
+}
+
 type watchSendRequest struct {
 	watch  *activeWatch
 	kind   watchSendKind
@@ -600,6 +660,7 @@ type watchSendRequest struct {
 // sole SendMsg caller. A successful handoff transfers pooled-message ownership
 // to the pump; a failed handoff leaves release responsibility with send().
 type streamSender struct {
+	server   *Server // Immutable owner; nil for standalone test senders.
 	w        etcdserverpb.Watch_WatchServer
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -613,10 +674,11 @@ type streamSender struct {
 	failErr  error
 }
 
-func newStreamSender(ctx context.Context, w etcdserverpb.Watch_WatchServer) *streamSender {
+func (s *Server) newStreamSender(ctx context.Context, w etcdserverpb.Watch_WatchServer) *streamSender {
 	pumpCtx, cancel := context.WithCancel(ctx)
 	snd := &streamSender{
-		w: w, ctx: pumpCtx, cancel: cancel,
+		server: s,
+		w:      w, ctx: pumpCtx, cancel: cancel,
 		requests: make(chan watchSendRequest), fatal: make(chan error, 1), done: make(chan struct{}),
 	}
 	globalSendWatchdog.add(snd)
@@ -658,20 +720,35 @@ func (snd *streamSender) run() {
 			err := snd.w.SendMsg(req.msg)
 			snd.deadline.Store(0)
 			releaseWatchResponse(req.pooled)
-			req.done <- err
 			if err != nil {
-				snd.fail(err)
+				snd.fail(err, watchStreamFailureSendError)
+				req.done <- snd.failure()
 				return
 			}
+			req.done <- nil
 		}
 	}
 }
 
-func (snd *streamSender) fail(err error) {
+func (snd *streamSender) fail(err error, reason watchStreamFailureReason) {
 	snd.failOnce.Do(func() {
 		snd.failMu.Lock()
+		if snd.server != nil {
+			switch reason {
+			case watchStreamFailureDeliveryStall:
+				snd.server.watchStreamDeliveryStalls.Add(1)
+			case watchStreamFailureSendTimeout:
+				snd.server.watchStreamSendTimeouts.Add(1)
+			case watchStreamFailureSendError:
+				snd.server.watchStreamSendErrors.Add(1)
+			}
+		}
 		snd.failErr = err
 		snd.failMu.Unlock()
+		if !isStreamClosedErr(err) {
+			logger.Warn("Watch stream failed", "reason", "terminal_failure",
+				"grpc_code", status.Code(err), "error", err)
+		}
 		select {
 		case snd.fatal <- err:
 		default:
@@ -774,8 +851,7 @@ func (wd *sendWatchdog) scanOnce(nowNanos int64) {
 	wd.mu.Unlock()
 	// Report outside the lock so the supervisor can remove this sender.
 	for _, snd := range expired {
-		logger.Warn("watch send timeout exceeded, cancelling stream", "timeout", sendTimeout)
-		snd.fail(status.Error(codes.DeadlineExceeded, "watch send timeout"))
+		snd.fail(status.Error(codes.DeadlineExceeded, "watch send timeout"), watchStreamFailureSendTimeout)
 	}
 }
 
@@ -910,7 +986,7 @@ func (s *Server) stream(ctx context.Context, aw *activeWatch, snd *streamSender,
 	// scheduler churn, which starves the KV write goroutines and inflates their
 	// commit latency). Start it stopped and arm it only if a batch is ever left
 	// pending after processing; an idle watcher then blocks purely on its event
-	// channel / ctx with zero periodic wakeups.
+	// readiness notification / ctx with zero periodic wakeups.
 	flushTimer := time.NewTimer(flushInterval)
 	stopTimer(flushTimer)
 	defer flushTimer.Stop()
@@ -922,14 +998,13 @@ func (s *Server) stream(ctx context.Context, aw *activeWatch, snd *streamSender,
 
 	// In pool mode the shared send-worker pool drains watcherInfo.ch and delivers
 	// events; this goroutine handles only lifecycle (ctx cancel / compaction
-	// cancel). Nil-ing eventCh disables the event-delivery select case (a receive
-	// from a nil channel never proceeds); the flush timer is never armed here.
-	eventCh := watcherInfo.ch
-	if poolMode {
-		eventCh = nil
-	}
+	// cancel). Only legacy delivery waits for event readiness here.
 
 	for {
+		var eventReady <-chan struct{}
+		if !poolMode {
+			eventReady = watcherInfo.eventReady()
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -983,9 +1058,11 @@ func (s *Server) stream(ctx context.Context, aw *activeWatch, snd *streamSender,
 			batch = batch[:0]
 			framedBatch = framedBatch[:0]
 
-		case msg := <-eventCh:
-			// Record that the stream goroutine successfully drained an event.
-			watcherInfo.RecordDrain()
+		case <-eventReady:
+			msg, ok := watcherInfo.tryReceive()
+			if !ok {
+				continue
+			}
 
 			// Handle progress notification events (marked by nil Kv)
 			if msg.event.Kv == nil {
@@ -1025,58 +1102,52 @@ func (s *Server) stream(ctx context.Context, aw *activeWatch, snd *streamSender,
 			// the channel is empty).
 		drainLoop:
 			for len(batch) < s.opts.MaxWatchBatchSize {
-				select {
-				case nextMsg, ok := <-watcherInfo.ch:
-					if !ok {
-						break drainLoop
-					}
-					watcherInfo.RecordDrain()
+				nextMsg, ok := watcherInfo.tryReceive()
+				if !ok {
+					break drainLoop
+				}
 
-					// Progress notification in drain: flush current batch first,
-					// then send the progress notification.
-					if nextMsg.event.Kv == nil {
-						// Send accumulated real events first
-						if len(batch) > 0 {
-							sendStart := time.Now()
-							if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch), batch, framedBatch); err != nil {
-								if isWatchDeliveryClosedErr(err) {
-									logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
-									return
-								}
-								logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
-								watcherInfo.IncrDeliveryErrors()
-								return
-							}
-							watcherInfo.RecordSend(time.Since(sendStart), int64(len(batch)))
-							batch = batch[:0]
-							framedBatch = framedBatch[:0]
-						}
-
-						// Send progress notification (see site 2 comment above for rationale)
-						response, hdr := acquireWatchResponse()
-						hdr.Revision = watcherInfo.LastDeliveredRevision()
-						response.WatchId = watchID
-						s.setCommonHeaders(response.Header)
+				// Progress notification in drain: flush current batch first,
+				// then send the progress notification.
+				if nextMsg.event.Kv == nil {
+					// Send accumulated real events first
+					if len(batch) > 0 {
 						sendStart := time.Now()
-						if err := snd.sendWatch(aw, watchSendDelivery, response, response); err != nil {
+						if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch), batch, framedBatch); err != nil {
 							if isWatchDeliveryClosedErr(err) {
-								logger.DebugContext(ctx, "watch stream closed during progress notify", "watchID", watchID, "error", err)
+								logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
 								return
 							}
-							logger.ErrorContext(ctx, "Failed watch progress notify", "watchID", watchID, "error", err)
+							logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
+							watcherInfo.IncrDeliveryErrors()
 							return
 						}
-						watcherInfo.RecordSend(time.Since(sendStart), 0)
-						break drainLoop
+						watcherInfo.RecordSend(time.Since(sendStart), int64(len(batch)))
+						batch = batch[:0]
+						framedBatch = framedBatch[:0]
 					}
 
-					if evt := s.processWatchEvent(ctx, nextMsg.event, watchID, watcherInfo, watcherInfo.prevKv, &maxRev); evt != nil {
-						batch = append(batch, evt)
-						framedBatch = append(framedBatch, nextMsg.framed)
+					// Send progress notification (see site 2 comment above for rationale)
+					response, hdr := acquireWatchResponse()
+					hdr.Revision = watcherInfo.LastDeliveredRevision()
+					response.WatchId = watchID
+					s.setCommonHeaders(response.Header)
+					sendStart := time.Now()
+					if err := snd.sendWatch(aw, watchSendDelivery, response, response); err != nil {
+						if isWatchDeliveryClosedErr(err) {
+							logger.DebugContext(ctx, "watch stream closed during progress notify", "watchID", watchID, "error", err)
+							return
+						}
+						logger.ErrorContext(ctx, "Failed watch progress notify", "watchID", watchID, "error", err)
+						return
 					}
-				default:
-					// No more events ready — stop draining
+					watcherInfo.RecordSend(time.Since(sendStart), 0)
 					break drainLoop
+				}
+
+				if evt := s.processWatchEvent(ctx, nextMsg.event, watchID, watcherInfo, watcherInfo.prevKv, &maxRev); evt != nil {
+					batch = append(batch, evt)
+					framedBatch = append(framedBatch, nextMsg.framed)
 				}
 			}
 
@@ -1222,8 +1293,8 @@ func (s *Server) enqueueWatchSend(w *WatcherInfo) {
 	if len(s.watchSendShards) == 0 || w.snd.Load() == nil {
 		return
 	}
-	// A spilled watcher's dedicated goroutine blocks on w.ch directly, so the
-	// producer's channel send already woke it — nothing to enqueue.
+	// A spilled watcher's dedicated goroutine waits on eventReadyCh; the
+	// broadcaster already signaled it after enqueue, so no shard work is needed.
 	if w.spilled.Load() {
 		return
 	}
@@ -1236,7 +1307,7 @@ func (s *Server) enqueueWatchSend(w *WatcherInfo) {
 	s.watchSendShards[uint64(w.watchID)%uint64(len(s.watchSendShards))] <- w
 }
 
-// deliverWatchBatch processes an optional pre-read first event, then
+// deliverWatchBatch processes an optional first event dequeued by tryReceive, then
 // non-blocking-drains the rest of the watcher's channel, delivering batched
 // WatchResponses to the gRPC stream (respecting MaxWatchBatchSize, handling
 // progress notifications, out-of-order detection, and health accounting —
@@ -1329,7 +1400,6 @@ func (s *Server) deliverWatchBatch(w *WatcherInfo, first *watchEvent) (ok bool, 
 	}
 
 	if first != nil {
-		w.RecordDrain()
 		if !handle(*first) {
 			w.maxDeliveredModRev.Store(maxRev)
 			return false, sawSlow
@@ -1337,21 +1407,15 @@ func (s *Server) deliverWatchBatch(w *WatcherInfo, first *watchEvent) (ok bool, 
 	}
 
 	for {
-		select {
-		case msg, chOk := <-w.ch:
-			if !chOk {
-				w.maxDeliveredModRev.Store(maxRev)
-				return false, sawSlow
-			}
-			w.RecordDrain()
-			if !handle(msg) {
-				w.maxDeliveredModRev.Store(maxRev)
-				return false, sawSlow
-			}
-		default:
+		msg, ok := w.tryReceive()
+		if !ok {
 			flushed := flush()
 			w.maxDeliveredModRev.Store(maxRev)
 			return flushed, sawSlow
+		}
+		if !handle(msg) {
+			w.maxDeliveredModRev.Store(maxRev)
+			return false, sawSlow
 		}
 	}
 }
@@ -1383,7 +1447,7 @@ func (s *Server) spillWatch(w *WatcherInfo) {
 }
 
 // spilledSendLoop is the dedicated delivery goroutine for a slow watcher. It
-// blocks on the watcher's channel and delivers its events, isolating slow gRPC
+// waits for event readiness and delivers events, isolating slow gRPC
 // sends from the shared pool. It returns the watcher to the pool once it has
 // caught up and its sends are fast again (or on ctx cancel / send failure). The
 // per-watch lifecycle stream() goroutine still handles teardown.
@@ -1393,9 +1457,10 @@ func (s *Server) spilledSendLoop(w *WatcherInfo) {
 		select {
 		case <-w.ctx.Done():
 			return
-		case first, chOk := <-w.ch:
-			if !chOk {
-				return
+		case <-w.eventReady():
+			first, ok := w.tryReceive()
+			if !ok {
+				continue
 			}
 			ok, sawSlow := s.deliverWatchBatch(w, &first)
 			if !ok {
