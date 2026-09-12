@@ -16,6 +16,7 @@ import (
 )
 
 var _ backend.Snapshot = (*Snapshot)(nil)
+var _ backend.EventCursorSnapshot = (*Snapshot)(nil)
 
 // Snapshot implements the backend.Snapshot interface with true snapshot isolation.
 // It holds a dedicated connection and REPEATABLE READ transaction to ensure
@@ -370,6 +371,61 @@ func (s *Snapshot) ForEachEventInRevisionRangeFiltered(ctx context.Context, minR
 		returnPooledEvent(event)
 	}
 
+	return rows.Err()
+}
+
+// ForEachEventInRevisionRangeFilteredAfter streams matching events strictly after
+// (minRevision, afterEventID), through maxRevision inclusive, with PrevKv data.
+func (s *Snapshot) ForEachEventInRevisionRangeFilteredAfter(ctx context.Context, minRevision, maxRevision, afterEventID int64, limit int, key, rangeEnd []byte, fn func(*Event) bool) error {
+	if s.closed {
+		return errors.New("snapshot is closed")
+	}
+
+	query := `
+		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
+		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0),
+		       p.value, COALESCE(p.create_revision, 0), COALESCE(p.mod_revision, 0), COALESCE(p.version, 0), COALESCE(p.lease_id, 0)
+		FROM kv_events e
+		LEFT JOIN kv_events p ON e.prev_event_id = p.event_id
+		WHERE (e.revision, e.event_id) > ($1, $3) AND e.revision <= $2`
+	args := []any{minRevision, maxRevision, afterEventID}
+	if key != nil {
+		args = append(args, key)
+		if rangeEnd == nil {
+			query += " AND e.key = $4"
+		} else {
+			query += " AND e.key >= $4 AND e.key < $5"
+			args = append(args, rangeEnd)
+		}
+	}
+	query += " ORDER BY e.revision, e.event_id"
+	if limit > 0 {
+		query += fmt.Sprintf(" LIMIT %d", limit)
+	}
+
+	rows, err := s.tx.Query(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("failed to query filtered events after cursor: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		event := getPooledEvent()
+		if err := rows.Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
+			&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID,
+			&event.PrevKvValue, &event.PrevKvCreateRevision, &event.PrevKvModRevision, &event.PrevKvVersion, &event.PrevKvLease); err != nil {
+			returnPooledEvent(event)
+			return fmt.Errorf("failed to scan filtered event after cursor: %w", err)
+		}
+		if !fn(event) {
+			returnPooledEvent(event)
+			break
+		}
+		returnPooledEvent(event)
+	}
+
+	// Early callback stops can surface terminal errors only while closing rows.
+	rows.Close()
 	return rows.Err()
 }
 
