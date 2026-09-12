@@ -291,19 +291,42 @@ type WatchSnapshot struct {
 	PrefixWatches int       `json:"prefix_watches"`
 	RangeWatches  int       `json:"range_watches"`
 	TotalWatches  int       `json:"total_watches"`
-	// ActiveStreams is the count of active gRPC Watch streams.
+	// ActiveStreams counts open gRPC Watch handlers, including streams with no watches.
 	ActiveStreams int `json:"active_streams"`
 	// ActiveWatchers is the total count of registered watchers across all streams.
 	ActiveWatchers int `json:"active_watchers"`
-	// EventsDelivered is the cumulative count of events sent to gRPC clients.
+	// WatchersPerStream is ActiveWatchers / ActiveStreams, or zero with no streams.
+	// This sampled logical-subscription ratio does not measure client receipt.
+	WatchersPerStream float64 `json:"watchers_per_stream"`
+	// EventsDelivered sums successful send event counts for currently registered
+	// watchers, not client receipts. It can decrease when watchers unregister.
 	EventsDelivered int64 `json:"events_delivered"`
-	// DeliveryErrors is the cumulative count of w.Send() failures.
+	// DeliveryErrors sums delivery failures for currently registered watchers;
+	// it is not a lifetime counter or a count of distinct failed streams.
 	DeliveryErrors int64 `json:"delivery_errors"`
-	// ReplayErrors is the cumulative count of non-timeout historical replay failures.
+	// ChannelFullEpisodes counts broadcaster-lifetime transitions into blocked episodes.
+	ChannelFullEpisodes int64 `json:"channel_full_episodes"`
+	// ChannelRecovered counts broadcaster-lifetime episodes ended by a drain
+	// before terminal cancellation, not client reconnects.
+	ChannelRecovered int64 `json:"channel_recovered"`
+	// BlockedWatchers is the current gauge of episodes not yet cleared by a drain or cancellation.
+	BlockedWatchers int64 `json:"blocked_watchers"`
+	// DeliveryStalls counts broadcaster-lifetime terminal live stalls, once per
+	// watch whose stall signal wins, not once per failed RPC stream.
+	DeliveryStalls int64 `json:"delivery_stalls"`
+	// Stream failure counters count only the winning terminal cause per RPC over
+	// the Server lifetime, independently of broadcaster or watcher removal.
+	StreamFailureDeliveryStall int64 `json:"stream_failure_delivery_stall"`
+	StreamFailureSendTimeout   int64 `json:"stream_failure_send_timeout"`
+	// StreamFailureSendError includes winning SendMsg errors, including transport
+	// cancellation, but excludes losing cleanup errors after a stall or timeout.
+	StreamFailureSendError int64 `json:"stream_failure_send_error"`
+	// ReplayErrors is the broadcaster-lifetime count of non-timeout historical replay failures.
 	ReplayErrors int64 `json:"replay_errors"`
-	// ReplayDeliveryTimeouts is the cumulative count of stalled replay deliveries.
+	// ReplayDeliveryTimeouts is the broadcaster-lifetime count of stalled replay deliveries.
 	ReplayDeliveryTimeouts int64 `json:"replay_delivery_timeouts"`
-	// EventsDropped is the cumulative count of events filtered by stream().
+	// EventsDropped sums filtered events for currently registered watchers,
+	// not transport loss. It can decrease when watchers unregister.
 	EventsDropped int64              `json:"events_dropped"`
 	Patterns      []WatchPatternSnap `json:"patterns,omitempty"`
 	// Watchers contains per-watcher health snapshots for all registered watchers.
@@ -321,14 +344,18 @@ type WatchPatternSnap struct {
 
 func (c *AdminCollector) collectWatchStats() {
 	stats := c.server.store.WatchRegistryStats()
+	streamFailures := c.server.watchStreamFailureStats()
 
 	snap := WatchSnapshot{
-		Timestamp:     time.Now(),
-		ExactWatches:  stats.ExactWatches,
-		PrefixWatches: stats.PrefixWatches,
-		RangeWatches:  stats.RangeWatches,
-		TotalWatches:  stats.TotalWatches,
-		ActiveStreams: int(c.server.activeWatchStreams.Load()),
+		Timestamp:                  time.Now(),
+		ExactWatches:               stats.ExactWatches,
+		PrefixWatches:              stats.PrefixWatches,
+		RangeWatches:               stats.RangeWatches,
+		TotalWatches:               stats.TotalWatches,
+		ActiveStreams:              int(c.server.activeWatchStreams.Load()),
+		StreamFailureDeliveryStall: streamFailures.DeliveryStalls,
+		StreamFailureSendTimeout:   streamFailures.SendTimeouts,
+		StreamFailureSendError:     streamFailures.SendErrors,
 	}
 
 	// Collect per-pattern detail
@@ -345,7 +372,7 @@ func (c *AdminCollector) collectWatchStats() {
 		}
 	}
 
-	// Collect per-watcher health and compute aggregate counters.
+	// Sum current watchers' counters; removed watchers no longer contribute.
 	// Guard against broadcaster not yet initialised (possible during slow startup).
 	if c.server.broadcaster != nil {
 		all := c.server.broadcaster.WatcherHealthStats()
@@ -363,6 +390,16 @@ func (c *AdminCollector) collectWatchStats() {
 			snap.ReplayErrors = replayStats.ReplayErrors
 			snap.ReplayDeliveryTimeouts = replayStats.ReplayDeliveryTimeouts
 		}
+		if provider, ok := c.server.broadcaster.(WatchDeliveryStatsProvider); ok {
+			deliveryStats := provider.WatchDeliveryStats()
+			snap.ChannelFullEpisodes = deliveryStats.ChannelFullEpisodes
+			snap.ChannelRecovered = deliveryStats.ChannelRecovered
+			snap.BlockedWatchers = deliveryStats.CurrentBlocked
+			snap.DeliveryStalls = deliveryStats.DeliveryStalls
+		}
+	}
+	if snap.ActiveStreams > 0 {
+		snap.WatchersPerStream = float64(snap.ActiveWatchers) / float64(snap.ActiveStreams)
 	}
 
 	data, err := json.Marshal(snap)

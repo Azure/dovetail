@@ -15,10 +15,9 @@ import (
 	"time"
 
 	"github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/pkg/etcderrors"
 	"github.com/Azure/dovetail/pkg/logger"
 	"github.com/Azure/dovetail/pkg/partmap"
-
-	"github.com/Azure/dovetail/pkg/etcderrors"
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
@@ -104,14 +103,21 @@ const (
 	progressNotificationInterval = 5 * time.Second
 
 	// stuckWatcherThreshold is the continuous channel-full duration after which
-	// the progress-notification log escalates from WARN to ERROR and the watcher
-	// is forcibly unregistered. A watcher whose channel has been full and unread
+	// the owning stream is failed. A watcher whose channel has been full and unread
 	// for longer than this is almost certainly blocked on a slow or unresponsive
 	// gRPC client rather than merely experiencing a burst.
 	stuckWatcherThreshold = 1 * time.Minute
 )
 
 var errReplayDeliveryTimeout = errors.New("replay delivery timeout")
+
+// ErrWatchDeliveryStalled is an internal cancellation reason, not a watch-local
+// cancel response. The owning Watch RPC translates it to Unavailable.
+var ErrWatchDeliveryStalled = watchDeliveryStalledError{}
+
+type watchDeliveryStalledError struct{}
+
+func (watchDeliveryStalledError) Error() string { return "watch delivery stalled" }
 
 func init() {
 	NewBroadcasterFn = NewBroadcaster
@@ -259,6 +265,20 @@ type ReplayStatsProvider interface {
 	ReplayStats() ReplayStats
 }
 
+// WatchDeliveryStats contains broadcaster-lifetime live delivery counters and a
+// current blocked-watch gauge. Fields are independently sampled atomics.
+type WatchDeliveryStats struct {
+	ChannelFullEpisodes int64 // Transitions into a blocked episode.
+	ChannelRecovered    int64 // Episodes ended by a drain before terminal cancellation.
+	CurrentBlocked      int64 // Episodes not yet cleared by a drain or cancellation.
+	DeliveryStalls      int64 // Watches whose terminal stall claim won, not failed RPCs.
+}
+
+// WatchDeliveryStatsProvider exposes optional live watch delivery diagnostics.
+type WatchDeliveryStatsProvider interface {
+	WatchDeliveryStats() WatchDeliveryStats
+}
+
 // WatcherHealthSnap is a point-in-time health snapshot for a single watcher.
 // All durations are computed relative to the time WatcherHealthStats() was called.
 type WatcherHealthSnap struct {
@@ -356,9 +376,8 @@ type watchEvent struct {
 // WatcherInfo is created by the broadcaster when a watch is registered and
 // tracks the watcher's key filter, event channel, and progress state.
 //
-// Thread Safety: WatcherInfo fields that track progress use atomic operations
-// and must be accessed through their respective methods. Other fields are
-// immutable after creation.
+// Thread Safety: mutable progress and delivery state must be accessed through
+// its methods, using atomics or deliveryMu as documented on each field.
 type WatcherInfo struct {
 	// ctx is the context for this watcher. Cancelled when the watcher is unregistered.
 	ctx context.Context
@@ -366,10 +385,21 @@ type WatcherInfo struct {
 	// ch is the buffered channel where events are sent to the watcher.
 	// The broadcaster writes to this channel; the watch consumer reads from it.
 	ch chan watchEvent
+	// eventReadyCh wakes consumers without dequeuing outside deliveryMu.
+	// Producers signal after enqueue; notifications coalesce, never block.
+	eventReadyCh chan struct{}
 
 	// cancelCh is used to signal cancellation errors to the watcher.
-	// Used when the broadcaster needs to cancel watches due to compaction.
+	// Used for watch-local cancellation and stream-fatal delivery stalls.
 	cancelCh chan error
+
+	// deliveryMu serializes blocked episodes, drains, and terminal claims.
+	// cancelSignaled persists after cancelCh is consumed: first reason wins.
+	deliveryMu     sync.Mutex
+	cancelSignaled bool
+	// owner is assigned before registration publishes this watcher. Nil for
+	// standalone watchers; metrics never depend on process-global state.
+	owner *DefaultBroadcaster
 
 	// startRev is the revision where this watcher began. Used for historical replay
 	// and to determine if compaction has invalidated the watch.
@@ -443,9 +473,8 @@ type WatcherInfo struct {
 	lastSendNanos int64
 
 	// channelFullSince is the UnixNano timestamp when the watcher's event
-	// channel was first observed full by sendPeriodicProgress(). Reset to 0
-	// whenever a progress notification is successfully sent (channel has room).
-	// Zero means the channel is not currently stuck.
+	// channel was first observed full. Reset by RecordDrain or Cancel. Writes hold
+	// deliveryMu and use atomics for lock-free health snapshots.
 	channelFullSince int64
 
 	// deliveryErrors is the count of w.Send() failures observed by stream().
@@ -537,6 +566,7 @@ func NewWatcherInfo(watchID, startRev int64, key []byte, rangeEnd []byte, prevKv
 		cancelCh:              make(chan error, 1),
 		cancelFn:              cancel,
 		ch:                    make(chan watchEvent, watcherEventChannelBufferSize), // Buffered channel to handle bursts
+		eventReadyCh:          make(chan struct{}, 1),
 		startRev:              startRev,
 		key:                   bytes.Clone(key),
 		rangeEnd:              bytes.Clone(rangeEnd),
@@ -653,14 +683,24 @@ func (w *WatcherInfo) CancelCh() chan error {
 	return w.cancelCh
 }
 
-// signalCancel queues the first cancellation reason without blocking. The
-// channel is buffered because replay can fail before Server.stream starts
-// receiving cancellation signals.
-func (w *WatcherInfo) signalCancel(err error) {
+// signalCancel queues the first cancellation reason without blocking. Its claim
+// persists after consumption. The buffered channel also covers pre-creation replay.
+func (w *WatcherInfo) signalCancel(err error) bool {
+	w.deliveryMu.Lock()
+	defer w.deliveryMu.Unlock()
+	return w.signalCancelLocked(err)
+}
+
+func (w *WatcherInfo) signalCancelLocked(err error) bool {
+	if w.cancelSignaled {
+		return false
+	}
+	w.cancelSignaled = true
 	select {
 	case w.cancelCh <- err:
 	default:
 	}
+	return true
 }
 
 // EventCh returns the channel where events are delivered to this watcher.
@@ -670,7 +710,12 @@ func (w *WatcherInfo) EventCh() chan watchEvent {
 
 // Cancel cancels this watcher's context, stopping event delivery.
 func (w *WatcherInfo) Cancel() {
+	w.deliveryMu.Lock()
 	w.cancelFn()
+	if atomic.SwapInt64(&w.channelFullSince, 0) != 0 && w.owner != nil {
+		w.owner.currentBlocked.Add(-1)
+	}
+	w.deliveryMu.Unlock()
 	if poller := w.patternPoller.Load(); poller != nil {
 		poller.signalResume()
 	}
@@ -720,6 +765,8 @@ func (w *WatcherInfo) isReplaying() bool {
 
 // setReplaying sets or clears the replaying flag.
 func (w *WatcherInfo) setReplaying(replaying bool) {
+	w.deliveryMu.Lock()
+	defer w.deliveryMu.Unlock()
 	if replaying {
 		atomic.StoreInt32(&w.replaying, 1)
 	} else {
@@ -727,15 +774,72 @@ func (w *WatcherInfo) setReplaying(replaying bool) {
 	}
 }
 
-// RecordDrain marks that the stream() goroutine just read an event from ch.
-// Called on every successful receive from the watcher's event channel.
-// Thread-safe; may be called from any goroutine.
+// RecordDrain records an external consumer's drain. Production delivery must use
+// tryReceive so dequeue and drain publication are atomic with terminal claims.
 func (w *WatcherInfo) RecordDrain() {
-	atomic.StoreInt64(&w.lastDrainNano, time.Now().UnixNano())
-	w.drainGeneration.Add(1)
+	w.deliveryMu.Lock()
+	w.recordDrainLocked()
+	w.deliveryMu.Unlock()
 	if poller := w.patternPoller.Load(); poller != nil {
 		poller.signalResume()
 	}
+}
+
+func (w *WatcherInfo) recordDrainLocked() {
+	atomic.StoreInt64(&w.lastDrainNano, time.Now().UnixNano())
+	w.drainGeneration.Add(1)
+	if since := atomic.SwapInt64(&w.channelFullSince, 0); since != 0 {
+		if w.owner != nil {
+			w.owner.currentBlocked.Add(-1)
+		}
+		if !w.cancelSignaled && w.ctx.Err() == nil {
+			if w.owner != nil {
+				w.owner.channelRecovered.Add(1)
+			}
+			logger.Debug("Watch delivery recovered", "reason", "channel_drained",
+				"watchID", w.watchID, "blockedFor", time.Since(time.Unix(0, since)))
+		}
+	}
+}
+
+// tryReceive never waits for an event while holding deliveryMu. A producer may
+// refill immediately after the receive, but a stall claim cannot observe that
+// refill until the drain's generation and episode reset have been published.
+func (w *WatcherInfo) tryReceive() (watchEvent, bool) {
+	w.deliveryMu.Lock()
+	select {
+	case msg, ok := <-w.ch:
+		if ok {
+			w.recordDrainLocked()
+		}
+		w.deliveryMu.Unlock()
+		if ok {
+			if poller := w.patternPoller.Load(); poller != nil {
+				poller.signalResume()
+			}
+		}
+		return msg, ok
+	default:
+		w.deliveryMu.Unlock()
+		return watchEvent{}, false
+	}
+}
+
+func (w *WatcherInfo) signalEventReady() {
+	select {
+	case w.eventReadyCh <- struct{}{}:
+	default:
+	}
+}
+
+// eventReady rechecks buffered work before sleeping, including the transition
+// from pool to spillover. Enqueues racing this check signal eventReadyCh after
+// sending, so a consumer cannot sleep with unannounced work in the channel.
+func (w *WatcherInfo) eventReady() <-chan struct{} {
+	if len(w.ch) > 0 {
+		w.signalEventReady()
+	}
+	return w.eventReadyCh
 }
 
 // RecordSend records the wall-clock duration of a single w.Send() call and
@@ -759,18 +863,38 @@ func (w *WatcherInfo) IncrEventsDropped() {
 	atomic.AddInt64(&w.eventsDropped, 1)
 }
 
-// markChannelFull sets channelFullSince to now (via CAS) if not already set.
-// Returns the current value of channelFullSince (nanoseconds).
-func (w *WatcherInfo) markChannelFull() int64 {
-	now := time.Now().UnixNano()
-	// Only set if currently zero; if already set, keep the original timestamp.
-	atomic.CompareAndSwapInt64(&w.channelFullSince, 0, now)
-	return atomic.LoadInt64(&w.channelFullSince)
+// markChannelFull revalidates a full-channel observation against concurrent drains.
+func (w *WatcherInfo) markChannelFull(generation uint64) int64 {
+	w.deliveryMu.Lock()
+	defer w.deliveryMu.Unlock()
+	if w.cancelSignaled || w.ctx.Err() != nil || w.isReplaying() ||
+		w.drainGeneration.Load() != generation || len(w.ch) < cap(w.ch) {
+		return 0
+	}
+	since := atomic.LoadInt64(&w.channelFullSince)
+	if since == 0 {
+		since = time.Now().UnixNano()
+		atomic.StoreInt64(&w.channelFullSince, since)
+		if w.owner != nil {
+			w.owner.channelFullEpisodes.Add(1)
+			w.owner.currentBlocked.Add(1)
+		}
+		logger.Debug("Watch delivery blocked", "reason", "channel_full",
+			"watchID", w.watchID, "channelLen", len(w.ch), "channelCap", cap(w.ch))
+	}
+	return since
 }
 
-// clearChannelFull resets channelFullSince to 0, indicating the channel drained.
-func (w *WatcherInfo) clearChannelFull() {
-	atomic.StoreInt64(&w.channelFullSince, 0)
+// claimDeliveryStall must not use a timestamp from a recovered/refilled episode.
+func (w *WatcherInfo) claimDeliveryStall(since int64, generation uint64) bool {
+	w.deliveryMu.Lock()
+	defer w.deliveryMu.Unlock()
+	if since == 0 || atomic.LoadInt64(&w.channelFullSince) != since ||
+		w.drainGeneration.Load() != generation || len(w.ch) < cap(w.ch) ||
+		w.ctx.Err() != nil || w.isReplaying() || time.Since(time.Unix(0, since)) < stuckWatcherThreshold {
+		return false
+	}
+	return w.signalCancelLocked(ErrWatchDeliveryStalled)
 }
 
 // patternPoller consolidates polling for all watchers on the same pattern key.
@@ -1023,6 +1147,11 @@ type DefaultBroadcaster struct {
 	// counters. Context cancellation and shutdown do not increment either.
 	replayErrors           atomic.Int64
 	replayDeliveryTimeouts atomic.Int64
+	// deliveryStalls counts winning live-stall claims, once per watch.
+	deliveryStalls      atomic.Int64
+	channelFullEpisodes atomic.Int64
+	channelRecovered    atomic.Int64
+	currentBlocked      atomic.Int64
 }
 
 // NewBroadcaster creates a new DefaultBroadcaster instance for the given store.
@@ -1075,6 +1204,7 @@ func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rang
 	// Pre-allocate watcher outside the lock — pure constructor, no shared state.
 	// watchID is assigned below under the lock before the struct becomes visible.
 	watcherInfo := NewWatcherInfo(0, startRev, key, rangeEnd, prevKv, progressNotify, filters)
+	watcherInfo.owner = b
 
 	// Override the default channel buffer size with the broadcaster's configured value.
 	// watcherEventBufSize is immutable after construction, safe to read without lock.
@@ -1149,6 +1279,16 @@ func (b *DefaultBroadcaster) ReplayStats() ReplayStats {
 	return ReplayStats{
 		ReplayErrors:           b.replayErrors.Load(),
 		ReplayDeliveryTimeouts: b.replayDeliveryTimeouts.Load(),
+	}
+}
+
+// WatchDeliveryStats returns lifetime counters and the current blocked gauge.
+func (b *DefaultBroadcaster) WatchDeliveryStats() WatchDeliveryStats {
+	return WatchDeliveryStats{
+		ChannelFullEpisodes: b.channelFullEpisodes.Load(),
+		ChannelRecovered:    b.channelRecovered.Load(),
+		CurrentBlocked:      b.currentBlocked.Load(),
+		DeliveryStalls:      b.deliveryStalls.Load(),
 	}
 }
 
@@ -1255,7 +1395,7 @@ func (b *DefaultBroadcaster) MinActiveRevision() int64 {
 // historical data has been compacted and they need to re-establish their watch.
 //
 // Watchers receive an ErrGRPCWatchCanceled error on their cancel channel.
-// Non-blocking: if a watcher's cancel channel is full, the signal is skipped.
+// Non-blocking: a previously signaled terminal reason is never replaced.
 //
 // Parameters:
 //   - rev: All watchers with startRev <= rev will receive cancellation
@@ -1688,7 +1828,7 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 				// Channel full — stop delivering to this watcher.
 				// Cursor already reflects the last successfully delivered event,
 				// so the next poll re-fetches from the correct position.
-				w.markChannelFull()
+				w.markChannelFull(drainGeneration)
 				channelFull = true
 				fullWatchers = append(fullWatchers, blockedWatcher{
 					watcher:         w,
@@ -1718,8 +1858,11 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 		// Signal the shared send-worker pool (if enabled) that this watcher has
 		// pending events. In the legacy path sendReadyHook is nil and the
 		// watcher's own stream() goroutine drains its channel instead.
-		if delivered > 0 && b.sendReadyHook != nil {
-			b.sendReadyHook(w)
+		if delivered > 0 {
+			w.signalEventReady()
+			if b.sendReadyHook != nil {
+				b.sendReadyHook(w)
+			}
 		}
 	}
 
@@ -1852,6 +1995,7 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 			if w.ProgressNotify() {
 				select {
 				case w.ch <- watchEvent{event: &mvccpb.Event{Type: mvccpb.PUT, Kv: nil}}:
+					w.signalEventReady()
 					if b.sendReadyHook != nil {
 						b.sendReadyHook(w)
 					}
@@ -2147,6 +2291,7 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 					deliveryTimer.Stop()
 					return w.ctx.Err()
 				case w.ch <- watchEvent{event: info.event}:
+					w.signalEventReady()
 					w.SetLastDeliveredRevision(info.revision)
 					if b.sendReadyHook != nil {
 						b.sendReadyHook(w)
@@ -2352,7 +2497,9 @@ func (b *DefaultBroadcaster) Close() {
 	// pollLoop goroutines exit on ctx cancellation below, and the map is
 	// released with the broadcaster (reassigning it would race with concurrent
 	// readers such as NotifyKeys).
-	b.watchers.Range(func(k, _ any) bool {
+	b.watchers.Range(func(k, v any) bool {
+		// Shutdown ends blocked episodes without counting them as recovered.
+		v.(*WatcherInfo).Cancel()
 		b.watchers.Delete(k)
 		return true
 	})
@@ -2495,6 +2642,11 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 
 		currentRevision := b.store.Revision()
 		for watchID, watcherInfo := range watchersCopy {
+			// Health checks apply even when the client opted out of progress.
+			b.handleWatcherChannelFull(ctx, watchID, watcherInfo, currentRevision)
+			if watcherInfo.ctx.Err() != nil {
+				continue
+			}
 			// Only notify watchers that have progressNotify enabled
 			if !watcherInfo.ProgressNotify() {
 				continue
@@ -2517,8 +2669,7 @@ func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
 				Type: mvccpb.PUT, // Use PUT type but with nil Kv to indicate progress
 				Kv:   nil,        // Nil Kv indicates this is a progress notification
 			}}:
-				// Channel accepted the notification — clear the stuck timer.
-				watcherInfo.clearChannelFull()
+				watcherInfo.signalEventReady()
 				if b.sendReadyHook != nil {
 					b.sendReadyHook(watcherInfo)
 				}
@@ -2568,72 +2719,24 @@ func minWatcherCursor(watchers []*WatcherInfo) (minRev, minSeq int64) {
 }
 
 // handleWatcherChannelFull records how long a watcher's event channel has been
-// full and escalates to termination if the watcher appears permanently stuck.
-// It is called from sendPeriodicProgress when a non-blocking send fails.
+// full and signals the owning session if delivery is stalled. Never unregister
+// here: only the session can fail the RPC and clean up all multiplexed watches.
 func (b *DefaultBroadcaster) handleWatcherChannelFull(ctx context.Context, watchID int64, watcherInfo *WatcherInfo, currentRevision int64) {
-	// Record how long it has been stuck and log diagnostics so operators
-	// can distinguish slow-but-progressing watchers from truly stuck ones.
-	channelFullSince := watcherInfo.markChannelFull()
-	stuckFor := time.Duration(time.Now().UnixNano() - channelFullSince)
-
-	lastDrainNano := atomic.LoadInt64(&watcherInfo.lastDrainNano)
-	var lastDrainAgo time.Duration
-	if lastDrainNano > 0 {
-		lastDrainAgo = time.Since(time.Unix(0, lastDrainNano))
+	if ctx.Err() != nil {
+		return
 	}
-	delivered := atomic.LoadInt64(&watcherInfo.eventsDelivered)
-	lastSend := time.Duration(atomic.LoadInt64(&watcherInfo.lastSendNanos))
-	chLen := len(watcherInfo.EventCh())
-
-	if stuckFor >= stuckWatcherThreshold {
-		// Channel has been continuously full for an extended period.
-		// The stream() goroutine is likely blocked on w.Send() due to
-		// HTTP/2 flow-control backpressure from a slow or unresponsive
-		// gRPC client. This warrants operator attention.
-		logger.ErrorContext(ctx, "Watcher channel full, possibly stuck",
-			"watchID", watchID,
-			"channelLen", chLen,
-			"channelCap", cap(watcherInfo.EventCh()),
-			"stuckFor", stuckFor,
-			"lastDrainAgo", lastDrainAgo,
-			"eventsDelivered", delivered,
-			"lastSendDuration", lastSend,
-			"lastDeliveredRevision", watcherInfo.LastDeliveredRevision(),
-			"safeRevision", b.store.SafeRevision(),
-			"maxCommittedRevision", currentRevision)
-
-		// If the channel has not been drained for at least the full
-		// threshold duration, the stream() goroutine has either exited
-		// silently or is permanently blocked on w.Send() due to HTTP/2
-		// flow-control backpressure. Force-unregister so that:
-		//   1. The watcher is removed from b.watchers immediately.
-		//   2. watcherInfo.ctx is cancelled, causing watcherLoop to exit
-		//      and stop queuing new events to the full channel.
-		//   3. pollEvents() goroutine unblocks (its blocking ch send
-		//      will never succeed once watcherLoop stops draining).
-		// stream() may remain blocked on w.Send() until the gRPC
-		// keepalive timeout fires, but it is now bounded and harmless.
-		if lastDrainAgo >= stuckWatcherThreshold {
-			logger.ErrorContext(ctx, "Terminating stuck watcher",
-				"watchID", watchID,
-				"stuckFor", stuckFor,
-				"lastDrainAgo", lastDrainAgo,
-				"safeRevision", b.store.SafeRevision(),
-				"maxCommittedRevision", currentRevision)
-			b.Unregister(watchID)
-		}
-	} else if logger.IsDebug() {
-		logger.DebugContext(ctx, "Watcher channel full, skipping progress notification",
-			"watchID", watchID,
-			"channelLen", chLen,
-			"channelCap", cap(watcherInfo.EventCh()),
-			"stuckFor", stuckFor,
-			"lastDrainAgo", lastDrainAgo,
-			"eventsDelivered", delivered,
-			"lastSendDuration", lastSend,
-			"safeRevision", b.store.SafeRevision(),
-			"maxCommittedRevision", currentRevision)
+	generation := watcherInfo.drainGeneration.Load()
+	since := watcherInfo.markChannelFull(generation)
+	if !watcherInfo.claimDeliveryStall(since, generation) {
+		return
 	}
+	b.deliveryStalls.Add(1)
+	logger.WarnContext(ctx, "Watch delivery stalled", "reason", "channel_stalled",
+		"watchID", watchID, "stuckFor", time.Since(time.Unix(0, since)),
+		"channelLen", len(watcherInfo.ch), "channelCap", cap(watcherInfo.ch),
+		"eventsDelivered", atomic.LoadInt64(&watcherInfo.eventsDelivered),
+		"lastDeliveredRevision", watcherInfo.LastDeliveredRevision(),
+		"maxCommittedRevision", currentRevision)
 }
 
 // Note: encodeRangePattern is defined in watch_registry.go
