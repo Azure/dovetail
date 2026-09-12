@@ -53,7 +53,10 @@ func main() {
 	flag.IntVar(&totalKeys, "keys", cfg.Namespaces*cfg.KeysPerNS, "Total number of keys to create")
 	flag.IntVar(&cfg.Namespaces, "namespaces", cfg.Namespaces, "Number of namespace prefixes")
 	flag.IntVar(&cfg.ValueSize, "value-size", cfg.ValueSize, "Value size in bytes")
-	flag.IntVar(&cfg.WatchCount, "watches", cfg.WatchCount, "Number of concurrent watch streams")
+	flag.IntVar(&cfg.WatchCount, "watches", cfg.WatchCount, "Number of logical watch subscriptions (full/delete modes)")
+	flag.StringVar(&cfg.WatchStreamMode, "watch-stream-mode", cfg.WatchStreamMode, "full/delete: multiplexed (one shared Watcher per client) or physical (separate Watcher per logical watch)")
+	flag.DurationVar(&cfg.WatchStartupTimeout, "watch-startup-timeout", cfg.WatchStartupTimeout, "full/delete: time allowed for all watch creation acknowledgements, not watch lifetime")
+	flag.DurationVar(&cfg.WatchStaleAfter, "watch-stale-after", cfg.WatchStaleAfter, "full/delete: response-age threshold for observational stale count; never cancels watches or proves disconnection")
 	flag.IntVar(&cfg.Concurrency, "concurrency", cfg.Concurrency, "Number of concurrent worker goroutines")
 	flag.IntVar(&cfg.QPS, "qps", cfg.QPS, "Target operations per second for writes")
 	flag.IntVar(&cfg.LeaseCount, "leases", cfg.LeaseCount, "Number of leases (simulates node heartbeats)")
@@ -112,6 +115,14 @@ func main() {
 	flag.DurationVar(&cfg.SlowWatchDrainTimeout, "slowwatch-drain-timeout", cfg.SlowWatchDrainTimeout, "slowwatch: catch-up time allowed after writes stop")
 
 	flag.Parse()
+	if err := validateWatchConfig(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid watch configuration: %v\n", err)
+		os.Exit(2)
+	}
+	if numClients <= 0 {
+		fmt.Fprintln(os.Stderr, "--clients must be positive")
+		os.Exit(2)
+	}
 
 	// Resolve endpoints
 	cfg.Endpoints = strings.Split(endpoints, ",")
@@ -296,6 +307,9 @@ func main() {
 }
 
 func createClients(cfg Config, count int) ([]*clientv3.Client, error) {
+	if count <= 0 {
+		return nil, fmt.Errorf("client count must be positive")
+	}
 	tlsCfg, err := buildTLSConfig(cfg.TLS)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build TLS config: %w", err)

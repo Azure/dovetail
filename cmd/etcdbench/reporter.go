@@ -5,7 +5,9 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"math"
+	"os"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -92,42 +94,68 @@ func (r *Reporter) errorCounter(op OpType) *atomic.Int64 {
 
 // Report prints a summary of all collected metrics.
 func (r *Reporter) Report(elapsed time.Duration) {
+	r.report(os.Stdout, elapsed)
+}
+
+func (r *Reporter) report(out io.Writer, elapsed time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	fmt.Println("\n==================== BENCHMARK RESULTS ====================")
-	fmt.Printf("Total duration: %s\n\n", elapsed.Round(time.Second))
+	fmt.Fprintln(out, "\n==================== BENCHMARK RESULTS ====================")
+	fmt.Fprintf(out, "Total duration: %s\n\n", elapsed.Round(time.Second))
 
-	ops := make([]OpType, 0, len(r.samples))
+	seen := make(map[OpType]bool)
 	for op := range r.samples {
+		seen[op] = true
+	}
+	for op := range r.counters {
+		seen[op] = true
+	}
+	for op := range r.errors {
+		seen[op] = true
+	}
+	ops := make([]OpType, 0, len(seen))
+	for op := range seen {
 		ops = append(ops, op)
 	}
 	sort.Slice(ops, func(i, j int) bool { return ops[i] < ops[j] })
 
 	for _, op := range ops {
 		samples := r.samples[op]
-		if len(samples) == 0 {
-			continue
-		}
 		sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
 
 		count := int64(len(samples))
+		if c, ok := r.counters[op]; ok {
+			count = c.Load()
+		}
 		errCount := int64(0)
 		if c, ok := r.errors[op]; ok {
 			errCount = c.Load()
 		}
-		throughput := float64(count) / elapsed.Seconds()
+		throughput := float64(0)
+		if elapsed > 0 {
+			throughput = float64(count) / elapsed.Seconds()
+		}
 
-		fmt.Printf("--- %s ---\n", op)
-		fmt.Printf("  count:      %d (errors: %d)\n", count, errCount)
-		fmt.Printf("  throughput: %.1f ops/s\n", throughput)
-		fmt.Printf("  p50:        %s\n", percentile(samples, 50))
-		fmt.Printf("  p95:        %s\n", percentile(samples, 95))
-		fmt.Printf("  p99:        %s\n", percentile(samples, 99))
-		fmt.Printf("  max:        %s\n", samples[len(samples)-1])
-		fmt.Println()
+		fmt.Fprintf(out, "--- %s ---\n", op)
+		fmt.Fprintf(out, "  count:      %d (errors: %d)\n", count, errCount)
+		unit := "ops/s"
+		if op == OpWatch {
+			unit = "events/s"
+		}
+		fmt.Fprintf(out, "  throughput: %.1f %s\n", throughput, unit)
+		if len(samples) > 0 {
+			fmt.Fprintf(out, "  samples:    %d\n", len(samples))
+			fmt.Fprintf(out, "  p50:        %s\n", percentile(samples, 50))
+			fmt.Fprintf(out, "  p95:        %s\n", percentile(samples, 95))
+			fmt.Fprintf(out, "  p99:        %s\n", percentile(samples, 99))
+			fmt.Fprintf(out, "  max:        %s\n", samples[len(samples)-1])
+		} else {
+			fmt.Fprintln(out, "  latency:    not sampled")
+		}
+		fmt.Fprintln(out)
 	}
-	fmt.Println("============================================================")
+	fmt.Fprintln(out, "============================================================")
 }
 
 func percentile(sorted []time.Duration, p float64) time.Duration {

@@ -92,6 +92,96 @@ Monitor these indicators to track Dovetail's health.
 | Goroutine Count | pprof endpoint |
 | Watch Subscriptions | Application state |
 
+### Watch Metrics
+
+When admin collection is enabled, `GET /admin/api/metrics` includes a `watch`
+snapshot sampled every five seconds. These are server-side observations, not
+acknowledgements that a client application received or processed events.
+
+| Field | Meaning |
+|:---|:---|
+| `active_watchers` | Currently registered logical subscriptions across this instance's streams. |
+| `active_streams` | Open gRPC Watch handlers, including streams with no registered subscriptions. Not TCP connections. |
+| `watchers_per_stream` | `active_watchers / active_streams`, or zero when there are no streams. A sampled multiplexing ratio, not a delivery-health score. |
+| `channel_full_episodes` | Broadcaster-lifetime cumulative transitions into blocked delivery episodes. Repeated observations of one episode do not increment it. |
+| `channel_recovered` | Broadcaster-lifetime cumulative episodes ended by a drain before terminal cancellation. Not client reconnects or confirmed client receipt. |
+| `blocked_watchers` | Current gauge of blocked episodes not yet cleared by a drain or cancellation. Not a lifetime counter. |
+| `delivery_stalls` | Broadcaster-lifetime cumulative terminal live-delivery stalls, counted once per watch whose stall signal wins. Not failed streams, blocked episodes, or client reconnects. |
+| `stream_failure_delivery_stall` | Server-lifetime cumulative RPC failures whose winning terminal cause was a live delivery stall. |
+| `stream_failure_send_timeout` | Server-lifetime cumulative RPC failures whose winning terminal cause was the send watchdog deadline. |
+| `stream_failure_send_error` | Server-lifetime cumulative RPC failures whose winning terminal cause was a `SendMsg` error, including transport cancellation. |
+| `replay_errors` | Broadcaster-lifetime cumulative non-timeout historical replay failures. |
+| `replay_delivery_timeouts` | Broadcaster-lifetime cumulative stalled historical replay deliveries. |
+| `events_delivered` | Sum of successful send event counts for currently registered watches, not client receipt. |
+| `delivery_errors` | Sum of delivery failures for currently registered watches, not distinct failed RPC streams. |
+| `events_dropped` | Sum of events filtered for currently registered watches, not transport loss. |
+
+The last three fields retain their existing names and accounting: each watch's
+values accumulate while registered, but the aggregates can decrease when watches
+unregister. Do not treat them as monotonic process counters. The lifetime episode,
+recovery, stall, and replay counters survive watch removal but reset when the
+broadcaster is recreated. Optional broadcaster implementations without the
+corresponding stats provider report zero; zero alone does not establish diagnostic
+support. Stream-failure counters are independent of that provider, survive
+collector recreation and broadcaster removal, and reset with a new Server.
+
+Several logical watches can stall on one stream, and failing one multiplexed
+stream affects its other subscriptions. Consequently, `delivery_stalls` must not
+be relabeled as stream failures. Each RPC increments at most one of the three
+stream-failure counters: the first terminal cause wins. A losing cleanup send
+error after a stall or watchdog timeout is not counted again. Causes reflect the
+failure path, not just the gRPC status code; a `DeadlineExceeded` error returned
+by `SendMsg` is a send error, not a watchdog timeout. These are not counts of all
+stream closures or client reconnects.
+
+Episode and recovery counters come from producer transitions, not reconstruction
+from five-second health samples. Cancellation clears a blocked episode without
+counting it as recovered, so `blocked_watchers` is not simply
+`channel_full_episodes - channel_recovered`. Keep exported aggregate metrics
+fixed-cardinality; do not use watch IDs, keys, or client addresses as counter labels.
+
+Counts are collected separately and can transiently disagree during registration
+or teardown. An active server watch, an open client response channel, and a
+recently responding client are different observations. See
+[watch recovery behavior](/concepts/watches#slow-consumers-and-stream-failures).
+
+### Benchmark Watch Options
+
+`cmd/etcdbench` uses these options in `full` and `delete` modes:
+
+| Flag | Default | Meaning |
+|:---|:---|:---|
+| `--watches` | `10000` (`10` in delete mode) | Logical subscriptions, not physical streams. Zero disables subscriptions. |
+| `--clients` | `10` | Configured etcd client pool size. |
+| `--watch-stream-mode` | `multiplexed` | Share one `clientv3.Watcher` per client. `physical` creates a separate Watcher per logical subscription. |
+| `--watch-startup-timeout` | `1m` | `WatchStartupTimeout`: deadline for all watch creation acknowledgements, including blocked creation calls. Not the established watch lifetime. |
+| `--watch-stale-after` | `30s` | Response-age threshold for observational stale counts. Never cancels a watch or proves disconnection. |
+
+Startup succeeds only after every requested subscription has received a `Created`
+response. A startup failure cancels and joins the benchmark's watch consumers.
+Successful watches remain under the workload context, not the startup timer.
+Watch count must be non-negative; client count and both timeouts must be positive.
+
+The watcher report distinguishes `launched`, `ever_established` (ever observed a
+creation response), and `open_channels` (returned channels still being consumed,
+including ones awaiting creation). `response_unknown` counts open channels with
+no response yet. `stale` counts open channels whose last known response exceeds
+the threshold; a quiet healthy watch can be stale. `last_response_age` is the age
+of the most recent response across subscriptions, not the oldest watch's age.
+`progress` and `events` count client-observed notifications and events;
+`local_canceled`, `unexpected_closed`, `compacted`, and `terminal` distinguish
+consumer exit reasons. Internal client retries are not counted as reconnects.
+
+For historical benchmark comparisons, explicitly select
+`--watch-stream-mode=physical` to reproduce the old separate-Watcher topology.
+Physical mode isolates gRPC Watch streams, not TCP connections: subscriptions
+still share the configured client pool. A default multiplexed run is not directly
+comparable to an old physical-stream run with the same `--watches`: stream count,
+flow-control contention, and failure fan-out differ. Record the mode, client
+count, logical watch count, startup threshold, and stale threshold with results;
+use server metrics to observe actual stream counts. These topology flags do not
+configure the separate `slowwatch` mode.
+
 ### PostgreSQL Metrics
 Database health is critical for Dovetail performance.
 

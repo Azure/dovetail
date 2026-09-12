@@ -42,12 +42,15 @@ func NewRunner(clients []*clientv3.Client, watchClients []*clientv3.Client, read
 
 // Run executes the full benchmark.
 func (r *Runner) Run(ctx context.Context) error {
+	if err := validateWatchConfig(r.cfg); err != nil {
+		return err
+	}
 	totalKeys := r.cfg.Namespaces * r.cfg.KeysPerNS
 	fmt.Printf("=== etcdbench: Simulating %d-key workload ===\n", totalKeys)
 	fmt.Printf("  Endpoints:   %v\n", r.cfg.Endpoints)
 	fmt.Printf("  Concurrency: %d goroutines\n", r.cfg.Concurrency)
 	fmt.Printf("  Target QPS:  %d\n", r.cfg.QPS)
-	fmt.Printf("  Watches:     %d streams\n", r.cfg.WatchCount)
+	fmt.Printf("  Watches:     %d logical subscriptions (%s)\n", r.cfg.WatchCount, r.cfg.WatchStreamMode)
 	fmt.Printf("  Leases:      %d (TTL=%ds)\n", r.cfg.LeaseCount, r.cfg.LeaseTTL)
 	fmt.Printf("  Value size:  %d bytes\n", r.cfg.ValueSize)
 	fmt.Println()
@@ -79,15 +82,16 @@ func (r *Runner) Run(ctx context.Context) error {
 	// Phase 2: Start watches after seed data exists
 	fmt.Println("[phase 2] Starting watch streams...")
 	watcher := NewWatcher(r.watchClients, r.cfg, r.reporter)
-	cancelWatches, watchWg := watcher.Start(ctx)
+	cancelWatches, watchWg, err := watcher.Start(ctx)
+	if err != nil {
+		return err
+	}
 	defer func() {
 		cancelWatches()
 		watchWg.Wait()
 	}()
 
-	// Give watches a moment to establish
-	time.Sleep(2 * time.Second)
-	fmt.Printf("[phase 2] %d watches active\n", watcher.Active())
+	fmt.Printf("[phase 2] %d watches established\n", watcher.Stats(time.Now()).Established)
 
 	// Phase 3: Steady state — concurrent updates, reads, and leases
 	fmt.Printf("[phase 3] Steady state (%s): updates + reads + leases\n", r.cfg.SteadyDuration)
@@ -139,6 +143,8 @@ func (r *Runner) Run(ctx context.Context) error {
 	writer.DeleteKeys(ctx, allKeys)
 	fmt.Printf("[phase 4] Deleted %d keys in %s\n", len(allKeys), time.Since(deleteStart).Round(time.Second))
 
+	cancelWatches()
+	watchWg.Wait()
 	elapsed := time.Since(start)
 	fmt.Printf("\n[done] Benchmark completed in %s\n", elapsed.Round(time.Second))
 
