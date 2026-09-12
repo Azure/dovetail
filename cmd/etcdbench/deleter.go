@@ -10,9 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/time/rate"
-
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"golang.org/x/time/rate"
 )
 
 // DeleteBench runs a focused delete benchmark: populate keys, optionally establish
@@ -36,11 +35,14 @@ func NewDeleteBench(clients []*clientv3.Client, watchClients []*clientv3.Client,
 
 // Run executes the delete benchmark.
 func (d *DeleteBench) Run(ctx context.Context) error {
+	if err := validateWatchConfig(d.cfg); err != nil {
+		return err
+	}
 	totalKeys := d.cfg.Namespaces * d.cfg.KeysPerNS
 	fmt.Println("=== etcdbench: Delete Benchmark ===")
 	fmt.Printf("  Endpoints:   %v\n", d.cfg.Endpoints)
 	fmt.Printf("  Keys:        %d\n", totalKeys)
-	fmt.Printf("  Watches:     %d streams\n", d.cfg.WatchCount)
+	fmt.Printf("  Watches:     %d logical subscriptions (%s)\n", d.cfg.WatchCount, d.cfg.WatchStreamMode)
 	fmt.Printf("  Concurrency: %d goroutines\n", d.cfg.Concurrency)
 	fmt.Printf("  Delete QPS:  %d (0 = unlimited)\n", d.cfg.QPS)
 	fmt.Printf("  Value size:  %d bytes\n", d.cfg.ValueSize)
@@ -54,13 +56,16 @@ func (d *DeleteBench) Run(ctx context.Context) error {
 	if d.cfg.WatchCount > 0 {
 		fmt.Printf("[phase 1] Starting %d watch streams...\n", d.cfg.WatchCount)
 		watcher := NewWatcher(d.watchClients, d.cfg, d.reporter)
-		cancelWatches, watchWg = watcher.Start(ctx)
+		var err error
+		cancelWatches, watchWg, err = watcher.Start(ctx)
+		if err != nil {
+			return err
+		}
 		defer func() {
 			cancelWatches()
 			watchWg.Wait()
 		}()
-		time.Sleep(2 * time.Second)
-		fmt.Printf("[phase 1] %d watches active\n", watcher.Active())
+		fmt.Printf("[phase 1] %d watches established\n", watcher.Stats(time.Now()).Established)
 	} else {
 		fmt.Println("[phase 1] Skipping watches (--watches=0)")
 	}
@@ -79,9 +84,6 @@ func (d *DeleteBench) Run(ctx context.Context) error {
 		return ctx.Err()
 	}
 
-	// Brief pause to let watches drain create events.
-	time.Sleep(2 * time.Second)
-
 	// Phase 3: Delete all keys — this is the measured phase.
 	deleteReporter := NewReporter()
 	fmt.Printf("[phase 3] Deleting %d keys...\n", len(allKeys))
@@ -90,10 +92,18 @@ func (d *DeleteBench) Run(ctx context.Context) error {
 	deleteElapsed := time.Since(deleteStart)
 	fmt.Printf("[phase 3] Deleted %d keys in %s\n", len(allKeys), deleteElapsed.Round(time.Millisecond))
 
+	if cancelWatches != nil {
+		cancelWatches()
+		watchWg.Wait()
+	}
 	elapsed := time.Since(start)
 	fmt.Printf("\n[done] Delete benchmark completed in %s\n", elapsed.Round(time.Second))
 
 	deleteReporter.Report(deleteElapsed)
+	if cancelWatches != nil {
+		fmt.Println("Watch observations across setup and delete (not a delivery-completeness check):")
+		d.reporter.Report(elapsed)
+	}
 	return nil
 }
 

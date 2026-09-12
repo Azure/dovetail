@@ -4,6 +4,7 @@
 package main
 
 import (
+	"fmt"
 	"time"
 )
 
@@ -17,11 +18,15 @@ type Config struct {
 	Namespaces  int // Number of namespace prefixes (default 100)
 	KeysPerNS   int // Keys per namespace (default 1500 → 150K total)
 	ValueSize   int // Average value size in bytes (default 2048)
-	WatchCount  int // Number of concurrent watch streams (default 10000)
+	WatchCount  int // Number of logical watch subscriptions (default 10000)
 	Concurrency int // Number of writer goroutines (default 500)
 	QPS         int // Target operations per second (default 5000)
 	LeaseCount  int // Number of leases to maintain (default 5000)
 	LeaseTTL    int // Lease TTL in seconds (default 10)
+
+	WatchStreamMode     string        // multiplexed (one Watcher per client) or physical (one per subscription)
+	WatchStartupTimeout time.Duration // Deadline for all creation acknowledgements, not watch lifetime
+	WatchStaleAfter     time.Duration // Observational response-age threshold; never cancels a watch
 
 	// Lease-update mode (--mode=lease): S5 Scenario E "lease update throughput".
 	// One goroutine per Lease object optimistically renews spec.renewTime on a
@@ -93,6 +98,9 @@ func DefaultConfig() Config {
 		KeysPerNS:               1500,
 		ValueSize:               2048,
 		WatchCount:              10000,
+		WatchStreamMode:         "multiplexed",
+		WatchStartupTimeout:     60 * time.Second,
+		WatchStaleAfter:         30 * time.Second,
 		Concurrency:             500,
 		QPS:                     5000,
 		LeaseCount:              5000,
@@ -132,4 +140,20 @@ func DefaultConfig() Config {
 		CooldownDuration:        2 * time.Minute,
 		ProgressInterval:        10 * time.Second,
 	}
+}
+
+func validateWatchConfig(cfg Config) error {
+	if cfg.WatchCount < 0 {
+		return fmt.Errorf("--watches must be non-negative")
+	}
+	if cfg.WatchStreamMode != "multiplexed" && cfg.WatchStreamMode != "physical" {
+		return fmt.Errorf("--watch-stream-mode must be multiplexed or physical (got %q)", cfg.WatchStreamMode)
+	}
+	if cfg.WatchStartupTimeout <= 0 {
+		return fmt.Errorf("--watch-startup-timeout must be positive")
+	}
+	if cfg.WatchStaleAfter <= 0 {
+		return fmt.Errorf("--watch-stale-after must be positive")
+	}
+	return nil
 }
