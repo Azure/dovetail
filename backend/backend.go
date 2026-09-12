@@ -624,6 +624,22 @@ type Snapshot interface {
 // base Backend interface simple while allowing postgres-specific
 // optimizations when available.
 
+// EventCursorSnapshot is an optional snapshot capability for paginated event replay.
+type EventCursorSnapshot interface {
+	// ForEachEventInRevisionRangeFilteredAfter streams events in ascending
+	// (revision, event_id) order, strictly after (minRevision, afterEventID),
+	// through maxRevision inclusive. Pass afterEventID = 0 to include all events
+	// at minRevision (event IDs are positive).
+	// Key filtering matches Snapshot.ForEachEventInRevisionRangeFiltered:
+	// nil key selects all keys, nil rangeEnd selects an exact key, otherwise
+	// keys are selected in the half-open range [key, rangeEnd).
+	// Both cursor and key predicates apply before the limit. If limit > 0,
+	// at most limit events are returned from storage; pass 0 for unlimited.
+	// Previous event data is included when available. The callback returns false
+	// to stop iteration; event data must be copied if retained after it returns.
+	ForEachEventInRevisionRangeFilteredAfter(ctx context.Context, minRevision, maxRevision, afterEventID int64, limit int, key, rangeEnd []byte, fn func(*Event) bool) error
+}
+
 // PipelinedTxn extends Txn with methods for pipelined transaction execution.
 // Pipelined transactions allow BEGIN/COMMIT to be included in the batch,
 // reducing round-trips from 3 (BEGIN + batch + COMMIT) to 1.

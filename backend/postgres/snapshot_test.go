@@ -5,9 +5,11 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -346,6 +348,216 @@ func TestScanWatchIndexCompoundCursor(t *testing.T) {
 	assert.Equal(t, int64(3), iterator.Entry().Sequence)
 	require.NoError(t, iterator.Next())
 	assert.False(t, iterator.Valid())
+}
+
+type replayCursorTestTx struct {
+	pgx.Tx
+	rows pgx.Rows
+}
+
+func (tx *replayCursorTestTx) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return tx.rows, nil
+}
+
+type replayCursorTestRows struct {
+	pgx.Rows
+	remaining int
+	closed    bool
+	closeErr  error
+}
+
+func (r *replayCursorTestRows) Close() { r.closed = true }
+
+func (r *replayCursorTestRows) Next() bool {
+	if r.closed || r.remaining == 0 {
+		r.Close()
+		return false
+	}
+	r.remaining--
+	return true
+}
+
+func (r *replayCursorTestRows) Scan(...any) error { return nil }
+
+func (r *replayCursorTestRows) Err() error {
+	if r.closed {
+		return r.closeErr
+	}
+	return nil
+}
+
+func TestForEachEventInRevisionRangeFilteredAfterCloseError(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		stopAfter int
+		wantCalls int
+	}{
+		{name: "callback stop", stopAfter: 1, wantCalls: 1},
+		{name: "full page callback stop", stopAfter: 2, wantCalls: 2},
+		{name: "full page exhaustion", wantCalls: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			closeErr := errors.New("terminal error surfaced by Close")
+			rows := &replayCursorTestRows{remaining: 2, closeErr: closeErr}
+			snapshot := &Snapshot{tx: &replayCursorTestTx{rows: rows}}
+			calls := 0
+			err := snapshot.ForEachEventInRevisionRangeFilteredAfter(context.Background(), 10, 11, 103, 2, nil, nil, func(*backend.Event) bool {
+				calls++
+				return calls != tt.stopAfter
+			})
+			require.ErrorIs(t, err, closeErr)
+			assert.Equal(t, tt.wantCalls, calls)
+			assert.True(t, rows.closed)
+		})
+	}
+}
+
+func TestForEachEventInRevisionRangeFilteredAfterClosed(t *testing.T) {
+	t.Parallel()
+
+	snapshot := &Snapshot{closed: true}
+	err := snapshot.ForEachEventInRevisionRangeFilteredAfter(context.Background(), 10, 11, 0, 2, nil, nil, func(*backend.Event) bool {
+		t.Fatal("closed snapshot must not invoke the callback")
+		return true
+	})
+	require.EqualError(t, err, "snapshot is closed")
+}
+
+func TestForEachEventInRevisionRangeFilteredAfter(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("requires PostgreSQL")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://postgres:postgres@localhost:5432/dovetail_test?sslmode=disable"
+	}
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Skipf("failed to configure PostgreSQL pool: %v", err)
+	}
+	defer pool.Close()
+	if err := pool.Ping(ctx); err != nil {
+		t.Skipf("PostgreSQL is unavailable: %v", err)
+	}
+	conn, err := pool.Acquire(ctx)
+	require.NoError(t, err)
+	defer conn.Release()
+
+	_, err = conn.Exec(ctx, `
+		CREATE TEMP TABLE kv_events (
+			event_id BIGINT PRIMARY KEY,
+			revision BIGINT NOT NULL,
+			key BYTEA NOT NULL,
+			value BYTEA,
+			event_type SMALLINT NOT NULL,
+			lease_id BIGINT,
+			create_revision BIGINT NOT NULL,
+			mod_revision BIGINT NOT NULL,
+			version BIGINT NOT NULL,
+			prev_event_id BIGINT
+		);
+		INSERT INTO kv_events VALUES
+			(100, 9, '/watched/a', 'previous', 0, 7, 1, 9, 3, NULL),
+			(10, 10, '/watched/a', 'at cursor', 0, NULL, 1, 10, 4, 100),
+			(11, 10, '/before', 'outside range', 0, NULL, 10, 10, 1, NULL),
+			(12, 10, '/watched/a', 'updated', 0, 8, 1, 10, 4, 100),
+			(13, 10, '/watched0', 'range end', 0, NULL, 10, 10, 1, NULL),
+			(14, 10, '/watched/a', 'missing previous', 0, NULL, 1, 10, 5, 999),
+			(15, 10, '/watched/b', 'in range', 0, NULL, 10, 10, 1, NULL),
+			(16, 10, '/watched/a', 'no previous', 0, NULL, 1, 10, 6, NULL),
+			(17, 10, '/other', 'outside range', 0, NULL, 10, 10, 1, NULL),
+			(18, 10, '/watched/a', 'before delete', 0, 8, 1, 10, 7, 16),
+			(20, 10, '/watched/a', NULL, 1, NULL, 1, 10, 8, 18),
+			(2, 11, '/watched/a', 'upper revision', 0, NULL, 11, 11, 1, NULL),
+			(3, 11, '/watched/b', 'upper revision', 0, NULL, 11, 11, 1, NULL),
+			(1, 12, '/watched/a', 'above bound', 0, NULL, 11, 12, 2, 2)
+	`)
+	require.NoError(t, err)
+
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	snapshot := &Snapshot{tx: tx}
+
+	tests := []struct {
+		name     string
+		key      []byte
+		rangeEnd []byte
+		wantIDs  []int64
+	}{
+		{name: "all", wantIDs: []int64{11, 12, 13, 14, 15, 16, 17, 18, 20, 2, 3}},
+		{name: "nil key ignores range end", rangeEnd: []byte("/before"), wantIDs: []int64{11, 12, 13, 14, 15, 16, 17, 18, 20, 2, 3}},
+		{name: "exact", key: []byte("/watched/a"), wantIDs: []int64{12, 14, 16, 18, 20, 2}},
+		{name: "range", key: []byte("/watched/"), rangeEnd: []byte("/watched0"), wantIDs: []int64{12, 14, 15, 16, 18, 20, 2, 3}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Subtests share a transaction, so queries must run sequentially.
+			minRevision, afterEventID := int64(10), int64(10)
+			const limit = 2
+			for offset := 0; ; offset += limit {
+				var ids []int64
+				err := snapshot.ForEachEventInRevisionRangeFilteredAfter(ctx, minRevision, 11, afterEventID, limit, tc.key, tc.rangeEnd, func(event *backend.Event) bool {
+					assert.True(t, event.Revision > minRevision || (event.Revision == minRevision && event.EventID > afterEventID))
+					assert.LessOrEqual(t, event.Revision, int64(11))
+					ids = append(ids, event.EventID)
+					minRevision, afterEventID = event.Revision, event.EventID
+					switch event.EventID {
+					case 12:
+						assert.Equal(t, []byte("updated"), event.Value)
+						assert.Equal(t, int64(100), event.PrevEventID)
+						assert.Equal(t, []byte("previous"), event.PrevKvValue)
+						assert.Equal(t, int64(1), event.PrevKvCreateRevision)
+						assert.Equal(t, int64(9), event.PrevKvModRevision)
+						assert.Equal(t, int64(3), event.PrevKvVersion)
+						assert.Equal(t, int64(7), event.PrevKvLease)
+					case 14, 16:
+						assert.Nil(t, event.PrevKvValue)
+						assert.Zero(t, event.PrevKvCreateRevision)
+						assert.Zero(t, event.PrevKvModRevision)
+						assert.Zero(t, event.PrevKvVersion)
+						assert.Zero(t, event.PrevKvLease)
+					case 20:
+						assert.Equal(t, backend.EventTypeDelete, event.EventType)
+						assert.Nil(t, event.Value)
+						assert.Equal(t, []byte("before delete"), event.PrevKvValue)
+					}
+					return true
+				})
+				require.NoError(t, err)
+				if offset >= len(tc.wantIDs) {
+					require.Empty(t, ids, "cursor must be exhausted")
+					break
+				}
+				require.Equal(t, tc.wantIDs[offset:min(offset+limit, len(tc.wantIDs))], ids)
+			}
+
+			calls := 0
+			err := snapshot.ForEachEventInRevisionRangeFilteredAfter(ctx, 10, 11, 10, limit, tc.key, tc.rangeEnd, func(event *backend.Event) bool {
+				calls++
+				assert.Equal(t, tc.wantIDs[0], event.EventID)
+				return false
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, calls)
+
+			// A subsequent query also verifies rows were closed on callback exit.
+			var ids []int64
+			err = snapshot.ForEachEventInRevisionRangeFilteredAfter(ctx, 10, 11, 10, 0, tc.key, tc.rangeEnd, func(event *backend.Event) bool {
+				ids = append(ids, event.EventID)
+				return true
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantIDs, ids)
+		})
+	}
 }
 
 func TestHistoricalRevisionFiltersApplyAfterReconstruction(t *testing.T) {
