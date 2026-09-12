@@ -4,12 +4,57 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCollectRevisionStats_EffectiveWatcherCap(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		newAPI  bool
+		bound   int64
+		present bool
+		legacy  int64
+		want    int64
+	}{
+		{name: "new absent ignores legacy", newAPI: true, legacy: 50},
+		{name: "new active zero", newAPI: true, present: true, legacy: 50},
+		{name: "new inclusive bound", newAPI: true, bound: 20, present: true, legacy: 50, want: 20},
+		{name: "legacy effective bound not cursor", legacy: 50, want: 49},
+		{name: "legacy active zero cap", legacy: 1},
+		{name: "no active watchers"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			store := openTestAdminStore(t)
+			s := &Store{}
+			s.SetMinActiveRevisionFn(func() int64 {
+				assert.False(t, tt.newAPI)
+				return tt.legacy
+			})
+			if tt.newAPI {
+				s.SetMinActiveCompactionBoundFn(func() (int64, bool) { return tt.bound, tt.present })
+			}
+			collector := &AdminCollector{store: store, server: &Server{store: s}}
+			collector.collectRevisionStats(context.Background())
+			raw, err := store.ReadLatest(categoryRevision)
+			require.NoError(t, err)
+			var snap RevisionSnapshot
+			require.NoError(t, json.Unmarshal(raw, &snap))
+			assert.Equal(t, tt.want, snap.WatcherCapRevision)
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(raw, &fields))
+			assert.Contains(t, fields, "watcher_cap_revision")
+			assert.NotContains(t, fields, "watcher_cap_present", "preserve the JSON schema")
+		})
+	}
+}
 
 type adminHealthBroadcaster struct {
 	Broadcaster

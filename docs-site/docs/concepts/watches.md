@@ -37,7 +37,7 @@ Every watch event is one of two types:
 
 ## Resuming Watches
 
-Because Dovetail tracks [revisions](/concepts/revisions), a client can resume a watch from the last revision it processed. This makes watches resilient to network interruptions — no events are lost as long as the start revision has not been [compacted](/concepts/compaction).
+Because Dovetail tracks [revisions](/concepts/revisions), a client can resume a watch from the appropriate revision after its last fully processed revision. Recovery requires the needed history to remain available and assumes a complete, correctly selected event source; an uncompacted start revision alone does not establish source or index coverage.
 
 ```bash
 # Watch all changes to /foo from revision 100 onward
@@ -68,6 +68,21 @@ is not an exact five-second wall-clock cutoff. This send deadline is distinct
 from the live delivery stall detector and from a benchmark's watch startup
 timeout. Successful server send completion is not an acknowledgement of client
 application receipt or processing.
+
+While a watch remains registered, its inclusive local delivery certificate `S`
+caps [automatic compaction](/concepts/compaction#automatic-compaction). The
+certificate accounts for producer completion and queued/in-flight obligations,
+and is limited by the store's safe revision. An enqueue cursor or an empty queue
+alone is not delivery completion. Active zero is a real cap, distinct from no
+registered watches.
+
+This mechanism assumes a complete and correctly selected event source; it does
+not fix registration or index-coverage defects. It is not a client ACK, a global
+multi-instance guarantee, or a guarantee of retention after unregister, including
+the retry window before a watch reconnects. It cannot undo already persisted
+compaction, constrain explicit `Compact` requests, or certify `PrevKV` content.
+Successful recovery with compaction artificially held fixed during retry does
+not demonstrate reconnect retention.
 
 See [watch metrics and benchmark options](/admin-guide/monitoring#watch-metrics)
 for the distinction between active subscriptions, open streams, and stale client

@@ -612,7 +612,9 @@ type RevisionSnapshot struct {
 	TotalRevisionsAvailable bool  `json:"total_revisions_available"`
 	TotalRevisionsEstimated bool  `json:"total_revisions_estimated"`
 	// Compaction fields
-	LastCleanedRevision            int64 `json:"last_cleaned_revision"`
+	LastCleanedRevision int64 `json:"last_cleaned_revision"`
+	// WatcherCapRevision is the effective inclusive local automatic cap, not an
+	// enqueue cursor. Zero means either an active zero bound or no known cap.
 	WatcherCapRevision             int64 `json:"watcher_cap_revision"`
 	CompactionPending              int64 `json:"compaction_pending"`
 	CompactionPendingRows          int64 `json:"compaction_pending_rows"`
@@ -664,10 +666,8 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 		snap.CompactionPhase = atomic.LoadInt64(&concreteStore.compactionPhase)
 		snap.CompactionDeleted = atomic.LoadInt64(&concreteStore.compactionDeletedTotal)
 		snap.CompactionLastBatchMs = atomic.LoadInt64(&concreteStore.compactionLastBatchMs)
-		if concreteStore.minActiveRevisionFn != nil {
-			if minRev := concreteStore.minActiveRevisionFn(); minRev > 0 {
-				snap.WatcherCapRevision = minRev
-			}
+		if bound, present := concreteStore.activeCompactionBound(); present {
+			snap.WatcherCapRevision = bound
 		}
 	}
 

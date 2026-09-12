@@ -6,6 +6,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
+	"math"
 
 	"github.com/Azure/dovetail/backend"
 
@@ -299,4 +301,57 @@ func (s *Snapshot) RevisionsFiltered(ctx context.Context, minRevision, maxRevisi
 		return err
 	}
 	return iterErr
+}
+
+var errEventCursorUnsupported = errors.New("event cursor replay unsupported: ambiguous exhaustion of bounded legacy scan")
+
+// RevisionsFilteredAfter is like RevisionsFiltered but scans strictly after the
+// storage cursor (minRevision, afterEventID). Entries are callback-scoped.
+// Without cursor support, a bounded legacy scan must not certify exhaustion
+// when its raw limit could hide more eligible events.
+func (s *Snapshot) RevisionsFilteredAfter(ctx context.Context, minRevision, maxRevision, afterEventID int64, limit int, key, rangeEnd []byte, fn func(k []byte, entry PackedRevisionEntry) (bool, error)) error {
+	var iterErr error
+	var callbackStopped bool
+	emit := func(event *backend.Event) bool {
+		packed, releasePacked := snapshotEventToPackedEntryPooled(event)
+		cont, err := fn(event.Key, packed)
+		releasePacked()
+		if err != nil {
+			iterErr = err
+			return false
+		}
+		callbackStopped = !cont
+		return cont
+	}
+
+	var err error
+	var ambiguous bool
+	if cursorSnapshot, ok := s.snapshot.(backend.EventCursorSnapshot); ok {
+		err = cursorSnapshot.ForEachEventInRevisionRangeFilteredAfter(ctx, minRevision, maxRevision, afterEventID, limit, key, rangeEnd, emit)
+	} else {
+		if limit <= 0 || limit > math.MaxInt/2 {
+			return errEventCursorUnsupported
+		}
+		var rawCount, eligibleCount int
+		err = s.snapshot.ForEachEventInRevisionRangeFiltered(ctx, minRevision, maxRevision, 2*limit, key, rangeEnd, func(event *backend.Event) bool {
+			rawCount++
+			if event.Revision < minRevision || (event.Revision == minRevision && event.EventID <= afterEventID) {
+				return true
+			}
+			eligibleCount++
+			cont := emit(event)
+			return cont && eligibleCount < limit
+		})
+		ambiguous = !callbackStopped && eligibleCount < limit && rawCount >= 2*limit
+	}
+	if err != nil {
+		return err
+	}
+	if iterErr != nil {
+		return iterErr
+	}
+	if ambiguous {
+		return errEventCursorUnsupported
+	}
+	return nil
 }

@@ -1580,6 +1580,7 @@ func TestSendHistoricalEvents_ChannelFull(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for range watcher.EventCh() {
+			watcher.RecordDrain()
 			atomic.AddInt64(&received, 1)
 		}
 	}()
@@ -1720,8 +1721,8 @@ func TestPollEvents_SnapshotError(t *testing.T) {
 	defer b.Close()
 
 	// Register watcher with lastDelivered < safeRev so pollEventsForPattern attempts a snapshot
-	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
-	w := b.Get(watchID)
+	w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+	defer w.Cancel()
 	w.SetLastDeliveredRevision(50)
 
 	_, err = b.pollEventsForWatcher(ctx, w)
@@ -1762,8 +1763,8 @@ func TestPollEvents_IteratorError(t *testing.T) {
 	defer b.Close()
 
 	// Register watcher with lastDelivered < safeRev
-	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
-	w := b.Get(watchID)
+	w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+	defer w.Cancel()
 	w.SetLastDeliveredRevision(50)
 
 	_, err = b.pollEventsForWatcher(ctx, w)
@@ -1816,8 +1817,8 @@ func TestPollEvents(t *testing.T) {
 	defer b.Close()
 
 	// Register watcher for exact key "key" with lastDelivered < event revision
-	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
-	w := b.Get(watchID)
+	w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+	defer w.Cancel()
 	w.SetLastDeliveredRevision(50)
 
 	_, err = b.pollEventsForWatcher(ctx, w)
@@ -2676,8 +2677,8 @@ func TestPollEvents_WithPrevKv(t *testing.T) {
 	defer b.Close()
 
 	// Watcher with prevKv enabled
-	watchID := b.RegisterWithFilter(0, []byte("key"), nil, true, false, nil)
-	w := b.Get(watchID)
+	w := NewWatcherInfo(1, 1, []byte("key"), nil, true, false, nil)
+	defer w.Cancel()
 	w.SetLastDeliveredRevision(50)
 
 	_, err = b.pollEventsForWatcher(ctx, w)
@@ -2746,8 +2747,9 @@ func TestPollEvents_NonBlockingDelivery(t *testing.T) {
 	}
 	defer b.Close()
 
-	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
-	w := b.Get(watchID)
+	w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+	w.ch = make(chan watchEvent, 1)
+	defer w.Cancel()
 	w.SetLastDeliveredRevision(50)
 
 	// Pre-fill the channel so it's full — pollEventsForPattern should skip
@@ -3466,11 +3468,11 @@ func TestWatcherLoop_TickerFallback(t *testing.T) {
 	}
 	defer b.Close()
 
-	// Register watcher and set lastDeliveredRevision so pollEvents
-	// actually calls ScanWatchIndex (minRev > 0 avoids early return)
-	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
-	w := b.Get(watchID)
+	// Install a live watcher behind safe so the ticker must scan.
+	w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+	defer w.Cancel()
 	w.SetLastDeliveredRevision(50)
+	b.addToPatternPoller(w)
 
 	// Wait for ticker to fire at least once (per-watcher loop uses 100ms ticker).
 	// Use a polling loop with generous deadline to avoid flakiness under race detector.
@@ -3630,8 +3632,8 @@ func TestPollEvents_NoPrevKvStrip(t *testing.T) {
 	defer b.Close()
 
 	// Watcher with prevKv DISABLED - should strip PrevKv from event
-	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
-	w := b.Get(watchID)
+	w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+	defer w.Cancel()
 	w.SetLastDeliveredRevision(50)
 
 	_, err = b.pollEventsForWatcher(ctx, w)
@@ -3753,8 +3755,8 @@ func TestPollEvents_ScanWatchIndexError(t *testing.T) {
 	}
 	defer b.Close()
 
-	watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
-	w := b.Get(watchID)
+	w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+	defer w.Cancel()
 	w.SetLastDeliveredRevision(50)
 
 	_, err = b.pollEventsForWatcher(ctx, w)
@@ -4091,6 +4093,7 @@ func TestSendHistoricalEvents_BlockingDeliverySucceeds(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for range watcher.EventCh() {
+			watcher.RecordDrain()
 			atomic.AddInt64(&received, 1)
 			time.Sleep(time.Millisecond)
 		}
@@ -5391,8 +5394,8 @@ func TestPollEvents_HitLimit_AdvancesCursorToScanFrontier(t *testing.T) {
 			require.NoError(t, err)
 			defer b.Close()
 
-			watchID := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
-			w := b.Get(watchID)
+			w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
+			defer w.Cancel()
 			w.SetLastDeliveredRevision(50)
 
 			hitLimit, err := b.pollEventsForWatcher(ctx, w)
@@ -5454,7 +5457,7 @@ func TestPatternPoller_BlockedMinimumSuppressesRepeatScans(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	assert.Equal(t, int64(1), scans.Load())
-	assert.Equal(t, int64(-1), w.LastDeliveredRevision())
+	assert.Equal(t, int64(0), w.LastDeliveredRevision())
 }
 
 func TestPatternPoller_DrainResumesBlockedScan(t *testing.T) {

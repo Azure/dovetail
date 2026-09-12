@@ -37,6 +37,28 @@ dovetail-ctl --postgres-dsn="..." compact --revision=1000
 
 Dovetail supports automatic periodic compaction. When enabled, it compacts the store at regular intervals, retaining a configurable window of revision history. See the [Configuration](/admin-guide/configuration) guide for details.
 
+Automatic advancement also samples a **local active-watch delivery bound**. Each
+registered watch has an inclusive certificate `S`, limited by the store's safe
+revision, completed producer scanning, and outstanding queued or in-flight
+deliveries. Dequeue alone does not complete a delivery. The automatic candidate
+is capped at the minimum `S` across registered watches, without subtracting one.
+An active bound of zero prevents advancement; no registered watches impose no
+watcher cap. An already persisted compaction revision is never moved backward.
+
+This accounting assumes a **complete and correctly selected event source**. It
+does not fix watch registration races or index-coverage/selection defects. The
+bound is local to this instance's active registrations, not a global
+multi-instance retention guarantee, a client ACK, or proof of client processing.
+It provides no guarantee after unregister (including a reconnect/retry window),
+cannot restore already compacted history, does not constrain explicit `Compact`
+requests, and does not certify `PrevKV` content correctness.
+
+The admin `watcher_cap_revision` field reports the effective inclusive local cap,
+not an enqueue cursor. Its existing numeric schema cannot distinguish an active
+zero bound from no known cap; the dashboard labels zero accordingly. Custom
+integrations without the optional delivery-bound callback retain the legacy
+positive enqueue-cursor-minus-one fallback, not the delivery-certificate semantics.
+
 ## Best Practices
 
 - **Compact regularly** to prevent unbounded revision history growth.

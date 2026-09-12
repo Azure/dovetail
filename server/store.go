@@ -224,10 +224,12 @@ type Store struct {
 	// is set).
 	compactionLockTimeout time.Duration
 
-	// minActiveRevisionFn returns the minimum LastDeliveredRevision across all
-	// active watchers. Used by background compaction to avoid advancing past
-	// watcher cursors. Nil means no constraint (compaction proceeds as today).
-	// Set via SetMinActiveRevisionFn after broadcaster is created.
+	// Callbacks are wired after Open; synchronize with compaction and admin reads.
+	compactionGuardMu sync.RWMutex
+	// minActiveCompactionBoundFn returns an inclusive local delivery bound and
+	// presence. When installed, it takes precedence even with no active watches.
+	minActiveCompactionBoundFn func() (int64, bool)
+	// minActiveRevisionFn retains the legacy enqueue-cursor fallback.
 	minActiveRevisionFn func() int64
 
 	// lastCleanedRevision tracks the highest compacted revision that has been
@@ -749,10 +751,19 @@ func (s *Store) CompactedRevision() int64 {
 	return atomic.LoadInt64(&s.compactedRevision)
 }
 
-// SetMinActiveRevisionFn sets a callback that returns the minimum
-// LastDeliveredRevision across all active watchers. The compaction worker
-// uses this to avoid advancing the compacted revision past watcher cursors.
+// SetMinActiveCompactionBoundFn installs the optional local automatic-compaction
+// guard. A present zero bound blocks advancement; absence imposes no constraint.
+func (s *Store) SetMinActiveCompactionBoundFn(fn func() (int64, bool)) {
+	s.compactionGuardMu.Lock()
+	defer s.compactionGuardMu.Unlock()
+	s.minActiveCompactionBoundFn = fn
+}
+
+// SetMinActiveRevisionFn installs the legacy enqueue-cursor guard, used only
+// without a delivery-bound callback. Positive cursors cap at revision minus one.
 func (s *Store) SetMinActiveRevisionFn(fn func() int64) {
+	s.compactionGuardMu.Lock()
+	defer s.compactionGuardMu.Unlock()
 	s.minActiveRevisionFn = fn
 }
 
