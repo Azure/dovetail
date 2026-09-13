@@ -1409,6 +1409,116 @@ func (m *gatedWatchStream) SendMsg(msg any) error {
 	return m.mockWatchStream.SendMsg(msg)
 }
 
+func TestWatchCharacterizationFirstBlockedSendPinsShard(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	srv := &Server{
+		store: &mockSafeRevStorer{safeRev: 1000}, opts: &Options{MaxWatchBatchSize: 1},
+		watchSendShards: []*watchSendShard{
+			{wake: make(chan struct{}, 1)},
+			{wake: make(chan struct{}, 1)},
+		},
+	}
+	blocked := &gatedWatchStream{
+		mockWatchStream: &mockWatchStream{ctx: ctx},
+		gates:           [2]chan struct{}{make(chan struct{}), make(chan struct{})},
+		entered:         make(chan int, 2),
+	}
+	var pumps sync.WaitGroup
+	var watchers []*WatcherInfo
+	var senders []*streamSender
+	t.Cleanup(func() {
+		// Cancel the transport gate and all owners before joining, including on Fatal.
+		cancel()
+		for _, w := range watchers {
+			w.Cancel()
+		}
+		srv.wg.Wait()
+		pumps.Wait()
+	})
+	for i, stream := range []etcdserverpb.Watch_WatchServer{
+		blocked, &mockWatchStream{ctx: ctx}, &mockWatchStream{ctx: ctx},
+	} {
+		// IDs 2 and 4 explicitly share shard 0; ID 3 owns shard 1.
+		w := NewWatcherInfo([]int64{2, 4, 3}[i], 1, []byte("key"), nil, false, false, nil)
+		snd := &streamSender{
+			w: stream, ctx: ctx, cancel: cancel,
+			requests: make(chan watchSendRequest), fatal: make(chan error, 1), done: make(chan struct{}),
+		}
+		testActiveWatch(snd, w.watchID, w)
+		w.snd.Store(snd)
+		watchers = append(watchers, w)
+		senders = append(senders, snd)
+		pumps.Add(1)
+		go func() {
+			defer pumps.Done()
+			snd.run() // Cleanup cancels both the pump and the mock transport gate.
+		}()
+	}
+	a, b, c := watchers[0], watchers[1], watchers[2]
+	require.NotSame(t, a.snd.Load(), b.snd.Load(), "shard coupling must cross RPCs")
+	for _, q := range srv.watchSendShards {
+		srv.wg.Add(1)
+		go srv.runWatchSendShard(ctx, q) // First line defers Done; cleanup cancels and joins.
+	}
+	enqueue := func(w *WatcherInfo) {
+		w.ch <- watchEvent{event: &mvccpb.Event{Kv: &mvccpb.KeyValue{Key: []byte("key"), ModRevision: 1}}}
+		srv.enqueueWatchSend(w)
+	}
+	enqueue(a)
+	select {
+	case call := <-blocked.entered:
+		require.Zero(t, call, "A must enter its first event SendMsg before B is queued")
+	case <-ctx.Done():
+		t.Fatal("A did not enter SendMsg")
+	}
+	enqueue(b)
+	enqueue(c)
+	require.Eventually(t, func() bool { return atomic.LoadInt64(&c.batchesSent) == 1 },
+		3*time.Second, time.Millisecond, "C must successfully complete on the other shard")
+
+	q := srv.watchSendShards[0]
+	q.mu.Lock()
+	pending := append([]*WatcherInfo(nil), q.queue[q.head:]...)
+	q.mu.Unlock()
+	require.Len(t, pending, 1, "inspect the synchronized FIFO, not just absence of B's send")
+	require.Same(t, b, pending[0])
+	require.True(t, b.sendQueued.Load())
+	require.Equal(t, uint64(1), a.drainGeneration.Load())
+	require.Zero(t, b.drainGeneration.Load(), "B's event is still waiting for its shard worker")
+	require.Zero(t, atomic.LoadInt64(&a.batchesSent))
+	require.False(t, a.spilled.Load())
+	require.NotZero(t, senders[0].deadline.Load(), "A's sender pump is inside SendMsg")
+	require.NoError(t, ctx.Err())
+	select {
+	case <-blocked.gates[0]:
+		t.Fatal("A's gate opened before the queue inspection")
+	default:
+	}
+	// No watchdog is registered. With the context live and SendMsg gated,
+	// sendRequest cannot receive req.done or cancellation. deliverWatchBatch
+	// checks elapsed time only AFTER that wait, and poolPumpWatch spills only
+	// after deliverWatchBatch returns. Crossing 50ms cannot free this worker;
+	// this characterization does not need to wait for that threshold.
+	close(blocked.gates[0])
+	require.Eventually(t, func() bool {
+		return atomic.LoadInt64(&a.batchesSent) == 1 && atomic.LoadInt64(&b.batchesSent) == 1
+	}, 3*time.Second, time.Millisecond, "releasing A must allow B to complete")
+	for i, snd := range senders {
+		stream := snd.w
+		if i == 0 {
+			stream = blocked.mockWatchStream
+		}
+		mock := stream.(*mockWatchStream)
+		mock.mu.Lock()
+		responses := append([]*etcdserverpb.WatchResponse(nil), mock.responses...)
+		mock.mu.Unlock()
+		require.Len(t, responses, 1)
+		require.Equal(t, watchers[i].watchID, responses[0].WatchId)
+		require.Len(t, responses[0].Events, 1)
+	}
+}
+
 func TestWatchSendPoolSpillPendingHandback(t *testing.T) {
 	t.Parallel()
 	srv, w, peerStream := testBoundedWatchDelivery(t, 3)

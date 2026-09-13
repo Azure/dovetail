@@ -255,7 +255,10 @@ func TestFrontierCompactionPresenceAndInitialization(t *testing.T) {
 			var safe atomic.Int64
 			safe.Store(20)
 			b := NewBroadcaster(&mockBroadcasterStorer{safeRevisionFn: safe.Load}).(*DefaultBroadcaster)
-			b.replaySem = make(chan struct{}) // Hold historical watches in registration/replay wait.
+			b.replayAdmission = newReplayAdmission(1)
+			lease, err := b.replayAdmission.acquire(t.Context(), t.Context())
+			require.NoError(t, err)
+			defer lease.release() // Hold historical watches in registration/replay wait.
 			require.NoError(t, b.Open(t.Context()))
 			defer b.Close()
 			_, present := b.MinActiveCompactionBound()
@@ -535,12 +538,13 @@ func TestFrontierReplayPageProofAndEndMarker(t *testing.T) {
 	storage := &replayCursorSnapshot{&replayLegacySnapshot{events: replayCursorEvents(5)}}
 	store := &mockBroadcasterStorer{safeRevisionFn: func() int64 { return 20 }, snapshotFn: func(context.Context) (*Snapshot, error) { return NewSnapshot(storage), nil }}
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
-	b.watchIndexScanLimit = 2
+	b.watchIndexScanLimit = 5000
 	b.watcherPollDuration = time.Hour
 	require.NoError(t, b.Open(t.Context()))
 	defer b.Close()
 	w := NewWatcherInfo(1, 5, nil, nil, false, true, nil)
 	defer w.Cancel()
+	w.ch = make(chan watchEvent, 2) // Page proof uses admitted capacity, not configuration.
 	w.setReplaying(true)
 	w.advanceProducerComplete(4)
 	var published int
@@ -563,6 +567,9 @@ func TestFrontierReplayPageProofAndEndMarker(t *testing.T) {
 	}
 	b.wg.Add(1)
 	b.replayHistoricalEvents(t.Context(), w)
+	for _, call := range storage.calls {
+		assert.Equal(t, 2, call.limit)
+	}
 	require.NotNil(t, marker)
 	assert.Equal(t, int64(20), marker.progressComplete)
 	assert.False(t, w.isReplaying())
