@@ -110,6 +110,38 @@ func (w *WatcherInfo) completeDelivery(revisions []int64) {
 	}
 }
 
+// waitReplayCapacity runs before admission, subscription and snapshot acquisition.
+// Even an empty exhaustion probe needs capacity: a full final page can therefore
+// time out here without certifying exhaustion if the consumer never drains.
+func (b *DefaultBroadcaster) waitReplayCapacity(ctx context.Context, w *WatcherInfo) error {
+	if err := replayContextError(ctx, w.ctx); err != nil {
+		return err
+	}
+	if len(w.ch) < cap(w.ch) {
+		return nil
+	}
+	deadline := time.Now().Add(b.replayDeliveryTimeoutDuration)
+	timer := time.NewTimer(b.replayDeliveryTimeoutDuration)
+	defer timer.Stop()
+	for {
+		if err := replayContextError(ctx, w.ctx); err != nil {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return errReplayDeliveryTimeout
+		}
+		if len(w.ch) < cap(w.ch) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+		case <-w.ctx.Done():
+		case <-timer.C:
+		case <-w.capacityReadyCh:
+		}
+	}
+}
+
 func (b *DefaultBroadcaster) publishReplay(ctx context.Context, w *WatcherInfo, msg watchEvent) error {
 	timer := time.NewTimer(b.replayDeliveryTimeoutDuration)
 	defer timer.Stop()

@@ -59,17 +59,15 @@ const (
 	// watermark never advances (e.g., leader failure).
 	historicalEventsWatermarkTimeout = 30 * time.Second
 
-	// replayDeliveryTimeout is the maximum time to wait for a single event
-	// to be delivered to a watcher's channel during historical replay.
+	// replayDeliveryTimeout bounds a channel-capacity wait before replay page
+	// admission or publication of the final progress marker.
 	// If the consumer (gRPC stream) cannot drain the channel within this
 	// duration, the watcher is unregistered as a safety measure.
-	// During replay the replay goroutine is the sole producer, so blocking
-	// is safe and preferred over the non-blocking send used by the live
-	// broadcaster loop.
+	// These waits hold no page admission lease or selected event page.
 	replayDeliveryTimeout = 30 * time.Second
 
-	// defaultMaxReplayConcurrency limits how many replay goroutines may
-	// concurrently hold a read-pool connection for historical event scanning.
+	// defaultMaxReplayConcurrency limits admitted historical replay pages,
+	// including snapshot close and publication of the page's selected events.
 	// During a reconnection storm, hundreds of watchers may request replay
 	// simultaneously; without a bound they saturate the read pool (default 50
 	// connections) and starve the live broadcaster loop and API reads.
@@ -1095,16 +1093,14 @@ type DefaultBroadcaster struct {
 	// Defaults to historicalEventsTimeout (5s).
 	historicalEventsTimeoutDuration time.Duration
 
-	// replayDeliveryTimeoutDuration is the maximum time to wait for a single event
-	// to be accepted by a watcher's channel during historical replay.
+	// replayDeliveryTimeoutDuration bounds replay capacity and final marker waits.
 	// Defaults to replayDeliveryTimeout (30s).
 	replayDeliveryTimeoutDuration time.Duration
 
-	// replaySem limits the number of concurrent replay goroutines that may
-	// hold a read-pool connection for historical event scanning. This prevents
-	// reconnection storms from saturating the read pool.
-	// Capacity defaults to defaultMaxReplayConcurrency (10).
-	replaySem chan struct{}
+	// replayAdmission fairly bounds concurrent replay pages, including their
+	// retained events during publication. Defaults to 4; settle, finalization,
+	// and channel-capacity waits hold no slot.
+	replayAdmission *replayAdmission
 
 	// pollSem limits the number of concurrent pollEvents goroutines that may
 	// acquire a live-poll connection. This is a belt-and-suspenders measure:
@@ -1173,7 +1169,7 @@ func NewBroadcaster(store Storer) Broadcaster {
 		watcherPollDuration:             watcherPollInterval,
 		historicalEventsTimeoutDuration: historicalEventsTimeout,
 		replayDeliveryTimeoutDuration:   replayDeliveryTimeout,
-		replaySem:                       make(chan struct{}, defaultMaxReplayConcurrency),
+		replayAdmission:                 newReplayAdmission(defaultMaxReplayConcurrency),
 		pollSem:                         make(chan struct{}, defaultMaxPollConcurrency),
 		watchIndexScanLimit:             backend.DefaultWatchIndexScanLimit,
 		blockedPollRecoveryDuration:     5 * time.Second,
@@ -1982,8 +1978,8 @@ func (b *DefaultBroadcaster) waitForSafeRevision(ctx context.Context, targetRev 
 // The watcher is marked as replaying and excluded from the live poll loop until done.
 //
 // On follower instances, SafeRevision (the watermark) is updated asynchronously via pg_notify
-// and may lag behind the actual committed revisions. This method waits for the watermark to
-// reach startRev before scanning, so that the full historical range is available.
+// and may lag behind the actual committed revisions. Replay scans fixed-watermark
+// passes and briefly settles between passes; future-only watches go live directly.
 func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *WatcherInfo) {
 	defer b.wg.Done()
 	replaySucceeded := false
@@ -2014,19 +2010,6 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 		}
 	}()
 
-	// Acquire replay semaphore to limit concurrent read-pool usage.
-	// During a reconnection storm, hundreds of watchers may request replay
-	// simultaneously; without a bound they saturate the read pool and starve
-	// the live broadcaster loop and API reads.
-	select {
-	case b.replaySem <- struct{}{}:
-		defer func() { <-b.replaySem }()
-	case <-ctx.Done():
-		return
-	case <-w.ctx.Done():
-		return
-	}
-
 	if err := b.sendHistoricalEvents(ctx, w); err != nil {
 		// Only suppress shutdown caused by an owning context. Snapshot/page/scan
 		// APIs may return standalone context errors while both contexts are live;
@@ -2053,248 +2036,280 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 // Events are scanned from startRev to SafeRevision() and delivered to the watcher.
 //
 // On follower instances, SafeRevision (the watermark) is updated asynchronously via pg_notify
-// and may lag behind the actual committed revisions. This method waits for the watermark to
-// reach startRev before scanning, so that the full historical range is available.
+// and may lag behind the actual committed revisions. Each pass retains its captured
+// upper bound; admission of every page samples the watermark after subscribing.
 func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *WatcherInfo) error {
-
-	// Resolve the excluded future prefix against one captured safe revision.
-	// A newer safe revision must be scanned, never treated as fast-path proof.
-	safeRev := b.store.SafeRevision()
-	w.advanceProducerComplete(min(safeRev, w.startRev-1))
-	if safeRev < w.startRev {
-		return nil
-	}
-
-	// Subscribe to watermark updates so we can wait efficiently for advances.
-	var subCh chan int64
-	if ws, ok := b.store.(WatermarkSubscriber); ok {
-		subCh = ws.SubscribeWatermark()
-		if subCh != nil {
-			defer ws.UnsubscribeWatermark(subCh)
-		}
-	}
-
-	// Scan kv_events iteratively until SafeRevision stabilises.
-	//
-	// On follower instances, the watermark (SafeRevision) advances asynchronously
-	// via pg_notify. A single scan from [startRev, safeRev] may not cover all
-	// pre-existing events because the watermark may still be catching up. Events
-	// in the gap between the end of the historical scan and the actual latest
-	// committed revision exist in kv_events but NOT in kv_watch_index (the watch
-	// pattern was registered after those events were committed), so pollEvents
-	// cannot pick them up.
-	//
-	// To bridge this gap we re-read SafeRevision after each scan pass. If it has
-	// advanced we take a new snapshot and scan the newly visible range. After each
-	// pass, we briefly wait for the next watermark notification (or a short timeout)
-	// before deciding whether to stop. This converges quickly: on the leader it is
-	// a single pass; on followers it typically takes 1-3 passes as pg_notify
-	// updates arrive.
-	scanFrom := w.startRev
+	pageFrom := w.startRev
+	var safeRev, cursorEventID int64
+	newPass, newerObserved := true, false
 	const settleWait = 200 * time.Millisecond
-
 	for {
-		// Re-read SafeRevision to pick up any advances since the last check.
-		if latest := b.store.SafeRevision(); latest > safeRev {
-			safeRev = latest
+		page, subCh, err := b.admitReplayPage(ctx, w, pageFrom, safeRev, cursorEventID, newPass)
+		if err != nil {
+			return err
+		}
+		safeRev = page.high
+		if page.future {
+			return nil
+		}
+		// An advance while queued has no notification on the next subscription.
+		// Remember it through the fixed-H pass: pre-registration events in that
+		// gap may exist only in kv_events, not in the live watch index.
+		newerObserved = newerObserved || page.newer
+		if page.full {
+			pageFrom, cursorEventID = page.lastRevision, page.lastEventID
+			newPass = false
+			continue
 		}
 
-		if scanFrom > safeRev {
-			break // nothing new to scan
-		}
-
-		// Paginated scan: fetch up to historicalEventsScanLimit events per page,
-		// closing the snapshot (and releasing the read-pool connection) between
-		// pages. This bounds per-connection hold time and peak memory, and lets
-		// other read-pool consumers (range queries, live polls) interleave.
-		//
-		// cursorEventID tracks the last event_id we scanned within a revision
-		// so we can resume mid-revision without duplicating events.
-		pageFrom := scanFrom
-		var cursorEventID int64
-
-		for {
-			// Check contexts before each page.
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if w.ctx.Err() != nil {
-				return w.ctx.Err()
-			}
-
-			// Acquire snapshot for this page.
-			snapCtx, cancel := context.WithTimeout(ctx, b.historicalEventsTimeoutDuration)
-			snap, err := b.store.Snapshot(snapCtx)
-			cancel()
-			if err != nil {
-				return err
-			}
-
-			// Scan one page of events.
-			// Arena pools byte copies for this page, reducing per-event heap
-			// allocations to a handful of 64 KiB blocks. The arena becomes
-			// unreachable (and GC-eligible) when pageEvents is delivered.
-			arena := newByteArena(65536) // 64 KiB
-			type eventInfo struct {
-				revision int64
-				eventID  int64
-				event    *mvccpb.Event
-			}
-			var pageEvents []eventInfo
-			var scannedCount int
-			var lastScannedRev, lastScannedEID int64
-
-			// Per-page context timeout as defense-in-depth: ensures the goroutine
-			// unblocks even under pathological database conditions (lock contention,
-			// network partition). If triggered, pgx will destroy the connection
-			// (acceptable — this is an exceptional path).
-			pageCtx, pageCancel := context.WithTimeout(ctx, historicalEventsPageTimeout)
-			scanErr := snap.RevisionsFilteredAfter(pageCtx, pageFrom, safeRev, cursorEventID, b.watchIndexScanLimit, w.Key(), w.RangeEnd(), func(key []byte, entry PackedRevisionEntry) (bool, error) {
-				scannedCount++
-				lastScannedRev = entry.Revision()
-				lastScannedEID = entry.EventID()
-
-				var currentValue []byte
-				if entry.EventType() == mvccpb.DELETE {
-					currentValue = nil
-				} else {
-					currentValue = entry.Value()
-				}
-
-				event := &mvccpb.Event{
-					Type: entry.EventType(),
-					Kv: &mvccpb.KeyValue{
-						Key:            arena.Copy(entry.Key()),
-						Value:          arena.Copy(currentValue),
-						CreateRevision: entry.CreateRevision(),
-						ModRevision:    entry.ModRevision(),
-						Version:        entry.Version(),
-						Lease:          entry.Lease(),
-					},
-				}
-
-				if w.PrevKv() {
-					if entry.HasPrevKv() {
-						event.PrevKv = &mvccpb.KeyValue{
-							Key:            arena.Copy(entry.Key()),
-							Value:          arena.Copy(entry.PrevKvValue()),
-							CreateRevision: entry.PrevKvCreateRevision(),
-							ModRevision:    entry.PrevKvModRevision(),
-							Version:        entry.PrevKvVersion(),
-							Lease:          entry.PrevKvLease(),
-						}
-					}
-
-					if entry.EventType() == mvccpb.DELETE && event.PrevKv == nil && len(entry.Value()) > 0 {
-						event.PrevKv = &mvccpb.KeyValue{
-							Key:            arena.Copy(entry.Key()),
-							Value:          arena.Copy(entry.Value()),
-							CreateRevision: entry.CreateRevision(),
-							ModRevision:    entry.CreateRevision(),
-							Version:        entry.Version(),
-							Lease:          entry.Lease(),
-						}
-					}
-				}
-
-				if event.Kv == nil {
-					return true, nil
-				}
-
-				if b.eventMatchesWatcher(event, w) {
-					if !w.PrevKv() {
-						event.PrevKv = nil
-					}
-					pageEvents = append(pageEvents, eventInfo{
-						revision: entry.Revision(),
-						eventID:  entry.EventID(),
-						event:    event,
-					})
-				}
-
-				// Stop after scanning the page limit.
-				if scannedCount >= b.watchIndexScanLimit {
-					return false, nil
-				}
-				return true, nil
-			})
-			pageCancel()
-			snap.Close()
-			if scanErr != nil {
-				return fmt.Errorf("failed to scan historical events from revision %d through %d: %w", pageFrom, safeRev, scanErr)
-			}
-
-			// Sort page events by revision, then by eventID for deterministic ordering.
-			sort.Slice(pageEvents, func(i, j int) bool {
-				if pageEvents[i].revision != pageEvents[j].revision {
-					return pageEvents[i].revision < pageEvents[j].revision
-				}
-				return pageEvents[i].eventID < pageEvents[j].eventID
-			})
-
-			// Deliver page events to the watcher.
-			// Use a blocking send with a per-event delivery timeout. During replay
-			// the replay goroutine is the sole producer writing to w.ch, so blocking
-			// is safe and avoids killing watchers whose gRPC streams are temporarily
-			// slow (e.g., HTTP/2 flow control backpressure at scale).
-			for _, info := range pageEvents {
-				if err := b.publishReplay(ctx, w, watchEvent{event: info.event, storageRevision: info.revision}); err != nil {
-					return fmt.Errorf("failed to deliver historical event at revision %d within %s: %w",
-						info.revision, b.replayDeliveryTimeoutDuration, err)
-				}
-			}
-
-			// If we scanned fewer events than the limit, this pass is complete.
-			if scannedCount < b.watchIndexScanLimit {
-				w.advanceProducerComplete(safeRev)
-				// Only proven exhaustion may become a complete live cursor. SQL
-				// event IDs must never be interpreted as watch-index sequences.
-				w.SetLastDeliveredCursor(safeRev, 0)
-				break
-			}
-			w.advanceProducerComplete(lastScannedRev - 1)
-
-			// More events may exist — advance cursor to resume from where we left off.
-			pageFrom = lastScannedRev
-			cursorEventID = lastScannedEID
-		}
-
-		// Advance scanFrom past what we just scanned.
-		scanFrom = safeRev + 1
-
-		// Wait briefly for the watermark to advance further before deciding
-		// we are done. On followers the watermark arrives asynchronously via
-		// pg_notify so we need to give it a chance to catch up.
-		advanced := false
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-w.ctx.Done():
-			return w.ctx.Err()
-		case <-subCh:
-			// Drain additional notifications.
-			for {
-				select {
-				case <-subCh:
-				default:
-					goto historicalDrained
-				}
-			}
-		historicalDrained:
-			if newSafe := b.store.SafeRevision(); newSafe > safeRev {
-				safeRev = newSafe
-				advanced = true
-			}
-		case <-time.After(settleWait):
-			// No advance within settle window.
-		}
-
+		// Only the exhaustion subscription survives admission. Settling retains
+		// no page memory or slot; consequently subscriber count can exceed K.
+		advanced := newerObserved
 		if !advanced {
+			timer := time.NewTimer(settleWait)
+			select {
+			case <-ctx.Done():
+				err = ctx.Err()
+			case <-w.ctx.Done():
+				err = w.ctx.Err()
+			case _, open := <-subCh:
+				// Coalesce at most one extra notification, never spin on a closed
+				// or continuously replenished channel. Payloads are not authority.
+				if open {
+					select {
+					case <-subCh:
+					default:
+					}
+				}
+				advanced = b.store.SafeRevision() > safeRev
+			case <-timer.C:
+				// Preserve timeout semantics: an unnotified advance is not sampled.
+			}
+			timer.Stop()
+		}
+		if subCh != nil {
+			b.store.(WatermarkSubscriber).UnsubscribeWatermark(subCh)
+		}
+		if err != nil {
+			return err
+		}
+		if !advanced {
+			return replayContextError(ctx, w.ctx)
+		}
+		pageFrom, cursorEventID = safeRev+1, 0
+		newPass, newerObserved = true, false
+	}
+}
+
+// replayPageResult carries only scalar scan proof across the admission boundary.
+type replayPageResult struct {
+	high, lastRevision, lastEventID int64
+	full, newer, future             bool
+}
+
+func (b *DefaultBroadcaster) admitReplayPage(ctx context.Context, w *WatcherInfo, pageFrom, high, after int64, newPass bool) (page replayPageResult, subCh chan int64, err error) {
+	var lease *replayLease
+	var pageLimit int
+	for {
+		if err = b.waitReplayCapacity(ctx, w); err != nil {
+			return page, nil, fmt.Errorf("failed to wait for historical page capacity at revision %d within %s: %w", pageFrom, b.replayDeliveryTimeoutDuration, err)
+		}
+		lease, err = b.replayAdmission.acquire(ctx, w.ctx)
+		if err != nil {
+			return page, nil, err
+		}
+		pageLimit = min(b.watchIndexScanLimit, cap(w.ch)-len(w.ch))
+		if pageLimit > 0 {
 			break
 		}
+		lease.release()
+	}
+	defer lease.release()
+	ws, subscribes := b.store.(WatermarkSubscriber)
+	if subscribes {
+		subCh = ws.SubscribeWatermark()
+	}
+	defer func() {
+		if subCh != nil && (err != nil || page.full || page.future) {
+			ws.UnsubscribeWatermark(subCh)
+			subCh = nil
+		}
+	}()
+	latest := b.store.SafeRevision()
+	if newPass {
+		high = latest
+	}
+	page.high, page.newer = high, latest > high
+	if err = replayContextError(ctx, w.ctx); err != nil {
+		return
+	}
+	if newPass && pageFrom == w.startRev {
+		w.advanceProducerComplete(min(high, w.startRev-1))
+		if high < w.startRev {
+			page.future = true
+			return
+		}
+	}
+	// The inner scope drops all page references before the outer lease releases.
+	page.lastRevision, page.lastEventID, page.full, err = b.scanPublishReplayPage(ctx, w, pageFrom, high, after, pageLimit)
+	return
+}
+
+func (b *DefaultBroadcaster) scanPublishReplayPage(ctx context.Context, w *WatcherInfo, pageFrom, safeRev, cursorEventID int64, pageLimit int) (lastScannedRev, lastScannedEID int64, full bool, err error) {
+	snapCtx, cancel := context.WithTimeout(ctx, b.historicalEventsTimeoutDuration)
+	snap, err := b.store.Snapshot(snapCtx)
+	cancel()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if err := replayContextError(ctx, w.ctx); err != nil {
+		snap.Close()
+		return 0, 0, false, err
 	}
 
-	return nil
+	// Scan one page of events.
+	// Arena pools byte copies for this page, reducing per-event heap
+	// allocations to a handful of 64 KiB blocks. The arena becomes
+	// unreachable (and GC-eligible) when pageEvents is delivered.
+	arena := newByteArena(65536) // 64 KiB
+	type eventInfo struct {
+		revision int64
+		eventID  int64
+		event    *mvccpb.Event
+	}
+	var pageEvents []eventInfo
+	defer func() {
+		clear(pageEvents)
+		pageEvents = nil
+		// Published byte slices belong to the consumer; never recycle them.
+		arena = nil
+	}()
+	var scannedCount int
+
+	// Per-page context timeout as defense-in-depth: ensures the goroutine
+	// unblocks even under pathological database conditions (lock contention,
+	// network partition). If triggered, pgx will destroy the connection
+	// (acceptable — this is an exceptional path).
+	pageCtx, pageCancel := context.WithTimeout(ctx, historicalEventsPageTimeout)
+	scanErr := snap.RevisionsFilteredAfter(pageCtx, pageFrom, safeRev, cursorEventID, pageLimit, w.Key(), w.RangeEnd(), func(key []byte, entry PackedRevisionEntry) (bool, error) {
+		scannedCount++
+		lastScannedRev = entry.Revision()
+		lastScannedEID = entry.EventID()
+
+		var currentValue []byte
+		if entry.EventType() == mvccpb.DELETE {
+			currentValue = nil
+		} else {
+			currentValue = entry.Value()
+		}
+
+		event := &mvccpb.Event{
+			Type: entry.EventType(),
+			Kv: &mvccpb.KeyValue{
+				Key:            arena.Copy(entry.Key()),
+				Value:          arena.Copy(currentValue),
+				CreateRevision: entry.CreateRevision(),
+				ModRevision:    entry.ModRevision(),
+				Version:        entry.Version(),
+				Lease:          entry.Lease(),
+			},
+		}
+
+		if w.PrevKv() {
+			if entry.HasPrevKv() {
+				event.PrevKv = &mvccpb.KeyValue{
+					Key:            arena.Copy(entry.Key()),
+					Value:          arena.Copy(entry.PrevKvValue()),
+					CreateRevision: entry.PrevKvCreateRevision(),
+					ModRevision:    entry.PrevKvModRevision(),
+					Version:        entry.PrevKvVersion(),
+					Lease:          entry.PrevKvLease(),
+				}
+			}
+
+			if entry.EventType() == mvccpb.DELETE && event.PrevKv == nil && len(entry.Value()) > 0 {
+				event.PrevKv = &mvccpb.KeyValue{
+					Key:            arena.Copy(entry.Key()),
+					Value:          arena.Copy(entry.Value()),
+					CreateRevision: entry.CreateRevision(),
+					ModRevision:    entry.CreateRevision(),
+					Version:        entry.Version(),
+					Lease:          entry.Lease(),
+				}
+			}
+		}
+
+		if event.Kv == nil {
+			return true, nil
+		}
+
+		if b.eventMatchesWatcher(event, w) {
+			if !w.PrevKv() {
+				event.PrevKv = nil
+			}
+			pageEvents = append(pageEvents, eventInfo{
+				revision: entry.Revision(),
+				eventID:  entry.EventID(),
+				event:    event,
+			})
+		}
+
+		// Stop after scanning the page limit.
+		if scannedCount >= pageLimit {
+			return false, nil
+		}
+		return true, nil
+	})
+	pageCancel()
+	snap.Close()
+	snap = nil
+	if scanErr != nil {
+		return 0, 0, false, fmt.Errorf("failed to scan historical events from revision %d through %d: %w", pageFrom, safeRev, scanErr)
+	}
+	if err := replayContextError(ctx, w.ctx); err != nil {
+		return 0, 0, false, err
+	}
+
+	// Sort page events by revision, then by eventID for deterministic ordering.
+	sort.Slice(pageEvents, func(i, j int) bool {
+		if pageEvents[i].revision != pageEvents[j].revision {
+			return pageEvents[i].revision < pageEvents[j].revision
+		}
+		return pageEvents[i].eventID < pageEvents[j].eventID
+	})
+
+	// Replay is the sole producer: every selected row fits the capacity captured
+	// at admission. Never wait on delivery while retaining a page lease.
+	for i, info := range pageEvents {
+		if err := replayContextError(ctx, w.ctx); err != nil {
+			return 0, 0, false, err
+		}
+		if !w.tryPublish(watchEvent{event: info.event, storageRevision: info.revision}) {
+			if err := replayContextError(ctx, w.ctx); err != nil {
+				return 0, 0, false, err
+			}
+			return 0, 0, false, fmt.Errorf("historical page publication rejected at revision %d despite admitted capacity", info.revision)
+		}
+		w.signalEventReady()
+		if b.sendReadyHook != nil {
+			b.sendReadyHook(w)
+		}
+		pageEvents[i] = eventInfo{}
+	}
+	if err := replayContextError(ctx, w.ctx); err != nil {
+		return 0, 0, false, err
+	}
+
+	// If we scanned fewer events than the limit, this pass is complete.
+	if scannedCount < pageLimit {
+		w.advanceProducerComplete(safeRev)
+		// Only proven exhaustion may become a complete live cursor. SQL
+		// event IDs must never be interpreted as watch-index sequences.
+		w.SetLastDeliveredCursor(safeRev, 0)
+		return lastScannedRev, lastScannedEID, false, nil
+	}
+	w.advanceProducerComplete(lastScannedRev - 1)
+	return lastScannedRev, lastScannedEID, true, nil
 }
 
 // getWatchPatternInfo returns the backend pattern type and key for a watcher's index query.

@@ -1530,6 +1530,9 @@ func TestSendHistoricalEvents_ChannelFull(t *testing.T) {
 	mockBackend := &mockBackendSnapshot{
 		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			for i := 1; i <= eventCount; i++ {
+				if int64(i) < minRev || int64(i) > maxRev {
+					continue
+				}
 				e := &backend.Event{
 					EventID:        int64(i),
 					Revision:       int64(i),
@@ -1557,7 +1560,7 @@ func TestSendHistoricalEvents_ChannelFull(t *testing.T) {
 	}
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
-	// Small buffer so events exceed capacity, forcing the blocking send path.
+	// Small buffer forces capacity waits between admitted pages.
 	b.watcherEventBufSize = 4
 	b.replayDeliveryTimeoutDuration = 5 * time.Second
 
@@ -1656,6 +1659,133 @@ func TestSendHistoricalEvents_ContextCancelled(t *testing.T) {
 // ============================================================
 // Poll Events Tests
 // ============================================================
+
+func TestPatternPollerCharacterizationSlowWatcherPinsPagination(t *testing.T) {
+	t.Parallel()
+	for _, recovery := range []string{"drain", "remove"} {
+		t.Run(recovery, func(t *testing.T) {
+			t.Parallel()
+			// The source is complete and ordered through safeRev=11, with no
+			// missing index rows or late visibility. This tests producer pagination,
+			// not that storage assumption, transport delivery, or pollLoop wakeups.
+			entries := []backend.WatchIndexEntry{
+				{Revision: 10, Sequence: 1, EventKey: []byte("key"), EventType: backend.EventTypePut, ModRevision: 10, EventValue: []byte("first")},
+				{Revision: 10, Sequence: 2, EventKey: []byte("key"), EventType: backend.EventTypePut, ModRevision: 10, EventValue: []byte("second")},
+				{Revision: 11, Sequence: 1, EventKey: []byte("key"), EventType: backend.EventTypePut, ModRevision: 11, EventValue: []byte("later")},
+			}
+			type scan struct {
+				minRev, maxRev, minSeq int64
+				limit                  int
+			}
+			var scans []scan
+			mock := &mockBackendSnapshot{
+				scanWatchIndexFn: func(_ context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
+					require.Equal(t, backend.WatchPatternExact, patternType)
+					require.Equal(t, []byte("key"), patternKey)
+					require.Equal(t, 2, limit)
+					scans = append(scans, scan{minRev, maxRev, minSeq, limit})
+					var page []backend.WatchIndexEntry
+					for _, entry := range entries {
+						if entry.Revision < minRev || entry.Revision > maxRev ||
+							(entry.Revision == minRev && entry.Sequence <= minSeq) {
+							continue
+						}
+						page = append(page, entry)
+						if len(page) == limit {
+							break
+						}
+					}
+					return newMockWatchIndexIterator(page), nil
+				},
+			}
+			b := NewBroadcaster(&mockBroadcasterStorer{
+				safeRevisionFn: func() int64 { return 11 },
+				snapshotFn: func(context.Context) (*Snapshot, error) {
+					return NewSnapshot(mock), nil
+				},
+			}).(*DefaultBroadcaster)
+			b.watchIndexScanLimit = 2
+			slow := NewWatcherInfo(1, 10, []byte("key"), nil, false, false, nil)
+			fast := NewWatcherInfo(2, 10, []byte("key"), nil, false, false, nil)
+			t.Cleanup(slow.Cancel)
+			t.Cleanup(fast.Cancel)
+			slow.ch = make(chan watchEvent, 2)
+			fast.ch = make(chan watchEvent, 4) // Room for every source event, even without draining.
+			for range cap(slow.ch) {
+				slow.ch <- watchEvent{} // Pre-existing backlog pins its initial cursor (9, 0).
+			}
+			p := &patternPoller{
+				patternKey: slow.patternKey, backendPatternType: backend.WatchPatternExact, backendPatternKey: []byte("key"),
+				watchers: map[*WatcherInfo]struct{}{slow: {}, fast: {}},
+			}
+			assertCursor := func(w *WatcherInfo, wantRev, wantSeq int64) {
+				t.Helper()
+				rev, seq := w.LastDeliveredCursor()
+				require.Equal(t, wantRev, rev)
+				require.Equal(t, wantSeq, seq)
+			}
+			// Drive synchronous polls only: each return is a completed scan and
+			// fan-out, so empty-channel assertions need no timing evidence.
+			for attempt := range 3 {
+				result, err := b.pollEventsForPattern(t.Context(), p)
+				require.NoError(t, err)
+				require.True(t, result.hasMore)
+				require.False(t, result.minCursorAdvanced)
+				require.Len(t, result.blocked, 1)
+				require.Same(t, slow, result.blocked[0].watcher)
+				assertCursor(slow, 9, 0)
+				assertCursor(fast, 10, 2)
+				if attempt == 0 {
+					require.Len(t, fast.ch, 2, "fast receives the first page despite slow's full channel")
+					for _, value := range []string{"first", "second"} {
+						msg, ok := fast.tryReceive()
+						require.True(t, ok)
+						require.Equal(t, value, string(msg.event.Kv.Value))
+						require.Equal(t, int64(10), msg.storageRevision)
+					}
+				}
+				require.Empty(t, fast.ch, "repeated pinned scans neither duplicate page one nor reach page two")
+			}
+			wantScans := []scan{{10, 11, 0, 2}, {10, 11, 0, 2}, {10, 11, 0, 2}}
+			require.Equal(t, wantScans, scans)
+			if recovery == "drain" {
+				for range cap(slow.ch) {
+					_, ok := slow.tryReceive()
+					require.True(t, ok)
+				}
+				result, err := b.pollEventsForPattern(t.Context(), p)
+				require.NoError(t, err)
+				require.True(t, result.hasMore)
+				require.True(t, result.minCursorAdvanced)
+				require.Empty(t, result.blocked)
+				assertCursor(slow, 10, 2)
+				require.Empty(t, fast.ch, "catching slow up must not duplicate fast's first page")
+				for _, value := range []string{"first", "second"} {
+					msg, ok := slow.tryReceive()
+					require.True(t, ok)
+					require.Equal(t, value, string(msg.event.Kv.Value))
+				}
+				wantScans = append(wantScans, scan{10, 11, 0, 2})
+			} else {
+				require.False(t, p.removeWatcher(slow), "fast keeps the pattern live")
+			}
+			result, err := b.pollEventsForPattern(t.Context(), p)
+			require.NoError(t, err)
+			require.False(t, result.hasMore)
+			require.True(t, result.minCursorAdvanced)
+			require.Empty(t, result.blocked)
+			wantScans = append(wantScans, scan{10, 11, 2, 2})
+			require.Equal(t, wantScans, scans, "later-page access must use the advanced storage revision/sequence")
+			require.Len(t, fast.ch, 1)
+			msg, ok := fast.tryReceive()
+			require.True(t, ok)
+			require.Equal(t, "later", string(msg.event.Kv.Value))
+			require.Equal(t, int64(11), msg.storageRevision)
+			assertCursor(fast, 11, 0)
+			require.Empty(t, fast.ch)
+		})
+	}
+}
 
 func TestPollEvents_NoNewEvents(t *testing.T) {
 	t.Parallel()
@@ -3963,7 +4093,7 @@ func TestReplayHistoricalEvents_DeliveryTimeoutCancelsWithoutLiveTransition(t *t
 	}
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 	b.replayDeliveryTimeoutDuration = 20 * time.Millisecond
-	b.replaySem = make(chan struct{}, 1)
+	b.replayAdmission = newReplayAdmission(1)
 	b.ctx = context.Background()
 
 	w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
@@ -3990,7 +4120,7 @@ func TestReplayHistoricalEvents_ContextCancellationDoesNotIncrementMetrics(t *te
 	t.Parallel()
 
 	b := NewBroadcaster(&mockBroadcasterStorer{}).(*DefaultBroadcaster)
-	b.replaySem = make(chan struct{}, 1)
+	b.replayAdmission = newReplayAdmission(1)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
@@ -4018,7 +4148,7 @@ func TestReplayHistoricalEvents_StandaloneDeadlineIsReplayError(t *testing.T) {
 		},
 	}
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
-	b.replaySem = make(chan struct{}, 1)
+	b.replayAdmission = newReplayAdmission(1)
 	w := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
 	w.setReplaying(true)
 	b.wg.Add(1)
@@ -4043,6 +4173,9 @@ func TestSendHistoricalEvents_BlockingDeliverySucceeds(t *testing.T) {
 	mockBackend := &mockBackendSnapshot{
 		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			for i := 1; i <= totalEvents; i++ {
+				if int64(i) < minRev || int64(i) > maxRev {
+					continue
+				}
 				e := &backend.Event{
 					EventID:        int64(i),
 					Revision:       int64(i),
@@ -4124,7 +4257,7 @@ func TestReplayHistoricalEvents_ConcurrencyLimit(t *testing.T) {
 	// Verify that at most N replay goroutines proceed concurrently.
 	// We set maxReplayConcurrency=2 and launch 5 replays; the mock
 	// snapshot blocks until explicitly released so we can observe
-	// the semaphore limiting concurrency.
+	// page admission limiting concurrency.
 
 	const maxConcurrent = 2
 	const totalWatchers = 5
@@ -4181,7 +4314,7 @@ func TestReplayHistoricalEvents_ConcurrencyLimit(t *testing.T) {
 	}
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
-	b.replaySem = make(chan struct{}, maxConcurrent)
+	b.replayAdmission = newReplayAdmission(maxConcurrent)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -4199,13 +4332,13 @@ func TestReplayHistoricalEvents_ConcurrencyLimit(t *testing.T) {
 		require.NotNil(t, w, "watcher %d should exist", watchID)
 	}
 
-	// Give replay goroutines time to acquire semaphore and enter the scan
-	time.Sleep(200 * time.Millisecond)
+	waitReplayAdmission(t, b.replayAdmission, maxConcurrent, totalWatchers-maxConcurrent)
+	require.Eventually(t, func() bool { return atomic.LoadInt64(&active) == maxConcurrent }, 5*time.Second, time.Millisecond)
 
 	// At most maxConcurrent should be active
 	currentActive := atomic.LoadInt64(&active)
 	assert.LessOrEqual(t, currentActive, int64(maxConcurrent),
-		"active replay goroutines (%d) should not exceed semaphore limit (%d)", currentActive, maxConcurrent)
+		"active replay goroutines (%d) should not exceed admission limit (%d)", currentActive, maxConcurrent)
 	assert.Greater(t, currentActive, int64(0),
 		"at least one replay goroutine should be active")
 
@@ -4213,7 +4346,7 @@ func TestReplayHistoricalEvents_ConcurrencyLimit(t *testing.T) {
 	peak := peakSeen
 	mu.Unlock()
 	assert.LessOrEqual(t, peak, int64(maxConcurrent),
-		"peak concurrent replays (%d) should not exceed semaphore limit (%d)", peak, maxConcurrent)
+		"peak concurrent replays (%d) should not exceed admission limit (%d)", peak, maxConcurrent)
 
 	// Release all scans so they complete
 	close(released)
