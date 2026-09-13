@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/Azure/dovetail/backend/postgres"
+	"github.com/Azure/dovetail/pkg/etcderrors"
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 )
 
@@ -130,32 +131,45 @@ func (s *postgresWatchStream) SendMsg(msg any) error {
 	return s.ServerStream.SendMsg(msg)
 }
 
-// TestWatchPostgresIntegrationSendBackpressure exercises local active-watch
-// retention under injected SendMsg backpressure, NOT HTTP/2 flow control or a
-// reconnect guarantee. Index/source completeness is assumed by pre-registering
-// both exact patterns before any writes, then verified for every written event.
-// Checks cover denormalized index coverage and source retention, not index-to-
-// source event-ID integrity: production builds index entries before commit IDs.
-//
-// The parent must create and record a fresh, uniquely named database on its owned
-// PostgreSQL for EACH run. This test initializes the normal application schema,
-// but NEVER creates/drops a database, starts Docker, or uses an implicit DSN.
-// Required environment (all inherited PG* variables must be unset):
-//
-//	DOVETAIL_WATCH_PG_INTEGRATION=1
-//	DOVETAIL_WATCH_PG_DSN='postgres://USER:PASSWORD@127.0.0.1:PORT/dovetail_watch_pg_UNIQUE?sslmode=disable&connect_timeout=2'
-//	DOVETAIL_WATCH_PG_EXPECTED_PORT=PORT
-//	DOVETAIL_WATCH_PG_EXPECTED_DATABASE=dovetail_watch_pg_UNIQUE
-//	GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
-//
-// Short mode and opt-out skip before config parsing or connecting. Explicit
-// opt-in with bad configuration, an unavailable DB, or nonempty public fails.
-func TestWatchPostgresIntegrationSendBackpressure(t *testing.T) {
+type postgresWatchFixtureOptions struct {
+	replayConcurrency, pageSize, bufferSize int
+	compactionGap                           int64
+	newBroadcaster                          func(Storer) Broadcaster
+}
+
+type postgresWatchFixture struct {
+	ctx                              context.Context
+	gate                             *postgresWatchGate
+	observer                         *pgx.Conn
+	srv                              *Server
+	cli                              *clientv3.Client
+	store                            *Store
+	broadcaster                      *DefaultBroadcaster
+	watches                          map[string]*activeWatch
+	rpcCount, createCount, rpcErrors *atomic.Int64
+}
+
+// newPostgresWatchFixture uses only a fresh parent-owned database. Keep opt-out
+// ahead of all environment parsing, connection attempts and global overrides.
+func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) *postgresWatchFixture {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("real PostgreSQL watch integration is disabled in short mode")
 	}
 	if os.Getenv("DOVETAIL_WATCH_PG_INTEGRATION") != "1" {
 		t.Skip("set DOVETAIL_WATCH_PG_INTEGRATION=1 for the parent-owned PostgreSQL test")
+	}
+	if options.replayConcurrency == 0 {
+		options.replayConcurrency = 2
+	}
+	if options.pageSize == 0 {
+		options.pageSize = 2
+	}
+	if options.bufferSize == 0 {
+		options.bufferSize = 2
+	}
+	if options.compactionGap == 0 {
+		options.compactionGap = 8
 	}
 	// Not parallel: NewServer.Open also writes process-global gRPC tracing state.
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -335,19 +349,28 @@ func TestWatchPostgresIntegrationSendBackpressure(t *testing.T) {
 	srv, err = NewServer(&Options{
 		Port: "0", Backend: be, LeaderElection: le,
 		WriteExecutors: 1, WriteBatchSize: 1, WriteMaxInflightBatches: 1,
-		WatcherEventBufferSize: 2, MaxWatchBatchSize: 1, WatchIndexScanLimit: 2,
-		WatchSendWorkers: 4, MaxReplayConcurrency: 2, WatchPoolMaxConns: 2,
+		WatcherEventBufferSize: options.bufferSize, MaxWatchBatchSize: 1, WatchIndexScanLimit: options.pageSize,
+		WatchSendWorkers: 4, MaxReplayConcurrency: options.replayConcurrency, WatchPoolMaxConns: 2,
 		WatcherPollInterval: 20 * time.Millisecond, WatermarkSyncInterval: 20 * time.Millisecond,
 		NotifyMode: "poll", NotifyPollLeaderInterval: 20 * time.Millisecond,
 		NotifyPollWatermarkInterval: 20 * time.Millisecond, NotifyPollPatternInterval: 20 * time.Millisecond,
 		NotifyPollAckInterval: 20 * time.Millisecond, NotifyPollCompactionInterval: 20 * time.Millisecond,
-		CompactionInterval: 50 * time.Millisecond, CompactionGap: 8, CompactionBatchSize: 32,
+		CompactionInterval: 50 * time.Millisecond, CompactionGap: options.compactionGap, CompactionBatchSize: 32,
 		CompactionWorkMem: "4MB", CompactionStatementTimeout: time.Second, CompactionLockTimeout: 250 * time.Millisecond,
 		AdminEnabled: false, PGHealthEnabled: false, PGHostMetricsEnabled: false,
 		PGMaintenance: PGMaintenanceConfig{Enabled: false},
 	})
 	require.NoError(t, err)
-	require.NoError(t, srv.Open(ctx))
+	if options.newBroadcaster != nil {
+		original := NewBroadcasterFn
+		t.Cleanup(func() { NewBroadcasterFn = original })
+		NewBroadcasterFn = options.newBroadcaster
+		err = srv.Open(ctx)
+		NewBroadcasterFn = original
+	} else {
+		err = srv.Open(ctx)
+	}
+	require.NoError(t, err)
 	opened = true
 	require.True(t, srv.leaderElection.IsLeader(), "normal election must start automatic compaction")
 	store := srv.store.(*Store)
@@ -388,6 +411,38 @@ func TestWatchPostgresIntegrationSendBackpressure(t *testing.T) {
 	}()
 	cli, err = clientv3.New(clientv3.Config{Context: ctx, Endpoints: []string{listener.Addr().String()}, DialTimeout: 5 * time.Second})
 	require.NoError(t, err)
+	return &postgresWatchFixture{
+		ctx: ctx, gate: gate, observer: observer, srv: srv, cli: cli,
+		store: store, broadcaster: broadcaster, watches: watches,
+		rpcCount: &rpcCount, createCount: &createCount, rpcErrors: &rpcErrors,
+	}
+}
+
+// TestWatchPostgresIntegrationSendBackpressure exercises local active-watch
+// retention under injected SendMsg backpressure, NOT HTTP/2 flow control or a
+// reconnect guarantee. Index/source completeness is assumed by pre-registering
+// both exact patterns before any writes, then verified for every written event.
+// Checks cover denormalized index coverage and source retention, not index-to-
+// source event-ID integrity: production builds index entries before commit IDs.
+//
+// The parent must create and record a fresh, uniquely named database on its owned
+// PostgreSQL for EACH run. This test initializes the normal application schema,
+// but NEVER creates/drops a database, starts Docker, or uses an implicit DSN.
+// Required environment (all inherited PG* variables must be unset):
+//
+//	DOVETAIL_WATCH_PG_INTEGRATION=1
+//	DOVETAIL_WATCH_PG_DSN='postgres://USER:PASSWORD@127.0.0.1:PORT/dovetail_watch_pg_UNIQUE?sslmode=disable&connect_timeout=2'
+//	DOVETAIL_WATCH_PG_EXPECTED_PORT=PORT
+//	DOVETAIL_WATCH_PG_EXPECTED_DATABASE=dovetail_watch_pg_UNIQUE
+//	GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
+//
+// Short mode and opt-out skip before config parsing or connecting. Explicit
+// opt-in with bad configuration, an unavailable DB, or nonempty public fails.
+func TestWatchPostgresIntegrationSendBackpressure(t *testing.T) {
+	f := newPostgresWatchFixture(t, postgresWatchFixtureOptions{})
+	ctx, gate, observer, srv, cli := f.ctx, f.gate, f.observer, f.srv, f.cli
+	store, broadcaster, watches := f.store, f.broadcaster, f.watches
+	rpcCount, createCount, rpcErrors := f.rpcCount, f.createCount, f.rpcErrors
 
 	wait := func(budget context.Context, what string, condition func() bool) {
 		t.Helper()
@@ -672,4 +727,135 @@ func TestWatchPostgresIntegrationSendBackpressure(t *testing.T) {
 		}
 	}
 	t.Logf("post-release SQL marker=%d passed p=%d and removed its index/event; %d writes verified on one Watch RPC", marker, p.revision, len(all))
+}
+
+func TestWatchPostgresIntegrationLiveCompactionBoundary(t *testing.T) {
+	f := newPostgresWatchFixture(t, postgresWatchFixtureOptions{pageSize: 8, bufferSize: 8, compactionGap: 1 << 40})
+	ctx, b := f.ctx, f.broadcaster
+	const key = "watch-pg-live-boundary"
+	// No watch exists yet, so taking every slot after Open cannot race a live
+	// poll. Keep the real poll loop before its guard until Compact has persisted M.
+	held := cap(b.pollSem)
+	require.Positive(t, held)
+	for range held {
+		select {
+		case b.pollSem <- struct{}{}:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			for range held {
+				<-b.pollSem
+			}
+		})
+	}
+	t.Cleanup(release) // Runs before fixture shutdown, including fatal paths.
+	require.Positive(t, f.store.RegisterExactWatch([]byte(key)))
+	seed, err := f.cli.Put(ctx, key, "seed")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return f.store.SafeRevision() >= seed.Header.Revision }, 5*time.Second, time.Millisecond)
+	ch := f.cli.Watch(ctx, key, clientv3.WithCreatedNotify())
+	receive := func() clientv3.WatchResponse {
+		t.Helper()
+		select {
+		case response, ok := <-ch:
+			require.True(t, ok, "logical watch closed")
+			require.NoError(t, response.Err())
+			require.False(t, response.Canceled)
+			return response
+		case <-ctx.Done():
+			t.Fatal("watch receive: ", ctx.Err())
+			return clientv3.WatchResponse{}
+		}
+	}
+	created := receive()
+	require.True(t, created.Created)
+	require.Empty(t, created.Events)
+	var aw *activeWatch
+	require.Eventually(t, func() bool {
+		b.watchers.Range(func(_, value any) bool {
+			w := value.(*WatcherInfo)
+			if string(w.key) == key {
+				if sender := w.snd.Load(); sender != nil {
+					aw = sender.watch(w.watchID)
+				}
+			}
+			return true
+		})
+		return aw != nil && aw.streamStarted.Load()
+	}, 5*time.Second, time.Millisecond)
+	f.watches[key] = aw
+	w := aw.watcher
+	r, seq := w.LastDeliveredCursor()
+	require.Equal(t, seed.Header.Revision, r)
+	require.Zero(t, seq)
+	require.Equal(t, r+1, w.startRev)
+	require.False(t, w.isReplaying())
+	p := w.patternPoller.Load()
+	require.NotNil(t, p)
+	require.True(t, p.hasWatcher(w))
+	marker := r + 1
+	_, err = f.srv.Compact(ctx, &etcdserverpb.CompactionRequest{Revision: marker})
+	require.ErrorIs(t, err, etcderrors.ErrGRPCFutureRev)
+	boundary, err := f.cli.Put(ctx, key, "retained-boundary")
+	require.NoError(t, err)
+	require.Equal(t, marker, boundary.Header.Revision, "real writes must establish adjacent revisions, not a synthetic cursor")
+	require.Eventually(t, func() bool { return f.store.SafeRevision() >= marker }, 5*time.Second, time.Millisecond)
+	_, err = f.cli.Compact(ctx, marker)
+	require.NoError(t, err)
+	var persisted int64
+	var sourceRows, indexRows int
+	var value []byte
+	require.NoError(t, f.observer.QueryRow(ctx, `SELECT
+		(SELECT compacted_revision FROM kv_compaction WHERE id=1),
+		(SELECT count(*) FROM kv_events WHERE key=$1 AND revision=$2),
+		(SELECT count(*) FROM kv_watch_index WHERE pattern_type=0 AND pattern_key=$1 AND event_key=$1 AND revision=$2),
+		(SELECT event_value FROM kv_watch_index WHERE pattern_type=0 AND pattern_key=$1 AND event_key=$1 AND revision=$2)`,
+		[]byte(key), marker).Scan(&persisted, &sourceRows, &indexRows, &value))
+	require.Equal(t, marker, persisted)
+	require.Equal(t, marker, f.store.CompactedRevision())
+	require.Equal(t, 1, sourceRows)
+	require.Equal(t, 1, indexRows)
+	require.Equal(t, "retained-boundary", string(value))
+	r, seq = w.LastDeliveredCursor()
+	require.Equal(t, marker-1, r)
+	require.Zero(t, seq)
+	require.Empty(t, w.ch)
+	require.Empty(t, w.cancelCh)
+	release()
+	for i, want := range []string{"retained-boundary", "continuation"} {
+		if i == 1 {
+			next, err := f.cli.Put(ctx, key, want)
+			require.NoError(t, err)
+			require.Equal(t, marker+1, next.Header.Revision)
+		}
+		response := receive()
+		require.False(t, response.Created)
+		require.Len(t, response.Events, 1)
+		event := response.Events[0]
+		require.Equal(t, clientv3.EventTypePut, event.Type)
+		require.Equal(t, key, string(event.Kv.Key))
+		require.Equal(t, want, string(event.Kv.Value))
+		require.Equal(t, marker+int64(i), event.Kv.ModRevision)
+		require.Equal(t, event.Kv.ModRevision, response.Header.Revision)
+		require.Eventually(t, func() bool { return w.DeliveryCertificate(f.store.SafeRevision()) >= event.Kv.ModRevision }, 5*time.Second, time.Millisecond)
+		require.Same(t, w, b.Get(aw.id))
+		require.False(t, aw.finalized.Load())
+		require.True(t, p.hasWatcher(w))
+		require.NoError(t, w.ctx.Err())
+		require.Empty(t, w.cancelCh)
+	}
+	require.Equal(t, int64(1), f.rpcCount.Load())
+	require.Equal(t, int64(1), f.createCount.Load())
+	require.Zero(t, f.rpcErrors.Load())
+	require.Equal(t, ReplayStats{}, b.ReplayStats())
+	require.Equal(t, watchStreamFailureStats{}, f.srv.watchStreamFailureStats())
+	select {
+	case extra := <-ch:
+		t.Fatalf("unexpected response after continuation: %+v", extra)
+	default:
+	}
 }

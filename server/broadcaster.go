@@ -1639,16 +1639,18 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 		return patternPollResult{}, nil // all watchers cancelled
 	}
 
-	// Compaction guard: check if any watcher's cursor is behind compacted revision.
+	// The marker is inclusive: cancel only if the next needed revision is below
+	// it, not when a complete cursor is immediately before the retained boundary.
 	compactedRev := b.store.CompactedRevision()
 	if compactedRev > 0 && minRev < compactedRev {
 		// Cancel affected watchers
 		for _, w := range watchers {
-			lastRev := w.LastDeliveredRevision()
+			lastRev, lastSeq := w.LastDeliveredCursor()
 			if lastRev < w.startRev-1 {
 				lastRev = w.startRev - 1
+				lastSeq = 0
 			}
-			if lastRev < compactedRev {
+			if cursorBefore(lastRev, lastSeq, compactedRev-1, 0) {
 				logger.WarnContext(ctx, "Watcher cursor behind compacted revision, cancelling",
 					"watchID", w.WatchID(), "lastDeliveredRevision", lastRev,
 					"compactedRevision", compactedRev)
