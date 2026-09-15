@@ -55,6 +55,7 @@ func main() {
 	flag.IntVar(&cfg.ValueSize, "value-size", cfg.ValueSize, "Value size in bytes")
 	flag.IntVar(&cfg.WatchCount, "watches", cfg.WatchCount, "Number of logical watch subscriptions (full/delete modes)")
 	flag.StringVar(&cfg.WatchStreamMode, "watch-stream-mode", cfg.WatchStreamMode, "full/delete: multiplexed (one shared Watcher per client) or physical (separate Watcher per logical watch)")
+	flag.StringVar(&cfg.WatchScope, "watch-scope", cfg.WatchScope, "full/delete: namespace (resource/namespace prefix) or cluster (resource prefix), independent of stream mode")
 	flag.DurationVar(&cfg.WatchStartupTimeout, "watch-startup-timeout", cfg.WatchStartupTimeout, "full/delete: time allowed for all watch creation acknowledgements, not watch lifetime")
 	flag.DurationVar(&cfg.WatchStaleAfter, "watch-stale-after", cfg.WatchStaleAfter, "full/delete: response-age threshold for observational stale count; never cancels watches or proves disconnection")
 	flag.IntVar(&cfg.Concurrency, "concurrency", cfg.Concurrency, "Number of concurrent worker goroutines")

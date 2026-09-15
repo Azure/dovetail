@@ -6,6 +6,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,6 +39,7 @@ func TestWatchConfig(t *testing.T) {
 	t.Parallel()
 	defaults := DefaultConfig()
 	assert.Equal(t, "multiplexed", defaults.WatchStreamMode)
+	assert.Equal(t, "namespace", defaults.WatchScope)
 	assert.Equal(t, time.Minute, defaults.WatchStartupTimeout)
 	assert.Equal(t, 30*time.Second, defaults.WatchStaleAfter)
 	tests := []struct {
@@ -45,6 +49,14 @@ func TestWatchConfig(t *testing.T) {
 	}{
 		{"defaults", func(*Config) {}, true},
 		{"physical", func(c *Config) { c.WatchStreamMode = "physical" }, true},
+		{"cluster", func(c *Config) { c.WatchScope = "cluster" }, true},
+		{"empty scope", func(c *Config) { c.WatchScope = "" }, false},
+		{"invalid scope", func(c *Config) { c.WatchScope = "resource" }, false},
+		{"zero namespaces", func(c *Config) { c.Namespaces = 0 }, false},
+		{"negative namespaces", func(c *Config) { c.Namespaces = -1 }, false},
+		{"zero watches invalid namespaces", func(c *Config) { c.WatchCount, c.Namespaces = 0, 0 }, false},
+		{"cluster zero namespaces", func(c *Config) { c.WatchScope, c.Namespaces = "cluster", 0 }, true},
+		{"cluster negative namespaces", func(c *Config) { c.WatchScope, c.Namespaces = "cluster", -1 }, true},
 		{"zero watches", func(c *Config) { c.WatchCount = 0 }, true},
 		{"negative watches", func(c *Config) { c.WatchCount = -1 }, false},
 		{"empty mode", func(c *Config) { c.WatchStreamMode = "" }, false},
@@ -64,9 +76,76 @@ func TestWatchConfig(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.Error(t, err)
+				w := NewWatcher([]*clientv3.Client{{}}, cfg, NewReporter())
+				w.newWatcher = func(*clientv3.Client) clientv3.Watcher {
+					t.Error("invalid configuration created a watcher")
+					return nil
+				}
+				cancel, wg, startErr := w.Start(context.Background())
+				cancel()
+				wg.Wait()
+				require.EqualError(t, startErr, err.Error())
+				assert.Zero(t, w.launched.Load())
 			}
 		})
 	}
+}
+
+func TestWatchCLIValidation(t *testing.T) {
+	if os.Getenv("ETCDBENCH_WATCH_VALIDATION_HELPER") == "1" {
+		for i, arg := range os.Args {
+			if arg == "--" {
+				os.Args = append(os.Args[:1], os.Args[i+1:]...)
+				break
+			}
+		}
+		main()
+		return
+	}
+	t.Parallel()
+	for _, args := range [][]string{
+		{"--watch-scope="}, {"--watch-scope=invalid"},
+		{"--watch-scope=namespace", "--namespaces=0"},
+		{"--watch-scope=namespace", "--namespaces=-1"},
+	} {
+		t.Run(fmt.Sprint(args), func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestWatchCLIValidation$", "--"}, args...)...)
+			cmd.Env = append(os.Environ(), "ETCDBENCH_WATCH_VALIDATION_HELPER=1")
+			output, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			require.ErrorAs(t, err, &exit)
+			assert.Equal(t, 2, exit.ExitCode())
+			assert.Contains(t, string(output), "invalid watch configuration:")
+			assert.NotContains(t, string(output), "Connecting to")
+		})
+	}
+}
+
+type benchmarkWatchRequest struct {
+	client        int
+	key, rangeEnd string
+}
+
+// Expected requests are keyed by client as well as prefix to catch accidental
+// changes to global client assignment when namespace ordinals reset.
+func expectedWatchRequests(cfg Config, clients int) map[benchmarkWatchRequest]int {
+	requests := make(map[benchmarkWatchRequest]int)
+	start := 0
+	for i, resource := range []string{"pods", "events", "services", "endpointslices", "deployments", "replicasets", "configmaps", "secrets"} {
+		end := cfg.WatchCount * []int{50, 65, 75, 85, 90, 95, 98, 100}[i] / 100
+		for local := 0; local < end-start; local++ {
+			prefix := "/registry/" + resource + "/"
+			if cfg.WatchScope == "namespace" {
+				prefix += fmt.Sprintf("ns-%d/", local%cfg.Namespaces)
+			}
+			requests[benchmarkWatchRequest{(start + local) % clients, prefix, clientv3.GetPrefixRangeEnd(prefix)}]++
+		}
+		start = end
+	}
+	return requests
 }
 
 func TestWatchClientValidation(t *testing.T) {
@@ -89,87 +168,111 @@ func TestWatchClientValidation(t *testing.T) {
 
 func TestWatchModesAndExactCounts(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"multiplexed", "physical"} {
-		for _, count := range []int{0, 1, 2, 9, 10, 37, 100, 101, 1001} {
-			t.Run(fmt.Sprintf("%s/%d", mode, count), func(t *testing.T) {
-				t.Parallel()
-				cfg := DefaultConfig()
-				cfg.WatchStreamMode, cfg.WatchCount = mode, count
-				clients := []*clientv3.Client{{}, {}, {}}
-				w := NewWatcher(clients, cfg, NewReporter())
-				var mu sync.Mutex
-				factories := make(map[*clientv3.Client]int)
-				calls := make(map[string]int)
-				var fakes []*benchmarkFakeWatcher
-				var invalidOptions atomic.Bool
-				w.newWatcher = func(cli *clientv3.Client) clientv3.Watcher {
-					fake := &benchmarkFakeWatcher{watch: func(ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan {
-						op := clientv3.OpWatch(key, opts...)
-						_, deadline := ctx.Deadline()
-						if !op.IsCreatedNotify() || !op.IsProgressNotify() || string(op.RangeBytes()) != clientv3.GetPrefixRangeEnd(key) || deadline {
-							invalidOptions.Store(true)
-						}
+	for _, scope := range []string{"namespace", "cluster"} {
+		for _, mode := range []string{"multiplexed", "physical"} {
+			for _, count := range []int{0, 1, 2, 9, 10, 37, 100, 101, 1001, 10000} {
+				t.Run(fmt.Sprintf("%s/%s/%d", scope, mode, count), func(t *testing.T) {
+					cfg := DefaultConfig()
+					cfg.WatchScope = scope
+					if count != 10000 {
+						cfg.Namespaces = 7 // Non-divisible buckets expose global namespace modulo bugs.
+					}
+					cfg.Resources = "pods:100" // Dataset customization must not change watch shares.
+					cfg.WatchStreamMode, cfg.WatchCount = mode, count
+					clients := []*clientv3.Client{{}, {}, {}}
+					w := NewWatcher(clients, cfg, NewReporter())
+					var mu sync.Mutex
+					factories := make(map[*clientv3.Client]int)
+					calls := make(map[string]int)
+					requests := make(map[benchmarkWatchRequest]int)
+					var fakes []*benchmarkFakeWatcher
+					var invalidOptions atomic.Bool
+					w.newWatcher = func(cli *clientv3.Client) clientv3.Watcher {
+						fake := &benchmarkFakeWatcher{watch: func(ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan {
+							op := clientv3.OpWatch(key, opts...)
+							_, deadline := ctx.Deadline()
+							if !op.IsCreatedNotify() || !op.IsProgressNotify() || string(op.RangeBytes()) != clientv3.GetPrefixRangeEnd(key) || deadline {
+								invalidOptions.Store(true)
+							}
+							mu.Lock()
+							calls[key]++
+							requests[benchmarkWatchRequest{slices.Index(clients, cli), key, string(op.RangeBytes())}]++
+							mu.Unlock()
+							ch := make(chan clientv3.WatchResponse, 1)
+							ch <- clientv3.WatchResponse{Created: true}
+							return ch
+						}}
 						mu.Lock()
-						calls[key]++
+						factories[cli]++
+						fakes = append(fakes, fake)
 						mu.Unlock()
-						ch := make(chan clientv3.WatchResponse, 1)
-						ch <- clientv3.WatchResponse{Created: true}
-						return ch
-					}}
+						return fake
+					}
+					cancel, wg, err := w.Start(context.Background())
+					t.Cleanup(func() { cancel(); wg.Wait() })
+					require.NoError(t, err)
+					stats := w.Stats(time.Now())
+					assert.Equal(t, int64(count), stats.Launched)
+					assert.Equal(t, int64(count), stats.Established)
+					assert.Equal(t, int64(count), stats.Open)
+					assert.False(t, invalidOptions.Load())
 					mu.Lock()
-					factories[cli]++
-					fakes = append(fakes, fake)
+					if count == 0 {
+						assert.Empty(t, fakes)
+					} else if mode == "multiplexed" {
+						assert.Len(t, fakes, len(clients))
+						for _, cli := range clients {
+							assert.Equal(t, 1, factories[cli])
+						}
+					} else {
+						assert.Len(t, fakes, count)
+						for i, cli := range clients {
+							assert.Equal(t, (count+len(clients)-1-i)/len(clients), factories[cli])
+						}
+					}
+					total := 0
+					for _, n := range calls {
+						total += n
+					}
+					assert.Equal(t, count, total)
+					assert.Equal(t, expectedWatchRequests(cfg, len(clients)), requests)
+					if count == 100 && scope == "cluster" {
+						assert.Equal(t, map[string]int{
+							"/registry/pods/": 50, "/registry/events/": 15,
+							"/registry/services/": 10, "/registry/endpointslices/": 10,
+							"/registry/deployments/": 5, "/registry/replicasets/": 5,
+							"/registry/configmaps/": 3, "/registry/secrets/": 2,
+						}, calls)
+					}
+					if count == 10000 && scope == "namespace" {
+						assert.Len(t, calls, 800)
+						for resource, perNS := range map[string]int{"pods": 50, "events": 15, "services": 10, "endpointslices": 10, "deployments": 5, "replicasets": 5, "configmaps": 3, "secrets": 2} {
+							for ns := range 100 {
+								assert.Equal(t, perNS, calls[fmt.Sprintf("/registry/%s/ns-%d/", resource, ns)])
+							}
+						}
+					}
+					if count == 37 && scope == "namespace" {
+						for resource, bucketCount := range map[string]int{"pods": 18, "events": 6, "services": 3, "endpointslices": 4, "deployments": 2, "replicasets": 2, "configmaps": 1, "secrets": 1} {
+							for ns := range cfg.Namespaces {
+								assert.Equal(t, (bucketCount+cfg.Namespaces-1-ns)/cfg.Namespaces, calls[fmt.Sprintf("/registry/%s/ns-%d/", resource, ns)])
+							}
+						}
+					}
 					mu.Unlock()
-					return fake
-				}
-				cancel, wg, err := w.Start(context.Background())
-				t.Cleanup(func() { cancel(); wg.Wait() })
-				require.NoError(t, err)
-				stats := w.Stats(time.Now())
-				assert.Equal(t, int64(count), stats.Launched)
-				assert.Equal(t, int64(count), stats.Established)
-				assert.Equal(t, int64(count), stats.Open)
-				assert.False(t, invalidOptions.Load())
-				mu.Lock()
-				if count == 0 {
-					assert.Empty(t, fakes)
-				} else if mode == "multiplexed" {
-					assert.Len(t, fakes, len(clients))
-					for _, cli := range clients {
-						assert.Equal(t, 1, factories[cli])
+					cancel()
+					wg.Wait()
+					cancel()
+					wg.Wait()
+					for _, fake := range fakes {
+						assert.Equal(t, int64(1), fake.closed.Load())
 					}
-				} else {
-					assert.Len(t, fakes, count)
-					for i, cli := range clients {
-						assert.Equal(t, (count+len(clients)-1-i)/len(clients), factories[cli])
-					}
-				}
-				total := 0
-				for _, n := range calls {
-					total += n
-				}
-				assert.Equal(t, count, total)
-				if count == 100 {
-					assert.Equal(t, map[string]int{
-						"/registry/pods/": 50, "/registry/events/": 15,
-						"/registry/services/": 10, "/registry/endpointslices/": 10,
-						"/registry/deployments/": 5, "/registry/replicasets/": 5,
-						"/registry/configmaps/": 3, "/registry/secrets/": 2,
-					}, calls)
-				}
-				mu.Unlock()
-				cancel()
-				wg.Wait()
-				cancel()
-				wg.Wait()
-				for _, fake := range fakes {
-					assert.Equal(t, int64(1), fake.closed.Load())
-				}
-				stats = w.Stats(time.Now())
-				assert.Zero(t, stats.Open)
-				assert.Equal(t, int64(count), stats.LocalCanceled)
-				assert.Zero(t, w.reporter.ErrorCount(OpWatch))
-			})
+					stats = w.Stats(time.Now())
+					assert.Zero(t, stats.Open)
+					assert.Equal(t, int64(count), stats.LocalCanceled)
+					assert.Zero(t, w.reporter.ErrorCount(OpWatch))
+				})
+			}
 		}
 	}
 }

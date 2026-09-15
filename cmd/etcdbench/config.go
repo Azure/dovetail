@@ -25,6 +25,7 @@ type Config struct {
 	LeaseTTL    int // Lease TTL in seconds (default 10)
 
 	WatchStreamMode     string        // multiplexed (one Watcher per client) or physical (one per subscription)
+	WatchScope          string        // namespace (one resource/namespace prefix) or cluster (one resource prefix)
 	WatchStartupTimeout time.Duration // Deadline for all creation acknowledgements, not watch lifetime
 	WatchStaleAfter     time.Duration // Observational response-age threshold; never cancels a watch
 
@@ -99,6 +100,7 @@ func DefaultConfig() Config {
 		ValueSize:               2048,
 		WatchCount:              10000,
 		WatchStreamMode:         "multiplexed",
+		WatchScope:              "namespace",
 		WatchStartupTimeout:     60 * time.Second,
 		WatchStaleAfter:         30 * time.Second,
 		Concurrency:             500,
@@ -148,6 +150,12 @@ func validateWatchConfig(cfg Config) error {
 	}
 	if cfg.WatchStreamMode != "multiplexed" && cfg.WatchStreamMode != "physical" {
 		return fmt.Errorf("--watch-stream-mode must be multiplexed or physical (got %q)", cfg.WatchStreamMode)
+	}
+	if cfg.WatchScope != "namespace" && cfg.WatchScope != "cluster" {
+		return fmt.Errorf("--watch-scope must be namespace or cluster (got %q)", cfg.WatchScope)
+	}
+	if cfg.WatchScope == "namespace" && cfg.Namespaces <= 0 {
+		return fmt.Errorf("--namespaces must be positive for --watch-scope=namespace")
 	}
 	if cfg.WatchStartupTimeout <= 0 {
 		return fmt.Errorf("--watch-startup-timeout must be positive")
