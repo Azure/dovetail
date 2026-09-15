@@ -2,23 +2,28 @@
 // Licensed under the MIT License.
 
 // Package adminstore provides a lightweight PebbleDB-backed time-series metrics
-// store for the Dovetail admin dashboard. It is designed to be best-effort,
-// low-overhead, and bounded in disk usage.
+// store for the Dovetail admin dashboard. It is designed to be low-overhead
+// with best-effort disk usage limits.
 //
-// Keys use time-bucketed prefixes (category:timestamp) for natural ordering and
-// efficient range-delete cleanup. The store runs a background goroutine that
-// enforces the configured disk limit by evicting oldest time buckets.
+// Keys use time-bucketed prefixes (category:timestamp). The store runs a
+// background goroutine that evicts the oldest historical snapshots globally,
+// always preserving the highest uint64 timestamp bucket in each category. Latest
+// snapshots alone may exceed the disk limit; physical reclamation is asynchronous.
 package adminstore
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/pebble"
+
+	"github.com/Azure/dovetail/pkg/logger"
 )
 
 const (
@@ -246,68 +251,141 @@ func (s *Store) enforceDiskLimits() {
 		case <-s.enforceDone:
 			return
 		case <-ticker.C:
-			s.checkAndEnforceLimits()
+			result, err := s.checkAndEnforceLimits()
+			if err != nil {
+				logger.Debug("Failed to enforce admin metrics disk limit", "dir", s.dir, "max_disk_usage", s.maxDiskUsage, "error", err)
+			} else if result.deletedCount > 0 || result.exhausted {
+				logger.Debug("Enforced admin metrics disk limit", "dir", s.dir, "max_disk_usage", s.maxDiskUsage,
+					"deleted_count", result.deletedCount, "estimated_deleted_bytes", result.deletedBytes,
+					"protected_latest_bytes", result.protectedLatestBytes, "history_exhausted", result.exhausted)
+			}
 		}
 	}
 }
 
-// checkAndEnforceLimits checks current disk usage and deletes oldest entries
-// if the limit is exceeded.
-func (s *Store) checkAndEnforceLimits() {
+type evictionCandidate struct {
+	key    []byte
+	bucket uint64
+	size   int64
+}
+
+type evictionResult struct {
+	deletedCount         int
+	deletedBytes         int64
+	protectedLatestBytes int64
+	exhausted            bool
+}
+
+// checkAndEnforceLimits makes one best-effort pass using logical key/value sizes
+// as an estimate, not a promise of immediate physical disk reclamation.
+// Enforcement must be serialized. Writes may run concurrently: newer keys and
+// overwrites of protected latest buckets survive, but a selected historical
+// bucket may be deleted even if overwritten after collection.
+func (s *Store) checkAndEnforceLimits() (evictionResult, error) {
 	if s.closed.Load() {
-		return
+		return evictionResult{}, nil
 	}
 
 	metrics := s.db.Metrics()
 	diskUsage := int64(metrics.DiskSpaceUsage())
 
 	if diskUsage <= s.maxDiskUsage {
-		return
+		return evictionResult{}, nil
 	}
 
 	targetUsage := int64(float64(s.maxDiskUsage) * diskUsageTargetRatio)
 
-	// Find the oldest keys and delete time buckets until we're under target.
-	// We iterate from the beginning and collect category:timestamp prefixes
-	// to range-delete.
+	candidates, protectedBytes, err := s.collectEvictionCandidates()
+	if err != nil {
+		return evictionResult{}, err
+	}
+	return s.deleteHistorical(candidates, protectedBytes, diskUsage-targetUsage)
+}
+
+// collectEvictionCandidates uses one consistent iterator and retains only owned
+// keys and metadata, not payloads. No deletion is safe until the full scan and
+// iterator close succeed, because unseen keys may be a category's latest.
+func (s *Store) collectEvictionCandidates() ([]evictionCandidate, int64, error) {
 	iter, err := s.db.NewIter(nil)
 	if err != nil {
-		return
+		return nil, 0, fmt.Errorf("failed to create admin metrics eviction iterator: %w", err)
 	}
-	defer iter.Close()
 
-	// Collect unique time buckets (category:timestamp pairs) from oldest first
-	var deleteUpTo []byte
-	estimatedFreed := int64(0)
-	needed := diskUsage - targetUsage
-
+	var candidates []evictionCandidate
+	latest := make(map[string]evictionCandidate)
 	for iter.First(); iter.Valid(); iter.Next() {
 		key := iter.Key()
-		val, err := iter.ValueAndErr()
+		if len(key) < 9 || key[len(key)-9] != ':' {
+			err = fmt.Errorf("malformed admin metrics key %x", key)
+			break
+		}
+		var val []byte
+		val, err = iter.ValueAndErr()
 		if err != nil {
 			break
 		}
+		entry := evictionCandidate{
+			key:    bytes.Clone(key),
+			bucket: binary.BigEndian.Uint64(key[len(key)-8:]),
+			size:   int64(len(key)) + int64(len(val)),
+		}
+		// Decode from the fixed suffix: categories may be empty or contain
+		// colons, and their keys can interleave with other categories' keys.
+		category := string(key[:len(key)-9])
+		if previous, ok := latest[category]; ok {
+			if entry.bucket > previous.bucket {
+				candidates = append(candidates, previous)
+			} else {
+				candidates = append(candidates, entry)
+				continue
+			}
+		}
+		latest[category] = entry
+	}
+	if err = errors.Join(err, iter.Error(), iter.Close()); err != nil {
+		return nil, 0, fmt.Errorf("failed to collect admin metrics eviction candidates: %w", err)
+	}
 
-		estimatedFreed += int64(len(key) + len(val))
-		deleteUpTo = make([]byte, len(key))
-		copy(deleteUpTo, key)
+	var protectedBytes int64
+	for _, entry := range latest {
+		protectedBytes += entry.size
+	}
+	slices.SortFunc(candidates, func(a, b evictionCandidate) int {
+		if a.bucket < b.bucket {
+			return -1
+		}
+		if a.bucket > b.bucket {
+			return 1
+		}
+		return bytes.Compare(a.key, b.key)
+	})
+	return candidates, protectedBytes, nil
+}
 
-		if estimatedFreed >= needed {
+// deleteHistorical deletes only exact keys from a successful collection, so
+// concurrent inserts cannot become collateral damage from a range tombstone.
+func (s *Store) deleteHistorical(candidates []evictionCandidate, protectedBytes, needed int64) (evictionResult, error) {
+	result := evictionResult{protectedLatestBytes: protectedBytes, exhausted: len(candidates) == 0}
+	if needed <= 0 || len(candidates) == 0 {
+		return result, nil
+	}
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	for _, entry := range candidates {
+		if err := batch.Delete(entry.key, nil); err != nil {
+			return evictionResult{}, fmt.Errorf("failed to batch admin metrics eviction: %w", err)
+		}
+		result.deletedCount++
+		result.deletedBytes += entry.size
+		if result.deletedBytes >= needed {
 			break
 		}
 	}
-
-	if deleteUpTo != nil {
-		// Increment the last byte to make it an exclusive upper bound
-		upper := make([]byte, len(deleteUpTo)+1)
-		copy(upper, deleteUpTo)
-		upper[len(deleteUpTo)] = 0
-
-		// Range delete from the beginning up to the computed bound
-		if err := s.db.DeleteRange([]byte{0}, upper, pebble.NoSync); err != nil {
-			return // Best effort
-		}
+	if err := batch.Commit(pebble.NoSync); err != nil {
+		return evictionResult{}, fmt.Errorf("failed to commit admin metrics eviction: %w", err)
 	}
+	result.exhausted = result.deletedCount == len(candidates)
+	return result, nil
 }
 
 // makeKey creates a PebbleDB key from a category and timestamp.
