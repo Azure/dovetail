@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -408,7 +409,7 @@ func TestStoreHistoricalEvictionConcurrentChanges(t *testing.T) {
 func TestStoreHistoricalEvictionMalformedKey(t *testing.T) {
 	t.Parallel()
 	for _, key := range [][]byte{[]byte("z"), []byte("z!12345678")} {
-		t.Run(fmt.Sprintf("%x", key), func(t *testing.T) {
+		t.Run(hex.EncodeToString(key), func(t *testing.T) {
 			t.Parallel()
 			s := openEvictionTestStore(t, nil)
 			old := writeEvictionEntry(t, s, "a", 1, []byte("old"))

@@ -52,13 +52,6 @@ const (
 	// to stream historical events to a newly registered watcher.
 	historicalEventsTimeout = 5 * time.Second
 
-	// historicalEventsWatermarkTimeout is how long sendHistoricalEvents will wait
-	// for the watermark (SafeRevision) to catch up to the watcher's startRev.
-	// On follower instances, the watermark is updated asynchronously via pg_notify,
-	// so it may lag behind. This timeout ensures we don't wait forever if the
-	// watermark never advances (e.g., leader failure).
-	historicalEventsWatermarkTimeout = 30 * time.Second
-
 	// replayDeliveryTimeout bounds a channel-capacity wait before replay page
 	// admission or publication of the final progress marker.
 	// If the consumer (gRPC stream) cannot drain the channel within this
@@ -1939,14 +1932,15 @@ func buildFramedEventVariant(src *mvccpb.Event, includePrevKv bool) []byte {
 	return framed
 }
 
-// waitForSafeRevision blocks until SafeRevision() >= targetRev or a timeout/cancellation occurs.
-// On a follower instance the watermark (SafeRevision) is propagated asynchronously from the leader
-// via pg_notify. Subscribes to watermark updates via the WatermarkSubscriber interface for
-// prompt notification.
-// Returns the safe revision once it is >= targetRev, or an error on timeout/cancellation.
-func (b *DefaultBroadcaster) waitForSafeRevision(ctx context.Context, targetRev int64) (int64, error) {
-	waitCtx, cancel := context.WithTimeout(ctx, historicalEventsWatermarkTimeout)
-	defer cancel()
+// waitForSafeRevision retains no replay admission resources and waits for a fixed
+// committed target. Either owner cancels the wait; watermark lag has no deadline.
+func (b *DefaultBroadcaster) waitForSafeRevision(ctx context.Context, w *WatcherInfo, targetRev int64) error {
+	if err := replayContextError(ctx, w.ctx); err != nil {
+		return err
+	}
+	if b.store.SafeRevision() >= targetRev {
+		return replayContextError(ctx, w.ctx)
+	}
 
 	// Subscribe to watermark updates for efficient notification.
 	var subCh chan int64
@@ -1957,17 +1951,27 @@ func (b *DefaultBroadcaster) waitForSafeRevision(ctx context.Context, targetRev 
 		}
 	}
 
-	// Wait for safe revision using subscription notifications.
+	// Always poll: the safe revision can advance silently, even on stores with
+	// WaitForRevision. Notifications are only a prompt to recheck authoritative state.
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
 	for {
-		if rev := b.store.SafeRevision(); rev >= targetRev {
-			return rev, nil
+		if err := replayContextError(ctx, w.ctx); err != nil {
+			return err
+		}
+		if b.store.SafeRevision() >= targetRev {
+			return replayContextError(ctx, w.ctx)
 		}
 		select {
-		case <-waitCtx.Done():
-			return 0, fmt.Errorf("timed out waiting for safe revision to reach %d (current: %d): %w",
-				targetRev, b.store.SafeRevision(), waitCtx.Err())
-		case <-subCh:
-			// Watermark advanced — re-check.
+		case <-ctx.Done():
+			return replayContextError(ctx, w.ctx)
+		case <-w.ctx.Done():
+			return replayContextError(ctx, w.ctx)
+		case _, open := <-subCh:
+			if !open {
+				subCh = nil // Keep the original handle in the deferred unsubscribe.
+			}
+		case <-ticker.C:
 		}
 	}
 }
@@ -2048,6 +2052,12 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 		if err != nil {
 			return err
 		}
+		if page.pendingTarget > 0 {
+			if err := b.waitForSafeRevision(ctx, w, page.pendingTarget); err != nil {
+				return fmt.Errorf("failed to wait for historical revision %d: %w", page.pendingTarget, err)
+			}
+			continue
+		}
 		safeRev = page.high
 		if page.future {
 			return nil
@@ -2104,6 +2114,7 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 // replayPageResult carries only scalar scan proof across the admission boundary.
 type replayPageResult struct {
 	high, lastRevision, lastEventID int64
+	pendingTarget                   int64
 	full, newer, future             bool
 }
 
@@ -2130,7 +2141,7 @@ func (b *DefaultBroadcaster) admitReplayPage(ctx context.Context, w *WatcherInfo
 		subCh = ws.SubscribeWatermark()
 	}
 	defer func() {
-		if subCh != nil && (err != nil || page.full || page.future) {
+		if subCh != nil && (err != nil || page.full || page.future || page.pendingTarget > 0) {
 			ws.UnsubscribeWatermark(subCh)
 			subCh = nil
 		}
@@ -2146,6 +2157,12 @@ func (b *DefaultBroadcaster) admitReplayPage(ctx context.Context, w *WatcherInfo
 	if newPass && pageFrom == w.startRev {
 		w.advanceProducerComplete(min(high, w.startRev-1))
 		if high < w.startRev {
+			// Revision is a local committed counter, not cluster-wide proof. Only
+			// starts known committed here wait; genuinely future starts stay live.
+			if committed := b.store.Revision(); w.startRev <= committed {
+				page.pendingTarget = committed
+				return
+			}
 			page.future = true
 			return
 		}

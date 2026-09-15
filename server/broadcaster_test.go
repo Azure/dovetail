@@ -7,8 +7,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"math"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -4868,7 +4868,7 @@ func TestWatcherInfo_EventReadyDoesNotLoseWakeup(t *testing.T) {
 func TestWatchDeliveryStatsDrainCancelRace(t *testing.T) {
 	t.Parallel()
 	for _, terminal := range []bool{false, true} {
-		t.Run(fmt.Sprint(terminal), func(t *testing.T) {
+		t.Run(strconv.FormatBool(terminal), func(t *testing.T) {
 			t.Parallel()
 			b := &DefaultBroadcaster{}
 			for range 100 {

@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -150,7 +151,7 @@ func (s *postgresReplaySnapshot) ForEachEventInRevisionRangeFilteredAfter(ctx co
 	// alone would silently select the legacy fallback instead of the real SQL.
 	provider, ok := s.Snapshot.(backend.EventCursorSnapshot)
 	if !ok {
-		return fmt.Errorf("real PostgreSQL snapshot lacks EventCursorSnapshot")
+		return errors.New("real PostgreSQL snapshot lacks EventCursorSnapshot")
 	}
 	err := provider.ForEachEventInRevisionRangeFilteredAfter(ctx, min, high, after, limit, key, rangeEnd, func(event *backend.Event) bool {
 		// PostgreSQL owns/reuses callback data. Retain only copied metadata.
@@ -258,7 +259,7 @@ func (r *postgresReplayRun) admission(occupied, queued int) bool {
 
 func (r *postgresReplayRun) watch(t *testing.T, budget context.Context, key string, revision int64) {
 	t.Helper()
-	ch := r.f.cli.Watcher.Watch(r.ctx, key, clientv3.WithRev(revision), clientv3.WithCreatedNotify())
+	ch := r.f.cli.Watch(r.ctx, key, clientv3.WithRev(revision), clientv3.WithCreatedNotify())
 	select {
 	case response, ok := <-ch:
 		require.True(t, ok, "watch closed before Created")

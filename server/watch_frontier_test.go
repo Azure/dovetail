@@ -6,7 +6,7 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -224,11 +224,12 @@ func TestFrontierSendOwnership(t *testing.T) {
 					clear(revisions)
 				}
 				close(gate)
-				if outcome == "caller canceled" {
+				switch outcome {
+				case "caller canceled":
 					<-snd.done
-				} else if outcome == "failure" {
+				case "failure":
 					require.Error(t, <-result)
-				} else {
+				default:
 					require.NoError(t, <-result)
 				}
 				if outcome == "failure" {
@@ -250,7 +251,7 @@ func TestFrontierSendOwnership(t *testing.T) {
 func TestFrontierCompactionPresenceAndInitialization(t *testing.T) {
 	t.Parallel()
 	for _, start := range []int64{0, 5, 50} {
-		t.Run(fmt.Sprint(start), func(t *testing.T) {
+		t.Run(strconv.FormatInt(start, 10), func(t *testing.T) {
 			t.Parallel()
 			var safe atomic.Int64
 			safe.Store(20)
@@ -340,7 +341,7 @@ func TestFrontierLiveProof(t *testing.T) {
 func TestFrontierConsumerFilteredCompletion(t *testing.T) {
 	t.Parallel()
 	for _, pool := range []bool{false, true} {
-		t.Run(fmt.Sprint(pool), func(t *testing.T) {
+		t.Run(strconv.FormatBool(pool), func(t *testing.T) {
 			t.Parallel()
 			srv, w, mock := testBoundedWatchDelivery(t, 2)
 			msg := frontierEvent(10, 9)
@@ -427,7 +428,7 @@ func TestFrontierExplicitProgressInterleave(t *testing.T) {
 func TestFrontierReplayCapturedWatermark(t *testing.T) {
 	t.Parallel()
 	for _, scanError := range []bool{false, true} {
-		t.Run(fmt.Sprint(scanError), func(t *testing.T) {
+		t.Run(strconv.FormatBool(scanError), func(t *testing.T) {
 			t.Parallel()
 			var safe atomic.Int64
 			safe.Store(10)

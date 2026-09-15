@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -70,7 +71,7 @@ func (w *Watcher) Start(ctx context.Context) (context.CancelFunc, *sync.WaitGrou
 	}
 	if len(w.clients) == 0 {
 		cancel()
-		return cancel, wg, fmt.Errorf("watch client pool must not be empty")
+		return cancel, wg, errors.New("watch client pool must not be empty")
 	}
 	for i, cli := range w.clients {
 		if cli == nil {
@@ -255,7 +256,7 @@ func (w *Watcher) runWatch(ctx context.Context, watcher clientv3.Watcher, prefix
 			}
 			if err := resp.Err(); err != nil || resp.Canceled {
 				if err == nil {
-					err = fmt.Errorf("server canceled watch")
+					err = errors.New("server canceled watch")
 				}
 				// Publish before reporter locking or deferred cleanup can block.
 				recordFailure(fmt.Errorf("watch %s terminated: %w", prefix, err))

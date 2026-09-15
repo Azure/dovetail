@@ -542,7 +542,7 @@ func TestWatchPostgresIntegrationSendBackpressure(t *testing.T) {
 	channels := make(map[string]clientv3.WatchChan)
 	for _, key := range keys {
 		// cli.Watcher is shared by both logical watches, hence one physical RPC.
-		ch := cli.Watcher.Watch(ctx, key, clientv3.WithRev(first.revision), clientv3.WithCreatedNotify())
+		ch := cli.Watch(ctx, key, clientv3.WithRev(first.revision), clientv3.WithCreatedNotify())
 		created := receive(ch)
 		require.True(t, created.Created)
 		require.Empty(t, created.Events)

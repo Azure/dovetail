@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1057,7 +1058,7 @@ func TestReplayPageFailureCleansSubscription(t *testing.T) {
 func TestReplayPageAdmissionPrecedesFutureCheck(t *testing.T) {
 	t.Parallel()
 	for _, canceled := range []bool{false, true} {
-		t.Run(fmt.Sprint(canceled), func(t *testing.T) {
+		t.Run(strconv.FormatBool(canceled), func(t *testing.T) {
 			t.Parallel()
 			store := &replayPageStore{mockBroadcasterStorer: &mockBroadcasterStorer{}}
 			store.safe.Store(20)
@@ -1212,10 +1213,15 @@ func TestReplayPageCapacityWait(t *testing.T) {
 					case "watch cancel":
 						w.Cancel()
 					case "drain", "exact full drain":
+						// Keep replay from sampling capacity between the two drains.
+						lease, err := b.replayAdmission.acquire(ctx, w.ctx)
+						require.NoError(t, err)
+						defer lease.release()
 						for range cap(w.ch) {
 							_, ok := w.tryReceive()
 							require.True(t, ok)
 						}
+						lease.release()
 						synctest.Wait()
 						if exact {
 							require.Len(t, storage.calls, 2)
@@ -1279,7 +1285,7 @@ func TestReplayPageCapacityRecheckedAfterFIFO(t *testing.T) {
 func TestReplayPageUnexpectedPublicationFailure(t *testing.T) {
 	t.Parallel()
 	for _, canceled := range []bool{false, true} {
-		t.Run(fmt.Sprint(canceled), func(t *testing.T) {
+		t.Run(strconv.FormatBool(canceled), func(t *testing.T) {
 			t.Parallel()
 			storage := &replayCursorSnapshot{&replayLegacySnapshot{events: replayCursorEvents(2)}}
 			store := &replayPageStore{mockBroadcasterStorer: &mockBroadcasterStorer{

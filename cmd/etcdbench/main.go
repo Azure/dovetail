@@ -309,7 +309,7 @@ func main() {
 
 func createClients(cfg Config, count int) ([]*clientv3.Client, error) {
 	if count <= 0 {
-		return nil, fmt.Errorf("client count must be positive")
+		return nil, errors.New("client count must be positive")
 	}
 	tlsCfg, err := buildTLSConfig(cfg.TLS)
 	if err != nil {
