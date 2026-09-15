@@ -151,8 +151,14 @@ func (w *Watcher) Start(ctx context.Context) (context.CancelFunc, *sync.WaitGrou
 		// Cumulative integer boundaries preserve every subscription, even for
 		// small/non-round counts. Split the product to avoid integer overflow.
 		end := w.cfg.WatchCount/100*cumulativeShare + w.cfg.WatchCount%100*cumulativeShare/100
+		bucketStart := watchIdx
 		for ; watchIdx < end; watchIdx++ {
 			idx := watchIdx
+			prefix := wp.prefix
+			if w.cfg.WatchScope == "namespace" {
+				// Reset namespace assignment per resource; keep client assignment global.
+				prefix = fmt.Sprintf("%sns-%d/", prefix, (idx-bucketStart)%w.cfg.Namespaces)
+			}
 			consumers.Add(1)
 			go func() {
 				defer consumers.Done()
@@ -164,7 +170,7 @@ func (w *Watcher) Start(ctx context.Context) (context.CancelFunc, *sync.WaitGrou
 					watcher = w.newWatcher(w.clients[idx%len(w.clients)])
 					defer watcher.Close()
 				}
-				w.runWatch(watchCtx, watcher, wp.prefix, &states[idx], events, ready, recordFailure)
+				w.runWatch(watchCtx, watcher, prefix, &states[idx], events, ready, recordFailure)
 			}()
 		}
 	}
@@ -218,7 +224,7 @@ func (w *Watcher) Start(ctx context.Context) (context.CancelFunc, *sync.WaitGrou
 		wg.Wait()
 		return cancel, wg, fmt.Errorf("watch startup (%d/%d established): %w", w.established.Load(), w.cfg.WatchCount, err)
 	}
-	fmt.Printf("[watcher] Established %d logical watches (mode=%s, clients=%d)\n", w.established.Load(), w.cfg.WatchStreamMode, len(w.clients))
+	fmt.Printf("[watcher] Established %d logical watches (mode=%s, scope=%s, namespaces=%d, clients=%d)\n", w.established.Load(), w.cfg.WatchStreamMode, w.cfg.WatchScope, w.cfg.Namespaces, len(w.clients))
 	return cancel, wg, nil
 }
 

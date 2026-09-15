@@ -154,6 +154,7 @@ recently responding client are different observations. See
 | `--watches` | `10000` (`10` in delete mode) | Logical subscriptions, not physical streams. Zero disables subscriptions. |
 | `--clients` | `10` | Configured etcd client pool size. |
 | `--watch-stream-mode` | `multiplexed` | Share one `clientv3.Watcher` per client. `physical` creates a separate Watcher per logical subscription. |
+| `--watch-scope` | `namespace` | Watch one resource/namespace prefix per subscription. `cluster` watches the resource prefix across all namespaces, independently of stream mode. |
 | `--watch-startup-timeout` | `1m` | `WatchStartupTimeout`: deadline for all watch creation acknowledgements, including blocked creation calls. Not the established watch lifetime. |
 | `--watch-stale-after` | `30s` | Response-age threshold for observational stale counts. Never cancels a watch or proves disconnection. |
 
@@ -161,26 +162,82 @@ Startup succeeds only after every requested subscription has received a `Created
 response. A startup failure cancels and joins the benchmark's watch consumers.
 Successful watches remain under the workload context, not the startup timer.
 Watch count must be non-negative; client count and both timeouts must be positive.
+Scope must be `namespace` or `cluster` (empty is invalid); namespace scope also
+requires a positive `--namespaces`, even with zero watches. These checks run before
+CLI client creation and on direct watcher startup.
+
+Namespace scope is an operational default change from the previous cluster-wide
+resource prefixes. Within each resource bucket, logical subscriptions are assigned
+round-robin from `ns-0` through `ns-(namespaces-1)`, restarting at `ns-0` for every
+resource. Prefixes include the trailing slash: `/registry/pods/ns-1/` matches
+neither `/registry/pods/ns-10/` nor another resource. Cluster scope retains the
+previous prefixes byte-for-byte, such as `/registry/pods/`. Scope does not change
+the global round-robin client assignment or stream topology.
+
+The fixed watch shares are pods 50%, events 15%, services 10%, endpointslices 10%,
+deployments 5%, replicasets 5%, configmaps 3%, and secrets 2%. Cumulative integer
+bucket boundaries preserve the exact requested subscription count, including
+small or non-divisible counts. Within each resource, namespace counts differ by
+at most one. With 10,000 watches and 100 namespaces there are 800 distinct prefixes:
+each namespace has 50 pod, 15 event, 10 service, 10 endpointslice, 5 deployment,
+5 replicaset, 3 configmap, and 2 secret subscriptions. `--resources` customizes
+the dataset only; it does not adjust these hard-coded watch shares. Resource
+distribution, watch scope, and stream mode are separate dimensions.
 
 The watcher report distinguishes `launched`, `ever_established` (ever observed a
 creation response), and `open_channels` (returned channels still being consumed,
 including ones awaiting creation). `response_unknown` counts open channels with
 no response yet. `stale` counts open channels whose last known response exceeds
-the threshold; a quiet healthy watch can be stale. `last_response_age` is the age
+the threshold; a quiet healthy watch can be stale. Periodic reports and progress
+notifications are observations, not proof that every watch is live or caught up.
+`last_response_age` is the age
 of the most recent response across subscriptions, not the oldest watch's age.
 `progress` and `events` count client-observed notifications and events;
 `local_canceled`, `unexpected_closed`, `compacted`, and `terminal` distinguish
 consumer exit reasons. Internal client retries are not counted as reconnects.
 
 For historical benchmark comparisons, explicitly select
-`--watch-stream-mode=physical` to reproduce the old separate-Watcher topology.
+**both** `--watch-stream-mode=physical --watch-scope=cluster` to reproduce the
+previous physical-stream, cluster-wide workload. Physical stream mode alone no
+longer reproduces its scope or event fan-out.
 Physical mode isolates gRPC Watch streams, not TCP connections: subscriptions
 still share the configured client pool. A default multiplexed run is not directly
 comparable to an old physical-stream run with the same `--watches`: stream count,
-flow-control contention, and failure fan-out differ. Record the mode, client
-count, logical watch count, startup threshold, and stale threshold with results;
-use server metrics to observe actual stream counts. These topology flags do not
+flow-control contention, event fan-out, and failure fan-out differ. Record the mode,
+scope, namespace count, client count, logical watch count, startup threshold, and
+stale threshold with results; startup logs include scope and namespace count.
+Use server metrics to observe actual stream counts. These watch flags do not
 configure the separate `slowwatch` mode.
+
+#### Representative Scoped Run
+
+This is an explicit workload example, not a list of CLI defaults: 150,000 keys,
+100 namespaces, 2 KiB values, 10,000 logical watches, 10 clients per configured
+write/watch pool, 500 worker concurrency, and a ten-minute steady phase after
+seeding and watch attachment. It leaves the lease count unchanged while explicitly
+selecting a 60-second lease TTL and a five-minute watch startup deadline.
+
+```bash
+etcdbench --mode=full --endpoints=localhost:2379 \
+  --keys=150000 --namespaces=100 --value-size=2048 \
+  --watches=10000 --clients=10 --concurrency=500 \
+  --watch-stream-mode=multiplexed --watch-scope=namespace \
+  --watch-startup-timeout=5m --duration=10m \
+  --qps=500 --churn-ratio=1 --range-qps=50 --lease-ttl=60
+```
+
+Rate headroom depends on the server, transport, and successful mutation rate;
+`--qps` is not a total RPC or watch-delivery cap. This example targets 500 single-key
+CAS updates/s plus 50 two-key transactions/s during steady state, or approximately
+600 key mutations/s if all succeed. CAS reads, list traffic, and lease maintenance
+add work. With the unchanged dataset mix and mutations uniformly sampled across
+its keys and namespaces, mean fan-out is approximately **33.88** subscriptions per
+mutation for namespace scope, versus **3,388** for cluster scope. At 600 successful
+mutations/s that implies about 20,328 versus 2,032,800 event deliveries/s, before
+protocol overhead, bursts, and other traffic. This conditional estimate explains
+the scoped workload's lower delivery demand; it is not a throughput guarantee.
+Custom resource mixes, namespace skew, failed writes, or different rates change
+the estimate. No write-QPS, churn, read, or lease defaults are changed by watch scope.
 
 ### PostgreSQL Metrics
 Database health is critical for Dovetail performance.
