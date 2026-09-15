@@ -4,6 +4,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"time"
 )
@@ -146,7 +147,7 @@ func DefaultConfig() Config {
 
 func validateWatchConfig(cfg Config) error {
 	if cfg.WatchCount < 0 {
-		return fmt.Errorf("--watches must be non-negative")
+		return errors.New("--watches must be non-negative")
 	}
 	if cfg.WatchStreamMode != "multiplexed" && cfg.WatchStreamMode != "physical" {
 		return fmt.Errorf("--watch-stream-mode must be multiplexed or physical (got %q)", cfg.WatchStreamMode)
@@ -155,13 +156,13 @@ func validateWatchConfig(cfg Config) error {
 		return fmt.Errorf("--watch-scope must be namespace or cluster (got %q)", cfg.WatchScope)
 	}
 	if cfg.WatchScope == "namespace" && cfg.Namespaces <= 0 {
-		return fmt.Errorf("--namespaces must be positive for --watch-scope=namespace")
+		return errors.New("--namespaces must be positive for --watch-scope=namespace")
 	}
 	if cfg.WatchStartupTimeout <= 0 {
-		return fmt.Errorf("--watch-startup-timeout must be positive")
+		return errors.New("--watch-startup-timeout must be positive")
 	}
 	if cfg.WatchStaleAfter <= 0 {
-		return fmt.Errorf("--watch-stale-after must be positive")
+		return errors.New("--watch-stale-after must be positive")
 	}
 	return nil
 }

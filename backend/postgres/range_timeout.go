@@ -19,7 +19,7 @@ import (
 // disables statement_timeout. PostgreSQL accepts at most MaxInt32 milliseconds.
 func rangeTimeoutMilliseconds(remaining time.Duration, admin int64) (int64, error) {
 	if remaining <= 0 {
-		return 0, fmt.Errorf("Range deadline expired: %w", context.DeadlineExceeded)
+		return 0, fmt.Errorf("range deadline expired: %w", context.DeadlineExceeded)
 	}
 	ms := int64(remaining / time.Millisecond)
 	if remaining%time.Millisecond != 0 {
@@ -45,7 +45,7 @@ func (tx *rangeTimeoutTx) setRangeTimeout(ctx context.Context) error {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("Range context ended: %w", err)
+		return fmt.Errorf("range context ended: %w", err)
 	}
 	if !tx.adminLoaded {
 		// pg_settings.setting is numeric milliseconds, unlike SHOW's unit strings.
@@ -56,7 +56,7 @@ func (tx *rangeTimeoutTx) setRangeTimeout(ctx context.Context) error {
 	}
 	timeout := tx.adminTimeout
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("Range context ended after reading statement timeout: %w", err)
+		return fmt.Errorf("range context ended after reading statement timeout: %w", err)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		// Recompute after the settings query has consumed part of the budget.
@@ -67,7 +67,7 @@ func (tx *rangeTimeoutTx) setRangeTimeout(ctx context.Context) error {
 		}
 	}
 	// SET must complete separately, before PostgreSQL starts the serving SQL.
-	if _, err := tx.Tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", timeout)); err != nil {
+	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", timeout)); err != nil {
 		return fmt.Errorf("failed to set Range statement timeout: %w", err)
 	}
 	return nil
@@ -180,7 +180,7 @@ func (r *rangeRows) Close() {
 	r.statement.cancel()
 	r.Rows.Close()
 	if err := r.Rows.Err(); r.err == nil && err != nil {
-		r.err = fmt.Errorf("Range row iteration failed: %w", err)
+		r.err = fmt.Errorf("range row iteration failed: %w", err)
 	}
 	r.statement.close()
 }
@@ -210,7 +210,7 @@ func (r *rangeRows) Err() error {
 		return r.err
 	}
 	if err := r.Rows.Err(); err != nil {
-		return fmt.Errorf("Range row iteration failed: %w", err)
+		return fmt.Errorf("range row iteration failed: %w", err)
 	}
 	return nil
 }

@@ -347,10 +347,10 @@ type Server struct {
 
 func NewServer(opts *Options) (*Server, error) {
 	if opts.RangeRequestTimeout < 0 {
-		return nil, fmt.Errorf("range-request-timeout must not be negative")
+		return nil, errors.New("range-request-timeout must not be negative")
 	}
 	if opts.RangeRequestMaxTimeout < 0 {
-		return nil, fmt.Errorf("range-request-max-timeout must not be negative")
+		return nil, errors.New("range-request-max-timeout must not be negative")
 	}
 	if err := validateRangeEncodingOptions(opts); err != nil {
 		return nil, err

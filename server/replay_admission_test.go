@@ -5,7 +5,7 @@ package server
 
 import (
 	"context"
-	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -67,7 +67,7 @@ func receiveReplayLease(t *testing.T, result <-chan replayAcquireResult) *replay
 func TestReplayAdmissionFIFO(t *testing.T) {
 	t.Parallel()
 	for _, limit := range []int{1, 3} {
-		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+		t.Run(strconv.Itoa(limit), func(t *testing.T) {
 			t.Parallel()
 			a := newReplayAdmission(limit)
 			var held []*replayLease

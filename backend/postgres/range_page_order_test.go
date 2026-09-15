@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -148,7 +149,7 @@ func pageOrderPayload(id int64) []byte {
 
 func TestPageOrderExactPageBoundaries(t *testing.T) {
 	for _, partitioned := range []bool{false, true} {
-		t.Run(fmt.Sprint(partitioned), func(t *testing.T) {
+		t.Run(strconv.FormatBool(partitioned), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			conn := pageOrderFixture(t, ctx, partitioned)
@@ -198,7 +199,7 @@ func TestPageOrderExactPageBoundaries(t *testing.T) {
 
 func TestPageOrderCandidateParity(t *testing.T) {
 	for _, partitioned := range []bool{false, true} {
-		t.Run(fmt.Sprint(partitioned), func(t *testing.T) {
+		t.Run(strconv.FormatBool(partitioned), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
 			conn := pageOrderFixture(t, ctx, partitioned)
@@ -209,7 +210,7 @@ func TestPageOrderCandidateParity(t *testing.T) {
 					kind = 1
 				}
 				id := int64(len(events) + 1)
-				events = append(events, DirectLatestRow{Key: key, Value: []byte(fmt.Sprint(id)), EventID: id, Revision: rev, ModRevision: rev, CreateRevision: 1, Version: id, EventType: kind})
+				events = append(events, DirectLatestRow{Key: key, Value: []byte(strconv.FormatInt(id, 10)), EventID: id, Revision: rev, ModRevision: rev, CreateRevision: 1, Version: id, EventType: kind})
 			}
 			for i := 0; i < 620; i++ {
 				key := []byte(fmt.Sprintf("k%04d", i))

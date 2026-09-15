@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1184,10 +1185,9 @@ func TestWatchSendPoolFairness(t *testing.T) {
 			srv, hot, hotStream := testBoundedWatchDelivery(t, 2)
 			peer := NewWatcherInfo(2, 1, []byte("key"), nil, false, false, nil)
 			defer peer.Cancel()
-			peerStream := hotStream
 			snd := hot.snd.Load()
 			if !sameRPC {
-				peerStream = &mockWatchStream{ctx: hotStream.ctx}
+				peerStream := &mockWatchStream{ctx: hotStream.ctx}
 				snd = newTestStreamSender(peerStream, nil)
 				defer func() { snd.closeSender(); <-snd.done }()
 			}
@@ -2970,7 +2970,7 @@ func TestWatchDeliveryStallReturnsUnavailableAndCleansMultiplexer(t *testing.T) 
 func TestStreamSenderStallAndWatchdogFirstWins(t *testing.T) {
 	t.Parallel()
 	for _, watchdogFirst := range []bool{false, true} {
-		t.Run(fmt.Sprint(watchdogFirst), func(t *testing.T) {
+		t.Run(strconv.FormatBool(watchdogFirst), func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()

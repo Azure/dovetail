@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -545,7 +546,7 @@ func TestCapAutoCompactionRevision(t *testing.T) {
 func TestCompactionAutoAdvance_PersistedRevisionMonotonic(t *testing.T) {
 	t.Parallel()
 	for _, bound := range []int64{0, 40, 50, 60} {
-		t.Run(fmt.Sprint(bound), func(t *testing.T) {
+		t.Run(strconv.FormatInt(bound, 10), func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()

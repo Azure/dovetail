@@ -18,13 +18,14 @@ import (
 	"testing"
 	"time"
 
-	postgresbackend "github.com/Azure/dovetail/backend/postgres"
-	"github.com/Azure/dovetail/server"
-
 	"github.com/anishathalye/porcupine"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
+
+	postgresbackend "github.com/Azure/dovetail/backend/postgres"
+	"github.com/Azure/dovetail/server"
 )
 
 // testMutex ensures tests run sequentially to avoid cluster ID mismatches
@@ -2104,61 +2105,106 @@ func TestServer_Compact(t *testing.T) {
 		require.Equal(t, "value3", string(getResp.Kvs[0].Value))
 	})
 
-	t.Run("CompactWithWatch", func(t *testing.T) {
-		keyPrefix := t.Name() + "/"
-
-		// Create initial revision
-		resp1, err := cli.Put(ctx, keyPrefix+"key", "initial")
-		require.NoError(t, err)
-
-		// Create more revisions
-		resp2, err := cli.Put(ctx, keyPrefix+"key", "second")
-		require.NoError(t, err)
-
-		resp3, err := cli.Put(ctx, keyPrefix+"key", "third")
-		require.NoError(t, err)
-		currentRevision := resp3.Header.Revision
-
-		// Open a watch from a revision that will be compacted
-		watchChan := cli.Watch(ctx, keyPrefix+"key", clientv3.WithRev(resp1.Header.Revision), clientv3.WithCreatedNotify())
-
-		// Wait for the watch to be established before compacting
-		waitForWatchCreated(t, watchChan, 10*time.Second)
-
-		// Compact past the watch start revision
-		_, err = cli.Compact(ctx, resp2.Header.Revision)
-		require.NoError(t, err)
-
-		// The watch should receive a compaction response
-		select {
-		case watchResp := <-watchChan:
-			if watchResp.Err() != nil {
-				require.Contains(t, watchResp.Err().Error(), "required revision has been compacted")
-			} else if watchResp.CompactRevision > 0 {
-				require.Greater(t, watchResp.CompactRevision, int64(0))
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("Expected watch to be notified of compaction")
+	t.Run("CompactPreservesCaughtUpWatch", func(t *testing.T) {
+		// Pin Compact and Watch to the same instance, independent of peer propagation.
+		epCli := mustSingleEndpointClient(t, cli.Endpoints()[0])
+		defer epCli.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		key := t.Name() + "/key"
+		values := []string{"initial", "second", "third"}
+		var revisions []int64
+		for _, value := range values {
+			resp, err := epCli.Put(ctx, key, value)
+			require.NoError(t, err)
+			revisions = append(revisions, resp.Header.Revision)
 		}
 
-		// Create a new watch from current revision - should work
-		newWatchChan := cli.Watch(ctx, keyPrefix+"key", clientv3.WithRev(currentRevision+1), clientv3.WithCreatedNotify())
+		watchChan := epCli.Watch(ctx, key, clientv3.WithRev(revisions[0]), clientv3.WithCreatedNotify())
+		created := waitForWatchCreated(t, watchChan, 10*time.Second)
+		require.NoError(t, created.Err())
+		require.False(t, created.Canceled)
+		require.Empty(t, created.Events)
 
-		// Wait for the watch to be established before writing
-		waitForWatchCreated(t, newWatchChan, 10*time.Second)
+		// Consume and verify every historical event before compacting. Created alone
+		// does not prove that the watch has caught up.
+		historyTimeout := time.NewTimer(2 * time.Second)
+		defer historyTimeout.Stop()
+		for received := 0; received < len(values); {
+			select {
+			case resp, ok := <-watchChan:
+				require.True(t, ok, "watch closed before historical delivery")
+				require.NoError(t, resp.Err())
+				require.False(t, resp.Canceled)
+				require.False(t, resp.Created, "same watch must be created only once")
+				require.Zero(t, resp.CompactRevision)
+				require.NotEmpty(t, resp.Events)
+				for _, event := range resp.Events {
+					require.Less(t, received, len(values), "unexpected historical event")
+					require.Equal(t, clientv3.EventTypePut, event.Type)
+					require.NotNil(t, event.Kv)
+					require.Equal(t, key, string(event.Kv.Key))
+					require.Equal(t, values[received], string(event.Kv.Value))
+					require.Equal(t, revisions[received], event.Kv.ModRevision)
+					received++
+				}
+			case <-historyTimeout.C:
+				t.Fatal("timed out waiting for historical watch events")
+			}
+		}
 
-		// Set a new value
-		_, err = cli.Put(ctx, keyPrefix+"key", "after-compact")
+		_, err := epCli.Compact(ctx, revisions[1])
+		require.NoError(t, err)
+		putResp, err := epCli.Put(ctx, key, "after-compact")
 		require.NoError(t, err)
 
-		// Should receive the new change
 		select {
-		case watchResp := <-newWatchChan:
-			require.NoError(t, watchResp.Err())
-			require.Len(t, watchResp.Events, 1)
-			require.Equal(t, "after-compact", string(watchResp.Events[0].Kv.Value))
+		case resp, ok := <-watchChan:
+			require.True(t, ok, "same watch closed after compaction")
+			require.NoError(t, resp.Err())
+			require.False(t, resp.Canceled)
+			require.False(t, resp.Created, "same watch must be created only once")
+			require.Zero(t, resp.CompactRevision)
+			require.Len(t, resp.Events, 1)
+			event := resp.Events[0]
+			require.Equal(t, clientv3.EventTypePut, event.Type)
+			require.NotNil(t, event.Kv)
+			require.Equal(t, key, string(event.Kv.Key))
+			require.Equal(t, "after-compact", string(event.Kv.Value))
+			require.Equal(t, putResp.Header.Revision, event.Kv.ModRevision)
 		case <-time.After(2 * time.Second):
-			t.Fatal("Expected to receive watch event")
+			t.Fatal("timed out waiting for post-compaction event on the same watch")
+		}
+	})
+
+	t.Run("CompactRejectsNewHistoricalWatch", func(t *testing.T) {
+		// The rejection must observe the marker on the instance that compacted.
+		epCli := mustSingleEndpointClient(t, cli.Endpoints()[0])
+		defer epCli.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		key := t.Name() + "/key"
+		first, err := epCli.Put(ctx, key, "initial")
+		require.NoError(t, err)
+		second, err := epCli.Put(ctx, key, "second")
+		require.NoError(t, err)
+		compactRevision := second.Header.Revision
+		require.Less(t, first.Header.Revision, compactRevision)
+		_, err = epCli.Compact(ctx, compactRevision)
+		require.NoError(t, err)
+
+		watchChan := epCli.Watch(ctx, key, clientv3.WithRev(first.Header.Revision))
+		select {
+		case resp, ok := <-watchChan:
+			require.True(t, ok, "channel closure is not a compaction response")
+			require.NoError(t, ctx.Err(), "local cancellation must not satisfy the test")
+			require.ErrorIs(t, resp.Err(), rpctypes.ErrCompacted)
+			require.True(t, resp.Canceled)
+			require.False(t, resp.Created)
+			require.Equal(t, compactRevision, resp.CompactRevision)
+			require.Empty(t, resp.Events)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for an explicit compaction response")
 		}
 	})
 
