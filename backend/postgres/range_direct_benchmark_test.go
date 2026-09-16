@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Azure/dovetail/backend"
@@ -119,6 +120,8 @@ func (r *benchmarkDirectRows) Values() ([]any, error) {
 func (r *benchmarkDirectRows) RawValues() [][]byte { return r.raw[:] }
 
 func (r *benchmarkDirectRows) Conn() *pgx.Conn { return nil }
+
+func (rows *benchmarkDirectRows) TypeMap() *pgtype.Map { return nil }
 
 func BenchmarkScanDirectLatestRowsSynthetic(b *testing.B) {
 	for _, tc := range []struct {
