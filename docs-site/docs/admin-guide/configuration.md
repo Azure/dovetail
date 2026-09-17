@@ -72,9 +72,9 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | `--postgres-max-connections` | `DOVETAIL_POSTGRES_MAX_CONNECTIONS` | `0` | Total usable PostgreSQL connections for this Dovetail instance. `0` detects the server limit; detection failure uses compiled defaults. |
 | `--write-pool-max-conns` | `DOVETAIL_WRITE_POOL_MAX_CONNS` | auto (`100` with fallback budget) | Maximum connections in write pool. |
 | `--write-pool-min-conns` | `DOVETAIL_WRITE_POOL_MIN_CONNS` | auto (up to `10`) | Minimum connections in write pool. |
-| `--read-pool-max-conns` | `DOVETAIL_READ_POOL_MAX_CONNS` | auto (`150` with fallback budget) | Read-side connection envelope before the watch pool is carved out. |
+| `--read-pool-max-conns` | `DOVETAIL_READ_POOL_MAX_CONNS` | auto (`149` with fallback budget) | Read-side connection envelope before the watch pool is carved out. |
 | `--read-pool-min-conns` | `DOVETAIL_READ_POOL_MIN_CONNS` | auto (up to `10`) | Minimum connections in the shared read pool. |
-| `--lease-pool-max-conns` | `DOVETAIL_LEASE_POOL_MAX_CONNS` | auto (`128` with fallback budget) | Maximum connections in dedicated lease pool (0 = use write pool). |
+| `--lease-pool-max-conns` | `DOVETAIL_LEASE_POOL_MAX_CONNS` | auto (`127` with fallback budget) | Maximum connections in dedicated lease pool (0 = use write pool). |
 | `--lease-pool-min-conns` | `DOVETAIL_LEASE_POOL_MIN_CONNS` | auto (up to `5`) | Minimum connections kept warm in lease pool. |
 | `--pool-acquire-timeout` | `DOVETAIL_POOL_ACQUIRE_TIMEOUT` | `30s` | Max time to wait for a pool connection when caller has no deadline. |
 
@@ -93,7 +93,7 @@ Pool defaults are calculated first. Explicit pool flags or environment variables
 dovetail --postgres-max-connections=120 --lease-pool-max-conns=20
 ```
 
-If the resulting write + read envelope + lease maxima exceed 120, startup fails with a breakdown. A lower override leaves capacity unused. The dedicated watch pool is carved from the read envelope, so it is not counted a second time.
+Two connections are reserved inside the total for revision control (minimum warm connections: zero). If write + read envelope + lease + control maxima exceed 120, startup fails with a breakdown. A lower override leaves capacity unused. The dedicated watch pool is carved from the read envelope, so it is not counted a second time. See [revision fencing](../operations/revision-fencing.md) for required offline initialization.
 
 Keep `--write-pool-max-conns` near `--write-executors × --write-max-inflight-batches` when the database budget permits it. Dovetail logs a warning when the resolved write pool is smaller.
 :::
@@ -112,8 +112,8 @@ Keep `--write-pool-max-conns` near `--write-executors × --write-max-inflight-ba
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--leader-heartbeat-interval` | `DOVETAIL_LEADER_HEARTBEAT_INTERVAL` | `1s` | Interval between leader heartbeats. |
-| `--leader-lease-timeout` | `DOVETAIL_LEADER_LEASE_TIMEOUT` | `5s` | Timeout before leader lease expires. |
+| `--leader-heartbeat-interval` | `DOVETAIL_LEADER_HEARTBEAT_INTERVAL` | `5s` | Interval between leader heartbeats. |
+| `--leader-lease-timeout` | `DOVETAIL_LEADER_LEASE_TIMEOUT` | `15s` | Timeout before leader lease expires. |
 | `--grpc-address` | `DOVETAIL_GRPC_ADDRESS` | `127.0.0.1:50051` | Address for the internal revision-service gRPC listener. Defaults to loopback; override with a routable host:port for multi-instance deployments. Requires mTLS when `--client-cert-auth` is enabled. |
 
 ### Logging Flags
@@ -193,7 +193,7 @@ Keep `--write-pool-max-conns` near `--write-executors × --write-max-inflight-ba
 |:---|:---|:---|:---|
 | `--sequence-bump-size` | `DOVETAIL_SEQUENCE_BUMP_SIZE` | `100000` | Increment size when bumping the sequence. |
 | `--sequence-bump-threshold` | `DOVETAIL_SEQUENCE_BUMP_THRESHOLD` | `50000` | How close to upperBound before triggering a bump. |
-| `--watermark-sync-interval` | `DOVETAIL_WATERMARK_SYNC_INTERVAL` | `100ms` | How often the watermark is synced to the database. |
+| `--watermark-sync-interval` | `DOVETAIL_WATERMARK_SYNC_INTERVAL` | `20ms` | Durable revision discovery poll interval. |
 | `--stuck-watermark-threshold` | `DOVETAIL_STUCK_WATERMARK_THRESHOLD` | `100` | Pending heap size above which we check for stuck watermark. |
 | `--stuck-watermark-timeout` | `DOVETAIL_STUCK_WATERMARK_TIMEOUT` | `5s` | How long the watermark must be stuck before recovery. |
 

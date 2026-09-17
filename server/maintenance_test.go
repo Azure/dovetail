@@ -69,13 +69,13 @@ func (m *mockMaintenanceStorer) WatchSnapshot(ctx context.Context) (*Snapshot, e
 func (m *mockMaintenanceStorer) CompactEvents(ctx context.Context, rev int64) error {
 	panic("not implemented")
 }
-func (m *mockMaintenanceStorer) RegisterExactWatch(key []byte) int64        { return 0 }
-func (m *mockMaintenanceStorer) RegisterPrefixWatch(prefix []byte) int64    { return 0 }
-func (m *mockMaintenanceStorer) RegisterRangeWatch(start, end []byte) int64 { return 0 }
-func (m *mockMaintenanceStorer) UnregisterExactWatch(key []byte)            {}
-func (m *mockMaintenanceStorer) UnregisterPrefixWatch(prefix []byte)        {}
-func (m *mockMaintenanceStorer) UnregisterRangeWatch(start, end []byte)     {}
-func (m *mockMaintenanceStorer) WatchRegistryStats() WatchStats             { return WatchStats{} }
+func (m *mockMaintenanceStorer) RegisterExactWatch(key []byte) (int64, error)        { return 0, nil }
+func (m *mockMaintenanceStorer) RegisterPrefixWatch(prefix []byte) (int64, error)    { return 0, nil }
+func (m *mockMaintenanceStorer) RegisterRangeWatch(start, end []byte) (int64, error) { return 0, nil }
+func (m *mockMaintenanceStorer) UnregisterExactWatch(key []byte)                     {}
+func (m *mockMaintenanceStorer) UnregisterPrefixWatch(prefix []byte)                 {}
+func (m *mockMaintenanceStorer) UnregisterRangeWatch(start, end []byte)              {}
+func (m *mockMaintenanceStorer) WatchRegistryStats() WatchStats                      { return WatchStats{} }
 func (m *mockMaintenanceStorer) WatchRegistryPatternStats() []WatchPatternInfo {
 	return nil
 }

@@ -52,6 +52,19 @@ services:
     networks:
       - dovetail-net
 
+  fencing-init:
+    build: .
+    entrypoint: ["/dovetail-ctl"]
+    command: ["db", "fencing-init", "--confirm-offline", "--dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable"]
+    environment:
+      GOLANG_PROTOBUF_REGISTRATION_CONFLICT: warn
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - dovetail-net
+
   dovetail:
     build: .
     container_name: dovetail-server
@@ -83,8 +96,8 @@ services:
       - --cert-file=/etc/dovetail/certs/server.crt
       - --key-file=/etc/dovetail/certs/server.key
     depends_on:
-      postgres:
-        condition: service_healthy
+      fencing-init:
+        condition: service_completed_successfully
     restart: unless-stopped
     networks:
       - dovetail-net

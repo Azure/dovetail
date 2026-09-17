@@ -39,6 +39,7 @@ func NewDBCommand() *cobra.Command {
 	cmd.AddCommand(NewDBLeasesCommand())
 	cmd.AddCommand(NewDBWatchCommand())
 	cmd.AddCommand(NewDBResetCommand())
+	cmd.AddCommand(NewDBFencingInitCommand())
 
 	return cmd
 }

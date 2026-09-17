@@ -311,17 +311,22 @@ func (ws *watchSession) handleRequest(req *etcdserverpb.WatchRequest) error {
 		// This enables efficient watch scanning by writing matching events to dedicated indexes.
 		// version > 0 means a new pattern was created; version == 0 means refcount increment.
 		var patternVersion int64
+		var registrationErr error
 		if len(t.CreateRequest.RangeEnd) == 0 {
 			// Single key watch (exact match)
-			patternVersion = s.store.RegisterExactWatch(t.CreateRequest.Key)
+			patternVersion, registrationErr = s.store.RegisterExactWatch(t.CreateRequest.Key)
 		} else {
 			if isPrefixWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd) {
 				// This is a prefix watch
-				patternVersion = s.store.RegisterPrefixWatch(t.CreateRequest.Key)
+				patternVersion, registrationErr = s.store.RegisterPrefixWatch(t.CreateRequest.Key)
 			} else {
 				// This is a range watch [start, end)
-				patternVersion = s.store.RegisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
+				patternVersion, registrationErr = s.store.RegisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
 			}
+		}
+
+		if registrationErr != nil {
+			return status.Error(codes.Unavailable, "watch pattern registration failed")
 		}
 
 		// Wait for peer instances to acknowledge the new pattern before
@@ -334,7 +339,16 @@ func (ws *watchSession) handleRequest(req *etcdserverpb.WatchRequest) error {
 				syncTimeout = defaultWatchSyncTimeout
 			}
 			wr := s.store.(*Store).watchRegistry
-			wr.WaitForPeerAck(ws.w.Context(), patternVersion, syncTimeout)
+			if err := wr.WaitForPeerAck(ws.w.Context(), patternVersion, syncTimeout); err != nil {
+				if len(t.CreateRequest.RangeEnd) == 0 {
+					s.store.UnregisterExactWatch(t.CreateRequest.Key)
+				} else if isPrefixWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd) {
+					s.store.UnregisterPrefixWatch(t.CreateRequest.Key)
+				} else {
+					s.store.UnregisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
+				}
+				return status.Error(codes.Unavailable, "watch pattern synchronization failed")
+			}
 		}
 
 		// Convert etcd filters to mvccpb filters.

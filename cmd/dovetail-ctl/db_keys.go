@@ -409,6 +409,13 @@ func runKeysDelete(flags dbFlags, prefix, start, end string, dryRun, force bool,
 		})
 		return nil
 	}
+	state, err := backend.RevisionManager().LoadRevisionState(ctx)
+	if err != nil {
+		return err
+	}
+	if state.Active {
+		return fmt.Errorf("direct key deletion is unavailable for revision-fenced databases; use the KV API or confirmed offline reset")
+	}
 
 	// Confirm deletion
 	if !force {

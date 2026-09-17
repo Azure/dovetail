@@ -44,11 +44,12 @@ func NewSnapshotCommand() *cobra.Command {
 // NewSnapshotRestoreCommand creates the snapshot restore command
 func NewSnapshotRestoreCommand() *cobra.Command {
 	var (
-		dsn       string
-		endpoints []string
-		force     bool
-		dryRun    bool
-		timeout   time.Duration
+		dsn            string
+		endpoints      []string
+		force          bool
+		dryRun         bool
+		confirmOffline bool
+		timeout        time.Duration
 	)
 
 	cmd := &cobra.Command{
@@ -60,8 +61,8 @@ This command reads a bbolt snapshot file (created by etcdctl snapshot save) and
 imports all keys, values, and leases into the PostgreSQL database.
 
 Two modes are supported:
-  --endpoints: Stream the snapshot to a running dovetail server via gRPC (preferred)
-  --dsn: Connect directly to PostgreSQL (offline restore, server must be stopped)
+  --endpoints: Legacy gRPC restore (rejected by revision-fenced servers)
+  --dsn: Offline restore; stop ALL processes and writers, then use --confirm-offline
 
 By default, the restore will fail if the database contains existing data.
 Use --force to clear existing data before restoring.
@@ -78,10 +79,13 @@ Examples:
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			snapshotPath := args[0]
+			if dryRun {
+				return runSnapshotRestore(snapshotPath, dsn, force, true, timeout, confirmOffline)
+			}
 			if len(endpoints) > 0 {
 				return runSnapshotRestoreGRPC(snapshotPath, endpoints, force, timeout)
 			}
-			return runSnapshotRestore(snapshotPath, dsn, force, dryRun, timeout)
+			return runSnapshotRestore(snapshotPath, dsn, force, dryRun, timeout, confirmOffline)
 		},
 	}
 
@@ -89,6 +93,7 @@ Examples:
 	cmd.Flags().StringSliceVar(&endpoints, "endpoints", nil, "Dovetail server endpoints (for gRPC restore)")
 	cmd.Flags().BoolVar(&force, "force", false, "Clear existing data before restore")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Report what would be restored without modifying the database")
+	cmd.Flags().BoolVar(&confirmOffline, "confirm-offline", false, "Attest all processes and writers are stopped (required for fenced databases)")
 	cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Minute, "Timeout for the restore operation")
 
 	return cmd
@@ -464,7 +469,7 @@ func runSnapshotVerify(snapshotPath string) error {
 	return nil
 }
 
-func runSnapshotRestore(snapshotPath, dsn string, force, dryRun bool, timeout time.Duration) error {
+func runSnapshotRestore(snapshotPath, dsn string, force, dryRun bool, timeout time.Duration, confirmOffline bool) error {
 	fmt.Printf("Restoring snapshot from: %s\n", snapshotPath)
 
 	// Dry-run only needs the snapshot file, not a database connection
@@ -496,8 +501,9 @@ func runSnapshotRestore(snapshotPath, dsn string, force, dryRun bool, timeout ti
 
 	// Create restorer
 	opts := snapshot.RestoreOptions{
-		Force:  force,
-		DryRun: dryRun,
+		Force:          force,
+		DryRun:         dryRun,
+		ConfirmOffline: confirmOffline,
 	}
 	restorer := snapshot.NewRestorer(backend.GetPool(), opts)
 

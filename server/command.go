@@ -1376,6 +1376,10 @@ func waitForCommitSkewWindow(ctx context.Context, store *Store, control commitSk
 
 // executeBatchGroup executes a group of non-conflicting commands in a single backend transaction
 func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
+	return cq.executeFencedBatchGroup(batch)
+}
+
+func (cq *CommandQueue) executeLegacyBatchGroup(batch *BatchGroup) func() {
 	if len(batch.commands) == 0 {
 		return nil
 	}
@@ -1709,19 +1713,19 @@ func (cq *CommandQueue) prefetchBatchKeys(ctx context.Context, store *Store, txn
 
 	// Fast path: If no commands need PrevKv or current values, use metadata-only query (no value transfer)
 	if !needsPrevKv && !needsValue {
-		return cq.prefetchMetadataOnly(ctx, txn.backendTxn, keyStrs, keysList)
+		return cq.prefetchMetadataOnly(ctx, txn.reader(), keyStrs, keysList)
 	}
 
 	// Slow path: at least one command needs PrevKv/value. Read the full prior
 	// version (value + metadata) directly from kv_latest — no event cache, no
 	// second hop to kv_events.
-	return cq.prefetchWithValues(ctx, txn.backendTxn, keyStrs, keysList)
+	return cq.prefetchWithValues(ctx, txn.reader(), keyStrs, keysList)
 }
 
 // prefetchWithValues fetches each key's current (prior) version — including the
 // value — directly from kv_latest and builds PrefetchedData. This is the PrevKv
 // path; it does not touch the event cache or kv_events.
-func (cq *CommandQueue) prefetchWithValues(ctx context.Context, txn backend.Txn, keyStrs []string, keysList [][]byte) (map[string]*PrefetchedData, error) {
+func (cq *CommandQueue) prefetchWithValues(ctx context.Context, txn transactionReader, keyStrs []string, keysList [][]byte) (map[string]*PrefetchedData, error) {
 	events, err := txn.BatchGetLatestEvents(ctx, keysList)
 	if err != nil {
 		return nil, err
@@ -1760,7 +1764,7 @@ func (cq *CommandQueue) prefetchWithValues(ctx context.Context, txn backend.Txn,
 
 // prefetchMetadataOnly uses a single join query to fetch only metadata (no values).
 // This is the fast path when no commands in the batch need PrevKv.
-func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Txn, keyStrs []string, keysList [][]byte) (map[string]*PrefetchedData, error) {
+func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn transactionReader, keyStrs []string, keysList [][]byte) (map[string]*PrefetchedData, error) {
 	// Use BatchGetLatestMetadata for a single query returning only metadata
 	metadata, err := txn.BatchGetLatestMetadata(ctx, keysList)
 	if err != nil {
@@ -2230,6 +2234,11 @@ func (c *TxnCommand) collectKeys(operations []*etcdserverpb.RequestOp, keys map[
 				keys[string(req.RequestDeleteRange.RangeEnd)] = struct{}{}
 			}
 		case *etcdserverpb.RequestOp_RequestTxn:
+			for _, cmp := range req.RequestTxn.Compare {
+				if len(cmp.Key) > 0 {
+					keys[string(cmp.Key)] = struct{}{}
+				}
+			}
 			c.collectKeys(req.RequestTxn.Success, keys)
 			c.collectKeys(req.RequestTxn.Failure, keys)
 		}
@@ -2250,6 +2259,13 @@ func (c *TxnCommand) NeedsValue() bool {
 	for _, cmp := range c.request.Compare {
 		if cmp.Target == etcdserverpb.Compare_VALUE {
 			return true
+		}
+	}
+	for _, branch := range [][]*etcdserverpb.RequestOp{c.request.Success, c.request.Failure} {
+		for _, op := range branch {
+			if nested := op.GetRequestTxn(); nested != nil && (&TxnCommand{request: nested}).NeedsValue() {
+				return true
+			}
 		}
 	}
 	return false

@@ -7,12 +7,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/Azure/dovetail/backend"
-
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Azure/dovetail/backend"
 )
 
 // Ensure Transaction implements backend.Txn
@@ -20,16 +22,34 @@ var _ backend.Txn = (*Transaction)(nil)
 
 // Transaction implements the backend.Txn interface
 type Transaction struct {
+	ownedConn *pgxpool.Conn
+	fenced    *revisionTx
 	tx        pgx.Tx
 	ctx       context.Context // Context for cancellation
 	mu        sync.RWMutex
 	committed bool
 }
 
+// TransactionOutcome reports durable knowledge, not merely cleanup success.
+func (t *Transaction) TransactionOutcome() backend.TransactionOutcome {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.fenced != nil {
+		return t.fenced.outcome
+	}
+	if t.committed {
+		return backend.RevisionOutcomeCommitted
+	}
+	return backend.RevisionOutcomePending
+}
+
 // Commit commits the transaction.
 func (t *Transaction) Commit(ctx context.Context) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.ownedConn != nil {
+		defer t.ownedConn.Release()
+	}
 
 	if t.committed {
 		return errors.New("transaction already committed")
@@ -47,6 +67,9 @@ func (t *Transaction) Commit(ctx context.Context) error {
 func (t *Transaction) Rollback() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.ownedConn != nil {
+		defer t.ownedConn.Release()
+	}
 
 	if t.committed {
 		return nil // Already committed, nothing to rollback
@@ -95,13 +118,17 @@ func (t *Transaction) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (
 
 	// Single-hop metadata read from kv_latest, joined to kv_events for the value
 	// (the source of truth). kv_latest no longer stores the value inline.
-	rows, err := t.tx.Query(ctx, `
+	query := `
 		SELECT l.event_id, l.revision, l.key, e.value, l.event_type,
 		       COALESCE(l.lease_id, 0), l.create_revision, l.mod_revision, l.version, COALESCE(l.prev_event_id, 0)
 		FROM kv_latest l
 		JOIN kv_events e ON l.event_id = e.event_id
 		WHERE l.key = ANY($1::bytea[]) AND l.event_type = 0
-	`, byteaArray(keys))
+	`
+	if t.fenced != nil && t.fenced.preparation != nil {
+		query = strings.Replace(query, " AND l.event_type = 0", "", 1)
+	}
+	rows, err := t.tx.Query(ctx, query, byteaArray(keys))
 	if err != nil {
 		return nil, fmt.Errorf("failed to batch get latest events: %w", err)
 	}
@@ -116,6 +143,9 @@ func (t *Transaction) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (
 			return nil, fmt.Errorf("failed to scan event row: %w", err)
 		}
 		result[string(event.Key)] = event
+		if event.EventType == EventTypeDelete {
+			delete(result, string(event.Key))
+		}
 	}
 
 	if err := rows.Err(); err != nil {
@@ -236,6 +266,16 @@ func (t *Transaction) ForEachDeleteCandidate(ctx context.Context, startKey, endK
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", limit)
 	}
+	if t.fenced != nil && len(endKey) == 1 && endKey[0] == 0 {
+		query = strings.Replace(query, "l.key >= $1 AND l.key < $2", "l.key >= $1", 1)
+		args = args[:1]
+	}
+	prepared := t.fenced != nil && t.fenced.preparation != nil
+	if prepared {
+		// Renewal must invalidate a lease-dependent decision even if the same
+		// live keys are returned on both sides of the epoch guard.
+		query = strings.Replace(query, "FROM kv_latest l", ", le.expires_at FROM kv_latest l", 1)
+	}
 
 	rows, err := t.tx.Query(ctx, query, args...)
 	if err != nil {
@@ -246,7 +286,17 @@ func (t *Transaction) ForEachDeleteCandidate(ctx context.Context, startKey, endK
 	var count int64
 	for rows.Next() {
 		var c backend.DeleteCandidate
-		if needPrevKv {
+		if prepared {
+			dest := []any{&c.Key, &c.EventID, &c.CreateRevision, &c.ModRevision, &c.Version, &c.LeaseID}
+			if needPrevKv {
+				dest = append(dest, &c.Value)
+			}
+			var expiresAt *time.Time
+			dest = append(dest, &expiresAt)
+			if err := rows.Scan(dest...); err != nil {
+				return count, fmt.Errorf("failed to scan delete candidate: %w", err)
+			}
+		} else if needPrevKv {
 			if err := rows.Scan(&c.Key, &c.EventID, &c.CreateRevision, &c.ModRevision, &c.Version, &c.LeaseID, &c.Value); err != nil {
 				return count, fmt.Errorf("failed to scan delete candidate: %w", err)
 			}
@@ -354,6 +404,18 @@ func (t *Transaction) SetCompactedRevision(ctx context.Context, revision int64) 
 // Returns the event_id of the inserted event.
 func (t *Transaction) PutEvent(ctx context.Context, revision int64, key, value []byte, leaseID int64,
 	createRevision, modRevision, version int64) (int64, error) {
+	if t.fenced != nil {
+		statements := 2
+		if leaseID != 0 {
+			statements++
+		}
+		if err := t.fenced.preflight(statements, true); err != nil {
+			return 0, err
+		}
+		if err := t.fenced.validateRevision(ctx, revision); err != nil {
+			return 0, err
+		}
+	}
 	// Insert event into kv_events
 	var eventID int64
 	err := t.tx.QueryRow(ctx, `
@@ -401,6 +463,18 @@ func (t *Transaction) PutEvent(ctx context.Context, revision int64, key, value [
 // Returns the event_id of the inserted event.
 func (t *Transaction) DeleteEvent(ctx context.Context, revision int64, key []byte,
 	createRevision, modRevision, version int64, leaseID int64) (int64, error) {
+	if t.fenced != nil {
+		statements := 2
+		if leaseID != 0 {
+			statements++
+		}
+		if err := t.fenced.preflight(statements, true); err != nil {
+			return 0, err
+		}
+		if err := t.fenced.validateRevision(ctx, revision); err != nil {
+			return 0, err
+		}
+	}
 	// Insert delete event into kv_events (tombstone)
 	var eventID int64
 	err := t.tx.QueryRow(ctx, `
@@ -444,9 +518,20 @@ func (t *Transaction) DeleteEvent(ctx context.Context, revision int64, key []byt
 
 // CommitBatch atomically commits a batch of events, watch indexes, and lease operations.
 // For regular Transaction (already in a transaction), this sends a batch and commits.
-func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchRequest) (*backend.CommitBatchResult, error) {
+func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchRequest) (result *backend.CommitBatchResult, resultErr error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	commitAttempted := false
+	alreadyFinished := t.fenced != nil && t.fenced.finished
+	defer func() {
+		if resultErr != nil && !alreadyFinished && !commitAttempted && t.fenced != nil && t.fenced.preparation == nil {
+			t.fenced.outcome = backend.RevisionOutcomeAborted
+			resultErr = &backend.RevisionOutcomeError{Outcome: backend.RevisionOutcomeAborted, Err: resultErr}
+		}
+	}()
+	if t.ownedConn != nil {
+		defer t.ownedConn.Release()
+	}
 	defer func() {
 		if !t.committed {
 			rollbackWithTimeout(t.tx)
@@ -456,9 +541,22 @@ func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchR
 	if t.committed {
 		return nil, errors.New("transaction already committed")
 	}
+	if t.fenced != nil && t.fenced.preparation != nil {
+		return t.commitPreparation(ctx, req)
+	}
+	if req != nil {
+		if t.fenced != nil && req.RevisionToken != t.fenced.token {
+			t.fenced.failure = backend.ErrRevisionToken
+			return nil, backend.ErrRevisionToken
+		}
+		if t.fenced == nil && req.RevisionToken != (backend.RevisionToken{}) {
+			return nil, backend.ErrRevisionToken
+		}
+	}
 
 	if req == nil || req.IsEmpty() {
 		// Nothing to do, just commit the empty transaction
+		commitAttempted = true
 		if err := t.tx.Commit(ctx); err != nil {
 			return nil, fmt.Errorf("failed to commit transaction: %w", err)
 		}
@@ -466,165 +564,46 @@ func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchR
 		return &backend.CommitBatchResult{}, nil
 	}
 
-	batch := &pgx.Batch{}
-	var maxRevision int64
-
-	// Add event inserts (puts and deletes)
-	for _, ev := range req.Events {
-		if ev.Revision > maxRevision {
-			maxRevision = ev.Revision
+	plan, err := buildCommitPlan(req, t.fenced != nil)
+	if err != nil {
+		return nil, err
+	}
+	if t.fenced != nil && plan.revisionToken != t.fenced.token {
+		t.fenced.failure = backend.ErrRevisionToken
+		return nil, backend.ErrRevisionToken
+	}
+	if t.fenced != nil {
+		if err := t.fenced.preflight(len(plan.statements)+len(plan.prerequisites), true); err != nil {
+			return nil, err
 		}
-
-		var eventType backend.EventType
-		if ev.IsDelete {
-			eventType = backend.EventTypeDelete
-		} else {
-			eventType = backend.EventTypePut
+		if err := t.fenced.validateCommitPrerequisites(ctx, plan); err != nil {
+			return nil, err
 		}
-
-		queueEventMutation(batch, ev, eventType, req.TrackLiveTransitions)
-
-		// If lease attached, insert into kv_key_leases
-		if ev.LeaseID != 0 {
-			batch.Queue(`INSERT INTO kv_key_leases (lease_id, key) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-				ev.LeaseID, ev.Key)
-		}
-	}
-
-	// Add watch index writes (bulk unnest)
-	queueWatchIndexUnnest(batch, req.WatchIndexes)
-
-	// Add lease grants — use PostgreSQL now() for clock consistency with
-	// keepalive (also uses now()) and expiry detection (expires_at <= now()).
-	for _, grant := range req.LeaseGrants {
-		batch.Queue(`INSERT INTO kv_leases (lease_id, ttl_seconds, expires_at) VALUES ($1, $2, now() + interval '1 second' * $3)`,
-			grant.LeaseID, grant.TTLSeconds, grant.TTLSeconds)
-	}
-
-	// Add lease keepalives
-	for _, leaseID := range req.LeaseKeepalives {
-		batch.Queue(`UPDATE kv_leases SET expires_at = now() + interval '1 second' * ttl_seconds WHERE lease_id = $1`, leaseID)
-	}
-
-	// Add lease deletes (unconditional, e.g. explicit revoke)
-	for _, leaseID := range req.LeaseDeletes {
-		batch.Queue(`DELETE FROM kv_leases WHERE lease_id = $1`, leaseID)
-	}
-
-	// Add conditional lease expiry deletes (compare-and-delete: only delete if
-	// the lease is still past its TTL, so a lease renewed concurrently by a
-	// keepalive between expiry selection and this commit is not wrongly removed).
-	for _, leaseID := range req.LeaseExpiryDeletes {
-		batch.Queue(`DELETE FROM kv_leases WHERE lease_id = $1 AND expires_at <= now()`, leaseID)
-	}
-
-	// Bulk cleanup kv_key_leases for deleted leases.
-	// When a lease is deleted, its key-lease mappings in kv_key_leases become orphaned.
-	// Clean them up in a single bulk DELETE instead of per-key cleanup. Includes both
-	// revoke and expiry deletes; cleaning a mapping for a renewed-and-thus-surviving
-	// lease is harmless — the mapping is re-created on the next write to that key.
-	hasLeaseKeyCleanup := len(req.LeaseDeletes) > 0 || len(req.LeaseExpiryDeletes) > 0
-	if hasLeaseKeyCleanup {
-		leaseKeyCleanupIDs := make([]int64, 0, len(req.LeaseDeletes)+len(req.LeaseExpiryDeletes))
-		leaseKeyCleanupIDs = append(leaseKeyCleanupIDs, req.LeaseDeletes...)
-		leaseKeyCleanupIDs = append(leaseKeyCleanupIDs, req.LeaseExpiryDeletes...)
-		batch.Queue(`DELETE FROM kv_key_leases WHERE lease_id = ANY($1::bigint[])`, leaseKeyCleanupIDs)
-	}
-
-	// Send the batch
-	results := t.tx.SendBatch(ctx, batch)
-	var transitions []backend.LiveTransition
-	if req.TrackLiveTransitions {
-		transitions = make([]backend.LiveTransition, 0, len(req.Events))
-	}
-
-	// Process results in queue order.
-	for _, ev := range req.Events {
-		if req.TrackLiveTransitions {
-			if _, err := results.Exec(); err != nil {
-				results.Close()
-				return nil, fmt.Errorf("failed to lock event key: %w", err)
-			}
-		}
-		if req.TrackLiveTransitions {
-			var wasLive, isLive bool
-			if err := results.QueryRow().Scan(&wasLive, &isLive); err != nil {
-				results.Close()
-				return nil, fmt.Errorf("failed to execute batched event: %w", err)
-			}
-			transitions = append(transitions, backend.LiveTransition{
-				Revision: ev.Revision,
-				Key:      append([]byte(nil), ev.Key...),
-				WasLive:  wasLive,
-				IsLive:   isLive,
-			})
-		} else if _, err := results.Exec(); err != nil {
-			results.Close()
-			return nil, fmt.Errorf("failed to execute batched event: %w", err)
-		}
-
-		// Process lease mapping insert result if lease was attached
-		if ev.LeaseID != 0 {
-			if _, err := results.Exec(); err != nil {
-				results.Close()
-				return nil, fmt.Errorf("failed to insert lease mapping: %w", err)
+		for _, revision := range plan.revisions {
+			if err := t.fenced.validateRevision(ctx, revision); err != nil {
+				return nil, err
 			}
 		}
 	}
-
-	// Process watch index bulk insert result
-	if len(req.WatchIndexes) > 0 {
-		if _, err := results.Exec(); err != nil {
-			results.Close()
-			return nil, fmt.Errorf("watch index bulk write failed: %w", err)
-		}
+	results := t.tx.SendBatch(ctx, plan.queue())
+	result, err = plan.consume(results)
+	closeErr := results.Close()
+	if t.fenced != nil && closeErr != nil && err == nil {
+		err = closeErr
 	}
-
-	// Process lease operation results
-	for range req.LeaseGrants {
-		if _, err := results.Exec(); err != nil {
-			results.Close()
-			return nil, fmt.Errorf("lease grant failed: %w", err)
-		}
+	if err != nil {
+		return nil, err
 	}
-	for range req.LeaseKeepalives {
-		if _, err := results.Exec(); err != nil {
-			results.Close()
-			return nil, fmt.Errorf("lease keepalive failed: %w", err)
-		}
-	}
-	for range req.LeaseDeletes {
-		if _, err := results.Exec(); err != nil {
-			results.Close()
-			return nil, fmt.Errorf("lease delete failed: %w", err)
-		}
-	}
-	for range req.LeaseExpiryDeletes {
-		if _, err := results.Exec(); err != nil {
-			results.Close()
-			return nil, fmt.Errorf("lease expiry delete failed: %w", err)
-		}
-	}
-	if hasLeaseKeyCleanup {
-		if _, err := results.Exec(); err != nil {
-			results.Close()
-			return nil, fmt.Errorf("lease key cleanup failed: %w", err)
-		}
-	}
-
-	results.Close()
 
 	// Commit the transaction
+	commitAttempted = true
 	if err := t.tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
 	t.committed = true
 
-	return &backend.CommitBatchResult{
-		MaxRevision:     maxRevision,
-		LiveTransitions: transitions,
-	}, nil
+	return result, nil
 }
 
 const eventMutationAdvisorySeed int64 = 4922247773505538380
@@ -681,7 +660,7 @@ func queueEventMutation(batch *pgx.Batch, ev backend.EventWrite, eventType backe
 func (t *Transaction) GrantLease(ctx context.Context, leaseID int64, ttlSeconds int32) error {
 	_, err := t.tx.Exec(ctx, `
 		INSERT INTO kv_leases (lease_id, ttl_seconds, expires_at)
-		VALUES ($1, $2, now() + interval '1 second' * $3)
+		VALUES ($1, $2, now() + interval '1 second' * $3::INTEGER)
 	`, leaseID, ttlSeconds, ttlSeconds)
 	if err != nil {
 		return fmt.Errorf("failed to grant lease: %w", err)
@@ -785,6 +764,10 @@ func (t *Transaction) KeepaliveLeaseNew(ctx context.Context, leaseID int64) erro
 // returning the ttl of each lease that existed (keyed by lease ID). Lease IDs
 // absent from the map did not exist.
 func (t *Transaction) KeepaliveLeasesBatch(ctx context.Context, leaseIDs []int64) (map[int64]int32, error) {
+	if t.fenced != nil && t.fenced.preparation != nil && !t.fenced.preparation.sealed {
+		t.fenced.failure = backend.ErrRevisionPlanRequired
+		return nil, t.fenced.failure
+	}
 	renewed := make(map[int64]int32, len(leaseIDs))
 	if len(leaseIDs) == 0 {
 		return renewed, nil

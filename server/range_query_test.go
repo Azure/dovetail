@@ -398,10 +398,10 @@ func TestSingleKeyStateless_FiltersBeyondResponseRevision(t *testing.T) {
 			wantFiltered:     true,
 		},
 		{
-			name:             "zero response revision does not filter",
+			name:             "zero response revision excludes physical data",
 			eventModRevision: 1001,
 			responseRevision: 0,
-			wantFiltered:     false,
+			wantFiltered:     true,
 		},
 	}
 
@@ -410,7 +410,7 @@ func TestSingleKeyStateless_FiltersBeyondResponseRevision(t *testing.T) {
 			t.Parallel()
 
 			// Simulate the filter condition from range_query.go
-			filtered := tt.responseRevision > 0 && tt.eventModRevision > tt.responseRevision
+			filtered := tt.eventModRevision > tt.responseRevision
 			if filtered != tt.wantFiltered {
 				t.Errorf("filtered = %v, want %v (eventModRevision=%d, responseRevision=%d)",
 					filtered, tt.wantFiltered, tt.eventModRevision, tt.responseRevision)

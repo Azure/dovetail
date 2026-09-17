@@ -394,7 +394,7 @@ func (s *Server) compareInt64(a, b int64, result etcdserverpb.Compare_CompareRes
 func (s *Server) executeOperation(ctx context.Context, txn *Transaction, op *etcdserverpb.RequestOp, revision int64) (*etcdserverpb.ResponseOp, error) {
 	switch req := op.Request.(type) {
 	case *etcdserverpb.RequestOp_RequestRange:
-		resp, err := s.executeRangeInTxn(ctx, req.RequestRange, revision, false)
+		resp, err := s.executePreparedRange(ctx, txn, req.RequestRange, revision)
 		if err != nil {
 			return nil, err
 		}
@@ -531,6 +531,17 @@ func (s *Server) executeDeleteRangeInTxn(ctx context.Context, txn *Transaction, 
 			}
 
 			kv := keyValueFromPacked(packed)
+			if txn.prepared != nil && kv.Lease > 0 {
+				if _, pending := txn.pendingLatest[string(request.Key)]; pending {
+					alive, err := txn.prepared.IsLeaseAlive(ctx, kv.Lease)
+					if err != nil {
+						return nil, err
+					}
+					if !alive {
+						return response, nil
+					}
+				}
+			}
 
 			prev, err := s.deleteKey(ctx, kv, packed.EventID(), revision, txn)
 			if err != nil {
@@ -545,6 +556,10 @@ func (s *Server) executeDeleteRangeInTxn(ctx context.Context, txn *Transaction, 
 			}
 		}
 		return response, nil
+	}
+
+	if txn.prepared != nil {
+		return s.executePreparedDeleteRange(ctx, txn, request, revision)
 	}
 
 	// Range delete: stream candidates to avoid loading all into memory at once.

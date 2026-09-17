@@ -77,21 +77,27 @@ func TestResolvePoolSizing(t *testing.T) {
 		wantErr   string
 	}{
 		{
+			name:  "production 497 includes two control connections",
+			total: 497,
+			want: ResolvedPoolSizing{ControlMax: 2, Total: 497, WriteMax: 131, WriteMin: 10, ReadEnvelopeMax: 196,
+				ReadMax: 147, ReadMin: 10, WatchMax: 49, WatchMin: 24, LeaseMax: 168, LeaseMin: 5, ReplayConcurrency: 14, Allocated: 497},
+		},
+		{
 			name:  "current default budget preserves current pool sizes",
 			total: 378,
 			want: ResolvedPoolSizing{
-				Total: 378, WriteMax: 100, WriteMin: 10, ReadEnvelopeMax: 150,
-				ReadMax: 113, ReadMin: 10, WatchMax: 37, WatchMin: 18,
-				LeaseMax: 128, LeaseMin: 5, ReplayConcurrency: 11, Allocated: 378,
+				ControlMax: 2, Total: 378, WriteMax: 100, WriteMin: 10, ReadEnvelopeMax: 149,
+				ReadMax: 112, ReadMin: 10, WatchMax: 37, WatchMin: 18,
+				LeaseMax: 127, LeaseMin: 5, ReplayConcurrency: 11, Allocated: 378,
 			},
 		},
 		{
 			name:  "rounding preserves total",
 			total: 100,
 			want: ResolvedPoolSizing{
-				Total: 100, WriteMax: 26, WriteMin: 10, ReadEnvelopeMax: 40,
-				ReadMax: 30, ReadMin: 10, WatchMax: 10, WatchMin: 5,
-				LeaseMax: 34, LeaseMin: 5, ReplayConcurrency: 4, Allocated: 100,
+				ControlMax: 2, Total: 100, WriteMax: 26, WriteMin: 10, ReadEnvelopeMax: 39,
+				ReadMax: 30, ReadMin: 10, WatchMax: 9, WatchMin: 4,
+				LeaseMax: 33, LeaseMin: 5, ReplayConcurrency: 4, Allocated: 100,
 			},
 		},
 		{
@@ -102,9 +108,9 @@ func TestResolvePoolSizing(t *testing.T) {
 				LeaseMax: PoolSizeOverride{Value: 0, Set: true},
 			},
 			want: ResolvedPoolSizing{
-				Total: 100, WriteMax: 20, WriteMin: 10, ReadEnvelopeMax: 40,
-				ReadMax: 30, ReadMin: 10, WatchMax: 10, WatchMin: 5,
-				LeaseMax: 0, LeaseMin: 0, ReplayConcurrency: 4, Allocated: 60, Unused: 40,
+				ControlMax: 2, Total: 100, WriteMax: 20, WriteMin: 10, ReadEnvelopeMax: 39,
+				ReadMax: 30, ReadMin: 10, WatchMax: 9, WatchMin: 4,
+				LeaseMax: 0, LeaseMin: 0, ReplayConcurrency: 4, Allocated: 61, Unused: 39,
 			},
 		},
 		{
@@ -117,9 +123,9 @@ func TestResolvePoolSizing(t *testing.T) {
 				ReadMin:  PoolSizeOverride{Value: 7, Set: true},
 			},
 			want: ResolvedPoolSizing{
-				Total: 100, WriteMax: 26, WriteMin: 10, ReadEnvelopeMax: 40,
-				ReadMax: 32, ReadMin: 7, WatchMax: 8, WatchMin: 3,
-				LeaseMax: 34, LeaseMin: 5, ReplayConcurrency: 5, Allocated: 100,
+				ControlMax: 2, Total: 100, WriteMax: 26, WriteMin: 10, ReadEnvelopeMax: 39,
+				ReadMax: 31, ReadMin: 7, WatchMax: 8, WatchMin: 3,
+				LeaseMax: 33, LeaseMin: 5, ReplayConcurrency: 5, Allocated: 100,
 			},
 		},
 		{

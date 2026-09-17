@@ -640,8 +640,8 @@ func main() {
 	rootCmd.Flags().BoolVar(&writeTimerFlushMode, "write-flush-mode-timer", false, "Intentionally accumulate writes until the batch wait expires")
 
 	// Leader election flags
-	rootCmd.Flags().StringVar(&leaderHeartbeatInterval, "leader-heartbeat-interval", "1s", "Interval between leader heartbeats (default: 1s)")
-	rootCmd.Flags().StringVar(&leaderLeaseTimeout, "leader-lease-timeout", "5s", "Timeout before leader lease expires (default: 5s)")
+	rootCmd.Flags().StringVar(&leaderHeartbeatInterval, "leader-heartbeat-interval", "5s", "Interval between leader heartbeats (default: 5s)")
+	rootCmd.Flags().StringVar(&leaderLeaseTimeout, "leader-lease-timeout", "15s", "Timeout before leader lease expires (default: 15s)")
 	rootCmd.Flags().StringVar(&grpcAddress, "grpc-address", "127.0.0.1:50051", "Address for the internal revision-service gRPC listener (defaults to loopback; override for multi-instance deployments)")
 
 	// Admin UI flags
@@ -705,7 +705,7 @@ func main() {
 	// Revision sequencer tuning flags (C5)
 	rootCmd.Flags().Int64Var(&sequenceBumpSize, "sequence-bump-size", 100000, "How much to increment the sequence when bumping (default: 100000)")
 	rootCmd.Flags().Int64Var(&sequenceBumpThreshold, "sequence-bump-threshold", 50000, "How close to upperBound before triggering a bump (default: 50000)")
-	rootCmd.Flags().StringVar(&watermarkSyncInterval, "watermark-sync-interval", "100ms", "How often the watermark is synced to the database (default: 100ms)")
+	rootCmd.Flags().StringVar(&watermarkSyncInterval, "watermark-sync-interval", "20ms", "Durable revision discovery poll interval (default: 20ms)")
 	rootCmd.Flags().Int64Var(&stuckWatermarkThreshold, "stuck-watermark-threshold", 100, "Pending heap size above which we check for stuck watermark (default: 100)")
 	rootCmd.Flags().StringVar(&stuckWatermarkTimeout, "stuck-watermark-timeout", "5s", "How long the watermark must be stuck before recovery (default: 5s)")
 
@@ -1168,6 +1168,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		}
 
 		poolCfg := postgresbackend.PoolConfig{
+			ControlMaxConns:         poolSizing.ControlMax,
 			WriteMaxConns:           poolSizing.WriteMax,
 			WriteMinConns:           poolSizing.WriteMin,
 			ReadMaxConns:            poolSizing.ReadMax,
@@ -1194,6 +1195,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		}
 		backendImpl = pgBackend
 		logger.Info("Using PostgreSQL backend", "dsn_source", dsnSource,
+			"controlPoolMaxConns", poolCfg.ControlMaxConns,
 			"writePoolMaxConns", poolCfg.WriteMaxConns,
 			"writePoolMinConns", poolCfg.WriteMinConns,
 			"readPoolMaxConns", poolCfg.ReadMaxConns,

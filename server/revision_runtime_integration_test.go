@@ -1,0 +1,1090 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	"github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/backend/postgres"
+	"github.com/Azure/dovetail/pkg/etcderrors"
+	"github.com/Azure/dovetail/pkg/snapshot"
+	pb "github.com/Azure/dovetail/proto"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
+)
+
+// Uses a unique disposable database and ephemeral listener ports. It never
+// starts/stops shared compose stacks or uses the main integration-test fixture.
+func TestRevisionRuntimeProduction(t *testing.T) {
+	t.Run("Transactions", func(t *testing.T) {
+		for _, group := range []string{"Basic", "NestedDeletes", "CrossCommand"} {
+			t.Run(group, func(t *testing.T) { testRevisionRuntimeProduction(t, group) })
+		}
+	})
+	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "ShutdownDrain", "Recovery", "Offline"} {
+		t.Run(group, func(t *testing.T) {
+			if group == "Recovery" {
+				for _, child := range []string{"TakeoverAndUnknown", "VisibilityAndRelinquish"} {
+					t.Run(child, func(t *testing.T) { testRevisionRuntimeProduction(t, child) })
+				}
+				return
+			}
+			testRevisionRuntimeProduction(t, group)
+		})
+	}
+}
+
+func testRevisionRuntimeProduction(t *testing.T, group string) {
+	if testing.Short() {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	dsn := os.Getenv("DOVETAIL_REVISION_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set DOVETAIL_REVISION_TEST_DSN")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, dsn)
+	require.NoError(t, err)
+	defer admin.Close(context.Background())
+	name := "runtime_" + uuid.NewString()
+	var citus bool
+	require.NoError(t, admin.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='citus')`).Scan(&citus))
+	_, err = admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize())
+	require.NoError(t, err)
+	defer func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		_, err := admin.Exec(cleanupCtx, "DROP DATABASE "+pgx.Identifier{name}.Sanitize())
+		require.NoError(t, err)
+	}()
+	databaseDSN := dsn + " database=" + name
+	if len(dsn) >= 8 && (dsn[:8] == "postgres") {
+		parsed, err := url.Parse(dsn)
+		require.NoError(t, err)
+		parsed.Path = "/" + name
+		databaseDSN = parsed.String()
+	}
+	if citus {
+		owned, err := pgx.Connect(ctx, databaseDSN)
+		require.NoError(t, err)
+		_, err = owned.Exec(ctx, `CREATE EXTENSION citus`)
+		closeErr := owned.Close(ctx)
+		require.NoError(t, err)
+		require.NoError(t, closeErr)
+	}
+	var clients []*grpc.ClientConn
+	var servers []*Server
+	var backends []*postgres.Backend
+	defer func() {
+		var cleanupErr error
+		for i := len(clients) - 1; i >= 0; i-- {
+			cleanupErr = errors.Join(cleanupErr, clients[i].Close())
+		}
+		cleanupErr = errors.Join(cleanupErr, closeRuntimeFixtureServers(servers))
+		for i := len(backends) - 1; i >= 0; i-- {
+			cleanupErr = errors.Join(cleanupErr, backends[i].Close())
+		}
+		if cleanupErr != nil {
+			t.Errorf("runtime fixture cleanup: %v", cleanupErr)
+		}
+	}()
+	newBackend := func() *postgres.Backend {
+		be, err := postgres.NewBackend(databaseDSN, postgres.PoolConfig{WriteMaxConns: 6, ReadMaxConns: 6, LeasePoolMaxConns: 2})
+		require.NoError(t, err)
+		backends = append(backends, be)
+		return be
+	}
+	be := newBackend()
+	if citus {
+		require.Equal(t, postgres.PGFlavorCitus, be.Features(ctx).Flavor)
+	}
+	manager, err := postgres.NewRevisionCoordinator(ctx, be.GetControlPool(), backend.RevisionExecutionLimits{MaxStatements: 21, StatementTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second})
+	require.NoError(t, err)
+	state, err := manager.LoadRevisionState(ctx)
+	require.NoError(t, err)
+	require.False(t, state.Active, "backend constructor must not initialize fencing")
+	uninitialized, err := NewServer(&Options{Backend: newBackend(), ListenAddress: "127.0.0.1:0", NotifyMode: "poll", LeaderElection: &LeaderElectionConfig{GRPCAddress: "127.0.0.1:0"}})
+	require.NoError(t, err)
+	servers = append(servers, uninitialized)
+	require.ErrorIs(t, uninitialized.Open(ctx), backend.ErrRevisionFencingInactive)
+	_, err = manager.BootstrapRevisionFencing(ctx, true)
+	require.NoError(t, err)
+	require.NoError(t, be.RefreshRevisionFencingConnections(true))
+	started := 0
+	activationControl := &fixtureActivationControl{}
+	start := func(be *postgres.Backend) (*Server, etcdserverpb.KVClient) {
+		var observationInterval time.Duration
+		if group == "ReadFreshness" && started > 0 {
+			observationInterval = time.Hour
+		}
+		var responseLimit int64
+		var rangeInflight int
+		var encodedBudget int64
+		if group == "InitialRevision" {
+			responseLimit, rangeInflight, encodedBudget = 4096, 1, 4096
+		}
+		s, err := NewServer(&Options{Backend: be, ListenAddress: "127.0.0.1:0", NotifyMode: "poll", CompactionInterval: -1,
+			MaxRangeResponseBytes: responseLimit, RangeMaxInflight: rangeInflight, LatestDirectRangeMaxInflight: rangeInflight, LatestDirectRangeEncodedBudgetBytes: encodedBudget,
+			WatermarkSyncInterval: observationInterval,
+			MaxRequestBytes:       1572864, WatchSendWorkers: -1, StuckWatermarkTimeout: time.Second,
+			LeaderElection: &LeaderElectionConfig{GRPCAddress: "127.0.0.1:0"}})
+		require.NoError(t, err)
+		servers = append(servers, s)
+		s.revisionController.manager = &fixtureActivationManager{RevisionManager: s.revisionController.manager, control: activationControl}
+		if group == "ReadFreshness" && started > 0 {
+			o := s.revisionController.observer
+			o.provider = &fixtureDiscoveryGate{RevisionDiscoveryProvider: o.provider}
+		}
+		seq := s.revisionController.sequencer
+		seq.manager = &fixturePublicationGate{RevisionManager: seq.manager}
+		require.NoError(t, s.Open(ctx))
+		conn, err := grpc.NewClient(s.ListenAddress(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		clients = append(clients, conn)
+		started++
+		return s, etcdserverpb.NewKVClient(conn)
+	}
+	a, kvA := start(be)
+	storeA := a.store.(*Store)
+	require.Nil(t, storeA.revisionSequencer)
+	require.Nil(t, a.leaderElection)
+	if group == "ShutdownDrain" {
+		entered, release := make(chan struct{}), make(chan struct{})
+		var releaseOnce sync.Once
+		resume := func() { releaseOnce.Do(func() { close(release) }) }
+		var wg sync.WaitGroup
+		defer func() { resume(); wg.Wait() }()
+		operationDone, closeDone := make(chan error, 1), make(chan error, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			operationDone <- storeA.withGuardedMetadata(ctx, 11, true, func(ctx context.Context, tx backend.Txn) error {
+				close(entered)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return tx.GrantLease(ctx, 87654, 60)
+			})
+		}()
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		wg.Add(1)
+		go func() { defer wg.Done(); closeDone <- a.Close() }()
+		require.Eventually(t, storeA.revisionOperationsStopping, time.Second, time.Millisecond)
+		require.ErrorIs(t, storeA.withGuardedMetadata(ctx, 11, true, func(context.Context, backend.Txn) error { return nil }), backend.ErrRevisionAdmissionClosed)
+		resume()
+		require.NoError(t, <-operationDone, "graceful shutdown must not cancel the admitted COMMIT")
+		require.NoError(t, <-closeDone)
+		wg.Wait()
+		inspect, err := pgx.Connect(ctx, databaseDSN)
+		require.NoError(t, err)
+		defer inspect.Close(context.Background())
+		var leases, registry int
+		require.NoError(t, inspect.QueryRow(ctx, `SELECT (SELECT count(*) FROM kv_leases WHERE lease_id=87654),(SELECT count(*) FROM watch_registry_ack WHERE instance_id=$1)`, storeA.instanceID).Scan(&leases, &registry))
+		require.Equal(t, 1, leases)
+		require.Zero(t, registry)
+		return
+	}
+	if group == "InitialRevision" {
+		before, err := storeA.captureRevisionRuntime(ctx)
+		require.NoError(t, err)
+		for _, request := range []*etcdserverpb.RangeRequest{
+			{Key: []byte("initial")},
+			{Key: []byte("/registry/pods/"), RangeEnd: []byte("/registry/pods0"), CountOnly: true},
+			{Key: []byte("/registry/pods/"), RangeEnd: []byte("/registry/pods0"), Limit: 10000},
+		} {
+			response, err := kvA.Range(ctx, request)
+			require.NoError(t, err)
+			require.Equal(t, int64(1), response.Header.Revision)
+			require.Empty(t, response.Kvs)
+			require.Zero(t, response.Count)
+			require.False(t, response.More)
+		}
+		put, err := kvA.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("initial"), Value: []byte("first")})
+		require.NoError(t, err)
+		require.Equal(t, int64(2), put.Header.Revision)
+		after, err := storeA.captureRevisionRuntime(ctx)
+		require.NoError(t, err)
+		require.Equal(t, before.Token, after.Token)
+		response, err := kvA.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte("initial")})
+		require.NoError(t, err)
+		require.Equal(t, int64(2), response.Header.Revision)
+		require.Len(t, response.Kvs, 1)
+		require.Equal(t, "first", string(response.Kvs[0].Value))
+		return
+	}
+	if group == "Offline" {
+		_, err := kvA.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("offline-seed"), Value: []byte("durable")})
+		require.NoError(t, err)
+		_, err = storeA.Restore(ctx, "unused", true)
+		require.Error(t, err)
+		_, err = storeA.RegisterExactWatch([]byte("shutdown-cleanup"))
+		require.NoError(t, err)
+		require.NoError(t, a.Close())
+		var leftovers int
+		inspect, err := pgx.Connect(ctx, databaseDSN)
+		require.NoError(t, err)
+		require.NoError(t, inspect.QueryRow(ctx, `SELECT (SELECT count(*) FROM watch_registry_ack WHERE instance_id=$1)+(SELECT count(*) FROM kv_watch_registry WHERE instance_id=$1)`, storeA.instanceID).Scan(&leftovers))
+		require.Zero(t, leftovers)
+		require.NoError(t, inspect.Close(ctx))
+		maintenance := newBackend()
+		testRevisionRuntimeOffline(t, ctx, maintenance)
+		return
+	}
+	if group == "Basic" {
+		t.Run("publication and registration retry without application replay", func(t *testing.T) {
+			if be.Features(ctx).Flavor != postgres.PGFlavorVanilla {
+				t.Skip("PostgreSQL trigger injection")
+			}
+			t.Cleanup(func() {
+				var cleanupErrors []error
+				for _, sql := range []string{
+					`DROP TRIGGER IF EXISTS runtime_retry_trigger ON revision_watermark`,
+					`DROP TRIGGER IF EXISTS runtime_retry_trigger ON watch_registry_version`,
+					`DROP FUNCTION IF EXISTS runtime_retry_once()`,
+					`DROP SEQUENCE IF EXISTS runtime_retry_fault`,
+				} {
+					cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_, err := be.GetPool().Exec(cleanupCtx, sql)
+					cleanupCancel()
+					if err != nil {
+						cleanupErrors = append(cleanupErrors, err)
+					}
+				}
+				for _, err := range cleanupErrors {
+					t.Errorf("trigger fixture cleanup: %v", err)
+				}
+			})
+			_, err := be.GetPool().Exec(ctx, `CREATE SEQUENCE runtime_retry_fault; CREATE FUNCTION runtime_retry_once() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF nextval('runtime_retry_fault')=1 THEN RAISE EXCEPTION 'injected' USING ERRCODE='40001'; END IF; RETURN NEW; END $$;
+		CREATE CONSTRAINT TRIGGER runtime_retry_trigger AFTER UPDATE ON revision_watermark DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION runtime_retry_once()`)
+			require.NoError(t, err)
+			h, err := storeA.captureRevisionRuntime(ctx)
+			require.NoError(t, err)
+			resp, err := kvA.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("publication-retry"), Value: []byte("once")})
+			require.NoError(t, err)
+			var count int
+			require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT count(*) FROM kv_events WHERE key=$1`, []byte("publication-retry")).Scan(&count))
+			require.Equal(t, 1, count)
+			require.GreaterOrEqual(t, storeA.SafeRevision(), resp.Header.Revision)
+			after, err := storeA.captureRevisionRuntime(ctx)
+			require.NoError(t, err)
+			require.Equal(t, h.Token, after.Token)
+			_, err = be.GetPool().Exec(ctx, `DROP TRIGGER runtime_retry_trigger ON revision_watermark; SELECT setval('runtime_retry_fault',1,false); CREATE CONSTRAINT TRIGGER runtime_retry_trigger AFTER UPDATE ON watch_registry_version DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION runtime_retry_once()`)
+			require.NoError(t, err)
+			var before int64
+			require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT version FROM watch_registry_version WHERE id`).Scan(&before))
+			registered, err := storeA.RegisterExactWatch([]byte("registration-retry"))
+			require.NoError(t, err)
+			require.Equal(t, before+1, registered)
+			storeA.UnregisterExactWatch([]byte("registration-retry"))
+		})
+	}
+	first, err := kvA.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("key"), Value: []byte("first")})
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, storeA.SafeRevision(), first.Header.Revision)
+	// Compose the real queue and backend with a gate immediately after the
+	// queue allocation. This is not a fault injected in the public Put handler.
+	if group == "Basic" {
+		retryHandle, err := storeA.captureRevisionRuntime(ctx)
+		require.NoError(t, err)
+		gate := &revisionRetryBackend{Backend: be, handle: retryHandle}
+		retryStore := &Store{backend: gate, revisionController: a.revisionController, revisionObserver: storeA.revisionObserver, watchRegistry: storeA.watchRegistry, sequenceManager: storeA.sequenceManager}
+		retryServer := &Server{store: retryStore, opts: a.opts, clusterInfo: a.clusterInfo, broadcaster: a.broadcaster}
+		queue := &CommandQueue{server: retryServer, ctx: ctx, batchTimeout: 5 * time.Second, maxRetries: 3}
+		result := make(chan CommandResult, 1)
+		queue.executeFencedBatchGroup(&BatchGroup{commands: []*QueuedCommand{{Command: AcquirePutCommand(retryServer, &etcdserverpb.PutRequest{Key: []byte("retry-key"), Value: []byte("retried"), PrevKv: true}), ResultCh: result}}})
+		retried := <-result
+		require.NoError(t, retried.Error)
+		require.Equal(t, 2, gate.attempts)
+		require.Equal(t, 2, gate.prefetches)
+		require.Equal(t, backend.RevisionOutcomeAborted, gate.outcomes[0])
+		require.Greater(t, gate.revisions[1], gate.revisions[0])
+		require.Equal(t, "interleaved", string(retried.Result.(*etcdserverpb.PutResponse).PrevKv.Value))
+		transaction, err := kvA.Txn(ctx, &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{
+			{Request: &etcdserverpb.RequestOp_RequestPut{RequestPut: &etcdserverpb.PutRequest{Key: []byte("txn-range"), Value: []byte("buffered")}}},
+			{Request: &etcdserverpb.RequestOp_RequestTxn{RequestTxn: &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{
+				{Request: &etcdserverpb.RequestOp_RequestRange{RequestRange: &etcdserverpb.RangeRequest{Key: []byte("txn-range"), Revision: -1}}},
+			}}}},
+		}})
+		require.NoError(t, err)
+		inside := transaction.Responses[1].GetResponseTxn().Responses[0].GetResponseRange()
+		require.Len(t, inside.Kvs, 1)
+		require.Equal(t, "buffered", string(inside.Kvs[0].Value))
+		require.Equal(t, transaction.Header.Revision, inside.Kvs[0].ModRevision)
+	}
+	if group == "NestedDeletes" {
+		t.Run("nested pending delete and watch predecessors", func(t *testing.T) {
+			conn, err := grpc.NewClient(a.ListenAddress(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
+			defer conn.Close()
+			for _, existing := range []bool{false, true} {
+				for _, prevKv := range []bool{false, true} {
+					for _, point := range []bool{false, true} {
+						t.Run(fmt.Sprintf("existing=%t/prev=%t/point=%t", existing, prevKv, point), func(t *testing.T) {
+							key := []byte(fmt.Sprintf("nested-delete/%t/%t/%t/k", existing, prevKv, point))
+							end := append(append([]byte{}, key...), 0)
+							if point {
+								end = nil
+							}
+							var baselineRevision int64
+							if existing {
+								seed, err := kvA.Put(ctx, &etcdserverpb.PutRequest{Key: key, Value: []byte("baseline")})
+								require.NoError(t, err)
+								baselineRevision = seed.Header.Revision
+							}
+							watchCtx, cancelWatch := context.WithTimeout(ctx, 10*time.Second)
+							defer cancelWatch()
+							openWatch := func(start int64) etcdserverpb.Watch_WatchClient {
+								stream, err := etcdserverpb.NewWatchClient(conn).Watch(watchCtx)
+								require.NoError(t, err)
+								require.NoError(t, stream.Send(&etcdserverpb.WatchRequest{RequestUnion: &etcdserverpb.WatchRequest_CreateRequest{CreateRequest: &etcdserverpb.WatchCreateRequest{Key: key, PrevKv: true, StartRevision: start}}}))
+								created, err := stream.Recv()
+								require.NoError(t, err)
+								require.True(t, created.Created)
+								return stream
+							}
+							live := openWatch(0)
+							wrap := func(op *etcdserverpb.RequestOp) *etcdserverpb.RequestOp {
+								return &etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestTxn{RequestTxn: &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{op}}}}
+							}
+							response, err := kvA.Txn(ctx, &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{
+								wrap(&etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestPut{RequestPut: &etcdserverpb.PutRequest{Key: key, Value: []byte("pending")}}}),
+								wrap(&etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestDeleteRange{RequestDeleteRange: &etcdserverpb.DeleteRangeRequest{Key: key, RangeEnd: end, PrevKv: prevKv}}}),
+							}})
+							require.NoError(t, err)
+							deleted := response.Responses[1].GetResponseTxn().Responses[0].GetResponseDeleteRange()
+							require.Equal(t, int64(1), deleted.Deleted)
+							if prevKv {
+								require.Len(t, deleted.PrevKvs, 1)
+								require.Equal(t, "pending", string(deleted.PrevKvs[0].Value))
+								require.Equal(t, response.Header.Revision, deleted.PrevKvs[0].ModRevision)
+								version := int64(1)
+								if existing {
+									version = 2
+								}
+								require.Equal(t, version, deleted.PrevKvs[0].Version)
+							} else {
+								require.Empty(t, deleted.PrevKvs)
+							}
+							verify := func(stream etcdserverpb.Watch_WatchClient) {
+								var events []*mvccpb.Event
+								for len(events) < 2 {
+									resp, err := stream.Recv()
+									require.NoError(t, err)
+									require.False(t, resp.Canceled)
+									events = append(events, resp.Events...)
+								}
+								require.Len(t, events, 2)
+								require.Equal(t, mvccpb.PUT, events[0].Type)
+								require.Equal(t, mvccpb.DELETE, events[1].Type)
+								for _, event := range events {
+									require.Equal(t, response.Header.Revision, event.Kv.ModRevision)
+									if existing {
+										require.NotNil(t, event.PrevKv)
+										require.Equal(t, "baseline", string(event.PrevKv.Value))
+										require.Equal(t, baselineRevision, event.PrevKv.ModRevision)
+									} else {
+										require.Nil(t, event.PrevKv)
+									}
+								}
+							}
+							verify(live)
+							verify(openWatch(response.Header.Revision))
+						})
+					}
+				}
+			}
+		})
+		t.Run("pending lease masks SQL candidate under cap", func(t *testing.T) {
+			for _, key := range []string{"pending-cap/a", "pending-cap/b"} {
+				_, err := kvA.Put(ctx, &etcdserverpb.PutRequest{Key: []byte(key), Value: []byte("sql")})
+				require.NoError(t, err)
+			}
+			h, err := storeA.captureRevisionRuntime(ctx)
+			require.NoError(t, err)
+			setupCtx, setupCancel := context.WithTimeout(context.WithValue(ctx, revisionRuntimeContextKey{}, h), 5*time.Second)
+			defer setupCancel()
+			// Both metadata transactions retain h; neither allocates a KV revision.
+			// Each budget is setup 7 + guard 2 + one write + COMMIT.
+			require.NoError(t, storeA.withGuardedMetadata(setupCtx, 11, true, func(ctx context.Context, tx backend.Txn) error { return tx.GrantLease(ctx, 77123, 60) }))
+			require.NoError(t, storeA.withRevisionMetadata(setupCtx, 1, func(tx postgres.RevisionMetadataSQL) error {
+				_, err := tx.Exec(setupCtx, `UPDATE kv_leases SET expires_at=NOW()-interval '1 hour' WHERE lease_id=77123`)
+				return err
+			}))
+			var expired bool
+			require.NoError(t, be.GetPool().QueryRow(setupCtx, `SELECT expires_at <= NOW() FROM kv_leases WHERE lease_id=77123`).Scan(&expired))
+			require.True(t, expired)
+			response, _, err := runFixtureRevision(setupCtx, h, false, storeA.WaitForRevision, func(ctx context.Context) (fixtureRevisionTxn, error) {
+				tx, err := storeA.beginRevisionPreparation(ctx, h, 3, false)
+				if err != nil {
+					return nil, err
+				}
+				return fixtureFrontendTxn{tx}, nil
+			}, func(ctx context.Context, raw fixtureRevisionTxn, revision int64) (any, error) {
+				txn := raw.(fixtureFrontendTxn).Transaction
+				original, err := txn.prepared.GetLatestEvent(ctx, []byte("pending-cap/a"))
+				if err != nil {
+					return nil, err
+				}
+				if original == nil {
+					return nil, fmt.Errorf("missing pending-cap baseline")
+				}
+				if err := txn.SetEventDirect([]byte("pending-cap/a"), &RevisionEntry{Key: []byte("pending-cap/a"), Value: []byte("expired-pending"), Revision: revision, ModRevision: revision, CreateRevision: original.CreateRevision, Version: original.Version + 1, Lease: 77123, PrevEventID: original.EventID}, revision); err != nil {
+					return nil, err
+				}
+				limited := &Server{opts: &Options{MaxDeleteRange: 1}, store: storeA}
+				deleted, err := limited.executeDeleteRangeInTxn(ctx, txn, &etcdserverpb.DeleteRangeRequest{Key: []byte("pending-cap/a"), RangeEnd: []byte("pending-cap/z"), PrevKv: true}, revision)
+				if err != nil {
+					return nil, err
+				}
+				if err := txn.Commit(ctx); err != nil {
+					return nil, err
+				}
+				return deleted, nil
+			})
+			require.NoError(t, err)
+			deleted := response.(*etcdserverpb.DeleteRangeResponse)
+			require.Equal(t, int64(1), deleted.Deleted)
+			require.Equal(t, "pending-cap/b", string(deleted.PrevKvs[0].Key))
+		})
+		t.Run("unbounded nested delete merges SQL and pending", func(t *testing.T) {
+			prefix := "zz-nested-unbounded/"
+			_, err := kvA.Put(ctx, &etcdserverpb.PutRequest{Key: []byte(prefix + "b"), Value: []byte("neighbor")})
+			require.NoError(t, err)
+			wrap := func(op *etcdserverpb.RequestOp) *etcdserverpb.RequestOp {
+				return &etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestTxn{RequestTxn: &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{op}}}}
+			}
+			del := func() *etcdserverpb.RequestOp {
+				return wrap(&etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestDeleteRange{RequestDeleteRange: &etcdserverpb.DeleteRangeRequest{Key: []byte(prefix), RangeEnd: []byte{0}, PrevKv: true}}})
+			}
+			response, err := kvA.Txn(ctx, &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{
+				wrap(&etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestPut{RequestPut: &etcdserverpb.PutRequest{Key: []byte(prefix + "a"), Value: []byte("pending")}}}), del(), del(),
+			}})
+			require.NoError(t, err)
+			deleted := response.Responses[1].GetResponseTxn().Responses[0].GetResponseDeleteRange()
+			require.Equal(t, int64(2), deleted.Deleted)
+			require.Equal(t, prefix+"a", string(deleted.PrevKvs[0].Key))
+			require.Equal(t, "pending", string(deleted.PrevKvs[0].Value))
+			require.Equal(t, prefix+"b", string(deleted.PrevKvs[1].Key))
+			require.Zero(t, response.Responses[2].GetResponseTxn().Responses[0].GetResponseDeleteRange().Deleted)
+		})
+		return
+	}
+	if group == "CrossCommand" {
+		t.Run("cross-command isolation", func(t *testing.T) {
+			// Drive the production queue with an exact group, avoiding nondeterministic
+			// producer timing. Each etcd Txn remains one atomic command.
+			queue := &CommandQueue{server: a, ctx: ctx, batchTimeout: 5 * time.Second, maxRetries: 3}
+			run := func(commands ...Command) []CommandResult {
+				batch := &BatchGroup{}
+				channels := make([]chan CommandResult, len(commands))
+				for i, command := range commands {
+					channels[i] = make(chan CommandResult, 1)
+					batch.commands = append(batch.commands, &QueuedCommand{Command: command, ResultCh: channels[i]})
+				}
+				if after := queue.executeFencedBatchGroup(batch); after != nil {
+					after()
+				}
+				results := make([]CommandResult, len(commands))
+				for i, ch := range channels {
+					results[i] = <-ch
+					require.NoError(t, results[i].Error)
+				}
+				return results
+			}
+			put := func(key, value string) Command {
+				return AcquirePutCommand(a, &etcdserverpb.PutRequest{Key: []byte(key), Value: []byte(value)})
+			}
+			read := func(key string) *etcdserverpb.RequestOp {
+				return &etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestRange{RequestRange: &etcdserverpb.RangeRequest{Key: []byte(key)}}}
+			}
+			baseline, err := kvA.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("cross/a"), Value: []byte("baseline")})
+			require.NoError(t, err)
+			results := run(NewTxnCommand(a, &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{
+				{Request: &etcdserverpb.RequestOp_RequestPut{RequestPut: &etcdserverpb.PutRequest{Key: []byte("cross/y"), Value: []byte("txn")}}}, read("cross/a"),
+			}}), put("cross/a", "later"))
+			txnResponse := results[0].Result.(*etcdserverpb.TxnResponse)
+			rangeResponse := txnResponse.Responses[1].GetResponseRange()
+			require.Len(t, rangeResponse.Kvs, 1)
+			require.Equal(t, "baseline", string(rangeResponse.Kvs[0].Value))
+			require.Equal(t, baseline.Header.Revision, rangeResponse.Kvs[0].ModRevision)
+			require.Less(t, txnResponse.Header.Revision, results[1].Result.(*etcdserverpb.PutResponse).Header.Revision)
+			results = run(put("cross/a", "earlier"), NewTxnCommand(a, &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{read("cross/a")}}))
+			putRevision := results[0].Result.(*etcdserverpb.PutResponse).Header.Revision
+			rangeResponse = results[1].Result.(*etcdserverpb.TxnResponse).Responses[0].GetResponseRange()
+			require.Len(t, rangeResponse.Kvs, 1)
+			require.Equal(t, "earlier", string(rangeResponse.Kvs[0].Value))
+			require.Equal(t, putRevision, rangeResponse.Kvs[0].ModRevision)
+			require.GreaterOrEqual(t, rangeResponse.Header.Revision, putRevision)
+			_, err = kvA.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("cross-delete/b"), Value: []byte("existing")})
+			require.NoError(t, err)
+			results = run(put("cross-delete/i", "inserted"), NewDeleteRangeCommand(a, &etcdserverpb.DeleteRangeRequest{Key: []byte("cross-delete/a"), RangeEnd: []byte("cross-delete/z"), PrevKv: true}))
+			deletion := results[1].Result.(*etcdserverpb.DeleteRangeResponse)
+			require.Equal(t, int64(2), deletion.Deleted)
+			require.Len(t, deletion.PrevKvs, 2)
+			for _, kv := range deletion.PrevKvs {
+				require.Equal(t, int64(1), kv.Version)
+				if string(kv.Key) == "cross-delete/i" {
+					require.Equal(t, "inserted", string(kv.Value))
+					require.Equal(t, results[0].Result.(*etcdserverpb.PutResponse).Header.Revision, kv.ModRevision)
+				} else {
+					require.Equal(t, "existing", string(kv.Value))
+				}
+			}
+			remaining, err := kvA.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte("cross-delete/a"), RangeEnd: []byte("cross-delete/z")})
+			require.NoError(t, err)
+			require.Empty(t, remaining.Kvs)
+			// Inspect actual frozen commit input: independent point commands stay
+			// together and execute in arrival order, not lexicographic key order.
+			originalHandle, err := storeA.captureRevisionRuntime(ctx)
+			require.NoError(t, err)
+			capture := &revisionSegmentBackend{Backend: be, store: storeA}
+			segmentStore := &Store{backend: capture, revisionController: a.revisionController, revisionObserver: storeA.revisionObserver, watchRegistry: storeA.watchRegistry, sequenceManager: storeA.sequenceManager}
+			segmentServer := &Server{store: segmentStore, opts: a.opts, clusterInfo: a.clusterInfo, broadcaster: a.broadcaster}
+			segmentQueue := &CommandQueue{server: segmentServer, ctx: ctx, batchTimeout: 5 * time.Second, maxRetries: 3}
+			commands := []Command{
+				AcquirePutCommand(segmentServer, &etcdserverpb.PutRequest{Key: []byte("order/z"), Value: []byte("z")}),
+				AcquirePutCommand(segmentServer, &etcdserverpb.PutRequest{Key: []byte("order/a"), Value: []byte("a")}),
+				NewTxnCommand(segmentServer, &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{read("order/a")}}),
+			}
+			batch := &BatchGroup{}
+			for _, command := range commands {
+				batch.commands = append(batch.commands, &QueuedCommand{Command: command, ResultCh: make(chan CommandResult, 1)})
+			}
+			channels := []chan CommandResult{batch.commands[0].ResultCh, batch.commands[1].ResultCh, batch.commands[2].ResultCh}
+			if after := segmentQueue.executeFencedBatchGroup(batch); after != nil {
+				after()
+			}
+			orderResults := make([]CommandResult, len(channels))
+			for i, ch := range channels {
+				orderResults[i] = <-ch
+				require.NoError(t, orderResults[i].Error)
+			}
+			for _, attempt := range capture.attempts {
+				t.Logf("order attempt=%d prepareToken=%+v requestToken=%+v keys=%v visibleBefore=%d lastRevision=%d returned=%t outcome=%v result=%t cause=%T sqlstate=%s error=%v", attempt.index, attempt.prepareToken, attempt.requestToken, attempt.keys, attempt.visibleBefore, attempt.lastRevision, attempt.returned, attempt.outcome, attempt.result != nil, attempt.err, revisionOrderSQLState(attempt.err), attempt.err)
+			}
+			t.Logf("order recorder: preparations=%d command responses=%d", len(capture.attempts), len(orderResults))
+			require.NoError(t, validateRevisionOrder(capture.attempts, originalHandle.Token))
+			zRevision := orderResults[0].Result.(*etcdserverpb.PutResponse).Header.Revision
+			aRevision := orderResults[1].Result.(*etcdserverpb.PutResponse).Header.Revision
+			require.Less(t, zRevision, aRevision)
+			readTxn := orderResults[2].Result.(*etcdserverpb.TxnResponse)
+			require.True(t, readTxn.Succeeded)
+			require.GreaterOrEqual(t, readTxn.Header.Revision, aRevision)
+			require.Len(t, readTxn.Responses, 1)
+			readResult := readTxn.Responses[0].GetResponseRange()
+			require.Equal(t, int64(1), readResult.Count)
+			require.Len(t, readResult.Kvs, 1)
+			require.Equal(t, []byte("order/a"), readResult.Kvs[0].Key)
+			require.Equal(t, []byte("a"), readResult.Kvs[0].Value)
+			require.Equal(t, aRevision, readResult.Kvs[0].ModRevision)
+			for _, expected := range []struct {
+				key, value string
+				revision   int64
+			}{{"order/z", "z", zRevision}, {"order/a", "a", aRevision}} {
+				latest, err := kvA.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte(expected.key)})
+				require.NoError(t, err)
+				require.Equal(t, int64(1), latest.Count)
+				require.Len(t, latest.Kvs, 1)
+				require.Equal(t, []byte(expected.key), latest.Kvs[0].Key)
+				require.Equal(t, []byte(expected.value), latest.Kvs[0].Value)
+				require.Equal(t, int64(1), latest.Kvs[0].Version)
+				require.Equal(t, expected.revision, latest.Kvs[0].CreateRevision)
+				require.Equal(t, expected.revision, latest.Kvs[0].ModRevision)
+				var count int
+				require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT count(*) FROM kv_events WHERE key=$1`, []byte(expected.key)).Scan(&count))
+				require.Equal(t, 1, count, "no application replay for %s", expected.key)
+			}
+		})
+		return
+	}
+	var sequenceBefore int64
+	require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT last_value FROM revision_seq`).Scan(&sequenceBefore))
+	b, kvB := start(newBackend())
+	if group == "ReadFreshness" {
+		testRuntimeReadFreshness(t, ctx, a, b, kvA, kvB)
+		return
+	}
+	if group == "Compaction" {
+		testRuntimeCompactionPeerAcknowledgment(t, ctx, a, b, kvA, be)
+		return
+	}
+	readyOwner := func(previous backend.RevisionToken) (*Server, *Store, RevisionRuntimeHandle) {
+		t.Helper()
+		var owner *Server
+		var store *Store
+		var handle RevisionRuntimeHandle
+		require.Eventually(t, func() bool {
+			discovery, err := manager.LoadRevisionDiscovery(ctx)
+			if err != nil || !discovery.State.Active || !discovery.State.Ready || !discovery.State.Open || discovery.State.Token == previous {
+				return false
+			}
+			for _, candidate := range []*Server{a, b} {
+				candidateStore := candidate.store.(*Store)
+				if candidateStore.instanceID != discovery.State.Token.Owner {
+					continue
+				}
+				captured, err := candidate.revisionController.Capture()
+				if err != nil || captured.Token != discovery.State.Token || captured.Context.Err() != nil {
+					return false
+				}
+				state, err := captured.Client.State(ctx)
+				if err != nil || state.Claim != discovery.State.Claim || state.Token != captured.Token || !state.Active || !state.Ready || !state.Open {
+					return false
+				}
+				owner, store, handle = candidate, candidateStore, captured
+				return true
+			}
+			return false
+		}, 10*time.Second, 20*time.Millisecond)
+		return owner, store, handle
+	}
+	require.False(t, b.IsLeader())
+	var sequenceAfter int64
+	require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT last_value FROM revision_seq`).Scan(&sequenceAfter))
+	require.Equal(t, sequenceBefore, sequenceAfter, "follower startup cannot allocate or reset legacy revision sequence")
+	forwarded, err := kvB.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("key"), Value: []byte("forwarded")})
+	require.NoError(t, err)
+	require.Positive(t, b.ForwardedRPCCount())
+	leaseConn, err := grpc.NewClient(b.ListenAddress(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer leaseConn.Close()
+	leases := etcdserverpb.NewLeaseClient(leaseConn)
+	grant, err := leases.LeaseGrant(ctx, &etcdserverpb.LeaseGrantRequest{TTL: 60})
+	require.NoError(t, err)
+	_, err = kvB.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("leased"), Value: []byte("value"), Lease: grant.ID})
+	require.NoError(t, err)
+	keepalive, err := leases.LeaseKeepAlive(ctx)
+	require.NoError(t, err)
+	require.NoError(t, keepalive.Send(&etcdserverpb.LeaseKeepAliveRequest{ID: grant.ID}))
+	renewal, err := keepalive.Recv()
+	require.NoError(t, err)
+	require.Positive(t, renewal.TTL)
+	require.NoError(t, keepalive.CloseSend())
+	revoked, err := leases.LeaseRevoke(ctx, &etcdserverpb.LeaseRevokeRequest{ID: grant.ID})
+	require.NoError(t, err)
+	require.Greater(t, revoked.Header.Revision, forwarded.Header.Revision)
+	deleted, err := kvB.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte("leased")})
+	require.NoError(t, err)
+	require.Empty(t, deleted.Kvs)
+	version, err := b.store.RegisterExactWatch([]byte("watched"))
+	require.NoError(t, err)
+	require.NoError(t, b.store.(*Store).watchRegistry.WaitForPeerAck(ctx, version, 5*time.Second))
+	_, err = kvB.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("watched"), Value: []byte("indexed")})
+	require.NoError(t, err)
+	var watchRows int
+	require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT count(*) FROM kv_watch_index WHERE event_key=$1`, []byte("watched")).Scan(&watchRows))
+	require.Positive(t, watchRows)
+	isRecovery := group == "TakeoverAndUnknown" || group == "VisibilityAndRelinquish"
+	if !isRecovery {
+		return
+	}
+	if group == "TakeoverAndUnknown" {
+		owner, ownerStore, h := readyOwner(backend.RevisionToken{})
+		remote, err := NewRemoteFencedRevisionClient(owner.RevisionAddress(), h.Token, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		defer remote.Close()
+		r, err := remote.Allocate(ctx, 1)
+		require.NoError(t, err)
+		old, err := ownerStore.beginRevisionPreparation(ctx, h, 1, false)
+		require.NoError(t, err)
+		defer old.Rollback(ctx)
+		prior, err := old.prepared.GetLatestEvent(ctx, []byte("key"))
+		require.NoError(t, err)
+		// One leaked allocation, with no later writes, must trigger recovery.
+		_, guardStore, guardHandle := readyOwner(h.Token)
+		_, err = old.prepared.CommitBatch(ctx, &backend.CommitBatchRequest{RevisionToken: h.Token, Events: []backend.EventWrite{{
+			Key: []byte("key"), Value: []byte("stale"), Revision: r.Start, ModRevision: r.Start,
+			CreateRevision: prior.CreateRevision, Version: prior.Version + 1, PrevEventID: prior.EventID,
+		}}})
+		require.Error(t, err, "old pre-guard write must not commit after recovery")
+		got, err := kvB.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte("key")})
+		require.NoError(t, err)
+		require.Len(t, got.Kvs, 1)
+		require.Equal(t, "forwarded", string(got.Kvs[0].Value))
+		require.Equal(t, forwarded.Header.Revision, got.Kvs[0].ModRevision)
+		require.Error(t, h.Client.Complete(ctx, []int64{r.Start}), "stale completion is rejected")
+		require.Error(t, remote.Complete(ctx, []int64{r.Start}), "stale completion RPC is rejected")
+		for name := range a.fencedServer.GetServiceInfo() {
+			require.NotEqual(t, pb.RevisionService_ServiceDesc.ServiceName, name, "legacy revision RPC must not be registered")
+		}
+		guarded, err := guardStore.backend.(backend.RevisionBackend).BeginFenced(ctx, guardHandle.Token, backend.RevisionExecutionLimits{MaxStatements: 11, StatementTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second})
+		require.NoError(t, err)
+		defer guarded.Rollback()
+		require.NoError(t, guarded.(backend.RevisionGuardTxn).GuardRevision(ctx))
+		guardState, err := guardHandle.Client.State(ctx)
+		require.NoError(t, err)
+		retireCtx, retireCancel := context.WithTimeout(ctx, backend.RevisionOperationTimeout)
+		err = guardHandle.Client.Retire(retireCtx)
+		retireCancel()
+		require.NoError(t, err)
+		// Retire closes local admission immediately; durable close is asynchronous.
+		// Bound the SQL observation itself, independently of the stuck detector.
+		closedState, closeErr := func() (backend.RevisionState, error) {
+			observeCtx, observeCancel := context.WithTimeout(ctx, backend.RevisionOperationTimeout)
+			defer observeCancel()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			var last backend.RevisionState
+			var lastErr error
+			for {
+				last, lastErr = manager.LoadRevisionState(observeCtx)
+				if lastErr == nil && !last.Ready && !last.Open {
+					return last, nil
+				}
+				select {
+				case <-observeCtx.Done():
+					return last, fmt.Errorf("durable close observation: %w; last state=%+v load error=%v", observeCtx.Err(), last, lastErr)
+				case <-ticker.C:
+				}
+			}
+		}()
+		require.NoError(t, closeErr)
+		require.True(t, closedState.Active)
+		require.False(t, closedState.Ready)
+		require.False(t, closedState.Open)
+		require.Equal(t, guardHandle.Token, closedState.Token, "old guard still prevents the new epoch")
+		require.Positive(t, closedState.Claim.ID)
+		require.GreaterOrEqual(t, closedState.Claim.ID, guardState.Claim.ID)
+		require.NotEmpty(t, closedState.Claim.Owner)
+		// A writer already inside the guard may finish, but readiness cannot
+		// advance until its transaction ends and the new epoch barrier commits.
+		require.NoError(t, guarded.GrantLease(ctx, 99172, 60))
+		verifyCtx, verifyCancel := context.WithTimeout(ctx, backend.RevisionOperationTimeout)
+		stillClosed, err := manager.LoadRevisionState(verifyCtx)
+		verifyCancel()
+		require.NoError(t, err)
+		require.True(t, stillClosed.Active)
+		// Claims may advance while the old guard still blocks the write epoch.
+		require.GreaterOrEqual(t, stillClosed.Claim.ID, closedState.Claim.ID)
+		require.NotEmpty(t, stillClosed.Claim.Owner)
+		require.Equal(t, guardHandle.Token, stillClosed.Token)
+		require.False(t, stillClosed.Ready)
+		require.False(t, stillClosed.Open)
+		require.NoError(t, guarded.Commit(ctx))
+		_, currentStore, current := readyOwner(guardHandle.Token)
+		require.Greater(t, current.Token.Epoch, guardHandle.Token.Epoch)
+		activationHold, err := activationControl.arm(ctx, manager, current.Token)
+		require.NoError(t, err)
+		defer activationControl.release(activationHold)
+		var committed *Transaction
+		_, unknownOwnership, err := runFixtureRevision(ctx, current, true, nil, func(ctx context.Context) (fixtureRevisionTxn, error) {
+			txn, err := currentStore.beginRevisionPreparation(ctx, current, 0, false)
+			if err != nil {
+				return nil, err
+			}
+			committed = txn
+			return txn.prepared, nil
+		}, func(ctx context.Context, raw fixtureRevisionTxn, revision int64) (any, error) {
+			result, err := raw.(backend.PreparedRevisionTxn).CommitBatch(ctx, &backend.CommitBatchRequest{RevisionToken: current.Token, Events: []backend.EventWrite{{Key: []byte("ambiguous"), Value: []byte("committed"), Revision: revision, ModRevision: revision, CreateRevision: revision, Version: 1}}})
+			if err != nil && result != nil {
+				return nil, fmt.Errorf("failed ambiguous setup returned a result: %v", err)
+			}
+			return result, err
+		})
+		if unknownOwnership != nil {
+			defer unknownOwnership.retire()
+		}
+		require.NoError(t, err)
+		reservation := unknownOwnership.reservation
+		require.Equal(t, current.Token, reservation.Token)
+		require.Greater(t, reservation.Start, stillClosed.ReservedThrough)
+		// Recovery may close admission, but activation cannot publish the reserved
+		// interval until both endpoints have proved this physical write is invisible.
+		for _, client := range []etcdserverpb.KVClient{kvA, kvB} {
+			invisible, err := client.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte("ambiguous")})
+			require.NoError(t, err)
+			require.Empty(t, invisible.Kvs)
+			require.Less(t, invisible.Header.Revision, reservation.Start)
+			_, err = client.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte("ambiguous"), Revision: reservation.Start})
+			require.Error(t, err)
+			require.Equal(t, etcderrors.ErrGRPCFutureRev.Error(), err.Error())
+		}
+		// Simulate loss of the COMMIT reply after a real durable commit. Cleanup
+		// must consult the unknown outcome, not publish an invented completion.
+		committed.prepared = unknownCommittedPreparation{committed.prepared}
+		receipts := &fixtureUnknownClient{FencedRevisionClient: current.Client}
+		reported := current
+		reported.Client = receipts
+		require.Error(t, completeRevisionAttempt(reported, committed, []int64{reservation.Start}))
+		require.Zero(t, receipts.completions)
+		require.Equal(t, 1, receipts.retirements)
+		unknownOwnership.once.Do(func() {}) // The explicit unknown-outcome retirement owns cleanup.
+		activationControl.release(activationHold)
+		_, compactionStore, compactionHandle := readyOwner(current.Token)
+		require.NoError(t, compactionStore.WaitForRevision(ctx, reservation.Start))
+		require.NoError(t, b.store.(*Store).WaitForRevision(ctx, reservation.Start))
+		visible, err := kvB.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte("ambiguous")})
+		require.NoError(t, err)
+		require.Len(t, visible.Kvs, 1)
+		require.Equal(t, "committed", string(visible.Kvs[0].Value))
+		var ambiguousEvents int
+		require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT count(*) FROM kv_events WHERE key=$1`, []byte("ambiguous")).Scan(&ambiguousEvents))
+		require.Equal(t, 1, ambiguousEvents)
+		compactionCtx := context.WithValue(ctx, revisionRuntimeContextKey{}, compactionHandle)
+		require.NoError(t, compactionStore.SetCompactedRevision(compactionCtx, forwarded.Header.Revision))
+		require.NoError(t, compactionStore.compactFencedRows(compactionCtx))
+
+		t.Log(fmt.Sprintf("production fencing: follower forwarded revision %d; leaked allocation %d recovered without a later write", forwarded.Header.Revision, r.Start))
+		return
+	}
+	_, compactionStore, compactionHandle := readyOwner(backend.RevisionToken{})
+	compactionCtx := context.WithValue(ctx, revisionRuntimeContextKey{}, compactionHandle)
+	require.NoError(t, compactionStore.SetCompactedRevision(compactionCtx, forwarded.Header.Revision))
+	require.NoError(t, compactionStore.compactFencedRows(compactionCtx))
+	// A committed DELETE with accepted completion but held publication must
+	// reconstruct the previous value until the durable prefix includes it.
+	_, deleteStore, deleteHandle := readyOwner(backend.RevisionToken{})
+	_, deleteOwnership, err := runFixtureRevision(ctx, deleteHandle, true, nil, func(ctx context.Context) (fixtureRevisionTxn, error) {
+		txn, err := deleteStore.beginRevisionPreparation(ctx, deleteHandle, 1, false)
+		if err != nil {
+			return nil, err
+		}
+		return txn.prepared, nil
+	}, func(ctx context.Context, raw fixtureRevisionTxn, revision int64) (any, error) {
+		txn := raw.(backend.PreparedRevisionTxn)
+		previous, err := txn.GetLatestEvent(ctx, []byte("key"))
+		if err != nil {
+			return nil, err
+		}
+		if previous == nil || string(previous.Value) != "forwarded" {
+			return nil, fmt.Errorf("DELETE setup baseline is not forwarded")
+		}
+		result, err := txn.CommitBatch(ctx, &backend.CommitBatchRequest{RevisionToken: deleteHandle.Token, Events: []backend.EventWrite{{Key: []byte("key"), Revision: revision, ModRevision: revision, CreateRevision: previous.CreateRevision, Version: previous.Version, PrevEventID: previous.EventID, IsDelete: true}}})
+		if err != nil && result != nil {
+			return nil, fmt.Errorf("failed DELETE returned a result: %v", err)
+		}
+		return result, err
+	})
+	if deleteOwnership != nil {
+		defer deleteOwnership.retire()
+	}
+	require.NoError(t, err)
+	deletion := deleteOwnership.reservation
+	publicationGate := deleteStore.revisionController.sequencer.manager.(*fixturePublicationGate)
+	hold, err := publicationGate.arm(deleteHandle.Token, deletion.Start)
+	require.NoError(t, err)
+	var completionWG sync.WaitGroup
+	completionDone := make(chan error, 1)
+	completionWG.Add(1)
+	// Release and join before ownership retirement and before closing servers.
+	defer func() { hold.Release(); completionWG.Wait() }()
+	go func() {
+		defer completionWG.Done()
+		completionDone <- deleteOwnership.complete()
+	}()
+	select {
+	case <-hold.entered:
+	case err := <-completionDone:
+		t.Fatalf("DELETE completion ended before publication gate: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	for _, client := range []etcdserverpb.KVClient{kvA, kvB} {
+		beforeDelete, err := client.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte("key")})
+		require.NoError(t, err)
+		require.Len(t, beforeDelete.Kvs, 1)
+		require.Equal(t, "forwarded", string(beforeDelete.Kvs[0].Value))
+		require.Less(t, beforeDelete.Header.Revision, deletion.Start, "successful DELETE allocation remains unpublished")
+		_, err = client.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte("key"), Revision: deletion.Start})
+		require.Error(t, err)
+		require.Equal(t, etcderrors.ErrGRPCFutureRev.Error(), err.Error())
+	}
+	hold.Release()
+	require.NoError(t, <-completionDone)
+	completionWG.Wait()
+	require.NoError(t, storeA.WaitForRevision(ctx, deletion.Start))
+	require.NoError(t, b.store.(*Store).WaitForRevision(ctx, deletion.Start))
+	for _, client := range []etcdserverpb.KVClient{kvA, kvB} {
+		afterDelete, err := client.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte("key")})
+		require.NoError(t, err)
+		require.Empty(t, afterDelete.Kvs)
+	}
+	released, releasedStore, releasedHandle := readyOwner(backend.RevisionToken{})
+	peer, releasedKV, followerKV := b, kvA, kvB
+	if released == b {
+		peer, releasedKV, followerKV = a, kvB, kvA
+	}
+	followerBaseline := peer.ForwardedRPCCount()
+	_, err = followerKV.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("before-release"), Value: []byte("forwarded")})
+	require.NoError(t, err)
+	require.Greater(t, peer.ForwardedRPCCount(), followerBaseline)
+	releasedBaseline := released.ForwardedRPCCount()
+	require.NoError(t, released.ReleaseLeadership(ctx))
+	require.NoError(t, released.ReleaseLeadership(ctx))
+	newOwner, _, _ := readyOwner(releasedHandle.Token)
+	require.Same(t, peer, newOwner)
+	require.Eventually(t, func() bool {
+		d, err := released.revisionController.RoutingInfo(ctx)
+		return err == nil && d.State.Active && d.State.Ready && d.State.Open && d.State.Token.Owner == peer.store.(*Store).instanceID
+	}, time.Second, 10*time.Millisecond)
+	forwardAfterRelease, err := releasedKV.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("after-release"), Value: []byte("forwarded")})
+	require.NoError(t, err)
+	require.Greater(t, released.ForwardedRPCCount(), releasedBaseline)
+	require.NoError(t, releasedStore.WaitForRevision(ctx, forwardAfterRelease.Header.Revision))
+}
+
+func testRevisionRuntimeOffline(t *testing.T, parent context.Context, be *postgres.Backend) {
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
+	defer cancel()
+	manager := be.RevisionManager().(*postgres.RevisionCoordinator)
+	_, err := be.GetControlPool().Exec(ctx, `SET synchronous_commit=off`)
+	require.NoError(t, err)
+	before, err := manager.LoadRevisionState(ctx)
+	require.NoError(t, err)
+	err = manager.RunOfflineRevisionMaintenance(ctx, true, func(tx pgx.Tx) (int64, error) {
+		var durability string
+		require.NoError(t, tx.QueryRow(ctx, `SHOW synchronous_commit`).Scan(&durability))
+		require.Equal(t, "on", durability)
+		_, err := tx.Exec(ctx, `DELETE FROM kv_latest`)
+		require.NoError(t, err)
+		return 0, fmt.Errorf("injected import failure")
+	})
+	require.ErrorContains(t, err, "injected import failure")
+	after, err := manager.LoadRevisionState(ctx)
+	require.NoError(t, err)
+	require.False(t, after.Open)
+	require.False(t, after.Ready)
+	require.Greater(t, after.Token.Epoch, before.Token.Epoch)
+	var count int
+	require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT count(*) FROM kv_latest`).Scan(&count))
+	require.Positive(t, count)
+	path := t.TempDir() + "/restore.db"
+	snap, err := be.GetSnapshot(ctx)
+	require.NoError(t, err)
+	_, err = snapshot.Export(ctx, snap.(snapshot.Source), path, snapshot.ExportOptions{MemberID: 1, RaftTerm: 1})
+	require.NoError(t, err)
+	require.NoError(t, snap.Close())
+	restorer := snapshot.NewRestorer(be.GetPool(), snapshot.RestoreOptions{Force: true, ConfirmOffline: true})
+	dry := snapshot.NewRestorer(nil, snapshot.RestoreOptions{DryRun: true})
+	require.NoError(t, dry.Restore(ctx, path))
+	refused := snapshot.NewRestorer(be.GetPool(), snapshot.RestoreOptions{Force: true})
+	require.ErrorIs(t, refused.Restore(ctx, path), backend.ErrRevisionOfflineRequired)
+	require.NoError(t, restorer.Restore(ctx, path))
+	restored, err := manager.LoadRevisionState(ctx)
+	require.NoError(t, err)
+	require.False(t, restored.Open)
+	require.GreaterOrEqual(t, restored.VisibleRevision, after.ReservedThrough)
+}
+
+type unknownCommittedPreparation struct{ backend.PreparedRevisionTxn }
+
+func (unknownCommittedPreparation) TransactionOutcome() backend.TransactionOutcome {
+	return backend.RevisionOutcomeUnknown
+}
+
+type revisionRetryBackend struct {
+	*postgres.Backend
+	handle               RevisionRuntimeHandle
+	attempts, prefetches int
+	outcomes             []backend.TransactionOutcome
+	revisions            []int64
+}
+
+type revisionSegmentBackend struct {
+	*postgres.Backend
+	store    *Store
+	attempts []*revisionOrderAttempt
+}
+
+func (b *revisionSegmentBackend) BeginRevisionPreparation(ctx context.Context, token backend.RevisionToken, limits backend.RevisionPreparationLimits) (backend.PreparedRevisionTxn, error) {
+	attempt := &revisionOrderAttempt{index: len(b.attempts), prepareToken: token, visibleBefore: b.store.SafeRevision()}
+	b.attempts = append(b.attempts, attempt)
+	tx, err := b.Backend.BeginRevisionPreparation(ctx, token, limits)
+	if err != nil {
+		attempt.err, attempt.returned, attempt.outcome = err, true, fixtureBeginOutcome(err)
+		return nil, err
+	}
+	return &revisionSegmentPreparation{PreparedRevisionTxn: tx, attempt: attempt}, nil
+}
+
+type revisionSegmentPreparation struct {
+	backend.PreparedRevisionTxn
+	attempt *revisionOrderAttempt
+}
+
+func (t *revisionSegmentPreparation) CommitBatch(ctx context.Context, req *backend.CommitBatchRequest) (*backend.CommitBatchResult, error) {
+	t.attempt.commitCalls++
+	t.attempt.commitEntered = true
+	t.attempt.requestToken = req.RevisionToken
+	for _, event := range req.Events {
+		t.attempt.keys = append(t.attempt.keys, string(event.Key))
+		t.attempt.lastRevision = max(t.attempt.lastRevision, event.Revision)
+	}
+	result, err := t.PreparedRevisionTxn.CommitBatch(ctx, req)
+	t.attempt.result, t.attempt.err = result, err
+	if result != nil {
+		copyResult := *result
+		t.attempt.result = &copyResult
+	}
+	t.attempt.outcome, t.attempt.returned = t.TransactionOutcome(), true
+	return result, err
+}
+
+func (b *revisionRetryBackend) BeginRevisionPreparation(ctx context.Context, token backend.RevisionToken, limits backend.RevisionPreparationLimits) (backend.PreparedRevisionTxn, error) {
+	b.attempts++
+	if b.attempts == 1 {
+		// The outer queue owns an earlier unfinished revision: acknowledge the
+		// transferred child allocation, but visibility must wait for the outer retry.
+		_, ownership, err := runFixtureRevision(ctx, b.handle, true, nil, func(ctx context.Context) (fixtureRevisionTxn, error) {
+			return b.Backend.BeginRevisionPreparation(ctx, b.handle.Token, limits)
+		}, func(ctx context.Context, raw fixtureRevisionTxn, revision int64) (any, error) {
+			result, err := raw.(backend.PreparedRevisionTxn).CommitBatch(ctx, &backend.CommitBatchRequest{RevisionToken: b.handle.Token, Events: []backend.EventWrite{{Key: []byte("retry-key"), Value: []byte("interleaved"), Revision: revision, ModRevision: revision, CreateRevision: revision, Version: 1}}})
+			if err != nil && result != nil {
+				return nil, fmt.Errorf("failed fixture write returned a result: %v", err)
+			}
+			return result, err
+		})
+		if ownership != nil {
+			defer ownership.retire()
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := ownership.complete(); err != nil {
+			return nil, err
+		}
+	}
+	tx, err := b.Backend.BeginRevisionPreparation(ctx, token, limits)
+	if err != nil {
+		return nil, err
+	}
+	return &revisionRetryPreparation{PreparedRevisionTxn: tx, backend: b}, nil
+}
+
+type revisionRetryPreparation struct {
+	backend.PreparedRevisionTxn
+	backend *revisionRetryBackend
+}
+
+func (t *revisionRetryPreparation) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map[string]*backend.Event, error) {
+	t.backend.prefetches++
+	return t.PreparedRevisionTxn.BatchGetLatestEvents(ctx, keys)
+}
+func (t *revisionRetryPreparation) CommitBatch(ctx context.Context, req *backend.CommitBatchRequest) (*backend.CommitBatchResult, error) {
+	t.backend.revisions = append(t.backend.revisions, req.Events[0].Revision)
+	result, err := t.PreparedRevisionTxn.CommitBatch(ctx, req)
+	t.backend.outcomes = append(t.backend.outcomes, t.TransactionOutcome())
+	return result, err
+}

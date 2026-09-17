@@ -276,33 +276,33 @@ func TestWatchRegistryVersionIncrement(t *testing.T) {
 
 	tests := []struct {
 		name     string
-		register func(wr *WatchRegistry) int64
-		reRegFn  func(wr *WatchRegistry) int64
+		register func(wr *WatchRegistry) (int64, error)
+		reRegFn  func(wr *WatchRegistry) (int64, error)
 	}{
 		{
 			name: "exact watch refcount increment returns 0",
-			register: func(wr *WatchRegistry) int64 {
+			register: func(wr *WatchRegistry) (int64, error) {
 				return wr.RegisterExact([]byte("/foo"))
 			},
-			reRegFn: func(wr *WatchRegistry) int64 {
+			reRegFn: func(wr *WatchRegistry) (int64, error) {
 				return wr.RegisterExact([]byte("/foo"))
 			},
 		},
 		{
 			name: "prefix watch refcount increment returns 0",
-			register: func(wr *WatchRegistry) int64 {
+			register: func(wr *WatchRegistry) (int64, error) {
 				return wr.RegisterPrefix([]byte("/foo/"))
 			},
-			reRegFn: func(wr *WatchRegistry) int64 {
+			reRegFn: func(wr *WatchRegistry) (int64, error) {
 				return wr.RegisterPrefix([]byte("/foo/"))
 			},
 		},
 		{
 			name: "range watch refcount increment returns 0",
-			register: func(wr *WatchRegistry) int64 {
+			register: func(wr *WatchRegistry) (int64, error) {
 				return wr.RegisterRange([]byte("/a"), []byte("/b"))
 			},
-			reRegFn: func(wr *WatchRegistry) int64 {
+			reRegFn: func(wr *WatchRegistry) (int64, error) {
 				return wr.RegisterRange([]byte("/a"), []byte("/b"))
 			},
 		},
@@ -314,11 +314,13 @@ func TestWatchRegistryVersionIncrement(t *testing.T) {
 			wr := NewWatchRegistry(nil, nil, "test-instance")
 
 			// First registration (new pattern) — returns 0 with nil store
-			v1 := tc.register(wr)
+			v1, err := tc.register(wr)
+			require.NoError(t, err)
 			assert.Equal(t, int64(0), v1, "new pattern with nil store should return 0")
 
 			// Second registration (refcount increment) — must return 0
-			v2 := tc.reRegFn(wr)
+			v2, err := tc.reRegFn(wr)
+			require.NoError(t, err)
 			assert.Equal(t, int64(0), v2, "refcount increment should return 0")
 
 			// Verify only one pattern exists

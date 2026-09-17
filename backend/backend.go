@@ -19,6 +19,8 @@ import (
 // This allows the server layer to pass structured data to the backend,
 // which handles all the SQL batching internally.
 type CommitBatchRequest struct {
+	// RevisionToken is frozen with the request, never inferred at commit time.
+	RevisionToken   RevisionToken
 	Events          []EventWrite       // Events to write (puts and deletes)
 	WatchIndexes    []*WatchIndexEntry // Watch index entries
 	LeaseGrants     []LeaseGrant       // New leases
@@ -326,7 +328,9 @@ type Txn interface {
 	// Commit atomically applies all buffered writes to the storage backend.
 	//
 	// On success, all writes become visible to other transactions atomically.
-	// On failure, no writes are applied. After Commit returns (success or failure),
+	// On failure, the outcome may be unknown if the commit response was lost.
+	// Fenced transactions expose RevisionOutcomeTxn for this distinction.
+	// After Commit returns (success or failure),
 	// the transaction is no longer valid and all methods will return errors.
 	//
 	// Parameters:

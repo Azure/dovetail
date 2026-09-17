@@ -155,6 +155,12 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 // revisits rows which were temporarily protected by a reference. Both cursors
 // are memory-only and safely restart from zero.
 func (s *Store) compactEventRows(ctx context.Context) {
+	if s.revisionController != nil {
+		if err := s.compactFencedRows(ctx); err != nil && ctx.Err() == nil {
+			logger.WarnContext(ctx, "fenced compaction batch failed", "error", err)
+		}
+		return
+	}
 	// Only postgres backend supports row-level compaction
 	pgBackend, ok := s.backend.(*postgres.Backend)
 	if !ok {

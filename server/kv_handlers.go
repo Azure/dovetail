@@ -30,6 +30,24 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 
 	// etcd treats every non-positive revision as a latest read.
 	request = normalizeRangeRequestRevision(request)
+	var responseRevision int64
+	if acquirer, ok := s.store.(ReadRevisionAcquirer); ok {
+		responseRevision, err = acquirer.AcquireReadRevision(ctx, request.Serializable)
+	} else if s.revisionController != nil {
+		err = errors.New("revision read barrier unavailable")
+	} else {
+		// Non-production Storer implementations used by unit tests.
+		responseRevision = s.store.SafeRevision()
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, status.Errorf(codes.Unavailable, "failed to acquire read revision: %v", err)
+	}
+	if request.Revision > responseRevision {
+		return nil, etcderrors.ErrGRPCFutureRev
+	}
 
 	// Check if the requested revision has been compacted
 	if request.Revision != 0 && request.Revision < s.store.CompactedRevision() {
@@ -37,40 +55,8 @@ func (s *Server) Range(ctx context.Context, request *etcdserverpb.RangeRequest) 
 		return nil, err
 	}
 
-	// For latest queries (Revision==0), choose the response header revision:
-	//
-	// Leader / single-instance: use SafeRevision — a contiguous watermark
-	// where all revisions <= it have been committed with no gaps. This
-	// prevents kube-apiserver watch cache divergence. The read path falls
-	// back to kv_events for any key whose kv_latest has ModRevision >
-	// SafeRevision (rare: only during out-of-order concurrent commits).
-	//
-	// Follower: use MaxCommittedRevision (= Revision()) — the watermark
-	// propagated from the leader. Data filtering is skipped on followers
-	// because kv_latest may legitimately contain revisions beyond the
-	// follower's local watermark due to pg_notify propagation latency.
-	var responseRevision int64
-	if request.Revision == 0 {
-		if s.isFollower() {
-			responseRevision = s.store.Revision()
-		} else {
-			responseRevision = s.store.SafeRevision()
-		}
-
-		// responseRevision should never be below CompactedRevision, but guard
-		// against edge cases (e.g., freshly restored backup).
-		if responseRevision > 0 && responseRevision < s.store.CompactedRevision() {
-			responseRevision = s.store.CompactedRevision()
-		}
-	} else {
-		// Exact-revision query (e.g., kube-apiserver cache consistency check).
-		// Use the requested revision for the response header so the caller
-		// sees the revision it asked for.  The query itself uses the
-		// kv_events DISTINCT ON path (in executeRangeInTxn) to reconstruct
-		// point-in-time state, which correctly surfaces keys whose
-		// kv_latest row has since been overwritten by a newer revision.
-		responseRevision = request.Revision
-	}
+	// Historical queries retain their requested data revision, while every
+	// response header reports the current prefix acquired above.
 	resp, err = s.executeRangeInTxn(ctx, request, responseRevision, true)
 	if err != nil {
 		return nil, err
@@ -133,6 +119,15 @@ func (s *Server) Put(ctx context.Context, request *etcdserverpb.PutRequest) (res
 }
 
 func (s *Server) putWithLock(ctx context.Context, txn *Transaction, request *etcdserverpb.PutRequest, revision int64) (*etcdserverpb.PutResponse, error) {
+	if txn.prepared != nil && request.Lease != 0 {
+		lease, err := txn.prepared.GetLeaseNew(ctx, request.Lease)
+		if err != nil {
+			return nil, err
+		}
+		if lease == nil {
+			return nil, errLeaseNotFound
+		}
+	}
 	// Create a response
 	hdr := newResponseHeaderRevision(s.clusterInfo, revision)
 	response := &etcdserverpb.PutResponse{
@@ -277,6 +272,14 @@ func (s *Server) deleteKey(ctx context.Context, prev *mvccpb.KeyValue, prevEvent
 		revEntry.PrevEventID = prevEventID
 		revEntry.Type = mvccpb.DELETE
 		revEntry.Value = prev.Value // Store the previous value, not a marshaled Event
+		if txn.prepared != nil {
+			if pending, ok := txn.pendingLatest[string(prev.Key)]; ok {
+				// Watch predecessors refer to pre-transaction history, while the
+				// DeleteRange response returns the transaction-current value.
+				revEntry.PrevEventID = pending.entry.PrevEventID
+				revEntry.Value = nil
+			}
+		}
 		// Clear PrevKv fields (not used for DELETE)
 		revEntry.PrevKvValue = nil
 		revEntry.PrevKvCreateRevision = 0

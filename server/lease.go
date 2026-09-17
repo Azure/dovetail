@@ -108,7 +108,7 @@ RETRY:
 	res := s.leaseBatcher.Submit(ctx, &leaseRequest{op: leaseOpGrant, ttl: request.TTL})
 	if res.err != nil {
 		// Retry on write conflict
-		if backend.IsRetriableError(res.err) {
+		if s.revisionController == nil && backend.IsRetriableError(res.err) {
 			goto RETRY
 		}
 		return nil, res.err
@@ -153,7 +153,7 @@ RETRY:
 			return nil, status.Errorf(codes.NotFound, "lease not found")
 		}
 		// Retry on write conflict (e.g., concurrent LeaseKeepAlive)
-		if backend.IsRetriableError(res.err) {
+		if s.revisionController == nil && backend.IsRetriableError(res.err) {
 			goto RETRY
 		}
 		return nil, res.err
@@ -202,8 +202,9 @@ func (s *Server) LeaseKeepAlive(server etcdserverpb.Lease_LeaseKeepAliveServer) 
 			if errors.Is(res.err, errLeaseNotFound) {
 				return status.Errorf(codes.NotFound, "lease with ID %d not found", req.GetID())
 			}
-			// Retry on write conflict
-			if backend.IsRetriableError(res.err) {
+			// Activated metadata already exhausted its bounded same-token group.
+			// Only the legacy path may resubmit from the RPC handler.
+			if s.revisionController == nil && backend.IsRetriableError(res.err) {
 				goto RETRY
 			}
 			return res.err
@@ -439,7 +440,7 @@ func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, snapshot
 // This reduces ~350-550 SQL round-trips per sub-batch of 50 leases to ~4-6.
 func (s *Server) expireLeaseKeysBatch(ctx context.Context, txn *Transaction, snapshot *Snapshot, leaseIDs []int64) error {
 	// Step 1: Batch fetch all keys for all leases (1 query)
-	keysPerLease, err := snapshot.GetKeysForLeases(ctx, leaseIDs)
+	keysPerLease, err := txn.GetKeysForLeases(ctx, leaseIDs)
 	if err != nil {
 		return fmt.Errorf("failed to batch get keys for leases: %w", err)
 	}
@@ -460,7 +461,12 @@ func (s *Server) expireLeaseKeysBatch(ctx context.Context, txn *Transaction, sna
 	// Step 2: Batch fetch latest entries for all keys (1-2 queries)
 	var latestMap map[string]PackedRevisionEntry
 	if len(allKeys) > 0 {
-		latestMap, err = snapshot.BatchGetLatest(ctx, allKeys)
+		var events map[string]*backend.Event
+		events, err = txn.reader().BatchGetLatestEvents(ctx, allKeys)
+		latestMap = make(map[string]PackedRevisionEntry, len(events))
+		for key, event := range events {
+			latestMap[key] = eventToPackedEntry(event)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to batch get latest entries: %w", err)
 		}
@@ -628,6 +634,10 @@ func (s *Server) expireLeases(ctx context.Context) (bool, error) {
 // leases, and commits — bounding write-pool hold time to ~subBatchSize
 // lease deletions instead of the full cycle's worth.
 func (s *Server) expireLeaseSubBatch(ctx context.Context, snapshot *Snapshot, leaseIDs []int64) error {
+	if store, ok := s.store.(*Store); ok && store.revisionController != nil {
+		_, err := s.mutateFencedLeases(ctx, leaseIDs, true)
+		return err
+	}
 	// Track allocated revision so we can mark it complete on all exit paths.
 	// Lease expiry bypasses the CommandQueue which normally handles this.
 	// Without MarkComplete, the watermark gets permanently stuck.

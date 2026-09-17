@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/etcderrors"
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
@@ -340,6 +341,11 @@ func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) 
 		AcquireTimeout: time.Second,
 	})
 	require.NoError(t, err)
+	manager, err := postgres.NewRevisionCoordinator(ctx, be.GetControlPool(), backend.RevisionExecutionLimits{MaxStatements: 21, StatementTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second})
+	require.NoError(t, err)
+	_, err = manager.BootstrapRevisionFencing(ctx, true)
+	require.NoError(t, err)
+	require.NoError(t, be.RefreshRevisionFencingConnections(true))
 	le := NewLeaderElectionConfig()
 	le.GRPCAddress = "127.0.0.1:0"
 	srv, err = NewServer(&Options{
@@ -368,7 +374,7 @@ func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) 
 	}
 	require.NoError(t, err)
 	opened = true
-	require.True(t, srv.leaderElection.IsLeader(), "normal election must start automatic compaction")
+	require.True(t, srv.IsLeader(), "normal election must start automatic compaction")
 	store := srv.store.(*Store)
 	broadcaster := srv.broadcaster.(*DefaultBroadcaster)
 
@@ -507,7 +513,9 @@ func TestWatchPostgresIntegrationSendBackpressure(t *testing.T) {
 		return record(budget, writtenEvent{key: key, value: value, revision: response.Header.Revision})
 	}
 	for _, key := range keys {
-		require.Positive(t, store.RegisterExactWatch([]byte(key)), "real pattern registration must succeed before seeding")
+		version, err := store.RegisterExactWatch([]byte(key))
+		require.NoError(t, err)
+		require.Positive(t, version, "real pattern registration must succeed before seeding")
 	}
 	for i := range 3 {
 		for _, key := range keys {
@@ -747,7 +755,9 @@ func TestWatchPostgresIntegrationLiveCompactionBoundary(t *testing.T) {
 		})
 	}
 	t.Cleanup(release) // Runs before fixture shutdown, including fatal paths.
-	require.Positive(t, f.store.RegisterExactWatch([]byte(key)))
+	version, registrationErr := f.store.RegisterExactWatch([]byte(key))
+	require.NoError(t, registrationErr)
+	require.Positive(t, version)
 	seed, err := f.cli.Put(ctx, key, "seed")
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return f.store.SafeRevision() >= seed.Header.Revision }, 5*time.Second, time.Millisecond)

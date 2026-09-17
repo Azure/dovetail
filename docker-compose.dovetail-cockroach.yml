@@ -63,6 +63,19 @@ services:
     networks:
       - dovetail-crdb-net
 
+  fencing-init:
+    build: .
+    entrypoint: ["/dovetail-ctl"]
+    command: ["db", "fencing-init", "--confirm-offline", "--dsn=postgres://root@cockroach:26257/dovetail?sslmode=disable"]
+    environment:
+      GOLANG_PROTOBUF_REGISTRATION_CONFLICT: warn
+    depends_on:
+      cockroach-init:
+        condition: service_completed_successfully
+    restart: "no"
+    networks:
+      - dovetail-crdb-net
+
   dovetail:
     build: .
     container_name: dovetail-crdb-server
@@ -89,7 +102,7 @@ services:
     volumes:
       - ./certs:/etc/dovetail/certs:ro
     depends_on:
-      cockroach-init:
+      fencing-init:
         condition: service_completed_successfully
     restart: unless-stopped
     networks:

@@ -58,6 +58,19 @@ services:
     networks:
       - dovetail-yb-net
 
+  fencing-init:
+    build: .
+    entrypoint: ["/dovetail-ctl"]
+    command: ["db", "fencing-init", "--confirm-offline", "--dsn=postgres://yugabyte@yugabyte:5433/dovetail?sslmode=disable"]
+    environment:
+      GOLANG_PROTOBUF_REGISTRATION_CONFLICT: warn
+    depends_on:
+      yugabyte-init:
+        condition: service_completed_successfully
+    restart: "no"
+    networks:
+      - dovetail-yb-net
+
   dovetail:
     build: .
     container_name: dovetail-yb-server
@@ -84,7 +97,7 @@ services:
     volumes:
       - ./certs:/etc/dovetail/certs:ro
     depends_on:
-      yugabyte-init:
+      fencing-init:
         condition: service_completed_successfully
     restart: unless-stopped
     networks:

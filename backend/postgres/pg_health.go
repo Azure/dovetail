@@ -558,21 +558,8 @@ func detectFeatures(ctx context.Context, pool *pgxpool.Pool) (PGFeatures, pgstat
 	f.Flavor, f.ServerVersionString = detectPGFlavor(featureCtx, pool)
 	f.statWALSchema = detectPGStatWALSchema(featureCtx, pool, f.ServerVersionNum)
 
-	// Extension presence — fail silently on each probe.
-	// First, attempt to auto-install extensions that are available (present in
-	// shared_preload_libraries or as loadable modules) but not yet created.
-	// This is best-effort: if the role lacks CREATE privileges or the extension
-	// is not in shared_preload_libraries, the CREATE will fail silently.
-	for _, ext := range []string{"pg_stat_statements", "pgstattuple", "system_stats", "pg_repack"} {
-		var available bool
-		_ = pool.QueryRow(featureCtx, pgHealthQueryTag+
-			"SELECT EXISTS(SELECT 1 FROM pg_available_extensions WHERE name = $1) "+
-			"AND NOT EXISTS(SELECT 1 FROM pg_extension WHERE extname = $1)", ext).Scan(&available)
-		if available {
-			_, _ = pool.Exec(featureCtx, pgHealthQueryTag+"CREATE EXTENSION IF NOT EXISTS "+ext)
-		}
-	}
-
+	// Discovery is read-only. Optional extensions are provisioned by operators
+	// during offline maintenance; missing extensions only degrade metrics.
 	_ = pool.QueryRow(featureCtx, pgHealthQueryTag+
 		"SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements')").Scan(&f.HasPgStatStatements)
 	_ = pool.QueryRow(featureCtx, pgHealthQueryTag+

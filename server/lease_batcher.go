@@ -221,6 +221,10 @@ func (w *leaseBatchWorker) executeBatch() {
 	}
 
 	s := w.batcher.s
+	if store, ok := s.store.(*Store); ok && store.revisionController != nil {
+		w.executeFencedLeaseBatch(batch)
+		return
+	}
 
 	// Separate revokes (own transaction, need a revision) from grants (shared
 	// txn) and keepalives (a single batched UPDATE).

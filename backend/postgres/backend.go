@@ -28,6 +28,8 @@ const (
 
 // Connection pool and backend configuration constants.
 const (
+	DefaultControlMaxConns int32 = 2
+
 	// defaultCleanupChannelBufferSize is the buffer capacity for the async
 	// snapshot cleanup channel. Sized large (16K) to prevent Rollback() calls
 	// from blocking the critical transaction path under high read throughput.
@@ -132,10 +134,12 @@ func rollbackWithTimeout(tx pgx.Tx) {
 
 // PoolConfig holds connection pool configuration for the PostgreSQL backend
 type PoolConfig struct {
-	WriteMaxConns int32
-	WriteMinConns int32
-	ReadMaxConns  int32
-	ReadMinConns  int32
+	queryTracer     pgx.QueryTracer // package-local SQL tracing for constructor tests
+	ControlMaxConns int32           // 0 uses the required two-connection control pool
+	WriteMaxConns   int32
+	WriteMinConns   int32
+	ReadMaxConns    int32
+	ReadMinConns    int32
 
 	// SyncCommit controls PostgreSQL synchronous_commit for the write pool.
 	// Valid values: "on" (default), "off", "local". Empty string means no override.
@@ -182,13 +186,15 @@ type PoolConfig struct {
 	LeasePoolMinConns int32
 }
 
-// DefaultPoolConfig returns the default pool configuration
+// DefaultPoolConfig returns explicit data-pool maxima. NewBackend also owns the
+// required two-connection control pool. CLI totals use ResolvePoolSizing instead.
 func DefaultPoolConfig() PoolConfig {
 	return PoolConfig{
-		WriteMaxConns: DefaultWriteMaxConns,
-		WriteMinConns: DefaultWriteMinConns,
-		ReadMaxConns:  DefaultReadMaxConns,
-		ReadMinConns:  DefaultReadMinConns,
+		WriteMaxConns:   DefaultWriteMaxConns,
+		WriteMinConns:   DefaultWriteMinConns,
+		ReadMaxConns:    DefaultReadMaxConns,
+		ReadMinConns:    DefaultReadMinConns,
+		ControlMaxConns: DefaultControlMaxConns,
 	}
 }
 
@@ -281,6 +287,8 @@ type Backend struct {
 	readPool           *pgxpool.Pool // Read pool - dedicated for snapshots/reads (higher concurrency)
 	watchPool          *pgxpool.Pool // Watch pool - dedicated for watch snapshot queries (nil if not configured)
 	leasePool          *pgxpool.Pool // Lease pool - dedicated for lease write operations (nil if not configured)
+	controlPool        *pgxpool.Pool
+	revisionManager    *RevisionCoordinator
 	clusterID          uint64
 	ctx                context.Context    // Backend-level context for cancellation
 	cancel             context.CancelFunc // Cancel function to stop pending operations
@@ -364,6 +372,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		cancel()
 		return nil, fmt.Errorf("failed to parse config: %w", err)
 	}
+	writeConfig.ConnConfig.Tracer = cfg.queryTracer
 
 	// Resolve pool lifetime/health settings with zero-value fallback to compiled defaults
 	maxConnLifetime := cfg.MaxConnLifetime
@@ -446,6 +455,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		cancel()
 		return nil, fmt.Errorf("failed to parse read config: %w", err)
 	}
+	readConfig.ConnConfig.Tracer = cfg.queryTracer
 
 	readConfig.MaxConns = cfg.ReadMaxConns
 	readConfig.MinConns = cfg.ReadMinConns
@@ -693,6 +703,33 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		acquireTimeout:     acquireTimeout,
 	}
 
+	controlConfig := writeConfig.Copy()
+	controlConfig.MaxConns = cfg.ControlMaxConns
+	if controlConfig.MaxConns == 0 {
+		controlConfig.MaxConns = DefaultControlMaxConns
+	}
+	controlConfig.MinConns = 0
+	controlConfig.ConnConfig.RuntimeParams["application_name"] = "dovetail-control"
+	controlConfig.ConnConfig.RuntimeParams["synchronous_commit"] = "on"
+	if controlConfig.MaxConns != DefaultControlMaxConns {
+		_ = b.Close()
+		return nil, fmt.Errorf("revision control pool maximum must be %d", DefaultControlMaxConns)
+	}
+	b.controlPool, err = pgxpool.NewWithConfig(context.Background(), controlConfig)
+	if err != nil {
+		_ = b.Close()
+		return nil, fmt.Errorf("create revision control pool: %w", err)
+	}
+	controlCtx, controlCancel := context.WithTimeout(opCtx, 5*time.Second)
+	b.revisionManager, err = NewRevisionCoordinator(controlCtx, b.controlPool, backend.RevisionExecutionLimits{
+		MaxStatements: 16, StatementTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second,
+	})
+	controlCancel()
+	if err != nil {
+		_ = b.Close()
+		return nil, fmt.Errorf("create revision coordinator: %w", err)
+	}
+
 	// Start cleanup workers to handle async snapshot cleanup.
 	for range defaultCleanupWorkers {
 		b.cleanupWg.Go(b.cleanupWorker)
@@ -700,6 +737,9 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 
 	return b, nil
 }
+
+func (b *Backend) RevisionManager() backend.RevisionManager { return b.revisionManager }
+func (b *Backend) GetControlPool() *pgxpool.Pool            { return b.controlPool }
 
 // cleanupWorker processes snapshot cleanup items asynchronously.
 // This removes the blocking Rollback() call from the critical path.
@@ -764,14 +804,24 @@ func (b *Backend) Begin(ctx context.Context) (backend.Txn, error) {
 	acquireCtx, acquireCancel := b.acquireCtx(ctx)
 	defer acquireCancel()
 
-	tx, err := b.pool.BeginTx(acquireCtx, pgx.TxOptions{
+	conn, err := b.pool.Acquire(acquireCtx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to acquire transaction connection: %w", err)
+	}
+	if err := rejectUnfencedRevision(acquireCtx, conn); err != nil {
+		conn.Release()
+		return nil, err
+	}
+	tx, err := conn.BeginTx(acquireCtx, pgx.TxOptions{
 		IsoLevel: pgx.ReadCommitted,
 	})
 	if err != nil {
+		conn.Release()
 		return nil, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 
 	return &Transaction{
+		ownedConn: conn,
 		tx:        tx,
 		ctx:       ctx, // Use caller's context for timeout propagation
 		committed: false,
@@ -805,6 +855,10 @@ func (b *Backend) BeginPipelined(ctx context.Context) (backend.PipelinedTxn, err
 	conn, err := b.pool.Acquire(acquireCtx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire connection: %w", err)
+	}
+	if err := rejectUnfencedRevision(acquireCtx, conn); err != nil {
+		conn.Release()
+		return nil, err
 	}
 
 	return &PipelinedTxn{
@@ -844,6 +898,10 @@ func (b *Backend) BeginLease(ctx context.Context) (backend.PipelinedTxn, error) 
 	conn, err := b.leasePool.Acquire(acquireCtx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire lease pool connection: %w", err)
+	}
+	if err := rejectUnfencedRevision(acquireCtx, conn); err != nil {
+		conn.Release()
+		return nil, err
 	}
 
 	// Warn on slow lease pool acquisition — indicates pool is under-provisioned
@@ -1068,11 +1126,8 @@ func (b *Backend) GetLatestEventDirect(ctx context.Context, key []byte) (*backen
 		return nil, false, fmt.Errorf("failed to get latest event direct: %w", err)
 	}
 
-	// Filter tombstones
-	if event.EventType == EventTypeDelete {
-		return nil, false, nil
-	}
-
+	// Preserve tombstones so callers can reconstruct the version at their
+	// captured visible revision before interpreting the deletion.
 	return &event, true, nil
 }
 
@@ -1104,10 +1159,12 @@ func (b *Backend) GetEventAtRevisionDirect(ctx context.Context, key []byte, revi
 
 // Close releases all resources
 func (b *Backend) Close() error {
+	if !b.closed.CompareAndSwap(false, true) {
+		return nil
+	}
 	b.cancel() // Cancel all pending operations, signals cleanup workers to drain
 
 	// Mark backend as closed before closing channel to prevent sends from panicking
-	b.closed.Store(true)
 
 	// Close cleanup channel and wait for workers to finish draining.
 	// Workers will process remaining items when they see ctx.Done().
@@ -1120,6 +1177,9 @@ func (b *Backend) Close() error {
 	// if transactions are left open.
 	done := make(chan struct{})
 	go func() {
+		if b.controlPool != nil {
+			b.controlPool.Close()
+		}
 		b.pool.Close()     // Close write pool
 		b.readPool.Close() // Close read pool
 		if b.watchPool != nil {

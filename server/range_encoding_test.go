@@ -6,23 +6,28 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
@@ -584,6 +589,88 @@ func encodingTestServer(budget int) *Server {
 		rangeLifecycleSem:          make(chan struct{}, 1),
 		rangeEncodedSem:            semaphore.NewWeighted(reservation),
 		rangeSetIdentityCompressor: func(context.Context) error { return nil },
+	}
+}
+
+func TestRangeEncodingZeroPrefixWire(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		revision int64
+		loadErr  error
+		code     codes.Code
+	}{
+		{"empty latest", 0, nil, codes.OK},
+		{"metadata failure", 0, errors.New("metadata unavailable"), codes.Unavailable},
+		{"future revision", 1, nil, codes.OutOfRange},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := encodingTestServer(4096)
+			s.rangeSetIdentityCompressor = nil
+			reservation, err := directRangeEncodedReservation(s.opts.MaxRangeResponseBytes)
+			require.NoError(t, err)
+			var loads atomic.Int64
+			observed := make(chan bool, 1)
+			o, err := NewRevisionObserver(readDiscoveryFunc(func(ctx context.Context) (backend.RevisionDiscovery, error) {
+				loads.Add(1)
+				admitted := directRangeCarrierFromContext(ctx) != nil && s.rangeEncodingMetrics.lifecycleActive.Load() == 1 && s.rangeEncodingMetrics.reservedBytes.Load() == reservation
+				observed <- admitted
+				state, _ := fencedTestActivation(1, 0, 10)
+				state.Ready = true
+				return backend.RevisionDiscovery{State: state, Address: "localhost:1234"}, tc.loadErr
+			}), RevisionObserverOptions{})
+			require.NoError(t, err)
+			defer o.Close()
+			s.store.(*Store).revisionObserver = o
+			// The concrete PostgreSQL backend has no pools: reaching SQL would panic.
+			listener := bufconn.Listen(64 * 1024)
+			wire := grpc.NewServer(grpc.ForceServerCodecV2(&passthroughCodecV2{}), grpc.ChainUnaryInterceptor(s.rangeEncodingUnaryInterceptor))
+			etcdserverpb.RegisterKVServer(wire, s)
+			serveDone := make(chan error, 1)
+			go func() { serveDone <- wire.Serve(listener) }() // Joined after Stop below.
+			defer func() { wire.Stop(); listener.Close(); require.NoError(t, <-serveDone) }()
+			conn, err := grpc.NewClient("passthrough:///bufconn", grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			response, err := etcdserverpb.NewKVClient(conn).Range(ctx, &etcdserverpb.RangeRequest{Key: []byte("/registry/pods/"), RangeEnd: []byte("/registry/pods0"), Limit: 10000, Revision: tc.revision})
+			require.Equal(t, tc.code, status.Code(err), "%v", err)
+			if tc.code == codes.OK {
+				require.NotNil(t, response.Header)
+				require.Zero(t, response.Header.Revision)
+				require.Empty(t, response.Kvs)
+				require.Zero(t, response.Count)
+				require.False(t, response.More)
+			} else {
+				require.Nil(t, response)
+			}
+			require.Equal(t, tc.revision == 0, <-observed)
+			require.Equal(t, int64(1), loads.Load())
+			require.Zero(t, s.rangeEncodingMetrics.lifecycleActive.Load())
+			require.Zero(t, s.rangeEncodingMetrics.reservedBytes.Load())
+			require.Zero(t, s.rangeEncodingMetrics.publishedBytes.Load())
+			require.True(t, s.rangeEncodedSem.TryAcquire(reservation))
+			s.rangeEncodedSem.Release(reservation)
+			select {
+			case s.rangeLifecycleSem <- struct{}{}:
+				<-s.rangeLifecycleSem
+			default:
+				t.Fatal("lifecycle permit leaked")
+			}
+			if tc.revision == 0 {
+				require.Equal(t, uint64(1), s.rangeEncodingMetrics.attempts.Load())
+			} else {
+				require.Zero(t, s.rangeEncodingMetrics.attempts.Load())
+			}
+			if tc.code == codes.OK {
+				require.Equal(t, uint64(1), s.rangeEncodingMetrics.fallbacks.Load())
+			}
+			require.Zero(t, s.rangeEncodingMetrics.encodingFailures.Load())
+			require.Zero(t, s.rangeEncodingMetrics.successes.Load())
+			require.Zero(t, s.rangeEncodingMetrics.finalReleases.Load())
+		})
 	}
 }
 

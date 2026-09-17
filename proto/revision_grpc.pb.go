@@ -218,3 +218,225 @@ var RevisionService_ServiceDesc = grpc.ServiceDesc{
 	Streams:  []grpc.StreamDesc{},
 	Metadata: "revision.proto",
 }
+
+const (
+	FencedRevisionService_Allocate_FullMethodName        = "/dovetail.FencedRevisionService/Allocate"
+	FencedRevisionService_Complete_FullMethodName        = "/dovetail.FencedRevisionService/Complete"
+	FencedRevisionService_GetState_FullMethodName        = "/dovetail.FencedRevisionService/GetState"
+	FencedRevisionService_RequestRecovery_FullMethodName = "/dovetail.FencedRevisionService/RequestRecovery"
+)
+
+// FencedRevisionServiceClient is the client API for FencedRevisionService service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// Dormant internal protocol v2. Registration is explicit; the legacy service
+// above remains unchanged until coordinated cutover. No etcd headers change.
+type FencedRevisionServiceClient interface {
+	Allocate(ctx context.Context, in *FencedRevisionAllocateRequest, opts ...grpc.CallOption) (*FencedRevisionAllocateResponse, error)
+	Complete(ctx context.Context, in *FencedRevisionCompleteRequest, opts ...grpc.CallOption) (*FencedRevisionAck, error)
+	GetState(ctx context.Context, in *FencedRevisionStateRequest, opts ...grpc.CallOption) (*FencedRevisionStateResponse, error)
+	RequestRecovery(ctx context.Context, in *FencedRevisionRecoveryRequest, opts ...grpc.CallOption) (*FencedRevisionAck, error)
+}
+
+type fencedRevisionServiceClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewFencedRevisionServiceClient(cc grpc.ClientConnInterface) FencedRevisionServiceClient {
+	return &fencedRevisionServiceClient{cc}
+}
+
+func (c *fencedRevisionServiceClient) Allocate(ctx context.Context, in *FencedRevisionAllocateRequest, opts ...grpc.CallOption) (*FencedRevisionAllocateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FencedRevisionAllocateResponse)
+	err := c.cc.Invoke(ctx, FencedRevisionService_Allocate_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *fencedRevisionServiceClient) Complete(ctx context.Context, in *FencedRevisionCompleteRequest, opts ...grpc.CallOption) (*FencedRevisionAck, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FencedRevisionAck)
+	err := c.cc.Invoke(ctx, FencedRevisionService_Complete_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *fencedRevisionServiceClient) GetState(ctx context.Context, in *FencedRevisionStateRequest, opts ...grpc.CallOption) (*FencedRevisionStateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FencedRevisionStateResponse)
+	err := c.cc.Invoke(ctx, FencedRevisionService_GetState_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *fencedRevisionServiceClient) RequestRecovery(ctx context.Context, in *FencedRevisionRecoveryRequest, opts ...grpc.CallOption) (*FencedRevisionAck, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FencedRevisionAck)
+	err := c.cc.Invoke(ctx, FencedRevisionService_RequestRecovery_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// FencedRevisionServiceServer is the server API for FencedRevisionService service.
+// All implementations must embed UnimplementedFencedRevisionServiceServer
+// for forward compatibility.
+//
+// Dormant internal protocol v2. Registration is explicit; the legacy service
+// above remains unchanged until coordinated cutover. No etcd headers change.
+type FencedRevisionServiceServer interface {
+	Allocate(context.Context, *FencedRevisionAllocateRequest) (*FencedRevisionAllocateResponse, error)
+	Complete(context.Context, *FencedRevisionCompleteRequest) (*FencedRevisionAck, error)
+	GetState(context.Context, *FencedRevisionStateRequest) (*FencedRevisionStateResponse, error)
+	RequestRecovery(context.Context, *FencedRevisionRecoveryRequest) (*FencedRevisionAck, error)
+	mustEmbedUnimplementedFencedRevisionServiceServer()
+}
+
+// UnimplementedFencedRevisionServiceServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedFencedRevisionServiceServer struct{}
+
+func (UnimplementedFencedRevisionServiceServer) Allocate(context.Context, *FencedRevisionAllocateRequest) (*FencedRevisionAllocateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Allocate not implemented")
+}
+func (UnimplementedFencedRevisionServiceServer) Complete(context.Context, *FencedRevisionCompleteRequest) (*FencedRevisionAck, error) {
+	return nil, status.Error(codes.Unimplemented, "method Complete not implemented")
+}
+func (UnimplementedFencedRevisionServiceServer) GetState(context.Context, *FencedRevisionStateRequest) (*FencedRevisionStateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetState not implemented")
+}
+func (UnimplementedFencedRevisionServiceServer) RequestRecovery(context.Context, *FencedRevisionRecoveryRequest) (*FencedRevisionAck, error) {
+	return nil, status.Error(codes.Unimplemented, "method RequestRecovery not implemented")
+}
+func (UnimplementedFencedRevisionServiceServer) mustEmbedUnimplementedFencedRevisionServiceServer() {}
+func (UnimplementedFencedRevisionServiceServer) testEmbeddedByValue()                               {}
+
+// UnsafeFencedRevisionServiceServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to FencedRevisionServiceServer will
+// result in compilation errors.
+type UnsafeFencedRevisionServiceServer interface {
+	mustEmbedUnimplementedFencedRevisionServiceServer()
+}
+
+func RegisterFencedRevisionServiceServer(s grpc.ServiceRegistrar, srv FencedRevisionServiceServer) {
+	// If the following call panics, it indicates UnimplementedFencedRevisionServiceServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&FencedRevisionService_ServiceDesc, srv)
+}
+
+func _FencedRevisionService_Allocate_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FencedRevisionAllocateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FencedRevisionServiceServer).Allocate(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: FencedRevisionService_Allocate_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FencedRevisionServiceServer).Allocate(ctx, req.(*FencedRevisionAllocateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _FencedRevisionService_Complete_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FencedRevisionCompleteRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FencedRevisionServiceServer).Complete(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: FencedRevisionService_Complete_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FencedRevisionServiceServer).Complete(ctx, req.(*FencedRevisionCompleteRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _FencedRevisionService_GetState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FencedRevisionStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FencedRevisionServiceServer).GetState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: FencedRevisionService_GetState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FencedRevisionServiceServer).GetState(ctx, req.(*FencedRevisionStateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _FencedRevisionService_RequestRecovery_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FencedRevisionRecoveryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FencedRevisionServiceServer).RequestRecovery(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: FencedRevisionService_RequestRecovery_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FencedRevisionServiceServer).RequestRecovery(ctx, req.(*FencedRevisionRecoveryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// FencedRevisionService_ServiceDesc is the grpc.ServiceDesc for FencedRevisionService service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var FencedRevisionService_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "dovetail.FencedRevisionService",
+	HandlerType: (*FencedRevisionServiceServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "Allocate",
+			Handler:    _FencedRevisionService_Allocate_Handler,
+		},
+		{
+			MethodName: "Complete",
+			Handler:    _FencedRevisionService_Complete_Handler,
+		},
+		{
+			MethodName: "GetState",
+			Handler:    _FencedRevisionService_GetState_Handler,
+		},
+		{
+			MethodName: "RequestRecovery",
+			Handler:    _FencedRevisionService_RequestRecovery_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "revision.proto",
+}

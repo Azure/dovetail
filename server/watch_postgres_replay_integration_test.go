@@ -424,7 +424,9 @@ func testWatchPostgresReplayLargePages(t *testing.T) {
 		map[string]*postgresReplayGate{keys[0]: a, keys[1]: b, keys[2]: c})
 	expected := make(map[string][]postgresReplayEvent)
 	for _, key := range keys {
-		require.Positive(t, r.f.store.RegisterExactWatch([]byte(key)))
+		version, err := r.f.store.RegisterExactWatch([]byte(key))
+		require.NoError(t, err)
+		require.Positive(t, version)
 	}
 	var last int64
 	for i := range 5 {
@@ -533,7 +535,9 @@ func testWatchPostgresReplayFIFO(t *testing.T) {
 		map[string]*postgresReplayGate{keys[0]: a, keys[1]: b})
 	expected := make(map[string][]postgresReplayEvent)
 	for _, key := range keys {
-		require.Positive(t, r.f.store.RegisterExactWatch([]byte(key)))
+		version, err := r.f.store.RegisterExactWatch([]byte(key))
+		require.NoError(t, err)
+		require.Positive(t, version)
 	}
 	var last int64
 	for i := range 5 {
@@ -627,7 +631,9 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 	r := newPostgresReplayRun(t, postgresWatchFixtureOptions{replayConcurrency: 2, pageSize: 8, bufferSize: 32, compactionGap: 160}, gates)
 	control := "replay-pg-control"
 	for _, key := range append(append([]string{}, keys...), control) {
-		require.Positive(t, r.f.store.RegisterExactWatch([]byte(key)))
+		version, err := r.f.store.RegisterExactWatch([]byte(key))
+		require.NoError(t, err)
+		require.Positive(t, version)
 	}
 	value := func(key, phase string, i int) string {
 		identity := fmt.Sprintf("%s/%s/%03d/", key, phase, i)
