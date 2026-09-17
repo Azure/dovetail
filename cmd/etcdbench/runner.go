@@ -101,34 +101,26 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	// Start updater (simulates controller reconciliation)
 	updater := NewUpdater(r.clients, r.cfg, r.reporter)
-	steadyWg.Add(1)
-	go func() {
-		defer steadyWg.Done()
+	steadyWg.Go(func() {
 		updater.Run(ctx, allKeys, r.cfg.SteadyDuration)
-	}()
+	})
 
 	// Start multi-key txns (simulates batch status updates)
-	steadyWg.Add(1)
-	go func() {
-		defer steadyWg.Done()
+	steadyWg.Go(func() {
 		updater.RunMultiKeyTxn(ctx, allKeys, r.cfg.SteadyDuration)
-	}()
+	})
 
 	// Start reader (simulates LIST/GET cache misses)
 	reader := NewReader(r.readerClients, r.cfg, r.reporter)
-	steadyWg.Add(1)
-	go func() {
-		defer steadyWg.Done()
+	steadyWg.Go(func() {
 		reader.Run(ctx, allKeys, r.cfg.SteadyDuration)
-	}()
+	})
 
 	// Start leaser (simulates node heartbeats)
 	leaser := NewLeaser(r.clients, r.cfg, r.reporter)
-	steadyWg.Add(1)
-	go func() {
-		defer steadyWg.Done()
+	steadyWg.Go(func() {
 		leaser.Run(ctx, r.cfg.SteadyDuration)
-	}()
+	})
 
 	steadyWg.Wait()
 	fmt.Printf("[phase 3] Steady state completed in %s\n", time.Since(steadyStart).Round(time.Second))

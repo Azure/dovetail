@@ -86,7 +86,7 @@ func TestStoreReadRange(t *testing.T) {
 	now := time.Now()
 
 	// Write entries at different time buckets
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		ts := now.Add(time.Duration(i*timeBucketSeconds) * time.Second)
 		key := makeKey("rpc", ts)
 		require.NoError(t, s.db.Set(key, []byte(fmt.Sprintf(`{"i":%d}`, i)), pebble.NoSync))

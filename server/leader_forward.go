@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -243,12 +244,7 @@ func requestIsForwardMarked(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
-	for _, v := range md.Get(forwardMarkerKey) {
-		if v == forwardMarkerVal {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(md.Get(forwardMarkerKey), forwardMarkerVal)
 }
 
 // leaderForwardUnaryInterceptor forwards mutating RPCs (and canonical count

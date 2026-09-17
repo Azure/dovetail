@@ -6,6 +6,7 @@ package server
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -21,8 +22,7 @@ var (
 	// watchIndexWritesPool holds []*backend.WatchIndexEntry slices for watch index operations
 	watchIndexWritesPool = sync.Pool{
 		New: func() any {
-			s := make([]*backend.WatchIndexEntry, 0, 192) // 64 * 3 typical multiplier
-			return &s
+			return new(make([]*backend.WatchIndexEntry, 0, 192)) // 64 * 3 typical multiplier
 		},
 	}
 )
@@ -57,7 +57,7 @@ type Transaction struct {
 	watchRegistry *WatchRegistry
 
 	// finalized indicates commit or rollback has been called
-	finalized int64
+	finalized atomic.Int64
 
 	transactionManager interface {
 		NextSequence(seqKey []byte) (uint64, error)
@@ -254,7 +254,7 @@ func (t *Transaction) collectWatchIndexWrites(key []byte, entry *RevisionEntry) 
 }
 
 func (t *Transaction) Commit(ctx context.Context) error {
-	if !atomic.CompareAndSwapInt64(&t.finalized, 0, 1) {
+	if !t.finalized.CompareAndSwap(0, 1) {
 		return nil
 	}
 	if t.trackShadowTransitions {
@@ -296,9 +296,7 @@ func (t *Transaction) buildCommitRequest() *backend.CommitBatchRequest {
 	watchIndexWritesPtr := watchIndexWritesPool.Get().(*[]*backend.WatchIndexEntry)
 	watchIndexWrites := (*watchIndexWritesPtr)[:0]
 	defer func() {
-		for i := range watchIndexWrites {
-			watchIndexWrites[i] = nil
-		}
+		clear(watchIndexWrites)
 		*watchIndexWritesPtr = watchIndexWrites[:0]
 		watchIndexWritesPool.Put(watchIndexWritesPtr)
 	}()
@@ -338,15 +336,18 @@ func (t *Transaction) buildCommitRequest() *backend.CommitBatchRequest {
 		})
 	}
 
-	return &backend.CommitBatchRequest{
+	request := &backend.CommitBatchRequest{
 		Events:               events,
-		WatchIndexes:         append([]*backend.WatchIndexEntry(nil), watchIndexWrites...),
 		LeaseGrants:          leaseGrants,
 		LeaseKeepalives:      t.pendingLeaseKeepalives,
 		LeaseDeletes:         t.pendingLeaseDeletes,
 		LeaseExpiryDeletes:   t.pendingLeaseExpiryDeletes,
 		TrackLiveTransitions: t.trackShadowTransitions,
 	}
+	if len(watchIndexWrites) > 0 {
+		request.WatchIndexes = slices.Clone(watchIndexWrites)
+	}
+	return request
 }
 
 // releaseConnection releases the backend connection if needed.
@@ -396,7 +397,7 @@ func (t *Transaction) postCommit(result *backend.CommitBatchResult) error {
 }
 
 func (t *Transaction) Rollback(ctx context.Context) error {
-	if !atomic.CompareAndSwapInt64(&t.finalized, 0, 1) {
+	if !t.finalized.CompareAndSwap(0, 1) {
 		return nil
 	}
 	if t.trackShadowTransitions {

@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -92,8 +91,6 @@ func (s *Store) capAutoCompactionRevision(candidate int64) int64 {
 // backgroundCompactionWorker runs periodic maintenance tasks including
 // row-level compaction and auto-compaction revision updates.
 func (s *Store) backgroundCompactionWorker(ctx context.Context) {
-	defer s.wg.Done()
-
 	// A negative compaction interval disables background compaction entirely.
 	// This is useful for diagnostics to confirm whether compaction is causing
 	// issues (e.g., PrevKv=nil errors from prematurely deleted events).
@@ -169,7 +166,7 @@ func (s *Store) compactEventRows(ctx context.Context) {
 		return
 	}
 
-	lastCleaned := atomic.LoadInt64(&s.lastCleanedRevision)
+	lastCleaned := s.lastCleanedRevision.Load()
 	batchSize := s.compactionBatchSize
 	if batchSize <= 0 {
 		batchSize = defaultCompactionBatchSize
@@ -257,8 +254,7 @@ func (s *Store) execCompactionDeleteBatch(ctx context.Context, pool *pgxpool.Poo
 // when compaction timeouts are configured: the batch rolls back and the next
 // tick retries.
 func isCompactionTimeoutErr(err error) bool {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		return pgErr.Code == "57014" || pgErr.Code == "55P03"
 	}
 	return false
@@ -267,7 +263,7 @@ func isCompactionTimeoutErr(err error) bool {
 // recordCompactionBatch records the wall-clock duration of a single compaction
 // batch and emits a WARN when it exceeds compactionSlowBatchThreshold.
 func (s *Store) recordCompactionBatch(ctx context.Context, phase string, elapsed time.Duration, batchSize int, rows, compactedRev int64) {
-	atomic.StoreInt64(&s.compactionLastBatchMs, elapsed.Milliseconds())
+	s.compactionLastBatchMs.Store(elapsed.Milliseconds())
 	if elapsed >= compactionSlowBatchThreshold {
 		logger.WarnContext(ctx, "Compaction: slow batch",
 			"phase", phase,
@@ -283,7 +279,7 @@ func (s *Store) recordCompactionBatch(ctx context.Context, phase string, elapsed
 func (s *Store) compactLatestTombstones(ctx context.Context, pool *pgxpool.Pool, compactedRev int64, batchSize int) (complete bool, err error) {
 	// Phase 1: Delete tombstones from kv_latest
 	// Tombstones (event_type=1) below compacted revision can be safely removed.
-	atomic.StoreInt64(&s.compactionPhase, 1)
+	s.compactionPhase.Store(1)
 	for {
 		select {
 		case <-ctx.Done():
@@ -307,7 +303,7 @@ func (s *Store) compactLatestTombstones(ctx context.Context, pool *pgxpool.Pool,
 			return false, fmt.Errorf("failed to delete kv_latest tombstones: %w", err)
 		}
 		s.recordCompactionBatch(ctx, "1", elapsed, batchSize, result.RowsAffected(), compactedRev)
-		atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
+		s.compactionDeletedTotal.Add(result.RowsAffected())
 
 		if result.RowsAffected() < int64(batchSize) {
 			// SKIP LOCKED can produce a partial (even empty) batch while old
@@ -371,7 +367,7 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 	// Phase 2: Delete old watch index entries (BEFORE kv_events deletion)
 	// Must run before Phase 3 so that surviving watch index entries are bounded
 	// and the Phase 3 anti-join against kv_watch_index.prev_event_id is efficient.
-	atomic.StoreInt64(&s.compactionPhase, 2)
+	s.compactionPhase.Store(2)
 	for {
 		select {
 		case <-ctx.Done():
@@ -399,10 +395,10 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 		s.recordCompactionBatch(ctx, "2", elapsed, batchSize, result.RowsAffected(), compactedRev)
 
 		if result.RowsAffected() < int64(batchSize) {
-			atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
+			s.compactionDeletedTotal.Add(result.RowsAffected())
 			break // Done with this phase
 		}
-		atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
+		s.compactionDeletedTotal.Add(result.RowsAffected())
 		time.Sleep(compactionBatchSleep)
 	}
 
@@ -415,7 +411,7 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 	//   NOT EXISTS (SELECT 1 FROM kv_latest l
 	//               WHERE l.key = e.key
 	//                 AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id))
-	atomic.StoreInt64(&s.compactionPhase, 3)
+	s.compactionPhase.Store(3)
 	//
 	// Invariant: prev_event_id in kv_latest always references the same key's prior
 	// event (set by the UPSERT: prev_event_id = kv_latest.event_id ON CONFLICT).
@@ -491,16 +487,16 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 		s.recordCompactionBatch(ctx, "3", time.Since(start), batchSize, result.RowsAffected(), compactedRev)
 
 		if result.RowsAffected() < int64(batchSize) {
-			atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
+			s.compactionDeletedTotal.Add(result.RowsAffected())
 			break // Done with this phase
 		}
-		atomic.AddInt64(&s.compactionDeletedTotal, result.RowsAffected())
+		s.compactionDeletedTotal.Add(result.RowsAffected())
 		time.Sleep(compactionBatchSleep)
 	}
 
 	// All phases complete — update last cleaned revision
-	atomic.StoreInt64(&s.compactionPhase, 0)
-	atomic.StoreInt64(&s.lastCleanedRevision, compactedRev)
+	s.compactionPhase.Store(0)
+	s.lastCleanedRevision.Store(compactedRev)
 }
 
 type compactionTables struct {
@@ -580,7 +576,7 @@ func (s *Store) sweepOrphanEventRows(ctx context.Context, pool compactionPool, t
 	}
 
 	s.recordCompactionBatch(ctx, "orphan-sweep", time.Since(start), batchSize, deletedCount, compactedRev)
-	atomic.AddInt64(&s.compactionDeletedTotal, deletedCount)
+	s.compactionDeletedTotal.Add(deletedCount)
 	if candidateCount == 0 {
 		s.orphanSweepRevision = 0
 		s.orphanSweepEventID = 0

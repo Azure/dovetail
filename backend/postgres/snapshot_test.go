@@ -87,7 +87,6 @@ func TestBuildAtRevisionWithOptionsQuery_DeleteCorrectness(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -158,7 +157,6 @@ func TestBuildAtRevisionCountQuery_DeleteCorrectness(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -234,7 +232,7 @@ func TestBuildScanWatchIndexQuery(t *testing.T) {
 		minSequence int64
 		limit       int
 		wantCursor  string
-		wantArgs    []interface{}
+		wantArgs    []any
 		wantLimit   string
 	}{
 		{
@@ -242,7 +240,7 @@ func TestBuildScanWatchIndexQuery(t *testing.T) {
 			minSequence: 7,
 			limit:       5000,
 			wantCursor:  "(revision, sequence) > ($3, $4)",
-			wantArgs:    []interface{}{backend.WatchPatternExact, []byte("/registry/pods/a"), int64(42), int64(7), int64(100)},
+			wantArgs:    []any{backend.WatchPatternExact, []byte("/registry/pods/a"), int64(42), int64(7), int64(100)},
 			wantLimit:   "LIMIT 5000",
 		},
 		{
@@ -250,12 +248,11 @@ func TestBuildScanWatchIndexQuery(t *testing.T) {
 			minSequence: 0,
 			limit:       0,
 			wantCursor:  "revision >= $3",
-			wantArgs:    []interface{}{backend.WatchPatternExact, []byte("/registry/pods/a"), int64(42), int64(100)},
+			wantArgs:    []any{backend.WatchPatternExact, []byte("/registry/pods/a"), int64(42), int64(100)},
 		},
 	}
 
 	for _, tc := range tests {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -575,13 +572,12 @@ func TestHistoricalRevisionFiltersApplyAfterReconstruction(t *testing.T) {
 
 	for _, build := range []struct {
 		name string
-		fn   func() (string, []interface{})
+		fn   func() (string, []any)
 		want bool
 	}{
-		{name: "range", fn: func() (string, []interface{}) { return s.buildAtRevisionWithOptionsQuery(42, opts) }, want: true},
-		{name: "count", fn: func() (string, []interface{}) { return s.buildAtRevisionCountQuery(42, opts) }, want: false},
+		{name: "range", fn: func() (string, []any) { return s.buildAtRevisionWithOptionsQuery(42, opts) }, want: true},
+		{name: "count", fn: func() (string, []any) { return s.buildAtRevisionCountQuery(42, opts) }, want: false},
 	} {
-		build := build
 		t.Run(build.name, func(t *testing.T) {
 			t.Parallel()
 			query, args := build.fn()
@@ -603,7 +599,7 @@ func TestHistoricalRevisionFiltersApplyAfterReconstruction(t *testing.T) {
 			} else {
 				assert.NotContains(t, outer, "mod_revision")
 				assert.NotContains(t, outer, "create_revision")
-				assert.Equal(t, []interface{}{opts.StartKey, int64(42), opts.EndKey}, args)
+				assert.Equal(t, []any{opts.StartKey, int64(42), opts.EndKey}, args)
 			}
 		})
 	}

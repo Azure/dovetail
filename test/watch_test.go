@@ -6,7 +6,7 @@ package test
 import (
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -215,7 +215,7 @@ func TestWatch_Comprehensive(t *testing.T) {
 
 		// Receive all events
 		received := make(map[string]string)
-		for i := 0; i < len(keys); i++ {
+		for range keys {
 			select {
 			case resp := <-ch:
 				require.NoError(t, resp.Err())
@@ -392,7 +392,7 @@ func TestWatch_Comprehensive(t *testing.T) {
 		// Receive events from both watches
 		received := make(map[string]string)
 
-		for i := 0; i < 2; i++ {
+		for range 2 {
 			select {
 			case resp := <-ch1:
 				require.NoError(t, resp.Err())
@@ -576,7 +576,7 @@ func TestWatch_Comprehensive(t *testing.T) {
 		waitForWatchCreated(t, ch, watchTimeout())
 
 		// Perform operations and verify header revision consistency
-		for i := 0; i < 5; i++ {
+		for i := range 5 {
 			putResp, err := cli.Put(ctx, key, fmt.Sprintf("value%d", i))
 			require.NoError(t, err)
 
@@ -623,11 +623,11 @@ func TestWatch_Comprehensive(t *testing.T) {
 		numGoroutines := 10
 		opsPerGoroutine := 5
 
-		for i := 0; i < numGoroutines; i++ {
+		for i := range numGoroutines {
 			wg.Add(1)
 			go func(id int) {
 				defer wg.Done()
-				for j := 0; j < opsPerGoroutine; j++ {
+				for j := range opsPerGoroutine {
 					key := fmt.Sprintf("%skey-%d-%d", keyPrefix, id, j)
 					_, err := cli.Put(ctx, key, fmt.Sprintf("value-%d-%d", id, j))
 					require.NoError(t, err)
@@ -698,9 +698,7 @@ func TestWatch_Comprehensive(t *testing.T) {
 		mu.Unlock()
 
 		// Sort and verify no gaps or duplicates
-		sort.Slice(revisions, func(i, j int) bool {
-			return revisions[i] < revisions[j]
-		})
+		slices.Sort(revisions)
 
 		for i := 1; i < len(revisions); i++ {
 			require.GreaterOrEqual(t, revisions[i], revisions[i-1],
@@ -1303,7 +1301,7 @@ func TestWatch_PrevKv_Comprehensive(t *testing.T) {
 		numKeys := 1
 		updatesPerKey := 5
 		keys := make([]string, numKeys)
-		for i := 0; i < numKeys; i++ {
+		for i := range numKeys {
 			keys[i] = fmt.Sprintf("%skey-%d", keyPrefix, i)
 		}
 
@@ -1314,7 +1312,7 @@ func TestWatch_PrevKv_Comprehensive(t *testing.T) {
 		// Perform concurrent updates
 		var wg sync.WaitGroup
 		for _, key := range keys {
-			for update := 0; update < updatesPerKey; update++ {
+			for update := range updatesPerKey {
 				wg.Add(1)
 				go func(k string, u int) {
 					defer wg.Done()
@@ -1435,7 +1433,7 @@ func TestWatch_PrevKv_Comprehensive(t *testing.T) {
 
 		var lastRevision int64
 
-		for i := 0; i < 5; i++ {
+		for i := range 5 {
 			putResp, err := cli.Put(ctx, key, fmt.Sprintf("value-%d", i))
 			require.NoError(t, err)
 
@@ -1459,7 +1457,7 @@ func TestWatch_PrevKv_Comprehensive(t *testing.T) {
 
 				t.Logf("Iteration %d: current_rev=%d, prev_rev=%v",
 					i, event.Kv.ModRevision,
-					func() interface{} {
+					func() any {
 						if event.PrevKv != nil {
 							return event.PrevKv.ModRevision
 						}
@@ -1624,7 +1622,7 @@ func TestWatch_ProgressNotifications(t *testing.T) {
 		key := fmt.Sprintf("progress-uptodate-%d", time.Now().UnixNano())
 
 		// Set some initial data
-		for i := 0; i < 5; i++ {
+		for i := range 5 {
 			_, err := cli.Put(ctx, fmt.Sprintf("%s-%d", key, i), fmt.Sprintf("value%d", i))
 			require.NoError(t, err)
 		}
@@ -2386,7 +2384,7 @@ func TestWatch_DeleteEvents(t *testing.T) {
 
 		// Phase 1: Create all keys sequentially so we have something to delete
 		var lastPutRev int64
-		for i := 0; i < numKeys; i++ {
+		for i := range numKeys {
 			putResp, err := cli.Put(ctx, fmt.Sprintf("%skey-%02d", prefix, i), fmt.Sprintf("initial-%d", i))
 			require.NoError(t, err)
 			lastPutRev = putResp.Header.Revision
@@ -2410,7 +2408,7 @@ func TestWatch_DeleteEvents(t *testing.T) {
 		var wg sync.WaitGroup
 		errCh := make(chan error, numKeys)
 
-		for i := 0; i < numKeys; i++ {
+		for i := range numKeys {
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
@@ -2502,7 +2500,7 @@ func TestWatch_DeleteEvents(t *testing.T) {
 			"should have %d DELETE events", numKeys/2)
 
 		// Verify the correct keys were PUT vs DELETEd
-		for i := 0; i < numKeys; i++ {
+		for i := range numKeys {
 			key := fmt.Sprintf("%skey-%02d", prefix, i)
 			if i%2 == 0 {
 				require.True(t, deleteKeys[key],
@@ -2679,7 +2677,7 @@ func TestWatch_DeleteEventOrdering(t *testing.T) {
 			"should receive exactly %d events (3 PUTs + 3 DELETEs)", expectedTotal)
 
 		// First 3 events should be PUTs in key order
-		for i := 0; i < len(keys); i++ {
+		for i := range keys {
 			event := receivedEvents[i]
 			require.Equal(t, clientv3.EventTypePut, event.Type,
 				"event %d: expected PUT", i)
@@ -2691,7 +2689,7 @@ func TestWatch_DeleteEventOrdering(t *testing.T) {
 
 		// Last 3 events should be DELETEs in key order, all sharing the same revision
 		var deleteRevision int64
-		for i := 0; i < len(keys); i++ {
+		for i := range keys {
 			event := receivedEvents[len(keys)+i]
 			require.Equal(t, clientv3.EventTypeDelete, event.Type,
 				"event %d: expected DELETE", len(keys)+i)
@@ -2752,11 +2750,11 @@ func TestWatchWatermarkStuckUnderLoad(t *testing.T) {
 	numWriters := 10
 	writesPerWriter := 100
 
-	for i := 0; i < numWriters; i++ {
+	for i := range numWriters {
 		loadWg.Add(1)
 		go func(writerID int) {
 			defer loadWg.Done()
-			for j := 0; j < writesPerWriter; j++ {
+			for j := range writesPerWriter {
 				select {
 				case <-loadCtx.Done():
 					return
@@ -2845,7 +2843,7 @@ func TestWatchEventDeliveryTiming(t *testing.T) {
 	waitForWatchCreated(t, ch, watchTimeout())
 
 	// Run multiple iterations to catch timing issues
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		value := fmt.Sprintf("value-%d", i)
 
 		putStart := time.Now()
@@ -2908,7 +2906,7 @@ func TestWatchHeaderRevisionNoOvershoot(t *testing.T) {
 	// raced ahead) instead of the batch's max event revision.
 	loadCtx, loadCancel := context.WithCancel(ctx)
 	var loadWg sync.WaitGroup
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		loadWg.Add(1)
 		go func(id int) {
 			defer loadWg.Done()
@@ -2931,7 +2929,7 @@ func TestWatchHeaderRevisionNoOvershoot(t *testing.T) {
 	// header revision exactly equals the event's ModRevision (not SafeRevision).
 	iterations := 10
 	var lastHeaderRev int64
-	for i := 0; i < iterations; i++ {
+	for i := range iterations {
 		putResp, err := cli.Put(ctx, watchKey, fmt.Sprintf("value-%d", i))
 		require.NoError(t, err)
 

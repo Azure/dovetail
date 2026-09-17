@@ -73,10 +73,9 @@ func (c *AdminCollector) collectProcessStats() {
 
 	// Extract precise GC timestamps since previous poll from PauseEnd circular buffer.
 	if c.prevNumGC > 0 && mem.NumGC > c.prevNumGC {
-		delta := mem.NumGC - c.prevNumGC
-		if delta > 256 {
-			delta = 256 // buffer is only 256 entries
-		}
+		delta := min(mem.NumGC-c.prevNumGC,
+			// buffer is only 256 entries
+			256)
 		events := make([]int64, 0, delta)
 		for i := c.prevNumGC; i < c.prevNumGC+delta; i++ {
 			nsEpoch := mem.PauseEnd[i%256]

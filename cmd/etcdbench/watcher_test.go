@@ -354,15 +354,13 @@ func TestWatchCreatedBarrierAndLifetime(t *testing.T) {
 	var joined sync.WaitGroup
 	t.Cleanup(func() { cancel(); joined.Wait() })
 	started := make(chan error, 1)
-	joined.Add(1)
-	go func() {
-		defer joined.Done()
+	joined.Go(func() {
 		stop, wg, err := w.Start(ctx)
 		started <- err
 		<-ctx.Done()
 		stop()
 		wg.Wait()
-	}()
+	})
 	first, second := <-channels, <-channels
 	first <- clientv3.WatchResponse{Created: true}
 	require.Eventually(t, func() bool { return w.established.Load() == 1 }, time.Second, time.Millisecond)
@@ -495,15 +493,13 @@ func TestWatchStartupFailureWhileReporterBlocked(t *testing.T) {
 				var joined sync.WaitGroup
 				t.Cleanup(func() { cancel(); joined.Wait() })
 				started := make(chan error, 1)
-				joined.Add(1)
-				go func() {
-					defer joined.Done()
+				joined.Go(func() {
 					stop, wg, err := w.Start(ctx)
 					started <- err
 					<-ctx.Done()
 					stop()
 					wg.Wait()
-				}()
+				})
 				first, last := <-subscriptions, <-subscriptions
 				first.ch <- clientv3.WatchResponse{Created: true}
 				require.Eventually(t, func() bool { return w.established.Load() == 1 }, time.Second, time.Millisecond)
@@ -566,14 +562,12 @@ func TestWatchStatsConcurrentWithStart(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				var readers sync.WaitGroup
 				firstStats := make(chan WatchStats, 1)
-				readers.Add(1)
-				go func() {
-					defer readers.Done()
+				readers.Go(func() {
 					firstStats <- w.Stats(time.Now())
 					for ctx.Err() == nil {
 						w.Stats(time.Now())
 					}
-				}()
+				})
 				before := <-firstStats
 				assert.Zero(t, before.Launched)
 				assert.Zero(t, before.Open)

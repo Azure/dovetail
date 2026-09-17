@@ -7,7 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
-	"sort"
+	"slices"
 )
 
 var (
@@ -42,7 +42,7 @@ func newCanonicalPrefixBuilder(config canonicalPrefixConfig) (*canonicalPrefixBu
 		}
 		roots[i] = bytes.Clone(root)
 	}
-	sort.Slice(roots, func(i, j int) bool { return bytes.Compare(roots[i], roots[j]) < 0 })
+	slices.SortFunc(roots, bytes.Compare)
 	for i := 1; i < len(roots); i++ {
 		if bytes.HasPrefix(roots[i], roots[i-1]) {
 			return nil, errCanonicalPrefixInvalidConfig
@@ -186,7 +186,7 @@ func (b *canonicalPrefixBuilder) Snapshot(revision int64, generation uint64) (*c
 	if uint64(total) > math.MaxUint32 {
 		return nil, errCanonicalPrefixCapacity
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	snapshot := &canonicalPrefixSnapshot{
 		config:          b.config,
 		blob:            make([]byte, 0, total),
@@ -208,15 +208,11 @@ func (s *canonicalPrefixSnapshot) Count(prefix []byte) (uint64, bool) {
 	if s == nil || !canonicalStructurallyEligible(s.config, prefix) {
 		return 0, false
 	}
-	i := sort.Search(len(s.entries), func(i int) bool {
-		entry := s.entries[i]
-		return bytes.Compare(s.blob[entry.start:entry.end], prefix) >= 0
+	entryIndex, found := slices.BinarySearchFunc(s.entries, prefix, func(entry canonicalPrefixEntry, target []byte) int {
+		return bytes.Compare(s.blob[entry.start:entry.end], target)
 	})
-	if i < len(s.entries) {
-		entry := s.entries[i]
-		if bytes.Equal(s.blob[entry.start:entry.end], prefix) {
-			return entry.count, true
-		}
+	if found {
+		return s.entries[entryIndex].count, true
 	}
 	// A complete baseline makes a structurally valid absent prefix an exact zero.
 	return 0, true

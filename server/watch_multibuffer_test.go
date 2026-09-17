@@ -82,7 +82,6 @@ func TestMultiBufferWatchMessage_GoldenParity(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -162,7 +161,7 @@ func TestBuildPreEncodedBatch_LargeBatchFallsBackToSingleBuffer(t *testing.T) {
 	big := make([][]byte, 0, maxWatchMultiBufferFrames+1)
 	frame, err := appendEventFrame(nil, putEvent(false))
 	require.NoError(t, err)
-	for i := 0; i < maxWatchMultiBufferFrames+1; i++ {
+	for range maxWatchMultiBufferFrames + 1 {
 		big = append(big, frame)
 	}
 	gotBig := s.buildPreEncodedBatch(7, 9, big)

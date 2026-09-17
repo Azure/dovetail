@@ -204,13 +204,11 @@ func TestRangeRequestTimeoutIntegration(t *testing.T) {
 			}
 			t.Cleanup(clientCancel)
 			result := make(chan error, 1)
-			wg.Add(1)
 			// Client cancellation and connection/server closure terminate this worker.
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				_, err := etcdserverpb.NewKVClient(conn).Range(clientCtx, &etcdserverpb.RangeRequest{Key: []byte("timeout-probe")})
 				result <- err
-			}()
+			})
 			select {
 			case got := <-started:
 				require.True(t, got.marked, "interceptor must activate the database Range timeout path")

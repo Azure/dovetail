@@ -317,7 +317,7 @@ func createClients(cfg Config, count int) ([]*clientv3.Client, error) {
 	}
 
 	clients := make([]*clientv3.Client, 0, count)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		clientCfg := clientv3.Config{
 			Endpoints:   cfg.Endpoints,
 			DialTimeout: 10 * time.Second,

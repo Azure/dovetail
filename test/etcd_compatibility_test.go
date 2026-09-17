@@ -56,7 +56,6 @@ func TestEtcdCompatibility(t *testing.T) {
 		// asynchronous (via pg_notify), so monotonicity only holds within
 		// the same instance. We test each endpoint independently.
 		for _, ep := range cli.Endpoints() {
-			ep := ep
 			t.Run(ep, func(t *testing.T) {
 				epCli, err := clientv3.New(clientv3.Config{
 					Endpoints:   []string{ep},

@@ -53,7 +53,7 @@ func orphanCommittedLoad(t *testing.T, ctx context.Context, pool *pgxpool.Pool, 
 	require.NoError(t, err)
 	_, err = conn.Exec(ctx, "INSERT INTO kv_watch_index SELECT event_id FROM kv_events WHERE event_id%100 >= $1 AND event_id%3=2", percent)
 	require.NoError(t, err)
-	for child := 0; child < 32; child++ {
+	for child := range 32 {
 		_, err = conn.Exec(ctx, fmt.Sprintf("ANALYZE events_p%d", child))
 		require.NoError(t, err)
 	}
@@ -69,8 +69,8 @@ func TestOrphanCommittedQualification(t *testing.T) {
 	defer cancel() // Caller allows one additional minute for bounded cleanup.
 	t.Log("HASH32 100k old events; 2048B seeded high-entropy payload; two writers on distinct hot keys, 2ms pause/transaction; fresh matched fixtures, not cold caches; auto plan cache; database counters include concurrent activity and statistics lag")
 	for _, percent := range []int{0, 23, 100} {
-		for repeat := 0; repeat < 2; repeat++ {
-			for order := 0; order < 2; order++ {
+		for repeat := range 2 {
+			for order := range 2 {
 				candidate := (repeat+order)%2 == 1
 				t.Run(fmt.Sprintf("orphans=%d/repeat=%d/candidate=%t", percent, repeat, candidate), func(t *testing.T) {
 					runOrphanCommitted(t, ctx, percent, candidate)
@@ -120,12 +120,10 @@ func runOrphanCommitted(t *testing.T, parent context.Context, percent int, candi
 	ready := make(chan struct{}, 2)
 	startWriters := make(chan struct{})
 	var windowStart, windowEnd time.Time
-	for worker := 0; worker < 2; worker++ {
-		wg.Add(1)
+	for worker := range 2 {
 		// Shutdown: stop ends the loop between bounded operations; cancellation
 		// and join run before the fixture drops its schema on any test failure.
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			conn, err := pgx.ConnectConfig(workerCtx, pool.Config().ConnConfig.Copy())
 			if err != nil {
 				workerErrors <- err
@@ -178,9 +176,9 @@ func runOrphanCommitted(t *testing.T, parent context.Context, percent int, candi
 				case <-time.After(2 * time.Millisecond):
 				}
 			}
-		}()
+		})
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		select {
 		case <-ready:
 		case err := <-workerErrors:
@@ -218,7 +216,7 @@ func runOrphanCommitted(t *testing.T, parent context.Context, percent int, candi
 	for page := 1; page <= 11; page++ {
 		pageStart := time.Now()
 		require.NoError(t, store.sweepOrphanEventRows(parent, wrapper, productionCompactionTables, 100001, 10000))
-		t.Logf("page=%d elapsed_ms=%.3f cursor=%d deleted_total=%d", page, float64(time.Since(pageStart).Microseconds())/1000, store.orphanSweepEventID, store.compactionDeletedTotal)
+		t.Logf("page=%d elapsed_ms=%.3f cursor=%d deleted_total=%d", page, float64(time.Since(pageStart).Microseconds())/1000, store.orphanSweepEventID, store.compactionDeletedTotal.Load())
 		if page <= 10 {
 			require.Equal(t, int64(page*10000), store.orphanSweepEventID)
 		}
@@ -241,7 +239,7 @@ func runOrphanCommitted(t *testing.T, parent context.Context, percent int, candi
 	require.Zero(t, store.orphanSweepBoundary)
 	require.Zero(t, store.orphanSweepRevision)
 	require.Zero(t, store.orphanSweepEventID)
-	require.Equal(t, int64(1000*percent), store.compactionDeletedTotal)
+	require.Equal(t, int64(1000*percent), store.compactionDeletedTotal.Load())
 	var wrong int64
 	require.NoError(t, pool.QueryRow(parent, `SELECT count(*) FROM generate_series(1,100000) i
 		WHERE EXISTS(SELECT 1 FROM kv_events WHERE event_id=i) <> (i%100 >= $1)`, percent).Scan(&wrong))

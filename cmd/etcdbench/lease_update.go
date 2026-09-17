@@ -132,7 +132,7 @@ func runLeaseTier(ctx context.Context, clients []*clientv3.Client, cfg Config, n
 
 	var wg sync.WaitGroup
 	steadyStart := time.Now()
-	for i := 0; i < n; i++ {
+	for i := range n {
 		wg.Add(1)
 		cli := clients[i%len(clients)]
 		go func(node int, cli *clientv3.Client) {
@@ -174,7 +174,7 @@ func createLeaseObjects(ctx context.Context, clients []*clientv3.Client, cfg Con
 	val := encodeLease(0, cfg.LeaseTTL, now, now)
 	_ = val // per-node value built below
 
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if ctx.Err() != nil {
 			break
 		}

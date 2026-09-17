@@ -216,6 +216,8 @@ func TestBuildCommitRequest_WatchIndexesSurvivePoolReturn(t *testing.T) {
 		assert.Equal(t, int64(100), wi.Revision)
 		assert.Equal(t, backend.EventTypePut, wi.EventType)
 	}
+	txn.watchRegistry = nil
+	require.Nil(t, txn.buildCommitRequest().WatchIndexes)
 }
 
 // TestGetLatest_UsesPrefetchedData verifies that GetLatest() checks prefetchedData

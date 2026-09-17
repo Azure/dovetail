@@ -226,9 +226,8 @@ func BenchmarkMatch_PrefixLinear(b *testing.B) {
 			// Key that matches ~2 patterns (resource + namespace level)
 			key := []byte("/registry/pods/default/nginx-deployment-abc123")
 
-			b.ResetTimer()
 			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				// Simulate the linear scan in current Match()
 				for _, pattern := range watchMap {
 					_ = bytes.HasPrefix(key, pattern.Prefix)
@@ -247,7 +246,7 @@ func BenchmarkMatch_PrefixTrie(b *testing.B) {
 			for _, p := range prefixes {
 				pattern := &WatchPattern{
 					Type:   WatchPatternPrefix,
-					Prefix: append([]byte{}, p...),
+					Prefix: bytes.Clone(p),
 				}
 				pattern.indexKey = WatchIndexKey{
 					PatternKey: "prefix:" + string(p),
@@ -257,9 +256,8 @@ func BenchmarkMatch_PrefixTrie(b *testing.B) {
 
 			key := []byte("/registry/pods/default/nginx-deployment-abc123")
 
-			b.ResetTimer()
 			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				result := make([]WatchIndexKey, 0, 4)
 				trie.MatchAll(key, &result)
 			}
@@ -272,16 +270,15 @@ func BenchmarkMatch_PrefixTrie_NoMatch(b *testing.B) {
 	prefixes := kubernetesPatterns(100)
 	trie := newPrefixTrie()
 	for _, p := range prefixes {
-		pattern := &WatchPattern{Type: WatchPatternPrefix, Prefix: append([]byte{}, p...)}
+		pattern := &WatchPattern{Type: WatchPatternPrefix, Prefix: bytes.Clone(p)}
 		pattern.indexKey = WatchIndexKey{PatternKey: "prefix:" + string(p)}
 		trie.Insert(p, pattern)
 	}
 
 	key := []byte("/nonexistent/path/that/matches/nothing")
 
-	b.ResetTimer()
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		result := make([]WatchIndexKey, 0, 4)
 		trie.MatchAll(key, &result)
 	}
@@ -306,9 +303,8 @@ func BenchmarkMatchWatchPatternKeys_Batch(b *testing.B) {
 					keys[i] = fmt.Sprintf("/registry/pods/%s/pod-%d", ns, i)
 				}
 
-				b.ResetTimer()
 				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
+				for b.Loop() {
 					// This calls Match() per key — the hot path
 					for _, k := range keys {
 						_ = registry.Match([]byte(k))

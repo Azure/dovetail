@@ -4,13 +4,15 @@
 package server
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math/bits"
-	"math/rand"
+	"math/rand/v2"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,7 +77,7 @@ const (
 // batchKeysMapPool provides reusable maps for BatchGroup.keys to reduce allocations.
 // Maps are cleared before returning to pool.
 var batchKeysMapPool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		return make(map[string]struct{}, defaultWriteBatchSize)
 	},
 }
@@ -83,7 +85,7 @@ var batchKeysMapPool = sync.Pool{
 // batchCommandsPool provides reusable command slices for BatchGroup.
 // Slices are reset to zero length before returning to pool.
 var batchCommandsPool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		s := make([]*QueuedCommand, 0, defaultWriteBatchSize)
 		return &s
 	},
@@ -92,7 +94,7 @@ var batchCommandsPool = sync.Pool{
 // prefetchedDataPool provides reusable PrefetchedData structs to reduce allocations.
 // PrefetchedData is allocated per key in prefetch operations (~0.6M/5s at load).
 var prefetchedDataPool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		return &PrefetchedData{}
 	},
 }
@@ -110,7 +112,7 @@ func returnPrefetchedData(pd *PrefetchedData) {
 // CommandResult slices are allocated per batch (~100K/5s at load).
 // Uses a wrapper struct to properly track the slice for pooling.
 var commandResultsPool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		return &commandResultsWrapper{
 			results: make([]CommandResult, 0, defaultWriteBatchSize),
 		}
@@ -120,7 +122,7 @@ var commandResultsPool = sync.Pool{
 // revisionRangeSlicePool provides reusable int64 slices for contiguous revision ranges.
 // Slices are reset to zero length before returning to the pool.
 var revisionRangeSlicePool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		s := make([]int64, 0, defaultWriteBatchSize)
 		return &s
 	},
@@ -171,7 +173,7 @@ type keysListWrapper struct {
 
 // keysListPool provides reusable keysListWrapper structs.
 var keysListPool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		return &keysListWrapper{
 			keys: make([][]byte, 0, defaultWriteBatchSize),
 			strs: make([]string, 0, defaultWriteBatchSize),
@@ -227,7 +229,7 @@ func returnPrefetchedDataMap(m map[string]*PrefetchedData) {
 // prefetchedMapPool reuses the per-batch prefetched result map to reduce
 // allocation/GC on the write hot path.
 var prefetchedMapPool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		return make(map[string]*PrefetchedData, defaultWriteBatchSize)
 	},
 }
@@ -240,7 +242,7 @@ func acquirePrefetchedMap() map[string]*PrefetchedData {
 // putCommandPool provides reusable PutCommand structs to reduce allocations.
 // PutCommand is allocated per Put request (~1.1M/5s at load).
 var putCommandPool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		return &PutCommand{
 			keys: make([][]byte, 1), // Pre-allocate for single key
 		}
@@ -288,7 +290,7 @@ func fnv64a(data []byte) uint64 {
 // This hybrid approach still saves the struct allocation while accepting that
 // channel allocation is unavoidable with channel-based signaling.
 var queuedCommandPool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		return &QueuedCommand{
 			keyStrings: make([]string, 0, 4), // Most commands have 1-2 keys
 		}
@@ -363,7 +365,7 @@ func getCommandQueueNumExecutors(opts *Options) int {
 // Command represents an operation that can be executed within a transaction
 type Command interface {
 	// Execute runs the command within the given transaction and returns the result
-	Execute(ctx context.Context, txn *Transaction, revision int64) (interface{}, error)
+	Execute(ctx context.Context, txn *Transaction, revision int64) (any, error)
 
 	// Keys returns all keys this command might read or write
 	Keys() [][]byte
@@ -384,7 +386,7 @@ type Command interface {
 
 // CommandResult holds the result of executing a command
 type CommandResult struct {
-	Result interface{}
+	Result any
 	Error  error
 }
 
@@ -558,7 +560,7 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 	// With 8 executors and 10 in-flight batches each, max concurrent batches = 80,
 	// which fits within the default write pool of 100 connections.
 
-	for i := 0; i < numExecutors; i++ {
+	for i := range numExecutors {
 		cmdSlicePtr := batchCommandsPool.Get().(*[]*QueuedCommand)
 		executor := &Executor{
 			id:          i,
@@ -578,13 +580,11 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 
 	// Start all executors
 	for _, executor := range cq.executors {
-		cq.executorWg.Add(1)
-		go executor.run()
+		cq.executorWg.Go(executor.run)
 	}
 
 	// Start metrics logger
-	cq.metricsWg.Add(1)
-	go cq.metricsLogger()
+	cq.metricsWg.Go(cq.metricsLogger)
 
 	return cq
 }
@@ -605,7 +605,7 @@ func (cq *CommandQueue) Close() {
 }
 
 // Submit queues a command for execution and waits for the result
-func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (interface{}, error) {
+func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (any, error) {
 	if len(cq.executors) == 0 {
 		return nil, errors.New("no executors available")
 	}
@@ -635,7 +635,7 @@ func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (interface{}, e
 		executorIdx = fnv64a(cmdKeys[0]) % uint64(len(cq.executors))
 	} else {
 		// Fallback to random for commands without keys
-		executorIdx = uint64(rand.Intn(len(cq.executors)))
+		executorIdx = uint64(rand.IntN(len(cq.executors)))
 	}
 
 	// Capture ResultCh before handing queuedCmd to the executor. Once the executor
@@ -689,7 +689,6 @@ func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (interface{}, e
 // the rate that prevents the drain loop from completing. In practice this timer
 // almost never fires — the drain loop handles all normal flushing.
 func (e *Executor) run() {
-	defer e.queue.executorWg.Done()
 	if e.queue.timerFlushMode {
 		e.runTimerFlush()
 		return
@@ -709,7 +708,7 @@ func (e *Executor) runDrainFlush() {
 	// to flush there anyway.
 	safetyInterval := time.Duration(e.queue.maxBatchWaitMs) * time.Millisecond
 	safetyTimer := time.NewTimer(safetyInterval)
-	stopTimer(safetyTimer) // start idle
+	safetyTimer.Stop() // start idle
 	defer safetyTimer.Stop()
 
 	for {
@@ -731,7 +730,7 @@ func (e *Executor) runDrainFlush() {
 				e.executeBatch()
 				e.queue.metrics.timerFlushes.Add(1)
 			}
-			stopTimer(safetyTimer)
+			safetyTimer.Stop()
 			continue
 
 		case cmd, ok := <-e.inputCh:
@@ -756,13 +755,13 @@ func (e *Executor) runDrainFlush() {
 			e.batchMu.Unlock()
 
 			// A batch is now accumulating; arm the backstop timer for Phase 2.
-			resetTimer(safetyTimer, safetyInterval)
+			safetyTimer.Reset(safetyInterval)
 
 			// Check if batch is already full after adding the first command.
 			if batchLen >= e.queue.maxBatchSize {
 				e.executeBatch()
 				e.queue.metrics.sizeFlushes.Add(1)
-				stopTimer(safetyTimer)
+				safetyTimer.Stop()
 				continue
 			}
 		}
@@ -781,7 +780,7 @@ func (e *Executor) runDrainFlush() {
 			if batchLen >= e.queue.maxBatchSize {
 				e.executeBatch()
 				e.queue.metrics.sizeFlushes.Add(1)
-				stopTimer(safetyTimer)
+				safetyTimer.Stop()
 				break draining
 			}
 
@@ -835,7 +834,7 @@ func (e *Executor) runDrainFlush() {
 
 		// Batch is flushed and empty; go idle with the timer stopped so we don't
 		// wake until the next command arrives.
-		stopTimer(safetyTimer)
+		safetyTimer.Stop()
 	}
 }
 
@@ -844,7 +843,7 @@ func (e *Executor) runDrainFlush() {
 func (e *Executor) runTimerFlush() {
 	batchInterval := time.Duration(e.queue.maxBatchWaitMs) * time.Millisecond
 	timer := time.NewTimer(batchInterval)
-	stopTimer(timer)
+	timer.Stop()
 	defer timer.Stop()
 
 	for {
@@ -863,14 +862,14 @@ func (e *Executor) runTimerFlush() {
 				e.queue.metrics.sizeFlushes.Add(1)
 				continue
 			}
-			resetTimer(timer, batchInterval)
+			timer.Reset(batchInterval)
 		}
 
 	accumulating:
 		for {
 			select {
 			case <-e.ctx.Done():
-				stopTimer(timer)
+				timer.Stop()
 				e.flushAndShutdown()
 				return
 			case <-timer.C:
@@ -879,7 +878,7 @@ func (e *Executor) runTimerFlush() {
 				break accumulating
 			case cmd, ok := <-e.inputCh:
 				if !ok {
-					stopTimer(timer)
+					timer.Stop()
 					e.flushAndShutdown()
 					return
 				}
@@ -890,7 +889,7 @@ func (e *Executor) runTimerFlush() {
 					batchLen := len(e.batch.commands)
 					e.batchMu.Unlock()
 					if batchLen >= e.queue.maxBatchSize {
-						stopTimer(timer)
+						timer.Stop()
 						e.flushBatch()
 						e.queue.metrics.sizeFlushes.Add(1)
 						break accumulating
@@ -899,7 +898,7 @@ func (e *Executor) runTimerFlush() {
 				}
 				e.batchMu.Unlock()
 
-				stopTimer(timer)
+				timer.Stop()
 				e.flushBatch()
 				e.queue.metrics.conflictFlushes.Add(1)
 				batchFull := e.addFirstTimerCommand(cmd)
@@ -908,7 +907,7 @@ func (e *Executor) runTimerFlush() {
 					e.queue.metrics.sizeFlushes.Add(1)
 					break accumulating
 				}
-				resetTimer(timer, batchInterval)
+				timer.Reset(batchInterval)
 			}
 		}
 	}
@@ -938,28 +937,6 @@ func (e *Executor) flushAndShutdown() {
 		e.flushBatch()
 	}
 	e.waitForInFlight()
-}
-
-// resetTimer stops and resets a timer, draining the channel if needed.
-func resetTimer(t *time.Timer, d time.Duration) {
-	if !t.Stop() {
-		select {
-		case <-t.C:
-		default:
-		}
-	}
-	t.Reset(d)
-}
-
-// stopTimer stops a timer and drains its channel if it had already fired, so a
-// subsequent select does not observe a stale tick.
-func stopTimer(t *time.Timer) {
-	if !t.Stop() {
-		select {
-		case <-t.C:
-		default:
-		}
-	}
 }
 
 // canAddToBatchLocked checks if a command can be added (must be called with batchMu held)
@@ -1015,8 +992,8 @@ func batchExecOrder(commands []*QueuedCommand) []int {
 	if len(commands) <= 1 {
 		return order
 	}
-	sort.Slice(order, func(a, b int) bool {
-		return minKeyOf(commands[order[a]]) < minKeyOf(commands[order[b]])
+	slices.SortFunc(order, func(left, right int) int {
+		return cmp.Compare(minKeyOf(commands[left]), minKeyOf(commands[right]))
 	})
 	return order
 }
@@ -1026,25 +1003,13 @@ func batchExecOrder(commands []*QueuedCommand) []int {
 // populated at Submit time; falls back to Command.Keys() for direct/test use.
 func minKeyOf(qc *QueuedCommand) string {
 	if len(qc.keyStrings) > 0 {
-		m := qc.keyStrings[0]
-		for _, k := range qc.keyStrings[1:] {
-			if k < m {
-				m = k
-			}
-		}
-		return m
+		return slices.Min(qc.keyStrings)
 	}
 	keys := qc.Command.Keys()
 	if len(keys) == 0 {
 		return ""
 	}
-	m := string(keys[0])
-	for _, k := range keys[1:] {
-		if s := string(k); s < m {
-			m = s
-		}
-	}
-	return m
+	return string(slices.MinFunc(keys, bytes.Compare))
 }
 
 // activeKeyShardCount is the number of stripes for the sharded per-key ownership
@@ -1841,7 +1806,7 @@ func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn backend.Tx
 // backendEventPool provides reusable backend.Event structs to reduce allocations.
 // The Key and Value slices are allocated fresh each time, but the struct shell is reused.
 var backendEventPool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		return &backend.Event{}
 	},
 }
@@ -1860,8 +1825,6 @@ func returnBackendEvent(e *backend.Event) {
 
 // metricsLogger periodically logs command queue metrics
 func (cq *CommandQueue) metricsLogger() {
-	defer cq.metricsWg.Done()
-
 	ticker := time.NewTicker(commandQueueMetricsIntervalSec * time.Second)
 	defer ticker.Stop()
 
@@ -2066,7 +2029,7 @@ type PutCommand struct {
 	keys    [][]byte // Cached keys slice to avoid allocation on each Keys() call
 }
 
-func (c *PutCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (interface{}, error) {
+func (c *PutCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (any, error) {
 	return c.server.putWithLock(ctx, txn, c.request, revision)
 }
 
@@ -2114,7 +2077,7 @@ func NewDeleteRangeCommand(server *Server, request *etcdserverpb.DeleteRangeRequ
 	}
 }
 
-func (c *DeleteRangeCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (interface{}, error) {
+func (c *DeleteRangeCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (any, error) {
 	return c.server.executeDeleteRangeInTxn(ctx, txn, c.request, revision)
 }
 
@@ -2159,7 +2122,7 @@ func NewTxnCommand(server *Server, request *etcdserverpb.TxnRequest) *TxnCommand
 	return cmd
 }
 
-func (c *TxnCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (interface{}, error) {
+func (c *TxnCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (any, error) {
 	currentRevision := c.server.store.Revision()
 	hdr := newResponseHeaderRevision(c.server.clusterInfo, currentRevision)
 

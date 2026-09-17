@@ -113,9 +113,7 @@ func (w *Watcher) Start(ctx context.Context) (context.CancelFunc, *sync.WaitGrou
 	}
 	var timedOut atomic.Bool
 	startupDone := make(chan struct{})
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		defer close(startupDone)
 		select {
 		case <-ready:
@@ -129,7 +127,7 @@ func (w *Watcher) Start(ctx context.Context) (context.CancelFunc, *sync.WaitGrou
 			timedOut.Store(true)
 			cancel()
 		}
-	}()
+	})
 	// Cache the counter once: the event-consumption hot path only uses atomics.
 	events := w.reporter.counter(OpWatch)
 	var consumers sync.WaitGroup
@@ -160,9 +158,7 @@ func (w *Watcher) Start(ctx context.Context) (context.CancelFunc, *sync.WaitGrou
 				// Reset namespace assignment per resource; keep client assignment global.
 				prefix = fmt.Sprintf("%sns-%d/", prefix, (idx-bucketStart)%w.cfg.Namespaces)
 			}
-			consumers.Add(1)
-			go func() {
-				defer consumers.Done()
+			consumers.Go(func() {
 				w.launched.Add(1)
 				var watcher clientv3.Watcher
 				if len(shared) > 0 {
@@ -172,16 +168,14 @@ func (w *Watcher) Start(ctx context.Context) (context.CancelFunc, *sync.WaitGrou
 					defer watcher.Close()
 				}
 				w.runWatch(watchCtx, watcher, prefix, &states[idx], events, ready, recordFailure)
-			}()
+			})
 		}
 	}
 
 	// The returned group joins this logger/owner, which in turn joins all
 	// consumers before closing shared Watchers. Context cancellation unblocks
 	// clientv3.Watch, so cleanup never waits for a Close it has yet to perform.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -197,7 +191,7 @@ func (w *Watcher) Start(ctx context.Context) (context.CancelFunc, *sync.WaitGrou
 				w.printStats()
 			}
 		}
-	}()
+	})
 
 	var err error
 	select {

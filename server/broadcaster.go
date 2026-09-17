@@ -5,11 +5,12 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -424,8 +425,8 @@ type WatcherInfo struct {
 	filters []mvccpb.Event_EventType
 
 	// lastDeliveredRevision tracks the highest revision delivered to this watcher.
-	// Must be accessed atomically using atomic.LoadInt64/StoreInt64.
-	lastDeliveredRevision int64
+	// Initialized to startRev-1 before the watcher is published.
+	lastDeliveredRevision atomic.Int64
 
 	// lastDeliveredSequence tracks the highest sequence delivered to this watcher
 	// within the lastDeliveredRevision. This is needed because multiple events
@@ -454,40 +455,40 @@ type WatcherInfo struct {
 	// replaying is set to true while the watcher is receiving historical events.
 	// Watchers in replay are excluded from the live broadcaster poll loop.
 	// Must be accessed atomically.
-	replaying int32
+	replaying atomic.Bool
 
 	// Health tracking fields — all accessed atomically by stream() and sendPeriodicProgress().
 
 	// lastDrainNano is the UnixNano timestamp of the most recent successful read
 	// from ch by the stream() goroutine. Zero until the first event is drained.
-	lastDrainNano int64
+	lastDrainNano atomic.Int64
 
 	// eventsDelivered is the running count of events successfully sent via
 	// gRPC Send() by the stream() goroutine. Monotonically increasing.
-	eventsDelivered int64
+	eventsDelivered atomic.Int64
 
 	// lastSendNanos is the wall-clock duration (nanoseconds) of the most recent
 	// w.Send() call in stream(). A large value indicates HTTP/2 flow-control
 	// backpressure from a slow client.
-	lastSendNanos int64
+	lastSendNanos atomic.Int64
 
 	// channelFullSince is the UnixNano timestamp when the watcher's event
 	// channel was first observed full. Reset by RecordDrain or Cancel. Writes hold
 	// deliveryMu and use atomics for lock-free health snapshots.
-	channelFullSince int64
+	channelFullSince atomic.Int64
 
 	// deliveryErrors is the count of w.Send() failures observed by stream().
 	// Incremented atomically when gRPC Send returns a non-nil error.
-	deliveryErrors int64
+	deliveryErrors atomic.Int64
 
 	// eventsDropped is the count of events filtered out by eventMatchesWatcher
 	// inside stream() before they reached the gRPC client.
 	// Incremented atomically.
-	eventsDropped int64
+	eventsDropped atomic.Int64
 
 	// batchesSent is the count of WatchResponse batches sent via w.Send().
 	// Incremented atomically by RecordSend.
-	batchesSent int64
+	batchesSent atomic.Int64
 
 	// createdAtNano is the UnixNano timestamp when this WatcherInfo was created.
 	// Set once in NewWatcherInfo; immutable after that.
@@ -564,7 +565,7 @@ type WatcherInfo struct {
 // Returns a configured WatcherInfo ready to receive events.
 func NewWatcherInfo(watchID, startRev int64, key []byte, rangeEnd []byte, prevKv bool, progressNotify bool, filters []mvccpb.Event_EventType) *WatcherInfo {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &WatcherInfo{
+	watcher := &WatcherInfo{
 		ctx:                   ctx,
 		watchID:               watchID,
 		cancelCh:              make(chan error, 1),
@@ -578,12 +579,13 @@ func NewWatcherInfo(watchID, startRev int64, key []byte, rangeEnd []byte, prevKv
 		prevKv:                prevKv,
 		progressNotify:        progressNotify,
 		filters:               filters,
-		lastDeliveredRevision: startRev - 1, // Initialize to startRev-1 so events at startRev are delivered
-		lastDeliveredSequence: 0,            // Zero means the revision is complete.
+		lastDeliveredSequence: 0, // Zero means the revision is complete.
 		notifyCh:              make(chan struct{}, 1),
 		createdAtNano:         time.Now().UnixNano(),
 		patternKey:            computePatternKey(key, rangeEnd),
 	}
+	watcher.lastDeliveredRevision.Store(startRev - 1)
+	return watcher
 }
 
 // computePatternKey produces the WatchRegistry-compatible pattern key string
@@ -617,14 +619,14 @@ func computePatternKey(key, rangeEnd []byte) string {
 // LastDeliveredRevision returns the highest revision delivered to this watcher.
 // Thread-safe using atomic operations.
 func (w *WatcherInfo) LastDeliveredRevision() int64 {
-	return atomic.LoadInt64(&w.lastDeliveredRevision)
+	return w.lastDeliveredRevision.Load()
 }
 
 // LastDeliveredCursor returns the highest (revision, sequence) pair delivered to
 // this watcher. Both values are returned under the same lock to ensure consistency.
 func (w *WatcherInfo) LastDeliveredCursor() (int64, int64) {
 	w.seqMu.Lock()
-	rev := atomic.LoadInt64(&w.lastDeliveredRevision)
+	rev := w.lastDeliveredRevision.Load()
 	seq := w.lastDeliveredSequence
 	w.seqMu.Unlock()
 	return rev, seq
@@ -648,15 +650,14 @@ func (w *WatcherInfo) SetClientAddr(addr string) {
 // The cursor only advances: if the new (rev, seq) pair is not strictly greater
 // than the current pair, the call is a no-op.
 //
-// Uses atomic.StoreInt64 for lastDeliveredRevision to ensure happens-before
-// with lock-free readers via LastDeliveredRevision() which uses atomic.LoadInt64.
+// Atomics synchronize lastDeliveredRevision with lock-free readers.
 // The seqMu protects the (revision, sequence) pair for LastDeliveredCursor().
 func (w *WatcherInfo) SetLastDeliveredCursor(rev, seq int64) {
 	w.seqMu.Lock()
 	defer w.seqMu.Unlock()
-	curRev := atomic.LoadInt64(&w.lastDeliveredRevision)
+	curRev := w.lastDeliveredRevision.Load()
 	if cursorBefore(curRev, w.lastDeliveredSequence, rev, seq) {
-		atomic.StoreInt64(&w.lastDeliveredRevision, rev)
+		w.lastDeliveredRevision.Store(rev)
 		w.lastDeliveredSequence = seq
 	}
 }
@@ -700,7 +701,7 @@ func (w *WatcherInfo) EventCh() chan watchEvent {
 func (w *WatcherInfo) Cancel() {
 	w.deliveryMu.Lock()
 	w.cancelFn()
-	if atomic.SwapInt64(&w.channelFullSince, 0) != 0 && w.owner != nil {
+	if w.channelFullSince.Swap(0) != 0 && w.owner != nil {
 		w.owner.currentBlocked.Add(-1)
 	}
 	w.deliveryMu.Unlock()
@@ -748,18 +749,14 @@ func (w *WatcherInfo) WatchID() int64 {
 
 // isReplaying returns true if the watcher is currently replaying historical events.
 func (w *WatcherInfo) isReplaying() bool {
-	return atomic.LoadInt32(&w.replaying) != 0
+	return w.replaying.Load()
 }
 
 // setReplaying sets or clears the replaying flag.
 func (w *WatcherInfo) setReplaying(replaying bool) {
 	w.deliveryMu.Lock()
 	defer w.deliveryMu.Unlock()
-	if replaying {
-		atomic.StoreInt32(&w.replaying, 1)
-	} else {
-		atomic.StoreInt32(&w.replaying, 0)
-	}
+	w.replaying.Store(replaying)
 }
 
 // RecordDrain records an external consumer's drain. Production delivery must use
@@ -778,9 +775,9 @@ func (w *WatcherInfo) recordDrainLocked() {
 	case w.capacityReadyCh <- struct{}{}:
 	default:
 	}
-	atomic.StoreInt64(&w.lastDrainNano, time.Now().UnixNano())
+	w.lastDrainNano.Store(time.Now().UnixNano())
 	w.drainGeneration.Add(1)
-	if since := atomic.SwapInt64(&w.channelFullSince, 0); since != 0 {
+	if since := w.channelFullSince.Swap(0); since != 0 {
 		if w.owner != nil {
 			w.owner.currentBlocked.Add(-1)
 		}
@@ -838,21 +835,21 @@ func (w *WatcherInfo) eventReady() <-chan struct{} {
 // increments the delivered-events counter by n and the batches-sent counter by 1.
 // Thread-safe; may be called from any goroutine.
 func (w *WatcherInfo) RecordSend(d time.Duration, n int64) {
-	atomic.StoreInt64(&w.lastSendNanos, int64(d))
-	atomic.AddInt64(&w.eventsDelivered, n)
-	atomic.AddInt64(&w.batchesSent, 1)
+	w.lastSendNanos.Store(int64(d))
+	w.eventsDelivered.Add(n)
+	w.batchesSent.Add(1)
 }
 
 // IncrDeliveryErrors increments the delivery error counter by 1.
 // Thread-safe; called by stream() when w.Send() returns a non-nil error.
 func (w *WatcherInfo) IncrDeliveryErrors() {
-	atomic.AddInt64(&w.deliveryErrors, 1)
+	w.deliveryErrors.Add(1)
 }
 
 // IncrEventsDropped increments the dropped-events counter by 1.
 // Thread-safe; called by stream() when eventMatchesWatcher returns false.
 func (w *WatcherInfo) IncrEventsDropped() {
-	atomic.AddInt64(&w.eventsDropped, 1)
+	w.eventsDropped.Add(1)
 }
 
 // markChannelFull revalidates a full-channel observation against concurrent drains.
@@ -863,10 +860,10 @@ func (w *WatcherInfo) markChannelFull(generation uint64) int64 {
 		w.drainGeneration.Load() != generation || len(w.ch) < cap(w.ch) {
 		return 0
 	}
-	since := atomic.LoadInt64(&w.channelFullSince)
+	since := w.channelFullSince.Load()
 	if since == 0 {
 		since = time.Now().UnixNano()
-		atomic.StoreInt64(&w.channelFullSince, since)
+		w.channelFullSince.Store(since)
 		if w.owner != nil {
 			w.owner.channelFullEpisodes.Add(1)
 			w.owner.currentBlocked.Add(1)
@@ -881,7 +878,7 @@ func (w *WatcherInfo) markChannelFull(generation uint64) int64 {
 func (w *WatcherInfo) claimDeliveryStall(since int64, generation uint64) bool {
 	w.deliveryMu.Lock()
 	defer w.deliveryMu.Unlock()
-	if since == 0 || atomic.LoadInt64(&w.channelFullSince) != since ||
+	if since == 0 || w.channelFullSince.Load() != since ||
 		w.drainGeneration.Load() != generation || len(w.ch) < cap(w.ch) ||
 		w.ctx.Err() != nil || w.isReplaying() || time.Since(time.Unix(0, since)) < stuckWatcherThreshold {
 		return false
@@ -1178,14 +1175,16 @@ func (b *DefaultBroadcaster) Open(ctx context.Context) error {
 	// This goroutine receives watermark updates and notifies per-watcher loops.
 	if ws, ok := b.store.(WatermarkSubscriber); ok {
 		if ch := ws.SubscribeWatermark(); ch != nil {
-			b.wg.Add(1)
-			go b.watermarkSubscriber(ctx, ws, ch)
+			b.wg.Go(func() {
+				b.watermarkSubscriber(ctx, ws, ch)
+			})
 		}
 	}
 
 	// Start periodic progress notification sender
-	b.wg.Add(1)
-	go b.sendPeriodicProgress(ctx)
+	b.wg.Go(func() {
+		b.sendPeriodicProgress(ctx)
+	})
 
 	return nil
 }
@@ -1298,13 +1297,13 @@ func (b *DefaultBroadcaster) WatcherHealthStats() []WatcherHealthSnap {
 	var snaps []WatcherHealthSnap
 	b.watchers.Range(func(_, v any) bool {
 		w := v.(*WatcherInfo)
-		lastDrain := atomic.LoadInt64(&w.lastDrainNano)
+		lastDrain := w.lastDrainNano.Load()
 		var lastDrainAgo time.Duration
 		if lastDrain > 0 {
 			lastDrainAgo = time.Duration(nowNano - lastDrain)
 		}
 
-		channelFullSince := atomic.LoadInt64(&w.channelFullSince)
+		channelFullSince := w.channelFullSince.Load()
 		var channelFullFor time.Duration
 		if channelFullSince > 0 {
 			channelFullFor = time.Duration(nowNano - channelFullSince)
@@ -1318,13 +1317,10 @@ func (b *DefaultBroadcaster) WatcherHealthStats() []WatcherHealthSnap {
 		}
 
 		lastDelivered := w.LastDeliveredRevision()
-		lag := safeRev - lastDelivered
-		if lag < 0 {
-			lag = 0
-		}
+		lag := max(safeRev-lastDelivered, 0)
 
-		batchesSent := atomic.LoadInt64(&w.batchesSent)
-		eventsDelivered := atomic.LoadInt64(&w.eventsDelivered)
+		batchesSent := w.batchesSent.Load()
+		eventsDelivered := w.eventsDelivered.Load()
 		var avgBatchSize float64
 		if batchesSent > 0 {
 			avgBatchSize = float64(eventsDelivered) / float64(batchesSent)
@@ -1344,15 +1340,15 @@ func (b *DefaultBroadcaster) WatcherHealthStats() []WatcherHealthSnap {
 			ChannelCap:            chCap,
 			ChannelUtilization:    chUtil,
 			EventsDelivered:       eventsDelivered,
-			DeliveryErrors:        atomic.LoadInt64(&w.deliveryErrors),
-			EventsDropped:         atomic.LoadInt64(&w.eventsDropped),
+			DeliveryErrors:        w.deliveryErrors.Load(),
+			EventsDropped:         w.eventsDropped.Load(),
 			BatchesSent:           batchesSent,
 			AvgBatchSize:          avgBatchSize,
 			ClientAddr:            w.clientAddr,
 			CreatedAt:             createdAt,
 			Lag:                   lag,
 			LastDrainAgo:          lastDrainAgo,
-			LastSendDuration:      time.Duration(atomic.LoadInt64(&w.lastSendNanos)),
+			LastSendDuration:      time.Duration(w.lastSendNanos.Load()),
 			LastDeliveredRevision: lastDelivered,
 			Replaying:             w.isReplaying(),
 			ChannelFullFor:        channelFullFor,
@@ -1458,8 +1454,10 @@ func (b *DefaultBroadcaster) getOrCreatePoller(w *WatcherInfo) *patternPoller {
 			resumeCh:           make(chan struct{}, 1),
 			watchers:           make(map[*WatcherInfo]struct{}),
 		}
-		b.wg.Add(1)
-		go b.pollLoop(b.ctx, np)
+		pollCtx := b.ctx
+		b.wg.Go(func() {
+			b.pollLoop(pollCtx, np)
+		})
 		return np, nil
 	})
 	poller, _ := b.patternPollers.Get(key)
@@ -1489,8 +1487,6 @@ func (b *DefaultBroadcaster) removeFromPatternPoller(w *WatcherInfo) {
 //   - ctx.Done(): broadcaster is shutting down
 //   - poller has no watchers: exits after current poll cycle
 func (b *DefaultBroadcaster) pollLoop(ctx context.Context, p *patternPoller) {
-	defer b.wg.Done()
-
 	ticker := time.NewTicker(b.watcherPollDuration)
 	defer ticker.Stop()
 
@@ -2288,11 +2284,8 @@ func (b *DefaultBroadcaster) scanPublishReplayPage(ctx context.Context, w *Watch
 	}
 
 	// Sort page events by revision, then by eventID for deterministic ordering.
-	sort.Slice(pageEvents, func(i, j int) bool {
-		if pageEvents[i].revision != pageEvents[j].revision {
-			return pageEvents[i].revision < pageEvents[j].revision
-		}
-		return pageEvents[i].eventID < pageEvents[j].eventID
+	slices.SortFunc(pageEvents, func(left, right eventInfo) int {
+		return cmp.Or(cmp.Compare(left.revision, right.revision), cmp.Compare(left.eventID, right.eventID))
 	})
 
 	// Replay is the sole producer: every selected row fits the capacity captured
@@ -2490,7 +2483,6 @@ func (b *DefaultBroadcaster) Close() {
 // wake-ups. Remote watermark advances (from pg_notify) will have a higher
 // revision than lastNotifiedRev, so they still trigger a broadcast Notify().
 func (b *DefaultBroadcaster) watermarkSubscriber(ctx context.Context, ws WatermarkSubscriber, ch chan int64) {
-	defer b.wg.Done()
 	defer ws.UnsubscribeWatermark(ch)
 
 	for {
@@ -2583,8 +2575,6 @@ func (b *DefaultBroadcaster) eventMatchesWatcher(evt *mvccpb.Event, watcher *Wat
 //
 // Exits when ctx is cancelled during shutdown.
 func (b *DefaultBroadcaster) sendPeriodicProgress(ctx context.Context) {
-	defer b.wg.Done()
-
 	// Use the configured interval (set from Options.ProgressInterval or default 5s)
 	interval := b.progressInterval
 	if interval <= 0 {
@@ -2700,7 +2690,7 @@ func (b *DefaultBroadcaster) handleWatcherChannelFull(ctx context.Context, watch
 	logger.WarnContext(ctx, "Watch delivery stalled", "reason", "channel_stalled",
 		"watchID", watchID, "stuckFor", time.Since(time.Unix(0, since)),
 		"channelLen", len(watcherInfo.ch), "channelCap", cap(watcherInfo.ch),
-		"eventsDelivered", atomic.LoadInt64(&watcherInfo.eventsDelivered),
+		"eventsDelivered", watcherInfo.eventsDelivered.Load(),
 		"lastDeliveredRevision", watcherInfo.LastDeliveredRevision(),
 		"maxCommittedRevision", currentRevision)
 }

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -81,7 +82,7 @@ func setupCompactionTables(t *testing.T, pool *pgxpool.Pool) (suffix string) {
 		) PARTITION BY HASH (event_id)
 	`)
 	require.NoError(t, err)
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		_, err = pool.Exec(ctx, fmt.Sprintf(
 			`CREATE TABLE IF NOT EXISTS kv_events_comptest_p%d PARTITION OF kv_events_comptest FOR VALUES WITH (MODULUS 4, REMAINDER %d)`,
 			i, i))
@@ -550,7 +551,9 @@ func TestCompactionAutoAdvance_PersistedRevisionMonotonic(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			s := &Store{maxCommittedRevision: 200, compactedRevision: 50, compactionGap: 100, compactionInterval: time.Millisecond}
+			s := &Store{compactionGap: 100, compactionInterval: time.Millisecond}
+			s.maxCommittedRevision.Store(200)
+			s.compactedRevision.Store(50)
 			var samples, writes atomic.Int64
 			s.SetMinActiveCompactionBoundFn(func() (int64, bool) {
 				if samples.Add(1) == 3 {
@@ -559,9 +562,7 @@ func TestCompactionAutoAdvance_PersistedRevisionMonotonic(t *testing.T) {
 				return bound, true
 			})
 			s.setCompactedRevisionFn = func(context.Context, int64) error { writes.Add(1); return nil }
-			s.wg.Add(1)
 			s.backgroundCompactionWorker(ctx)
-			s.wg.Wait()
 			assert.Equal(t, max(int64(50), bound), s.CompactedRevision())
 			wantWrites := int64(0)
 			if bound > 50 {
@@ -617,17 +618,15 @@ func TestCompactionDisableNegativeInterval(t *testing.T) {
 	s := &Store{
 		compactionInterval: -1 * time.Second,
 	}
-	s.wg.Add(1)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
 	// backgroundCompactionWorker should return immediately without blocking.
 	done := make(chan struct{})
-	go func() {
+	s.wg.Go(func() {
 		s.backgroundCompactionWorker(ctx)
 		close(done)
-	}()
+	})
 
 	select {
 	case <-done:
@@ -635,6 +634,20 @@ func TestCompactionDisableNegativeInterval(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatal("backgroundCompactionWorker did not return immediately with negative interval")
 	}
+	s.wg.Wait()
+}
+
+func TestCompactionWorkerImmediateStop(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store := &Store{}
+		for range 2 {
+			store.startCompactionWorker()
+			store.stopCompactionWorker()
+			store.wg.Wait()
+			require.Nil(t, store.compactionCtx)
+		}
+	})
 }
 
 var compactionTestTables = compactionTables{
@@ -906,7 +919,6 @@ func TestCompactionTimeoutGUCs(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			store := &Store{
@@ -954,7 +966,6 @@ func TestDurationMillisAtLeastOne(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, test.want, durationMillisAtLeastOne(test.in))

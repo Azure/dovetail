@@ -113,7 +113,7 @@ func (s *Store) reinitializeAfterRestore(ctx context.Context, maxRevision int64)
 	}
 
 	// 2. Update maxCommittedRevision
-	atomic.StoreInt64(&s.maxCommittedRevision, maxRevision)
+	s.maxCommittedRevision.Store(maxRevision)
 
 	// 3. Update compactedRevision from DB
 	var compactedRev int64
@@ -124,7 +124,7 @@ func (s *Store) reinitializeAfterRestore(ctx context.Context, maxRevision int64)
 		// Non-fatal: compaction state might not exist
 		logger.WarnContext(ctx, "Failed to read compacted revision after restore", "error", err)
 	} else {
-		atomic.StoreInt64(&s.compactedRevision, compactedRev)
+		s.compactedRevision.Store(compactedRev)
 	}
 
 	// 4. Reset watch registry (clear all in-memory patterns)

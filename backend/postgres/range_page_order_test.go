@@ -114,7 +114,7 @@ func pageOrderFixture(t *testing.T, ctx context.Context, partitioned bool) *pgx.
 		lease_id bigint,create_revision bigint,mod_revision bigint,version bigint,PRIMARY KEY(revision,event_id))`+partition)
 	require.NoError(t, err)
 	if partitioned {
-		for i := 0; i < 32; i++ {
+		for i := range 32 {
 			_, err = conn.Exec(ctx, fmt.Sprintf("CREATE TABLE events_p%d PARTITION OF kv_events FOR VALUES WITH(MODULUS 32,REMAINDER %d)", i, i))
 			require.NoError(t, err)
 		}
@@ -212,7 +212,7 @@ func TestPageOrderCandidateParity(t *testing.T) {
 				id := int64(len(events) + 1)
 				events = append(events, DirectLatestRow{Key: key, Value: []byte(strconv.FormatInt(id, 10)), EventID: id, Revision: rev, ModRevision: rev, CreateRevision: 1, Version: id, EventType: kind})
 			}
-			for i := 0; i < 620; i++ {
+			for i := range 620 {
 				key := []byte(fmt.Sprintf("k%04d", i))
 				if i%11 != 0 {
 					add(key, 5, false)
@@ -319,7 +319,7 @@ func TestPageOrderPreparedQualification(t *testing.T) {
 				require.NoError(t, err)
 				_, err = conn.Exec(ctx, `WITH added AS(INSERT INTO kv_events SELECT $1*10000+i,$1+1,convert_to('k'||lpad(i::text,5,'0'),'UTF8'),'new',0,0,1,$1+1,$1+1 FROM generate_series(1,10000) i WHERE (i*37)%100<$2 RETURNING *) UPDATE kv_latest l SET event_id=e.event_id,revision=e.revision,mod_revision=e.mod_revision,version=e.version FROM added e WHERE l.key=e.key`, depth, percent)
 				require.NoError(t, err)
-				for i := 0; i < 32; i++ {
+				for i := range 32 {
 					_, err = conn.Exec(ctx, fmt.Sprintf("ANALYZE events_p%d", i))
 					require.NoError(t, err)
 				}
@@ -342,7 +342,7 @@ func TestPageOrderPreparedQualification(t *testing.T) {
 							require.NoError(t, err)
 						}
 						var timedOut [2]bool
-						for attempt := 0; attempt < 11; attempt++ {
+						for attempt := range 11 {
 							r := depth
 							if attempt < 8 && attempt%3 == 0 {
 								r = depth + 1
@@ -352,7 +352,7 @@ func TestPageOrderPreparedQualification(t *testing.T) {
 								first, last = 4001, 6001
 							}
 							var reference []DirectLatestRow
-							for order := 0; order < 2; order++ {
+							for order := range 2 {
 								i := (attempt + order) % 2
 								if timedOut[i] {
 									continue
@@ -390,7 +390,7 @@ func TestPageOrderPreparedQualification(t *testing.T) {
 								t.Logf("attempt=%d query=%d ms=%.3f", attempt, i, float64(elapsed.Microseconds())/1000)
 							}
 						}
-						for i := 0; i < 2; i++ {
+						for i := range 2 {
 							var custom, generic int64
 							require.NoError(t, conn.QueryRow(ctx, "SELECT custom_plans,generic_plans FROM pg_prepared_statements WHERE name=$1", pgx.QueryExecModeExec, fmt.Sprintf("page%d", i)).Scan(&custom, &generic))
 							var raw []byte

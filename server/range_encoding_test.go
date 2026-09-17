@@ -6,6 +6,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
 	"net"
 	"testing"
@@ -78,6 +79,33 @@ func TestDirectRangeEncodedReservation(t *testing.T) {
 	}
 }
 
+func TestCloneDirectRangeKeyValue(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		key       []byte
+		value     []byte
+		wantKey   []byte
+		wantValue []byte
+	}{
+		{name: "nil"},
+		{name: "empty", key: []byte{}, value: []byte{}, wantValue: []byte{}},
+		{name: "owned bytes", key: []byte("key"), value: []byte("value"), wantKey: []byte("key"), wantValue: []byte("value")},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			original := &mvccpb.KeyValue{Key: test.key, Value: test.value, CreateRevision: 1, ModRevision: 2, Version: 3, Lease: 4}
+			cloned := cloneDirectRangeKeyValue(original)
+			clear(original.Key)
+			clear(original.Value)
+			require.Equal(t, &mvccpb.KeyValue{
+				Key: test.wantKey, Value: test.wantValue, CreateRevision: 1, ModRevision: 2, Version: 3, Lease: 4,
+			}, cloned)
+		})
+	}
+}
+
 func TestDirectRangeCarrierMatchesTypedEncoding(t *testing.T) {
 	t.Parallel()
 	resp := &etcdserverpb.RangeResponse{
@@ -106,6 +134,81 @@ func TestDirectRangeCarrierMatchesTypedEncoding(t *testing.T) {
 		got = append(got, chunk...)
 	}
 	require.Equal(t, want, got)
+}
+
+func TestDirectRangeCarrierSizeAccounting(t *testing.T) {
+	t.Parallel()
+	boundary := benchmarkRangeResponse(1, 0)
+	boundary.Count = 0
+	boundary.Header.ProtoReflect().SetUnknown([]byte{0x28, 0x01})
+	for mem.IsBelowBufferPoolingThreshold(boundary.SizeVT()) {
+		boundary.Kvs[0].Value = append(boundary.Kvs[0].Value, 0)
+	}
+	boundaryValueSize := len(boundary.Kvs[0].Value)
+	for _, fixture := range []struct {
+		rows      int
+		valueSize int
+	}{
+		{rows: 0},
+		{rows: 1},
+		{rows: 1, valueSize: boundaryValueSize - 2},
+		{rows: 1, valueSize: boundaryValueSize - 1},
+		{rows: 1, valueSize: boundaryValueSize},
+		{rows: 16},
+		{rows: 128},
+		{rows: 8, valueSize: 127},
+		{rows: 8, valueSize: 128},
+		{rows: 2, valueSize: 16383},
+		{rows: 2, valueSize: 16384},
+	} {
+		t.Run(fmt.Sprintf("rows=%d/value=%d", fixture.rows, fixture.valueSize), func(t *testing.T) {
+			t.Parallel()
+			expected := benchmarkRangeResponse(fixture.rows, fixture.valueSize)
+			expected.More = true
+			expected.Header.ProtoReflect().SetUnknown([]byte{0x28, 0x01})
+			want, err := expected.MarshalVT()
+			require.NoError(t, err)
+			for _, maximum := range []int{len(want), len(want) - 1} {
+				carrier := &directRangeCarrier{maximum: maximum}
+				defer carrier.discard()
+				carrier.start(expected.Header)
+				probe := &etcdserverpb.RangeResponse{Header: expected.Header}
+				var appendErr error
+				for _, value := range expected.Kvs {
+					appendErr = carrier.AppendDirectRangeKeyValue(value.Key, value.Value, value.CreateRevision, value.ModRevision, value.Version, value.Lease)
+					if appendErr != nil {
+						break
+					}
+					probe.Kvs = append(probe.Kvs, value)
+					require.Equal(t, !mem.IsBelowBufferPoolingThreshold(probe.SizeVT()), len(carrier.writer.chunks) > 0)
+				}
+				if appendErr != nil {
+					require.Less(t, maximum, len(want))
+					require.ErrorIs(t, appendErr, errDirectRangeResponseTooLarge)
+					continue
+				}
+				response := &etcdserverpb.RangeResponse{Count: expected.Count, More: expected.More}
+				chunks, logical, chunked, err := carrier.complete(response)
+				if maximum < len(want) {
+					require.ErrorIs(t, err, errDirectRangeResponseTooLarge)
+					continue
+				}
+				require.NoError(t, err)
+				require.Equal(t, len(want), logical)
+				require.Equal(t, !mem.IsBelowBufferPoolingThreshold(len(want)), chunked)
+				if chunked {
+					require.Equal(t, want, bytes.Join(chunks, nil))
+					for _, chunk := range chunks {
+						recycleDirectRangeSlab(chunk)
+					}
+				} else {
+					got, err := response.MarshalVT()
+					require.NoError(t, err)
+					require.Equal(t, want, got)
+				}
+			}
+		})
+	}
 }
 
 func TestDirectRangeCarrierCopiesThresholdRowDirectlyIntoChunks(t *testing.T) {

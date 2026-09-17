@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -439,7 +440,7 @@ func TestBroadcastResults(t *testing.T) {
 type mockCommand struct {
 	keys      [][]byte
 	needsPrev bool
-	executeFn func(ctx context.Context, txn *Transaction, revision int64) (interface{}, error)
+	executeFn func(ctx context.Context, txn *Transaction, revision int64) (any, error)
 }
 
 type recordingRevisionClient struct {
@@ -468,7 +469,7 @@ func (c *recordingRevisionClient) Close() error {
 	return nil
 }
 
-func (m *mockCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (interface{}, error) {
+func (m *mockCommand) Execute(ctx context.Context, txn *Transaction, revision int64) (any, error) {
 	if m.executeFn != nil {
 		return m.executeFn(ctx, txn, revision)
 	}
@@ -544,8 +545,7 @@ func runTimerExecutorTest(t *testing.T, maxBatchSize int, wait time.Duration) (*
 		e.batchMu.Unlock()
 		flushed <- keys
 	}
-	e.queue.executorWg.Add(1)
-	go e.run()
+	e.queue.executorWg.Go(e.run)
 	t.Cleanup(func() {
 		e.queue.cancel()
 		e.queue.executorWg.Wait()
@@ -670,7 +670,7 @@ func TestDrainFlush_BurstAccumulation(t *testing.T) {
 	defer e.queue.cancel()
 
 	cmds := make([]*QueuedCommand, burstSize)
-	for i := 0; i < burstSize; i++ {
+	for i := range burstSize {
 		cmds[i] = newMockQueuedCommand(fmt.Sprintf("key-%d", i))
 		e.inputCh <- cmds[i]
 	}
@@ -786,7 +786,7 @@ func TestDrainFlush_MaxBatchSizeCeiling(t *testing.T) {
 
 	// Submit 10 commands with unique keys.
 	cmds := make([]*QueuedCommand, 10)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		cmds[i] = newMockQueuedCommand(fmt.Sprintf("key-%d", i))
 		e.inputCh <- cmds[i]
 	}
@@ -957,7 +957,7 @@ func TestDrainFlush_GoSchedThreshold(t *testing.T) {
 	defer e.queue.cancel()
 
 	// Add fewer commands than goSchedThreshold.
-	for i := 0; i < goSchedThreshold-1; i++ {
+	for i := range goSchedThreshold - 1 {
 		cmd := newMockQueuedCommand(fmt.Sprintf("gosched-key-%d", i))
 		e.batchMu.Lock()
 		e.addToBatchLocked(cmd)
@@ -973,7 +973,7 @@ func TestDrainFlush_GoSchedThreshold(t *testing.T) {
 		"batch should be below goSchedThreshold to trigger yield")
 
 	// Add more commands to exceed threshold.
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		cmd := newMockQueuedCommand(fmt.Sprintf("gosched-key-extra-%d", i))
 		e.batchMu.Lock()
 		e.addToBatchLocked(cmd)
@@ -998,7 +998,7 @@ func TestDrainFlush_BackpressurePreserved(t *testing.T) {
 	defer e.queue.cancel()
 
 	// Fill all semaphore slots to simulate backpressure.
-	for i := 0; i < maxInFlightBatchesPerExecutor; i++ {
+	for range maxInFlightBatchesPerExecutor {
 		e.inFlightSem <- struct{}{}
 	}
 
@@ -1022,7 +1022,7 @@ func TestDrainFlush_BackpressurePreserved(t *testing.T) {
 	}
 
 	// Drain all slots for cleanup.
-	for i := 0; i < maxInFlightBatchesPerExecutor; i++ {
+	for range maxInFlightBatchesPerExecutor {
 		<-e.inFlightSem
 	}
 }
@@ -1065,15 +1065,13 @@ func TestFlushTriggerMetrics(t *testing.T) {
 
 	// Verify that concurrent increments work correctly.
 	var wg sync.WaitGroup
-	for i := 0; i < 100; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 100 {
+		wg.Go(func() {
 			m.drainFlushes.Add(1)
 			m.timerFlushes.Add(1)
 			m.sizeFlushes.Add(1)
 			m.conflictFlushes.Add(1)
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -1096,45 +1094,26 @@ func TestDefaultExecutorCount(t *testing.T) {
 		"8 executors × 10 in-flight = 80 max concurrent batches")
 }
 
-// TestResetTimer verifies the resetTimer helper function.
-func TestResetTimer(t *testing.T) {
+func TestTimerFlushRearmsAfterIdle(t *testing.T) {
 	t.Parallel()
 
-	timer := time.NewTimer(time.Hour) // Very long duration — won't fire.
-	defer timer.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		executor, flushed := runTimerExecutorTest(t, 2, time.Second)
+		executor.inputCh <- newMockQueuedCommand("first")
+		executor.inputCh <- newMockQueuedCommand("second")
+		synctest.Wait()
+		require.Equal(t, []string{"first", "second"}, <-flushed)
 
-	// Reset to a short duration.
-	resetTimer(timer, 10*time.Millisecond)
+		synctest.Sleep(2 * time.Second)
+		require.Empty(t, flushed)
 
-	// The timer should fire within a reasonable time.
-	select {
-	case <-timer.C:
-		// Good — timer fired after reset.
-	case <-time.After(1 * time.Second):
-		t.Fatal("timer did not fire within 1s after reset to 10ms")
-	}
-}
-
-// TestResetTimer_AlreadyFired verifies resetTimer works when the timer has already fired.
-func TestResetTimer_AlreadyFired(t *testing.T) {
-	t.Parallel()
-
-	timer := time.NewTimer(1 * time.Millisecond)
-	// Let it fire.
-	time.Sleep(10 * time.Millisecond)
-
-	// Reset should drain the channel and reset.
-	resetTimer(timer, 10*time.Millisecond)
-
-	// Timer should fire again.
-	select {
-	case <-timer.C:
-		// Good.
-	case <-time.After(1 * time.Second):
-		t.Fatal("timer did not fire within 1s after reset of already-fired timer")
-	}
-
-	timer.Stop()
+		executor.inputCh <- newMockQueuedCommand("third")
+		synctest.Wait()
+		synctest.Sleep(999 * time.Millisecond)
+		require.Empty(t, flushed)
+		synctest.Sleep(time.Millisecond)
+		require.Equal(t, []string{"third"}, <-flushed)
+	})
 }
 
 func TestReleaseAllocatedRange(t *testing.T) {

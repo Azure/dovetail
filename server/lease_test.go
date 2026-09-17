@@ -5,7 +5,35 @@ package server
 
 import (
 	"testing"
+	"testing/synctest"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestLeaseBatcherClose(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		batcher := newLeaseBatcher(&Server{})
+		defer batcher.Close()
+
+		synctest.Wait()
+		require.Len(t, batcher.workers, defaultLeaseWorkers)
+	})
+}
+
+func TestLeaseExpirationWorkerImmediateStop(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		server := &Server{}
+		for range 2 {
+			server.startLeaseExpirationWorker(t.Context())
+			server.stopLeaseExpirationWorker()
+			server.wg.Wait()
+			require.Nil(t, server.leaseExpirationCtx)
+		}
+	})
+}
 
 func TestMaxLeaseTTL_Constant(t *testing.T) {
 	// Verify MaxLeaseTTL matches etcd's value (~285 years in seconds)

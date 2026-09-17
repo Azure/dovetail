@@ -21,7 +21,7 @@ func TestPollNotifier_BroadcastIsNoOp(t *testing.T) {
 	n := NewPollNotifier(50 * time.Millisecond)
 	require.False(t, n.SupportsNotify(), "pollNotifier must report SupportsNotify=false")
 
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		require.NoError(t, n.Broadcast(context.Background(), "any_channel", "payload"))
 	}
 }

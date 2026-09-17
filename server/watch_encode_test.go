@@ -150,7 +150,6 @@ func TestAssembleWatchResponseBytes_GoldenParity(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -181,7 +180,7 @@ func TestAssembleWatchResponseBytes_GoldenParity(t *testing.T) {
 
 func largeBatch(n int) []*mvccpb.Event {
 	events := make([]*mvccpb.Event, 0, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if i%2 == 0 {
 			events = append(events, putEvent(i%4 == 0))
 		} else {
@@ -198,7 +197,6 @@ func TestAppendUvarint_MatchesProtoWire(t *testing.T) {
 
 	values := []int64{0, 1, 127, 128, 300, 16383, 16384, 1 << 21, 1 << 35, 1 << 62}
 	for _, v := range values {
-		v := v
 		t.Run("", func(t *testing.T) {
 			t.Parallel()
 			// WatchId-only response isolates the varint encoding of v.

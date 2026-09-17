@@ -795,25 +795,13 @@ func resolveRangeInflightLimits(effectiveReadPool, materializing, countOnly int)
 	if materializing < 0 {
 		// Large LISTs commonly retain multiple copies of their response while
 		// scanning and encoding. Keep the automatic default deliberately small.
-		materializing = effectiveReadPool / 8
-		if materializing < 1 {
-			materializing = 1
-		}
-		if materializing > 8 {
-			materializing = 8
-		}
+		materializing = min(max(effectiveReadPool/8, 1), 8)
 	}
 	if countOnly < 0 {
 		// Counts are cheap in Go memory but can be expensive database scans. Give
 		// them more concurrency than materializing ranges while preserving pool
 		// capacity for point reads, watches, and range materialization.
-		countOnly = effectiveReadPool / 4
-		if countOnly < 1 {
-			countOnly = 1
-		}
-		if countOnly > 16 {
-			countOnly = 16
-		}
+		countOnly = min(max(effectiveReadPool/4, 1), 16)
 	}
 	return materializing, countOnly
 }

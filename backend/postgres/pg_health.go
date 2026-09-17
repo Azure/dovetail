@@ -1789,7 +1789,7 @@ func selectBloatLeaves(leaves [][]pgBloatLeaf, budget, cursor int) ([]pgBloatLea
 	}
 	count := min(budget, len(ordered))
 	selected := make([]pgBloatLeaf, 0, count)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		selected = append(selected, ordered[(cursor+i)%len(ordered)])
 	}
 	return selected, (cursor + count) % len(ordered)

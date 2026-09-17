@@ -6,12 +6,16 @@ package logger
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"io"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestLogger_Levels(t *testing.T) {
@@ -378,9 +382,10 @@ func BenchmarkLogger_Info(b *testing.B) {
 
 	logger := New(config)
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		logger.Info("test message", "key", "value", "count", i)
+	iteration := 0
+	for b.Loop() {
+		logger.Info("test message", "key", "value", "count", iteration)
+		iteration++
 	}
 }
 
@@ -399,9 +404,87 @@ func BenchmarkLogger_InfoContext(b *testing.B) {
 	logger := New(config)
 	ctx := AddMultipleToContext(context.Background(), "request_id", "123", "user_id", "456")
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		logger.InfoContext(ctx, "test message", "key", "value", "count", i)
+	iteration := 0
+	for b.Loop() {
+		logger.InfoContext(ctx, "test message", "key", "value", "count", iteration)
+		iteration++
+	}
+}
+
+func TestLogger_ContextFieldsPrecedence(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name  string
+		level Level
+		log   func(*Logger, context.Context, string, ...any)
+	}{
+		{name: "debug", level: LevelDebug, log: (*Logger).DebugContext},
+		{name: "info", level: LevelInfo, log: (*Logger).InfoContext},
+		{name: "warn", level: LevelWarn, log: (*Logger).WarnContext},
+		{name: "error", level: LevelError, log: (*Logger).ErrorContext},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			var output bytes.Buffer
+			logger := New(&Config{Output: &output, JSONFormat: true, DisableAsync: true}).
+				With("component", "server", "method", "parent", "optional", "parent").WithGroup("rpc")
+			logger.SetLevel(LevelDebug)
+			ctx := AddMultipleToContext(t.Context(), "method", "context", "optional", nil, "request_id", "request")
+			test.log(logger, ctx, "completed", "method", "call", "code", 0)
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal(output.Bytes(), &fields, jsontext.AllowDuplicateNames(true)))
+			require.Equal(t, "server", fields["rpc.component"])
+			require.Equal(t, "call", fields["rpc.method"])
+			require.Equal(t, "request", fields["rpc.request_id"])
+			require.Contains(t, fields, "rpc.optional")
+			require.Nil(t, fields["rpc.optional"])
+			require.Equal(t, float64(0), fields["rpc.code"])
+			require.Equal(t, "completed", fields["message"])
+			require.NotContains(t, output.String(), `"parent"`)
+			require.Equal(t, "parent", logger.fields["method"])
+			output.Reset()
+			logger.SetLevel(test.level + 1)
+			test.log(logger, ctx, "filtered")
+			require.Zero(t, output.Len())
+		})
+	}
+}
+
+func TestLogger_WithContextSnapshot(t *testing.T) {
+	t.Parallel()
+	logger := New(&Config{Output: io.Discard, JSONFormat: true, DisableAsync: true}).With("component", "parent")
+	ctx := AddToContext(t.Context(), "component", "request")
+	child := logger.WithContext(ctx)
+	ctx.Value(loggerContextKey).(map[string]any)["component"] = "changed"
+	require.Equal(t, "request", child.fields["component"])
+	require.Equal(t, "parent", logger.fields["component"])
+	child.SetLevel(LevelError)
+	require.Equal(t, LevelError, logger.GetLevel())
+	for _, emptyContext := range []context.Context{nil, t.Context()} {
+		require.Same(t, logger, logger.WithContext(emptyContext))
+	}
+}
+
+func BenchmarkLogger_ContextFields(b *testing.B) {
+	for _, mode := range []string{"no-context", "request", "inherited", "grouped"} {
+		b.Run(mode, func(b *testing.B) {
+			logger := New(&Config{Output: io.Discard, JSONFormat: true, DisableAsync: true})
+			logger.SetLevel(LevelInfo)
+			ctx := b.Context()
+			if mode != "no-context" {
+				ctx = AddMultipleToContext(ctx, "request_id", "request", "method", "Range", "peer", "localhost")
+			}
+			if mode == "inherited" || mode == "grouped" {
+				logger = logger.With("component", "server", "method", "default")
+			}
+			if mode == "grouped" {
+				logger = logger.WithGroup("rpc")
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				logger.InfoContext(ctx, "completed", "code", 0)
+			}
+		})
 	}
 }
 
@@ -560,7 +643,7 @@ func TestLevelCheckingPerformance(t *testing.T) {
 	start := time.Now()
 
 	// This should be fast because IsDebug() returns false
-	for i := 0; i < 1000; i++ {
+	for range 1000 {
 		if logger.IsDebug() {
 			logger.Debug("Debug message", "result", expensiveOperation())
 		}
@@ -587,20 +670,20 @@ func BenchmarkLevelChecking(b *testing.B) {
 	logger := New(config)
 
 	b.Run("IsDebug", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			logger.IsDebug()
 		}
 	})
 
 	b.Run("IsInfo", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			logger.IsInfo()
 		}
 	})
 
 	b.Run("PackageIsDebug", func(b *testing.B) {
 		SetDefault(logger)
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			IsDebug()
 		}
 	})

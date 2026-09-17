@@ -6,10 +6,12 @@ package test
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -217,7 +219,7 @@ func TestServer_Range(t *testing.T) {
 	t.Run("GetLargePrefix", func(t *testing.T) {
 		prefix := t.Name() + "/"
 		value := strings.Repeat("x", 2048)
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			_, err := cli.Put(ctx, fmt.Sprintf("%s%d", prefix, i), value)
 			require.NoError(t, err)
 		}
@@ -719,7 +721,7 @@ func TestServer_Range(t *testing.T) {
 		numKeys := 100
 
 		// Set many keys
-		for i := 0; i < numKeys; i++ {
+		for i := range numKeys {
 			key := prefix + fmt.Sprintf("%03d", i)
 			value := fmt.Sprintf("value_%d", i)
 			_, err := cli.Put(ctx, key, value)
@@ -920,16 +922,14 @@ func TestServer_Watch(t *testing.T) {
 		waitForWatchCreated(t, ch, 10*time.Second)
 
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			resp := <-ch
 
 			require.Len(t, resp.Events, 1)
 			require.Equal(t, clientv3.EventTypePut, resp.Events[0].Type)
 			require.Equal(t, t.Name(), string(resp.Events[0].Kv.Key))
 			require.Equal(t, "bar", string(resp.Events[0].Kv.Value))
-		}()
+		})
 
 		_, err := cli.Put(ctx, t.Name(), "bar")
 		require.NoError(t, err)
@@ -977,9 +977,7 @@ func TestServer_Watch(t *testing.T) {
 		waitForWatchCreated(t, ch, 10*time.Second)
 
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			select {
 			case resp := <-ch:
 				require.Len(t, resp.Events, 1)
@@ -989,7 +987,7 @@ func TestServer_Watch(t *testing.T) {
 			case <-ctx.Done():
 				return
 			}
-		}()
+		})
 
 		_, err := cli.Put(ctx, t.Name(), "bar")
 		require.NoError(t, err)
@@ -1211,7 +1209,7 @@ func TestServer_Lease(t *testing.T) {
 		// Wait for lease to expire - etcd lease expiration can take longer than TTL
 		// We'll wait up to 5 seconds and check periodically
 		var keyExpired bool
-		for i := 0; i < 10; i++ {
+		for range 10 {
 			time.Sleep(500 * time.Millisecond)
 			gr, err = cli.Get(ctx, t.Name())
 			require.NoError(t, err)
@@ -1335,7 +1333,7 @@ func TestServer_LeaseKeepAliveSurvivesReaper(t *testing.T) {
 	_, err = cli.Put(ctx, t.Name(), "reaper-race", clientv3.WithLease(resp.ID))
 	require.NoError(t, err)
 
-	for i := 0; i < iterations; i++ {
+	for i := range iterations {
 		time.Sleep(keepAliveEach)
 
 		// A continuously renewed lease must never be reported as not found.
@@ -2544,7 +2542,7 @@ func TestCompact_PrevKvPreservation(t *testing.T) {
 	require.NoError(t, err)
 
 	var openErr error
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		openErr = s.Open(ctx)
 		if openErr == nil {
 			break
@@ -2795,7 +2793,7 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 	// Retry opening the server to handle transient issues
 	var openErr error
 	maxRetries := 3
-	for i := 0; i < maxRetries; i++ {
+	for i := range maxRetries {
 		openErr = s.Open(ctx)
 		if openErr == nil {
 			break
@@ -2888,7 +2886,7 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 	var servers []*server.Server
 	var endpoints []string
 
-	for i := 0; i < n; i++ {
+	for i := range n {
 		etcdPort := baseEtcdPort + i
 		grpcPort := baseGRPCPort + i
 
@@ -2929,7 +2927,7 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 		// Retry opening the server (port might still be releasing)
 		var openErr error
 		maxRetries := 3
-		for attempt := 0; attempt < maxRetries; attempt++ {
+		for attempt := range maxRetries {
 			openErr = s.Open(ctx)
 			if openErr == nil {
 				break
@@ -2965,8 +2963,8 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 	t.Cleanup(func() {
 		cli.Close()
 		// Close all servers in reverse order
-		for i := len(servers) - 1; i >= 0; i-- {
-			servers[i].Close()
+		for _, server := range slices.Backward(servers) {
+			server.Close()
 		}
 	})
 
@@ -3034,15 +3032,15 @@ type KVOutput struct {
 
 // kvModel defines the key-value store model for porcupine
 var kvModel = porcupine.Model{
-	Init: func() interface{} {
+	Init: func() any {
 		return ""
 	},
-	Step: func(state interface{}, input interface{}, output interface{}) (bool, interface{}) {
+	Step: func(state any, input any, output any) (bool, any) {
 		// Parse state from string representation
 		st := make(map[string]string)
 		if state.(string) != "" {
 			// State is encoded as key1:value1,key2:value2,...
-			for _, pair := range strings.Split(state.(string), ",") {
+			for pair := range strings.SplitSeq(state.(string), ",") {
 				if pair == "" {
 					continue
 				}
@@ -3062,9 +3060,7 @@ var kvModel = porcupine.Model{
 		}
 
 		newState := make(map[string]string)
-		for k, v := range st {
-			newState[k] = v
-		}
+		maps.Copy(newState, st)
 
 		switch inp.Op {
 		case OpGet:
@@ -3146,8 +3142,8 @@ func testLinearizability(t *testing.T, cli *clientv3.Client, ctx context.Context
 	keyPrefix := t.Name() + "/"
 	var history []porcupine.Operation
 	var historyMu sync.Mutex
-	var opCounter int64
-	var lastCompactedRev int64 // Track last compacted revision to avoid conflicts
+	var opCounter atomic.Int64
+	var lastCompactedRev atomic.Int64 // Track last compacted revision to avoid conflicts
 
 	// Use a context with timeout
 	testCtx, cancel := context.WithTimeout(ctx, duration)
@@ -3161,9 +3157,7 @@ func testLinearizability(t *testing.T, cli *clientv3.Client, ctx context.Context
 	operationsDone := make(chan struct{})
 
 	// Open a goroutine to perform periodic compactions during the test
-	compactionWg.Add(1)
-	go func() {
-		defer compactionWg.Done()
+	compactionWg.Go(func() {
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
 
@@ -3180,20 +3174,17 @@ func testLinearizability(t *testing.T, cli *clientv3.Client, ctx context.Context
 					continue
 				}
 				currentRev := resp.Header.Revision
-				lastCompacted := atomic.LoadInt64(&lastCompactedRev)
+				lastCompacted := lastCompactedRev.Load()
 
 				// Only compact if we have enough buffer and haven't compacted too recently
 				if currentRev > lastCompacted+10 {
 					// Compact to a revision that's safely behind current
-					compactRev := lastCompacted + 5
-					if compactRev < currentRev-3 {
-						compactRev = currentRev - 3
-					}
+					compactRev := max(lastCompacted+5, currentRev-3)
 
 					// Try to compact, but don't fail if it's already compacted
 					_, compactErr := cli.Compact(testCtx, compactRev)
 					if compactErr == nil {
-						atomic.StoreInt64(&lastCompactedRev, compactRev)
+						lastCompactedRev.Store(compactRev)
 						t.Logf("Compacted to revision %d (current: %d)", compactRev, currentRev)
 					} else if !strings.Contains(compactErr.Error(), "required revision has been compacted") {
 						// Log unexpected errors, but ignore "already compacted" errors
@@ -3202,16 +3193,16 @@ func testLinearizability(t *testing.T, cli *clientv3.Client, ctx context.Context
 				}
 			}
 		}
-	}()
+	})
 
 	// Open multiple goroutines to perform concurrent operations
-	for i := 0; i < numClients; i++ {
+	for i := range numClients {
 		operationsWg.Add(1)
 		go func(clientID int) {
 			defer operationsWg.Done()
 
 			// Each client performs a series of operations
-			for j := 0; j < numOps; j++ {
+			for j := range numOps {
 				select {
 				case <-testCtx.Done():
 					return
@@ -3223,7 +3214,7 @@ func testLinearizability(t *testing.T, cli *clientv3.Client, ctx context.Context
 				key := fmt.Sprintf("%skey%d", keyPrefix, rand.Intn(5)) // Use 5 different keys
 				value := fmt.Sprintf("value%d-%d-%d", clientID, j, time.Now().UnixNano())
 
-				opID := atomic.AddInt64(&opCounter, 1)
+				opID := opCounter.Add(1)
 
 				var op porcupine.Operation
 				switch opType {
@@ -3447,19 +3438,19 @@ func testTransactionLinearizability(t *testing.T, cli *clientv3.Client, ctx cont
 	keyPrefix := t.Name() + "/"
 	var history []porcupine.Operation
 	var historyMu sync.Mutex
-	var opCounter int64
+	var opCounter atomic.Int64
 
 	testCtx, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
 
 	var wg sync.WaitGroup
 
-	for i := 0; i < numClients; i++ {
+	for i := range numClients {
 		wg.Add(1)
 		go func(clientID int) {
 			defer wg.Done()
 
-			for j := 0; j < numOps; j++ {
+			for j := range numOps {
 				select {
 				case <-testCtx.Done():
 					return
@@ -3468,7 +3459,7 @@ func testTransactionLinearizability(t *testing.T, cli *clientv3.Client, ctx cont
 
 				// Perform either a simple operation or a transaction
 				if rand.Float32() < 0.3 { // 30% chance of transaction
-					op := performTransaction(testCtx, cli, atomic.AddInt64(&opCounter, 1), keyPrefix, clientID, j)
+					op := performTransaction(testCtx, cli, opCounter.Add(1), keyPrefix, clientID, j)
 					historyMu.Lock()
 					history = append(history, op)
 					historyMu.Unlock()
@@ -3481,11 +3472,11 @@ func testTransactionLinearizability(t *testing.T, cli *clientv3.Client, ctx cont
 					var op porcupine.Operation
 					switch opType {
 					case OpGet:
-						op = performGet(testCtx, cli, atomic.AddInt64(&opCounter, 1), key)
+						op = performGet(testCtx, cli, opCounter.Add(1), key)
 					case OpPut:
-						op = performPut(testCtx, cli, atomic.AddInt64(&opCounter, 1), key, value)
+						op = performPut(testCtx, cli, opCounter.Add(1), key, value)
 					case OpDelete:
-						op = performDelete(testCtx, cli, atomic.AddInt64(&opCounter, 1), key)
+						op = performDelete(testCtx, cli, opCounter.Add(1), key)
 					}
 
 					historyMu.Lock()
@@ -3646,7 +3637,7 @@ func testWatcherLinearizability(t *testing.T, cli *clientv3.Client, ctx context.
 	keyPrefix := t.Name() + "/"
 	var putHistory []porcupine.Operation
 	var historyMu sync.Mutex
-	var opCounter int64
+	var opCounter atomic.Int64
 
 	// Track watch events for verification
 	type WatchEvent struct {
@@ -3678,7 +3669,7 @@ func testWatcherLinearizability(t *testing.T, cli *clientv3.Client, ctx context.
 
 	// Open watchers for each key starting from the revision before any operations
 	numKeys := 5
-	for i := 0; i < numKeys; i++ {
+	for i := range numKeys {
 		watchersWg.Add(1)
 		go func(keyNum int) {
 			defer watchersWg.Done()
@@ -3743,12 +3734,12 @@ func testWatcherLinearizability(t *testing.T, cli *clientv3.Client, ctx context.
 	time.Sleep(500 * time.Millisecond)
 
 	// Open multiple clients performing Set operations
-	for i := 0; i < numClients; i++ {
+	for i := range numClients {
 		operationsWg.Add(1)
 		go func(clientID int) {
 			defer operationsWg.Done()
 
-			for j := 0; j < numOps; j++ {
+			for j := range numOps {
 				select {
 				case <-testCtx.Done():
 					return
@@ -3759,7 +3750,7 @@ func testWatcherLinearizability(t *testing.T, cli *clientv3.Client, ctx context.
 				key := fmt.Sprintf("%skey%d", keyPrefix, rand.Intn(numKeys))
 				value := fmt.Sprintf("value%d-%d-%d", clientID, j, time.Now().UnixNano())
 
-				opID := atomic.AddInt64(&opCounter, 1)
+				opID := opCounter.Add(1)
 				op := performPut(testCtx, cli, opID, key, value)
 
 				historyMu.Lock()

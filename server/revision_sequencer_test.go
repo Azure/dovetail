@@ -7,7 +7,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -175,7 +175,7 @@ func TestRevisionSequencer_Subscribe(t *testing.T) {
 
 		const numSubscribers = 5
 		channels := make([]chan int64, numSubscribers)
-		for i := 0; i < numSubscribers; i++ {
+		for i := range numSubscribers {
 			channels[i] = seq.Subscribe()
 		}
 		defer func() {
@@ -500,7 +500,7 @@ func TestRevisionSequencer_MarkCompleteBatch(t *testing.T) {
 			t.Fatalf("pendingHeap length = %d, want 2", pendingHeapLen(seq))
 		}
 		got := pendingHeapContents(seq)
-		sort.Slice(got, func(i, j int) bool { return got[i] < got[j] })
+		slices.Sort(got)
 		want := []int64{103, 104}
 		for i := range want {
 			if got[i] != want[i] {
@@ -616,17 +616,15 @@ func TestRevisionSequencer_MarkCompleteBatch_WakesWaiters(t *testing.T) {
 	ready := make(chan struct{}, waiters)
 	errs := make(chan error, waiters)
 
-	for i := 0; i < waiters; i++ {
+	for i := range waiters {
 		rev := int64(100 + i)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			ready <- struct{}{}
 			errs <- seq.WaitForRevision(ctx, rev)
-		}()
+		})
 	}
 
-	for i := 0; i < waiters; i++ {
+	for range waiters {
 		<-ready
 	}
 
@@ -749,13 +747,11 @@ func TestRevisionSequencer_WaitForRevision(t *testing.T) {
 		const waiters = 200
 		var wg sync.WaitGroup
 		errs := make(chan error, waiters)
-		for i := 0; i < waiters; i++ {
+		for i := range waiters {
 			rev := int64(100 + i%25)
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				errs <- seq.WaitForRevision(ctx, rev)
-			}()
+			})
 		}
 
 		for rev := int64(100); rev < 125; rev++ {
@@ -998,10 +994,10 @@ func TestRevisionSequencer_ConcurrentAllocationCorrectness(t *testing.T) {
 	allEndRevisions := make(chan int64, numGoroutines*allocationsPerGoroutine)
 
 	wg.Add(numGoroutines)
-	for g := 0; g < numGoroutines; g++ {
+	for range numGoroutines {
 		go func() {
 			defer wg.Done()
-			for i := 0; i < allocationsPerGoroutine; i++ {
+			for range allocationsPerGoroutine {
 				start, count, endRev, err := seq.AllocateRevisions(context.TODO(), 1)
 				if err != nil {
 					t.Errorf("AllocateRevisions failed: %v", err)
@@ -1034,7 +1030,7 @@ func TestRevisionSequencer_ConcurrentAllocationCorrectness(t *testing.T) {
 	}
 
 	// Sort and verify uniqueness (no duplicates)
-	sort.Slice(revisions, func(i, j int) bool { return revisions[i] < revisions[j] })
+	slices.Sort(revisions)
 	for i := 1; i < len(revisions); i++ {
 		if revisions[i] == revisions[i-1] {
 			t.Errorf("duplicate revision: %d", revisions[i])
@@ -1063,7 +1059,7 @@ func TestRevisionSequencer_ConcurrentCommitAbandonRace(t *testing.T) {
 
 	// Pre-allocate all revisions
 	endRevisions := make([]int64, numRevisions)
-	for i := 0; i < numRevisions; i++ {
+	for i := range numRevisions {
 		_, _, endRev, err := seq.AllocateRevisions(context.TODO(), 1)
 		if err != nil {
 			t.Fatalf("AllocateRevisions failed: %v", err)
@@ -1076,7 +1072,7 @@ func TestRevisionSequencer_ConcurrentCommitAbandonRace(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(numRevisions)
 
-	for i := 0; i < numRevisions; i++ {
+	for i := range numRevisions {
 		go func(idx int) {
 			defer wg.Done()
 			seq.MarkComplete(endRevisions[idx])
@@ -1112,10 +1108,10 @@ func TestRevisionSequencer_AllocationUnderContention(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(numGoroutines)
 
-	for g := 0; g < numGoroutines; g++ {
+	for range numGoroutines {
 		go func() {
 			defer wg.Done()
-			for i := 0; i < opsPerGoroutine; i++ {
+			for range opsPerGoroutine {
 				// Allocate
 				start, count, endRev, err := seq.AllocateRevisions(context.TODO(), rand.Intn(5)+1)
 				if err != nil {
@@ -1152,7 +1148,7 @@ func TestRevisionSequencer_WatermarkAdvancementCorrectness(t *testing.T) {
 	var wg sync.WaitGroup
 
 	wg.Add(numRevisions)
-	for i := 0; i < numRevisions; i++ {
+	for i := range numRevisions {
 		go func(idx int) {
 			defer wg.Done()
 			_, _, endRev, err := seq.AllocateRevisions(context.TODO(), 1)
@@ -1168,7 +1164,7 @@ func TestRevisionSequencer_WatermarkAdvancementCorrectness(t *testing.T) {
 	wg.Wait()
 
 	// Sort revisions for ordered access
-	sort.Slice(endRevisions, func(i, j int) bool { return endRevisions[i] < endRevisions[j] })
+	slices.Sort(endRevisions)
 
 	// Mark complete in random order
 	order := rand.Perm(numRevisions)
@@ -1195,7 +1191,7 @@ func TestRevisionSequencer_NoSkippedRevisions(t *testing.T) {
 	seq := setupTestSequencerWithUpperBound(1, int64(numRevisions+100))
 
 	// Allocate and mark complete all revisions sequentially
-	for i := 0; i < numRevisions; i++ {
+	for range numRevisions {
 		_, _, endRev, err := seq.AllocateRevisions(context.TODO(), 1)
 		if err != nil {
 			t.Fatalf("AllocateRevisions failed: %v", err)
@@ -1226,7 +1222,7 @@ func TestRevisionSequencer_NoLeakedRevisions(t *testing.T) {
 
 	// Allocate revisions and mark all complete
 	// (commit and abandon are now the same - both call MarkComplete)
-	for i := 0; i < numRevisions; i++ {
+	for range numRevisions {
 		_, _, endRev, err := seq.AllocateRevisions(context.TODO(), 1)
 		if err != nil {
 			t.Fatalf("AllocateRevisions failed: %v", err)
@@ -1255,7 +1251,7 @@ func TestRevisionSequencer_OutOfOrderCommit(t *testing.T) {
 
 	// Allocate 5 revisions
 	endRevisions := make([]int64, 5)
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		_, _, endRev, err := seq.AllocateRevisions(context.TODO(), 1)
 		if err != nil {
 			t.Fatalf("AllocateRevisions failed: %v", err)
@@ -1290,7 +1286,7 @@ func TestRevisionSequencer_GapHandling(t *testing.T) {
 
 	// Allocate 3 revisions
 	endRevisions := make([]int64, 3)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		_, _, endRev, err := seq.AllocateRevisions(context.TODO(), 1)
 		if err != nil {
 			t.Fatalf("AllocateRevisions failed: %v", err)
@@ -1330,7 +1326,7 @@ func TestRevisionSequencer_SingleRevisionAllocation(t *testing.T) {
 	seq := setupTestSequencerWithUpperBound(1, int64(count+100))
 
 	prev := int64(0)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		start, cnt, endRev, err := seq.AllocateRevisions(context.TODO(), 1)
 		if err != nil {
 			t.Fatalf("AllocateRevisions failed: %v", err)
@@ -1441,11 +1437,11 @@ func TestRevisionSequencer_HighThroughputAllocation(t *testing.T) {
 
 	start := time.Now()
 
-	for g := 0; g < numGoroutines; g++ {
+	for range numGoroutines {
 		go func() {
 			defer wg.Done()
 			localCount := int64(0)
-			for i := 0; i < allocationsPerGoroutine; i++ {
+			for range allocationsPerGoroutine {
 				_, count, endRev, err := seq.AllocateRevisions(context.TODO(), 1)
 				if err != nil {
 					return
@@ -1500,7 +1496,7 @@ func TestRevisionSequencer_MixedWorkload(t *testing.T) {
 
 	// Start worker goroutines
 	wg.Add(numGoroutines)
-	for g := 0; g < numGoroutines; g++ {
+	for range numGoroutines {
 		go func() {
 			defer wg.Done()
 			for {
@@ -1622,7 +1618,7 @@ func BenchmarkMarkCompleteBatch(b *testing.B) {
 
 			for i := 0; i < b.N; i++ {
 				start := int64(i*batchSize + 1)
-				for j := 0; j < batchSize; j++ {
+				for j := range batchSize {
 					revisions[j] = start + int64(j)
 				}
 				seq.MarkCompleteBatch(revisions)
@@ -1634,10 +1630,7 @@ func BenchmarkMarkCompleteBatch(b *testing.B) {
 func BenchmarkWaitForRevision_Concurrent(b *testing.B) {
 	for _, waiters := range []int{1, 32, 256} {
 		b.Run(fmt.Sprintf("waiters_%d", waiters), func(b *testing.B) {
-			activeWaiters := waiters
-			if b.N < activeWaiters {
-				activeWaiters = b.N
-			}
+			activeWaiters := min(b.N, waiters)
 
 			seq := setupTestSequencerWithUpperBound(1, int64(b.N+activeWaiters+1))
 			ctx := context.Background()
@@ -1646,7 +1639,7 @@ func BenchmarkWaitForRevision_Concurrent(b *testing.B) {
 			var nextRevision atomic.Int64
 			nextRevision.Store(1)
 
-			for i := 0; i < activeWaiters; i++ {
+			for range activeWaiters {
 				go func() {
 					for {
 						rev := nextRevision.Add(1) - 1
@@ -1664,7 +1657,7 @@ func BenchmarkWaitForRevision_Concurrent(b *testing.B) {
 				}()
 			}
 
-			for i := 0; i < activeWaiters; i++ {
+			for range activeWaiters {
 				<-ready
 			}
 
@@ -1678,7 +1671,7 @@ func BenchmarkWaitForRevision_Concurrent(b *testing.B) {
 				}
 			}
 
-			for i := 0; i < activeWaiters; i++ {
+			for range activeWaiters {
 				<-done
 			}
 		})
@@ -1903,12 +1896,9 @@ func TestRevisionSequencer_ConcurrentContiguity(t *testing.T) {
 	const workers = 16
 	var wg sync.WaitGroup
 	chunk := (total + workers - 1) / workers
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		lo := w * chunk
-		hi := lo + chunk
-		if hi > total {
-			hi = total
-		}
+		hi := min(lo+chunk, total)
 		wg.Add(1)
 		go func(lo, hi int) {
 			defer wg.Done()

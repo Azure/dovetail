@@ -3,7 +3,10 @@
 
 package logger
 
-import "context"
+import (
+	"context"
+	"maps"
+)
 
 const RequestIDKeyName = "requestId"
 
@@ -22,9 +25,7 @@ func WithRequestID(ctx context.Context, requestID string) context.Context {
 	if existing, ok := ctx.Value(loggerContextKey).(map[string]any); ok {
 		// Copy existing values
 		ctxValues = make(map[string]any, len(existing)+1)
-		for k, v := range existing {
-			ctxValues[k] = v
-		}
+		maps.Copy(ctxValues, existing)
 	} else {
 		ctxValues = make(map[string]any, 1)
 	}
@@ -46,9 +47,7 @@ func WithLoggerValue(ctx context.Context, key string, value any) context.Context
 	if existing, ok := ctx.Value(loggerContextKey).(map[string]any); ok {
 		// Copy existing values
 		ctxValues = make(map[string]any, len(existing)+1)
-		for k, v := range existing {
-			ctxValues[k] = v
-		}
+		maps.Copy(ctxValues, existing)
 	} else {
 		ctxValues = make(map[string]any, 1)
 	}

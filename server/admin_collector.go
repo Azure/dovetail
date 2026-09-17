@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -79,8 +78,9 @@ func NewAdminCollector(store *adminstore.Store, server *Server, recorder *Metric
 
 // Start begins the background collection goroutine.
 func (c *AdminCollector) Start(ctx context.Context) {
-	c.wg.Add(1)
-	go c.collectLoop(ctx)
+	c.wg.Go(func() {
+		c.collectLoop(ctx)
+	})
 }
 
 // Stop signals the collection goroutine to stop and waits for it to finish.
@@ -91,8 +91,6 @@ func (c *AdminCollector) Stop() {
 
 // collectLoop is the main background loop that collects metrics at regular intervals.
 func (c *AdminCollector) collectLoop(ctx context.Context) {
-	defer c.wg.Done()
-
 	metricsTicker := time.NewTicker(metricsCollectInterval)
 	defer metricsTicker.Stop()
 
@@ -657,15 +655,12 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 
 	// Populate compaction fields from concrete Store.
 	if concreteStore, ok := c.server.store.(*Store); ok {
-		lastCleaned := atomic.LoadInt64(&concreteStore.lastCleanedRevision)
+		lastCleaned := concreteStore.lastCleanedRevision.Load()
 		snap.LastCleanedRevision = lastCleaned
-		snap.CompactionPending = snap.CompactedRevision - lastCleaned
-		if snap.CompactionPending < 0 {
-			snap.CompactionPending = 0
-		}
-		snap.CompactionPhase = atomic.LoadInt64(&concreteStore.compactionPhase)
-		snap.CompactionDeleted = atomic.LoadInt64(&concreteStore.compactionDeletedTotal)
-		snap.CompactionLastBatchMs = atomic.LoadInt64(&concreteStore.compactionLastBatchMs)
+		snap.CompactionPending = max(snap.CompactedRevision-lastCleaned, 0)
+		snap.CompactionPhase = concreteStore.compactionPhase.Load()
+		snap.CompactionDeleted = concreteStore.compactionDeletedTotal.Load()
+		snap.CompactionLastBatchMs = concreteStore.compactionLastBatchMs.Load()
 		if bound, present := concreteStore.activeCompactionBound(); present {
 			snap.WatcherCapRevision = bound
 		}

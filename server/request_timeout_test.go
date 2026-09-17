@@ -55,7 +55,7 @@ func TestRangeRequestTimeoutDeadline(t *testing.T) {
 			response := &etcdserverpb.RangeResponse{}
 			var handlerCtx context.Context
 			start := time.Now()
-			resp, err := s.rangeRequestTimeoutUnaryInterceptor(parent, req, &grpc.UnaryServerInfo{FullMethod: "/etcdserverpb.KV/Range"}, func(ctx context.Context, got interface{}) (interface{}, error) {
+			resp, err := s.rangeRequestTimeoutUnaryInterceptor(parent, req, &grpc.UnaryServerInfo{FullMethod: "/etcdserverpb.KV/Range"}, func(ctx context.Context, got any) (any, error) {
 				handlerCtx = ctx
 				assert.Same(t, req, got)
 				deadline, ok := ctx.Deadline()
@@ -84,7 +84,7 @@ func TestRangeRequestTimeoutMethodPassthrough(t *testing.T) {
 	tests := []struct {
 		name   string
 		method string
-		req    interface{}
+		req    any
 	}{
 		{name: "put", method: "/etcdserverpb.KV/Put", req: &etcdserverpb.PutRequest{}},
 		{name: "delete", method: "/etcdserverpb.KV/DeleteRange", req: &etcdserverpb.DeleteRangeRequest{}},
@@ -101,7 +101,7 @@ func TestRangeRequestTimeoutMethodPassthrough(t *testing.T) {
 			cancel()
 			wantErr := fmt.Errorf("wrapped: %w", context.Canceled)
 			response := &etcdserverpb.RangeResponse{}
-			resp, err := s.rangeRequestTimeoutUnaryInterceptor(ctx, tt.req, &grpc.UnaryServerInfo{FullMethod: tt.method}, func(gotCtx context.Context, req interface{}) (interface{}, error) {
+			resp, err := s.rangeRequestTimeoutUnaryInterceptor(ctx, tt.req, &grpc.UnaryServerInfo{FullMethod: tt.method}, func(gotCtx context.Context, req any) (any, error) {
 				assert.Same(t, ctx, gotCtx)
 				assert.Equal(t, tt.req, req)
 				return response, wantErr
@@ -149,7 +149,7 @@ func TestRangeRequestTimeoutErrors(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			response := &etcdserverpb.RangeResponse{}
-			resp, err := s.rangeRequestTimeoutUnaryInterceptor(ctx, nil, &grpc.UnaryServerInfo{FullMethod: "/etcdserverpb.KV/Range"}, func(ctx context.Context, _ interface{}) (interface{}, error) {
+			resp, err := s.rangeRequestTimeoutUnaryInterceptor(ctx, nil, &grpc.UnaryServerInfo{FullMethod: "/etcdserverpb.KV/Range"}, func(ctx context.Context, _ any) (any, error) {
 				if tt.cancel {
 					cancel()
 				}

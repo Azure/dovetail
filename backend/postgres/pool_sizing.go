@@ -282,10 +282,7 @@ func ComputePoolBudget(readMaxConns int, overrides PoolBudgetOverrides) (PoolBud
 	if overrides.WatchConcurrency > 0 {
 		budget.WatchConcurrency = overrides.WatchConcurrency
 	} else {
-		lp := int(float64(readMaxConns) * watchPoolRatio)
-		if lp < minWatchConcurrency {
-			lp = minWatchConcurrency
-		}
+		lp := max(int(float64(readMaxConns)*watchPoolRatio), minWatchConcurrency)
 		budget.WatchConcurrency = lp
 	}
 	budget.WatchPoolSize = budget.WatchConcurrency
@@ -297,10 +294,7 @@ func ComputePoolBudget(readMaxConns int, overrides PoolBudgetOverrides) (PoolBud
 	if overrides.ReplayConcurrency > 0 {
 		budget.ReplayConcurrency = overrides.ReplayConcurrency
 	} else {
-		rc := int(float64(effectivePool) * replayPoolRatio)
-		if rc < minReplayConcurrency {
-			rc = minReplayConcurrency
-		}
+		rc := max(int(float64(effectivePool)*replayPoolRatio), minReplayConcurrency)
 		budget.ReplayConcurrency = rc
 	}
 

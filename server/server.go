@@ -10,7 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -54,10 +54,7 @@ func grpcStreamWorkerCount(configured uint32) uint32 {
 	if configured > 0 {
 		return configured
 	}
-	n := runtime.NumCPU()
-	if n < 4 {
-		n = 4
-	}
+	n := max(runtime.NumCPU(), 4)
 	return uint32(n)
 }
 
@@ -1033,9 +1030,7 @@ func (s *Server) Open(ctx context.Context) error {
 
 	logger.InfoContext(ctx, "Server startup complete", "duration", time.Since(serverOpenStart))
 
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		if err := s.server.Serve(grpcL); err != nil {
 			// Only log fatal if the context hasn't been cancelled
 			select {
@@ -1050,12 +1045,10 @@ func (s *Server) Open(ctx context.Context) error {
 				logger.Error("failed to serve gRPC", "error", err)
 			}
 		}
-	}()
+	})
 
 	// Open HTTP server
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		if err := httpServer.Serve(httpL); err != nil {
 			// Only log fatal if the context hasn't been cancelled
 			select {
@@ -1070,12 +1063,10 @@ func (s *Server) Open(ctx context.Context) error {
 				logger.Error("failed to serve HTTP", "error", err)
 			}
 		}
-	}()
+	})
 
 	// Open the multiplexer
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		if err := mux.Serve(); err != nil {
 			// Only log fatal if the context hasn't been cancelled
 			select {
@@ -1090,7 +1081,7 @@ func (s *Server) Open(ctx context.Context) error {
 				logger.Error("failed to serve cmux", "error", err)
 			}
 		}
-	}()
+	})
 
 	return nil
 }
@@ -1275,10 +1266,10 @@ func (s *Server) ReleaseLeadership(ctx context.Context) error {
 // errorLoggingUnaryInterceptor logs all errors returned from unary RPC handlers
 func (s *Server) errorLoggingUnaryInterceptor(
 	ctx context.Context,
-	req interface{},
+	req any,
 	info *grpc.UnaryServerInfo,
 	handler grpc.UnaryHandler,
-) (resp interface{}, err error) {
+) (resp any, err error) {
 	start := time.Now()
 
 	// Call the actual handler
@@ -1354,7 +1345,7 @@ func isExpectedClientCode(code codes.Code) bool {
 
 // errorLoggingStreamInterceptor logs all errors returned from streaming RPC handlers
 func (s *Server) errorLoggingStreamInterceptor(
-	srv interface{},
+	srv any,
 	ss grpc.ServerStream,
 	info *grpc.StreamServerInfo,
 	handler grpc.StreamHandler,
@@ -1461,8 +1452,10 @@ func (s *Server) startLeaseExpirationWorker(ctx context.Context) {
 	}
 
 	s.leaseExpirationCtx, s.leaseExpirationCancel = context.WithCancel(ctx)
-	s.wg.Add(1)
-	go s.leaseExpirationWorker(s.leaseExpirationCtx)
+	leaseCtx := s.leaseExpirationCtx
+	s.wg.Go(func() {
+		s.leaseExpirationWorker(leaseCtx)
+	})
 
 	logger.Info("Lease expiration worker started (leader)")
 }
@@ -1483,7 +1476,6 @@ func (s *Server) stopLeaseExpirationWorker() {
 
 // leaseExpirationWorker is the background worker that manages lease expiration
 func (s *Server) leaseExpirationWorker(ctx context.Context) {
-	defer s.wg.Done()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 

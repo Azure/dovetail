@@ -132,7 +132,7 @@ func TestHandleMetrics_WithData(t *testing.T) {
 	assert.Contains(t, result, "revision")
 
 	// Verify revision data roundtrips
-	var rev map[string]interface{}
+	var rev map[string]any
 	err = json.Unmarshal(result["revision"], &rev)
 	require.NoError(t, err)
 	assert.Equal(t, float64(42), rev["revision"])
@@ -161,7 +161,7 @@ func TestHandleHistory_NilStore(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, w.Code)
 
-	var entries []interface{}
+	var entries []any
 	err := json.Unmarshal(w.Body.Bytes(), &entries)
 	require.NoError(t, err)
 	assert.Empty(t, entries)
@@ -200,7 +200,7 @@ func TestHandleHistory_WithData(t *testing.T) {
 	defer store.Close()
 
 	// Write some test data
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		data := []byte(`{"value":` + string(rune('0'+i)) + `}`)
 		err = store.WriteSnapshot("rpc", data)
 		require.NoError(t, err)
@@ -213,7 +213,7 @@ func TestHandleHistory_WithData(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, w.Code)
 
-	var entries []map[string]interface{}
+	var entries []map[string]any
 	err = json.Unmarshal(w.Body.Bytes(), &entries)
 	require.NoError(t, err)
 	// All entries should be recent enough to appear in the 1m window
@@ -290,7 +290,7 @@ func TestHandleHistory_DurationCap(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, w.Code)
 
-	var entries []interface{}
+	var entries []any
 	err := json.Unmarshal(w.Body.Bytes(), &entries)
 	require.NoError(t, err)
 	assert.Empty(t, entries) // No data, but request succeeded

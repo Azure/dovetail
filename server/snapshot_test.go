@@ -250,10 +250,10 @@ func TestSnapshotEventToPackedEntryPooled_ConcurrentSafety(t *testing.T) {
 	const iterations = 100
 
 	done := make(chan struct{})
-	for g := 0; g < goroutines; g++ {
+	for range goroutines {
 		go func() {
 			defer func() { done <- struct{}{} }()
-			for i := 0; i < iterations; i++ {
+			for i := range iterations {
 				event := events[i%len(events)]
 
 				packed, release := snapshotEventToPackedEntryPooled(event)
@@ -270,7 +270,7 @@ func TestSnapshotEventToPackedEntryPooled_ConcurrentSafety(t *testing.T) {
 		}()
 	}
 
-	for g := 0; g < goroutines; g++ {
+	for range goroutines {
 		<-done
 	}
 }

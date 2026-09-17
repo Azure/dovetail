@@ -235,7 +235,7 @@ func TestDirectValueArenaFragmentationBound(t *testing.T) {
 
 	arena := newDirectValueArena()
 	var values [][]byte
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		size := maxValueChunkSize/2 + i%2
 		values = append(values, arena.copyValue(bytes.Repeat([]byte{byte(i)}, size)))
 	}
@@ -327,7 +327,7 @@ func TestBuildDirectLatestQuery_SafeRevisionReconstructsBeforeFiltering(t *testi
 	require.Contains(t, q, "FROM reconstructed l")
 	require.Contains(t, q, "l.mod_revision <= $4")
 	require.Contains(t, q, "LIMIT $5")
-	require.Equal(t, []interface{}{opts.StartKey, opts.EndKey, int64(90), int64(100), int64(11)}, args)
+	require.Equal(t, []any{opts.StartKey, opts.EndKey, int64(90), int64(100), int64(11)}, args)
 }
 
 func TestBuildDirectLatestQuery_OrdersSafeRevisionBranchesOnlyForKeyAscending(t *testing.T) {
@@ -391,7 +391,7 @@ func TestBuildCountQuery_SafeRevisionReconstructsBeforeFiltering(t *testing.T) {
 	require.NotContains(t, q, "create_revision >=")
 	require.NotContains(t, q, "(SELECT l.key")
 	require.NotContains(t, q, "ORDER BY current.key ASC)")
-	require.Equal(t, []interface{}{opts.StartKey, int64(90)}, args)
+	require.Equal(t, []any{opts.StartKey, int64(90)}, args)
 }
 
 func TestBuildDirectLatestQuery_NonzeroRevisionFilters(t *testing.T) {
@@ -410,7 +410,7 @@ func TestBuildDirectLatestQuery_NonzeroRevisionFilters(t *testing.T) {
 	require.Contains(t, query, "l.mod_revision <= $4")
 	require.Contains(t, query, "l.create_revision >= $5")
 	require.Contains(t, query, "l.create_revision <= $6")
-	require.Equal(t, []interface{}{opts.StartKey, opts.EndKey, int64(-1), int64(-2), int64(-3), int64(-4)}, args)
+	require.Equal(t, []any{opts.StartKey, opts.EndKey, int64(-1), int64(-2), int64(-3), int64(-4)}, args)
 }
 
 func TestRangeLatestDirect_SafeRevisionReconstruction(t *testing.T) {

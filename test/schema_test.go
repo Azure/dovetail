@@ -72,7 +72,7 @@ func assertKVEventsPartitionTopology(t *testing.T, ctx context.Context, pg *post
 	rows.Close()
 
 	require.Len(t, seen, 32)
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		name := fmt.Sprintf("kv_events_p%02d", i)
 		want := fmt.Sprintf("forvalueswith(modulus32,remainder%d)", i)
 		require.Equal(t, want, seen[name], "partition %s has unexpected bounds", name)

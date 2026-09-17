@@ -19,7 +19,7 @@ import (
 // DefaultRangeRequestTimeout bounds unary Range requests without a client deadline.
 const DefaultRangeRequestTimeout = 30 * time.Second
 
-func (s *Server) rangeRequestTimeoutUnaryInterceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+func (s *Server) rangeRequestTimeoutUnaryInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	if info.FullMethod != "/etcdserverpb.KV/Range" {
 		return handler(ctx, req)
 	}

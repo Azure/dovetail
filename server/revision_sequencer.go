@@ -616,14 +616,8 @@ func (s *RevisionSequencer) Snapshot() SequencerSnapshot {
 	upper := s.upperBound.Load()
 	visible := s.visibleRevision.Load()
 
-	headroom := upper - next
-	if headroom < 0 {
-		headroom = 0
-	}
-	gap := next - visible
-	if gap < 0 {
-		gap = 0
-	}
+	headroom := max(upper-next, 0)
+	gap := max(next-visible, 0)
 	// With the lock-free completion ring there is no separate pending count; the
 	// outstanding (allocated-but-not-yet-visible) revisions equal the watermark gap.
 	inFlight := gap
@@ -877,19 +871,16 @@ func (s *RevisionSequencer) StartFollowerListener(ctx context.Context) error {
 		context.AfterFunc(s.ctx, cancel)
 	}
 
-	s.wg.Add(1)
-	go func() {
+	s.wg.Go(func() {
 		defer cancel()
 		s.listenForWatermarkUpdates(listenerCtx)
-	}()
+	})
 	return nil
 }
 
 // listenForWatermarkUpdates listens for watermark broadcasts from the leader.
 // Updates local visibleRevision and notifies subscribers when watermark advances.
 func (s *RevisionSequencer) listenForWatermarkUpdates(ctx context.Context) {
-	defer s.wg.Done()
-
 	if s.notifier == nil {
 		return
 	}

@@ -54,7 +54,7 @@ func (s *Server) createHTTPServer() *http.Server {
 			return
 		}
 
-		version := map[string]interface{}{
+		version := map[string]any{
 			"etcdcluster": "3.5.0", // etcd API compatibility version
 			"etcdserver":  "3.5.0", // etcd API compatibility version
 		}
@@ -73,7 +73,7 @@ func (s *Server) createHTTPServer() *http.Server {
 			return
 		}
 
-		health := map[string]interface{}{
+		health := map[string]any{
 			"health": "true",
 		}
 

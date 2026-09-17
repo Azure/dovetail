@@ -217,8 +217,9 @@ func (w *PGMaintenanceWorker) Start(ctx context.Context) {
 		logger.InfoContext(ctx, "PostgreSQL maintenance worker disabled")
 		return
 	}
-	w.wg.Add(1)
-	go w.loop(ctx)
+	w.wg.Go(func() {
+		w.loop(ctx)
+	})
 	logger.InfoContext(ctx, "PostgreSQL maintenance worker started",
 		"interval", w.config.Interval,
 		"vacuum_cooldown", w.config.VacuumCooldown,
@@ -268,10 +269,7 @@ func (w *PGMaintenanceWorker) Status() MaintenanceStatus {
 	}
 
 	// Copy recent actions (last 20)
-	maxActions := 20
-	if len(w.recentActions) < maxActions {
-		maxActions = len(w.recentActions)
-	}
+	maxActions := min(len(w.recentActions), 20)
 	if maxActions > 0 {
 		start := len(w.recentActions) - maxActions
 		status.RecentActions = make([]MaintenanceAction, maxActions)
@@ -282,8 +280,6 @@ func (w *PGMaintenanceWorker) Status() MaintenanceStatus {
 }
 
 func (w *PGMaintenanceWorker) loop(ctx context.Context) {
-	defer w.wg.Done()
-
 	ticker := time.NewTicker(w.config.Interval)
 	defer ticker.Stop()
 

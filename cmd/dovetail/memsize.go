@@ -216,13 +216,7 @@ func memLimitFractionForBudget(budget int64) float64 {
 // deriveMemLimit computes GOMEMLIMIT from the memory budget: a tiered fraction
 // of the budget, capped at memLimitCap and floored at memLimitFloor. Pure.
 func deriveMemLimit(budget int64) int64 {
-	derived := int64(float64(budget) * memLimitFractionForBudget(budget))
-	if derived > memLimitCap {
-		derived = memLimitCap
-	}
-	if derived < memLimitFloor {
-		derived = memLimitFloor
-	}
+	derived := max(min(int64(float64(budget)*memLimitFractionForBudget(budget)), memLimitCap), memLimitFloor)
 	return derived
 }
 

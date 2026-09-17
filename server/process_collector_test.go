@@ -61,7 +61,7 @@ func TestProcessSnapshotFields(t *testing.T) {
 	data, err := json.Marshal(snap)
 	require.NoError(t, err)
 
-	var out map[string]interface{}
+	var out map[string]any
 	require.NoError(t, json.Unmarshal(data, &out))
 
 	assert.InDelta(t, 12.5, out["cpu_percent"], 0.001)
@@ -170,7 +170,7 @@ func TestCollectProcessStats_Idempotent(t *testing.T) {
 	collector := &AdminCollector{store: store}
 
 	const iterations = 5
-	for i := 0; i < iterations; i++ {
+	for range iterations {
 		collector.collectProcessStats()
 	}
 

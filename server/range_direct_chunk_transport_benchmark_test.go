@@ -119,7 +119,7 @@ func benchmarkChunkTransportHandler(service any, ctx context.Context, decode fun
 
 var benchmarkRangeTransportDesc = grpc.ServiceDesc{
 	ServiceName: "benchmark.RangeTransport",
-	HandlerType: (*interface{})(nil),
+	HandlerType: (*any)(nil),
 	Methods: []grpc.MethodDesc{
 		{MethodName: "Current", Handler: benchmarkRangeTransportHandler},
 		{MethodName: "Direct", Handler: benchmarkChunkTransportHandler},
@@ -138,10 +138,7 @@ func BenchmarkDirectRangeChunkBufconn(b *testing.B) {
 	}
 	chunks := make([][]byte, 0, (len(wire)+(1<<20)-1)/(1<<20))
 	for len(wire) > 0 {
-		size := 1 << 20
-		if size > len(wire) {
-			size = len(wire)
-		}
+		size := min(1<<20, len(wire))
 		chunk := make([]byte, 1<<20)
 		copy(chunk, wire[:size])
 		chunks = append(chunks, chunk[:size])
@@ -180,7 +177,7 @@ func BenchmarkDirectRangeChunkBufconn(b *testing.B) {
 	for _, mode := range []string{"Current", "Direct"} {
 		b.Run(mode, func(b *testing.B) {
 			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				beforeFreed := freed.Load()
 				var result etcdserverpb.RangeResponse
 				if err := conn.Invoke(context.Background(), "/benchmark.RangeTransport/"+mode, &etcdserverpb.RangeRequest{}, &result); err != nil {

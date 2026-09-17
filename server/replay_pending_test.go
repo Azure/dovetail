@@ -6,6 +6,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -46,7 +47,7 @@ func TestReplayPendingCommittedHistory(t *testing.T) {
 				scans := func() []*replayLegacySnapshot {
 					scanMu.Lock()
 					defer scanMu.Unlock()
-					return append([]*replayLegacySnapshot(nil), recorded...)
+					return slices.Clone(recorded)
 				}
 				s := &pendingReplayStore{replayPageStore: &replayPageStore{mockBroadcasterStorer: &mockBroadcasterStorer{
 					revisionFn: committed.Load,
@@ -88,15 +89,13 @@ func TestReplayPendingCommittedHistory(t *testing.T) {
 				committed.Store(target + 1)
 				if target == 9 {
 					s.safe.Store(8) // Above start=6, but still below the captured H=9.
-					time.Sleep(20 * time.Millisecond)
-					synctest.Wait()
+					synctest.Sleep(20 * time.Millisecond)
 					require.Len(t, scans(), 1)
 					require.True(t, w.isReplaying())
 					require.Empty(t, w.ch)
 				}
 				// Pending watermark lag is not a page/delivery timeout.
-				time.Sleep(31 * time.Second)
-				synctest.Wait()
+				synctest.Sleep(31 * time.Second)
 				require.Len(t, scans(), 1)
 				require.Empty(t, w.cancelCh)
 				// Atomic-backed silent advance characterization, not an invocation
@@ -104,11 +103,9 @@ func TestReplayPendingCommittedHistory(t *testing.T) {
 				s.safe.Store(target)
 				synctest.Wait()
 				require.Len(t, scans(), 1, "silent advance waits for the ticker")
-				time.Sleep(20 * time.Millisecond)
-				synctest.Wait()
+				synctest.Sleep(20 * time.Millisecond)
 				require.Len(t, scans(), 2, "ticker must release the fixed-target wait")
-				time.Sleep(201 * time.Millisecond)
-				synctest.Wait()
+				synctest.Sleep(201 * time.Millisecond)
 				require.False(t, w.isReplaying())
 				require.NotNil(t, w.patternPoller.Load())
 				require.Len(t, scans(), 2)
@@ -223,17 +220,14 @@ func TestReplayPendingFallback(t *testing.T) {
 				defer cancel()
 				done := make(chan error, 1)
 				var wg sync.WaitGroup
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					done <- b.waitForSafeRevision(ctx, w, 6)
-				}() // Context cancellation or the target advance ends this worker.
+				}) // Context cancellation or the target advance ends this worker.
 				synctest.Wait()
 				if mode != "subscribe race" {
 					require.Empty(t, done, "notification payload is not safe-revision proof")
 					before := reads.Load()
-					time.Sleep(100 * time.Millisecond)
-					synctest.Wait()
+					synctest.Sleep(100 * time.Millisecond)
 					require.LessOrEqual(t, reads.Load()-before, int64(6), "closed channel must not spin")
 				}
 				switch mode {

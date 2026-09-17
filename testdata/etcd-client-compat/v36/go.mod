@@ -1,6 +1,8 @@
 module github.com/Azure/dovetail/testdata/etcd-client-compat/v36
 
-go 1.26.0
+go 1.27.0
+
+toolchain go1.27.1
 
 require (
 	go.etcd.io/etcd/api/v3 v3.6.12

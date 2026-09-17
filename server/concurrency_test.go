@@ -39,7 +39,7 @@ func TestBroadcasterCancelUnregisterRace(t *testing.T) {
 	const numIterations = 1000
 
 	// Pre-register watchers
-	for i := int64(0); i < numWatchers; i++ {
+	for i := range int64(numWatchers) {
 		w := NewWatcherInfo(i, 1, []byte("/test"), nil, false, false, nil)
 		b.watchers.Store(i, w)
 	}
@@ -47,22 +47,20 @@ func TestBroadcasterCancelUnregisterRace(t *testing.T) {
 	var wg sync.WaitGroup
 
 	// Goroutines calling Cancel() - iterates map with RLock
-	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < numIterations; j++ {
+	for range 4 {
+		wg.Go(func() {
+			for j := range numIterations {
 				b.Cancel(int64(j))
 			}
-		}()
+		})
 	}
 
 	// Goroutines calling Unregister() - modifies map with Lock
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for j := 0; j < numIterations; j++ {
+			for j := range numIterations {
 				// Cycle through watcher IDs
 				watcherID := int64((id*numIterations + j) % numWatchers)
 
@@ -99,11 +97,11 @@ func TestSetLastDeliveredRevisionCASContention(t *testing.T) {
 	start := time.Now()
 	timeout := 5 * time.Second
 
-	for i := 0; i < numGoroutines; i++ {
+	for i := range numGoroutines {
 		wg.Add(1)
 		go func(goroutineID int) {
 			defer wg.Done()
-			for j := 0; j < numUpdates; j++ {
+			for j := range numUpdates {
 				// All goroutines try to set increasing revisions
 				rev := int64(goroutineID*numUpdates + j)
 				w.SetLastDeliveredRevision(rev)
@@ -142,11 +140,11 @@ func TestSetMaxCommittedRevisionCASContention(t *testing.T) {
 	start := time.Now()
 	timeout := 5 * time.Second
 
-	for i := 0; i < numGoroutines; i++ {
+	for i := range numGoroutines {
 		wg.Add(1)
 		go func(goroutineID int) {
 			defer wg.Done()
-			for j := 0; j < numUpdates; j++ {
+			for j := range numUpdates {
 				rev := int64(goroutineID*numUpdates + j)
 				s.SetMaxCommittedRevision(rev)
 				completed.Add(1)
@@ -180,7 +178,7 @@ func TestWatchRegistryPatternLockMemoryLeak(t *testing.T) {
 	const numPatterns = 1000
 
 	// Register patterns and acquire locks
-	for i := 0; i < numPatterns; i++ {
+	for i := range numPatterns {
 		key := []byte{byte(i), byte(i >> 8)}
 		registry.RegisterExact(key)
 		// Access the pattern lock to ensure it's created
@@ -197,7 +195,7 @@ func TestWatchRegistryPatternLockMemoryLeak(t *testing.T) {
 	}
 
 	// Unregister all patterns
-	for i := 0; i < numPatterns; i++ {
+	for i := range numPatterns {
 		key := []byte{byte(i), byte(i >> 8)}
 		registry.UnregisterExact(key)
 	}
@@ -235,44 +233,38 @@ func TestBroadcasterRegisterUnregisterRace(t *testing.T) {
 	var nextID atomic.Int64
 
 	// Goroutines registering watchers
-	for i := 0; i < numGoroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < numOperations; j++ {
+	for range numGoroutines {
+		wg.Go(func() {
+			for range numOperations {
 				id := nextID.Add(1)
 				b.watchID.Store(id)
 				w := NewWatcherInfo(id, 1, []byte("/test"), nil, false, false, nil)
 				b.watchers.Store(id, w)
 			}
-		}()
+		})
 	}
 
 	// Goroutines unregistering watchers
-	for i := 0; i < numGoroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < numOperations; j++ {
+	for range numGoroutines {
+		wg.Go(func() {
+			for j := range numOperations {
 				// Try to unregister a random ID
 				id := int64(j % 100)
 				b.Unregister(id)
 			}
-		}()
+		})
 	}
 
 	// Goroutines iterating watchers (like in event delivery)
-	for i := 0; i < numGoroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < numOperations; j++ {
+	for range numGoroutines {
+		wg.Go(func() {
+			for range numOperations {
 				b.watchers.Range(func(_, v any) bool {
 					_ = v.(*WatcherInfo).WatchID() // Access watcher
 					return true
 				})
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -289,11 +281,11 @@ func TestWatchRegistryConcurrentRegisterUnregister(t *testing.T) {
 	var wg sync.WaitGroup
 
 	// Goroutines registering exact patterns
-	for i := 0; i < numGoroutines; i++ {
+	for i := range numGoroutines {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for j := 0; j < numOperations; j++ {
+			for j := range numOperations {
 				key := []byte{byte(j % 256)}
 				registry.RegisterExact(key)
 			}
@@ -301,11 +293,11 @@ func TestWatchRegistryConcurrentRegisterUnregister(t *testing.T) {
 	}
 
 	// Goroutines unregistering exact patterns
-	for i := 0; i < numGoroutines; i++ {
+	for i := range numGoroutines {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for j := 0; j < numOperations; j++ {
+			for j := range numOperations {
 				key := []byte{byte(j % 256)}
 				registry.UnregisterExact(key)
 			}
@@ -313,15 +305,13 @@ func TestWatchRegistryConcurrentRegisterUnregister(t *testing.T) {
 	}
 
 	// Goroutines checking matches
-	for i := 0; i < numGoroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < numOperations; j++ {
+	for range numGoroutines {
+		wg.Go(func() {
+			for j := range numOperations {
 				key := []byte{byte(j % 256)}
 				registry.Match(key)
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -334,7 +324,7 @@ func TestGoroutineLeakOnShutdown(t *testing.T) {
 	initialCount := runtime.NumGoroutine()
 
 	// Run multiple iterations to amplify any leaks
-	for iter := 0; iter < 5; iter++ {
+	for range 5 {
 		b := &DefaultBroadcaster{
 			patternPollers: partmap.NewMap[*patternPoller](patternPollerPartitions),
 		}
@@ -344,13 +334,13 @@ func TestGoroutineLeakOnShutdown(t *testing.T) {
 		b.cancelFn = cancel
 
 		// Register some watchers
-		for i := int64(0); i < 10; i++ {
+		for i := range int64(10) {
 			w := NewWatcherInfo(i, 1, []byte("/test"), nil, false, false, nil)
 			b.watchers.Store(i, w)
 		}
 
 		// Simulate some activity
-		for i := 0; i < 10; i++ {
+		for i := range 10 {
 			b.Cancel(int64(i))
 		}
 
@@ -387,33 +377,29 @@ func TestWatcherInfoConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 
 	// Goroutines reading LastDeliveredRevision
-	for i := 0; i < numGoroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < numOperations; j++ {
+	for range numGoroutines {
+		wg.Go(func() {
+			for range numOperations {
 				_ = w.LastDeliveredRevision()
 			}
-		}()
+		})
 	}
 
 	// Goroutines writing LastDeliveredRevision
-	for i := 0; i < numGoroutines; i++ {
+	for i := range numGoroutines {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for j := 0; j < numOperations; j++ {
+			for j := range numOperations {
 				w.SetLastDeliveredRevision(int64(id*numOperations + j))
 			}
 		}(i)
 	}
 
 	// Goroutines reading other fields (should be safe, but verify)
-	for i := 0; i < numGoroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < numOperations; j++ {
+	for range numGoroutines {
+		wg.Go(func() {
+			for range numOperations {
 				_ = w.Key()
 				_ = w.RangeEnd()
 				_ = w.Filters()
@@ -422,7 +408,7 @@ func TestWatcherInfoConcurrentAccess(t *testing.T) {
 				_ = w.StartRevision()
 				_ = w.WatchID()
 			}
-		}()
+		})
 	}
 
 	wg.Wait()

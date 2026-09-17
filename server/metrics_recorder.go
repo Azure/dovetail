@@ -4,7 +4,8 @@
 package server
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -157,20 +158,17 @@ func (r *MetricsRecorder) Snapshot() []MethodSnapshot {
 			// seeded counters bump count without writing ring entries,
 			// so the next Snapshot legitimately sees newSamples equal to
 			// the number of real Record() calls since seeding.
-			sampleCount := newSamples
-			if sampleCount > ringBufferSize {
-				sampleCount = ringBufferSize
-			}
+			sampleCount := min(newSamples, ringBufferSize)
 
 			// Copy samples from ring buffer and sort for percentile computation
 			samples := make([]int64, sampleCount)
 			startIdx := mm.ringIdx.Load()
-			for i := int64(0); i < sampleCount; i++ {
+			for i := range sampleCount {
 				idx := (startIdx - uint64(sampleCount) + uint64(i)) & ringBufferMask
 				samples[i] = mm.ring[idx].Load()
 			}
 
-			sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+			slices.Sort(samples)
 
 			// Compute histogram bucket counts. Both the sorted samples
 			// and the bucket boundaries are in ascending order, so a
@@ -208,8 +206,8 @@ func (r *MetricsRecorder) Snapshot() []MethodSnapshot {
 	})
 
 	// Sort by method name for stable output
-	sort.Slice(snapshots, func(i, j int) bool {
-		return snapshots[i].Method < snapshots[j].Method
+	slices.SortFunc(snapshots, func(left, right MethodSnapshot) int {
+		return cmp.Compare(left.Method, right.Method)
 	})
 
 	return snapshots

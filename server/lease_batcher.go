@@ -7,7 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -69,7 +69,7 @@ type leaseRequest struct {
 type leaseBatcher struct {
 	s          *Server
 	workers    []*leaseBatchWorker
-	nextWorker uint64
+	nextWorker atomic.Uint64
 
 	maxBatchSize   int
 	maxBatchWaitMs int
@@ -105,17 +105,16 @@ func newLeaseBatcher(s *Server) *leaseBatcher {
 
 	numWorkers := defaultLeaseWorkers
 	lb.workers = make([]*leaseBatchWorker, numWorkers)
-	for i := 0; i < numWorkers; i++ {
-		w := &leaseBatchWorker{
-			id:      i,
+	for workerIndex := range numWorkers {
+		worker := &leaseBatchWorker{
+			id:      workerIndex,
 			batcher: lb,
 			inputCh: make(chan *leaseRequest, lb.maxBatchSize),
 			batch:   make([]*leaseRequest, 0, lb.maxBatchSize),
 			ctx:     ctx,
 		}
-		lb.workers[i] = w
-		lb.wg.Add(1)
-		go w.run()
+		lb.workers[workerIndex] = worker
+		lb.wg.Go(worker.run)
 	}
 
 	logger.Info("lease batcher initialized",
@@ -143,7 +142,7 @@ func (lb *leaseBatcher) Submit(ctx context.Context, req *leaseRequest) leaseResu
 	req.ctx = ctx
 	req.resultCh = make(chan leaseResult, 1)
 
-	workerIdx := atomic.AddUint64(&lb.nextWorker, 1) % uint64(len(lb.workers))
+	workerIdx := lb.nextWorker.Add(1) % uint64(len(lb.workers))
 	w := lb.workers[workerIdx]
 
 	select {
@@ -168,15 +167,13 @@ func (lb *leaseBatcher) Submit(ctx context.Context, req *leaseRequest) leaseResu
 // shutdown path is documented: cancel() + closing inputCh both cause the loop to
 // flush any pending batch and return, releasing the WaitGroup.
 func (w *leaseBatchWorker) run() {
-	defer w.batcher.wg.Done()
-
 	flushInterval := time.Duration(w.batcher.maxBatchWaitMs) * time.Millisecond
 	timer := time.NewTimer(flushInterval)
 	// Start idle: arm the flush timer only while a batch is accumulating and stop
 	// it after each flush. Arming it while idle would wake every worker every
 	// flushInterval (e.g. 16 workers × 2ms ≈ 8k needless wakeups/s), and since
 	// executeBatch empties the batch, an idle worker's timer has nothing to flush.
-	stopTimer(timer)
+	timer.Stop()
 	defer timer.Stop()
 
 	for {
@@ -200,10 +197,10 @@ func (w *leaseBatchWorker) run() {
 			w.batchMu.Unlock()
 			if full {
 				w.executeBatch()
-				stopTimer(timer)
+				timer.Stop()
 			} else if first {
 				// First request of a new batch — arm the flush backstop.
-				resetTimer(timer, flushInterval)
+				timer.Reset(flushInterval)
 			}
 		}
 	}
@@ -297,7 +294,7 @@ func (w *leaseBatchWorker) executeBatch() {
 	// Grants: queue the INSERTs and commit them in the shared pipelined txn.
 	applied := grants[:0:0]
 	for _, req := range grants {
-		leaseID := rand.Int63()
+		leaseID := rand.Int64()
 		expires := time.Now().UTC().Unix() + req.ttl
 		if serr := txn.SetLease(leaseID, expires, req.ttl); serr != nil {
 			req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: set lease: %w", serr)}

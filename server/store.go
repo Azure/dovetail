@@ -57,7 +57,7 @@ const (
 // draws from the pool; callers must releaseTransaction exactly once when fully
 // done with the txn (after any post-finalize field reads such as Revision()).
 var transactionPool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		return &Transaction{
 			pendingLatest: make(map[string]*pendingEntry, pendingLatestMapPreSize),
 			queuedEntries: make([]queuedEntry, 0, queuedEntriesPreAllocCapacity),
@@ -170,10 +170,10 @@ type Store struct {
 	// Maximum revision that has been committed to the backend for this instance
 	// This is used by EnsureReadConsistency to wait only for revisions that have
 	// actually been committed, avoiding waiting for uncommitted future revisions
-	maxCommittedRevision int64
+	maxCommittedRevision atomic.Int64
 
 	// Compacted revision cached in memory for fast access
-	compactedRevision int64
+	compactedRevision atomic.Int64
 
 	// test hook: if non-nil, used to persist compacted revision instead of real txn logic
 	setCompactedRevisionFn func(ctx context.Context, revision int64) error
@@ -234,7 +234,7 @@ type Store struct {
 
 	// lastCleanedRevision tracks the highest compacted revision that has been
 	// incrementally scanned by compactEventRows. Memory-only; re-scans from zero on restart.
-	lastCleanedRevision int64
+	lastCleanedRevision atomic.Int64
 
 	// orphanSweepMu serializes the bounded orphan sweep across leadership changes.
 	// The cursor and captured boundary are memory-only and reset on leadership gain.
@@ -244,9 +244,9 @@ type Store struct {
 	orphanSweepBoundary int64
 
 	// Compaction progress counters (atomic, memory-only). Reset each cycle.
-	compactionPhase        int64 // 0=idle, 1=tombstones, 2=watch_index, 3=events
-	compactionDeletedTotal int64 // cumulative rows deleted across all phases since startup
-	compactionLastBatchMs  int64 // wall-clock duration (ms) of the most recent compaction batch
+	compactionPhase        atomic.Int64 // 0=idle, 1=tombstones, 2=watch_index, 3=events
+	compactionDeletedTotal atomic.Int64 // cumulative rows deleted across all phases since startup
+	compactionLastBatchMs  atomic.Int64 // wall-clock duration (ms) of the most recent compaction batch
 
 	// Configurable revision sequencer parameters (set from Server.opts before Open)
 	sequenceBumpSize        int64         // Sequence bump increment (0 = use package default)
@@ -312,7 +312,7 @@ func (s *Store) NextRevision() (int64, int64, error) {
 }
 
 func (s *Store) MaxCommittedRevision() int64 {
-	return atomic.LoadInt64(&s.maxCommittedRevision)
+	return s.maxCommittedRevision.Load()
 }
 
 // SafeRevision returns the highest revision where all revisions <= it have completed.
@@ -394,9 +394,9 @@ func (s *Store) DatabaseSize(ctx context.Context) (int64, error) {
 func (s *Store) SetMaxCommittedRevision(revision int64) {
 	// Update maxCommittedRevision after successful commit
 	// Bounded retry with sleep to prevent potential livelock under extreme contention
-	for i := 0; i < maxCASRetries; i++ {
-		current := atomic.LoadInt64(&s.maxCommittedRevision)
-		if revision <= current || atomic.CompareAndSwapInt64(&s.maxCommittedRevision, current, revision) {
+	for i := range maxCASRetries {
+		current := s.maxCommittedRevision.Load()
+		if revision <= current || s.maxCommittedRevision.CompareAndSwap(current, revision) {
 			return
 		}
 		// Brief sleep to reduce contention
@@ -406,7 +406,7 @@ func (s *Store) SetMaxCommittedRevision(revision int64) {
 	}
 	// Log warning but don't fail - the value will be set eventually by another goroutine
 	logger.Warn("SetMaxCommittedRevision: CAS loop exceeded max retries",
-		"targetRev", revision, "currentRev", atomic.LoadInt64(&s.maxCommittedRevision))
+		"targetRev", revision, "currentRev", s.maxCommittedRevision.Load())
 }
 
 func (s *Store) Open(ctx context.Context) error {
@@ -695,7 +695,7 @@ func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transac
 	if s.canonicalPrefixShadow != nil {
 		t.shadowGeneration, t.trackShadowTransitions = s.canonicalPrefixShadow.captureMutationGeneration()
 	}
-	atomic.StoreInt64(&t.finalized, 0)
+	t.finalized.Store(0)
 	t.prefetchedData = nil
 	// pendingLatest (cleared) and queuedEntries ([:0]) were reset on release.
 
@@ -748,7 +748,7 @@ func (s *Store) WatchSnapshot(ctx context.Context) (*Snapshot, error) {
 }
 
 func (s *Store) CompactedRevision() int64 {
-	return atomic.LoadInt64(&s.compactedRevision)
+	return s.compactedRevision.Load()
 }
 
 // SetMinActiveCompactionBoundFn installs the optional local automatic-compaction
@@ -786,7 +786,7 @@ func (s *Store) loadCompactedRevision(ctx context.Context) int64 {
 	}
 
 	// Store in atomic variable for fast access
-	atomic.StoreInt64(&s.compactedRevision, revision)
+	s.compactedRevision.Store(revision)
 
 	return revision
 }
@@ -802,7 +802,7 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 			return err
 		}
 		// Update cached value
-		atomic.StoreInt64(&s.compactedRevision, revision)
+		s.compactedRevision.Store(revision)
 		return nil
 	}
 
@@ -822,7 +822,7 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 	// Only update if the new revision is greater
 	if revision <= currentRevision {
 		// Update the local cache so future checks don't hit the DB again
-		atomic.StoreInt64(&s.compactedRevision, currentRevision)
+		s.compactedRevision.Store(currentRevision)
 		return errAlreadyCompacted
 	}
 
@@ -837,7 +837,7 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 	}
 
 	// Update cached value after successful commit
-	atomic.StoreInt64(&s.compactedRevision, revision)
+	s.compactedRevision.Store(revision)
 
 	// Broadcast compaction advance to other instances via pg_notify
 	s.broadcastCompaction(revision)
@@ -1031,8 +1031,10 @@ func (s *Store) startCompactionWorker() {
 	// Create a cancellable context for the compaction worker
 	s.compactionCtx, s.compactionCancel = context.WithCancel(context.Background())
 
-	s.wg.Add(1)
-	go s.backgroundCompactionWorker(s.compactionCtx)
+	compactionCtx := s.compactionCtx
+	s.wg.Go(func() {
+		s.backgroundCompactionWorker(compactionCtx)
+	})
 
 	// Start PG maintenance worker if configured (leader-only)
 	if s.pgMaintenanceConfig.Enabled && s.pool != nil {
@@ -1089,15 +1091,14 @@ func (s *Store) startWatermarkRevisionSyncer(ctx context.Context) {
 		return
 	}
 
-	s.wg.Add(1)
-	go s.watermarkRevisionSyncer(ctx)
+	s.wg.Go(func() {
+		s.watermarkRevisionSyncer(ctx)
+	})
 }
 
 // watermarkRevisionSyncer subscribes to watermark updates from the RevisionSequencer
 // and advances maxCommittedRevision accordingly. Runs until the context is cancelled.
 func (s *Store) watermarkRevisionSyncer(ctx context.Context) {
-	defer s.wg.Done()
-
 	ch := s.revisionSequencer.Subscribe()
 	defer s.revisionSequencer.Unsubscribe(ch)
 
@@ -1178,16 +1179,15 @@ func (s *Store) startCompactionListener(ctx context.Context) {
 		return
 	}
 
-	s.wg.Add(1)
-	go s.listenForCompactionUpdates(ctx)
+	s.wg.Go(func() {
+		s.listenForCompactionUpdates(ctx)
+	})
 }
 
 // listenForCompactionUpdates listens for compaction_advance notifications via the
 // installed Notifier. Updates the in-memory compactedRevision when another
 // instance advances compaction. Reconnect/backoff is owned by the Notifier.
 func (s *Store) listenForCompactionUpdates(ctx context.Context) {
-	defer s.wg.Done()
-
 	logger.Info("Compaction listener started", "instanceID", s.instanceID)
 
 	onWake := func(payload string) {
@@ -1213,9 +1213,9 @@ func (s *Store) listenForCompactionUpdates(ctx context.Context) {
 		}
 
 		// Update local compacted revision if it advanced
-		currentCompacted := atomic.LoadInt64(&s.compactedRevision)
+		currentCompacted := s.compactedRevision.Load()
 		if newCompactedRevision > currentCompacted {
-			atomic.StoreInt64(&s.compactedRevision, newCompactedRevision)
+			s.compactedRevision.Store(newCompactedRevision)
 
 			if logger.IsDebug() {
 				logger.Debug("Compacted revision updated from notification",

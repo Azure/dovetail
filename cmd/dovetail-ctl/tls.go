@@ -373,7 +373,7 @@ func createClientCert(cfg certConfig, clientName, organization string) error {
 }
 
 // Helper function to load CA certificate and key
-func loadCA(caFile, caKeyFile string) (*x509.Certificate, interface{}, error) {
+func loadCA(caFile, caKeyFile string) (*x509.Certificate, any, error) {
 	// Load CA certificate
 	caCertPEM, err := os.ReadFile(caFile)
 	if err != nil {

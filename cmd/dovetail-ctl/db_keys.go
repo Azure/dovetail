@@ -195,7 +195,7 @@ func runKeysCount(flags dbFlags, prefix, start, end string, includeTombstones bo
 
 	// Build query with conditions
 	query := `SELECT COUNT(*) FILTER (WHERE event_type = 0), COUNT(*) FILTER (WHERE event_type = 1) FROM kv_latest WHERE 1=1`
-	var args []interface{}
+	var args []any
 	argNum := 1
 
 	if prefix != "" {
@@ -262,7 +262,7 @@ func runKeysList(flags dbFlags, prefix, start, end string, limit int, showValues
 	}
 	query += ` WHERE 1=1`
 
-	var args []interface{}
+	var args []any
 	argNum := 1
 
 	if prefix != "" {
@@ -370,7 +370,7 @@ func runKeysDelete(flags dbFlags, prefix, start, end string, dryRun, force bool,
 
 	// Build WHERE clause
 	whereClause := "1=1"
-	var args []interface{}
+	var args []any
 	argNum := 1
 
 	if prefix != "" {

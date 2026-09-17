@@ -246,8 +246,7 @@ func BenchmarkWithRequestID(b *testing.B) {
 	ctx := context.Background()
 	requestID := "req-benchmark-123"
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		WithRequestID(ctx, requestID)
 	}
 }
@@ -255,8 +254,7 @@ func BenchmarkWithRequestID(b *testing.B) {
 func BenchmarkWithLoggerValue(b *testing.B) {
 	ctx := context.Background()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		WithLoggerValue(ctx, "key", "value")
 	}
 }
@@ -264,8 +262,7 @@ func BenchmarkWithLoggerValue(b *testing.B) {
 func BenchmarkWithLoggerValue_MultipleValues(b *testing.B) {
 	ctx := context.Background()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		c := WithLoggerValue(ctx, "key1", "value1")
 		c = WithLoggerValue(c, "key2", "value2")
 		c = WithLoggerValue(c, "key3", "value3")

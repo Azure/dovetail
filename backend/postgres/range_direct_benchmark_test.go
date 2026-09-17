@@ -149,8 +149,7 @@ func BenchmarkScanDirectLatestRowsSynthetic(b *testing.B) {
 			}
 			b.ReportAllocs()
 			b.ReportMetric(float64(payloadBytes), "value-payload-B/op")
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				rows.reset()
 				result, _, _, err := scanDirectLatestRowsHinted(rows, tc.rowHint, 0, tc.unlimited)
 				if err != nil {
@@ -214,8 +213,7 @@ func BenchmarkScanDirectLatestRows(b *testing.B) {
 			}
 
 			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				rows, err := conn.Query(ctx, fmt.Sprintf(`SELECT key, value, event_id, revision,
 					mod_revision, create_revision, lease_id, version, event_type
 					FROM %s ORDER BY key`, tableName))
@@ -333,8 +331,7 @@ func BenchmarkSafeLatestBranchOrdering(b *testing.B) {
 				b.Run(name, func(b *testing.B) {
 					query, args := buildDirectLatestQueryWithBranchOrder(opts, tc.safeRevision, ordered)
 					b.ReportAllocs()
-					b.ResetTimer()
-					for i := 0; i < b.N; i++ {
+					for b.Loop() {
 						rows, err := conn.Query(ctx, query, args...)
 						if err != nil {
 							b.Fatal(err)

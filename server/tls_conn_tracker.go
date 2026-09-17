@@ -105,7 +105,7 @@ func (l *tlsTrackingListener) Accept() (net.Conn, error) {
 // findTLSConn walks through cmux's MuxConn wrapper (and any other transparent
 // wrappers we recognise) to locate the underlying *tls.Conn, if any.
 func findTLSConn(c net.Conn) *tls.Conn {
-	for i := 0; i < 4; i++ { // bounded depth as defense against cycles
+	for range 4 { // bounded depth as defense against cycles
 		switch v := c.(type) {
 		case *tls.Conn:
 			return v

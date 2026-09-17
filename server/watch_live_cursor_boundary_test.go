@@ -6,7 +6,6 @@ package server
 import (
 	"context"
 	"math"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,7 +106,7 @@ func TestLiveCursorCompactionBoundary(t *testing.T) {
 				{Key: key, Revision: 11, ModRevision: 11, EventID: q + 2, EventType: backend.EventTypePut, Value: []byte("next")},
 			}}}
 			source.safe.Store(11)
-			atomic.StoreInt64(&source.marker.compactedRevision, 10)
+			source.marker.compactedRevision.Store(10)
 			b := NewBroadcaster(source).(*DefaultBroadcaster)
 			b.watchIndexScanLimit = 8
 			// Start below every tested cursor so clamping cannot erase partial q.
@@ -368,14 +367,14 @@ func TestLiveCursorCompactionGuard(t *testing.T) {
 			if tt.revision == math.MaxInt64 {
 				source.safe.Store(math.MaxInt64)
 			}
-			atomic.StoreInt64(&source.marker.compactedRevision, tt.marker)
+			source.marker.compactedRevision.Store(tt.marker)
 			b := NewBroadcaster(source).(*DefaultBroadcaster)
 			w := NewWatcherInfo(1, tt.start, []byte("guard"), nil, false, false, nil)
 			defer w.Cancel()
 			// Set the raw pair, including defensive states that the monotonic
 			// setter cannot reach from its initial complete-zero cursor.
 			w.seqMu.Lock()
-			atomic.StoreInt64(&w.lastDeliveredRevision, tt.revision)
+			w.lastDeliveredRevision.Store(tt.revision)
 			w.lastDeliveredSequence = tt.seq
 			w.seqMu.Unlock()
 			revision, seq := w.LastDeliveredCursor()
@@ -431,7 +430,7 @@ func TestLiveCursorCompactionBoundaryMixedWatchers(t *testing.T) {
 		{Key: key, Revision: 11, ModRevision: 11, EventID: 6, EventType: backend.EventTypePut},
 	}}
 	source.safe.Store(11)
-	atomic.StoreInt64(&source.marker.compactedRevision, 10)
+	source.marker.compactedRevision.Store(10)
 	b := NewBroadcaster(source).(*DefaultBroadcaster)
 	b.watchIndexScanLimit = 8
 	bad := NewWatcherInfo(1, 1, key, nil, false, false, nil)

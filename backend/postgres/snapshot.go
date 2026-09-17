@@ -633,9 +633,9 @@ func (s *Snapshot) ScanWatchIndex(ctx context.Context, patternType backend.Watch
 	}, nil
 }
 
-func buildScanWatchIndexQuery(patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (string, []interface{}) {
+func buildScanWatchIndexQuery(patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (string, []any) {
 	var query string
-	var args []interface{}
+	var args []any
 
 	if minSequence > 0 {
 		// Compound cursor: skip entries at or before (minRevision, minSequence).
@@ -650,7 +650,7 @@ func buildScanWatchIndexQuery(patternType backend.WatchPatternType, patternKey [
 		  AND (revision, sequence) > ($3, $4)
 		  AND revision <= $5
 		ORDER BY revision, sequence`
-		args = []interface{}{patternType, patternKey, minRevision, minSequence, maxRevision}
+		args = []any{patternType, patternKey, minRevision, minSequence, maxRevision}
 	} else {
 		// Simple revision range (no sequence cursor).
 		query = `
@@ -662,7 +662,7 @@ func buildScanWatchIndexQuery(patternType backend.WatchPatternType, patternKey [
 		  AND revision >= $3
 		  AND revision <= $4
 		ORDER BY revision, sequence`
-		args = []interface{}{patternType, patternKey, minRevision, maxRevision}
+		args = []any{patternType, patternKey, minRevision, maxRevision}
 	}
 
 	if limit > 0 {
@@ -775,12 +775,12 @@ func (s *Snapshot) countAtRevisionWithOptions(ctx context.Context, revision int6
 // The event_type = 0 (PUT) filter MUST be in the outer WHERE, not the inner WHERE.
 // If it were in the inner WHERE, DISTINCT ON would skip any DELETE event and fall back to
 // a prior PUT — making a deleted key appear to still exist at that revision.
-func (s *Snapshot) buildAtRevisionWithOptionsQuery(revision int64, opts *backend.RangeQueryOptions) (string, []interface{}) {
+func (s *Snapshot) buildAtRevisionWithOptionsQuery(revision int64, opts *backend.RangeQueryOptions) (string, []any) {
 	// Build WHERE clause for the inner DISTINCT ON query.
 	// event_type is intentionally NOT filtered here; we need to see DELETEs so that
 	// DISTINCT ON picks the true latest event per key.
 	innerWhere := "e.key >= $1 AND e.revision <= $2"
-	args := []interface{}{opts.StartKey, revision}
+	args := []any{opts.StartKey, revision}
 	argNum := 3
 
 	if len(opts.EndKey) > 0 {
@@ -853,11 +853,11 @@ func (s *Snapshot) buildAtRevisionWithOptionsQuery(revision int64, opts *backend
 // Like buildAtRevisionWithOptionsQuery, the event_type = 0 (PUT) filter MUST be in the
 // outer WHERE, not the inner WHERE. Placing it inside would cause DISTINCT ON to skip
 // DELETE events and fall back to a prior stale PUT, overcounting keys that have been deleted.
-func (s *Snapshot) buildAtRevisionCountQuery(revision int64, opts *backend.RangeQueryOptions) (string, []interface{}) {
+func (s *Snapshot) buildAtRevisionCountQuery(revision int64, opts *backend.RangeQueryOptions) (string, []any) {
 	// event_type is intentionally NOT filtered here; we need to see DELETEs so that
 	// DISTINCT ON picks the true latest event per key.
 	innerWhere := "e.key >= $1 AND e.revision <= $2"
-	args := []interface{}{opts.StartKey, revision}
+	args := []any{opts.StartKey, revision}
 	argNum := 3
 
 	if len(opts.EndKey) > 0 {
@@ -929,7 +929,7 @@ func (s *Snapshot) ForEachDeleteCandidate(ctx context.Context, startKey, endKey 
 	}
 
 	var query string
-	var args []interface{}
+	var args []any
 
 	if needPrevKv {
 		// With PrevKv: join kv_events to get value
@@ -943,7 +943,7 @@ func (s *Snapshot) ForEachDeleteCandidate(ctx context.Context, startKey, endKey 
 			  AND (l.lease_id = 0 OR le.expires_at > NOW())
 			ORDER BY l.key
 		`
-		args = []interface{}{startKey, endKey}
+		args = []any{startKey, endKey}
 	} else {
 		// Without PrevKv: metadata only from kv_latest (no value needed)
 		query = `
@@ -955,7 +955,7 @@ func (s *Snapshot) ForEachDeleteCandidate(ctx context.Context, startKey, endKey 
 			  AND (l.lease_id = 0 OR le.expires_at > NOW())
 			ORDER BY l.key
 		`
-		args = []interface{}{startKey, endKey}
+		args = []any{startKey, endKey}
 	}
 
 	if limit > 0 {

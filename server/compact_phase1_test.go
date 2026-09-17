@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -82,13 +81,14 @@ func TestCompactionPhase1DeferredFrontier(t *testing.T) {
 			phase1Rollback(t, writer)
 			_, err = writer.Exec(ctx, "UPDATE kv_latest SET revision=revision WHERE key='A'")
 			require.NoError(t, err)
-			s := &Store{lastCleanedRevision: 3}
+			s := &Store{}
+			s.lastCleanedRevision.Store(3)
 			short, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
 			s.compactIncrementalEventRows(short, pool, 3, 10, 1)
 			require.NoError(t, short.Err(), "locked rows must be skipped, not waited on")
-			require.Equal(t, int64(3), atomic.LoadInt64(&s.lastCleanedRevision))
-			require.Equal(t, int64(1), atomic.LoadInt64(&s.compactionDeletedTotal))
+			require.Equal(t, int64(3), s.lastCleanedRevision.Load())
+			require.Equal(t, int64(1), s.compactionDeletedTotal.Load())
 			var latest, events, watches int
 			require.NoError(t, pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM kv_latest),(SELECT count(*) FROM kv_events),(SELECT count(*) FROM kv_watch_index)`).Scan(&latest, &events, &watches))
 			require.Equal(t, 3, latest)
@@ -100,7 +100,7 @@ func TestCompactionPhase1DeferredFrontier(t *testing.T) {
 			}
 			require.NoError(t, writer.Commit(ctx))
 			s.compactIncrementalEventRows(ctx, pool, 3, 10, 1)
-			require.Equal(t, int64(10), atomic.LoadInt64(&s.lastCleanedRevision))
+			require.Equal(t, int64(10), s.lastCleanedRevision.Load())
 			var exists bool
 			require.NoError(t, pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM kv_latest WHERE key='A')").Scan(&exists))
 			require.Equal(t, resurrect, exists)
@@ -174,29 +174,25 @@ func TestCompactionPhase1InverseLockOrder(t *testing.T) {
 			compacted := make(chan error, 1)
 			written := make(chan error, 1)
 			s := &Store{compactionStatementTimeout: timeout}
-			wg.Add(1)
 			// Shutdown: test cleanup cancels bounded SQL and joins before pool cleanup.
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				complete, err := s.compactLatestTombstones(workerCtx, compactor, 10, 2)
 				if err == nil && complete {
 					err = errors.New("locked tombstone incorrectly considered complete")
 				}
 				compacted <- err
-			}()
+			})
 			phase1WaitEdge(t, ctx, pool, pid, barrier.Conn().PgConn().PID())
 			writerPID := writer.Conn().PgConn().PID()
-			wg.Add(1)
 			// Shutdown: cancellation interrupts the UPSERT; cleanup joins then rolls back.
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				_, err := writer.Exec(workerCtx, `INSERT INTO kv_latest VALUES ('A',20,0,20,0)
 					ON CONFLICT(key) DO UPDATE SET revision=EXCLUDED.revision,event_type=0,event_id=20`)
 				if err == nil {
 					err = writer.Commit(workerCtx)
 				}
 				written <- err
-			}()
+			})
 			phase1WaitEdge(t, ctx, pool, writerPID, pid)
 			require.NoError(t, barrier.Commit(ctx))
 			for _, done := range []chan error{compacted, written} {
@@ -231,7 +227,8 @@ func TestCompactionPhase1FailurePreservesFrontier(t *testing.T) {
 				phase1Rollback(t, locker)
 				_, err = locker.Exec(ctx, "LOCK kv_latest IN ACCESS EXCLUSIVE MODE")
 				require.NoError(t, err)
-				s := &Store{lastCleanedRevision: 3}
+				s := &Store{}
+				s.lastCleanedRevision.Store(3)
 				work, cancel := context.WithCancel(ctx)
 				defer cancel()
 				switch kind {
@@ -256,10 +253,10 @@ func TestCompactionPhase1FailurePreservesFrontier(t *testing.T) {
 					require.Equal(t, "55P03", pgErr.Code)
 				}
 				s.compactIncrementalEventRows(work, pool, 3, 10, 2)
-				require.Equal(t, int64(3), atomic.LoadInt64(&s.lastCleanedRevision))
+				require.Equal(t, int64(3), s.lastCleanedRevision.Load())
 				require.NoError(t, locker.Rollback(ctx))
 				s.compactIncrementalEventRows(ctx, pool, 3, 10, 2)
-				require.Equal(t, int64(10), atomic.LoadInt64(&s.lastCleanedRevision))
+				require.Equal(t, int64(10), s.lastCleanedRevision.Load())
 			})
 		}
 	}

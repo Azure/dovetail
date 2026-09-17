@@ -676,8 +676,7 @@ func BenchmarkEventMatchesWatcher_SingleKey(b *testing.B) {
 		},
 	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		s.eventMatchesWatcher(evt, watcher)
 	}
 }
@@ -743,7 +742,7 @@ func (m *mockWatchStream) Context() context.Context     { return m.ctx }
 // carrying pre-marshalled WatchResponse wire bytes (shared-frame path). For the
 // latter we unmarshal the bytes back into a WatchResponse so test assertions on
 // recorded responses remain valid regardless of which send path was taken.
-func (m *mockWatchStream) SendMsg(msg interface{}) error {
+func (m *mockWatchStream) SendMsg(msg any) error {
 	inSend := m.inSend.Add(1)
 	defer m.inSend.Add(-1)
 	for old := m.maxInSend.Load(); inSend > old && !m.maxInSend.CompareAndSwap(old, inSend); old = m.maxInSend.Load() {
@@ -816,7 +815,7 @@ func (m *mockWatchStream) SendMsg(msg interface{}) error {
 	return nil
 }
 
-func (m *mockWatchStream) RecvMsg(interface{}) error { return nil }
+func (m *mockWatchStream) RecvMsg(any) error { return nil }
 
 // newTestStreamSender builds a streamSender for the mock stream WITHOUT
 // registering it with the global send watchdog (tests that need timeout
@@ -897,7 +896,7 @@ func TestStreamBatchesPendingEvents(t *testing.T) {
 	watcherInfo := NewWatcherInfo(watchID, 1, []byte("/test/"), []byte("/test0"), false, false, nil)
 
 	// Fill channel with events before stream() starts — simulating burst load
-	for i := 0; i < numEvents; i++ {
+	for i := range numEvents {
 		key := fmt.Sprintf("/test/key-%03d", i)
 		watcherInfo.ch <- watchEvent{event: &mvccpb.Event{
 			Type: mvccpb.PUT,
@@ -995,7 +994,7 @@ func TestWatchSendPoolDeliversInOrder(t *testing.T) {
 	)
 
 	watcherInfo := NewWatcherInfo(watchID, 1, []byte("/test/"), []byte("/test0"), false, false, nil)
-	for i := 0; i < numEvents; i++ {
+	for i := range numEvents {
 		watcherInfo.ch <- watchEvent{event: &mvccpb.Event{
 			Type: mvccpb.PUT,
 			Kv: &mvccpb.KeyValue{
@@ -1015,8 +1014,7 @@ func TestWatchSendPoolDeliversInOrder(t *testing.T) {
 		opts:        &Options{MaxWatchBatchSize: 100, WatchSendWorkers: 4},
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	streamCtx, streamCancel := context.WithCancel(ctx)
 	defer streamCancel()
 	mockStream := &mockWatchStream{ctx: streamCtx}
@@ -1208,12 +1206,12 @@ func TestWatchSendPoolFairness(t *testing.T) {
 				got.sendQueued.Store(false)
 				srv.poolPumpWatch(got)
 				if got == peer {
-					require.Equal(t, int64(2), atomic.LoadInt64(&hot.eventsDelivered), "peer must send before hot's second turn")
-					require.Equal(t, int64(1), atomic.LoadInt64(&peer.eventsDelivered))
+					require.Equal(t, int64(2), hot.eventsDelivered.Load(), "peer must send before hot's second turn")
+					require.Equal(t, int64(1), peer.eventsDelivered.Load())
 				}
 			}
 			require.Nil(t, q.pop())
-			require.Equal(t, int64(6), atomic.LoadInt64(&hot.eventsDelivered))
+			require.Equal(t, int64(6), hot.eventsDelivered.Load())
 			if sameRPC {
 				hotStream.mu.Lock()
 				defer hotStream.mu.Unlock()
@@ -1251,7 +1249,7 @@ func TestDeliverWatchBatchExaminedBudget(t *testing.T) {
 				defer mock.mu.Unlock()
 				if filtered {
 					require.Empty(t, mock.responses)
-					require.Equal(t, int64(budget), atomic.LoadInt64(&w.eventsDropped))
+					require.Equal(t, int64(budget), w.eventsDropped.Load())
 				} else {
 					require.Len(t, mock.responses, 1)
 					require.Len(t, mock.responses[0].Events, budget)
@@ -1307,14 +1305,12 @@ func TestWatchSendShardConcurrentEnqueue(t *testing.T) {
 	q := srv.watchSendShards[0]
 	var wg sync.WaitGroup
 	for range 32 {
-		wg.Add(1)
 		// Each producer exits after its finite enqueue attempts.
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 100 {
 				srv.enqueueWatchSend(w)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	require.Same(t, w, q.pop())
@@ -1333,11 +1329,9 @@ func TestWatchSendShardConcurrentEnqueue(t *testing.T) {
 	// Hold publication after the winning CAS, then cancel. Publication must
 	// still finish; abandoning it would strand sendQueued=true forever.
 	q.mu.Lock()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		srv.enqueueWatchSend(w) // Released by the queue unlock below.
-	}()
+	})
 	queued := assert.Eventually(t, w.sendQueued.Load, time.Second, time.Millisecond)
 	w.Cancel()
 	q.mu.Unlock()
@@ -1377,7 +1371,6 @@ func TestWatchSendShardCapacityAndCancellation(t *testing.T) {
 	srv.enqueueWatchSend(w)
 	ctx, cancel := context.WithCancel(mock.ctx)
 	cancel()
-	srv.wg.Add(1)
 	srv.runWatchSendShard(ctx, q)
 	require.Same(t, w, q.pop())
 }
@@ -1449,17 +1442,16 @@ func TestWatchCharacterizationFirstBlockedSendPinsShard(t *testing.T) {
 		w.snd.Store(snd)
 		watchers = append(watchers, w)
 		senders = append(senders, snd)
-		pumps.Add(1)
-		go func() {
-			defer pumps.Done()
+		pumps.Go(func() {
 			snd.run() // Cleanup cancels both the pump and the mock transport gate.
-		}()
+		})
 	}
 	a, b, c := watchers[0], watchers[1], watchers[2]
 	require.NotSame(t, a.snd.Load(), b.snd.Load(), "shard coupling must cross RPCs")
 	for _, q := range srv.watchSendShards {
-		srv.wg.Add(1)
-		go srv.runWatchSendShard(ctx, q) // First line defers Done; cleanup cancels and joins.
+		srv.wg.Go(func() {
+			srv.runWatchSendShard(ctx, q)
+		}) // Cleanup cancels and joins.
 	}
 	enqueue := func(w *WatcherInfo) {
 		w.ch <- watchEvent{event: &mvccpb.Event{Kv: &mvccpb.KeyValue{Key: []byte("key"), ModRevision: 1}}}
@@ -1474,7 +1466,7 @@ func TestWatchCharacterizationFirstBlockedSendPinsShard(t *testing.T) {
 	}
 	enqueue(b)
 	enqueue(c)
-	require.Eventually(t, func() bool { return atomic.LoadInt64(&c.batchesSent) == 1 },
+	require.Eventually(t, func() bool { return c.batchesSent.Load() == 1 },
 		3*time.Second, time.Millisecond, "C must successfully complete on the other shard")
 
 	q := srv.watchSendShards[0]
@@ -1486,7 +1478,7 @@ func TestWatchCharacterizationFirstBlockedSendPinsShard(t *testing.T) {
 	require.True(t, b.sendQueued.Load())
 	require.Equal(t, uint64(1), a.drainGeneration.Load())
 	require.Zero(t, b.drainGeneration.Load(), "B's event is still waiting for its shard worker")
-	require.Zero(t, atomic.LoadInt64(&a.batchesSent))
+	require.Zero(t, a.batchesSent.Load())
 	require.False(t, a.spilled.Load())
 	require.NotZero(t, senders[0].deadline.Load(), "A's sender pump is inside SendMsg")
 	require.NoError(t, ctx.Err())
@@ -1502,7 +1494,7 @@ func TestWatchCharacterizationFirstBlockedSendPinsShard(t *testing.T) {
 	// this characterization does not need to wait for that threshold.
 	close(blocked.gates[0])
 	require.Eventually(t, func() bool {
-		return atomic.LoadInt64(&a.batchesSent) == 1 && atomic.LoadInt64(&b.batchesSent) == 1
+		return a.batchesSent.Load() == 1 && b.batchesSent.Load() == 1
 	}, 3*time.Second, time.Millisecond, "releasing A must allow B to complete")
 	for i, snd := range senders {
 		stream := snd.w
@@ -1541,8 +1533,9 @@ func TestWatchSendPoolSpillPendingHandback(t *testing.T) {
 	peer.ch <- watchEvent{event: &mvccpb.Event{Kv: &mvccpb.KeyValue{Key: []byte("key"), ModRevision: 1}}}
 	srv.enqueueWatchSend(w)
 	srv.enqueueWatchSend(peer)
-	srv.wg.Add(1)
-	go srv.runWatchSendShard(peerStream.ctx, srv.watchSendShards[0]) // Test cleanup cancels and joins.
+	srv.wg.Go(func() {
+		srv.runWatchSendShard(peerStream.ctx, srv.watchSendShards[0])
+	}) // Test cleanup cancels and joins.
 	waitSend := func(want int) {
 		t.Helper()
 		select {
@@ -1560,16 +1553,14 @@ func TestWatchSendPoolSpillPendingHandback(t *testing.T) {
 	waitSend(1)
 	require.True(t, w.spilled.Load(), "second response must already be off the shared worker")
 	require.Eventually(t, func() bool {
-		return atomic.LoadInt64(&peer.eventsDelivered) == 1 && !w.sendQueued.Load()
+		return peer.eventsDelivered.Load() == 1 && !w.sendQueued.Load()
 	}, time.Second, time.Millisecond, "peer and stale ready entry must advance while spilled send is blocked")
 	require.Equal(t, uint64(2), w.drainGeneration.Load(), "pending-only spill turn must not dequeue again")
 
 	// More bounded turns, including deferred markers, must complete before
 	// handback. The producer also races readiness publication with spillover.
 	var producers sync.WaitGroup
-	producers.Add(1)
-	go func() {
-		defer producers.Done()
+	producers.Go(func() {
 		for rev := int64(2); rev <= 101; rev++ {
 			w.advanceProducerComplete(rev)
 			for _, msg := range []watchEvent{
@@ -1585,11 +1576,11 @@ func TestWatchSendPoolSpillPendingHandback(t *testing.T) {
 				srv.enqueueWatchSend(w)
 			}
 		}
-	}()
+	})
 	close(mock.gates[1])
 	producers.Wait()
 	require.Eventually(t, func() bool {
-		return !w.spilled.Load() && atomic.LoadInt64(&w.batchesSent) == 202
+		return !w.spilled.Load() && w.batchesSent.Load() == 202
 	}, 3*time.Second, time.Millisecond, "spill must deliver every marker and event before handback")
 	// Exercise pool ownership immediately after the handback, when a stale or
 	// generic handback entry may still be in flight.
@@ -1599,7 +1590,7 @@ func TestWatchSendPoolSpillPendingHandback(t *testing.T) {
 	w.signalEventReady()
 	srv.enqueueWatchSend(w)
 	require.Eventually(t, func() bool {
-		return atomic.LoadInt64(&w.batchesSent) == 204
+		return w.batchesSent.Load() == 204
 	}, 3*time.Second, time.Millisecond)
 	mock.mu.Lock()
 	defer mock.mu.Unlock()
@@ -1649,13 +1640,13 @@ func TestDeliverWatchBatchFramesAndGates(t *testing.T) {
 				require.Zero(t, evt.Kv.Version)
 			}
 			mock.mu.Unlock()
-			require.Equal(t, int64(2), atomic.LoadInt64(&w.eventsDelivered))
-			require.Equal(t, int64(1), atomic.LoadInt64(&w.eventsDropped))
+			require.Equal(t, int64(2), w.eventsDelivered.Load())
+			require.Equal(t, int64(1), w.eventsDropped.Load())
 			w.snd.Load().watch(w.watchID).delivering.Store(false)
 			ok, _ = srv.deliverWatchBatch(w)
 			require.False(t, ok, "stale delivery must still honor sender gates")
-			require.Zero(t, atomic.LoadInt64(&w.deliveryErrors))
-			require.Equal(t, int64(1), atomic.LoadInt64(&w.batchesSent))
+			require.Zero(t, w.deliveryErrors.Load())
+			require.Equal(t, int64(1), w.batchesSent.Load())
 			w.pendingProgress = &watchEvent{event: &mvccpb.Event{}}
 			w.Cancel()
 			ok, _ = srv.deliverWatchBatch(w)
@@ -1675,8 +1666,9 @@ func TestWatchSendSpillHandbackWithStaleQueuedEntry(t *testing.T) {
 	srv.enqueueWatchSend(w)
 	q.mu.Lock()
 	srv.spillWatch(w)
-	srv.wg.Add(1)
-	go srv.runWatchSendShard(mock.ctx, q) // Unlock admits the worker; cleanup cancels and joins.
+	srv.wg.Go(func() {
+		srv.runWatchSendShard(mock.ctx, q)
+	}) // Unlock admits the worker; cleanup cancels and joins.
 	handedBack := assert.Eventually(t, func() bool { return !w.spilled.Load() }, time.Second, time.Millisecond)
 	if handedBack {
 		// Publish future work before the stale entry can be popped. Handback's
@@ -1688,9 +1680,9 @@ func TestWatchSendSpillHandbackWithStaleQueuedEntry(t *testing.T) {
 	q.mu.Unlock()
 	require.True(t, handedBack)
 	require.Eventually(t, func() bool {
-		return atomic.LoadInt64(&w.batchesSent) == 3
+		return w.batchesSent.Load() == 3
 	}, time.Second, time.Millisecond, "stale entry must pick up future work after ownership release")
-	require.Equal(t, int64(1), atomic.LoadInt64(&w.eventsDelivered))
+	require.Equal(t, int64(1), w.eventsDelivered.Load())
 	require.Equal(t, uint64(2), w.drainGeneration.Load())
 	mock.mu.Lock()
 	defer mock.mu.Unlock()
@@ -1744,7 +1736,7 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 
 	// Observe each completed delivery before queuing the next event. The long
 	// flush interval ensures the immediate event path drives delivery.
-	for i := 0; i < numEvents; i++ {
+	for i := range numEvents {
 		key := fmt.Sprintf("/test/key-%03d", i)
 		watcherInfo.ch <- watchEvent{event: &mvccpb.Event{
 			Type: mvccpb.PUT,
@@ -1760,8 +1752,8 @@ func TestStreamSendsImmediatelyWhenNoPending(t *testing.T) {
 		watcherInfo.signalEventReady()
 		expectedDeliveries := int64(i + 1)
 		require.Eventually(t, func() bool {
-			return atomic.LoadInt64(&watcherInfo.eventsDelivered) >= expectedDeliveries &&
-				atomic.LoadInt64(&watcherInfo.batchesSent) >= expectedDeliveries
+			return watcherInfo.eventsDelivered.Load() >= expectedDeliveries &&
+				watcherInfo.batchesSent.Load() >= expectedDeliveries
 		}, 3*time.Second, 5*time.Millisecond,
 			"event %d must be delivered before the next event is queued", i+1)
 	}
@@ -1806,7 +1798,7 @@ func TestWatchDeliveryDequeueRefillClaimAllPaths(t *testing.T) {
 			w.ch = make(chan watchEvent, 1)
 			w.ch <- watchEvent{event: &mvccpb.Event{Kv: &mvccpb.KeyValue{Key: []byte("key"), ModRevision: 1}}}
 			since := time.Now().Add(-2 * stuckWatcherThreshold).UnixNano()
-			atomic.StoreInt64(&w.channelFullSince, since)
+			w.channelFullSince.Store(since)
 			mock := &mockWatchStream{ctx: ctx, blockCh: make(chan struct{}), enteredCh: make(chan struct{})}
 			snd := newTestStreamSender(mock, nil)
 			aw := testActiveWatch(snd, w.watchID, w)
@@ -1816,12 +1808,7 @@ func TestWatchDeliveryDequeueRefillClaimAllPaths(t *testing.T) {
 				broadcaster: &mockStreamBroadcaster{watchers: map[int64]*WatcherInfo{w.watchID: w}},
 			}
 			var wg sync.WaitGroup
-			wg.Add(1)
-			if mode == "spillover" {
-				srv.wg.Add(1)
-			}
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				switch mode {
 				case "legacy":
 					srv.stream(ctx, aw, snd, false)
@@ -1830,7 +1817,7 @@ func TestWatchDeliveryDequeueRefillClaimAllPaths(t *testing.T) {
 				case "spillover":
 					srv.spilledSendLoop(w)
 				}
-			}()
+			})
 			defer func() {
 				cancel()
 				w.Cancel()
@@ -1876,8 +1863,7 @@ func BenchmarkEventMatchesWatcher_Range(b *testing.B) {
 		},
 	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		s.eventMatchesWatcher(evt, watcher)
 	}
 }
@@ -2196,8 +2182,7 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 				},
 			}
 
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
+			ctx := t.Context()
 			streamCtx, streamCancel := context.WithCancel(ctx)
 			defer streamCancel()
 			mockStream := &mockWatchStream{ctx: streamCtx}
@@ -2282,11 +2267,11 @@ func TestStreamSenderSerializesConcurrentSends(t *testing.T) {
 	snd := newTestStreamSender(mockStream, cancel)
 
 	var wg sync.WaitGroup
-	for i := 0; i < numSenders; i++ {
+	for i := range numSenders {
 		wg.Add(1)
 		go func(senderID int) {
 			defer wg.Done()
-			for j := 0; j < sendsPerGo; j++ {
+			for j := range sendsPerGo {
 				resp, hdr := acquireWatchResponse()
 				hdr.Revision = int64(senderID*sendsPerGo + j + 1)
 				resp.WatchId = int64(senderID)
@@ -2507,8 +2492,7 @@ func TestWatchSessionCancelIsLocalAndFinalizesOnce(t *testing.T) {
 }
 
 func TestWatchLocalFinalizeStopsStreamGoroutine(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	const watchID = int64(1)
 	wi := NewWatcherInfo(watchID, 1, []byte("key"), nil, false, false, nil)
 	broadcaster := &mockStreamBroadcaster{watchers: map[int64]*WatcherInfo{watchID: wi}}
@@ -2541,8 +2525,7 @@ func TestWatchLocalFinalizeStopsStreamGoroutine(t *testing.T) {
 }
 
 func TestEarlyBroadcasterCancelOrdersCreatedBeforeCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	store := &mockWatchStorer{}
 	broadcaster := &mockStreamBroadcaster{watchers: make(map[int64]*WatcherInfo)}
 	mock := &mockWatchStream{ctx: ctx}
@@ -2670,8 +2653,7 @@ func TestCancelBarrierDoesNotDeadlockWhenPumpExits(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
+			ctx := t.Context()
 			store := &mockWatchStorer{}
 			broadcaster := &mockStreamBroadcaster{watchers: make(map[int64]*WatcherInfo)}
 			mock := &mockWatchStream{ctx: ctx}
@@ -2712,8 +2694,7 @@ func TestCancelBarrierDoesNotDeadlockWhenPumpExits(t *testing.T) {
 }
 
 func TestExternalWatcherCancelRequestsSessionCleanupWithoutResponse(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	const watchID = int64(1)
 	wi := NewWatcherInfo(watchID, 1, []byte("key"), nil, false, false, nil)
 	broadcaster := &mockStreamBroadcaster{watchers: map[int64]*WatcherInfo{watchID: wi}}
@@ -2864,13 +2845,11 @@ func TestStreamSenderSoleSendMsgCaller(t *testing.T) {
 	defer snd.closeSender()
 
 	var wg sync.WaitGroup
-	for i := 0; i < 20; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 20 {
+		wg.Go(func() {
 			resp, _ := acquireWatchResponse()
 			require.NoError(t, sendVia(snd, resp))
-		}()
+		})
 	}
 	wg.Wait()
 	require.Equal(t, int64(1), mock.maxInSend.Load())
@@ -2891,11 +2870,9 @@ func TestWatchDeliveryStallReturnsUnavailableAndCleansMultiplexer(t *testing.T) 
 	gs := grpc.NewServer(grpc.StreamInterceptor(srv.errorLoggingStreamInterceptor))
 	etcdserverpb.RegisterWatchServer(gs, srv)
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_ = gs.Serve(listener)
-	}()
+	})
 	defer func() { gs.Stop(); listener.Close(); wg.Wait() }()
 	conn, err := grpc.NewClient("passthrough:///watch-stall",
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -2927,7 +2904,7 @@ func TestWatchDeliveryStallReturnsUnavailableAndCleansMultiplexer(t *testing.T) 
 		wi.ch <- watchEvent{event: &mvccpb.Event{Kv: &mvccpb.KeyValue{ModRevision: 1}}}
 	}
 	wi.deliveryMu.Lock()
-	atomic.StoreInt64(&wi.channelFullSince, time.Now().Add(-2*stuckWatcherThreshold).UnixNano())
+	wi.channelFullSince.Store(time.Now().Add(-2 * stuckWatcherThreshold).UnixNano())
 	wi.deliveryMu.Unlock()
 	health := NewBroadcaster(store).(*DefaultBroadcaster)
 	health.handleWatcherChannelFull(ctx, wi.watchID, wi, 0)
@@ -3036,9 +3013,7 @@ func TestWatchStreamFailureStatsConcurrentFirstWins(t *testing.T) {
 		var wg sync.WaitGroup
 		start := make(chan struct{})
 		for _, reason := range []watchStreamFailureReason{watchStreamFailureDeliveryStall, watchStreamFailureSendTimeout, watchStreamFailureSendError} {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				switch reason {
 				case watchStreamFailureDeliveryStall:
@@ -3048,7 +3023,7 @@ func TestWatchStreamFailureStatsConcurrentFirstWins(t *testing.T) {
 				case watchStreamFailureSendError:
 					snd.fail(context.Canceled, reason)
 				}
-			}()
+			})
 		}
 		close(start)
 		wg.Wait()

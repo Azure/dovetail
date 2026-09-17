@@ -49,7 +49,7 @@ func (w *Writer) CreateKeys(ctx context.Context, count int, keyPrefix string) []
 	startTime := time.Now()
 	lastReport := startTime
 
-	for i := 0; i < count; i++ {
+	for i := range count {
 		if ctx.Err() != nil {
 			break
 		}
