@@ -526,16 +526,14 @@ func scanDirectLatestRowsHinted(rows pgx.Rows, rowHint, keyHint int, unlimited b
 		}
 
 		row := directLatestScanRow{
-			DirectLatestRow: DirectLatestRow{
-				EventID:        decBinInt64(raw[2]),
-				Revision:       decBinInt64(raw[3]),
-				ModRevision:    decBinInt64(raw[4]),
-				CreateRevision: decBinInt64(raw[5]),
-				LeaseID:        decBinInt64(raw[6]),
-				Version:        decBinInt64(raw[7]),
-				EventType:      decBinInt16(raw[8]),
-			},
-			keyOffset: len(keyArena),
+			EventID:        decBinInt64(raw[2]),
+			Revision:       decBinInt64(raw[3]),
+			ModRevision:    decBinInt64(raw[4]),
+			CreateRevision: decBinInt64(raw[5]),
+			LeaseID:        decBinInt64(raw[6]),
+			Version:        decBinInt64(raw[7]),
+			EventType:      decBinInt16(raw[8]),
+			keyOffset:      len(keyArena),
 		}
 		keyArena = append(keyArena, raw[0]...)
 		if raw[1] != nil {

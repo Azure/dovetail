@@ -64,16 +64,16 @@ func extractTLSConn(conn net.Conn) *tls.Conn {
 	}
 	// Use reflect to find an embedded net.Conn field (e.g. cmux.MuxConn).
 	v := reflect.ValueOf(conn)
-	if v.Kind() == reflect.Ptr {
+	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
 	if v.Kind() == reflect.Struct {
-		for i := 0; i < v.NumField(); i++ {
-			f := v.Field(i)
-			if !f.CanInterface() {
+		for fieldIndex := range v.NumField() {
+			field := v.Field(fieldIndex)
+			if !field.CanInterface() {
 				continue
 			}
-			if inner, ok := f.Interface().(net.Conn); ok {
+			if inner, ok := field.Interface().(net.Conn); ok {
 				if tc := extractTLSConn(inner); tc != nil {
 					return tc
 				}

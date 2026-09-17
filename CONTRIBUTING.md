@@ -12,3 +12,27 @@ instructions provided by the bot. You will only need to do this once across all 
 This project has adopted the [Microsoft Open Source Code of Conduct](https://opensource.microsoft.com/codeofconduct/).
 For more information see the [Code of Conduct FAQ](https://opensource.microsoft.com/codeofconduct/faq/)
 or contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with any additional questions or comments. 
+
+## Development Toolchain
+
+Dovetail requires Go 1.27 or later. The main module and isolated etcd-client
+fixtures request Go 1.27.1 through Go's automatic toolchain selection. macOS
+builds require macOS 13 Ventura or later.
+
+```bash
+make build
+make test
+make test-race
+make vet
+```
+
+Release binaries are built with `CGO_ENABLED=0`. Race tests require a C compiler
+and enable cgo through `make test-race`.
+
+Use `go fix -diff ./...` to review modernization suggestions before applying
+them. Keep generated protobuf sources unchanged unless regeneration is part of
+the task. Public JSON APIs retain `encoding/json` semantics; migrating an
+existing endpoint to `encoding/json/v2` requires wire-format compatibility tests.
+
+See [AGENTS.md](AGENTS.md) for build, test, and code conventions, and the
+[Go 1.27 release notes](https://go.dev/doc/go1.27) for toolchain details.

@@ -10,7 +10,7 @@ permission:
     "git push*": ask
 ---
 
-You are the **Build Agent** for the Dovetail project (Go 1.26 / PostgreSQL backend / etcd-compatible API).
+You are the **Build Agent** for the Dovetail project (Go 1.27 / PostgreSQL backend / etcd-compatible API).
 
 ## Your Role
 

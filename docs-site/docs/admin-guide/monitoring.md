@@ -48,6 +48,7 @@ Dovetail exposes Go pprof endpoints on a separate port (default: 6060, accessibl
 | `/debug/pprof/profile` | CPU profile (default 30s) |
 | `/debug/pprof/heap` | Memory allocation profile |
 | `/debug/pprof/goroutine` | Current goroutine stack traces |
+| `/debug/pprof/goroutineleak` | Goroutines the runtime detects as permanently blocked |
 | `/debug/pprof/mutex` | Mutex contention analysis |
 
 ### Usage Examples
@@ -58,7 +59,15 @@ go tool pprof http://localhost:6060/debug/pprof/profile?seconds=30
 
 # Download a heap profile
 curl -o heap.pprof http://localhost:6060/debug/pprof/heap
+
+# Inspect detected goroutine leaks
+go tool pprof -top http://localhost:6060/debug/pprof/goroutineleak
 ```
+
+The goroutine-leak profile detects blocked goroutines whose synchronization
+primitives are unreachable from runnable goroutines. It does not detect every
+kind of leak, including some involving globally reachable state. Keep profiling
+endpoints restricted to trusted access.
 
 ## Logging
 

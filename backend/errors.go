@@ -21,8 +21,7 @@ func IsRetriableError(err error) bool {
 	// succeed on retry. Consistent key lock-ordering in the write path makes
 	// deadlocks rare, but multi-key commands can still produce them, so retry
 	// rather than surfacing the error to the client.
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		switch pgErr.Code {
 		case "40001", "40P01":
 			return true
