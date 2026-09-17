@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
 )
 
@@ -114,7 +115,11 @@ func decodeRangePattern(data []byte) (start, end []byte, err error) {
 // WatchRegistry manages registered watch patterns both locally and cluster-wide.
 // It ensures all dovetail instances discover and maintain watch patterns across the cluster.
 type WatchRegistry struct {
-	mu sync.RWMutex
+	stopOnce          sync.Once
+	stopErr           error
+	registrationLocks [64]sync.Mutex
+	discoveryMu       sync.Mutex
+	mu                sync.RWMutex
 
 	// Local watch patterns
 	exactWatches  map[string]*WatchPattern
@@ -147,7 +152,9 @@ type WatchRegistry struct {
 	// When an ack notification arrives via pg_notify (payload starts with "ack:"),
 	// a signal is sent on this channel. The channel is never closed; it is drained
 	// by WaitForPeerAck callers.
-	ackNotifyCh chan struct{}
+	ackNotifyCh           chan struct{}
+	compactionAckNotify   chan struct{}
+	acknowledgedCompacted atomic.Int64
 
 	// pollAckInterval controls the cadence of pollAckWatcher when the Notifier
 	// does not support LISTEN/NOTIFY. Zero falls back to a 500ms default.
@@ -182,6 +189,7 @@ func NewWatchRegistry(store *Store, pool *pgxpool.Pool, instanceID string) *Watc
 		registryTTL:               defaultRegistryTTL,
 		startupEpoch:              time.Now().UnixNano(),
 		ackNotifyCh:               make(chan struct{}, 1),
+		compactionAckNotify:       make(chan struct{}, 1),
 	}
 }
 
@@ -234,7 +242,10 @@ func (wr *WatchRegistry) Start(ctx context.Context) error {
 	// local watches is invisible and WaitForPeerAck returns immediately
 	// (false-positive "all peers acked"), causing events to be lost when
 	// a Put arrives before the peer discovers the new pattern.
-	wr.ackCurrentVersion(0)
+	if err := wr.ackCurrentVersion(wr.ctx, 0); err != nil {
+		return err
+	}
+	wr.startCompactionAckLoop()
 
 	// Open heartbeat loop
 	wr.startHeartbeatLoop()
@@ -254,14 +265,44 @@ func (wr *WatchRegistry) Start(ctx context.Context) error {
 
 // Stop halts cluster coordination and cleans up local registrations
 func (wr *WatchRegistry) Stop() error {
+	wr.stopOnce.Do(func() { wr.stopErr = wr.stopAndCleanup() })
+	return wr.stopErr
+}
+
+func (wr *WatchRegistry) stopAndCleanup() error {
 	if wr.cancelFn != nil {
 		wr.cancelFn()
 	}
 	wr.wg.Wait()
+	if wr.pool != nil && wr.store != nil && wr.store.revisionController != nil {
+		if wr.ctx == nil {
+			return nil
+		} // startup never registered this instance
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := wr.store.withShutdownRevisionMetadata(cleanupCtx, 2, func(tx postgres.RevisionMetadataSQL) error {
+			if _, err := tx.Exec(cleanupCtx, `DELETE FROM kv_watch_registry WHERE instance_id=$1`, wr.instanceID); err != nil {
+				return err
+			}
+			_, err := tx.Exec(cleanupCtx, `DELETE FROM watch_registry_ack WHERE instance_id=$1`, wr.instanceID)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("watch registry cleanup deferred to TTL for instance %s: %w", wr.instanceID, err)
+		}
+		return nil
+	}
 
 	// Clean up own ack entry so peers don't see a stale entry from this instance.
 	// Best-effort: TTL-based CleanupStaleWatchRegistryAcks is the fallback.
-	if wr.pool != nil {
+	if wr.pool != nil && wr.store != nil && wr.store.revisionController != nil {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), registryBackendTimeout)
+		defer cleanupCancel()
+		_ = wr.store.withRevisionMetadata(cleanupCtx, 1, func(tx postgres.RevisionMetadataSQL) error {
+			_, err := tx.Exec(cleanupCtx, "DELETE FROM watch_registry_ack WHERE instance_id = $1", wr.instanceID)
+			return err
+		})
+	} else if wr.pool != nil {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), registryBackendTimeout)
 		defer cleanupCancel()
 		if _, err := wr.pool.Exec(cleanupCtx, "DELETE FROM watch_registry_ack WHERE instance_id = $1", wr.instanceID); err != nil {
@@ -305,10 +346,17 @@ func (wr *WatchRegistry) Reset() {
 }
 
 // RegisterExact registers an exact key watch locally and in the cluster.
-// Returns the new watch registry version if a new pattern was created (> 0),
-// or 0 if this was a refcount increment on an existing pattern.
-func (wr *WatchRegistry) RegisterExact(key []byte) int64 {
+// Each successful production registration returns a durable version to await;
+// local presence alone does not prove peer synchronization.
+func (wr *WatchRegistry) RegisterExact(key []byte) (int64, error) {
 	keyStr := string(key)
+	lock := &wr.registrationLocks[fnv64a(key)%64]
+	lock.Lock()
+	defer lock.Unlock()
+	version, err := wr.registerPatternInBackend(key, nil, true)
+	if err != nil {
+		return 0, err
+	}
 
 	// Fast path: pattern already exists — bump refcount under RLock (concurrent
 	// with Match and other registrations; excludes only the create/delete Lock).
@@ -316,7 +364,7 @@ func (wr *WatchRegistry) RegisterExact(key []byte) int64 {
 	if pattern, exists := wr.exactWatches[keyStr]; exists {
 		pattern.refCount.Add(1)
 		wr.mu.RUnlock()
-		return 0
+		return version, nil
 	}
 	wr.mu.RUnlock()
 
@@ -325,7 +373,7 @@ func (wr *WatchRegistry) RegisterExact(key []byte) int64 {
 	if pattern, exists := wr.exactWatches[keyStr]; exists {
 		pattern.refCount.Add(1) // created concurrently
 		wr.mu.Unlock()
-		return 0
+		return version, nil
 	}
 	keyCopy := append([]byte{}, key...)
 	pattern := &WatchPattern{
@@ -345,22 +393,28 @@ func (wr *WatchRegistry) RegisterExact(key []byte) int64 {
 	// before the watch response is sent to the client, preventing a race where
 	// a Put arrives at the leader before the pattern is discovered.
 	// bumpVersion=true because this is a new pattern that peers need to discover.
-	version, _ := wr.registerPatternInBackend(key, nil, true)
-	return version
+	return version, nil
 }
 
 // RegisterPrefix registers a prefix watch locally and in the cluster.
-// Returns the new watch registry version if a new pattern was created (> 0),
-// or 0 if this was a refcount increment on an existing pattern.
-func (wr *WatchRegistry) RegisterPrefix(prefix []byte) int64 {
+// Returns a durable version to await, including registrations of local patterns.
+func (wr *WatchRegistry) RegisterPrefix(prefix []byte) (int64, error) {
 	prefixStr := string(prefix)
+	lock := &wr.registrationLocks[fnv64a(prefix)%64]
+	lock.Lock()
+	defer lock.Unlock()
+	rangeEnd := incrementLastByte(append([]byte{}, prefix...))
+	version, err := wr.registerPatternInBackend(prefix, rangeEnd, true)
+	if err != nil {
+		return 0, err
+	}
 
 	// Fast path: existing pattern — bump refcount under RLock.
 	wr.mu.RLock()
 	if pattern, exists := wr.prefixWatches[prefixStr]; exists {
 		pattern.refCount.Add(1)
 		wr.mu.RUnlock()
-		return 0
+		return version, nil
 	}
 	wr.mu.RUnlock()
 
@@ -369,7 +423,7 @@ func (wr *WatchRegistry) RegisterPrefix(prefix []byte) int64 {
 	if pattern, exists := wr.prefixWatches[prefixStr]; exists {
 		pattern.refCount.Add(1)
 		wr.mu.Unlock()
-		return 0
+		return version, nil
 	}
 	prefixCopy := append([]byte{}, prefix...)
 	pattern := &WatchPattern{
@@ -387,24 +441,28 @@ func (wr *WatchRegistry) RegisterPrefix(prefix []byte) int64 {
 
 	// Register in the backend synchronously for cluster visibility.
 	// bumpVersion=true because this is a new pattern that peers need to discover.
-	rangeEnd := incrementLastByte(append([]byte{}, prefix...))
-	version, _ := wr.registerPatternInBackend(prefix, rangeEnd, true)
-	return version
+	return version, nil
 }
 
 // RegisterRange registers a range watch locally and in the cluster.
-// Returns the new watch registry version if a new pattern was created (> 0),
-// or 0 if this was a refcount increment on an existing pattern.
-func (wr *WatchRegistry) RegisterRange(start, end []byte) int64 {
+// Returns a durable version to await, including registrations of local patterns.
+func (wr *WatchRegistry) RegisterRange(start, end []byte) (int64, error) {
 	// Create a stable key for the range
 	rangeKey := string(start) + "\x00" + string(end)
+	lock := &wr.registrationLocks[fnv64a(start)%64]
+	lock.Lock()
+	defer lock.Unlock()
+	version, err := wr.registerPatternInBackend(start, end, true)
+	if err != nil {
+		return 0, err
+	}
 
 	// Fast path: existing pattern — bump refcount under RLock.
 	wr.mu.RLock()
 	if pattern, exists := wr.rangeWatches[rangeKey]; exists {
 		pattern.refCount.Add(1)
 		wr.mu.RUnlock()
-		return 0
+		return version, nil
 	}
 	wr.mu.RUnlock()
 
@@ -413,7 +471,7 @@ func (wr *WatchRegistry) RegisterRange(start, end []byte) int64 {
 	if pattern, exists := wr.rangeWatches[rangeKey]; exists {
 		pattern.refCount.Add(1)
 		wr.mu.Unlock()
-		return 0
+		return version, nil
 	}
 	startCopy := append([]byte{}, start...)
 	endCopy := append([]byte{}, end...)
@@ -432,14 +490,16 @@ func (wr *WatchRegistry) RegisterRange(start, end []byte) int64 {
 
 	// Register in the backend synchronously for cluster visibility.
 	// bumpVersion=true because this is a new pattern that peers need to discover.
-	version, _ := wr.registerPatternInBackend(start, end, true)
-	return version
+	return version, nil
 }
 
 // UnregisterExact removes an exact key watch locally and from cluster if ref count reaches 0
 func (wr *WatchRegistry) UnregisterExact(key []byte) {
+	lock := &wr.registrationLocks[fnv64a(key)%64]
+	lock.Lock()
+	defer lock.Unlock()
 	wr.mu.Lock()
-	defer wr.mu.Unlock()
+	removed := false
 
 	keyStr := string(key)
 	if pattern, exists := wr.exactWatches[keyStr]; exists {
@@ -451,25 +511,24 @@ func (wr *WatchRegistry) UnregisterExact(key []byte) {
 			delete(wr.patternLocks, keyStr)
 			wr.patternLocksMu.Unlock()
 
-			// Unregister from the backend
-			go func() {
-				defer func() {
-					if r := recover(); r != nil {
-						logger.Error("WatchRegistry: Panic in unregisterPatternInBackend", "panic", r)
-					}
-				}()
-				if err := wr.unregisterPatternInBackend(key, nil); err != nil {
-					logger.Error("WatchRegistry: Failed to unregister pattern from the backend", "error", err)
-				}
-			}()
+			removed = true
+		}
+	}
+	wr.mu.Unlock()
+	if removed {
+		if err := wr.unregisterPatternInBackend(key, nil); err != nil {
+			logger.Warn("unregister exact watch", "error", err)
 		}
 	}
 }
 
 // UnregisterPrefix removes a prefix watch locally and from cluster if ref count reaches 0
 func (wr *WatchRegistry) UnregisterPrefix(prefix []byte) {
+	lock := &wr.registrationLocks[fnv64a(prefix)%64]
+	lock.Lock()
+	defer lock.Unlock()
 	wr.mu.Lock()
-	defer wr.mu.Unlock()
+	removed := false
 
 	prefixStr := string(prefix)
 	if pattern, exists := wr.prefixWatches[prefixStr]; exists {
@@ -482,26 +541,24 @@ func (wr *WatchRegistry) UnregisterPrefix(prefix []byte) {
 			delete(wr.patternLocks, "prefix:"+prefixStr)
 			wr.patternLocksMu.Unlock()
 
-			// Unregister from the backend
-			rangeEnd := incrementLastByte(append([]byte{}, prefix...))
-			go func() {
-				defer func() {
-					if r := recover(); r != nil {
-						logger.Error("WatchRegistry: Panic in unregisterPatternInBackend", "panic", r)
-					}
-				}()
-				if err := wr.unregisterPatternInBackend(prefix, rangeEnd); err != nil {
-					logger.Error("WatchRegistry: Failed to unregister pattern from the backend", "error", err)
-				}
-			}()
+			removed = true
+		}
+	}
+	wr.mu.Unlock()
+	if removed {
+		if err := wr.unregisterPatternInBackend(prefix, incrementLastByte(append([]byte{}, prefix...))); err != nil {
+			logger.Warn("unregister prefix watch", "error", err)
 		}
 	}
 }
 
 // UnregisterRange removes a range watch locally and from cluster if ref count reaches 0
 func (wr *WatchRegistry) UnregisterRange(start, end []byte) {
+	lock := &wr.registrationLocks[fnv64a(start)%64]
+	lock.Lock()
+	defer lock.Unlock()
 	wr.mu.Lock()
-	defer wr.mu.Unlock()
+	removed := false
 
 	rangeKey := string(start) + "\x00" + string(end)
 	if pattern, exists := wr.rangeWatches[rangeKey]; exists {
@@ -513,17 +570,13 @@ func (wr *WatchRegistry) UnregisterRange(start, end []byte) {
 			delete(wr.patternLocks, "range:"+string(encodeRangePattern(start, end)))
 			wr.patternLocksMu.Unlock()
 
-			// Unregister from the backend
-			go func() {
-				defer func() {
-					if r := recover(); r != nil {
-						logger.Error("WatchRegistry: Panic in unregisterPatternInBackend", "panic", r)
-					}
-				}()
-				if err := wr.unregisterPatternInBackend(start, end); err != nil {
-					logger.Error("WatchRegistry: Failed to unregister pattern from the backend", "error", err)
-				}
-			}()
+			removed = true
+		}
+	}
+	wr.mu.Unlock()
+	if removed {
+		if err := wr.unregisterPatternInBackend(start, end); err != nil {
+			logger.Warn("unregister range watch", "error", err)
 		}
 	}
 }
@@ -737,29 +790,20 @@ func (wr *WatchRegistry) registerPatternInBackend(key []byte, rangeEnd []byte, b
 	ctx, cancel := context.WithTimeout(context.Background(), registryBackendTimeout)
 	defer cancel()
 
-	txn, err := wr.store.backend.Begin(ctx)
-	if err != nil {
-		logger.Error("WatchRegistry: Failed to begin the backend transaction", "error", err)
-		return 0, err
-	}
-	defer txn.Rollback()
-
-	if err := txn.RegisterWatchPattern(ctx, wr.toBackendPatternType(patternType), patternKey, wr.instanceID); err != nil {
-		logger.Error("WatchRegistry: Failed to register watch pattern in the backend", "error", err)
-		return 0, err
-	}
-
 	var version int64
-	if bumpVersion {
-		version, err = txn.IncrementWatchRegistryVersion(ctx)
-		if err != nil {
-			logger.Error("WatchRegistry: Failed to increment watch registry version", "error", err)
-			return 0, err
+	err := wr.store.withGuardedMetadata(ctx, 12, false, func(ctx context.Context, txn backend.Txn) error {
+		version = 0
+		if err := txn.RegisterWatchPattern(ctx, wr.toBackendPatternType(patternType), patternKey, wr.instanceID); err != nil {
+			return err
 		}
-	}
-
-	if err := txn.Commit(ctx); err != nil {
-		logger.Error("WatchRegistry: Failed to commit registry to the backend", "error", err)
+		if bumpVersion {
+			var err error
+			version, err = txn.IncrementWatchRegistryVersion(ctx)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
 		return 0, err
 	}
 
@@ -786,17 +830,9 @@ func (wr *WatchRegistry) unregisterPatternInBackend(key []byte, rangeEnd []byte)
 	ctx, cancel := context.WithTimeout(context.Background(), registryBackendTimeout)
 	defer cancel()
 
-	txn, err := wr.store.backend.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer txn.Rollback()
-
-	if err := txn.UnregisterWatchPattern(ctx, wr.toBackendPatternType(patternType), patternKey, wr.instanceID); err != nil {
-		return err
-	}
-
-	return txn.Commit(ctx)
+	return wr.store.withGuardedMetadata(ctx, 11, false, func(ctx context.Context, txn backend.Txn) error {
+		return txn.UnregisterWatchPattern(ctx, wr.toBackendPatternType(patternType), patternKey, wr.instanceID)
+	})
 }
 
 // buildPatternKeyBytes creates a pattern key for the watch registry table.
@@ -1092,6 +1128,8 @@ func (wr *WatchRegistry) pollAckWatcher() {
 // ReadPool snapshots here would starve pollEvents and prevent watch event delivery,
 // causing flaky test failures under load.
 func (wr *WatchRegistry) discoverClusterPatterns() {
+	wr.discoveryMu.Lock()
+	defer wr.discoveryMu.Unlock()
 	if wr.store == nil {
 		return // Skip for tests
 	}
@@ -1103,45 +1141,48 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 		return
 	}
 
-	// Query all registered watch patterns directly via wr.pool.
-	rows, err := wr.pool.Query(wr.ctx, `
-		SELECT pattern_type, pattern_key, instance_id, EXTRACT(EPOCH FROM heartbeat_at) * 1000000000
-		FROM kv_watch_registry
-	`)
-	if err != nil {
-		logger.Error("WatchRegistry: Failed to list watch patterns", "error", err)
-		return
-	}
-
 	var registrations []*backend.WatchPatternRegistration
-	for rows.Next() {
-		reg := &backend.WatchPatternRegistration{}
-		var heartbeatNanos float64
-		if err := rows.Scan(&reg.PatternType, &reg.PatternKey, &reg.InstanceID, &heartbeatNanos); err != nil {
-			rows.Close()
-			logger.Error("WatchRegistry: Failed to scan watch pattern", "error", err)
-			return
+	var currentVersion int64
+	// Both reads are serialized against registry mutations. Ack only this
+	// captured version after installing its corresponding patterns locally.
+	err := wr.store.withRevisionMetadata(wr.ctx, 2, func(tx postgres.RevisionMetadataSQL) error {
+		registrations = nil
+		currentVersion = 0
+		rows, err := tx.Query(wr.ctx, `SELECT pattern_type,pattern_key,instance_id,EXTRACT(EPOCH FROM heartbeat_at)*1000000000 FROM kv_watch_registry`)
+		if err != nil {
+			return err
 		}
-		reg.HeartbeatAt = int64(heartbeatNanos)
-		registrations = append(registrations, reg)
-	}
-	if err := rows.Err(); err != nil {
+		defer rows.Close()
+		for rows.Next() {
+			reg := &backend.WatchPatternRegistration{}
+			var nanos float64
+			if err := rows.Scan(&reg.PatternType, &reg.PatternKey, &reg.InstanceID, &nanos); err != nil {
+				return err
+			}
+			reg.HeartbeatAt = int64(nanos)
+			registrations = append(registrations, reg)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
 		rows.Close()
-		logger.Error("WatchRegistry: Watch patterns iteration error", "error", err)
+		return tx.QueryRow(wr.ctx, `SELECT version FROM watch_registry_version WHERE id=true`).Scan(&currentVersion)
+	})
+	if err != nil {
+		logger.Warn("WatchRegistry: Failed to read consistent registry", "error", err)
 		return
 	}
-	rows.Close()
-
-	// Read the current watch registry version directly via wr.pool.
-	var currentVersion int64
-	err = wr.pool.QueryRow(wr.ctx, `
-		SELECT version FROM watch_registry_version WHERE id = true
-	`).Scan(&currentVersion)
-	if err != nil {
-		logger.Warn("WatchRegistry: Failed to read watch registry version", "error", err)
-		// Continue with discovery even if version read fails — acking is best-effort
+	wr.installRevisionPatterns(registrations)
+	if err := wr.ackCurrentVersion(wr.ctx, currentVersion); err != nil {
+		// Retried metadata failures are already logged by the operation owner.
+		var retried *backend.RevisionRetryError
+		if !errors.As(err, &retried) {
+			logger.Warn("WatchRegistry: Failed to acknowledge discovered version", "version", currentVersion, "error", err)
+		}
 	}
+}
 
+func (wr *WatchRegistry) installRevisionPatterns(registrations []*backend.WatchPatternRegistration) {
 	now := time.Now().UnixNano()
 	activePatterns := make(map[string]*WatchPattern)
 
@@ -1252,37 +1293,59 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 
 	wr.mu.Unlock()
 
-	// Write an ack for the current version to signal the registering peer that
-	// this instance has loaded the new patterns. The ack is written outside the
-	// write lock to avoid blocking Match()/HasMatches() during the DB round-trip.
-	wr.ackCurrentVersion(currentVersion)
+}
+
+// Activation has already fenced old writers and has not published readiness.
+// Load patterns before admitting mutations, including on a process restart.
+func (wr *WatchRegistry) prepareRevisionServing(ctx context.Context) error {
+	wr.discoveryMu.Lock()
+	defer wr.discoveryMu.Unlock()
+	rows, err := wr.pool.Query(ctx, `SELECT pattern_type,pattern_key,instance_id,EXTRACT(EPOCH FROM heartbeat_at)*1000000000 FROM kv_watch_registry`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var registrations []*backend.WatchPatternRegistration
+	for rows.Next() {
+		reg := &backend.WatchPatternRegistration{}
+		var nanos float64
+		if err := rows.Scan(&reg.PatternType, &reg.PatternKey, &reg.InstanceID, &nanos); err != nil {
+			return err
+		}
+		reg.HeartbeatAt = int64(nanos)
+		registrations = append(registrations, reg)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	wr.installRevisionPatterns(registrations)
+	return nil
 }
 
 // ackCurrentVersion writes an acknowledgment for the given watch registry version
 // and broadcasts an ack notification via pg_notify to wake peers blocked in WaitForPeerAck.
-func (wr *WatchRegistry) ackCurrentVersion(version int64) {
+func (wr *WatchRegistry) ackCurrentVersion(ctx context.Context, version int64) error {
 	if version < 0 || wr.store == nil {
-		return // Invalid version, or test mode
+		return nil // Invalid version, or test mode
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), registryBackendTimeout)
+	return wr.ackRevisionState(ctx, version, wr.store.CompactedRevision())
+}
+
+func (wr *WatchRegistry) ackRevisionState(ctx context.Context, version, compacted int64) error {
+	ctx, cancel := context.WithTimeout(ctx, registryBackendTimeout)
 	defer cancel()
 
-	txn, err := wr.store.backend.Begin(ctx)
-	if err != nil {
-		logger.Warn("WatchRegistry: Failed to begin transaction for ack update", "error", err)
-		return
+	if err := wr.store.withGuardedMetadata(ctx, 11, false, func(ctx context.Context, txn backend.Txn) error {
+		return txn.UpdateWatchRegistryAck(ctx, wr.instanceID, version, wr.startupEpoch, compacted)
+	}); err != nil {
+		return err
 	}
-	defer txn.Rollback()
-
-	if err := txn.UpdateWatchRegistryAck(ctx, wr.instanceID, version, wr.startupEpoch, wr.store.CompactedRevision()); err != nil {
-		logger.Warn("WatchRegistry: Failed to update ack", "error", err, "version", version)
-		return
-	}
-
-	if err := txn.Commit(ctx); err != nil {
-		logger.Warn("WatchRegistry: Failed to commit ack update", "error", err, "version", version)
-		return
+	for old := wr.acknowledgedCompacted.Load(); compacted > old; old = wr.acknowledgedCompacted.Load() {
+		if wr.acknowledgedCompacted.CompareAndSwap(old, compacted) {
+			break
+		}
 	}
 
 	// Broadcast ack notification to peers via pg_notify.
@@ -1293,6 +1356,46 @@ func (wr *WatchRegistry) ackCurrentVersion(version int64) {
 		"version", version,
 		"instanceID", wr.instanceID,
 		"startupEpoch", wr.startupEpoch)
+	return nil
+}
+
+func (wr *WatchRegistry) requestCompactionAck() {
+	// Never closed: producers may outlive the registry worker during shutdown.
+	select {
+	case wr.compactionAckNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (wr *WatchRegistry) startCompactionAckLoop() {
+	if wr.store == nil || wr.store.revisionObserver == nil {
+		return
+	}
+	wr.wg.Add(1)
+	// Registry cancellation interrupts in-flight metadata work; Stop joins this
+	// worker before the separately bounded registration cleanup.
+	go func() {
+		defer wr.wg.Done()
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if wr.ctx.Err() != nil {
+				return
+			}
+			if marker := wr.store.CompactedRevision(); marker > wr.acknowledgedCompacted.Load() {
+				// Version zero preserves GREATEST without acknowledging undiscovered patterns.
+				if err := wr.ackRevisionState(wr.ctx, 0, marker); err != nil && wr.ctx.Err() == nil {
+					logger.Warn("WatchRegistry: Failed to acknowledge compaction", "revision", marker, "error", err)
+				}
+			}
+			select {
+			case <-wr.ctx.Done():
+				return
+			case <-wr.compactionAckNotify:
+			case <-ticker.C:
+			}
+		}
+	}()
 }
 
 // broadcastAck sends a pg_notify with an "ack:" prefix to wake peers blocked in WaitForPeerAck.
@@ -1313,7 +1416,7 @@ func (wr *WatchRegistry) broadcastAck(ctx context.Context) {
 //
 // If version == 0 (refcount increment), returns immediately — peers already know the pattern.
 // If no active peers are found (single-instance mode), returns immediately.
-// On timeout, logs a warning and returns nil (fail-open) to avoid blocking the client.
+// Timeout or failed discovery returns an error; callers must not announce Created.
 func (wr *WatchRegistry) WaitForPeerAck(ctx context.Context, version int64, timeout time.Duration) error {
 	if version == 0 {
 		return nil // Refcount increment; peers already know this pattern
@@ -1324,35 +1427,36 @@ func (wr *WatchRegistry) WaitForPeerAck(ctx context.Context, version int64, time
 
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	return waitForPeerAckPredicate(waitCtx, wr.ackNotifyCh, func(ctx context.Context) (bool, error) {
+		return wr.checkPeerAcks(ctx, version)
+	})
+}
 
+// Notifications are hints shared by waiters, not a broadcast or proof of a
+// predicate change. Each waiter polls independently, including with no channel.
+func waitForPeerAckPredicate(ctx context.Context, ackCh <-chan struct{}, check func(context.Context) (bool, error)) error {
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
 	for {
-		allAcked, err := wr.checkPeerAcks(waitCtx, version)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		allAcked, err := check(ctx)
 		if err != nil {
-			// If the parent context was cancelled (stream closed), propagate.
-			if waitCtx.Err() != nil {
-				logger.WarnContext(ctx, "WatchRegistry: Peer ack wait timed out, proceeding anyway",
-					"version", version,
-					"timeout", timeout)
-				return nil // Fail-open
-			}
-			logger.WarnContext(ctx, "WatchRegistry: Error checking peer acks, proceeding anyway",
-				"version", version,
-				"error", err)
-			return nil // Fail-open on transient errors
+			return err
 		}
 		if allAcked {
 			return nil
 		}
 
-		// Wait for an ack notification or timeout.
 		select {
-		case <-waitCtx.Done():
-			logger.WarnContext(ctx, "WatchRegistry: Peer ack wait timed out, proceeding anyway",
-				"version", version,
-				"timeout", timeout)
-			return nil // Fail-open
-		case <-wr.ackNotifyCh:
-			// A peer broadcasted an ack — re-check.
+		case <-ctx.Done():
+			return ctx.Err()
+		case _, ok := <-ackCh:
+			if !ok {
+				ackCh = nil
+			}
+		case <-ticker.C:
 		}
 	}
 }
@@ -1470,12 +1574,10 @@ func (wr *WatchRegistry) checkPeerCompactionAcks(ctx context.Context, revision i
 // committing the new compacted revision and broadcasting via pg_notify, ensuring
 // that Compact does not return until all live peers have applied the new value.
 //
-// The wait relies on peers' regular UpdateWatchRegistryAck heartbeats (fired on
-// every commit pipeline tick) which now include the current compacted_revision.
-// Typical lag is a single tick interval (single-digit milliseconds).
+// Fenced peers observe the durable marker and acknowledge it independently of
+// pattern discovery and heartbeat cadence. Notifications only accelerate polling.
 //
-// On timeout or error the function fails-open (logs a warning, returns nil)
-// so that a slow or unresponsive peer does not block the caller indefinitely.
+// Timeout and query errors are returned; a failed wait is not an acknowledgment.
 func (wr *WatchRegistry) WaitForPeerCompactionAck(ctx context.Context, revision int64, timeout time.Duration) error {
 	if wr.store == nil {
 		return nil // Test mode
@@ -1488,34 +1590,31 @@ func (wr *WatchRegistry) WaitForPeerCompactionAck(ctx context.Context, revision 
 		allAcked, err := wr.checkPeerCompactionAcks(waitCtx, revision)
 		if err != nil {
 			if waitCtx.Err() != nil {
-				logger.WarnContext(ctx, "WatchRegistry: Peer compaction ack wait timed out, proceeding anyway",
+				logger.WarnContext(ctx, "WatchRegistry: Peer compaction ack wait timed out",
 					"compactedRevision", revision,
 					"timeout", timeout)
-				return nil // Fail-open
+				return waitCtx.Err()
 			}
-			logger.WarnContext(ctx, "WatchRegistry: Error checking peer compaction acks, proceeding anyway",
+			logger.WarnContext(ctx, "WatchRegistry: Error checking peer compaction acks",
 				"compactedRevision", revision,
 				"error", err)
-			return nil // Fail-open on transient errors
+			return err
 		}
 		if allAcked {
 			return nil
 		}
 
-		// Wait for an ack notification (reuse the same channel as watch registry acks
-		// since peers broadcast on every heartbeat tick) or a short poll interval.
+		// Shared notifications are hints; each waiter also polls independently.
 		select {
 		case <-waitCtx.Done():
-			logger.WarnContext(ctx, "WatchRegistry: Peer compaction ack wait timed out, proceeding anyway",
+			logger.WarnContext(ctx, "WatchRegistry: Peer compaction ack wait timed out",
 				"compactedRevision", revision,
 				"timeout", timeout)
-			return nil // Fail-open
+			return waitCtx.Err()
 		case <-wr.ackNotifyCh:
-			// A peer heartbeated — re-check compaction acks.
+			// Re-check durable compaction acknowledgments.
 		case <-time.After(10 * time.Millisecond):
-			// Poll interval: don't rely solely on ack notifications since
-			// compaction acks are piggy-backed on the heartbeat, not signalled
-			// separately. This bounds worst-case wait to one heartbeat interval.
+			// Lost or coalesced notifications cannot suppress progress checks.
 		}
 	}
 }
@@ -1550,22 +1649,15 @@ func (wr *WatchRegistry) cleanupStaleRegistrations() {
 	default:
 	}
 
-	txn, err := wr.store.backend.Begin(wr.ctx)
-	if err != nil {
-		logger.Error("WatchRegistry: Failed to begin transaction for cleanup", "error", err)
-		return
-	}
-	defer txn.Rollback()
-
 	olderThan := time.Now().Add(-wr.registryTTL)
-	deleted, err := txn.CleanupStaleWatchPatterns(wr.ctx, olderThan)
+	var deleted int64
+	err := wr.store.withGuardedMetadata(wr.ctx, 11, false, func(ctx context.Context, txn backend.Txn) error {
+		var err error
+		deleted, err = txn.CleanupStaleWatchPatterns(ctx, olderThan)
+		return err
+	})
 	if err != nil {
 		logger.Error("WatchRegistry: Failed to cleanup stale patterns", "error", err)
-		return
-	}
-
-	if err := txn.Commit(wr.ctx); err != nil {
-		logger.Error("WatchRegistry: Failed to commit cleanup transaction", "error", err)
 		return
 	}
 
@@ -1576,21 +1668,14 @@ func (wr *WatchRegistry) cleanupStaleRegistrations() {
 	}
 
 	// Cleanup stale ack entries in a separate transaction
-	ackTxn, err := wr.store.backend.Begin(wr.ctx)
-	if err != nil {
-		logger.Error("WatchRegistry: Failed to begin transaction for ack cleanup", "error", err)
-		return
-	}
-	defer ackTxn.Rollback()
-
-	ackDeleted, err := ackTxn.CleanupStaleWatchRegistryAcks(wr.ctx, olderThan)
+	var ackDeleted int64
+	err = wr.store.withGuardedMetadata(wr.ctx, 11, false, func(ctx context.Context, txn backend.Txn) error {
+		var err error
+		ackDeleted, err = txn.CleanupStaleWatchRegistryAcks(ctx, olderThan)
+		return err
+	})
 	if err != nil {
 		logger.Error("WatchRegistry: Failed to cleanup stale ack entries", "error", err)
-		return
-	}
-
-	if err := ackTxn.Commit(wr.ctx); err != nil {
-		logger.Error("WatchRegistry: Failed to commit ack cleanup transaction", "error", err)
 		return
 	}
 

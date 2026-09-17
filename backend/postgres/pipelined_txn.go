@@ -10,10 +10,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Azure/dovetail/backend"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Azure/dovetail/backend"
 )
 
 // PipelinedTxn wraps a connection for pipelined transaction execution.
@@ -305,7 +305,7 @@ func (t *PipelinedTxn) GetLeaseNew(ctx context.Context, leaseID int64) (*LeaseEn
 func (t *PipelinedTxn) GrantLease(ctx context.Context, leaseID int64, ttlSeconds int32) error {
 	_, err := t.conn.Exec(ctx, `
 		INSERT INTO kv_leases (lease_id, ttl_seconds, expires_at)
-		VALUES ($1, $2, now() + interval '1 second' * $3)
+		VALUES ($1, $2, now() + interval '1 second' * $3::INTEGER)
 	`, leaseID, ttlSeconds, ttlSeconds)
 	if err != nil {
 		return fmt.Errorf("failed to grant lease: %w", err)
@@ -632,6 +632,9 @@ func (t *PipelinedTxn) ForEachDeleteCandidate(ctx context.Context, startKey, end
 func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatchRequest) (*backend.CommitBatchResult, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if req != nil && req.RevisionToken != (backend.RevisionToken{}) {
+		return nil, backend.ErrRevisionToken
+	}
 
 	if t.committed {
 		return nil, errors.New("transaction already committed")
@@ -643,75 +646,16 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 		return &backend.CommitBatchResult{}, nil
 	}
 
+	plan, err := buildCommitPlan(req, false)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := checkedCommitAdd(len(plan.statements), 2); err != nil {
+		return nil, err
+	}
 	batch := &pgx.Batch{}
-	var maxRevision int64
-
-	// Add BEGIN to batch - reduces 3 round-trips to 1
 	batch.Queue("BEGIN")
-
-	// Add event inserts (puts and deletes)
-	for _, ev := range req.Events {
-		if ev.Revision > maxRevision {
-			maxRevision = ev.Revision
-		}
-
-		var eventType backend.EventType
-		if ev.IsDelete {
-			eventType = backend.EventTypeDelete
-		} else {
-			eventType = backend.EventTypePut
-		}
-
-		queueEventMutation(batch, ev, eventType, req.TrackLiveTransitions)
-
-		// If lease attached, insert into kv_key_leases
-		if ev.LeaseID != 0 {
-			batch.Queue(`INSERT INTO kv_key_leases (lease_id, key) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-				ev.LeaseID, ev.Key)
-		}
-	}
-
-	// Add watch index writes (bulk unnest)
-	queueWatchIndexUnnest(batch, req.WatchIndexes)
-
-	// Add lease grants — use PostgreSQL now() for clock consistency with
-	// keepalive (also uses now()) and expiry detection (expires_at <= now()).
-	for _, grant := range req.LeaseGrants {
-		batch.Queue(`INSERT INTO kv_leases (lease_id, ttl_seconds, expires_at) VALUES ($1, $2, now() + interval '1 second' * $3)`,
-			grant.LeaseID, grant.TTLSeconds, grant.TTLSeconds)
-	}
-
-	// Add lease keepalives
-	for _, leaseID := range req.LeaseKeepalives {
-		batch.Queue(`UPDATE kv_leases SET expires_at = now() + interval '1 second' * ttl_seconds WHERE lease_id = $1`, leaseID)
-	}
-
-	// Add lease deletes
-	for _, leaseID := range req.LeaseDeletes {
-		batch.Queue(`DELETE FROM kv_leases WHERE lease_id = $1`, leaseID)
-	}
-
-	// Add conditional lease expiry deletes (compare-and-delete): only delete the
-	// lease if it is still past its TTL. A concurrent keepalive may have renewed
-	// expires_at after the reaper selected this lease, in which case the guarded
-	// DELETE affects 0 rows and the still-live lease is preserved.
-	for _, leaseID := range req.LeaseExpiryDeletes {
-		batch.Queue(`DELETE FROM kv_leases WHERE lease_id = $1 AND expires_at <= now()`, leaseID)
-	}
-
-	// Bulk cleanup kv_key_leases for deleted leases.
-	// When a lease is deleted, its key-lease mappings in kv_key_leases become orphaned.
-	// Clean them up in a single bulk DELETE instead of per-key cleanup.
-	// Covers both unconditional revoke deletes and reaper expiry deletes; cleaning a
-	// mapping for a lease whose guarded delete was a no-op (renewed) is harmless — the
-	// mapping is re-created on the lease's next write.
-	hasLeaseKeyCleanup := len(req.LeaseDeletes) > 0 || len(req.LeaseExpiryDeletes) > 0
-	if hasLeaseKeyCleanup {
-		leaseKeyCleanupIDs := make([]int64, 0, len(req.LeaseDeletes)+len(req.LeaseExpiryDeletes))
-		leaseKeyCleanupIDs = append(leaseKeyCleanupIDs, req.LeaseDeletes...)
-		leaseKeyCleanupIDs = append(leaseKeyCleanupIDs, req.LeaseExpiryDeletes...)
-		batch.Queue(`DELETE FROM kv_key_leases WHERE lease_id = ANY($1::bigint[])`, leaseKeyCleanupIDs)
-	}
+	batch.QueuedQueries = append(batch.QueuedQueries, plan.queue().QueuedQueries...)
 
 	// Add COMMIT to batch - completes the transaction in same round-trip
 	batch.Queue("COMMIT")
@@ -725,82 +669,10 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 		return nil, fmt.Errorf("BEGIN failed: %w", err)
 	}
 
-	var transitions []backend.LiveTransition
-	if req.TrackLiveTransitions {
-		transitions = make([]backend.LiveTransition, 0, len(req.Events))
-	}
-	// Process results in queue order.
-	for _, ev := range req.Events {
-		if req.TrackLiveTransitions {
-			if _, err := results.Exec(); err != nil {
-				results.Close()
-				return nil, fmt.Errorf("failed to lock event key: %w", err)
-			}
-		}
-		if req.TrackLiveTransitions {
-			var wasLive, isLive bool
-			if err := results.QueryRow().Scan(&wasLive, &isLive); err != nil {
-				results.Close()
-				return nil, fmt.Errorf("failed to execute batched event: %w", err)
-			}
-			transitions = append(transitions, backend.LiveTransition{
-				Revision: ev.Revision,
-				Key:      append([]byte(nil), ev.Key...),
-				WasLive:  wasLive,
-				IsLive:   isLive,
-			})
-		} else if _, err := results.Exec(); err != nil {
-			results.Close()
-			return nil, fmt.Errorf("failed to execute batched event: %w", err)
-		}
-
-		// Process lease mapping insert result if lease was attached
-		if ev.LeaseID != 0 {
-			if _, err := results.Exec(); err != nil {
-				results.Close()
-				return nil, fmt.Errorf("failed to insert lease mapping: %w", err)
-			}
-		}
-	}
-
-	// Process watch index bulk insert result
-	if len(req.WatchIndexes) > 0 {
-		if _, err := results.Exec(); err != nil {
-			results.Close()
-			return nil, fmt.Errorf("watch index bulk write failed: %w", err)
-		}
-	}
-
-	// Process lease operation results
-	for range req.LeaseGrants {
-		if _, err := results.Exec(); err != nil {
-			results.Close()
-			return nil, fmt.Errorf("lease grant failed: %w", err)
-		}
-	}
-	for range req.LeaseKeepalives {
-		if _, err := results.Exec(); err != nil {
-			results.Close()
-			return nil, fmt.Errorf("lease keepalive failed: %w", err)
-		}
-	}
-	for range req.LeaseDeletes {
-		if _, err := results.Exec(); err != nil {
-			results.Close()
-			return nil, fmt.Errorf("lease delete failed: %w", err)
-		}
-	}
-	for range req.LeaseExpiryDeletes {
-		if _, err := results.Exec(); err != nil {
-			results.Close()
-			return nil, fmt.Errorf("lease expiry delete failed: %w", err)
-		}
-	}
-	if hasLeaseKeyCleanup {
-		if _, err := results.Exec(); err != nil {
-			results.Close()
-			return nil, fmt.Errorf("lease key cleanup failed: %w", err)
-		}
+	result, err := plan.consume(results)
+	if err != nil {
+		results.Close()
+		return nil, err
 	}
 
 	// Process COMMIT result
@@ -812,8 +684,5 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 	results.Close()
 	t.committed = true
 
-	return &backend.CommitBatchResult{
-		MaxRevision:     maxRevision,
-		LiveTransitions: transitions,
-	}, nil
+	return result, nil
 }

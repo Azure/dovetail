@@ -40,9 +40,9 @@ func (m *mockStorer) GetBackendSnapshot(_ context.Context) (backend.Snapshot, er
 	return nil, nil
 }
 func (m *mockStorer) CompactEvents(_ context.Context, _ int64) error { return nil }
-func (m *mockStorer) RegisterExactWatch(_ []byte) int64              { return 0 }
-func (m *mockStorer) RegisterPrefixWatch(_ []byte) int64             { return 0 }
-func (m *mockStorer) RegisterRangeWatch(_, _ []byte) int64           { return 0 }
+func (m *mockStorer) RegisterExactWatch(_ []byte) (int64, error)     { return 0, nil }
+func (m *mockStorer) RegisterPrefixWatch(_ []byte) (int64, error)    { return 0, nil }
+func (m *mockStorer) RegisterRangeWatch(_, _ []byte) (int64, error)  { return 0, nil }
 func (m *mockStorer) UnregisterExactWatch(_ []byte)                  {}
 func (m *mockStorer) UnregisterPrefixWatch(_ []byte)                 {}
 func (m *mockStorer) UnregisterRangeWatch(_, _ []byte)               {}

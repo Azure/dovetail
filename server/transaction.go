@@ -66,7 +66,9 @@ type Transaction struct {
 
 	// Backend transaction - created when Transaction is created
 	// All commands in a batch share the same Transaction and thus the same backend transaction
-	backendTxn backend.Txn
+	backendTxn     backend.Txn
+	prepared       backend.PreparedRevisionTxn
+	revisionHandle RevisionRuntimeHandle
 
 	// Store reference for accessing cache
 	store                  *Store
@@ -107,6 +109,9 @@ func (t *Transaction) GetRevision() int64 {
 
 // ForEachDeleteCandidate streams delete candidates via callback to avoid loading all into memory.
 func (t *Transaction) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
+	if t.prepared != nil {
+		return t.prepared.ForEachDeleteCandidate(ctx, startKey, endKey, needPrevKv, limit, fn)
+	}
 	return t.backendTxn.ForEachDeleteCandidate(ctx, startKey, endKey, needPrevKv, limit, fn)
 }
 
@@ -257,6 +262,13 @@ func (t *Transaction) Commit(ctx context.Context) error {
 	if !t.finalized.CompareAndSwap(0, 1) {
 		return nil
 	}
+	defer func() {
+		for i := range t.queuedEntries {
+			ReleaseRevisionEntry(t.queuedEntries[i].entry)
+			t.queuedEntries[i] = queuedEntry{}
+		}
+		t.queuedEntries = t.queuedEntries[:0]
+	}()
 	if t.trackShadowTransitions {
 		defer t.store.canonicalPrefixShadow.finishMutation()
 	}
@@ -266,9 +278,23 @@ func (t *Transaction) Commit(ctx context.Context) error {
 
 	// Build the commit request
 	req := t.buildCommitRequest()
+	req.RevisionToken = t.revisionHandle.Token
+	if t.prepared != nil {
+		result, err := t.prepared.CommitBatch(ctx, req)
+		if err != nil {
+			if t.trackShadowTransitions {
+				t.store.canonicalPrefixShadow.CommitFailed()
+			}
+			return err
+		}
+		if t.trackShadowTransitions {
+			t.store.canonicalPrefixShadow.RecordCommitted(t.shadowGeneration, result.LiveTransitions)
+		}
+		return t.postCommit(result)
+	}
 
 	// Nothing to commit?
-	if req.IsEmpty() {
+	if req.IsEmpty() && !t.revisionHandle.Token.Valid() {
 		t.releaseConnection(isPipelined, pipelinedTxn)
 		return t.postCommit(nil)
 	}
@@ -416,6 +442,9 @@ func (t *Transaction) Rollback(ctx context.Context) error {
 	// which tracks allocated revisions and abandons them via defer on any failure.
 
 	// Rollback the backend transaction
+	if t.prepared != nil {
+		return t.prepared.Rollback()
+	}
 	return t.backendTxn.Rollback()
 }
 
@@ -449,7 +478,7 @@ func (t *Transaction) KeepaliveLeasesBatch(ctx context.Context, ids []int64) (ma
 }
 
 func (t *Transaction) GetLease(ctx context.Context, id int64) (int64, int64, error) {
-	lease, err := t.backendTxn.GetLeaseNew(ctx, id)
+	lease, err := t.reader().GetLeaseNew(ctx, id)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -477,13 +506,13 @@ func (t *Transaction) DeleteLeaseIfExpired(id int64) error {
 
 // GetKeysForLease returns all keys attached to a lease from kv_key_leases.
 func (t *Transaction) GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte, error) {
-	return t.backendTxn.GetKeysForLease(ctx, leaseID)
+	return t.reader().GetKeysForLease(ctx, leaseID)
 }
 
 // GetKeysForLeases returns all keys attached to multiple leases in a single query.
 // Returns a map of lease_id to the list of keys attached to that lease.
 func (t *Transaction) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[int64][][]byte, error) {
-	return t.backendTxn.GetKeysForLeases(ctx, leaseIDs)
+	return t.reader().GetKeysForLeases(ctx, leaseIDs)
 }
 
 // NOTE: SetLeaseKeyMapping, DeleteLeaseKeyMapping, and LeaseKeyMappingIterator
@@ -513,7 +542,7 @@ func (t *Transaction) GetLatest(ctx context.Context, key []byte) (PackedRevision
 	}
 
 	// Query kv_events/kv_latest tables
-	event, err := t.backendTxn.GetLatestEvent(ctx, key)
+	event, err := t.reader().GetLatestEvent(ctx, key)
 	if err != nil {
 		return nil, err
 	}

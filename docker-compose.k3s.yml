@@ -58,7 +58,7 @@ services:
     cap_add:
       - ALL
     healthcheck:
-      test: [ "CMD", "kubectl", "get", "nodes" ]
+      test: [ "CMD", "kubectl", "--kubeconfig=/output/kubeconfig.yaml", "get", "nodes" ]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -107,20 +107,32 @@ services:
       - /bin/sh
       - -c
       - |
-        set -e
+        set -eu
+        tmp=""
+        trap 'if [ -n "$${tmp}" ]; then rm -f -- "$${tmp}"; fi' EXIT
+        if [ -L /kubeconfig ] || [ ! -d /kubeconfig ]; then
+          echo "Error: /kubeconfig must be a normal directory"
+          exit 1
+        fi
+        for path in /kubeconfig/config /kubeconfig/config-alt /kubeconfig/kubeconfig.yaml; do
+          if [ -L "$$path" ] || { [ -e "$$path" ] && [ ! -f "$$path" ]; }; then
+            echo "Error: $$path must be a regular file, not a symlink"
+            exit 1
+          fi
+        done
         echo "Waiting for kubeconfig file to be generated..."
         
-        # Wait for kubeconfig file to exist
+        # Health uses the generated credentials; also require nonempty source data.
         timeout=120
         counter=0
-        while [ ! -f /kubeconfig/kubeconfig.yaml ] && [ $counter -lt $timeout ]; do
-          echo "Waiting for kubeconfig.yaml... ($counter/$timeout)"
+        while [ ! -s /kubeconfig/kubeconfig.yaml ] && [ $$counter -lt $$timeout ]; do
+          echo "Waiting for kubeconfig.yaml... ($$counter/$$timeout)"
           sleep 2
-          counter=$((counter + 2))
+          counter=$$((counter + 2))
         done
         
-        if [ ! -f /kubeconfig/kubeconfig.yaml ]; then
-          echo "Error: kubeconfig.yaml not found after $timeout seconds"
+        if [ ! -s /kubeconfig/kubeconfig.yaml ]; then
+          echo "Error: kubeconfig.yaml missing or empty after $$timeout seconds"
           exit 1
         fi
         
@@ -128,25 +140,42 @@ services:
         
         # Install required tools
         apk add --no-cache sed
+
+        # Recheck after waiting before opening any generated output for writing.
+        for path in /kubeconfig/config /kubeconfig/config-alt /kubeconfig/kubeconfig.yaml; do
+          if [ -L "$$path" ] || { [ -e "$$path" ] && [ ! -f "$$path" ]; }; then
+            echo "Error: $$path must be a regular file, not a symlink"
+            exit 1
+          fi
+        done
         
-        # Create a modified kubeconfig for external access (localhost:6443)
-        sed 's|server: https://.*:6443|server: https://localhost:6443|g' /kubeconfig/kubeconfig.yaml > /kubeconfig/config
-        
-        # Also create one for the alternative port
-        sed 's|server: https://.*:6443|server: https://localhost:6444|g' /kubeconfig/kubeconfig.yaml > /kubeconfig/config-alt
+        # Publish complete files with an atomic rename on the output mount.
+        write_config() {
+          destination="$$1"
+          port="$$2"
+          tmp=$$(mktemp /kubeconfig/.config.XXXXXX)
+          sed "s|server: https://.*:6443|server: https://localhost:$${port}|g" /kubeconfig/kubeconfig.yaml > "$${tmp}"
+          test -s "$${tmp}"
+          chmod 0644 "$${tmp}"
+          if [ -L "$${destination}" ] || { [ -e "$${destination}" ] && [ ! -f "$${destination}" ]; }; then
+            echo "Error: $${destination} must be a regular file, not a symlink"
+            exit 1
+          fi
+          mv -f -- "$${tmp}" "$${destination}"
+          tmp=""
+        }
+        write_config /kubeconfig/config 6443
+        write_config /kubeconfig/config-alt 6444
         
         echo "Kubeconfig files created:"
         echo "  - config (uses localhost:6443)"
         echo "  - config-alt (uses localhost:6444)"
         echo "  - kubeconfig.yaml (original from k3s)"
         
-        # Set appropriate permissions
-        chmod 644 /kubeconfig/config /kubeconfig/config-alt /kubeconfig/kubeconfig.yaml
-        
         echo "Kubeconfig setup complete"
     depends_on:
       k3s-server:
-        condition: service_started
+        condition: service_healthy
     restart: "no"
     networks:
       - k3s-network

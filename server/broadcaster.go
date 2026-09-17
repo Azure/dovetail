@@ -1714,6 +1714,19 @@ func (b *DefaultBroadcaster) pollEventsForPattern(ctx context.Context, p *patter
 	if anyNeedsPrevKv && len(entries) > 0 {
 		prevKvMap = b.batchFetchPrevKvEvents(ctx, snap, entries)
 	}
+	defer func() {
+		seen := make(map[*backend.Event]struct{}, len(prevKvMap))
+		for _, event := range prevKvMap {
+			if event == nil {
+				continue
+			}
+			if _, returned := seen[event]; returned {
+				continue
+			}
+			seen[event] = struct{}{}
+			returnBackendEvent(event)
+		}
+	}()
 
 	// Build events paired with their watch-index cursor coordinates.
 	//
@@ -2398,7 +2411,9 @@ func (b *DefaultBroadcaster) buildEventFromWatchIndexEntry(ctx context.Context, 
 				Version:        prevEvent.Version,
 				Lease:          prevEvent.LeaseID,
 			}
-			returnBackendEvent(prevEvent)
+			if prevKvMap == nil {
+				returnBackendEvent(prevEvent)
+			}
 		}
 	}
 

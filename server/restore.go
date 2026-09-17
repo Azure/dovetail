@@ -34,6 +34,9 @@ type RestoreResult struct {
 // If force is false and existing data is present, an error is returned.
 // A fresh/initial state (0 rows in kv_events) is treated as empty.
 func (s *Store) Restore(ctx context.Context, snapshotPath string, force bool) (*RestoreResult, error) {
+	if s.revisionController != nil {
+		return nil, status.Error(codes.FailedPrecondition, "revision-fenced restore requires offline maintenance with all writers stopped")
+	}
 	if s.pool == nil {
 		return nil, errors.New("restore requires a PostgreSQL backend")
 	}
@@ -170,6 +173,9 @@ type restoreHandler struct {
 
 // Restore implements the RestoreService.Restore client-streaming RPC.
 func (h *restoreHandler) Restore(stream pb.RestoreService_RestoreServer) error {
+	if h.store != nil && h.store.revisionController != nil {
+		return status.Error(codes.FailedPrecondition, "revision-fenced restore requires offline maintenance with all writers stopped")
+	}
 	// Reject concurrent restore requests before reading any stream input or
 	// allocating temp resources. Cleared on every exit path via defer.
 	if !h.restoreInProgress.CompareAndSwap(false, true) {

@@ -18,8 +18,8 @@ import (
 
 // Default leader election configuration
 const (
-	DefaultLeaderHeartbeatInterval = 1 * time.Second
-	DefaultLeaderLeaseTimeout      = 5 * time.Second
+	DefaultLeaderHeartbeatInterval = 5 * time.Second
+	DefaultLeaderLeaseTimeout      = 15 * time.Second
 
 	// defaultGRPCAddress is the default address where the gRPC server listens.
 	// Defaults to loopback so the revision-service listener is not reachable
@@ -37,12 +37,12 @@ const (
 // LeaderElectionConfig holds configuration for leader election.
 type LeaderElectionConfig struct {
 	// HeartbeatInterval is how often the leader sends heartbeats to maintain leadership.
-	// Default: 1s (configurable via DOVETAIL_LEADER_HEARTBEAT_INTERVAL)
+	// Default: 5s (configurable via DOVETAIL_LEADER_HEARTBEAT_INTERVAL)
 	HeartbeatInterval time.Duration
 
 	// LeaseTimeout is how long before a leader's lease is considered expired.
 	// Another instance can claim leadership after this timeout.
-	// Default: 5s (configurable via DOVETAIL_LEADER_LEASE_TIMEOUT)
+	// Default: 15s (configurable via DOVETAIL_LEADER_LEASE_TIMEOUT)
 	LeaseTimeout time.Duration
 
 	// GRPCAddress is the address where this instance's gRPC server is listening.

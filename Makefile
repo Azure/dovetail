@@ -289,12 +289,20 @@ e2e-kubeadm: _e2e-certs
 # verifies the cluster is operational, then tears everything down.
 e2e-k3s: _e2e-certs
 	@echo "=== E2E: k3s (backend compose: $(DOVETAIL_COMPOSE)) ==="
+	@set -eu; \
+	if [ -L "./kubeconfig" ] || { [ -e "./kubeconfig" ] && [ ! -d "./kubeconfig" ]; }; then \
+		echo "ERROR: ./kubeconfig must be a normal directory, not a symlink"; exit 1; \
+	fi; \
+	for path in "./kubeconfig/config" "./kubeconfig/kubeconfig.yaml" "./kubeconfig/config-alt"; do \
+		if [ -L "$$path" ] || { [ -e "$$path" ] && [ ! -f "$$path" ]; }; then \
+			echo "ERROR: $$path must be a regular file, not a symlink"; exit 1; \
+		fi; \
+	done; \
+	mkdir -p "./kubeconfig"
 	@echo "Cleaning up previous runs..."
-	@docker rm -f dovetail-k3s-server dovetail-k3s-agent dovetail-kubeconfig-setup $(DOVETAIL_E2E_CONTAINERS) 2>/dev/null || true
-	@docker compose -f docker-compose.k3s.yml down -v 2>/dev/null || true
-	@docker compose -f $(DOVETAIL_COMPOSE) down -v 2>/dev/null || true
-	@rm -f kubeconfig/config
-	@mkdir -p kubeconfig
+	@docker compose -f docker-compose.k3s.yml down -v
+	@docker compose -f $(DOVETAIL_COMPOSE) down -v
+	@rm -f "./kubeconfig/config" "./kubeconfig/kubeconfig.yaml"
 	@trap 'echo "=== Teardown ==="; \
 		docker compose -f docker-compose.k3s.yml down -v; \
 		docker compose -f $(DOVETAIL_COMPOSE) down -v' EXIT; \

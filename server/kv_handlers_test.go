@@ -92,13 +92,13 @@ func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
 			wantResponseRev:    1000,
 		},
 		{
-			name:               "exact-RV uses response header from request revision",
+			name:               "exact-RV uses current acquired response revision",
 			requestRevision:    900,
 			requestMaxModRev:   0,
 			safeRevision:       1000,
 			wantMaxModRevision: 0,
 			wantRevision:       900,
-			wantResponseRev:    900,
+			wantResponseRev:    1000,
 		},
 		{
 			name:               "exact-RV preserves client MaxModRevision unchanged",
@@ -107,7 +107,7 @@ func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
 			safeRevision:       1000,
 			wantMaxModRevision: 500,
 			wantRevision:       900,
-			wantResponseRev:    900,
+			wantResponseRev:    1000,
 		},
 		{
 			name:              "exact-RV below compacted returns error",
@@ -125,7 +125,7 @@ func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
 			compactedRevision:  100,
 			wantMaxModRevision: 0,
 			wantRevision:       100,
-			wantResponseRev:    100,
+			wantResponseRev:    1000,
 		},
 		{
 			name:               "SafeRevision zero does not set MaxModRevision",
@@ -165,25 +165,14 @@ func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
 				t.Fatal("expected compacted error but did not get one")
 			}
 
-			var responseRevision int64
+			responseRevision := tt.safeRevision
 			if request.Revision == 0 {
-				responseRevision = tt.safeRevision
-
-				if responseRevision > 0 && responseRevision < tt.compactedRevision {
-					responseRevision = tt.compactedRevision
-				}
 
 				if responseRevision > 0 {
 					if request.MaxModRevision == 0 || request.MaxModRevision > responseRevision {
 						request.MaxModRevision = responseRevision
 					}
 				}
-			} else {
-				// Exact-RV path: use the requested revision for the
-				// response header. The request passes through unchanged
-				// to executeRangeInTxn which uses the kv_events DISTINCT ON
-				// path to reconstruct point-in-time state.
-				responseRevision = request.Revision
 			}
 
 			assert.Equal(t, tt.wantMaxModRevision, request.MaxModRevision, "MaxModRevision")
@@ -196,28 +185,23 @@ func TestRange_MaxModRevisionCappedAtSafeRevision(t *testing.T) {
 func TestRange_CompactedRevisionFloor(t *testing.T) {
 	t.Parallel()
 
-	// When SafeRevision < CompactedRevision, responseRevision should be
-	// raised to CompactedRevision, and MaxModRevision should follow.
+	// Local compaction metadata cannot raise the acquired durable read prefix.
 	request := &etcdserverpb.RangeRequest{
 		Key:      []byte("key"),
 		RangeEnd: []byte("key2"),
 	}
 
 	safeRevision := int64(50)
-	compactedRevision := int64(100)
 
 	responseRevision := safeRevision
-	if responseRevision > 0 && responseRevision < compactedRevision {
-		responseRevision = compactedRevision
-	}
 	if responseRevision > 0 {
 		if request.MaxModRevision == 0 || request.MaxModRevision > responseRevision {
 			request.MaxModRevision = responseRevision
 		}
 	}
 
-	assert.Equal(t, int64(100), responseRevision, "responseRevision")
-	assert.Equal(t, int64(100), request.MaxModRevision, "MaxModRevision")
+	assert.Equal(t, int64(50), responseRevision, "responseRevision")
+	assert.Equal(t, int64(50), request.MaxModRevision, "MaxModRevision")
 }
 
 func TestRange_ExactRevisionCompactedRejection(t *testing.T) {

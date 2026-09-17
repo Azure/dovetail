@@ -52,3 +52,84 @@ message GetWatermarkResponse {
     // Current visible revision (watermark)
     int64 watermark = 1;
 }
+
+// Dormant internal protocol v2. Registration is explicit; the legacy service
+// above remains unchanged until coordinated cutover. No etcd headers change.
+service FencedRevisionService {
+    rpc Allocate(FencedRevisionAllocateRequest) returns (FencedRevisionAllocateResponse);
+    rpc Complete(FencedRevisionCompleteRequest) returns (FencedRevisionAck);
+    rpc GetState(FencedRevisionStateRequest) returns (FencedRevisionStateResponse);
+    rpc RequestRecovery(FencedRevisionRecoveryRequest) returns (FencedRevisionAck);
+}
+
+message FencedRevisionToken {
+    int64 epoch = 1;
+    string owner = 2;
+}
+
+message FencedRevisionClaim {
+    int64 id = 1;
+    string owner = 2;
+}
+
+message FencedRevisionState {
+    bool active = 1;
+    FencedRevisionToken token = 2;
+    FencedRevisionClaim claim = 3;
+    bool open = 4;
+    bool ready = 5;
+    int64 floor = 6;
+    int64 reserved_through = 7;
+    int64 visible_revision = 8;
+}
+
+message FencedRevisionAllocateRequest {
+    uint32 protocol_version = 1;
+    FencedRevisionToken expected_token = 2;
+    uint64 count = 3;
+}
+
+message FencedRevisionReservation {
+    FencedRevisionToken token = 1;
+    int64 start = 2;
+    int64 end_exclusive = 3;
+}
+
+message FencedRevisionAllocateResponse {
+    uint32 protocol_version = 1;
+    FencedRevisionReservation reservation = 2;
+}
+
+message FencedRevisionCompleteRequest {
+    uint32 protocol_version = 1;
+    FencedRevisionToken expected_token = 2;
+    // At most 4096 entries. The server accepts or rejects the entire batch.
+    repeated int64 revisions = 3;
+}
+
+message FencedRevisionAck {
+    uint32 protocol_version = 1;
+    FencedRevisionToken token = 2;
+}
+
+message FencedRevisionStateRequest {
+    uint32 protocol_version = 1;
+}
+
+message FencedRevisionStateResponse {
+    uint32 protocol_version = 1;
+    FencedRevisionState state = 2;
+}
+
+enum FencedRevisionRecoveryReason {
+    FENCED_REVISION_RECOVERY_UNSPECIFIED = 0;
+    FENCED_REVISION_RECOVERY_UNKNOWN_OUTCOME = 1;
+    FENCED_REVISION_RECOVERY_STUCK_ALLOCATION = 2;
+    FENCED_REVISION_RECOVERY_COMPLETION_BUDGET = 3;
+}
+
+message FencedRevisionRecoveryRequest {
+    uint32 protocol_version = 1;
+    FencedRevisionToken expected_token = 2;
+    FencedRevisionRecoveryReason reason = 3;
+}

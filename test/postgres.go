@@ -159,6 +159,14 @@ func (p *postgres) Pool() *pgxpool.Pool {
 // ClearData clears all data from the tables and resets sequences
 func (p *postgres) ClearData() error {
 	ctx := context.Background()
+	// This fixture owns a disposable database with all its servers stopped.
+	// Remove the whole fencing catalog together, never rewind a retained epoch.
+	if _, err := p.pool.Exec(ctx, `DROP TABLE IF EXISTS revision_admission,revision_allocator,revision_epoch;
+		ALTER TABLE revision_watermark DROP COLUMN IF EXISTS epoch, DROP COLUMN IF EXISTS owner;
+		ALTER TABLE cluster_leader DROP COLUMN IF EXISTS epoch, DROP COLUMN IF EXISTS claim_id, DROP COLUMN IF EXISTS ready`); err != nil {
+		return err
+	}
+	p.pool.Reset()
 
 	// Truncate data tables (including event-based storage model tables)
 	if _, err := p.pool.Exec(ctx, "TRUNCATE TABLE cluster_metadata"); err != nil {

@@ -115,6 +115,19 @@ services:
     networks:
       - dovetail-citus-net
 
+  fencing-init:
+    build: .
+    entrypoint: ["/dovetail-ctl"]
+    command: ["db", "fencing-init", "--confirm-offline", "--dsn=postgres://postgres:postgres@citus-coordinator:5432/dovetail?sslmode=disable"]
+    environment:
+      GOLANG_PROTOBUF_REGISTRATION_CONFLICT: warn
+    depends_on:
+      citus-init:
+        condition: service_completed_successfully
+    restart: "no"
+    networks:
+      - dovetail-citus-net
+
   dovetail:
     build: .
     container_name: dovetail-citus-server
@@ -141,7 +154,7 @@ services:
     volumes:
       - ./certs:/etc/dovetail/certs:ro
     depends_on:
-      citus-init:
+      fencing-init:
         condition: service_completed_successfully
     restart: unless-stopped
     networks:

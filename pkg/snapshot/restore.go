@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/backend/postgres"
+
 	"github.com/Azure/dovetail/proto/etcd/leasepb"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -21,7 +24,8 @@ type RestoreOptions struct {
 	Force bool
 
 	// DryRun reports what would be restored without modifying the database.
-	DryRun bool
+	DryRun         bool
+	ConfirmOffline bool
 }
 
 // Restorer restores etcd bbolt snapshots into dovetail's PostgreSQL backend.
@@ -52,6 +56,18 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 		return r.dryRun(reader)
 	}
 
+	manager, err := postgres.NewRevisionCoordinator(ctx, r.pool, backend.RevisionExecutionLimits{MaxStatements: 16, StatementTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second})
+	if err != nil {
+		return err
+	}
+	state, err := manager.LoadRevisionState(ctx)
+	if err != nil {
+		return err
+	}
+	if state.Active && !r.opts.ConfirmOffline {
+		return backend.ErrRevisionOfflineRequired
+	}
+
 	// Check if data exists
 	hasData, err := r.hasExistingData(ctx)
 	if err != nil {
@@ -62,10 +78,11 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 		if !r.opts.Force {
 			return errors.New("database contains existing data; use --force to clear and restore")
 		}
-		// Clear existing data
-		if err := r.clearData(ctx); err != nil {
-			return fmt.Errorf("failed to clear existing data: %w", err)
-		}
+	}
+	if state.Active {
+		return manager.RunOfflineRevisionMaintenance(ctx, r.opts.ConfirmOffline, func(tx pgx.Tx) (int64, error) {
+			return r.restoreTransaction(ctx, tx, reader, hasData, true)
+		})
 	}
 
 	// Begin a transaction for the restore
@@ -74,6 +91,19 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer tx.Rollback(ctx)
+	if _, err := r.restoreTransaction(ctx, tx, reader, hasData, false); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (r *Restorer) restoreTransaction(ctx context.Context, tx pgx.Tx, reader *Reader, clear, fenced bool) (int64, error) {
+	if clear {
+		if err := r.clearData(ctx, tx); err != nil {
+			return 0, err
+		}
+	}
+	var err error
 
 	// Track statistics
 	var eventCount, leaseCount int64
@@ -87,9 +117,7 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 		eventCount++
 		eventID := eventCount // Use sequential event IDs
 
-		if entry.MainRev > maxRevision {
-			maxRevision = entry.MainRev
-		}
+		maxRevision = max(maxRevision, entry.MainRev, entry.KV.ModRevision, entry.KV.CreateRevision)
 		if eventID > maxEventID {
 			maxEventID = eventID
 		}
@@ -167,7 +195,7 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("failed to restore events: %w", err)
+		return 0, fmt.Errorf("failed to restore events: %w", err)
 	}
 
 	// Insert kv_latest entries
@@ -179,7 +207,7 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		`, []byte(keyStr), info.eventID, info.revision, info.modRevision, info.createRevision, info.leaseID, info.version, info.eventType, info.prevEventID)
 		if err != nil {
-			return fmt.Errorf("failed to insert latest entry for key: %w", err)
+			return 0, fmt.Errorf("failed to insert latest entry for key: %w", err)
 		}
 	}
 
@@ -201,13 +229,13 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("failed to restore leases: %w", err)
+		return 0, fmt.Errorf("failed to restore leases: %w", err)
 	}
 
 	// Get metadata for compaction info
 	meta, err := reader.GetMetadata()
 	if err != nil {
-		return fmt.Errorf("failed to get snapshot metadata: %w", err)
+		return 0, fmt.Errorf("failed to get snapshot metadata: %w", err)
 	}
 
 	// Update compaction state
@@ -217,41 +245,37 @@ func (r *Restorer) Restore(ctx context.Context, snapshotPath string) error {
 		ON CONFLICT (id) DO UPDATE SET compacted_revision = $1
 	`, meta.FinishedCompactRev)
 	if err != nil {
-		return fmt.Errorf("failed to update compaction state: %w", err)
+		return 0, fmt.Errorf("failed to update compaction state: %w", err)
 	}
 
 	// Reset the event_id sequence to continue from max
 	if maxEventID > 0 {
-		_, err = tx.Exec(ctx, `SELECT setval('kv_events_event_id_seq', $1, true)`, maxEventID)
+		_, err = tx.Exec(ctx, `SELECT setval('kv_events_event_id_seq', GREATEST(last_value,$1), true) FROM kv_events_event_id_seq`, maxEventID)
 		if err != nil {
-			return fmt.Errorf("failed to reset event_id sequence: %w", err)
+			return 0, fmt.Errorf("failed to advance event_id sequence: %w", err)
 		}
 	}
 
 	// Reset the revision sequence to continue from max revision
-	if maxRevision > 0 {
+	if !fenced && maxRevision > 0 {
 		_, err = tx.Exec(ctx, `SELECT setval('revision_seq', $1, true)`, maxRevision)
 		if err != nil {
-			return fmt.Errorf("failed to reset revision sequence: %w", err)
+			return 0, fmt.Errorf("failed to reset revision sequence: %w", err)
 		}
 	}
 
+	if fenced {
+		return max(maxRevision, meta.FinishedCompactRev), nil
+	}
 	// Update revision watermark so the server reports the correct revision
 	_, err = tx.Exec(ctx, `
 		UPDATE revision_watermark SET visible_revision = $1, updated_at = NOW()
 	`, maxRevision)
 	if err != nil {
-		return fmt.Errorf("failed to update revision watermark: %w", err)
+		return 0, fmt.Errorf("failed to update revision watermark: %w", err)
 	}
 
-	// Commit the transaction
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("failed to commit transaction: %w", err)
-	}
-
-	fmt.Printf("Restored %d events and %d leases (max revision: %d)\n", eventCount, leaseCount, maxRevision)
-
-	return nil
+	return maxRevision, nil
 }
 
 type latestEventInfo struct {
@@ -276,13 +300,7 @@ func (r *Restorer) hasExistingData(ctx context.Context) (bool, error) {
 }
 
 // clearData removes all existing data from the database.
-func (r *Restorer) clearData(ctx context.Context) error {
-	// Use a transaction for atomicity
-	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer tx.Rollback(ctx)
+func (r *Restorer) clearData(ctx context.Context, tx pgx.Tx) error {
 
 	// Clear tables in dependency order
 	tables := []string{
@@ -291,6 +309,7 @@ func (r *Restorer) clearData(ctx context.Context) error {
 		"kv_watch_index",
 		"kv_watch_sequences",
 		"kv_watch_registry",
+		"watch_registry_ack",
 		"kv_events",
 		"kv_leases",
 		"kv_compaction",
@@ -299,20 +318,8 @@ func (r *Restorer) clearData(ctx context.Context) error {
 	for _, table := range tables {
 		_, err := tx.Exec(ctx, fmt.Sprintf("TRUNCATE TABLE %s CASCADE", table))
 		if err != nil {
-			// Table might not exist in older schemas, continue
-			continue
+			return fmt.Errorf("clear snapshot table %s: %w", table, err)
 		}
-	}
-
-	// Reset sequences
-	_, _ = tx.Exec(ctx, `SELECT setval('kv_events_event_id_seq', 1, false)`)
-	_, _ = tx.Exec(ctx, `SELECT setval('revision_seq', 1, false)`)
-
-	// Reset revision watermark
-	_, _ = tx.Exec(ctx, `UPDATE revision_watermark SET visible_revision = 0, updated_at = NOW()`)
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("failed to commit clear data: %w", err)
 	}
 
 	return nil

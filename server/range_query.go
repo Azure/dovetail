@@ -20,10 +20,17 @@ import (
 func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.RangeRequest, responseRevision int64, allowShadowServe bool) (*etcdserverpb.RangeResponse, error) {
 	request = normalizeRangeRequestRevision(request)
 	resp := &etcdserverpb.RangeResponse{Header: newResponseHeaderRevision(s.clusterInfo, responseRevision)}
+	if request.Revision == 0 && responseRevision == 0 {
+		// Epoch zero's empty prefix is not the direct-query "uncapped" sentinel.
+		if carrier := directRangeCarrierFromContext(ctx); carrier != nil {
+			carrier.start(resp.Header)
+		}
+		return resp, nil
+	}
 
 	// Latest Range queries are served directly from kv_latest. The backend
-	// reconstructs ahead-of-SafeRevision rows for leaders before applying range
-	// semantics; followers intentionally use their latest local view.
+	// reconstructs ahead-of-SafeRevision rows before applying range semantics.
+	// Fenced followers apply the same cap as leaders.
 	if request.Revision == 0 && len(request.RangeEnd) > 0 {
 		if store, ok := s.store.(*Store); ok {
 			if _, isPG := store.backend.(*postgres.Backend); isPG {
@@ -41,17 +48,9 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 				return nil, err
 			}
 			if found && event != nil {
-				// Filter tombstones
-				if event.EventType == backend.EventTypeDelete {
-					return resp, nil
-				}
-
-				// On the leader, kv_latest may contain keys committed
-				// out-of-order ahead of the watermark (SafeRevision).
-				// Fall back to kv_events for the version at or before
-				// the response revision. Skipped on followers where the
-				// watermark lags due to pg_notify propagation latency.
-				if !s.isFollower() && responseRevision > 0 && event.ModRevision > responseRevision {
+				// Physical commits ahead of the pinned prefix are not yet visible,
+				// regardless of whether this server is the leader or a follower.
+				if event.ModRevision > responseRevision {
 					fallbackEvent, fbErr := store.GetEventAtRevisionStateless(ctx, request.Key, responseRevision)
 					if fbErr != nil {
 						return nil, fbErr
@@ -60,6 +59,9 @@ func (s *Server) executeRangeInTxn(ctx context.Context, request *etcdserverpb.Ra
 						return resp, nil
 					}
 					event = fallbackEvent
+				}
+				if event.EventType == backend.EventTypeDelete {
+					return resp, nil
 				}
 
 				kv := &mvccpb.KeyValue{
@@ -280,10 +282,7 @@ func (s *Server) executeRangeDirect(ctx context.Context, request *etcdserverpb.R
 
 	// Single-hop direct-latest path: full serving data (including value) comes
 	// straight from kv_latest in a single hop (no second fetch from kv_events).
-	safeRevision := int64(0)
-	if !s.isFollower() {
-		safeRevision = responseRevision
-	}
+	safeRevision := responseRevision
 	if carrier := directRangeCarrierFromContext(ctx); carrier != nil && !request.CountOnly {
 		carrier.start(resp.Header)
 		count, hasMore, err := store.RangeLatestDirectEncoded(ctx, opts, safeRevision, carrier)

@@ -24,6 +24,58 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type FencedRevisionRecoveryReason int32
+
+const (
+	FencedRevisionRecoveryReason_FENCED_REVISION_RECOVERY_UNSPECIFIED       FencedRevisionRecoveryReason = 0
+	FencedRevisionRecoveryReason_FENCED_REVISION_RECOVERY_UNKNOWN_OUTCOME   FencedRevisionRecoveryReason = 1
+	FencedRevisionRecoveryReason_FENCED_REVISION_RECOVERY_STUCK_ALLOCATION  FencedRevisionRecoveryReason = 2
+	FencedRevisionRecoveryReason_FENCED_REVISION_RECOVERY_COMPLETION_BUDGET FencedRevisionRecoveryReason = 3
+)
+
+// Enum value maps for FencedRevisionRecoveryReason.
+var (
+	FencedRevisionRecoveryReason_name = map[int32]string{
+		0: "FENCED_REVISION_RECOVERY_UNSPECIFIED",
+		1: "FENCED_REVISION_RECOVERY_UNKNOWN_OUTCOME",
+		2: "FENCED_REVISION_RECOVERY_STUCK_ALLOCATION",
+		3: "FENCED_REVISION_RECOVERY_COMPLETION_BUDGET",
+	}
+	FencedRevisionRecoveryReason_value = map[string]int32{
+		"FENCED_REVISION_RECOVERY_UNSPECIFIED":       0,
+		"FENCED_REVISION_RECOVERY_UNKNOWN_OUTCOME":   1,
+		"FENCED_REVISION_RECOVERY_STUCK_ALLOCATION":  2,
+		"FENCED_REVISION_RECOVERY_COMPLETION_BUDGET": 3,
+	}
+)
+
+func (x FencedRevisionRecoveryReason) Enum() *FencedRevisionRecoveryReason {
+	p := new(FencedRevisionRecoveryReason)
+	*p = x
+	return p
+}
+
+func (x FencedRevisionRecoveryReason) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (FencedRevisionRecoveryReason) Descriptor() protoreflect.EnumDescriptor {
+	return file_revision_proto_enumTypes[0].Descriptor()
+}
+
+func (FencedRevisionRecoveryReason) Type() protoreflect.EnumType {
+	return &file_revision_proto_enumTypes[0]
+}
+
+func (x FencedRevisionRecoveryReason) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use FencedRevisionRecoveryReason.Descriptor instead.
+func (FencedRevisionRecoveryReason) EnumDescriptor() ([]byte, []int) {
+	return file_revision_proto_rawDescGZIP(), []int{0}
+}
+
 type AllocateRevisionsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Number of revisions to allocate (typically 1 for single operations)
@@ -294,6 +346,651 @@ func (x *GetWatermarkResponse) GetWatermark() int64 {
 	return 0
 }
 
+type FencedRevisionToken struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Epoch         int64                  `protobuf:"varint,1,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	Owner         string                 `protobuf:"bytes,2,opt,name=owner,proto3" json:"owner,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FencedRevisionToken) Reset() {
+	*x = FencedRevisionToken{}
+	mi := &file_revision_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FencedRevisionToken) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FencedRevisionToken) ProtoMessage() {}
+
+func (x *FencedRevisionToken) ProtoReflect() protoreflect.Message {
+	mi := &file_revision_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FencedRevisionToken.ProtoReflect.Descriptor instead.
+func (*FencedRevisionToken) Descriptor() ([]byte, []int) {
+	return file_revision_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *FencedRevisionToken) GetEpoch() int64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *FencedRevisionToken) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
+}
+
+type FencedRevisionClaim struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            int64                  `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
+	Owner         string                 `protobuf:"bytes,2,opt,name=owner,proto3" json:"owner,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FencedRevisionClaim) Reset() {
+	*x = FencedRevisionClaim{}
+	mi := &file_revision_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FencedRevisionClaim) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FencedRevisionClaim) ProtoMessage() {}
+
+func (x *FencedRevisionClaim) ProtoReflect() protoreflect.Message {
+	mi := &file_revision_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FencedRevisionClaim.ProtoReflect.Descriptor instead.
+func (*FencedRevisionClaim) Descriptor() ([]byte, []int) {
+	return file_revision_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *FencedRevisionClaim) GetId() int64 {
+	if x != nil {
+		return x.Id
+	}
+	return 0
+}
+
+func (x *FencedRevisionClaim) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
+}
+
+type FencedRevisionState struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Active          bool                   `protobuf:"varint,1,opt,name=active,proto3" json:"active,omitempty"`
+	Token           *FencedRevisionToken   `protobuf:"bytes,2,opt,name=token,proto3" json:"token,omitempty"`
+	Claim           *FencedRevisionClaim   `protobuf:"bytes,3,opt,name=claim,proto3" json:"claim,omitempty"`
+	Open            bool                   `protobuf:"varint,4,opt,name=open,proto3" json:"open,omitempty"`
+	Ready           bool                   `protobuf:"varint,5,opt,name=ready,proto3" json:"ready,omitempty"`
+	Floor           int64                  `protobuf:"varint,6,opt,name=floor,proto3" json:"floor,omitempty"`
+	ReservedThrough int64                  `protobuf:"varint,7,opt,name=reserved_through,json=reservedThrough,proto3" json:"reserved_through,omitempty"`
+	VisibleRevision int64                  `protobuf:"varint,8,opt,name=visible_revision,json=visibleRevision,proto3" json:"visible_revision,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *FencedRevisionState) Reset() {
+	*x = FencedRevisionState{}
+	mi := &file_revision_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FencedRevisionState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FencedRevisionState) ProtoMessage() {}
+
+func (x *FencedRevisionState) ProtoReflect() protoreflect.Message {
+	mi := &file_revision_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FencedRevisionState.ProtoReflect.Descriptor instead.
+func (*FencedRevisionState) Descriptor() ([]byte, []int) {
+	return file_revision_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *FencedRevisionState) GetActive() bool {
+	if x != nil {
+		return x.Active
+	}
+	return false
+}
+
+func (x *FencedRevisionState) GetToken() *FencedRevisionToken {
+	if x != nil {
+		return x.Token
+	}
+	return nil
+}
+
+func (x *FencedRevisionState) GetClaim() *FencedRevisionClaim {
+	if x != nil {
+		return x.Claim
+	}
+	return nil
+}
+
+func (x *FencedRevisionState) GetOpen() bool {
+	if x != nil {
+		return x.Open
+	}
+	return false
+}
+
+func (x *FencedRevisionState) GetReady() bool {
+	if x != nil {
+		return x.Ready
+	}
+	return false
+}
+
+func (x *FencedRevisionState) GetFloor() int64 {
+	if x != nil {
+		return x.Floor
+	}
+	return 0
+}
+
+func (x *FencedRevisionState) GetReservedThrough() int64 {
+	if x != nil {
+		return x.ReservedThrough
+	}
+	return 0
+}
+
+func (x *FencedRevisionState) GetVisibleRevision() int64 {
+	if x != nil {
+		return x.VisibleRevision
+	}
+	return 0
+}
+
+type FencedRevisionAllocateRequest struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	ProtocolVersion uint32                 `protobuf:"varint,1,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
+	ExpectedToken   *FencedRevisionToken   `protobuf:"bytes,2,opt,name=expected_token,json=expectedToken,proto3" json:"expected_token,omitempty"`
+	Count           uint64                 `protobuf:"varint,3,opt,name=count,proto3" json:"count,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *FencedRevisionAllocateRequest) Reset() {
+	*x = FencedRevisionAllocateRequest{}
+	mi := &file_revision_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FencedRevisionAllocateRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FencedRevisionAllocateRequest) ProtoMessage() {}
+
+func (x *FencedRevisionAllocateRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_revision_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FencedRevisionAllocateRequest.ProtoReflect.Descriptor instead.
+func (*FencedRevisionAllocateRequest) Descriptor() ([]byte, []int) {
+	return file_revision_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *FencedRevisionAllocateRequest) GetProtocolVersion() uint32 {
+	if x != nil {
+		return x.ProtocolVersion
+	}
+	return 0
+}
+
+func (x *FencedRevisionAllocateRequest) GetExpectedToken() *FencedRevisionToken {
+	if x != nil {
+		return x.ExpectedToken
+	}
+	return nil
+}
+
+func (x *FencedRevisionAllocateRequest) GetCount() uint64 {
+	if x != nil {
+		return x.Count
+	}
+	return 0
+}
+
+type FencedRevisionReservation struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Token         *FencedRevisionToken   `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	Start         int64                  `protobuf:"varint,2,opt,name=start,proto3" json:"start,omitempty"`
+	EndExclusive  int64                  `protobuf:"varint,3,opt,name=end_exclusive,json=endExclusive,proto3" json:"end_exclusive,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FencedRevisionReservation) Reset() {
+	*x = FencedRevisionReservation{}
+	mi := &file_revision_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FencedRevisionReservation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FencedRevisionReservation) ProtoMessage() {}
+
+func (x *FencedRevisionReservation) ProtoReflect() protoreflect.Message {
+	mi := &file_revision_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FencedRevisionReservation.ProtoReflect.Descriptor instead.
+func (*FencedRevisionReservation) Descriptor() ([]byte, []int) {
+	return file_revision_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *FencedRevisionReservation) GetToken() *FencedRevisionToken {
+	if x != nil {
+		return x.Token
+	}
+	return nil
+}
+
+func (x *FencedRevisionReservation) GetStart() int64 {
+	if x != nil {
+		return x.Start
+	}
+	return 0
+}
+
+func (x *FencedRevisionReservation) GetEndExclusive() int64 {
+	if x != nil {
+		return x.EndExclusive
+	}
+	return 0
+}
+
+type FencedRevisionAllocateResponse struct {
+	state           protoimpl.MessageState     `protogen:"open.v1"`
+	ProtocolVersion uint32                     `protobuf:"varint,1,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
+	Reservation     *FencedRevisionReservation `protobuf:"bytes,2,opt,name=reservation,proto3" json:"reservation,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *FencedRevisionAllocateResponse) Reset() {
+	*x = FencedRevisionAllocateResponse{}
+	mi := &file_revision_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FencedRevisionAllocateResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FencedRevisionAllocateResponse) ProtoMessage() {}
+
+func (x *FencedRevisionAllocateResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_revision_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FencedRevisionAllocateResponse.ProtoReflect.Descriptor instead.
+func (*FencedRevisionAllocateResponse) Descriptor() ([]byte, []int) {
+	return file_revision_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *FencedRevisionAllocateResponse) GetProtocolVersion() uint32 {
+	if x != nil {
+		return x.ProtocolVersion
+	}
+	return 0
+}
+
+func (x *FencedRevisionAllocateResponse) GetReservation() *FencedRevisionReservation {
+	if x != nil {
+		return x.Reservation
+	}
+	return nil
+}
+
+type FencedRevisionCompleteRequest struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	ProtocolVersion uint32                 `protobuf:"varint,1,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
+	ExpectedToken   *FencedRevisionToken   `protobuf:"bytes,2,opt,name=expected_token,json=expectedToken,proto3" json:"expected_token,omitempty"`
+	// At most 4096 entries. The server accepts or rejects the entire batch.
+	Revisions     []int64 `protobuf:"varint,3,rep,packed,name=revisions,proto3" json:"revisions,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FencedRevisionCompleteRequest) Reset() {
+	*x = FencedRevisionCompleteRequest{}
+	mi := &file_revision_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FencedRevisionCompleteRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FencedRevisionCompleteRequest) ProtoMessage() {}
+
+func (x *FencedRevisionCompleteRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_revision_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FencedRevisionCompleteRequest.ProtoReflect.Descriptor instead.
+func (*FencedRevisionCompleteRequest) Descriptor() ([]byte, []int) {
+	return file_revision_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *FencedRevisionCompleteRequest) GetProtocolVersion() uint32 {
+	if x != nil {
+		return x.ProtocolVersion
+	}
+	return 0
+}
+
+func (x *FencedRevisionCompleteRequest) GetExpectedToken() *FencedRevisionToken {
+	if x != nil {
+		return x.ExpectedToken
+	}
+	return nil
+}
+
+func (x *FencedRevisionCompleteRequest) GetRevisions() []int64 {
+	if x != nil {
+		return x.Revisions
+	}
+	return nil
+}
+
+type FencedRevisionAck struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	ProtocolVersion uint32                 `protobuf:"varint,1,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
+	Token           *FencedRevisionToken   `protobuf:"bytes,2,opt,name=token,proto3" json:"token,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *FencedRevisionAck) Reset() {
+	*x = FencedRevisionAck{}
+	mi := &file_revision_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FencedRevisionAck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FencedRevisionAck) ProtoMessage() {}
+
+func (x *FencedRevisionAck) ProtoReflect() protoreflect.Message {
+	mi := &file_revision_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FencedRevisionAck.ProtoReflect.Descriptor instead.
+func (*FencedRevisionAck) Descriptor() ([]byte, []int) {
+	return file_revision_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *FencedRevisionAck) GetProtocolVersion() uint32 {
+	if x != nil {
+		return x.ProtocolVersion
+	}
+	return 0
+}
+
+func (x *FencedRevisionAck) GetToken() *FencedRevisionToken {
+	if x != nil {
+		return x.Token
+	}
+	return nil
+}
+
+type FencedRevisionStateRequest struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	ProtocolVersion uint32                 `protobuf:"varint,1,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *FencedRevisionStateRequest) Reset() {
+	*x = FencedRevisionStateRequest{}
+	mi := &file_revision_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FencedRevisionStateRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FencedRevisionStateRequest) ProtoMessage() {}
+
+func (x *FencedRevisionStateRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_revision_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FencedRevisionStateRequest.ProtoReflect.Descriptor instead.
+func (*FencedRevisionStateRequest) Descriptor() ([]byte, []int) {
+	return file_revision_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *FencedRevisionStateRequest) GetProtocolVersion() uint32 {
+	if x != nil {
+		return x.ProtocolVersion
+	}
+	return 0
+}
+
+type FencedRevisionStateResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	ProtocolVersion uint32                 `protobuf:"varint,1,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
+	State           *FencedRevisionState   `protobuf:"bytes,2,opt,name=state,proto3" json:"state,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *FencedRevisionStateResponse) Reset() {
+	*x = FencedRevisionStateResponse{}
+	mi := &file_revision_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FencedRevisionStateResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FencedRevisionStateResponse) ProtoMessage() {}
+
+func (x *FencedRevisionStateResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_revision_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FencedRevisionStateResponse.ProtoReflect.Descriptor instead.
+func (*FencedRevisionStateResponse) Descriptor() ([]byte, []int) {
+	return file_revision_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *FencedRevisionStateResponse) GetProtocolVersion() uint32 {
+	if x != nil {
+		return x.ProtocolVersion
+	}
+	return 0
+}
+
+func (x *FencedRevisionStateResponse) GetState() *FencedRevisionState {
+	if x != nil {
+		return x.State
+	}
+	return nil
+}
+
+type FencedRevisionRecoveryRequest struct {
+	state           protoimpl.MessageState       `protogen:"open.v1"`
+	ProtocolVersion uint32                       `protobuf:"varint,1,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
+	ExpectedToken   *FencedRevisionToken         `protobuf:"bytes,2,opt,name=expected_token,json=expectedToken,proto3" json:"expected_token,omitempty"`
+	Reason          FencedRevisionRecoveryReason `protobuf:"varint,3,opt,name=reason,proto3,enum=dovetail.FencedRevisionRecoveryReason" json:"reason,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *FencedRevisionRecoveryRequest) Reset() {
+	*x = FencedRevisionRecoveryRequest{}
+	mi := &file_revision_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FencedRevisionRecoveryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FencedRevisionRecoveryRequest) ProtoMessage() {}
+
+func (x *FencedRevisionRecoveryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_revision_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FencedRevisionRecoveryRequest.ProtoReflect.Descriptor instead.
+func (*FencedRevisionRecoveryRequest) Descriptor() ([]byte, []int) {
+	return file_revision_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *FencedRevisionRecoveryRequest) GetProtocolVersion() uint32 {
+	if x != nil {
+		return x.ProtocolVersion
+	}
+	return 0
+}
+
+func (x *FencedRevisionRecoveryRequest) GetExpectedToken() *FencedRevisionToken {
+	if x != nil {
+		return x.ExpectedToken
+	}
+	return nil
+}
+
+func (x *FencedRevisionRecoveryRequest) GetReason() FencedRevisionRecoveryReason {
+	if x != nil {
+		return x.Reason
+	}
+	return FencedRevisionRecoveryReason_FENCED_REVISION_RECOVERY_UNSPECIFIED
+}
+
 var File_revision_proto protoreflect.FileDescriptor
 
 const file_revision_proto_rawDesc = "" +
@@ -310,11 +1007,63 @@ const file_revision_proto_rawDesc = "" +
 	"\twatermark\x18\x01 \x01(\x03R\twatermark\"\x15\n" +
 	"\x13GetWatermarkRequest\"4\n" +
 	"\x14GetWatermarkResponse\x12\x1c\n" +
-	"\twatermark\x18\x01 \x01(\x03R\twatermark2\x8d\x02\n" +
+	"\twatermark\x18\x01 \x01(\x03R\twatermark\"A\n" +
+	"\x13FencedRevisionToken\x12\x14\n" +
+	"\x05epoch\x18\x01 \x01(\x03R\x05epoch\x12\x14\n" +
+	"\x05owner\x18\x02 \x01(\tR\x05owner\";\n" +
+	"\x13FencedRevisionClaim\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\x03R\x02id\x12\x14\n" +
+	"\x05owner\x18\x02 \x01(\tR\x05owner\"\xad\x02\n" +
+	"\x13FencedRevisionState\x12\x16\n" +
+	"\x06active\x18\x01 \x01(\bR\x06active\x123\n" +
+	"\x05token\x18\x02 \x01(\v2\x1d.dovetail.FencedRevisionTokenR\x05token\x123\n" +
+	"\x05claim\x18\x03 \x01(\v2\x1d.dovetail.FencedRevisionClaimR\x05claim\x12\x12\n" +
+	"\x04open\x18\x04 \x01(\bR\x04open\x12\x14\n" +
+	"\x05ready\x18\x05 \x01(\bR\x05ready\x12\x14\n" +
+	"\x05floor\x18\x06 \x01(\x03R\x05floor\x12)\n" +
+	"\x10reserved_through\x18\a \x01(\x03R\x0freservedThrough\x12)\n" +
+	"\x10visible_revision\x18\b \x01(\x03R\x0fvisibleRevision\"\xa6\x01\n" +
+	"\x1dFencedRevisionAllocateRequest\x12)\n" +
+	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x12D\n" +
+	"\x0eexpected_token\x18\x02 \x01(\v2\x1d.dovetail.FencedRevisionTokenR\rexpectedToken\x12\x14\n" +
+	"\x05count\x18\x03 \x01(\x04R\x05count\"\x8b\x01\n" +
+	"\x19FencedRevisionReservation\x123\n" +
+	"\x05token\x18\x01 \x01(\v2\x1d.dovetail.FencedRevisionTokenR\x05token\x12\x14\n" +
+	"\x05start\x18\x02 \x01(\x03R\x05start\x12#\n" +
+	"\rend_exclusive\x18\x03 \x01(\x03R\fendExclusive\"\x92\x01\n" +
+	"\x1eFencedRevisionAllocateResponse\x12)\n" +
+	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x12E\n" +
+	"\vreservation\x18\x02 \x01(\v2#.dovetail.FencedRevisionReservationR\vreservation\"\xae\x01\n" +
+	"\x1dFencedRevisionCompleteRequest\x12)\n" +
+	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x12D\n" +
+	"\x0eexpected_token\x18\x02 \x01(\v2\x1d.dovetail.FencedRevisionTokenR\rexpectedToken\x12\x1c\n" +
+	"\trevisions\x18\x03 \x03(\x03R\trevisions\"s\n" +
+	"\x11FencedRevisionAck\x12)\n" +
+	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x123\n" +
+	"\x05token\x18\x02 \x01(\v2\x1d.dovetail.FencedRevisionTokenR\x05token\"G\n" +
+	"\x1aFencedRevisionStateRequest\x12)\n" +
+	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\"}\n" +
+	"\x1bFencedRevisionStateResponse\x12)\n" +
+	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x123\n" +
+	"\x05state\x18\x02 \x01(\v2\x1d.dovetail.FencedRevisionStateR\x05state\"\xd0\x01\n" +
+	"\x1dFencedRevisionRecoveryRequest\x12)\n" +
+	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x12D\n" +
+	"\x0eexpected_token\x18\x02 \x01(\v2\x1d.dovetail.FencedRevisionTokenR\rexpectedToken\x12>\n" +
+	"\x06reason\x18\x03 \x01(\x0e2&.dovetail.FencedRevisionRecoveryReasonR\x06reason*\xd5\x01\n" +
+	"\x1cFencedRevisionRecoveryReason\x12(\n" +
+	"$FENCED_REVISION_RECOVERY_UNSPECIFIED\x10\x00\x12,\n" +
+	"(FENCED_REVISION_RECOVERY_UNKNOWN_OUTCOME\x10\x01\x12-\n" +
+	")FENCED_REVISION_RECOVERY_STUCK_ALLOCATION\x10\x02\x12.\n" +
+	"*FENCED_REVISION_RECOVERY_COMPLETION_BUDGET\x10\x032\x8d\x02\n" +
 	"\x0fRevisionService\x12\\\n" +
 	"\x11AllocateRevisions\x12\".dovetail.AllocateRevisionsRequest\x1a#.dovetail.AllocateRevisionsResponse\x12M\n" +
 	"\fMarkComplete\x12\x1d.dovetail.MarkCompleteRequest\x1a\x1e.dovetail.MarkCompleteResponse\x12M\n" +
-	"\fGetWatermark\x12\x1d.dovetail.GetWatermarkRequest\x1a\x1e.dovetail.GetWatermarkResponseB!Z\x1fgithub.com/Azure/dovetail/protob\x06proto3"
+	"\fGetWatermark\x12\x1d.dovetail.GetWatermarkRequest\x1a\x1e.dovetail.GetWatermarkResponse2\xfa\x02\n" +
+	"\x15FencedRevisionService\x12]\n" +
+	"\bAllocate\x12'.dovetail.FencedRevisionAllocateRequest\x1a(.dovetail.FencedRevisionAllocateResponse\x12P\n" +
+	"\bComplete\x12'.dovetail.FencedRevisionCompleteRequest\x1a\x1b.dovetail.FencedRevisionAck\x12W\n" +
+	"\bGetState\x12$.dovetail.FencedRevisionStateRequest\x1a%.dovetail.FencedRevisionStateResponse\x12W\n" +
+	"\x0fRequestRecovery\x12'.dovetail.FencedRevisionRecoveryRequest\x1a\x1b.dovetail.FencedRevisionAckB!Z\x1fgithub.com/Azure/dovetail/protob\x06proto3"
 
 var (
 	file_revision_proto_rawDescOnce sync.Once
@@ -328,27 +1077,58 @@ func file_revision_proto_rawDescGZIP() []byte {
 	return file_revision_proto_rawDescData
 }
 
-var file_revision_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
+var file_revision_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_revision_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_revision_proto_goTypes = []any{
-	(*AllocateRevisionsRequest)(nil),  // 0: dovetail.AllocateRevisionsRequest
-	(*AllocateRevisionsResponse)(nil), // 1: dovetail.AllocateRevisionsResponse
-	(*MarkCompleteRequest)(nil),       // 2: dovetail.MarkCompleteRequest
-	(*MarkCompleteResponse)(nil),      // 3: dovetail.MarkCompleteResponse
-	(*GetWatermarkRequest)(nil),       // 4: dovetail.GetWatermarkRequest
-	(*GetWatermarkResponse)(nil),      // 5: dovetail.GetWatermarkResponse
+	(FencedRevisionRecoveryReason)(0),      // 0: dovetail.FencedRevisionRecoveryReason
+	(*AllocateRevisionsRequest)(nil),       // 1: dovetail.AllocateRevisionsRequest
+	(*AllocateRevisionsResponse)(nil),      // 2: dovetail.AllocateRevisionsResponse
+	(*MarkCompleteRequest)(nil),            // 3: dovetail.MarkCompleteRequest
+	(*MarkCompleteResponse)(nil),           // 4: dovetail.MarkCompleteResponse
+	(*GetWatermarkRequest)(nil),            // 5: dovetail.GetWatermarkRequest
+	(*GetWatermarkResponse)(nil),           // 6: dovetail.GetWatermarkResponse
+	(*FencedRevisionToken)(nil),            // 7: dovetail.FencedRevisionToken
+	(*FencedRevisionClaim)(nil),            // 8: dovetail.FencedRevisionClaim
+	(*FencedRevisionState)(nil),            // 9: dovetail.FencedRevisionState
+	(*FencedRevisionAllocateRequest)(nil),  // 10: dovetail.FencedRevisionAllocateRequest
+	(*FencedRevisionReservation)(nil),      // 11: dovetail.FencedRevisionReservation
+	(*FencedRevisionAllocateResponse)(nil), // 12: dovetail.FencedRevisionAllocateResponse
+	(*FencedRevisionCompleteRequest)(nil),  // 13: dovetail.FencedRevisionCompleteRequest
+	(*FencedRevisionAck)(nil),              // 14: dovetail.FencedRevisionAck
+	(*FencedRevisionStateRequest)(nil),     // 15: dovetail.FencedRevisionStateRequest
+	(*FencedRevisionStateResponse)(nil),    // 16: dovetail.FencedRevisionStateResponse
+	(*FencedRevisionRecoveryRequest)(nil),  // 17: dovetail.FencedRevisionRecoveryRequest
 }
 var file_revision_proto_depIdxs = []int32{
-	0, // 0: dovetail.RevisionService.AllocateRevisions:input_type -> dovetail.AllocateRevisionsRequest
-	2, // 1: dovetail.RevisionService.MarkComplete:input_type -> dovetail.MarkCompleteRequest
-	4, // 2: dovetail.RevisionService.GetWatermark:input_type -> dovetail.GetWatermarkRequest
-	1, // 3: dovetail.RevisionService.AllocateRevisions:output_type -> dovetail.AllocateRevisionsResponse
-	3, // 4: dovetail.RevisionService.MarkComplete:output_type -> dovetail.MarkCompleteResponse
-	5, // 5: dovetail.RevisionService.GetWatermark:output_type -> dovetail.GetWatermarkResponse
-	3, // [3:6] is the sub-list for method output_type
-	0, // [0:3] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	7,  // 0: dovetail.FencedRevisionState.token:type_name -> dovetail.FencedRevisionToken
+	8,  // 1: dovetail.FencedRevisionState.claim:type_name -> dovetail.FencedRevisionClaim
+	7,  // 2: dovetail.FencedRevisionAllocateRequest.expected_token:type_name -> dovetail.FencedRevisionToken
+	7,  // 3: dovetail.FencedRevisionReservation.token:type_name -> dovetail.FencedRevisionToken
+	11, // 4: dovetail.FencedRevisionAllocateResponse.reservation:type_name -> dovetail.FencedRevisionReservation
+	7,  // 5: dovetail.FencedRevisionCompleteRequest.expected_token:type_name -> dovetail.FencedRevisionToken
+	7,  // 6: dovetail.FencedRevisionAck.token:type_name -> dovetail.FencedRevisionToken
+	9,  // 7: dovetail.FencedRevisionStateResponse.state:type_name -> dovetail.FencedRevisionState
+	7,  // 8: dovetail.FencedRevisionRecoveryRequest.expected_token:type_name -> dovetail.FencedRevisionToken
+	0,  // 9: dovetail.FencedRevisionRecoveryRequest.reason:type_name -> dovetail.FencedRevisionRecoveryReason
+	1,  // 10: dovetail.RevisionService.AllocateRevisions:input_type -> dovetail.AllocateRevisionsRequest
+	3,  // 11: dovetail.RevisionService.MarkComplete:input_type -> dovetail.MarkCompleteRequest
+	5,  // 12: dovetail.RevisionService.GetWatermark:input_type -> dovetail.GetWatermarkRequest
+	10, // 13: dovetail.FencedRevisionService.Allocate:input_type -> dovetail.FencedRevisionAllocateRequest
+	13, // 14: dovetail.FencedRevisionService.Complete:input_type -> dovetail.FencedRevisionCompleteRequest
+	15, // 15: dovetail.FencedRevisionService.GetState:input_type -> dovetail.FencedRevisionStateRequest
+	17, // 16: dovetail.FencedRevisionService.RequestRecovery:input_type -> dovetail.FencedRevisionRecoveryRequest
+	2,  // 17: dovetail.RevisionService.AllocateRevisions:output_type -> dovetail.AllocateRevisionsResponse
+	4,  // 18: dovetail.RevisionService.MarkComplete:output_type -> dovetail.MarkCompleteResponse
+	6,  // 19: dovetail.RevisionService.GetWatermark:output_type -> dovetail.GetWatermarkResponse
+	12, // 20: dovetail.FencedRevisionService.Allocate:output_type -> dovetail.FencedRevisionAllocateResponse
+	14, // 21: dovetail.FencedRevisionService.Complete:output_type -> dovetail.FencedRevisionAck
+	16, // 22: dovetail.FencedRevisionService.GetState:output_type -> dovetail.FencedRevisionStateResponse
+	14, // 23: dovetail.FencedRevisionService.RequestRecovery:output_type -> dovetail.FencedRevisionAck
+	17, // [17:24] is the sub-list for method output_type
+	10, // [10:17] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_revision_proto_init() }
@@ -361,13 +1141,14 @@ func file_revision_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_revision_proto_rawDesc), len(file_revision_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   6,
+			NumEnums:      1,
+			NumMessages:   17,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_revision_proto_goTypes,
 		DependencyIndexes: file_revision_proto_depIdxs,
+		EnumInfos:         file_revision_proto_enumTypes,
 		MessageInfos:      file_revision_proto_msgTypes,
 	}.Build()
 	File_revision_proto = out.File

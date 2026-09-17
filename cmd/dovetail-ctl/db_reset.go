@@ -9,6 +9,10 @@ import (
 	"fmt"
 	"time"
 
+	backendapi "github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/backend/postgres"
+	"github.com/jackc/pgx/v5"
+
 	"github.com/spf13/cobra"
 )
 
@@ -23,6 +27,7 @@ type ResetResult struct {
 func NewDBResetCommand() *cobra.Command {
 	var flags dbFlags
 	var force bool
+	var confirmOffline, dryRun bool
 	var confirmClusterID uint64
 
 	cmd := &cobra.Command{
@@ -33,11 +38,13 @@ func NewDBResetCommand() *cobra.Command {
 WARNING: This is a DESTRUCTIVE operation that will:
 - Delete ALL keys and events
 - Delete ALL leases
-- Reset ALL sequences and watermarks
+- Preserve monotonic revision fencing history on initialized databases
 - Preserve the cluster ID
 
 This operation requires both --force AND --confirm-cluster-id flags.
-The dovetail server must be stopped before running this command.
+ALL dovetail processes and other database writers must be stopped before running
+this command. Fenced databases also require --confirm-offline, an operator
+attestation rather than an automated proof of quiescence.
 
 Examples:
   # First, get the cluster ID
@@ -52,18 +59,24 @@ Examples:
 			if confirmClusterID == 0 {
 				return errors.New("--confirm-cluster-id flag is required for database reset")
 			}
-			return runDBReset(flags, confirmClusterID)
+			if dryRun {
+				cmd.Println("Dry-run: no connection or data changes.")
+				return nil
+			}
+			return runDBReset(flags, confirmClusterID, confirmOffline)
 		},
 	}
 
 	addCommonFlags(cmd, &flags)
 	cmd.Flags().BoolVar(&force, "force", false, "Required flag to confirm destructive operation")
+	cmd.Flags().BoolVar(&confirmOffline, "confirm-offline", false, "Attest all processes and writers are stopped (required for fenced databases)")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Report intent without connecting or changing data")
 	cmd.Flags().Uint64Var(&confirmClusterID, "confirm-cluster-id", 0, "Cluster ID to confirm reset (required)")
 
 	return cmd
 }
 
-func runDBReset(flags dbFlags, confirmClusterID uint64) error {
+func runDBReset(flags dbFlags, confirmClusterID uint64, confirmOffline bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), flags.timeout)
 	defer cancel()
 
@@ -80,6 +93,28 @@ func runDBReset(flags dbFlags, confirmClusterID uint64) error {
 	}
 
 	pool := backend.GetPool()
+	state, err := backend.RevisionManager().LoadRevisionState(ctx)
+	if err != nil {
+		return err
+	}
+	if state.Active {
+		if !confirmOffline {
+			return backendapi.ErrRevisionOfflineRequired
+		}
+		manager := backend.RevisionManager().(*postgres.RevisionCoordinator)
+		if err := manager.RunOfflineRevisionMaintenance(ctx, true, func(tx pgx.Tx) (int64, error) {
+			_, err := tx.Exec(ctx, `TRUNCATE kv_key_leases,kv_leases,kv_latest,kv_watch_index,kv_watch_sequences,kv_watch_registry,kv_events,watch_registry_ack`)
+			if err != nil {
+				return 0, err
+			}
+			_, err = tx.Exec(ctx, `UPDATE kv_compaction SET compacted_revision=0,updated_at=now() WHERE id=1`)
+			return state.ReservedThrough, err
+		}); err != nil {
+			return err
+		}
+		fmt.Println("Database reset complete. Cluster ID and monotonic revision floor preserved; admission remains closed until fenced startup.")
+		return nil
+	}
 
 	// Warning and countdown
 	fmt.Printf("\n")

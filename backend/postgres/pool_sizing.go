@@ -37,6 +37,7 @@ type PoolSizingOverrides struct {
 // ResolvedPoolSizing is the validated pool configuration derived from one total budget.
 // ReadEnvelopeMax includes ReadMax and WatchMax; it is counted once in Allocated.
 type ResolvedPoolSizing struct {
+	ControlMax        int32
 	Total             int32
 	WriteMax          int32
 	WriteMin          int32
@@ -55,11 +56,11 @@ type ResolvedPoolSizing struct {
 // ResolvePoolSizing derives pool defaults from total, overlays explicit settings,
 // and validates that the final pool footprint fits within total.
 func ResolvePoolSizing(total int32, overrides PoolSizingOverrides) (ResolvedPoolSizing, error) {
-	if total <= 0 {
+	if total <= DefaultControlMaxConns {
 		return ResolvedPoolSizing{}, fmt.Errorf("postgres max connections must be positive: %d", total)
 	}
 
-	maxima := apportionPoolMaxima(total)
+	maxima := apportionPoolMaxima(total - DefaultControlMaxConns)
 	writeMax, readEnvelopeMax, leaseMax := maxima[0], maxima[1], maxima[2]
 	if overrides.WriteMax.Set {
 		writeMax = overrides.WriteMax.Value
@@ -80,11 +81,11 @@ func ResolvePoolSizing(total int32, overrides PoolSizingOverrides) (ResolvedPool
 		return ResolvedPoolSizing{}, fmt.Errorf("lease pool maximum must not be negative: %d", leaseMax)
 	}
 
-	allocated64 := int64(writeMax) + int64(readEnvelopeMax) + int64(leaseMax)
+	allocated64 := int64(writeMax) + int64(readEnvelopeMax) + int64(leaseMax) + int64(DefaultControlMaxConns)
 	if allocated64 > int64(total) {
 		return ResolvedPoolSizing{}, fmt.Errorf(
-			"connection pool budget exceeds --postgres-max-connections: total=%d allocated=%d (write=%d read_envelope=%d lease=%d)",
-			total, allocated64, writeMax, readEnvelopeMax, leaseMax,
+			"connection pool budget exceeds --postgres-max-connections: total=%d allocated=%d (write=%d read_envelope=%d lease=%d control=%d)",
+			total, allocated64, writeMax, readEnvelopeMax, leaseMax, DefaultControlMaxConns,
 		)
 	}
 
@@ -138,6 +139,7 @@ func ResolvePoolSizing(total int32, overrides PoolSizingOverrides) (ResolvedPool
 
 	allocated := int32(allocated64)
 	return ResolvedPoolSizing{
+		ControlMax:        DefaultControlMaxConns,
 		Total:             total,
 		WriteMax:          writeMax,
 		WriteMin:          writeMin,

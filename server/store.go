@@ -83,6 +83,8 @@ func releaseTransaction(t *Transaction) {
 	t.pendingLeaseDeletes = t.pendingLeaseDeletes[:0]
 	t.pendingLeaseExpiryDeletes = t.pendingLeaseExpiryDeletes[:0]
 	t.backendTxn = nil
+	t.prepared = nil
+	t.revisionHandle = RevisionRuntimeHandle{}
 	t.prefetchedData = nil
 	t.store = nil
 	t.shadowGeneration = 0
@@ -118,9 +120,9 @@ type Storer interface {
 	DatabaseSize(ctx context.Context) (int64, error)
 
 	// Watch registry methods
-	RegisterExactWatch(key []byte) int64
-	RegisterPrefixWatch(prefix []byte) int64
-	RegisterRangeWatch(start, end []byte) int64
+	RegisterExactWatch(key []byte) (int64, error)
+	RegisterPrefixWatch(prefix []byte) (int64, error)
+	RegisterRangeWatch(start, end []byte) (int64, error)
 	UnregisterExactWatch(key []byte)
 	UnregisterPrefixWatch(prefix []byte)
 	UnregisterRangeWatch(start, end []byte)
@@ -145,8 +147,20 @@ type WatermarkSubscriber interface {
 }
 
 type Store struct {
-	backend    backend.Backend
-	instanceID string // Unique identifier for this instance in the cluster
+	operationMu          sync.Mutex
+	operationStopping    bool
+	operations           map[*revisionOperationPermit]struct{}
+	operationsDrained    chan struct{}
+	serverOwner          *Server // Installed before Open; Server owns the shared shutdown.
+	closeOnce            sync.Once
+	closeErr             error
+	revisionController   *RevisionController
+	revisionObserver     *RevisionObserver
+	retireMetadataToken  func(backend.RevisionToken, string)
+	watermarkSubscribers map[chan int64]struct{}
+	watermarkMu          sync.Mutex
+	backend              backend.Backend
+	instanceID           string // Unique identifier for this instance in the cluster
 
 	cancelFn context.CancelFunc
 
@@ -305,6 +319,9 @@ func (s *Store) Revision() int64 {
 }
 
 func (s *Store) NextRevision() (int64, int64, error) {
+	if s.revisionController != nil {
+		return 0, 0, backend.ErrRevisionFencingRequired
+	}
 	// Use RevisionSequencer for revision allocation if available
 	ctx, cancel := context.WithTimeout(context.Background(), nextRevisionTimeout)
 	defer cancel()
@@ -312,6 +329,9 @@ func (s *Store) NextRevision() (int64, int64, error) {
 }
 
 func (s *Store) MaxCommittedRevision() int64 {
+	if s.revisionObserver != nil {
+		return s.revisionObserver.VisibleRevision()
+	}
 	return s.maxCommittedRevision.Load()
 }
 
@@ -319,6 +339,9 @@ func (s *Store) MaxCommittedRevision() int64 {
 // Events at or below this revision are guaranteed to have all lower revisions committed.
 // This is used by the broadcaster to determine which events are safe to deliver.
 func (s *Store) SafeRevision() int64 {
+	if s.revisionObserver != nil {
+		return s.revisionObserver.VisibleRevision()
+	}
 	return s.revisionSequencer.SafeRevision()
 }
 
@@ -350,6 +373,9 @@ func (s *Store) recordCanonicalListTotalHit() {
 // deployment) is a writer whose shadow reflects all mutations; followers observe
 // only their own local commits and must never publish.
 func (s *Store) canPublishCanonicalShadow() bool {
+	if s.revisionController != nil {
+		return s.revisionController.IsLeader()
+	}
 	return s.leaderElection == nil || s.leaderElection.IsLeader()
 }
 
@@ -383,6 +409,9 @@ func (s *Store) stopCanonicalShadowOnLeadership() {
 // WaitForRevision blocks until SafeRevision >= rev or ctx is cancelled.
 // Used by the command queue to guarantee read-after-write consistency.
 func (s *Store) WaitForRevision(ctx context.Context, rev int64) error {
+	if s.revisionObserver != nil {
+		return s.revisionObserver.WaitForRevision(ctx, rev)
+	}
 	return s.revisionSequencer.WaitForRevision(ctx, rev)
 }
 
@@ -410,155 +439,29 @@ func (s *Store) SetMaxCommittedRevision(revision int64) {
 }
 
 func (s *Store) Open(ctx context.Context) error {
-	// Initialize revision from backend by finding the latest event key
-	// Event keys are formatted as /evt/<revision:8><count:4><sequence:4>
-	// We scan backwards from max revision to find the highest revision in use
-	snapshotStart := time.Now()
-	snapshot, err := s.backend.GetSnapshot(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to get snapshot for initialization: %w", err)
-	}
-	defer snapshot.Close()
-	logger.InfoContext(ctx, "Store opened", "section", "snapshot", "duration", time.Since(snapshotStart))
-
-	initRevisionStart := time.Now()
-	// For postgres backends, use efficient direct queries on kv_events table
-	// This avoids full table scans by using MAX/MIN aggregate queries (O(log n) with B-tree index)
-	if pgSnapshot, ok := snapshot.(*postgres.Snapshot); ok {
-		// Get max revision using efficient aggregate query
-		if maxRev, err := pgSnapshot.GetMaxRevision(ctx); err == nil && maxRev > 0 {
-			s.SetMaxCommittedRevision(maxRev)
-			logger.InfoContext(ctx, "Initialized revision from backend (postgres)",
-				"revision", maxRev)
-		}
-	}
-
-	// Ensure revision is at least 1 - etcd never returns revision 0
-	// Revision 0 is reserved for "unspecified" semantics in Kubernetes
-	if s.MaxCommittedRevision() == 0 {
-		s.SetMaxCommittedRevision(1)
-		logger.InfoContext(ctx, "Initialized revision to 1 (empty database)")
-		// Note: RevisionSequencer.Initialize() handles syncing the counter and watermark
-		// based on max(revision) from kv_events, so no manual sequencer advancement needed.
-	}
-
-	// Load compacted revision from backend
-	compactedRev := s.loadCompactedRevision(ctx)
-	logger.InfoContext(ctx, "Store opened", "section", "init_revision", "duration", time.Since(initRevisionStart))
-
-	logger.InfoContext(ctx, "Store opened",
-		"revision", s.Revision(),
-		"compactedRevision", compactedRev)
-
-	// Close snapshot early to release its REPEATABLE READ transaction and
-	// the ACCESS SHARE locks it holds on kv_events. Close() is idempotent,
-	// so the deferred close above is safe as a fallback.
-	snapshot.Close()
-
-	ctx, cancelFn := context.WithCancel(ctx)
-	s.cancelFn = cancelFn
-
-	// Propagate configurable parameters to sub-components before they are used.
-	// These values are set on the Store struct from Server.opts in NewServer()
-	// after NewStore() returns, so we push them here in Open() before first use.
-	if s.sequencerBatchSize > 0 {
-		s.sequenceManager.sequencerBatchSize = s.sequencerBatchSize
-	}
-
-	// Initialize RevisionSequencer for postgres backends
-	// Uses in-memory block allocation and range tracking for high performance.
-	// Only allocates blocks from DB, all range state is tracked in memory.
-	if pgBackend, ok := s.backend.(*postgres.Backend); ok {
-		revisionSequencerStart := time.Now()
-		s.revisionSequencer = NewRevisionSequencer(pgBackend.GetPool(), s.instanceID)
-
-		// Propagate the Store's Notifier to the sequencer so all
-		// LISTEN/NOTIFY-equivalent transport decisions are consistent.
-		if n := s.getNotifier(); n != nil {
-			s.revisionSequencer.SetNotifier(n)
-		}
-
-		// Override sequencer defaults from Store config fields (set from Server.opts)
-		if s.sequenceBumpSize > 0 {
-			s.revisionSequencer.bumpSize = s.sequenceBumpSize
-		}
-		if s.sequenceBumpThreshold > 0 {
-			s.revisionSequencer.bumpThreshold = s.sequenceBumpThreshold
-		}
-		if s.watermarkSyncInterval > 0 {
-			s.revisionSequencer.watermarkSyncInterval = s.watermarkSyncInterval
-		}
-		if s.stuckWatermarkThreshold > 0 {
-			s.revisionSequencer.stuckWatermarkThreshold = s.stuckWatermarkThreshold
-		}
-		if s.stuckWatermarkTimeout > 0 {
-			s.revisionSequencer.stuckWatermarkTimeout = s.stuckWatermarkTimeout
-		}
-
-		if err := s.revisionSequencer.Initialize(ctx); err != nil {
-			return fmt.Errorf("failed to initialize revision sequencer: %w", err)
-		}
-		if err := s.revisionSequencer.Start(ctx); err != nil {
-			return fmt.Errorf("failed to start revision sequencer: %w", err)
-		}
-
-		// Initialize RevisionClient using local sequencer.
-		// For multi-instance deployments, the follower will switch to RemoteRevisionClient
-		// after leader election in server.go. The leader keeps LocalRevisionClient.
-		s.revisionClient = NewLocalRevisionClient(s.revisionSequencer)
-
-		// Leader workers (watermark broadcasting, sequence bumping, etc.) are started
-		// by the OnBecomeLeader callback in startCompactionWorker.
-
-		logger.InfoContext(ctx, "Store opened", "section", "revision_sequencer", "duration", time.Since(revisionSequencerStart))
-
-		if s.canonicalPrefixShadowEnabled {
-			shadow, err := newCanonicalPrefixShadow(s, pgBackend, [][]byte{[]byte("/registry/")}, s.canonicalPrefixShadowPageSize, s.canonicalPrefixShadowVerifyInterval)
-			if err != nil {
-				return fmt.Errorf("failed to configure canonical prefix shadow: %w", err)
-			}
-			s.canonicalPrefixShadow = shadow
-			if err := shadow.Prime(ctx); err != nil {
-				logger.WarnContext(ctx, "canonical prefix shadow initial prime failed", "error", err)
-			}
-			shadow.Start(ctx)
-		}
-	}
-
-	// Note: WatchRegistry.Start() is called later in server.go after callbacks are set
-
-	// Start background compaction worker, gated on leadership.
-	// Register callbacks for leadership changes so compaction only runs on the leader.
-	if s.leaderElection != nil {
-		s.leaderElection.OnBecomeLeader(s.startCompactionWorker)
-		s.leaderElection.OnLoseLeadership(s.stopCompactionWorker)
-
-		// If we're already the leader (e.g., single instance or won election), start compaction
-		if s.leaderElection.IsLeader() {
-			s.startCompactionWorker()
-		}
-	}
-
-	// Start watermark→maxCommittedRevision sync worker for multi-instance support.
-	// On followers, maxCommittedRevision only updates from local transaction commits,
-	// but the watermark (visibleRevision) advances via pg_notify from the leader.
-	// This goroutine bridges the gap: it subscribes to watermark updates and advances
-	// maxCommittedRevision so that Range/Put/Watch response headers reflect the true
-	// cluster-wide committed state.
-	s.startWatermarkRevisionSyncer(ctx)
-
-	// Start compaction listener for cross-instance compaction propagation.
-	// All instances (leader and followers) listen for compaction_advance notifications
-	// so their in-memory compactedRevision stays in sync with the leader.
-	s.startCompactionListener(ctx)
-
-	return nil
+	return s.openFenced(ctx)
 }
 
 func (s *Store) Close() error {
+	if s.serverOwner != nil {
+		return s.serverOwner.Close()
+	}
+	return s.closeAfterDrain()
+}
+
+func (s *Store) closeAfterDrain() error {
+	s.closeOnce.Do(func() { s.closeErr = s.closeResources() })
+	return s.closeErr
+}
+
+func (s *Store) closeResources() error {
+	closeErr := s.drainRevisionOperations()
+	if closeErr != nil {
+		s.cancelRevisionOperations()
+		<-s.stopRevisionOperations()
+	}
 	// Mark store as closed first to prevent races with goroutines
 	// that may be accessing store resources during shutdown
-	s.closed.Store(true)
 	if s.canonicalPrefixShadow != nil {
 		s.canonicalPrefixShadow.Stop()
 	}
@@ -567,8 +470,12 @@ func (s *Store) Close() error {
 	s.stopCompactionWorker()
 
 	// Stop watch registry first
-	if err := s.watchRegistry.Stop(); err != nil {
-		logger.Error("Failed to stop watch registry", "error", err)
+	if s.watchRegistry != nil {
+		closeErr = errors.Join(closeErr, s.watchRegistry.Stop())
+	}
+	s.closed.Store(true)
+	if s.revisionController != nil && s.serverOwner == nil {
+		closeErr = errors.Join(closeErr, s.revisionController.Close())
 	}
 
 	// Close revision client (for remote clients, closes gRPC connection)
@@ -589,24 +496,25 @@ func (s *Store) Close() error {
 	}
 
 	// Cancel context to signal all workers to shutdown
-	s.cancelFn()
+	if s.cancelFn != nil {
+		s.cancelFn()
+	}
 
 	// Close sequence manager (closes all pattern sequencers)
-	if err := s.sequenceManager.Close(); err != nil {
-		logger.Error("Failed to close sequence manager", "error", err)
+	if s.sequenceManager != nil {
+		if err := s.sequenceManager.Close(); err != nil {
+			logger.Error("Failed to close sequence manager", "error", err)
+		}
 	}
 
-	// Close the backend BEFORE waiting for goroutines to allow pending
-	// queries to be cancelled. This is critical for backends like PostgreSQL
-	// where queries use the backend's context for cancellation.
-	if err := s.backend.Close(); err != nil {
-		logger.Error("Failed to close backend", "error", err)
-	}
-
-	// Wait for background workers to finish
+	// Store workers use the canceled store context; join them before closing
+	// pools so no background SQL outlives its owner.
 	s.wg.Wait()
+	if s.backend != nil {
+		closeErr = errors.Join(closeErr, s.backend.Close())
+	}
 
-	return nil
+	return closeErr
 }
 
 // Begin creates a transaction with a backend transaction.
@@ -620,6 +528,12 @@ func (s *Store) Begin(ctx context.Context) (*Transaction, error) {
 // If the backend supports LeasePoolBackend, it uses the lease pool to avoid
 // contending with the shared write pool. Otherwise, it falls back to Begin().
 func (s *Store) BeginLease(ctx context.Context) (*Transaction, error) {
+	if s.revisionController != nil {
+		return s.beginRevisionMetadata(ctx)
+	}
+	if _, production := s.backend.(backend.RevisionBackend); production {
+		return nil, backend.ErrRevisionFencingRequired
+	}
 	if s.closed.Load() {
 		return nil, errors.New("store is closed")
 	}
@@ -662,6 +576,9 @@ func (s *Store) BeginLease(ctx context.Context) (*Transaction, error) {
 // With the WatermarkManager, revisions are allocated from ranges and the watermark
 // advances when ranges are committed. Individual revision tracking is not needed.
 func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transaction, error) {
+	if _, production := s.backend.(backend.RevisionBackend); production {
+		return nil, backend.ErrRevisionFencingRequired
+	}
 	if s.closed.Load() {
 		return nil, errors.New("store is closed")
 	}
@@ -751,6 +668,19 @@ func (s *Store) CompactedRevision() int64 {
 	return s.compactedRevision.Load()
 }
 
+// applyCompactedRevision accepts only validated discovery or a committed local
+// marker. A delayed observation must never undo a newer local commit.
+func (s *Store) applyCompactedRevision(revision int64) {
+	for old := s.CompactedRevision(); revision > old; old = s.CompactedRevision() {
+		if s.compactedRevision.CompareAndSwap(old, revision) {
+			if s.watchRegistry != nil {
+				s.watchRegistry.requestCompactionAck()
+			}
+			return
+		}
+	}
+}
+
 // SetMinActiveCompactionBoundFn installs the optional local automatic-compaction
 // guard. A present zero bound blocks advancement; absence imposes no constraint.
 func (s *Store) SetMinActiveCompactionBoundFn(fn func() (int64, bool)) {
@@ -802,42 +732,29 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 			return err
 		}
 		// Update cached value
-		s.compactedRevision.Store(revision)
+		s.applyCompactedRevision(revision)
 		return nil
 	}
 
-	// Begin a backend transaction
-	txn, err := s.backend.Begin(ctx)
+	var currentRevision int64
+	err := s.withGuardedMetadata(ctx, 12, false, func(ctx context.Context, txn backend.Txn) error {
+		var err error
+		currentRevision, err = txn.GetCompactedRevision(ctx)
+		if err != nil {
+			return err
+		}
+		if revision <= currentRevision {
+			return nil
+		}
+		return txn.SetCompactedRevision(ctx, revision)
+	})
 	if err != nil {
 		return err
 	}
-	defer txn.Rollback()
-
-	// Read the current compacted revision from backend
-	currentRevision, err := txn.GetCompactedRevision(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to read compacted revision: %w", err)
-	}
-
-	// Only update if the new revision is greater
+	s.applyCompactedRevision(max(currentRevision, revision))
 	if revision <= currentRevision {
-		// Update the local cache so future checks don't hit the DB again
-		s.compactedRevision.Store(currentRevision)
 		return errAlreadyCompacted
 	}
-
-	// Set the new compacted revision using the dedicated backend method
-	if err := txn.SetCompactedRevision(ctx, revision); err != nil {
-		return fmt.Errorf("failed to set compacted revision: %w", err)
-	}
-
-	// Commit the transaction
-	if err := txn.Commit(ctx); err != nil {
-		return fmt.Errorf("failed to commit compacted revision: %w", err)
-	}
-
-	// Update cached value after successful commit
-	s.compactedRevision.Store(revision)
 
 	// Broadcast compaction advance to other instances via pg_notify
 	s.broadcastCompaction(revision)
@@ -848,8 +765,7 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 	// a Range request routed to a peer returns pre-compaction data.
 	if s.watchRegistry != nil {
 		if err := s.watchRegistry.WaitForPeerCompactionAck(ctx, revision, compactionTimeout); err != nil {
-			logger.WarnContext(ctx, "Failed to wait for peer compaction ack",
-				"revision", revision, "error", err)
+			return fmt.Errorf("wait for peer compaction acknowledgment: %w", err)
 		}
 	}
 
@@ -860,20 +776,20 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 // These methods expose the watch registry for managing watch patterns
 
 // RegisterExactWatch registers an exact key watch pattern.
-// Returns the new watch registry version (> 0) for new patterns, 0 for refcount increments.
-func (s *Store) RegisterExactWatch(key []byte) int64 {
+// Returns the durable watch registry version that peers must acknowledge.
+func (s *Store) RegisterExactWatch(key []byte) (int64, error) {
 	return s.watchRegistry.RegisterExact(key)
 }
 
 // RegisterPrefixWatch registers a prefix watch pattern.
-// Returns the new watch registry version (> 0) for new patterns, 0 for refcount increments.
-func (s *Store) RegisterPrefixWatch(prefix []byte) int64 {
+// Returns the durable watch registry version that peers must acknowledge.
+func (s *Store) RegisterPrefixWatch(prefix []byte) (int64, error) {
 	return s.watchRegistry.RegisterPrefix(prefix)
 }
 
 // RegisterRangeWatch registers a range watch pattern.
-// Returns the new watch registry version (> 0) for new patterns, 0 for refcount increments.
-func (s *Store) RegisterRangeWatch(start, end []byte) int64 {
+// Returns the durable watch registry version that peers must acknowledge.
+func (s *Store) RegisterRangeWatch(start, end []byte) (int64, error) {
 	return s.watchRegistry.RegisterRange(start, end)
 }
 
@@ -960,6 +876,14 @@ func (s *Store) GetEventAtRevisionStateless(ctx context.Context, key []byte, rev
 // Callers must call UnsubscribeWatermark when done to prevent leaks.
 // Returns nil if RevisionSequencer is not available.
 func (s *Store) SubscribeWatermark() chan int64 {
+	if s.revisionObserver != nil {
+		s.watermarkMu.Lock()
+		defer s.watermarkMu.Unlock()
+		ch := make(chan int64, 1)
+		s.watermarkSubscribers[ch] = struct{}{}
+		ch <- s.SafeRevision()
+		return ch
+	}
 	if s.revisionSequencer == nil {
 		return nil
 	}
@@ -969,6 +893,12 @@ func (s *Store) SubscribeWatermark() chan int64 {
 // UnsubscribeWatermark removes a watermark subscriber channel.
 // Safe to call with nil or already-unsubscribed channels.
 func (s *Store) UnsubscribeWatermark(ch chan int64) {
+	if s.revisionObserver != nil {
+		s.watermarkMu.Lock()
+		delete(s.watermarkSubscribers, ch)
+		s.watermarkMu.Unlock()
+		return
+	}
 	if s.revisionSequencer == nil || ch == nil {
 		return
 	}
@@ -1191,6 +1121,10 @@ func (s *Store) listenForCompactionUpdates(ctx context.Context) {
 	logger.Info("Compaction listener started", "instanceID", s.instanceID)
 
 	onWake := func(payload string) {
+		if s.revisionObserver != nil {
+			s.revisionObserver.RequestRefresh()
+			return // Payloads, including forged high markers, are not authority.
+		}
 		// Parse revision from payload
 		var newCompactedRevision int64
 		if payload == "" {

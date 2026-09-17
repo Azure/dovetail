@@ -15,14 +15,15 @@ import (
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	postgresbackend "github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/snapshot"
 	pb "github.com/Azure/dovetail/proto"
-	"github.com/Azure/dovetail/server"
-
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
+	"github.com/Azure/dovetail/server"
 )
 
 // TestSnapshotRoundTrip_DovetailToDovetail tests the full cycle:
@@ -48,30 +49,34 @@ func TestSnapshotRoundTrip_DovetailToDovetail(t *testing.T) {
 	// Create backend and server
 	backend, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
 	require.NoError(t, err)
+	defer backend.Close()
+	bootstrapTestRevisionFencing(t, backend)
 
 	s, err := server.NewServer(&server.Options{
-		Port:                 "3379",
+		ListenAddress:        "127.0.0.1:0",
 		Backend:              backend,
 		MaxWatchBatchSize:    1,
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		LeaderElection: &server.LeaderElectionConfig{
-			HeartbeatInterval: 1 * time.Second,
-			LeaseTimeout:      5 * time.Second,
-			GRPCAddress:       "127.0.0.1:50051",
+			HeartbeatInterval: 5 * time.Second,
+			LeaseTimeout:      15 * time.Second,
+			GRPCAddress:       "127.0.0.1:0",
 		},
 	})
 	require.NoError(t, err)
 
+	defer s.Close()
 	require.NoError(t, s.Open(ctx))
 
 	cli, err := clientv3.New(clientv3.Config{
-		Endpoints:   []string{"127.0.0.1:3379"},
+		Endpoints:   []string{s.ListenAddress()},
 		DialTimeout: 5 * time.Second,
 	})
 	require.NoError(t, err)
 
 	// Write test data: keys with different versions, tombstones, leases
+	defer cli.Close()
 	_, err = cli.Put(ctx, "/registry/configmaps/ns1/cm1", "value1")
 	require.NoError(t, err)
 	_, err = cli.Put(ctx, "/registry/configmaps/ns1/cm2", "value2")
@@ -150,26 +155,28 @@ func TestSnapshotRoundTrip_DovetailToDovetail(t *testing.T) {
 	// Start a new server and verify data
 	backend2, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
 	require.NoError(t, err)
+	defer backend2.Close()
+	bootstrapTestRevisionFencing(t, backend2)
 
 	s2, err := server.NewServer(&server.Options{
-		Port:                 "3379",
+		ListenAddress:        "127.0.0.1:0",
 		Backend:              backend2,
 		MaxWatchBatchSize:    1,
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		LeaderElection: &server.LeaderElectionConfig{
-			HeartbeatInterval: 1 * time.Second,
-			LeaseTimeout:      5 * time.Second,
-			GRPCAddress:       "127.0.0.1:50051",
+			HeartbeatInterval: 5 * time.Second,
+			LeaseTimeout:      15 * time.Second,
+			GRPCAddress:       "127.0.0.1:0",
 		},
 	})
 	require.NoError(t, err)
 
-	require.NoError(t, s2.Open(ctx))
 	defer s2.Close()
+	require.NoError(t, s2.Open(ctx))
 
 	cli2, err := clientv3.New(clientv3.Config{
-		Endpoints:   []string{"127.0.0.1:3379"},
+		Endpoints:   []string{s2.ListenAddress()},
 		DialTimeout: 5 * time.Second,
 	})
 	require.NoError(t, err)
@@ -593,29 +600,33 @@ func TestSnapshotRestore_GRPC(t *testing.T) {
 	// Create backend and server
 	backend, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
 	require.NoError(t, err)
+	defer backend.Close()
+	bootstrapTestRevisionFencing(t, backend)
 
 	s, err := server.NewServer(&server.Options{
-		Port:                 "3379",
+		ListenAddress:        "127.0.0.1:0",
 		Backend:              backend,
 		MaxWatchBatchSize:    1,
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		LeaderElection: &server.LeaderElectionConfig{
-			HeartbeatInterval: 1 * time.Second,
-			LeaseTimeout:      5 * time.Second,
-			GRPCAddress:       "127.0.0.1:50051",
+			HeartbeatInterval: 5 * time.Second,
+			LeaseTimeout:      15 * time.Second,
+			GRPCAddress:       "127.0.0.1:0",
 		},
 	})
 	require.NoError(t, err)
+	defer s.Close()
 	require.NoError(t, s.Open(ctx))
 
 	cli, err := clientv3.New(clientv3.Config{
-		Endpoints:   []string{"127.0.0.1:3379"},
+		Endpoints:   []string{s.ListenAddress()},
 		DialTimeout: 5 * time.Second,
 	})
 	require.NoError(t, err)
 
 	// Write some test data
+	defer cli.Close()
 	_, err = cli.Put(ctx, "/grpc-restore/key1", "value1")
 	require.NoError(t, err)
 	_, err = cli.Put(ctx, "/grpc-restore/key2", "value2")
@@ -637,7 +648,7 @@ func TestSnapshotRestore_GRPC(t *testing.T) {
 	require.NoError(t, err)
 
 	// Restore via gRPC using the RestoreService
-	conn, err := grpc.NewClient("127.0.0.1:3379",
+	conn, err := grpc.NewClient(s.ListenAddress(),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	)
 	require.NoError(t, err)
@@ -647,48 +658,20 @@ func TestSnapshotRestore_GRPC(t *testing.T) {
 	stream, err := restoreClient.Restore(ctx)
 	require.NoError(t, err)
 
-	// Send metadata
-	err = stream.Send(&pb.RestoreRequest{
-		Payload: &pb.RestoreRequest_Metadata{
-			Metadata: &pb.RestoreMetadata{Force: true},
-		},
-	})
-	require.NoError(t, err)
-
-	// Stream the snapshot file
-	f, err := os.Open(snapshotPath)
-	require.NoError(t, err)
-	buf := make([]byte, 32*1024)
-	for {
-		n, readErr := f.Read(buf)
-		if n > 0 {
-			err = stream.Send(&pb.RestoreRequest{
-				Payload: &pb.RestoreRequest_Chunk{Chunk: buf[:n]},
-			})
-			require.NoError(t, err)
-		}
-		if readErr != nil {
-			break
-		}
-	}
-	f.Close()
-
-	resp, err := stream.CloseAndRecv()
-	require.NoError(t, err)
-	assert.Equal(t, int64(3), resp.KeyCount, "should have 3 keys (not 4)")
-	assert.True(t, resp.MaxRevision > 0)
-	t.Logf("gRPC restore: keys=%d leases=%d rev=%d-%d", resp.KeyCount, resp.LeaseCount, resp.MinRevision, resp.MaxRevision)
+	// Rejection occurs before metadata or upload is accepted.
+	_, err = stream.CloseAndRecv()
+	require.ErrorContains(t, err, "offline maintenance")
 
 	// Verify the server is operational after restore
 	// key4 should NOT exist (it was written after snapshot)
 	getResp, err := cli.Get(ctx, "/grpc-restore/key4")
 	require.NoError(t, err)
-	assert.Empty(t, getResp.Kvs, "key4 should not exist after restore")
+	assert.Len(t, getResp.Kvs, 1, "rejected restore must preserve key4")
 
 	// key1-3 should exist
 	getResp, err = cli.Get(ctx, "/grpc-restore/", clientv3.WithPrefix())
 	require.NoError(t, err)
-	assert.Len(t, getResp.Kvs, 3)
+	assert.Len(t, getResp.Kvs, 4)
 
 	// Verify new writes work after restore
 	_, err = cli.Put(ctx, "/grpc-restore/post-restore", "new-value")
@@ -722,25 +705,27 @@ func TestSnapshotRestore_GRPC_NonEmpty_Fails(t *testing.T) {
 
 	backend, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
 	require.NoError(t, err)
+	defer backend.Close()
+	bootstrapTestRevisionFencing(t, backend)
 
 	s, err := server.NewServer(&server.Options{
-		Port:                 "3379",
+		ListenAddress:        "127.0.0.1:0",
 		Backend:              backend,
 		MaxWatchBatchSize:    1,
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		LeaderElection: &server.LeaderElectionConfig{
-			HeartbeatInterval: 1 * time.Second,
-			LeaseTimeout:      5 * time.Second,
-			GRPCAddress:       "127.0.0.1:50051",
+			HeartbeatInterval: 5 * time.Second,
+			LeaseTimeout:      15 * time.Second,
+			GRPCAddress:       "127.0.0.1:0",
 		},
 	})
 	require.NoError(t, err)
-	require.NoError(t, s.Open(ctx))
 	defer s.Close()
+	require.NoError(t, s.Open(ctx))
 
 	cli, err := clientv3.New(clientv3.Config{
-		Endpoints:   []string{"127.0.0.1:3379"},
+		Endpoints:   []string{s.ListenAddress()},
 		DialTimeout: 5 * time.Second,
 	})
 	require.NoError(t, err)
@@ -759,20 +744,22 @@ func TestSnapshotRestore_GRPC_NonEmpty_Fails(t *testing.T) {
 	snap.Close()
 
 	// Try to restore without force — should fail because DB has data
-	conn, err := grpc.NewClient("127.0.0.1:3379",
+	conn, err := grpc.NewClient(s.ListenAddress(),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	)
 	require.NoError(t, err)
 	defer conn.Close()
 
-	err = sendGRPCRestore(ctx, conn, snapshotPath, false)
+	stream, err := pb.NewRestoreServiceClient(conn).Restore(ctx)
+	require.NoError(t, err)
+	_, err = stream.CloseAndRecv()
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "existing data")
+	assert.Contains(t, err.Error(), "offline maintenance")
 }
 
 // TestSnapshotRestore_GRPC_WithTombstonesAndLeases verifies gRPC restore handles
 // tombstones and leases correctly, including denormalized column verification.
-func TestSnapshotRestore_GRPC_WithTombstonesAndLeases(t *testing.T) {
+func TestSnapshotRestore_Offline_WithTombstonesAndLeases(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -790,29 +777,33 @@ func TestSnapshotRestore_GRPC_WithTombstonesAndLeases(t *testing.T) {
 
 	backend, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
 	require.NoError(t, err)
+	defer backend.Close()
+	bootstrapTestRevisionFencing(t, backend)
 
 	s, err := server.NewServer(&server.Options{
-		Port:                 "3379",
+		ListenAddress:        "127.0.0.1:0",
 		Backend:              backend,
 		MaxWatchBatchSize:    1,
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		LeaderElection: &server.LeaderElectionConfig{
-			HeartbeatInterval: 1 * time.Second,
-			LeaseTimeout:      5 * time.Second,
-			GRPCAddress:       "127.0.0.1:50051",
+			HeartbeatInterval: 5 * time.Second,
+			LeaseTimeout:      15 * time.Second,
+			GRPCAddress:       "127.0.0.1:0",
 		},
 	})
 	require.NoError(t, err)
+	defer s.Close()
 	require.NoError(t, s.Open(ctx))
 
 	cli, err := clientv3.New(clientv3.Config{
-		Endpoints:   []string{"127.0.0.1:3379"},
+		Endpoints:   []string{s.ListenAddress()},
 		DialTimeout: 5 * time.Second,
 	})
 	require.NoError(t, err)
 
 	// Create a lease
+	defer cli.Close()
 	leaseResp, err := cli.Grant(ctx, 600) // 10 min TTL
 	require.NoError(t, err)
 
@@ -846,42 +837,35 @@ func TestSnapshotRestore_GRPC_WithTombstonesAndLeases(t *testing.T) {
 	cli.Close()
 	s.Close()
 
-	// Clear data
-	require.NoError(t, pg.ClearData())
+	// Restore while all servers are stopped; retain fencing history.
+	restorer := snapshot.NewRestorer(pg.Pool(), snapshot.RestoreOptions{Force: true, ConfirmOffline: true})
+	require.NoError(t, restorer.Restore(ctx, snapshotPath))
 
 	// Start fresh server
 	backend2, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
 	require.NoError(t, err)
+	defer backend2.Close()
+	bootstrapTestRevisionFencing(t, backend2)
 
 	s2, err := server.NewServer(&server.Options{
-		Port:                 "3379",
+		ListenAddress:        "127.0.0.1:0",
 		Backend:              backend2,
 		MaxWatchBatchSize:    1,
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		LeaderElection: &server.LeaderElectionConfig{
-			HeartbeatInterval: 1 * time.Second,
-			LeaseTimeout:      5 * time.Second,
-			GRPCAddress:       "127.0.0.1:50051",
+			HeartbeatInterval: 5 * time.Second,
+			LeaseTimeout:      15 * time.Second,
+			GRPCAddress:       "127.0.0.1:0",
 		},
 	})
 	require.NoError(t, err)
-	require.NoError(t, s2.Open(ctx))
 	defer s2.Close()
-
-	// Restore via gRPC
-	conn, err := grpc.NewClient("127.0.0.1:3379",
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
-	require.NoError(t, err)
-	defer conn.Close()
-
-	err = sendGRPCRestore(ctx, conn, snapshotPath, true)
-	require.NoError(t, err)
+	require.NoError(t, s2.Open(ctx))
 
 	// Verify via etcd client
 	cli2, err := clientv3.New(clientv3.Config{
-		Endpoints:   []string{"127.0.0.1:3379"},
+		Endpoints:   []string{s2.ListenAddress()},
 		DialTimeout: 5 * time.Second,
 	})
 	require.NoError(t, err)
@@ -928,8 +912,8 @@ func TestSnapshotRestore_GRPC_WithTombstonesAndLeases(t *testing.T) {
 	assert.Equal(t, "works", string(getResp.Kvs[0].Value))
 }
 
-// TestSnapshotRestore_GRPC_NoMetadata verifies gRPC restore fails when no metadata is sent
-func TestSnapshotRestore_GRPC_NoMetadata(t *testing.T) {
+// TestSnapshotRestore_GRPC_RequiresOffline verifies fenced restore is rejected before metadata validation.
+func TestSnapshotRestore_GRPC_RequiresOffline(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -947,24 +931,26 @@ func TestSnapshotRestore_GRPC_NoMetadata(t *testing.T) {
 
 	backend, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
 	require.NoError(t, err)
+	defer backend.Close()
+	bootstrapTestRevisionFencing(t, backend)
 
 	s, err := server.NewServer(&server.Options{
-		Port:                 "3379",
+		ListenAddress:        "127.0.0.1:0",
 		Backend:              backend,
 		MaxWatchBatchSize:    1,
 		SkipInitialDiscovery: true,
 		MaxRequestBytes:      1572864,
 		LeaderElection: &server.LeaderElectionConfig{
-			HeartbeatInterval: 1 * time.Second,
-			LeaseTimeout:      5 * time.Second,
-			GRPCAddress:       "127.0.0.1:50051",
+			HeartbeatInterval: 5 * time.Second,
+			LeaseTimeout:      15 * time.Second,
+			GRPCAddress:       "127.0.0.1:0",
 		},
 	})
 	require.NoError(t, err)
-	require.NoError(t, s.Open(ctx))
 	defer s.Close()
+	require.NoError(t, s.Open(ctx))
 
-	conn, err := grpc.NewClient("127.0.0.1:3379",
+	conn, err := grpc.NewClient(s.ListenAddress(),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	)
 	require.NoError(t, err)
@@ -974,15 +960,10 @@ func TestSnapshotRestore_GRPC_NoMetadata(t *testing.T) {
 	stream, err := restoreClient.Restore(ctx)
 	require.NoError(t, err)
 
-	// Send a chunk directly without metadata first
-	err = stream.Send(&pb.RestoreRequest{
-		Payload: &pb.RestoreRequest_Chunk{Chunk: []byte("not a snapshot")},
-	})
-	require.NoError(t, err)
-
 	_, err = stream.CloseAndRecv()
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "metadata")
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.Contains(t, status.Convert(err).Message(), "offline maintenance")
 }
 
 // sendGRPCRestore is a helper that streams a snapshot file to the gRPC restore endpoint.

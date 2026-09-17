@@ -630,6 +630,9 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 		CompactedRevision:    c.server.store.CompactedRevision(),
 		MaxCommittedRevision: c.server.store.MaxCommittedRevision(),
 	}
+	if concreteStore, ok := c.server.store.(*Store); ok && concreteStore.revisionObserver != nil {
+		snap.VisibleRevision = concreteStore.revisionObserver.VisibleRevision()
+	}
 
 	// Populate sequencer fields when available (Store type with revisionSequencer).
 	if concreteStore, ok := c.server.store.(*Store); ok && concreteStore.revisionSequencer != nil {

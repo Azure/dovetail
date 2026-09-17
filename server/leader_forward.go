@@ -42,6 +42,7 @@ const forwardMarkerVal = "1"
 // arrive as ordinary RangeResponse wire bytes and unmarshal correctly on the
 // follower, which returns them verbatim to the original client.
 type leaderForwarder struct {
+	controller     *RevisionController
 	leaderElection *LeaderElection
 	tlsConfig      *tls.Config
 
@@ -132,6 +133,18 @@ func (f *leaderForwarder) connect(address string) error {
 // current leader exists. It lazily (re)connects when the cached address is
 // stale or absent.
 func (f *leaderForwarder) clients(ctx context.Context) (etcdserverpb.KVClient, etcdserverpb.LeaseClient, error) {
+	if f.controller != nil {
+		d, err := f.controller.RoutingInfo(ctx)
+		if err != nil || !d.State.Ready || !d.State.Open {
+			return nil, nil, status.Error(codes.Unavailable, "no ready revision leader")
+		}
+		if err := f.connect(d.Address); err != nil {
+			return nil, nil, status.Error(codes.Unavailable, "cannot connect to revision leader")
+		}
+		f.mu.RLock()
+		defer f.mu.RUnlock()
+		return f.kv, f.lease, nil
+	}
 	f.mu.RLock()
 	kv, lease, have := f.kv, f.lease, f.conn != nil
 	f.mu.RUnlock()
@@ -294,7 +307,16 @@ func (s *Server) leaderForwardUnaryInterceptor(ctx context.Context, req any, inf
 			// SetMaxCommittedRevision only ever advances the watermark.
 			if rev := forwardedResponseRevision(resp); rev > 0 {
 				if st, ok := s.store.(*Store); ok {
-					st.SetMaxCommittedRevision(rev)
+					if st.revisionObserver != nil {
+						waitCtx, cancel := context.WithTimeout(ctx, revisionOperationTimeout)
+						err := st.WaitForRevision(waitCtx, rev)
+						cancel()
+						if err != nil {
+							return nil, status.Error(codes.Unavailable, "forwarded write not yet durably observed")
+						}
+					} else {
+						st.SetMaxCommittedRevision(rev)
+					}
 				}
 			}
 		}

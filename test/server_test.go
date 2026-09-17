@@ -5,13 +5,14 @@ package test
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"maps"
 	"math/rand"
 	"net/url"
 	"os"
 	"os/exec"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +37,10 @@ var testMutex sync.Mutex
 
 // TestMain sets up shared PostgreSQL container for all tests
 func TestMain(m *testing.M) {
+	flag.Parse()
+	if testing.Short() {
+		os.Exit(m.Run())
+	}
 	// Check if we need PostgreSQL (not running etcd tests)
 	if os.Getenv("ETCD") != "1" && os.Getenv("BACKEND") != "etcd" {
 		// Start shared PostgreSQL container
@@ -528,14 +533,23 @@ func TestServer_Range(t *testing.T) {
 	})
 
 	t.Run("GetSerializable", func(t *testing.T) {
-		_, err := cli.Put(ctx, t.Name(), "bar")
+		put, err := cli.Put(ctx, t.Name(), "bar")
 		require.NoError(t, err)
 
-		resp, err := cli.Get(ctx, t.Name(), clientv3.WithSerializable())
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		resp, err := waitSerializableGet(readCtx, func(ctx context.Context) (*clientv3.GetResponse, error) {
+			return cli.Get(ctx, t.Name(), clientv3.WithSerializable())
+		}, t.Name(), "bar", put.Header.Revision)
 		require.NoError(t, err)
 		require.Len(t, resp.Kvs, 1)
+		require.Equal(t, int64(1), resp.Count)
 		require.Equal(t, t.Name(), string(resp.Kvs[0].Key))
 		require.Equal(t, "bar", string(resp.Kvs[0].Value))
+		require.Equal(t, put.Header.Revision, resp.Kvs[0].ModRevision)
+		require.GreaterOrEqual(t, resp.Header.Revision, resp.Kvs[0].ModRevision)
+		require.Equal(t, put.Header.Revision, resp.Kvs[0].CreateRevision)
+		require.Equal(t, int64(1), resp.Kvs[0].Version)
 	})
 
 	t.Run("GetFromKeyWithLimit", func(t *testing.T) {
@@ -2520,10 +2534,12 @@ func TestCompact_PrevKvPreservation(t *testing.T) {
 
 	be, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, be.Close()) })
+	bootstrapTestRevisionFencing(t, be)
 
 	// Use a very short compaction interval so the background worker fires quickly.
 	s, err := server.NewServer(&server.Options{
-		Port:                 "3379",
+		ListenAddress:        "127.0.0.1:0",
 		Backend:              be,
 		MaxWatchBatchSize:    1,
 		SkipInitialDiscovery: true,
@@ -2534,35 +2550,24 @@ func TestCompact_PrevKvPreservation(t *testing.T) {
 		CompactionGap:       0,
 		CompactionBatchSize: 100,
 		LeaderElection: &server.LeaderElectionConfig{
-			HeartbeatInterval: 1 * time.Second,
-			LeaseTimeout:      5 * time.Second,
-			GRPCAddress:       "127.0.0.1:50051",
+			HeartbeatInterval: 5 * time.Second,
+			LeaseTimeout:      15 * time.Second,
+			GRPCAddress:       "127.0.0.1:0",
 		},
 	})
 	require.NoError(t, err)
 
-	var openErr error
-	for i := range 3 {
-		openErr = s.Open(ctx)
-		if openErr == nil {
-			break
-		}
-		if i < 2 {
-			t.Logf("server.Open attempt %d failed: %v; retrying…", i+1, openErr)
-			time.Sleep(time.Duration(i+1) * 2 * time.Second)
-		}
-	}
-	require.NoError(t, openErr)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	require.NoError(t, s.Open(ctx))
 
 	cli, err := clientv3.New(clientv3.Config{
-		Endpoints:   []string{"127.0.0.1:3379"},
+		Endpoints:   []string{s.ListenAddress()},
 		DialTimeout: 5 * time.Second,
 	})
 	require.NoError(t, err)
 
 	t.Cleanup(func() {
 		cli.Close()
-		s.Close()
 	})
 	time.Sleep(50 * time.Millisecond)
 
@@ -2767,9 +2772,11 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 	// Create PostgreSQL backend
 	backend, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, backend.Close()) })
+	bootstrapTestRevisionFencing(t, backend)
 
 	s, err := server.NewServer(&server.Options{
-		Port:                                "3379",
+		ListenAddress:                       "127.0.0.1:0",
 		Backend:                             backend,
 		MaxWatchBatchSize:                   1,
 		WatchSendWorkers:                    envInt("DOVETAIL_WATCH_SEND_WORKERS", 0),
@@ -2783,32 +2790,19 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 		CanonicalPrefixShadowPageSize:       1000,
 		CanonicalPrefixShadowVerifyInterval: time.Second,
 		LeaderElection: &server.LeaderElectionConfig{
-			HeartbeatInterval: 1 * time.Second,
-			LeaseTimeout:      5 * time.Second,
-			GRPCAddress:       "127.0.0.1:50051",
+			HeartbeatInterval: 5 * time.Second,
+			LeaseTimeout:      15 * time.Second,
+			GRPCAddress:       "127.0.0.1:0",
 		},
 	})
 	require.NoError(t, err)
 
-	// Retry opening the server to handle transient issues
-	var openErr error
-	maxRetries := 3
-	for i := range maxRetries {
-		openErr = s.Open(ctx)
-		if openErr == nil {
-			break
-		}
-		if i < maxRetries-1 {
-			waitTime := time.Duration(i+1) * 2 * time.Second
-			t.Logf("Failed to open server (attempt %d/%d): %v. Retrying in %v...", i+1, maxRetries, openErr, waitTime)
-			time.Sleep(waitTime)
-		}
-	}
-	require.NoError(t, openErr, "Failed to open server after %d attempts", maxRetries)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	require.NoError(t, s.Open(ctx))
 
 	// Create etcd client
 	cli, err := clientv3.New(clientv3.Config{
-		Endpoints:   []string{"127.0.0.1:3379"},
+		Endpoints:   []string{s.ListenAddress()},
 		DialTimeout: 5 * time.Second,
 	})
 	if err != nil {
@@ -2817,10 +2811,6 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 
 	t.Cleanup(func() {
 		cli.Close()
-		// Close server first to initiate graceful shutdown
-		// Server.Close() will call Store.Close() which closes the backend
-		// and cancels pending database operations
-		s.Close()
 		// Note: Don't close shared postgres here - it's managed by TestMain
 	})
 
@@ -2835,11 +2825,7 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 // with all endpoints so it can reach any instance. Leader election stabilisation
 // is awaited before returning.
 //
-// Fixed port allocation:
-//
-//	Instance 1: etcd=3379, gRPC=50051
-//	Instance 2: etcd=3380, gRPC=50052
-//	Instance 3: etcd=3381, gRPC=50053
+// Each instance binds kernel-assigned loopback ports for both protocols.
 func mustSetupMultiPostgres(t *testing.T) *clientv3.Client {
 	t.Helper()
 	cli, _ := mustSetupMultiPostgresWithServers(t)
@@ -2857,6 +2843,19 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 	t.Cleanup(func() {
 		testMutex.Unlock()
 	})
+	var servers []*server.Server
+	var backends []*postgresbackend.Backend
+	// Clients registered later close first. Keep the current leader available
+	// until every follower has attempted its guarded registry cleanup.
+	t.Cleanup(func() {
+		cleanupErr := closeFixtureServers(servers)
+		for i := len(backends) - 1; i >= 0; i-- {
+			cleanupErr = errors.Join(cleanupErr, backends[i].Close())
+		}
+		if cleanupErr != nil {
+			t.Errorf("multi-instance cleanup: %v", cleanupErr)
+		}
+	})
 
 	n, err := strconv.Atoi(os.Getenv("DOVETAIL_INSTANCES"))
 	require.NoError(t, err)
@@ -2870,10 +2869,6 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 	// Clear any existing data between tests
 	_ = pg.ClearData()
 
-	// Base ports
-	const baseEtcdPort = 3379
-	const baseGRPCPort = 50051
-
 	// Optional mTLS: when DOVETAIL_TEST_MTLS=1 is set, generate a fresh
 	// in-memory CA + server/client certs and bring every instance up with
 	// --client-cert-auth so the intra-cluster TLS path is exercised too.
@@ -2883,19 +2878,19 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 		t.Log("Multi-instance harness: mTLS enabled (DOVETAIL_TEST_MTLS=1)")
 	}
 
-	var servers []*server.Server
 	var endpoints []string
 
 	for i := range n {
-		etcdPort := baseEtcdPort + i
-		grpcPort := baseGRPCPort + i
-
 		// Create a separate backend per instance (separate connection pools)
 		be, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
 		require.NoError(t, err)
+		backends = append(backends, be)
+		if i == 0 {
+			bootstrapTestRevisionFencing(t, be)
+		}
 
 		opts := &server.Options{
-			Port:                                strconv.Itoa(etcdPort),
+			ListenAddress:                       "127.0.0.1:0",
 			Backend:                             be,
 			MaxWatchBatchSize:                   1,
 			WatchSendWorkers:                    envInt("DOVETAIL_WATCH_SEND_WORKERS", 0),
@@ -2909,9 +2904,9 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 			CanonicalPrefixShadowPageSize:       1000,
 			CanonicalPrefixShadowVerifyInterval: time.Second,
 			LeaderElection: &server.LeaderElectionConfig{
-				HeartbeatInterval: 1 * time.Second,
-				LeaseTimeout:      5 * time.Second,
-				GRPCAddress:       fmt.Sprintf("127.0.0.1:%d", grpcPort),
+				HeartbeatInterval: 5 * time.Second,
+				LeaseTimeout:      15 * time.Second,
+				GRPCAddress:       "127.0.0.1:0",
 			},
 		}
 		if tlsMat != nil {
@@ -2923,26 +2918,10 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 		}
 		s, err := server.NewServer(opts)
 		require.NoError(t, err)
-
-		// Retry opening the server (port might still be releasing)
-		var openErr error
-		maxRetries := 3
-		for attempt := range maxRetries {
-			openErr = s.Open(ctx)
-			if openErr == nil {
-				break
-			}
-			if attempt < maxRetries-1 {
-				waitTime := time.Duration(attempt+1) * 2 * time.Second
-				t.Logf("Instance %d: failed to open (attempt %d/%d): %v. Retrying in %v...",
-					i+1, attempt+1, maxRetries, openErr, waitTime)
-				time.Sleep(waitTime)
-			}
-		}
-		require.NoError(t, openErr, "Instance %d: failed to open after %d attempts", i+1, maxRetries)
-
 		servers = append(servers, s)
-		endpoints = append(endpoints, fmt.Sprintf("127.0.0.1:%d", etcdPort))
+		require.NoError(t, s.Open(ctx), "Instance %d: failed to open", i+1)
+
+		endpoints = append(endpoints, s.ListenAddress())
 	}
 
 	// Wait for leader election to stabilize — at least one instance should become leader
@@ -2962,10 +2941,6 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 
 	t.Cleanup(func() {
 		cli.Close()
-		// Close all servers in reverse order
-		for _, server := range slices.Backward(servers) {
-			server.Close()
-		}
 	})
 
 	// Quick smoke test: verify the cluster is responsive

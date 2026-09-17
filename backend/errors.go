@@ -15,6 +15,14 @@ func IsRetriableError(err error) bool {
 	if err == nil {
 		return false
 	}
+	var finalization interface{ RevisionFinalizationFailure() }
+	if errors.As(err, &finalization) {
+		return false
+	}
+	var outcome *RevisionOutcomeError
+	if errors.As(err, &outcome) && outcome.Outcome == RevisionOutcomeUnknown {
+		return false
+	}
 
 	// Check for PostgreSQL serialization failures (SQLSTATE 40001) and
 	// deadlocks (SQLSTATE 40P01). Both are transient concurrency conflicts that

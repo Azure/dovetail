@@ -59,8 +59,10 @@ func grpcStreamWorkerCount(configured uint32) uint32 {
 }
 
 type Options struct {
-	Port    string
-	Backend backend.Backend
+	Port string
+	// ListenAddress overrides the public bind address (host:port). Empty uses :Port.
+	ListenAddress string
+	Backend       backend.Backend
 
 	MaxWatchBatchSize int
 
@@ -237,11 +239,13 @@ type Server struct {
 	etcdserverpb.UnimplementedWatchServer
 	etcdserverpb.UnimplementedLeaseServer
 
-	opts       *Options
-	cancelFn   context.CancelFunc
-	mux        cmux.CMux
-	server     *grpc.Server
-	httpServer *http.Server
+	opts                 *Options
+	cancelFn             context.CancelFunc
+	mux                  cmux.CMux
+	server               *grpc.Server
+	httpServer           *http.Server
+	ownedPublicListener  net.Listener
+	boundRevisionAddress string
 
 	clusterInfo clusterInfo
 
@@ -313,7 +317,18 @@ type Server struct {
 
 	// leaderElection manages leader election for multi-instance support.
 	// Always initialized when LeaderElectionConfig is provided in Options.
-	leaderElection *LeaderElection
+	leaderElection         *LeaderElection
+	revisionController     *RevisionController
+	fencedServer           *grpc.Server
+	revisionWorkerRequests chan struct{}
+	revisionWorkersDone    chan struct{}
+	closed                 atomic.Bool
+	requestMu              sync.Mutex
+	requestWG              sync.WaitGroup
+	completionsClosed      bool // Protected by requestMu; closes before requestWG.Wait.
+	closeOnce              sync.Once
+	closeErr               error
+	revisionWorkersCancel  context.CancelFunc
 
 	// revisionService exposes RevisionSequencer over gRPC for follower instances.
 	// Started when this instance becomes leader, stopped when leadership is lost.
@@ -404,6 +419,11 @@ func NewServer(opts *Options) (*Server, error) {
 		},
 	}
 
+	if err := s.configureRevisionRuntime(); err != nil {
+		_ = store.(*Store).sequenceManager.Close()
+		return nil, err
+	}
+
 	// Initialize command queue for batching operations
 	s.commandQueue = NewCommandQueue(s, opts.WriteBatchSize, opts.WriteBatchWaitMs)
 
@@ -425,19 +445,6 @@ func NewServer(opts *Options) (*Server, error) {
 	// Initialize metrics recorder when admin UI is enabled
 	if opts.AdminEnabled {
 		s.metricsRecorder = NewMetricsRecorder()
-	}
-
-	// Initialize leader election (always-on).
-	// Must be set on the store before Open() so compaction gating sees it.
-	if opts.LeaderElection != nil {
-		if pgBackend, ok := opts.Backend.(*postgres.Backend); ok {
-			le := NewLeaderElection(pgBackend.GetPool(), instanceID, opts.LeaderElection)
-			s.leaderElection = le
-
-			if concreteStore, ok := store.(*Store); ok {
-				concreteStore.SetLeaderElection(le)
-			}
-		}
 	}
 
 	// Resolve the Notifier transport (LISTEN/NOTIFY vs polling) and install it
@@ -623,7 +630,15 @@ func buildIntraClusterSANs(le *LeaderElectionConfig) (intraClusterSANs, error) {
 	return sans, nil
 }
 
-func (s *Server) Open(ctx context.Context) error {
+func (s *Server) Open(ctx context.Context) (openErr error) {
+	if store, ok := s.store.(*Store); ok {
+		store.serverOwner = s
+	}
+	defer func() {
+		if openErr != nil {
+			_ = s.Close()
+		}
+	}()
 	serverOpenStart := time.Now()
 	ctx, s.cancelFn = context.WithCancel(ctx)
 
@@ -659,9 +674,17 @@ func (s *Server) Open(ctx context.Context) error {
 
 	// Create listener
 	listenerStart := time.Now()
-	lis, err := net.Listen("tcp", ":"+s.opts.Port)
+	address := s.opts.ListenAddress
+	if address == "" {
+		address = ":" + s.opts.Port
+	}
+	lis, err := net.Listen("tcp", address)
 	if err != nil {
-		return fmt.Errorf("failed to listen on port %s: %w", s.opts.Port, err)
+		return fmt.Errorf("failed to listen on %s: %w", address, err)
+	}
+	s.ownedPublicListener = lis
+	if s.opts.Port == "0" || s.opts.ListenAddress != "" {
+		_, s.opts.Port, _ = net.SplitHostPort(lis.Addr().String())
 	}
 
 	// Wrap listener with TLS if configured
@@ -885,7 +908,17 @@ func (s *Server) Open(ctx context.Context) error {
 		}
 	}
 
+	// The intra-cluster listener can admit forwarded writes as soon as the
+	// controller publishes readiness, so open the broadcaster first.
+	if err := s.broadcaster.Open(ctx); err != nil {
+		return err
+	}
+
 	// Configure watch registry and start cluster coordination
+	if err := s.startRevisionRuntime(ctx); err != nil {
+		return err
+	}
+
 	if store, ok := s.store.(*Store); ok {
 		// Configure skipInitialDiscovery for faster test startup
 		if s.opts.SkipInitialDiscovery {
@@ -909,124 +942,7 @@ func (s *Server) Open(ctx context.Context) error {
 		}
 	}
 
-	if err := s.broadcaster.Open(ctx); err != nil {
-		return err
-	}
 	logger.InfoContext(ctx, "Server opened", "section", "broadcaster", "duration", time.Since(broadcasterStart))
-
-	// Start leader election after store is open (needs postgres pool and revision sequencer).
-	// Leadership callbacks wire revision service start/stop and revision client swapping.
-	if s.leaderElection != nil {
-		leStart := time.Now()
-		if concreteStore, ok := s.store.(*Store); ok && concreteStore.revisionSequencer != nil {
-			// Create revision service (wraps local sequencer, started/stopped by callbacks)
-			s.revisionService = NewRevisionService(concreteStore.revisionSequencer)
-			s.revisionService.SetMaxAllocCount(s.opts.WriteBatchSize)
-
-			// Co-host the etcd KV/Lease/Watch services on the intra-cluster
-			// listener so followers can forward mutating RPCs to the leader's
-			// already-advertised address. Reuse the same codec + interceptor
-			// chain as the main server (minus client-cert auth, which the
-			// intra-cluster mTLS listener already enforces).
-			embeddedOpts := []grpc.ServerOption{
-				grpc.ForceServerCodecV2(&passthroughCodecV2{}),
-				grpc.ChainUnaryInterceptor(
-					s.errorLoggingUnaryInterceptor,
-					s.rangeRequestTimeoutUnaryInterceptor,
-					s.leaderForwardUnaryInterceptor,
-					s.rangeEncodingUnaryInterceptor,
-				),
-				grpc.ChainStreamInterceptor(s.errorLoggingStreamInterceptor),
-			}
-			s.revisionService.ConfigureEmbeddedServices(embeddedOpts, func(gs *grpc.Server) {
-				etcdserverpb.RegisterKVServer(gs, s)
-				etcdserverpb.RegisterLeaseServer(gs, s)
-				etcdserverpb.RegisterWatchServer(gs, s)
-			})
-
-			// Forwarder routes follower mutations to the leader's co-hosted
-			// KV/Lease services. It re-dials automatically on leader change.
-			s.leaderForwarder = newLeaderForwarder(s.leaderElection, s.intraClusterClientTLSConfig())
-
-			grpcAddr := s.opts.LeaderElection.GRPCAddress
-			revisionTLS := s.intraClusterServerTLSConfig()
-
-			// On become leader: start revision service (also hosts KV/Lease/Watch),
-			// set local revision client, stop forwarding, and re-prime the shadow.
-			s.leaderElection.OnBecomeLeader(func() {
-				if err := s.revisionService.Start(grpcAddr, revisionTLS); err != nil {
-					logger.Error("Failed to start revision service", "error", err)
-					return
-				}
-				concreteStore.SetRevisionClient(NewLocalRevisionClient(concreteStore.revisionSequencer))
-				s.leaderForwarder.Stop()
-				concreteStore.reprimeCanonicalShadowOnLeadership(ctx)
-				logger.Info("Leader: revision service started", "address", grpcAddr, "tls", revisionTLS != nil)
-			})
-
-			// On lose leadership: stop revision service, switch to remote revision
-			// client, start forwarding to the new leader, and stop the shadow so a
-			// non-writer cannot publish stale counts.
-			// During shutdown (ctx cancelled), skip creating remote client — no point
-			// connecting to a new leader when we're going away.
-			s.leaderElection.OnLoseLeadership(func() {
-				s.revisionService.Stop()
-				concreteStore.stopCanonicalShadowOnLeadership()
-				if ctx.Err() != nil {
-					return
-				}
-				remote := NewRemoteRevisionClient(s.leaderElection, s.intraClusterClientTLSConfig())
-				if err := remote.Start(ctx); err != nil {
-					logger.Warn("Failed to connect remote revision client to leader", "error", err)
-				}
-				concreteStore.SetRevisionClient(remote)
-				s.leaderForwarder.Start(ctx)
-				logger.Info("Follower: switched to remote revision client")
-			})
-		}
-
-		// Gate lease expiration on leadership — only the leader should expire leases
-		// to prevent duplicate expirations across instances.
-		// Registered before Start() so callbacks fire if leadership is claimed on startup.
-		s.leaderElection.OnBecomeLeader(func() {
-			s.startLeaseExpirationWorker(ctx)
-		})
-		s.leaderElection.OnLoseLeadership(func() {
-			s.stopLeaseExpirationWorker()
-		})
-
-		if err := s.leaderElection.Start(ctx); err != nil {
-			return fmt.Errorf("failed to start leader election: %w", err)
-		}
-
-		// If we didn't claim leadership on startup, explicitly enter follower mode.
-		// OnLoseLeadership only fires on transitions (had leadership → lost it),
-		// so the initial loser needs explicit setup.
-		if !s.leaderElection.IsLeader() {
-			if concreteStore, ok := s.store.(*Store); ok && concreteStore.revisionSequencer != nil {
-				// Start listening for watermark updates from leader via pg_notify
-				if err := concreteStore.revisionSequencer.StartFollowerListener(ctx); err != nil {
-					logger.Warn("Failed to start follower watermark listener", "error", err)
-				}
-
-				// Route revision allocation to leader via gRPC
-				remote := NewRemoteRevisionClient(s.leaderElection, s.intraClusterClientTLSConfig())
-				if err := remote.Start(ctx); err != nil {
-					logger.Warn("Failed to connect remote revision client to leader", "error", err)
-				}
-				concreteStore.SetRevisionClient(remote)
-				// Route mutating RPCs (and canonical count reads) to the leader.
-				if s.leaderForwarder != nil {
-					s.leaderForwarder.Start(ctx)
-				}
-				// A follower must not publish its (stale, non-writer) shadow.
-				concreteStore.stopCanonicalShadowOnLeadership()
-				logger.Info("Follower: initialized on startup (not leader)")
-			}
-		}
-
-		logger.InfoContext(ctx, "Server opened", "section", "leader_election", "duration", time.Since(leStart))
-	}
 
 	logger.InfoContext(ctx, "Server startup complete", "duration", time.Since(serverOpenStart))
 
@@ -1086,25 +1002,99 @@ func (s *Server) Open(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) Close() error {
-	// Stop gRPC server first to stop accepting new requests
-	// and allow in-flight requests to complete
-	s.server.Stop()
+// ListenAddress returns the actual public bind address after Open has bound it.
+// Call after Open returns; lifecycle operations must not run concurrently.
+func (s *Server) ListenAddress() string {
+	if s.ownedPublicListener == nil {
+		return ""
+	}
+	return s.ownedPublicListener.Addr().String()
+}
 
-	// Now safe to close command queue since no new requests
+// RevisionAddress returns the actual intra-cluster bind address after startup.
+// Like ListenAddress, call only after Open returns.
+func (s *Server) RevisionAddress() string {
+	return s.boundRevisionAddress
+}
+
+func (s *Server) Close() error {
+	s.closeOnce.Do(func() { s.closeErr = s.closeDrained() })
+	return s.closeErr
+}
+
+func (s *Server) closeDrained() error {
+	s.requestMu.Lock()
+	s.closed.Store(true)
+	if store, ok := s.store.(*Store); ok {
+		store.stopRevisionOperations()
+	}
+	s.requestMu.Unlock()
+	var closeErr error
+	// cmux closes its child listeners, not the root socket. Own the bind even
+	// when Open fails before either protocol server starts serving.
+	if s.ownedPublicListener != nil {
+		if err := s.ownedPublicListener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			closeErr = errors.Join(closeErr, fmt.Errorf("close public listener: %w", err))
+		}
+	}
+	if store, ok := s.store.(*Store); ok {
+		logger.Info("shutdown draining guarded operations", "phase", "operation_drain", "instance", store.instanceID, "grace", revisionDrainGrace)
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), revisionDrainGrace)
+		firstErr := waitRevisionDrain(drainCtx, store.stopRevisionOperations())
+		remaining := s.sealRevisionCompletionAdmission()
+		if firstErr == nil {
+			firstErr = waitRevisionDrain(drainCtx, remaining)
+		}
+		drainCancel()
+		if err := firstErr; err != nil {
+			closeErr = errors.Join(closeErr, err)
+			store.cancelRevisionOperations()
+			if s.commandQueue != nil {
+				s.commandQueue.cancel()
+			}
+			if s.leaseBatcher != nil {
+				s.leaseBatcher.cancel()
+			}
+		}
+	}
+	s.requestMu.Lock()
+	s.completionsClosed = true
+	if s.revisionWorkersCancel != nil {
+		s.revisionWorkersCancel()
+	}
+	s.requestMu.Unlock()
+	if s.fencedServer != nil {
+		s.fencedServer.Stop()
+	}
+	if s.server != nil {
+		s.server.Stop()
+	}
+	if s.revisionWorkersDone != nil {
+		<-s.revisionWorkersDone
+	}
+	// Stop releases idle Watch/KeepAlive Recv calls; no request can Add now.
+	s.requestWG.Wait()
+	// All admitted producers have exited before queue channels are closed.
 	if s.commandQueue != nil {
 		s.commandQueue.Close()
 	}
-
-	// Close the lease batcher before the store so in-flight batches can finish.
 	if s.leaseBatcher != nil {
 		s.leaseBatcher.Close()
+	}
+	if store, ok := s.store.(*Store); ok {
+		<-store.stopRevisionOperations()
+	}
+	// Registry cleanup still needs the controller's live token and pools.
+	if store, ok := s.store.(*Store); ok && store.watchRegistry != nil {
+		closeErr = errors.Join(closeErr, store.watchRegistry.Stop())
 	}
 
 	// Gracefully shutdown HTTP server with a timeout
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
 	defer shutdownCancel()
-	s.httpServer.Shutdown(shutdownCtx)
+	if s.httpServer != nil {
+		closeErr = errors.Join(closeErr, s.httpServer.Shutdown(shutdownCtx))
+	}
 
 	// Close the broadcaster before closing the store to ensure all goroutines
 	// using snapshots are finished
@@ -1113,10 +1103,23 @@ func (s *Server) Close() error {
 	}
 
 	// Now close the multiplexer after servers have stopped
-	s.mux.Close()
+	if s.mux != nil {
+		s.mux.Close()
+	}
+	if s.adminCollector != nil {
+		s.adminCollector.Stop()
+	}
+	if s.pgHealthCollector != nil {
+		s.pgHealthCollector.Stop()
+	}
+	if s.revisionController != nil {
+		closeErr = errors.Join(closeErr, s.revisionController.Close())
+	}
 
 	// Cancel the context first to signal all goroutines to stop
-	s.cancelFn()
+	if s.cancelFn != nil {
+		s.cancelFn()
+	}
 
 	// Mark store as shutting down BEFORE stopping leader election.
 	// When leaderElection.Stop() fires OnLoseLeadership callbacks, the store's
@@ -1143,29 +1146,22 @@ func (s *Server) Close() error {
 		s.leaderForwarder.Stop()
 	}
 
-	// Close the store BEFORE waiting for goroutines. This is critical because:
-	// 1. Store.Close() will close the backend, cancelling its context
-	// 2. This allows goroutines stuck in database operations to be unblocked
-	// 3. Without this, server goroutines may hang waiting on uncancellable DB queries
-	s.store.Close()
-
-	// Wait for all goroutines (like leaseExpirationWorker) to finish
+	// Admission and all server workers are stopped before their pools close.
 	s.wg.Wait()
+	if store, ok := s.store.(*Store); ok {
+		closeErr = errors.Join(closeErr, store.closeAfterDrain())
+	} else if s.store != nil {
+		closeErr = errors.Join(closeErr, s.store.Close())
+	}
 
-	// Stop admin collector and close admin store after all goroutines are done
-	if s.adminCollector != nil {
-		s.adminCollector.Stop()
-	}
-	if s.pgHealthCollector != nil {
-		s.pgHealthCollector.Stop()
-	}
+	// Collectors were joined before their backend pools were closed.
 	if s.adminStore != nil {
 		if err := s.adminStore.Close(); err != nil {
 			logger.Error("failed to close admin metrics store", "error", err)
 		}
 	}
 
-	return nil
+	return closeErr
 }
 
 // GetAdminStore returns the admin metrics store, or nil if admin UI is disabled.
@@ -1230,6 +1226,9 @@ func (s *Server) GetStore() Storer {
 // and is NOT the current leader.  Single-instance deployments (no leader
 // election) are treated as "leader" so that SafeRevision capping applies.
 func (s *Server) isFollower() bool {
+	if s.revisionController != nil {
+		return !s.revisionController.IsLeader()
+	}
 	return s.leaderElection != nil && !s.leaderElection.IsLeader()
 }
 
@@ -1247,6 +1246,9 @@ func (s *Server) ForwardedRPCCount() uint64 {
 // Single-instance deployments (no leader election) are always considered
 // leader. Primarily used by integration tests.
 func (s *Server) IsLeader() bool {
+	if s.revisionController != nil {
+		return s.revisionController.IsLeader()
+	}
 	return s.leaderElection == nil || s.leaderElection.IsLeader()
 }
 
@@ -1255,6 +1257,9 @@ func (s *Server) IsLeader() bool {
 // deployments. Primarily used by integration tests to drive a deterministic
 // leadership transition.
 func (s *Server) ReleaseLeadership(ctx context.Context) error {
+	if s.revisionController != nil {
+		return s.revisionController.Relinquish(ctx)
+	}
 	if s.leaderElection == nil {
 		return nil
 	}
@@ -1270,6 +1275,12 @@ func (s *Server) errorLoggingUnaryInterceptor(
 	info *grpc.UnaryServerInfo,
 	handler grpc.UnaryHandler,
 ) (resp any, err error) {
+	ctx, release, admitted := s.admitUnaryRequest(ctx, info.FullMethod)
+	if !admitted {
+		return nil, status.Error(codes.Unavailable, "server is draining")
+	}
+	defer s.requestWG.Done()
+	defer release()
 	start := time.Now()
 
 	// Call the actual handler
@@ -1350,6 +1361,10 @@ func (s *Server) errorLoggingStreamInterceptor(
 	info *grpc.StreamServerInfo,
 	handler grpc.StreamHandler,
 ) error {
+	if !s.admitRequest() {
+		return status.Error(codes.Unavailable, "server is draining")
+	}
+	defer s.requestWG.Done()
 	start := time.Now()
 	ctx := ss.Context()
 
@@ -1423,6 +1438,52 @@ func (s *Server) errorLoggingStreamInterceptor(
 	}
 
 	return err
+}
+
+func (s *Server) admitRequest(method ...string) bool {
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+	completion := false
+	if len(method) > 0 {
+		switch method[0] {
+		case pb.FencedRevisionService_Complete_FullMethodName, pb.FencedRevisionService_GetState_FullMethodName, pb.FencedRevisionService_RequestRecovery_FullMethodName:
+			completion = true
+		}
+	}
+	if s.completionsClosed || (s.closed.Load() && !completion) {
+		return false
+	}
+	s.requestWG.Add(1)
+	return true
+}
+
+func (s *Server) admitUnaryRequest(ctx context.Context, method string) (context.Context, func(), bool) {
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+	revisionRPC, completion := false, false
+	switch method {
+	case pb.FencedRevisionService_Allocate_FullMethodName:
+		revisionRPC = true
+	case pb.FencedRevisionService_Complete_FullMethodName, pb.FencedRevisionService_GetState_FullMethodName, pb.FencedRevisionService_RequestRecovery_FullMethodName:
+		revisionRPC, completion = true, true
+	}
+	if s.completionsClosed || (s.closed.Load() && !completion) {
+		return ctx, nil, false
+	}
+	release := func() {}
+	if revisionRPC {
+		store, ok := s.store.(*Store)
+		if !ok {
+			return ctx, nil, false
+		}
+		var err error
+		ctx, release, err = store.beginRevisionRPCOperation(ctx, completion)
+		if err != nil {
+			return ctx, nil, false
+		}
+	}
+	s.requestWG.Add(1)
+	return ctx, release, true
 }
 
 func (s *Server) setCommonHeaders(hdr *etcdserverpb.ResponseHeader) {
