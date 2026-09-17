@@ -767,7 +767,7 @@ func TestPackRevisionEntryPooled(t *testing.T) {
 	release()
 
 	// Test multiple iterations to verify pool reuse
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		entry.Revision = int64(i)
 		packed, rel := PackRevisionEntryPooled(entry)
 		if packed.Revision() != int64(i) {
@@ -823,7 +823,7 @@ func TestUnpackPooled(t *testing.T) {
 	release()
 
 	// Test multiple iterations to verify pool reuse
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		unpacked, rel, err := packed.UnpackPooled()
 		if err != nil {
 			t.Fatalf("UnpackPooled() iteration %d error = %v", i, err)
@@ -891,8 +891,7 @@ func BenchmarkPackRevisionEntry(b *testing.B) {
 		Value:          bytes.Repeat([]byte("x"), 1000),
 	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		PackRevisionEntry(entry)
 	}
 }
@@ -914,8 +913,7 @@ func BenchmarkUnpack(b *testing.B) {
 
 	packed := PackRevisionEntry(entry)
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = packed.Unpack()
 	}
 }
@@ -935,8 +933,7 @@ func BenchmarkPackRevisionEntryPooled(b *testing.B) {
 		Value:          bytes.Repeat([]byte("x"), 1000),
 	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		packed, release := PackRevisionEntryPooled(entry)
 		_ = packed
 		release()
@@ -960,8 +957,7 @@ func BenchmarkUnpackPooled(b *testing.B) {
 
 	packed := PackRevisionEntry(entry)
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		unpacked, release, _ := packed.UnpackPooled()
 		_ = unpacked
 		release()
@@ -986,31 +982,31 @@ func BenchmarkPackedGetters(b *testing.B) {
 	packed := PackRevisionEntry(entry)
 
 	b.Run("Key", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			_ = packed.Key()
 		}
 	})
 
 	b.Run("EventID", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			_ = packed.EventID()
 		}
 	})
 
 	b.Run("PrevEventID", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			_ = packed.PrevEventID()
 		}
 	})
 
 	b.Run("Value", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			_ = packed.Value()
 		}
 	})
 
 	b.Run("Revision", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			_ = packed.Revision()
 		}
 	})

@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -567,8 +567,7 @@ func BenchmarkExactCountPrototype(b *testing.B) {
 				pageQuery, pageArgs := buildDirectLatestQuery(opts, 100)
 				countQuery, countArgs := buildCountQuery(opts, 100)
 				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
+				for b.Loop() {
 					rows, err := conn.Query(context.Background(), pageQuery, pageArgs...)
 					if err != nil {
 						b.Fatal(err)
@@ -592,8 +591,7 @@ func BenchmarkExactCountPrototype(b *testing.B) {
 				b.Run(string(strategy), func(b *testing.B) {
 					query, args := buildExactCountPrototypeQuery(opts, 100, strategy)
 					b.ReportAllocs()
-					b.ResetTimer()
-					for i := 0; i < b.N; i++ {
+					for b.Loop() {
 						rows, err := conn.Query(context.Background(), query, args...)
 						if err != nil {
 							b.Fatal(err)
@@ -628,9 +626,9 @@ func TestExactCountPrototypePairedScreen(t *testing.T) {
 
 	baseline := make([]time.Duration, 0, 30)
 	candidate := make([]time.Duration, 0, 30)
-	for fixture := 0; fixture < 3; fixture++ {
+	for range 3 {
 		setupExactCountPrototypeFixture(t, conn.Conn(), 150000)
-		for pair := 0; pair < 10; pair++ {
+		for pair := range 10 {
 			measureBaseline := func() {
 				started := time.Now()
 				rows, queryErr := conn.Query(context.Background(), pageQuery, pageArgs...)
@@ -674,7 +672,7 @@ func TestExactCountPrototypePairedScreen(t *testing.T) {
 
 func exactCountPrototypeQuantiles(samples []time.Duration) (time.Duration, time.Duration) {
 	ordered := append([]time.Duration(nil), samples...)
-	sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
+	slices.Sort(ordered)
 	return ordered[len(ordered)/2], ordered[(95*len(ordered)+99)/100-1]
 }
 

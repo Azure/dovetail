@@ -69,7 +69,7 @@ func ProbeNotifySupport(ctx context.Context, pool *pgxpool.Pool, timeout time.Du
 
 	// We allow one retry on a pure WaitForNotification timeout. Any other
 	// classification short-circuits.
-	for attempt := 0; attempt < 2; attempt++ {
+	for range 2 {
 		res, retryable := probeOnce(ctx, pool, timeout)
 		if !retryable {
 			return res
@@ -128,8 +128,7 @@ func classifyProbeErr(err error) NotifyProbeResult {
 		return NotifyProbeResult{Supported: true}
 	}
 
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		switch pgErr.Code {
 		case sqlstateFeatureNotSupported:
 			return NotifyProbeResult{Supported: false, Reason: "feature_not_supported"}

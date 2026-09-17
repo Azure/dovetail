@@ -84,7 +84,7 @@ func TestMetricsRecorderRingBufferWraparound(t *testing.T) {
 	r := NewMetricsRecorder()
 
 	// Write more samples than the ring buffer can hold
-	for i := 0; i < ringBufferSize+500; i++ {
+	for i := range ringBufferSize + 500 {
 		r.Record("/test/Method", time.Duration(i)*time.Microsecond, nil)
 	}
 
@@ -108,10 +108,10 @@ func TestMetricsRecorderConcurrency(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(goroutines)
 
-	for g := 0; g < goroutines; g++ {
+	for range goroutines {
 		go func() {
 			defer wg.Done()
-			for i := 0; i < recordsPerGoroutine; i++ {
+			for range recordsPerGoroutine {
 				r.Record("/test/Concurrent", time.Millisecond, nil)
 			}
 		}()
@@ -246,7 +246,7 @@ func TestMetricsRecorderIdleMethodReportsZero(t *testing.T) {
 	r := NewMetricsRecorder()
 
 	// Record some RPCs to populate the ring buffer
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		r.Record("/test/Method", 5*time.Millisecond, nil)
 	}
 
@@ -269,7 +269,7 @@ func TestMetricsRecorderIdleMethodReportsZero(t *testing.T) {
 	assert.Nil(t, snap2[0].Histogram, "idle snapshot should have nil histogram")
 
 	// Record more RPCs and verify latencies come back
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		r.Record("/test/Method", 10*time.Millisecond, nil)
 	}
 

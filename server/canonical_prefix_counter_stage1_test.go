@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -569,7 +570,7 @@ func TestStage1CanonicalPrefixCounterCountP99(t *testing.T) {
 			stage1CountSink, stage1KnownSink = snapshot.Count(queries[i%len(queries)])
 			durations[i] = time.Since(started)
 		}
-		sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
+		slices.Sort(durations)
 		p99 := durations[(samples*99)/100]
 		t.Logf("%s Count p99: %s", name, p99)
 		require.Less(t, p99, 10*time.Microsecond, name)
@@ -584,7 +585,7 @@ func TestStage1CanonicalPrefixCounterDifferential(t *testing.T) {
 	require.NoError(t, err)
 	reference := map[string]uint64{}
 	live := make([][]byte, 0, 10_000)
-	for i := 0; i < 10_000; i++ {
+	for i := range 10_000 {
 		key := []byte(fmt.Sprintf("/registry/r-%02d/ns-%03d/object-%06d", i%17, i%101, i))
 		require.NoError(t, b.Apply(key, 1))
 		live = append(live, bytes.Clone(key))

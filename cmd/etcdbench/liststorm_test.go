@@ -28,7 +28,7 @@ func fakePager(t *testing.T, prefix string, total, perPage int) pageFn {
 	t.Helper()
 	// Pre-generate all keys in sorted order.
 	all := make([]string, total)
-	for i := 0; i < total; i++ {
+	for i := range total {
 		all[i] = fmt.Sprintf("%scm-%08d", prefix, i)
 	}
 	callsAt := ""
@@ -42,10 +42,7 @@ func fakePager(t *testing.T, prefix string, total, perPage int) pageFn {
 		for idx < len(all) && all[idx] < startKey {
 			idx++
 		}
-		end := idx + perPage
-		if end > len(all) {
-			end = len(all)
-		}
+		end := min(idx+perPage, len(all))
 		page := all[idx:end]
 		var bytes int64
 		var last []byte

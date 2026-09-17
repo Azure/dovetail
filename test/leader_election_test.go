@@ -288,7 +288,7 @@ func TestLeaderElection_ConcurrentClaim(t *testing.T) {
 
 	// Create 5 instances
 	instances := make([]*server.LeaderElection, 5)
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		instances[i] = server.NewLeaderElection(pool,
 			"instance-"+string(rune('A'+i)), config)
 	}

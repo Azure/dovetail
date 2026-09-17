@@ -592,10 +592,7 @@ func (s *Server) expireLeases(ctx context.Context) (bool, error) {
 	// This releases the write-pool connection between sub-batches so queued
 	// RPCs (LeaseGrant, Put, Txn) can interleave during burst expiry.
 	for i := 0; i < len(expiredLeases); i += leaseExpirySubBatchSize {
-		end := i + leaseExpirySubBatchSize
-		if end > len(expiredLeases) {
-			end = len(expiredLeases)
-		}
+		end := min(i+leaseExpirySubBatchSize, len(expiredLeases))
 		subBatch := expiredLeases[i:end]
 
 		if err := s.expireLeaseSubBatch(ctx, snapshot, subBatch); err != nil {

@@ -597,12 +597,10 @@ func startPageReplay(t *testing.T, b *DefaultBroadcaster, ctx context.Context, w
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	done := make(chan error, 1)
 	var wg sync.WaitGroup
-	wg.Add(1)
 	// The replay is joined after canceling both owners on every test exit.
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		done <- b.sendHistoricalEvents(ctx, w)
-	}()
+	})
 	t.Cleanup(func() {
 		cancel()
 		w.Cancel()

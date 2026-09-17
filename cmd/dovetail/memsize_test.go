@@ -38,7 +38,6 @@ func TestParseCgroupLimit(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			gotVal, gotOK := parseCgroupLimit(tt.input)
@@ -78,7 +77,6 @@ func TestParseGoMemLimit(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			gotVal, gotOK := parseGoMemLimit(tt.input)
@@ -110,7 +108,6 @@ func TestParseGoGCPercent(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			gotVal, gotOK := parseGoGCPercent(tt.input)
@@ -138,7 +135,6 @@ func TestDetectMemoryBudget(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			got := detectMemoryBudget(tt.hostTotal, tt.cgroupLimit, tt.cgroupOK)
@@ -166,7 +162,6 @@ func TestMemLimitFractionForBudget(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			got := memLimitFractionForBudget(tt.budget)
@@ -195,7 +190,6 @@ func TestDeriveMemLimit(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			got := deriveMemLimit(tt.budget)
@@ -251,7 +245,6 @@ func TestResolveMemoryDefaults_NonAutoPaths(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			gotMem := resolveMemoryDefaults(tt.memLimitFlag, true)
 			assert.Equal(t, tt.wantMemLimit, gotMem, "mem-limit")

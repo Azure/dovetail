@@ -9,7 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -389,7 +389,7 @@ func (s *canonicalPrefixShadow) advance() {
 		}
 		revisions = append(revisions, revision)
 	}
-	sort.Slice(revisions, func(i, j int) bool { return revisions[i] < revisions[j] })
+	slices.Sort(revisions)
 	type netDelta struct {
 		key   []byte
 		delta int64

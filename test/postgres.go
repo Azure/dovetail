@@ -93,7 +93,7 @@ func StartPostgres(ctx context.Context) (*postgres, error) {
 
 	var pool *pgxpool.Pool
 	maxRetries := postgresMaxStartupRetries // Wait up to 60 seconds
-	for i := 0; i < maxRetries; i++ {
+	for i := range maxRetries {
 		pool, err = pgxpool.New(ctx, dsn)
 		if err != nil {
 			time.Sleep(1 * time.Second)

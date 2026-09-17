@@ -143,7 +143,7 @@ func TestLeaderForwardingSingleWriter(t *testing.T) {
 		// next attempt. Releasing with a full settle window (rather than in a
 		// tight loop) avoids a release/re-claim storm that never converges.
 		newLeaderIdx := -1
-		for attempt := 0; attempt < 12; attempt++ {
+		for range 12 {
 			if l := currentLeader(); l >= 0 {
 				_ = servers[l].ReleaseLeadership(ctx)
 			}

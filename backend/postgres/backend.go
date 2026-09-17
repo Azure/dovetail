@@ -263,7 +263,7 @@ func prewarmPool(ctx context.Context, pool *pgxpool.Pool, count int32) error {
 		}
 	}()
 
-	for i := int32(0); i < count; i++ {
+	for i := range count {
 		conn, err := pool.Acquire(ctx)
 		if err != nil {
 			return fmt.Errorf("prewarm connection %d: %w", i, err)
@@ -694,9 +694,8 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	}
 
 	// Start cleanup workers to handle async snapshot cleanup.
-	for i := 0; i < defaultCleanupWorkers; i++ {
-		b.cleanupWg.Add(1)
-		go b.cleanupWorker()
+	for range defaultCleanupWorkers {
+		b.cleanupWg.Go(b.cleanupWorker)
 	}
 
 	return b, nil
@@ -705,7 +704,6 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 // cleanupWorker processes snapshot cleanup items asynchronously.
 // This removes the blocking Rollback() call from the critical path.
 func (b *Backend) cleanupWorker() {
-	defer b.cleanupWg.Done()
 	for {
 		select {
 		case <-b.ctx.Done():

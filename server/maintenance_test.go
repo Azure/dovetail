@@ -30,11 +30,11 @@ func (m *mockSnapshotStream) Send(resp *etcdserverpb.SnapshotResponse) error {
 	return nil
 }
 
-func (m *mockSnapshotStream) SendMsg(msg interface{}) error { return nil }
-func (m *mockSnapshotStream) RecvMsg(msg interface{}) error { return nil }
-func (m *mockSnapshotStream) SetHeader(metadata.MD) error   { return nil }
-func (m *mockSnapshotStream) SendHeader(metadata.MD) error  { return nil }
-func (m *mockSnapshotStream) SetTrailer(metadata.MD)        {}
+func (m *mockSnapshotStream) SendMsg(msg any) error        { return nil }
+func (m *mockSnapshotStream) RecvMsg(msg any) error        { return nil }
+func (m *mockSnapshotStream) SetHeader(metadata.MD) error  { return nil }
+func (m *mockSnapshotStream) SendHeader(metadata.MD) error { return nil }
+func (m *mockSnapshotStream) SetTrailer(metadata.MD)       {}
 
 // mockMaintenanceStorer implements a minimal Storer for testing Snapshot.
 type mockMaintenanceStorer struct {

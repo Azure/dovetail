@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"strings"
@@ -52,7 +53,7 @@ func (l Level) String() string {
 // Logger wraps zerolog.Logger with additional functionality
 type Logger struct {
 	zl     zerolog.Logger
-	level  *int64         // atomic storage for current log level
+	level  *atomic.Int64  // shared current log level
 	group  string         // group prefix for WithGroup support
 	fields map[string]any // fields added via With()
 }
@@ -124,7 +125,7 @@ func DefaultConfig() *Config {
 
 // formatLevelLabel converts a zerolog level string to a short 3-character label.
 // It is used as zerolog.ConsoleWriter.FormatLevel to match the tint output style.
-func formatLevelLabel(i interface{}) string {
+func formatLevelLabel(i any) string {
 	if ll, ok := i.(string); ok {
 		switch ll {
 		case zerolog.LevelDebugValue:
@@ -158,8 +159,8 @@ func New(config *Config) *Logger {
 	}
 
 	// Create atomic level storage
-	levelPtr := new(int64)
-	atomic.StoreInt64(levelPtr, int64(config.Level))
+	levelPtr := new(atomic.Int64)
+	levelPtr.Store(int64(config.Level))
 
 	// Configure zerolog time format (once — it's a package-level global)
 	if config.TimeFormat != "" {
@@ -219,12 +220,12 @@ func New(config *Config) *Logger {
 
 // GetLevel returns the current log level (thread-safe)
 func (l *Logger) GetLevel() Level {
-	return Level(atomic.LoadInt64(l.level))
+	return Level(l.level.Load())
 }
 
 // SetLevel sets the log level (thread-safe)
 func (l *Logger) SetLevel(level Level) {
-	atomic.StoreInt64(l.level, int64(level))
+	l.level.Store(int64(level))
 }
 
 // isLevelEnabled checks if a level is enabled using atomic operations
@@ -246,28 +247,20 @@ func (l *Logger) WithContext(ctx context.Context) *Logger {
 
 	// Extract context values if they exist
 	if ctxValues, ok := ctx.Value(loggerContextKey).(map[string]any); ok {
-		return l.With(mapToArgs(ctxValues)...)
+		fields := make(map[string]any, len(l.fields)+len(ctxValues))
+		maps.Copy(fields, l.fields)
+		maps.Copy(fields, ctxValues)
+		return &Logger{zl: l.zl, level: l.level, group: l.group, fields: fields}
 	}
 
 	return l
-}
-
-// mapToArgs converts a map to a slice of key-value pairs
-func mapToArgs(m map[string]any) []any {
-	args := make([]any, 0, len(m)*2)
-	for k, v := range m {
-		args = append(args, k, v)
-	}
-	return args
 }
 
 // With returns a new logger with the given key-value pairs
 func (l *Logger) With(args ...any) *Logger {
 	newFields := make(map[string]any)
 	if l.fields != nil {
-		for k, v := range l.fields {
-			newFields[k] = v
-		}
+		maps.Copy(newFields, l.fields)
 	}
 
 	// Parse new args
@@ -317,16 +310,31 @@ func (l *Logger) IsError() bool {
 }
 
 // addArgsToEvent adds slog-style args to a zerolog event
-func (l *Logger) addArgsToEvent(event *zerolog.Event, args ...any) *zerolog.Event {
+func (l *Logger) addArgsToEvent(event *zerolog.Event, ctx context.Context, args ...any) *zerolog.Event {
+	var ctxValues map[string]any
+	if ctx != nil {
+		ctxValues, _ = ctx.Value(loggerContextKey).(map[string]any)
+	}
 	// First add any fields from With()
 	if l.fields != nil {
 		for k, v := range l.fields {
+			if _, overridden := ctxValues[k]; overridden {
+				continue
+			}
 			key := k
 			if l.group != "" {
 				key = l.group + "." + k
 			}
 			event = addValueToEvent(event, key, v)
 		}
+	}
+
+	for name, value := range ctxValues {
+		key := name
+		if l.group != "" {
+			key = l.group + "." + name
+		}
+		event = addValueToEvent(event, key, value)
 	}
 
 	// Then add args from this call
@@ -396,7 +404,7 @@ func (l *Logger) Debug(msg string, args ...any) {
 		return
 	}
 	event := l.zl.Debug()
-	l.addArgsToEvent(event, args...).Msg(msg)
+	l.addArgsToEvent(event, nil, args...).Msg(msg)
 }
 
 // DebugContext logs at debug level with context
@@ -404,8 +412,8 @@ func (l *Logger) DebugContext(ctx context.Context, msg string, args ...any) {
 	if !l.isLevelEnabled(LevelDebug) {
 		return
 	}
-	ctxLogger := l.WithContext(ctx)
-	ctxLogger.Debug(msg, args...)
+	event := l.zl.Debug()
+	l.addArgsToEvent(event, ctx, args...).Msg(msg)
 }
 
 // Info logs at info level
@@ -414,7 +422,7 @@ func (l *Logger) Info(msg string, args ...any) {
 		return
 	}
 	event := l.zl.Info()
-	l.addArgsToEvent(event, args...).Msg(msg)
+	l.addArgsToEvent(event, nil, args...).Msg(msg)
 }
 
 // InfoContext logs at info level with context
@@ -422,8 +430,8 @@ func (l *Logger) InfoContext(ctx context.Context, msg string, args ...any) {
 	if !l.isLevelEnabled(LevelInfo) {
 		return
 	}
-	ctxLogger := l.WithContext(ctx)
-	ctxLogger.Info(msg, args...)
+	event := l.zl.Info()
+	l.addArgsToEvent(event, ctx, args...).Msg(msg)
 }
 
 // Warn logs at warn level
@@ -432,7 +440,7 @@ func (l *Logger) Warn(msg string, args ...any) {
 		return
 	}
 	event := l.zl.Warn()
-	l.addArgsToEvent(event, args...).Msg(msg)
+	l.addArgsToEvent(event, nil, args...).Msg(msg)
 }
 
 // WarnContext logs at warn level with context
@@ -440,8 +448,8 @@ func (l *Logger) WarnContext(ctx context.Context, msg string, args ...any) {
 	if !l.isLevelEnabled(LevelWarn) {
 		return
 	}
-	ctxLogger := l.WithContext(ctx)
-	ctxLogger.Warn(msg, args...)
+	event := l.zl.Warn()
+	l.addArgsToEvent(event, ctx, args...).Msg(msg)
 }
 
 // Error logs at error level
@@ -450,7 +458,7 @@ func (l *Logger) Error(msg string, args ...any) {
 		return
 	}
 	event := l.zl.Error()
-	l.addArgsToEvent(event, args...).Msg(msg)
+	l.addArgsToEvent(event, nil, args...).Msg(msg)
 }
 
 // ErrorContext logs at error level with context
@@ -458,8 +466,8 @@ func (l *Logger) ErrorContext(ctx context.Context, msg string, args ...any) {
 	if !l.isLevelEnabled(LevelError) {
 		return
 	}
-	ctxLogger := l.WithContext(ctx)
-	ctxLogger.Error(msg, args...)
+	event := l.zl.Error()
+	l.addArgsToEvent(event, ctx, args...).Msg(msg)
 }
 
 // cloneContextValues returns a mutable copy of the logger values stored in ctx,
@@ -472,9 +480,7 @@ func cloneContextValues(ctx context.Context, extraCap int) (context.Context, map
 
 	existing, _ := ctx.Value(loggerContextKey).(map[string]any)
 	ctxValues := make(map[string]any, len(existing)+extraCap)
-	for k, v := range existing {
-		ctxValues[k] = v
-	}
+	maps.Copy(ctxValues, existing)
 	return ctx, ctxValues
 }
 

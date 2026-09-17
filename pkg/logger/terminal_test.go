@@ -112,8 +112,7 @@ func BenchmarkIsTerminal_File(b *testing.B) {
 	defer os.Remove(f.Name())
 	defer f.Close()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		isTerminal(f)
 	}
 }
@@ -121,8 +120,7 @@ func BenchmarkIsTerminal_File(b *testing.B) {
 func BenchmarkIsTerminal_Buffer(b *testing.B) {
 	buf := &bytes.Buffer{}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		isTerminal(buf)
 	}
 }
@@ -135,8 +133,7 @@ func BenchmarkIsTerminalFile(b *testing.B) {
 	defer os.Remove(f.Name())
 	defer f.Close()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		isTerminalFile(f)
 	}
 }

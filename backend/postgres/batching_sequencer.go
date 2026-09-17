@@ -170,7 +170,7 @@ func (s *BatchingSequencer) NextN(ctx context.Context, n int) ([]uint64, error) 
 	}
 
 	revisions := make([]uint64, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		rev, err := s.Next(ctx)
 		if err != nil {
 			return nil, err

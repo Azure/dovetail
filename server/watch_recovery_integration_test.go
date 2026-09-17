@@ -198,11 +198,9 @@ func newRealWatchRecovery(t *testing.T, safe int64, events []*backend.Event) *re
 			}
 		}
 	})
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_ = gs.Serve(listener) // Cleanup Stop/Close is the shutdown path.
-	}()
+	})
 	cli, err := clientv3.New(clientv3.Config{
 		Context: ctx, Endpoints: []string{"passthrough:///real-watch-recovery"}, DialTimeout: 5 * time.Second,
 		DialOptions: []grpc.DialOption{grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
@@ -470,13 +468,13 @@ func TestWatchRecoveryClientV3UnregisteredCompactionWindow(t *testing.T) {
 			// Filling the queue alone does not record a blocked episode. Establish
 			// it through production health accounting before aging its timestamp.
 			h.b.handleWatcherChannelFull(h.ctx, b.watchID, b, 8)
-			since := atomic.LoadInt64(&b.channelFullSince)
+			since := b.channelFullSince.Load()
 			require.NotZero(t, since)
 			require.Equal(t, WatchDeliveryStats{ChannelFullEpisodes: 1, CurrentBlocked: 1}, h.b.WatchDeliveryStats())
 			// Age only the existing episode, then use the terminal stall claim and
 			// session cleanup. No manual counters, unregister, or copied registry.
 			b.deliveryMu.Lock()
-			atomic.StoreInt64(&b.channelFullSince, since-int64(2*stuckWatcherThreshold))
+			b.channelFullSince.Store(since - int64(2*stuckWatcherThreshold))
 			b.deliveryMu.Unlock()
 			h.b.handleWatcherChannelFull(h.ctx, b.watchID, b, 8)
 			h.ended(failedRPC, original["a"], original["b"])
@@ -646,9 +644,8 @@ func testWatchRecoveryClientV3DeliveryStall(t *testing.T, compactQueued, deliver
 	legacyCompacted := compactQueued && !deliveryBound
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	store := &recoveryStorer{}
-	broadcaster := &recoveryBroadcaster{mockStreamBroadcaster: mockStreamBroadcaster{
-		watchers: make(map[int64]*WatcherInfo),
-	}, channelCap: 2}
+	broadcaster := &recoveryBroadcaster{
+		watchers: make(map[int64]*WatcherInfo), channelCap: 2}
 	if compactQueued {
 		broadcaster.channelCap = 3
 	}
@@ -678,11 +675,9 @@ func testWatchRecoveryClientV3DeliveryStall(t *testing.T, compactQueued, deliver
 	etcdserverpb.RegisterWatchServer(gs, srv)
 	listener := bufconn.Listen(1024 * 1024)
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_ = gs.Serve(listener) // Stop and listener.Close below release Serve.
-	}()
+	})
 	t.Cleanup(func() {
 		cancel()
 		gs.Stop()
@@ -854,7 +849,7 @@ func testWatchRecoveryClientV3DeliveryStall(t *testing.T, compactQueued, deliver
 	stalled := original["key-a"].watcher
 	require.Len(t, stalled.ch, cap(stalled.ch))
 	stalled.deliveryMu.Lock()
-	atomic.StoreInt64(&stalled.channelFullSince, time.Now().Add(-2*stuckWatcherThreshold).UnixNano())
+	stalled.channelFullSince.Store(time.Now().Add(-2 * stuckWatcherThreshold).UnixNano())
 	stalled.deliveryMu.Unlock()
 	health.handleWatcherChannelFull(ctx, stalled.watchID, stalled, currentRevision)
 	require.Equal(t, int64(1), health.WatchDeliveryStats().DeliveryStalls)

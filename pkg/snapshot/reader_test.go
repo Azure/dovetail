@@ -21,7 +21,7 @@ func createTestSnapshot(t *testing.T, numKeys, numLeases int) string {
 	require.NoError(t, err)
 
 	// Write keys
-	for i := 0; i < numKeys; i++ {
+	for i := range numKeys {
 		kv := &mvccpb.KeyValue{
 			Key:            []byte("/test/key" + string(rune('a'+i%26))),
 			Value:          []byte("value"),
@@ -35,7 +35,7 @@ func createTestSnapshot(t *testing.T, numKeys, numLeases int) string {
 	}
 
 	// Write leases
-	for i := 0; i < numLeases; i++ {
+	for i := range numLeases {
 		lease := &leasepb.Lease{
 			ID:  int64(i + 1000),
 			TTL: int64((i + 1) * 60),

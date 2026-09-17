@@ -123,11 +123,9 @@ func (i *intraClusterCertIssuer) GetClientCertificate(_ *tls.CertificateRequestI
 // Start launches the background renewal goroutine. The goroutine exits when
 // ctx is cancelled and signals completion via wg.
 func (i *intraClusterCertIssuer) Start(ctx context.Context, wg *sync.WaitGroup) {
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		i.renewLoop(ctx)
-	}()
+	})
 }
 
 func (i *intraClusterCertIssuer) renewLoop(ctx context.Context) {

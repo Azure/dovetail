@@ -237,10 +237,7 @@ func (s *sequenceSet) cloneThroughLocked(target int64) *sequenceSet {
 	if target <= 0 {
 		return clone
 	}
-	words := int((target-1)/64) + 1
-	if words > len(s.bits) {
-		words = len(s.bits)
-	}
+	words := min(int((target-1)/64)+1, len(s.bits))
 	clone.bits = append(clone.bits, s.bits[:words]...)
 	if target%64 != 0 && len(clone.bits) > 0 {
 		clone.bits[len(clone.bits)-1] &= uint64(1)<<(uint(target)%64) - 1
@@ -472,11 +469,9 @@ func runSlowWatch(ctx context.Context, clients, watchClients []*clientv3.Client,
 			clientIndex += (len(watchClients) + 1) / 2
 		}
 		cli := watchClients[clientIndex%len(watchClients)]
-		watchWG.Add(1)
-		go func() {
-			defer watchWG.Done()
+		watchWG.Go(func() {
 			runSlowWatchObserver(watchCtx, cli, cfg.SlowWatchPrefix, startRevision, consumeQPS, controller, observer, stats, created, watchFailures, cancelRun)
-		}()
+		})
 	}
 	for i := 0; i < cfg.SlowWatchFastWatchers; i++ {
 		startObserver("fast", i, 0, nil)
@@ -498,11 +493,9 @@ func runSlowWatch(ctx context.Context, clients, watchClients []*clientv3.Client,
 	writesDone := make(chan struct{})
 	var pauseWG sync.WaitGroup
 	if cfg.SlowWatchPauseAfter > 0 {
-		pauseWG.Add(1)
-		go func() {
-			defer pauseWG.Done()
+		pauseWG.Go(func() {
 			runSlowWatchPauses(runCtx, writesDone, benchmarkStart.Add(cfg.SteadyDuration), cfg, pauses, stats)
-		}()
+		})
 	}
 
 	progressDone := make(chan struct{})

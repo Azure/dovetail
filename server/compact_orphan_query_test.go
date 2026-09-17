@@ -125,7 +125,7 @@ func orphanQueryFixture(t *testing.T, ctx context.Context, partitions bool) *pgx
 	_, err = pool.Exec(ctx, `CREATE TABLE kv_events(revision bigint,event_id bigint,key bytea,value bytea,PRIMARY KEY(revision,event_id))`+suffix)
 	require.NoError(t, err)
 	if partitions {
-		for i := 0; i < 32; i++ {
+		for i := range 32 {
 			_, err = pool.Exec(ctx, fmt.Sprintf("CREATE TABLE events_p%d PARTITION OF kv_events FOR VALUES WITH(MODULUS 32,REMAINDER %d)", i, i))
 			require.NoError(t, err)
 		}
@@ -174,7 +174,7 @@ func TestOrphanCandidateCursorAndReferences(t *testing.T) {
 				require.ErrorContains(t, s.sweepOrphanEventRows(ctx, wrapped, productionCompactionTables, 20, 10), "injected commit")
 				require.Zero(t, s.orphanSweepEventID)
 				require.Zero(t, s.orphanSweepRevision)
-				require.Equal(t, int64(1), s.compactionDeletedTotal)
+				require.Equal(t, int64(1), s.compactionDeletedTotal.Load())
 				require.Equal(t, int64(20), s.orphanSweepBoundary)
 				require.NoError(t, pool.QueryRow(ctx, "SELECT array_agg(event_id ORDER BY event_id) FROM kv_events").Scan(&survivors))
 				require.Equal(t, []int64{1, 2, 3, 5}, survivors, "failed commit must roll back all candidate deletions")
@@ -217,12 +217,12 @@ func TestOrphanCandidateConcurrentTransitionAndCancel(t *testing.T) {
 	short, done := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer done()
 	before := s.orphanSweepEventID
-	beforeRevision, beforeBoundary, beforeDeleted := s.orphanSweepRevision, s.orphanSweepBoundary, s.compactionDeletedTotal
+	beforeRevision, beforeBoundary, beforeDeleted := s.orphanSweepRevision, s.orphanSweepBoundary, s.compactionDeletedTotal.Load()
 	require.ErrorIs(t, s.sweepOrphanEventRows(short, wrapped, productionCompactionTables, 10, 10), context.DeadlineExceeded)
 	require.Equal(t, before, s.orphanSweepEventID)
 	require.Equal(t, beforeRevision, s.orphanSweepRevision)
 	require.Equal(t, beforeBoundary, s.orphanSweepBoundary)
-	require.Equal(t, beforeDeleted, s.compactionDeletedTotal)
+	require.Equal(t, beforeDeleted, s.compactionDeletedTotal.Load())
 	require.NoError(t, lock.Rollback(ctx))
 	require.NoError(t, s.sweepOrphanEventRows(ctx, wrapped, productionCompactionTables, 10, 10))
 	require.Zero(t, s.orphanSweepBoundary, "retry of the empty final page must wrap")
@@ -285,7 +285,7 @@ func TestOrphanCandidatePreparedQualification(t *testing.T) {
 			require.NoError(t, err)
 			_, err = pool.Exec(ctx, "INSERT INTO kv_watch_index SELECT event_id FROM kv_events WHERE event_id%100 >= $1 AND event_id%3=2", percent)
 			require.NoError(t, err)
-			for i := 0; i < 32; i++ {
+			for i := range 32 {
 				_, err = pool.Exec(ctx, fmt.Sprintf("ANALYZE events_p%d", i))
 				require.NoError(t, err)
 			}
@@ -303,8 +303,8 @@ func TestOrphanCandidatePreparedQualification(t *testing.T) {
 					require.NoError(t, err)
 				}
 				for _, batch := range []int{1000, 10000} {
-					for sample := 0; sample < 7; sample++ {
-						for order := 0; order < 2; order++ {
+					for sample := range 7 {
+						for order := range 2 {
 							i := (sample + order) % 2
 							cursor := 0
 							if sample > 3 {

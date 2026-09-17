@@ -5,6 +5,7 @@ package server
 
 import (
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,12 +16,7 @@ func TestBuildIntraClusterSANs(t *testing.T) {
 	t.Parallel()
 
 	containsDNS := func(sans intraClusterSANs, dns string) bool {
-		for _, d := range sans.DNSNames {
-			if d == dns {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(sans.DNSNames, dns)
 	}
 	containsIP := func(sans intraClusterSANs, want string) bool {
 		target := net.ParseIP(want)

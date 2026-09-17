@@ -128,8 +128,7 @@ func Open(dir string, maxDiskUsage int64) (*Store, error) {
 	}
 
 	// Start background disk limit enforcement
-	s.enforceWg.Add(1)
-	go s.enforceDiskLimits()
+	s.enforceWg.Go(s.enforceDiskLimits)
 
 	return s, nil
 }
@@ -241,8 +240,6 @@ func (s *Store) Close() error {
 // enforceDiskLimits periodically checks disk usage and evicts oldest entries
 // when the configured limit is exceeded.
 func (s *Store) enforceDiskLimits() {
-	defer s.enforceWg.Done()
-
 	ticker := time.NewTicker(diskCheckInterval)
 	defer ticker.Stop()
 

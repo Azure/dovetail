@@ -71,7 +71,6 @@ func TestTruncate(t *testing.T) {
 		{"n=1", "abc", 1, "…"},
 	}
 	for _, tc := range tests {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tc.want, truncate(tc.in, tc.n))
@@ -215,14 +214,12 @@ func TestPGHealthFeatureCacheConcurrentDowngrade(t *testing.T) {
 	start := make(chan struct{})
 	var workers sync.WaitGroup
 	for range 8 {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
+		workers.Go(func() {
 			<-start
 			for range 100 {
 				_ = cache.effectiveFeatures()
 			}
-		}()
+		})
 	}
 	workers.Add(2)
 	go func() {
@@ -709,7 +706,6 @@ func TestDetectPGStatWALSchema(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -801,7 +797,6 @@ func TestCollectPGStatWALSchemaShapes(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1034,7 +1035,7 @@ func (s *Server) stream(ctx context.Context, aw *activeWatch, snd *streamSender,
 	// pending after processing; an idle watcher then blocks purely on its event
 	// readiness notification / ctx with zero periodic wakeups.
 	flushTimer := time.NewTimer(flushInterval)
-	stopTimer(flushTimer)
+	flushTimer.Stop()
 	defer flushTimer.Stop()
 
 	watcherInfo := s.broadcaster.Get(watchID)
@@ -1227,7 +1228,7 @@ func (s *Server) stream(ctx context.Context, aw *activeWatch, snd *streamSender,
 			// is normally empty here. If any events remain, arm the timer so they
 			// still get flushed even if no further events arrive.
 			if len(batch) > 0 {
-				resetTimer(flushTimer, flushInterval)
+				flushTimer.Reset(flushInterval)
 			}
 
 		}
@@ -1316,13 +1317,7 @@ func resolveWatchSendWorkers(cfg int) int {
 	if cfg > 0 {
 		return cfg
 	}
-	n := runtime.GOMAXPROCS(0) / 2
-	if n < 4 {
-		n = 4
-	}
-	if n > 16 {
-		n = 16
-	}
+	n := min(max(runtime.GOMAXPROCS(0)/2, 4), 16)
 	return n
 }
 
@@ -1330,18 +1325,18 @@ func resolveWatchSendWorkers(cfg int) int {
 // workers. Called once at server open, before any watcher registers.
 func (s *Server) startWatchSendPool(ctx context.Context, workers int) {
 	s.watchSendShards = make([]*watchSendShard, workers)
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		q := &watchSendShard{wake: make(chan struct{}, 1)}
 		s.watchSendShards[i] = q
-		s.wg.Add(1)
-		go s.runWatchSendShard(ctx, q)
+		s.wg.Go(func() {
+			s.runWatchSendShard(ctx, q)
+		})
 	}
 	logger.InfoContext(ctx, "watch send-worker pool started", "workers", workers)
 }
 
 // runWatchSendShard exits on server cancellation, even with a perpetually ready FIFO.
 func (s *Server) runWatchSendShard(ctx context.Context, q *watchSendShard) {
-	defer s.wg.Done()
 	for {
 		if ctx.Err() != nil {
 			return
@@ -1515,8 +1510,9 @@ func (s *Server) spillWatch(w *WatcherInfo) {
 	if !w.spilled.CompareAndSwap(false, true) {
 		return
 	}
-	s.wg.Add(1)
-	go s.spilledSendLoop(w)
+	s.wg.Go(func() {
+		s.spilledSendLoop(w)
+	})
 }
 
 // spilledSendLoop is the dedicated delivery goroutine for a slow watcher. It
@@ -1525,7 +1521,6 @@ func (s *Server) spillWatch(w *WatcherInfo) {
 // caught up and its sends are fast again (or on ctx cancel / send failure). The
 // per-watch lifecycle stream() goroutine still handles teardown.
 func (s *Server) spilledSendLoop(w *WatcherInfo) {
-	defer s.wg.Done()
 	for {
 		if w.ctx.Err() != nil {
 			return
@@ -1689,13 +1684,7 @@ func eventMatchesKeyAndFilters(evt *mvccpb.Event, key, rangeEnd []byte, filters 
 
 	// Check event type filters
 	if len(filters) > 0 {
-		matched := false
-		for _, filter := range filters {
-			if evt.Type == filter {
-				matched = true
-				break
-			}
-		}
+		matched := slices.Contains(filters, evt.Type)
 		if !matched {
 			return false
 		}

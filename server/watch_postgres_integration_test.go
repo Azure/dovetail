@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -104,11 +103,9 @@ func (s *postgresWatchStream) SendMsg(msg any) error {
 		g := s.gate
 		started := time.Now()
 		budget, cancel := context.WithDeadline(g.ctx, started.Add(3*time.Second))
-		g.wg.Add(1)
 		// Independent of the assertion goroutine; release or expiry joins this
 		// worker during cleanup, even when a require assertion calls Goexit.
-		go func() {
-			defer g.wg.Done()
+		g.wg.Go(func() {
 			defer cancel()
 			select {
 			case <-budget.Done():
@@ -119,7 +116,7 @@ func (s *postgresWatchStream) SendMsg(msg any) error {
 				g.expired.Store(true)
 				g.t.Errorf("injected SendMsg gate exceeded its single 3s evidence budget")
 			}
-		}()
+		})
 		g.entered <- postgresWatchGateEntry{ctx: budget, revision: event.Kv.ModRevision, started: started}
 		select {
 		case <-g.release:
@@ -306,9 +303,8 @@ func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) 
 	require.Positive(t, port)
 	// Reject service files, hostaddr, routing and search_path/options BEFORE pgx
 	// can read a service file. Only a single explicit endpoint is accepted.
-	cfg, err := pgx.ParseConfigWithOptions(dsn, pgx.ParseConfigOptions{ParseConfigOptions: pgconn.ParseConfigOptions{
-		ConnStringAllowedKeys: []string{"host", "port", "database", "user", "password", "sslmode", "connect_timeout"},
-	}})
+	cfg, err := pgx.ParseConfigWithOptions(dsn, pgx.ParseConfigOptions{
+		ConnStringAllowedKeys: []string{"host", "port", "database", "user", "password", "sslmode", "connect_timeout"}})
 	if err != nil {
 		t.Fatal("invalid or disallowed PostgreSQL DSN (redacted)")
 	}
@@ -401,14 +397,12 @@ func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) 
 	etcdserverpb.RegisterWatchServer(gs, srv)
 	listener, err = net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	serveWG.Add(1)
 	// gs.Stop and listener.Close release Serve; cleanup joins it before srv.Close.
-	go func() {
-		defer serveWG.Done()
+	serveWG.Go(func() {
 		if err := gs.Serve(listener); err != nil && ctx.Err() == nil {
 			t.Errorf("extra gRPC endpoint: %v", err)
 		}
-	}()
+	})
 	cli, err = clientv3.New(clientv3.Config{Context: ctx, Endpoints: []string{listener.Addr().String()}, DialTimeout: 5 * time.Second})
 	require.NoError(t, err)
 	return &postgresWatchFixture{
@@ -620,7 +614,7 @@ func TestWatchPostgresIntegrationSendBackpressure(t *testing.T) {
 		for _, key := range keys {
 			w := watches[key].watcher
 			w.deliveryMu.Lock()
-			full := cap(w.ch) == 2 && len(w.ch) == cap(w.ch) && atomic.LoadInt64(&w.channelFullSince) != 0
+			full := cap(w.ch) == 2 && len(w.ch) == cap(w.ch) && w.channelFullSince.Load() != 0
 			if key == p.key {
 				pending := w.outstanding[p.revision]
 				full = full && pending != nil && pending.count > 0 && w.deliveryCertificateLocked(store.SafeRevision()) < p.revision
@@ -700,7 +694,7 @@ func TestWatchPostgresIntegrationSendBackpressure(t *testing.T) {
 			pending := len(w.outstanding)
 			queued := len(w.ch)
 			w.deliveryMu.Unlock()
-			delivered := atomic.LoadInt64(&w.eventsDelivered)
+			delivered := w.eventsDelivered.Load()
 			require.LessOrEqual(t, delivered, want, "duplicate delivery")
 			if pending != 0 || queued != 0 || delivered != want {
 				return false
@@ -716,8 +710,8 @@ func TestWatchPostgresIntegrationSendBackpressure(t *testing.T) {
 	require.Equal(t, ReplayStats{}, broadcaster.ReplayStats())
 	require.Zero(t, broadcaster.WatchDeliveryStats().DeliveryStalls)
 	for _, aw := range watches {
-		require.Zero(t, atomic.LoadInt64(&aw.watcher.deliveryErrors))
-		require.Zero(t, atomic.LoadInt64(&aw.watcher.eventsDropped))
+		require.Zero(t, aw.watcher.deliveryErrors.Load())
+		require.Zero(t, aw.watcher.eventsDropped.Load())
 	}
 	for _, ch := range channels {
 		select {

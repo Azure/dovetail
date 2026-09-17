@@ -263,12 +263,12 @@ func validateDirectLatestRawRow(raw [][]byte, keysOnly bool) error {
 // targets and orders, plus mod/create-revision filters, using kv_latest's
 // denormalized columns. Only historical (SafeRevision > 0) reads reconstruct
 // prior versions from kv_events via the CTE.
-func buildDirectLatestQuery(opts *backend.RangeQueryOptions, safeRevision int64) (string, []interface{}) {
+func buildDirectLatestQuery(opts *backend.RangeQueryOptions, safeRevision int64) (string, []any) {
 	orderedBranches := safeRevision > 0 && opts.SortTarget == backend.SortByKey && opts.SortOrder == backend.SortAscend
 	return buildDirectLatestQueryWithBranchOrder(opts, safeRevision, orderedBranches)
 }
 
-func buildDirectLatestQueryWithBranchOrder(opts *backend.RangeQueryOptions, safeRevision int64, orderedBranches bool) (string, []interface{}) {
+func buildDirectLatestQueryWithBranchOrder(opts *backend.RangeQueryOptions, safeRevision int64, orderedBranches bool) (string, []any) {
 	whereClause, args, argNum := buildWhereClause(opts)
 
 	// Resolve the value source and FROM clause. kv_latest is metadata-only; the
@@ -347,9 +347,9 @@ func buildDirectLatestQueryWithBranchOrder(opts *backend.RangeQueryOptions, safe
 //
 // Lease expiration is NOT filtered — expired-lease keys remain visible until
 // the background expiration worker generates a DELETE event, matching etcd semantics.
-func buildWhereClause(opts *backend.RangeQueryOptions) (string, []interface{}, int) {
+func buildWhereClause(opts *backend.RangeQueryOptions) (string, []any, int) {
 	whereClause := "l.key >= $1 AND l.event_type = 0"
-	args := []interface{}{opts.StartKey}
+	args := []any{opts.StartKey}
 	argNum := 2
 
 	if len(opts.EndKey) > 0 {
@@ -362,7 +362,7 @@ func buildWhereClause(opts *backend.RangeQueryOptions) (string, []interface{}, i
 }
 
 // buildCountQuery builds a COUNT(*) query for CountOnly mode and pagination totals.
-func buildCountQuery(opts *backend.RangeQueryOptions, safeRevision int64) (string, []interface{}) {
+func buildCountQuery(opts *backend.RangeQueryOptions, safeRevision int64) (string, []any) {
 	whereClause, args, argNum := buildWhereClause(opts)
 
 	cteClause := ""
@@ -611,10 +611,7 @@ func (a *directValueArena) copyValue(value []byte) []byte {
 		return result[:len(result):len(result)]
 	}
 	if cap(a.current)-len(a.current) < len(value) {
-		size := a.nextSize
-		if size < len(value) {
-			size = len(value)
-		}
+		size := max(a.nextSize, len(value))
 		a.current = make([]byte, 0, size)
 		if a.nextSize < maxValueChunkSize {
 			a.nextSize *= 2
@@ -651,10 +648,7 @@ func clampArenaHint(hint int64, maximum int) int {
 }
 
 func updateArenaHint(previous, realized, maximum int) int64 {
-	next := (previous*3 + realized) / 4
-	if next > maximum {
-		next = maximum
-	}
+	next := min((previous*3+realized)/4, maximum)
 	return int64(next)
 }
 

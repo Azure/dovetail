@@ -481,11 +481,11 @@ func TestWatcherInfo_SetLastDeliveredRevision_CASContention(t *testing.T) {
 	const numIterations = 100
 
 	var wg sync.WaitGroup
-	for i := 0; i < numGoroutines; i++ {
+	for i := range numGoroutines {
 		wg.Add(1)
 		go func(base int) {
 			defer wg.Done()
-			for j := 0; j < numIterations; j++ {
+			for j := range numIterations {
 				rev := int64(base*numIterations + j + 1)
 				w.SetLastDeliveredRevision(rev)
 			}
@@ -600,8 +600,7 @@ func TestDefaultBroadcaster_Open(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -625,8 +624,7 @@ func TestDefaultBroadcaster_RegisterWithFilter(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -665,8 +663,7 @@ func TestDefaultBroadcaster_Get(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -697,8 +694,7 @@ func TestDefaultBroadcaster_Get_NotFound(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -726,8 +722,7 @@ func TestDefaultBroadcaster_Unregister(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -764,8 +759,7 @@ func TestDefaultBroadcaster_Unregister_NotFound(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -790,8 +784,7 @@ func TestDefaultBroadcaster_Cancel(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -856,8 +849,7 @@ func TestDefaultBroadcaster_Cancel_FullChannel(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -905,8 +897,7 @@ func TestDefaultBroadcaster_Close(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -941,8 +932,7 @@ func TestDefaultBroadcaster_Notify(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -987,8 +977,7 @@ func TestDefaultBroadcaster_Notify_FullChannel(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -1000,7 +989,7 @@ func TestDefaultBroadcaster_Notify_FullChannel(t *testing.T) {
 	b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
 
 	// Multiple notifications should not block (poller notifyCh has buffer of 1)
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		b.Notify()
 	}
 }
@@ -1445,8 +1434,7 @@ func TestSendHistoricalEvents(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -1499,8 +1487,7 @@ func TestSendHistoricalEvents_NoEvents(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -1564,8 +1551,7 @@ func TestSendHistoricalEvents_ChannelFull(t *testing.T) {
 	b.watcherEventBufSize = 4
 	b.replayDeliveryTimeoutDuration = 5 * time.Second
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -1577,16 +1563,14 @@ func TestSendHistoricalEvents_ChannelFull(t *testing.T) {
 	watcher.ch = make(chan watchEvent, 4)
 
 	// Start a consumer goroutine that slowly drains the channel.
-	var received int64
+	var received atomic.Int64
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for range watcher.EventCh() {
 			watcher.RecordDrain()
-			atomic.AddInt64(&received, 1)
+			received.Add(1)
 		}
-	}()
+	})
 
 	err = b.sendHistoricalEvents(ctx, watcher)
 	if err != nil {
@@ -1596,7 +1580,7 @@ func TestSendHistoricalEvents_ChannelFull(t *testing.T) {
 	close(watcher.ch)
 	wg.Wait()
 
-	if got := atomic.LoadInt64(&received); got != int64(eventCount) {
+	if got := received.Load(); got != int64(eventCount) {
 		t.Errorf("received %d events, want %d", got, eventCount)
 	}
 }
@@ -1800,8 +1784,7 @@ func TestPollEvents_NoNewEvents(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -1841,8 +1824,7 @@ func TestPollEvents_SnapshotError(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -1883,8 +1865,7 @@ func TestPollEvents_IteratorError(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -1937,8 +1918,7 @@ func TestPollEvents(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2031,8 +2011,7 @@ func TestWatcherLoop_WatcherCancelled(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2075,8 +2054,7 @@ func TestSendPeriodicProgress(t *testing.T) {
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 	b.progressInterval = 50 * time.Millisecond
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2143,8 +2121,7 @@ func TestSendPeriodicProgress_ProgressNotifyDisabled(t *testing.T) {
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 	b.progressInterval = 50 * time.Millisecond
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2179,8 +2156,7 @@ func TestSendPeriodicProgress_CustomInterval(t *testing.T) {
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 	b.progressInterval = 25 * time.Millisecond
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2280,8 +2256,7 @@ func TestConcurrentRegisterUnregister(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2293,16 +2268,14 @@ func TestConcurrentRegisterUnregister(t *testing.T) {
 	const numIterations = 50
 
 	var wg sync.WaitGroup
-	for i := 0; i < numGoroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < numIterations; j++ {
+	for range numGoroutines {
+		wg.Go(func() {
+			for range numIterations {
 				id := b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
 				time.Sleep(time.Microsecond)
 				b.Unregister(id)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -2320,8 +2293,7 @@ func TestConcurrentNotify(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2330,7 +2302,7 @@ func TestConcurrentNotify(t *testing.T) {
 	defer b.Close()
 
 	// Register some watchers
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		b.RegisterWithFilter(0, []byte("key"), nil, false, false, nil)
 	}
 
@@ -2338,14 +2310,12 @@ func TestConcurrentNotify(t *testing.T) {
 	const numIterations = 100
 
 	var wg sync.WaitGroup
-	for i := 0; i < numGoroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < numIterations; j++ {
+	for range numGoroutines {
+		wg.Go(func() {
+			for range numIterations {
 				b.Notify()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -2361,11 +2331,9 @@ func TestSetLastDeliveredRevision_HighContention(t *testing.T) {
 	var wg sync.WaitGroup
 	var maxSet atomic.Int64
 
-	for i := 0; i < numGoroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < numIterations; j++ {
+	for range numGoroutines {
+		wg.Go(func() {
+			for j := range numIterations {
 				rev := int64(j + 1)
 				w.SetLastDeliveredRevision(rev)
 				// Track max we tried to set
@@ -2376,7 +2344,7 @@ func TestSetLastDeliveredRevision_HighContention(t *testing.T) {
 					}
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -2401,8 +2369,7 @@ func TestDefaultBroadcaster_Open_LoadError(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2431,8 +2398,7 @@ func TestPollEvents_EmptyEntries(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2520,8 +2486,7 @@ func TestSendHistoricalEvents_WithPrevKv(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2585,8 +2550,7 @@ func TestSendHistoricalEvents_PrevKvDisabled(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2661,8 +2625,7 @@ func TestPollEvents_AlreadyDelivered(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2722,8 +2685,7 @@ func TestPollEvents_FilteredOut(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2797,8 +2759,7 @@ func TestPollEvents_WithPrevKv(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2868,8 +2829,7 @@ func TestPollEvents_NonBlockingDelivery(t *testing.T) {
 	// Use a small channel buffer (1) so we can fill it quickly.
 	b.watcherEventBufSize = 1
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -2962,8 +2922,7 @@ func TestSendHistoricalEvents_SnapshotError(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3067,8 +3026,7 @@ func TestSendHistoricalEvents_DeleteEventPrevKv(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3127,8 +3085,7 @@ func TestSendHistoricalEvents_FilteredEvents(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3178,8 +3135,7 @@ func TestWatcherLoop_NotifyChannel(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3192,7 +3148,7 @@ func TestWatcherLoop_NotifyChannel(t *testing.T) {
 	w := b.Get(watchID)
 
 	// Send multiple notifications to test draining on the per-watcher notifyCh.
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		select {
 		case w.notifyCh <- struct{}{}:
 		default:
@@ -3235,8 +3191,7 @@ func TestWatcherLoop_HistoricalThenLive(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3275,8 +3230,7 @@ func TestSendPeriodicProgress_ChannelFull(t *testing.T) {
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 	b.progressInterval = 25 * time.Millisecond
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3314,8 +3268,7 @@ func TestSendPeriodicProgress_SkipsReplayingWatcher(t *testing.T) {
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 	b.progressInterval = 25 * time.Millisecond
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3391,8 +3344,7 @@ func TestPollEvents_WatcherContextCancelled(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3431,8 +3383,7 @@ func TestReplayHistoricalEvents_ScanErrorCancelsWithoutLiveTransition(t *testing
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3465,14 +3416,14 @@ func TestReplayHistoricalEvents_ScanErrorCancelsWithoutLiveTransition(t *testing
 func TestWatcherLoop_PollEventsError(t *testing.T) {
 	t.Parallel()
 
-	callCount := int32(0)
+	var callCount atomic.Int32
 	mockBackend := &mockBackendSnapshot{
 		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
 			return nil
 		},
 		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
-			n := atomic.AddInt32(&callCount, 1)
-			if n > 2 {
+			calls := callCount.Add(1)
+			if calls > 2 {
 				return nil, errors.New("poll error")
 			}
 			return newMockWatchIndexIterator(nil), nil
@@ -3489,8 +3440,7 @@ func TestWatcherLoop_PollEventsError(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3505,7 +3455,7 @@ func TestWatcherLoop_PollEventsError(t *testing.T) {
 	w.SetLastDeliveredRevision(50)
 
 	// Trigger multiple polls to hit error path
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		b.Notify()
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -3548,8 +3498,7 @@ func TestSendHistoricalEvents_WatcherContextCancelled(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3571,10 +3520,10 @@ func TestSendHistoricalEvents_WatcherContextCancelled(t *testing.T) {
 func TestWatcherLoop_TickerFallback(t *testing.T) {
 	t.Parallel()
 
-	pollCount := int32(0)
+	var pollCount atomic.Int32
 	mockBackend := &mockBackendSnapshot{
 		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
-			atomic.AddInt32(&pollCount, 1)
+			pollCount.Add(1)
 			return newMockWatchIndexIterator(nil), nil
 		},
 	}
@@ -3589,8 +3538,7 @@ func TestWatcherLoop_TickerFallback(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3607,7 +3555,7 @@ func TestWatcherLoop_TickerFallback(t *testing.T) {
 	// Wait for ticker to fire at least once (per-watcher loop uses 100ms ticker).
 	// Use a polling loop with generous deadline to avoid flakiness under race detector.
 	deadline := time.After(2 * time.Second)
-	for atomic.LoadInt32(&pollCount) == 0 {
+	for pollCount.Load() == 0 {
 		select {
 		case <-deadline:
 			t.Fatal("ticker should have triggered at least one poll within 2s")
@@ -3620,10 +3568,10 @@ func TestWatcherLoop_TickerFallback(t *testing.T) {
 func TestWatcherLoop_DrainNotifications(t *testing.T) {
 	t.Parallel()
 
-	pollCount := int32(0)
+	var pollCount atomic.Int32
 	mockBackend := &mockBackendSnapshot{
 		scanWatchIndexFn: func(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRev, maxRev, minSeq int64, limit int) (backend.WatchIndexIterator, error) {
-			atomic.AddInt32(&pollCount, 1)
+			pollCount.Add(1)
 			return newMockWatchIndexIterator(nil), nil
 		},
 	}
@@ -3638,8 +3586,7 @@ func TestWatcherLoop_DrainNotifications(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3656,7 +3603,7 @@ func TestWatcherLoop_DrainNotifications(t *testing.T) {
 
 	// Fill the per-watcher notify channel and send multiple notifications.
 	// The draining loop in pollLoop should consolidate these into one poll.
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		select {
 		case w.notifyCh <- struct{}{}:
 		default:
@@ -3692,7 +3639,7 @@ func TestSendPeriodicProgress_ContextCancelledInLoop(t *testing.T) {
 	}
 
 	// Register multiple watchers with progressNotify
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		b.RegisterWithFilter(0, []byte("key"), nil, false, true, nil)
 	}
 
@@ -3752,8 +3699,7 @@ func TestPollEvents_NoPrevKvStrip(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3816,8 +3762,7 @@ func TestSendHistoricalEvents_EventsSort(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3876,8 +3821,7 @@ func TestPollEvents_ScanWatchIndexError(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3907,8 +3851,7 @@ func TestSendHistoricalEvents_FutureStartRevision(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -3964,8 +3907,7 @@ func TestSendHistoricalEvents_FastPathClampsToStartRevMinus1(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -4027,8 +3969,7 @@ func TestSendHistoricalEvents_ReplayDeliveryTimeout(t *testing.T) {
 	b.watcherEventBufSize = 2
 	b.replayDeliveryTimeoutDuration = 100 * time.Millisecond
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -4207,8 +4148,7 @@ func TestSendHistoricalEvents_BlockingDeliverySucceeds(t *testing.T) {
 	b.watcherEventBufSize = 4
 	b.replayDeliveryTimeoutDuration = 5 * time.Second
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -4220,17 +4160,15 @@ func TestSendHistoricalEvents_BlockingDeliverySucceeds(t *testing.T) {
 	watcher.ch = make(chan watchEvent, 4)
 
 	// Slow consumer: drain one event every 1ms.
-	var received int64
+	var received atomic.Int64
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for range watcher.EventCh() {
 			watcher.RecordDrain()
-			atomic.AddInt64(&received, 1)
+			received.Add(1)
 			time.Sleep(time.Millisecond)
 		}
-	}()
+	})
 
 	err = b.sendHistoricalEvents(ctx, watcher)
 	if err != nil {
@@ -4246,7 +4184,7 @@ func TestSendHistoricalEvents_BlockingDeliverySucceeds(t *testing.T) {
 	close(watcher.ch)
 	wg.Wait()
 
-	if got := atomic.LoadInt64(&received); got != totalEvents {
+	if got := received.Load(); got != totalEvents {
 		t.Errorf("received %d events, want %d", got, totalEvents)
 	}
 }
@@ -4263,7 +4201,7 @@ func TestReplayHistoricalEvents_ConcurrencyLimit(t *testing.T) {
 	const totalWatchers = 5
 
 	var (
-		active   int64
+		active   atomic.Int64
 		peakSeen int64
 		mu       sync.Mutex
 	)
@@ -4273,7 +4211,7 @@ func TestReplayHistoricalEvents_ConcurrencyLimit(t *testing.T) {
 
 	mockBackend := &mockBackendSnapshot{
 		forEachEventFn: func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error {
-			cur := atomic.AddInt64(&active, 1)
+			cur := active.Add(1)
 			// Track peak concurrency
 			mu.Lock()
 			if cur > peakSeen {
@@ -4281,7 +4219,7 @@ func TestReplayHistoricalEvents_ConcurrencyLimit(t *testing.T) {
 			}
 			mu.Unlock()
 
-			defer atomic.AddInt64(&active, -1)
+			defer active.Add(-1)
 
 			// Block until released or context cancelled
 			select {
@@ -4316,8 +4254,7 @@ func TestReplayHistoricalEvents_ConcurrencyLimit(t *testing.T) {
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 	b.replayAdmission = newReplayAdmission(maxConcurrent)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	err := b.Open(ctx)
 	if err != nil {
@@ -4326,17 +4263,17 @@ func TestReplayHistoricalEvents_ConcurrencyLimit(t *testing.T) {
 	defer b.Close()
 
 	// Register multiple watchers with startRev > 0 to trigger replay goroutines
-	for i := 0; i < totalWatchers; i++ {
+	for range totalWatchers {
 		watchID := b.RegisterWithFilter(1, []byte("key"), nil, false, false, nil)
 		w := b.Get(watchID)
 		require.NotNil(t, w, "watcher %d should exist", watchID)
 	}
 
 	waitReplayAdmission(t, b.replayAdmission, maxConcurrent, totalWatchers-maxConcurrent)
-	require.Eventually(t, func() bool { return atomic.LoadInt64(&active) == maxConcurrent }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return active.Load() == maxConcurrent }, 5*time.Second, time.Millisecond)
 
 	// At most maxConcurrent should be active
-	currentActive := atomic.LoadInt64(&active)
+	currentActive := active.Load()
 	assert.LessOrEqual(t, currentActive, int64(maxConcurrent),
 		"active replay goroutines (%d) should not exceed admission limit (%d)", currentActive, maxConcurrent)
 	assert.Greater(t, currentActive, int64(0),
@@ -4376,13 +4313,13 @@ func TestWatcherInfo_RecordDrain(t *testing.T) {
 	w := NewWatcherInfo(1, 0, []byte("key"), nil, false, false, nil)
 
 	// Initially zero
-	require.Equal(t, int64(0), atomic.LoadInt64(&w.lastDrainNano))
+	require.Equal(t, int64(0), w.lastDrainNano.Load())
 
 	before := time.Now().UnixNano()
 	w.RecordDrain()
 	after := time.Now().UnixNano()
 
-	got := atomic.LoadInt64(&w.lastDrainNano)
+	got := w.lastDrainNano.Load()
 	assert.GreaterOrEqual(t, got, before, "lastDrainNano should be >= before timestamp")
 	assert.LessOrEqual(t, got, after, "lastDrainNano should be <= after timestamp")
 }
@@ -4394,17 +4331,17 @@ func TestWatcherInfo_RecordSend(t *testing.T) {
 
 	w := NewWatcherInfo(1, 0, []byte("key"), nil, false, false, nil)
 
-	require.Equal(t, int64(0), atomic.LoadInt64(&w.eventsDelivered))
-	require.Equal(t, int64(0), atomic.LoadInt64(&w.lastSendNanos))
+	require.Equal(t, int64(0), w.eventsDelivered.Load())
+	require.Equal(t, int64(0), w.lastSendNanos.Load())
 
 	w.RecordSend(10*time.Millisecond, 3)
-	assert.Equal(t, int64(3), atomic.LoadInt64(&w.eventsDelivered))
-	assert.Equal(t, int64(10*time.Millisecond), atomic.LoadInt64(&w.lastSendNanos))
+	assert.Equal(t, int64(3), w.eventsDelivered.Load())
+	assert.Equal(t, int64(10*time.Millisecond), w.lastSendNanos.Load())
 
 	// Subsequent calls accumulate eventsDelivered and overwrite lastSendNanos
 	w.RecordSend(20*time.Millisecond, 5)
-	assert.Equal(t, int64(8), atomic.LoadInt64(&w.eventsDelivered))
-	assert.Equal(t, int64(20*time.Millisecond), atomic.LoadInt64(&w.lastSendNanos))
+	assert.Equal(t, int64(8), w.eventsDelivered.Load())
+	assert.Equal(t, int64(20*time.Millisecond), w.lastSendNanos.Load())
 }
 
 // TestWatcherInfo_ChannelFullTracking verifies that only drains reset an episode.
@@ -4417,7 +4354,7 @@ func TestWatcherInfo_ChannelFullTracking(t *testing.T) {
 	w.ch <- watchEvent{}
 
 	// Initially zero
-	require.Equal(t, int64(0), atomic.LoadInt64(&w.channelFullSince))
+	require.Equal(t, int64(0), w.channelFullSince.Load())
 
 	// First call sets the timestamp
 	before := time.Now().UnixNano()
@@ -4433,7 +4370,7 @@ func TestWatcherInfo_ChannelFullTracking(t *testing.T) {
 	// A real drain resets the episode even if the channel is immediately refilled.
 	<-w.ch
 	w.RecordDrain()
-	assert.Equal(t, int64(0), atomic.LoadInt64(&w.channelFullSince))
+	assert.Equal(t, int64(0), w.channelFullSince.Load())
 	w.ch <- watchEvent{}
 	require.Zero(t, w.markChannelFull(0), "an old full observation must not mark the refilled episode")
 
@@ -4453,8 +4390,7 @@ func TestDefaultBroadcaster_WatcherHealthStats(t *testing.T) {
 	}
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	require.NoError(t, b.Open(ctx))
 	defer b.Close()
 
@@ -4532,8 +4468,7 @@ func TestDefaultBroadcaster_ChannelFullEscalation(t *testing.T) {
 	// Use a very short progress interval so the test doesn't have to wait 5s
 	b.progressInterval = 20 * time.Millisecond
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	require.NoError(t, b.Open(ctx))
 	defer b.Close()
 
@@ -4544,14 +4479,17 @@ func TestDefaultBroadcaster_ChannelFullEscalation(t *testing.T) {
 
 	// Fill the channel completely so the next progress notification is skipped
 	ch := w.EventCh()
-	for i := 0; i < cap(ch); i++ {
-		ch <- watchEvent{event: &mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte("k")}}}
+	for range cap(ch) {
+		select {
+		case ch <- watchEvent{event: &mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte("k")}}}:
+		default:
+		}
 	}
 	require.Equal(t, cap(ch), len(ch), "channel should be full")
 
 	// Wait for sendPeriodicProgress to run at least once and observe the full channel
 	require.Eventually(t, func() bool {
-		return atomic.LoadInt64(&w.channelFullSince) != 0
+		return w.channelFullSince.Load() != 0
 	}, 2*time.Second, 10*time.Millisecond, "channelFullSince should be set after progress tick")
 
 	// WatcherHealthStats should report a non-zero ChannelFullFor
@@ -4574,7 +4512,7 @@ func TestDefaultBroadcaster_ChannelFullEscalation(t *testing.T) {
 
 	// RecordDrain clears channelFullSince, not successful progress enqueue.
 	require.Eventually(t, func() bool {
-		return atomic.LoadInt64(&w.channelFullSince) == 0
+		return w.channelFullSince.Load() == 0
 	}, 2*time.Second, 10*time.Millisecond, "channelFullSince should be cleared after channel drains")
 
 	// WatcherHealthStats should now report zero ChannelFullFor
@@ -4598,9 +4536,9 @@ func TestDefaultBroadcaster_StuckWatcherThreshold(t *testing.T) {
 
 	// Simulate a watcher that has been stuck for 6 minutes by back-dating channelFullSince
 	sixMinutesAgo := time.Now().Add(-6 * time.Minute).UnixNano()
-	atomic.StoreInt64(&w.channelFullSince, sixMinutesAgo)
+	w.channelFullSince.Store(sixMinutesAgo)
 
-	stuckFor := time.Duration(time.Now().UnixNano() - atomic.LoadInt64(&w.channelFullSince))
+	stuckFor := time.Duration(time.Now().UnixNano() - w.channelFullSince.Load())
 	assert.GreaterOrEqual(t, stuckFor, stuckWatcherThreshold,
 		"stuckFor (%v) should exceed the %v threshold, triggering ERROR log", stuckFor, stuckWatcherThreshold)
 }
@@ -4618,8 +4556,7 @@ func TestSendPeriodicProgress_SignalsNeverDrainedNonProgressWatcher(t *testing.T
 	// Very short tick so the test completes quickly.
 	b.progressInterval = 20 * time.Millisecond
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	require.NoError(t, b.Open(ctx))
 	defer b.Close()
 
@@ -4639,7 +4576,7 @@ func TestSendPeriodicProgress_SignalsNeverDrainedNonProgressWatcher(t *testing.T
 	twoMinutesAgo := time.Now().Add(-2 * time.Minute).UnixNano()
 	require.NotZero(t, w.markChannelFull(w.drainGeneration.Load()))
 	w.deliveryMu.Lock()
-	atomic.StoreInt64(&w.channelFullSince, twoMinutesAgo)
+	w.channelFullSince.Store(twoMinutesAgo)
 	w.deliveryMu.Unlock()
 
 	select {
@@ -4650,7 +4587,7 @@ func TestSendPeriodicProgress_SignalsNeverDrainedNonProgressWatcher(t *testing.T
 	}
 	require.Same(t, w, b.Get(id))
 	require.NoError(t, w.ctx.Err())
-	require.Zero(t, atomic.LoadInt64(&w.lastDrainNano))
+	require.Zero(t, w.lastDrainNano.Load())
 	require.Empty(t, b.Get(idleID).ch, "opted-out watchers must not receive progress")
 	require.Eventually(t, func() bool { return b.WatchDeliveryStats().DeliveryStalls == 1 }, time.Second, time.Millisecond)
 	b.handleWatcherChannelFull(ctx, id, w, 0)
@@ -4686,7 +4623,7 @@ func TestWatcherInfo_StallClaimRevalidatesEpisode(t *testing.T) {
 			w.ch = make(chan watchEvent, 1)
 			w.ch <- watchEvent{}
 			since := time.Now().Add(-2 * stuckWatcherThreshold).UnixNano()
-			atomic.StoreInt64(&w.channelFullSince, since)
+			w.channelFullSince.Store(since)
 			generation := w.drainGeneration.Load()
 			tt.change(w)
 			require.False(t, w.claimDeliveryStall(since, generation))
@@ -4709,16 +4646,17 @@ func TestSendPeriodicProgress_EnqueueDoesNotClearBlockedEpisode(t *testing.T) {
 	<-w.ch // Receive has happened, but RecordDrain has not acquired deliveryMu yet.
 	b.watchers.Store(w.watchID, w)
 	ctx, cancel := context.WithCancel(context.Background())
-	b.wg.Add(1)
-	go b.sendPeriodicProgress(ctx)
+	b.wg.Go(func() {
+		b.sendPeriodicProgress(ctx)
+	})
 	defer func() { cancel(); b.wg.Wait() }()
 	require.Eventually(t, func() bool { return len(w.ch) == 1 }, time.Second, time.Millisecond)
-	require.Equal(t, since, atomic.LoadInt64(&w.channelFullSince), "enqueue is not evidence of consumer progress")
+	require.Equal(t, since, w.channelFullSince.Load(), "enqueue is not evidence of consumer progress")
 	// Stop the health scan before inspecting the reset so it cannot mark a new episode.
 	cancel()
 	b.wg.Wait()
 	w.RecordDrain()
-	require.Zero(t, atomic.LoadInt64(&w.channelFullSince))
+	require.Zero(t, w.channelFullSince.Load())
 }
 
 func TestWatcherInfo_TerminalSignalFirstWins(t *testing.T) {
@@ -4732,11 +4670,9 @@ func TestWatcherInfo_TerminalSignalFirstWins(t *testing.T) {
 			require.ErrorIs(t, <-w.cancelCh, first)
 			var wg sync.WaitGroup
 			for range 20 {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					assert.False(t, w.signalCancel(ErrWatchDeliveryStalled))
-				}()
+				})
 			}
 			wg.Wait()
 			require.Empty(t, w.cancelCh)
@@ -4771,7 +4707,7 @@ func TestWatchDeliveryStatsLifetimeEpisodes(t *testing.T) {
 	require.NotZero(t, w.markChannelFull(w.drainGeneration.Load()))
 	require.Equal(t, WatchDeliveryStats{ChannelFullEpisodes: 2, ChannelRecovered: 1, CurrentBlocked: 1}, b.WatchDeliveryStats())
 	w.deliveryMu.Lock()
-	atomic.StoreInt64(&w.channelFullSince, time.Now().Add(-2*stuckWatcherThreshold).UnixNano())
+	w.channelFullSince.Store(time.Now().Add(-2 * stuckWatcherThreshold).UnixNano())
 	w.deliveryMu.Unlock()
 	b.handleWatcherChannelFull(t.Context(), id, w, 0)
 	require.ErrorIs(t, <-w.cancelCh, ErrWatchDeliveryStalled)
@@ -4803,7 +4739,7 @@ func TestWatcherInfo_TryReceiveRefillInvalidatesExpiredClaim(t *testing.T) {
 	w.ch <- watchEvent{}
 	require.NotZero(t, w.markChannelFull(0))
 	since := time.Now().Add(-2 * stuckWatcherThreshold).UnixNano()
-	atomic.StoreInt64(&w.channelFullSince, since)
+	w.channelFullSince.Store(since)
 	generation := w.drainGeneration.Load()
 
 	// Pause the consumer at its first possible scheduling point after dequeue.
@@ -4812,13 +4748,11 @@ func TestWatcherInfo_TryReceiveRefillInvalidatesExpiredClaim(t *testing.T) {
 	received := make(chan bool, 1)
 	resume := make(chan struct{})
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_, ok := w.tryReceive()
 		received <- ok
 		<-resume
-	}()
+	})
 	defer func() { close(resume); wg.Wait() }()
 	require.True(t, <-received)
 	w.ch <- watchEvent{} // Refill while the consumer is paused.
@@ -4883,12 +4817,10 @@ func TestWatchDeliveryStatsDrainCancelRace(t *testing.T) {
 				var wg sync.WaitGroup
 				start := make(chan struct{})
 				for _, action := range []func(){w.RecordDrain, w.Cancel, w.Cancel} {
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
+					wg.Go(func() {
 						<-start
 						action()
-					}()
+					})
 				}
 				close(start)
 				wg.Wait()
@@ -4998,8 +4930,7 @@ func TestDefaultBroadcaster_NotifyKeys_TargetedWake(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	require.NoError(t, b.Open(ctx))
 	defer b.Close()
 
@@ -5084,8 +5015,7 @@ func TestDefaultBroadcaster_NotifyKeys_PrefixMatch(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	require.NoError(t, b.Open(ctx))
 	defer b.Close()
 
@@ -5144,8 +5074,7 @@ func TestDefaultBroadcaster_NotifyKeys_EmptySet(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	require.NoError(t, b.Open(ctx))
 	defer b.Close()
 
@@ -5187,8 +5116,7 @@ func TestDefaultBroadcaster_NotifyKeys_UpdatesLastNotifiedRev(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	require.NoError(t, b.Open(ctx))
 	defer b.Close()
 
@@ -5222,8 +5150,7 @@ func TestWatermarkSubscriber_SuppressesRedundantNotify(t *testing.T) {
 
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	require.NoError(t, b.Open(ctx))
 	defer b.Close()
 
@@ -5284,7 +5211,7 @@ func TestDefaultBroadcaster_PollSem_LimitsConcurrency(t *testing.T) {
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 
 	// Fill the semaphore to capacity
-	for i := 0; i < defaultMaxPollConcurrency; i++ {
+	for i := range defaultMaxPollConcurrency {
 		select {
 		case b.pollSem <- struct{}{}:
 			// acquired
@@ -5313,7 +5240,7 @@ func TestDefaultBroadcaster_PollSem_LimitsConcurrency(t *testing.T) {
 	}
 
 	// Clean up: drain all slots
-	for i := 0; i < defaultMaxPollConcurrency; i++ {
+	for range defaultMaxPollConcurrency {
 		<-b.pollSem
 	}
 }
@@ -5520,8 +5447,7 @@ func TestPollEvents_HitLimit_AdvancesCursorToScanFrontier(t *testing.T) {
 			b := NewBroadcaster(store).(*DefaultBroadcaster)
 			b.watchIndexScanLimit = tt.scanLimit
 
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
+			ctx := t.Context()
 
 			err := b.Open(ctx)
 			require.NoError(t, err)
@@ -5630,7 +5556,7 @@ func TestPatternPoller_DrainResumesBlockedScan(t *testing.T) {
 	b.NotifyKeys(map[string]struct{}{w.patternKey: {}})
 	require.Eventually(t, func() bool { return scans.Load() >= 1 }, time.Second, time.Millisecond)
 	require.Eventually(t, func() bool {
-		return atomic.LoadInt64(&w.channelFullSince) != 0
+		return w.channelFullSince.Load() != 0
 	}, time.Second, time.Millisecond)
 	require.Equal(t, int64(1), scans.Load())
 
@@ -5763,15 +5689,14 @@ func BenchmarkRegisterWithFilter_ContentionWithReaders(b *testing.B) {
 	}
 
 	broadcaster := NewBroadcaster(store).(*DefaultBroadcaster)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := b.Context()
 
 	if err := broadcaster.Open(ctx); err != nil {
 		b.Fatalf("Open: %v", err)
 	}
 
 	// Pre-populate some watchers so readers have work to do.
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		broadcaster.RegisterWithFilter(0, []byte("/registry/pods/default/pod-preload"), nil, false, false, nil)
 	}
 
@@ -5779,10 +5704,8 @@ func BenchmarkRegisterWithFilter_ContentionWithReaders(b *testing.B) {
 	var bgWg sync.WaitGroup
 
 	// Background reader goroutines competing for RLock.
-	for i := 0; i < 4; i++ {
-		bgWg.Add(1)
-		go func() {
-			defer bgWg.Done()
+	for range 4 {
+		bgWg.Go(func() {
 			for {
 				select {
 				case <-done:
@@ -5792,7 +5715,7 @@ func BenchmarkRegisterWithFilter_ContentionWithReaders(b *testing.B) {
 					broadcaster.WatcherHealthStats()
 				}
 			}
-		}()
+		})
 	}
 
 	b.ResetTimer()
@@ -5821,15 +5744,14 @@ func BenchmarkRegisterWithFilter_ReaderLatency(b *testing.B) {
 	}
 
 	broadcaster := NewBroadcaster(store).(*DefaultBroadcaster)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := b.Context()
 
 	if err := broadcaster.Open(ctx); err != nil {
 		b.Fatalf("Open: %v", err)
 	}
 
 	// Pre-populate watchers.
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		broadcaster.RegisterWithFilter(0, []byte("/registry/pods/default/pod-preload"), nil, false, false, nil)
 	}
 
@@ -5837,10 +5759,8 @@ func BenchmarkRegisterWithFilter_ReaderLatency(b *testing.B) {
 	var bgWg sync.WaitGroup
 
 	// Background writers creating continuous lock pressure.
-	for i := 0; i < 8; i++ {
-		bgWg.Add(1)
-		go func() {
-			defer bgWg.Done()
+	for range 8 {
+		bgWg.Go(func() {
 			for {
 				select {
 				case <-done:
@@ -5850,7 +5770,7 @@ func BenchmarkRegisterWithFilter_ReaderLatency(b *testing.B) {
 					broadcaster.Unregister(id)
 				}
 			}
-		}()
+		})
 	}
 
 	// Measure reader throughput — each b.N iteration is one Get() call.

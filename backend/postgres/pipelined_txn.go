@@ -563,7 +563,7 @@ func (t *PipelinedTxn) SetCompactedRevision(ctx context.Context, revision int64)
 // Returns count of candidates processed.
 func (t *PipelinedTxn) ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *backend.DeleteCandidate) bool) (int64, error) {
 	var query string
-	var args []interface{}
+	var args []any
 
 	if needPrevKv {
 		// With PrevKv: join kv_events to get value
@@ -577,7 +577,7 @@ func (t *PipelinedTxn) ForEachDeleteCandidate(ctx context.Context, startKey, end
 			  AND (l.lease_id = 0 OR le.expires_at > NOW())
 			ORDER BY l.key
 		`
-		args = []interface{}{startKey, endKey}
+		args = []any{startKey, endKey}
 	} else {
 		// Without PrevKv: metadata only from kv_latest (no value needed)
 		query = `
@@ -589,7 +589,7 @@ func (t *PipelinedTxn) ForEachDeleteCandidate(ctx context.Context, startKey, end
 			  AND (l.lease_id = 0 OR le.expires_at > NOW())
 			ORDER BY l.key
 		`
-		args = []interface{}{startKey, endKey}
+		args = []any{startKey, endKey}
 	}
 
 	if limit > 0 {

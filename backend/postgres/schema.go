@@ -254,7 +254,7 @@ func kvEventsPartitionTopologyComplete(ctx context.Context, pool *pgxpool.Pool) 
 	if len(seen) != kvEventsPartitions {
 		return false, nil
 	}
-	for i := 0; i < kvEventsPartitions; i++ {
+	for i := range kvEventsPartitions {
 		name := fmt.Sprintf("kv_events_p%02d", i)
 		want := fmt.Sprintf("forvalueswith(modulus%d,remainder%d)", kvEventsPartitions, i)
 		if seen[name] != want {
@@ -311,7 +311,7 @@ func ensureKVEvents(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLayo
 		return nil
 	}
 
-	for i := 0; i < kvEventsPartitions; i++ {
+	for i := range kvEventsPartitions {
 		partSQL := fmt.Sprintf(
 			`CREATE TABLE IF NOT EXISTS kv_events_p%02d PARTITION OF kv_events FOR VALUES WITH (MODULUS %d, REMAINDER %d)`,
 			i, kvEventsPartitions, i)

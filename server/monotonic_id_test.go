@@ -16,7 +16,7 @@ func TestMonotonicID_NextID_Unique(t *testing.T) {
 	defer m.Stop()
 
 	seen := make(map[uint64]bool, 1000)
-	for i := 0; i < 1000; i++ {
+	for range 1000 {
 		id := m.NextID()
 		if seen[id] {
 			t.Errorf("NextID() returned duplicate ID: %d", id)
@@ -32,7 +32,7 @@ func TestMonotonicID_NextID_Monotonic(t *testing.T) {
 	defer m.Stop()
 
 	var prev uint64
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		id := m.NextID()
 		if id <= prev {
 			t.Errorf("NextID() not monotonic: got %d, previous was %d (iteration %d)", id, prev, i)
@@ -53,14 +53,12 @@ func TestMonotonicID_NextID_Concurrent(t *testing.T) {
 	results := make(chan uint64, numGoroutines*numIterations)
 
 	var wg sync.WaitGroup
-	for i := 0; i < numGoroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < numIterations; j++ {
+	for range numGoroutines {
+		wg.Go(func() {
+			for range numIterations {
 				results <- m.NextID()
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -100,7 +98,7 @@ func TestMonotonicID_NextID_AfterStop(t *testing.T) {
 	// even with a frozen timestamp (counter keeps incrementing).
 	seen := make(map[uint64]bool, 100)
 	var prev uint64
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		id := m.NextID()
 		if seen[id] {
 			t.Errorf("NextID() after Stop() returned duplicate ID: %d", id)

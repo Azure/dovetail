@@ -242,7 +242,7 @@ func TestWatchRegistryConcurrency(t *testing.T) {
 
 	// Writer goroutine
 	go func() {
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			registry.RegisterPrefix([]byte("/foo/"))
 			registry.RegisterExact([]byte("/bar"))
 			registry.UnregisterPrefix([]byte("/foo/"))
@@ -253,7 +253,7 @@ func TestWatchRegistryConcurrency(t *testing.T) {
 
 	// Reader goroutine
 	go func() {
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			registry.Match([]byte("/foo/bar"))
 			registry.Stats()
 		}
@@ -309,7 +309,6 @@ func TestWatchRegistryVersionIncrement(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			wr := NewWatchRegistry(nil, nil, "test-instance")

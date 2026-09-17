@@ -96,8 +96,9 @@ func (c *PGHealthCollector) Start(ctx context.Context) {
 	if c.backend == nil || c.store == nil {
 		return
 	}
-	c.wg.Add(1)
-	go c.loop(ctx)
+	c.wg.Go(func() {
+		c.loop(ctx)
+	})
 }
 
 // Stop signals the polling goroutine to stop and waits for it to drain.
@@ -110,8 +111,6 @@ func (c *PGHealthCollector) Stop() {
 }
 
 func (c *PGHealthCollector) loop(ctx context.Context) {
-	defer c.wg.Done()
-
 	// Persist detected features once on startup so the UI can render a flavor
 	// banner immediately on first load without waiting for a slow tick.
 	c.writeFeatures(ctx)

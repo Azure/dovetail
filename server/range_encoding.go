@@ -4,6 +4,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
@@ -42,8 +44,7 @@ var errDirectRangeResponseTooLarge = errors.New("direct Range response exceeds c
 // mixing capacities in one pool would defeat reuse.
 var directRangeSlabPool = sync.Pool{
 	New: func() any {
-		s := make([]byte, 0, directRangeChunkSize)
-		return &s
+		return new(make([]byte, 0, directRangeChunkSize))
 	},
 }
 
@@ -62,8 +63,7 @@ func recycleDirectRangeSlab(b []byte) {
 	if cap(b) != directRangeChunkSize {
 		return
 	}
-	s := b[:0]
-	directRangeSlabPool.Put(&s)
+	directRangeSlabPool.Put(new(b[:0]))
 }
 
 type rangeEncodingMetrics struct {
@@ -84,12 +84,13 @@ type rangeEncodingMetrics struct {
 type directRangeCarrierContextKey struct{}
 
 type directRangeCarrier struct {
-	mu      sync.Mutex
-	header  *etcdserverpb.ResponseHeader
-	maximum int
-	writer  directRangeChunkWriter
-	staged  []*mvccpb.KeyValue
-	failed  bool
+	mu         sync.Mutex
+	header     *etcdserverpb.ResponseHeader
+	maximum    int
+	writer     directRangeChunkWriter
+	staged     []*mvccpb.KeyValue
+	stagedSize int
+	failed     bool
 }
 
 func directRangeCarrierFromContext(ctx context.Context) *directRangeCarrier {
@@ -122,11 +123,11 @@ func (c *directRangeCarrier) AppendDirectRangeKeyValue(key, value []byte, create
 		Lease:          lease,
 	}
 	if len(c.writer.chunks) == 0 {
-		probeKVs := append([]*mvccpb.KeyValue(nil), c.staged...)
-		probeKVs = append(probeKVs, &kv)
-		probe := &etcdserverpb.RangeResponse{Header: c.header, Kvs: probeKVs}
-		if mem.IsBelowBufferPoolingThreshold(probe.SizeVT()) {
+		rowSize := 1 + protowire.SizeBytes(kv.SizeVT())
+		metadata := etcdserverpb.RangeResponse{Header: c.header}
+		if mem.IsBelowBufferPoolingThreshold(metadata.SizeVT() + c.stagedSize + rowSize) {
 			c.staged = append(c.staged, cloneDirectRangeKeyValue(&kv))
+			c.stagedSize += rowSize
 			return nil
 		}
 		if err := c.startChunkingLocked(); err != nil {
@@ -166,11 +167,12 @@ func (c *directRangeCarrier) complete(resp *etcdserverpb.RangeResponse) ([][]byt
 	} else {
 		resp.Kvs = nil
 	}
-	if resp.SizeVT() > c.maximum {
+	responseSize := resp.SizeVT()
+	if responseSize > c.maximum {
 		return nil, 0, false, errDirectRangeResponseTooLarge
 	}
-	if len(c.writer.chunks) == 0 && mem.IsBelowBufferPoolingThreshold(resp.SizeVT()) {
-		return nil, resp.SizeVT(), false, nil
+	if len(c.writer.chunks) == 0 && mem.IsBelowBufferPoolingThreshold(responseSize) {
+		return nil, responseSize, false, nil
 	}
 	if len(c.writer.chunks) == 0 {
 		if err := c.startChunkingLocked(); err != nil {
@@ -195,6 +197,7 @@ func (c *directRangeCarrier) complete(resp *etcdserverpb.RangeResponse) ([][]byt
 	logical := c.writer.logical
 	c.writer.chunks = nil
 	c.staged = nil
+	c.stagedSize = 0
 	handedOff = true
 	return chunks, logical, true, nil
 }
@@ -206,6 +209,7 @@ func (c *directRangeCarrier) discard() {
 	defer c.mu.Unlock()
 	c.writer.recycle()
 	c.staged = nil
+	c.stagedSize = 0
 }
 
 func (c *directRangeCarrier) startChunkingLocked() error {
@@ -228,6 +232,7 @@ func (c *directRangeCarrier) startChunkingLocked() error {
 		}
 	}
 	c.staged = nil
+	c.stagedSize = 0
 	return nil
 }
 
@@ -237,10 +242,10 @@ func cloneDirectRangeKeyValue(kv *mvccpb.KeyValue) *mvccpb.KeyValue {
 		ModRevision:    kv.ModRevision,
 		Version:        kv.Version,
 		Lease:          kv.Lease,
+		Value:          bytes.Clone(kv.Value),
 	}
-	result.Key = append([]byte(nil), kv.Key...)
-	if kv.Value != nil {
-		result.Value = append([]byte{}, kv.Value...)
+	if len(kv.Key) > 0 {
+		result.Key = bytes.Clone(kv.Key)
 	}
 	return result
 }

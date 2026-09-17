@@ -66,7 +66,7 @@ func connectDB(ctx context.Context, dsn string) (*postgres.Backend, error) {
 }
 
 // outputResult outputs data as JSON or formatted text
-func outputResult(jsonOut bool, data interface{}, formatter func()) {
+func outputResult(jsonOut bool, data any, formatter func()) {
 	if jsonOut {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")

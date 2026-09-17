@@ -873,9 +873,7 @@ func (wr *WatchRegistry) registrationToPattern(reg *backend.WatchPatternRegistra
 
 // startHeartbeatLoop periodically refreshes local pattern registrations in the backend
 func (wr *WatchRegistry) startHeartbeatLoop() {
-	wr.wg.Add(1)
-	go func() {
-		defer wr.wg.Done()
+	wr.wg.Go(func() {
 		ticker := time.NewTicker(wr.registryHeartbeatInterval)
 		defer ticker.Stop()
 
@@ -887,7 +885,7 @@ func (wr *WatchRegistry) startHeartbeatLoop() {
 				wr.refreshLocalPatterns()
 			}
 		}
-	}()
+	})
 }
 
 // refreshLocalPatterns updates timestamps for all local active patterns
@@ -939,9 +937,7 @@ func (wr *WatchRegistry) refreshLocalPatterns() {
 
 // startDiscoveryLoop periodically scans the backend for cluster-wide patterns
 func (wr *WatchRegistry) startDiscoveryLoop() {
-	wr.wg.Add(1)
-	go func() {
-		defer wr.wg.Done()
+	wr.wg.Go(func() {
 
 		// Discover patterns immediately on startup unless configured to skip
 		wr.mu.RLock()
@@ -963,7 +959,7 @@ func (wr *WatchRegistry) startDiscoveryLoop() {
 				wr.discoverClusterPatterns()
 			}
 		}
-	}()
+	})
 }
 
 // broadcastPatternChange sends a pg_notify to inform other instances of a watch pattern change.
@@ -987,15 +983,13 @@ func (wr *WatchRegistry) startPatternChangeListener() {
 		return // No pool (non-postgres backend or tests)
 	}
 
-	wr.wg.Add(1)
-	go wr.listenForPatternChanges()
+	wr.wg.Go(wr.listenForPatternChanges)
 
 	// When the Notifier does not support LISTEN/NOTIFY, ack delivery via
 	// pg_notify is unavailable. Run a polling watcher that signals
 	// ackNotifyCh whenever the durable acked_version advances.
 	if !wr.notifier.SupportsNotify() {
-		wr.wg.Add(1)
-		go wr.pollAckWatcher()
+		wr.wg.Go(wr.pollAckWatcher)
 	}
 }
 
@@ -1003,8 +997,6 @@ func (wr *WatchRegistry) startPatternChangeListener() {
 // installed Notifier and demultiplexes payloads into either ack-wake signals or
 // cluster pattern rediscovery. The Notifier owns reconnect/backoff semantics.
 func (wr *WatchRegistry) listenForPatternChanges() {
-	defer wr.wg.Done()
-
 	logger.Info("WatchRegistry: Pattern change listener started", "instanceID", wr.instanceID)
 
 	onWake := func(payload string) {
@@ -1043,10 +1035,8 @@ func (wr *WatchRegistry) listenForPatternChanges() {
 // path when the Notifier does not support LISTEN/NOTIFY.
 //
 // pollAckWatcher exits when wr.ctx is cancelled. The host (WatchRegistry)
-// owns the WaitGroup; defer wg.Done() is the first line.
+// owns and joins this worker.
 func (wr *WatchRegistry) pollAckWatcher() {
-	defer wr.wg.Done()
-
 	if wr.pool == nil {
 		return
 	}
@@ -1532,9 +1522,7 @@ func (wr *WatchRegistry) WaitForPeerCompactionAck(ctx context.Context, revision 
 
 // startCleanupLoop periodically removes stale pattern registrations
 func (wr *WatchRegistry) startCleanupLoop() {
-	wr.wg.Add(1)
-	go func() {
-		defer wr.wg.Done()
+	wr.wg.Go(func() {
 		ticker := time.NewTicker(wr.registryCleanupInterval)
 		defer ticker.Stop()
 
@@ -1546,7 +1534,7 @@ func (wr *WatchRegistry) startCleanupLoop() {
 				wr.cleanupStaleRegistrations()
 			}
 		}
-	}()
+	})
 }
 
 // cleanupStaleRegistrations removes expired pattern registrations from the backend

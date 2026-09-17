@@ -53,8 +53,7 @@ func newMonotonicID() *monotonicID {
 	// NextID() call does not see a zero ms value.
 	m.cachedMs.Store(uint64(time.Now().UnixMilli())) //nolint:gosec // monotone counter, not security-sensitive
 
-	m.wg.Add(1)
-	go m.run()
+	m.wg.Go(m.run)
 
 	return m
 }
@@ -62,8 +61,6 @@ func newMonotonicID() *monotonicID {
 // run is the background ticker goroutine. It refreshes cachedMs every 1 ms.
 // Shutdown path: Stop() closes the stop channel, which unblocks the select.
 func (m *monotonicID) run() {
-	defer m.wg.Done()
-
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 

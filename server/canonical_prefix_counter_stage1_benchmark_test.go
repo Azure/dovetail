@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"strconv"
 	"testing"
-	"time"
 )
 
 func buildStage1KubernetesFixture(tb testing.TB, objects int) *stage1PrefixBuilder {
@@ -29,7 +28,7 @@ func buildStage1KubernetesFixtureMeasured(tb testing.TB, objects int, measureHea
 	resources := [...]string{"pods", "events", "deployments", "replicasets", "configmaps", "services", "endpointslices", "secrets"}
 	buf := make([]byte, 0, 96)
 	var peakHeap uint64
-	for i := 0; i < objects; i++ {
+	for i := range objects {
 		buf = buf[:0]
 		buf = append(buf, "/registry/"...)
 		buf = append(buf, resources[i%len(resources)]...)
@@ -63,18 +62,18 @@ func BenchmarkStage1CanonicalPrefixCounterApply(b *testing.B) {
 		}
 	}
 	b.ReportAllocs()
-	b.ResetTimer()
-	started := time.Now()
-	for i := 0; i < b.N; i++ {
-		key := keys[i%len(keys)]
+	iteration := 0
+	for b.Loop() {
+		key := keys[iteration%len(keys)]
 		if err := builder.Apply(key, 1); err != nil {
 			b.Fatal(err)
 		}
 		if err := builder.Apply(key, -1); err != nil {
 			b.Fatal(err)
 		}
+		iteration++
 	}
-	b.ReportMetric(float64(b.N*2)/time.Since(started).Seconds(), "events/s")
+	b.ReportMetric(float64(b.N*2)/b.Elapsed().Seconds(), "events/s")
 }
 
 func BenchmarkStage1CanonicalPrefixCounterSnapshot(b *testing.B) {
@@ -82,7 +81,7 @@ func BenchmarkStage1CanonicalPrefixCounterSnapshot(b *testing.B) {
 	for _, engine := range []string{"map", "sorted", "trie"} {
 		b.Run(engine, func(b *testing.B) {
 			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				var snapshot stage1PrefixSnapshot
 				var err error
 				switch engine {
@@ -117,7 +116,7 @@ func BenchmarkStage1CanonicalPrefixCounterCount(b *testing.B) {
 		for queryName, query := range queries {
 			b.Run(engine+"/"+queryName, func(b *testing.B) {
 				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
+				for b.Loop() {
 					stage1CountSink, stage1KnownSink = snapshot.Count(query)
 				}
 			})
@@ -130,7 +129,7 @@ func BenchmarkStage1CanonicalPrefixCounterBuildKubernetes(b *testing.B) {
 		for _, engine := range []string{"map", "sorted", "trie"} {
 			b.Run(fmt.Sprintf("objects-%d/%s", objects, engine), func(b *testing.B) {
 				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
+				for b.Loop() {
 					var before, built, snapshotted, retained runtime.MemStats
 					runtime.GC()
 					runtime.ReadMemStats(&before)

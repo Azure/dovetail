@@ -444,7 +444,7 @@ func TestNextRequestID(t *testing.T) {
 	t.Run("uniqueness", func(t *testing.T) {
 		t.Parallel()
 		seen := make(map[string]struct{}, 10000)
-		for i := 0; i < 10000; i++ {
+		for i := range 10000 {
 			id := nextRequestID()
 			if _, exists := seen[id]; exists {
 				t.Fatalf("duplicate request ID after %d calls: %s", i, id)
@@ -472,8 +472,8 @@ func TestNextRequestID(t *testing.T) {
 		t.Parallel()
 		id1 := nextRequestID()
 		id2 := nextRequestID()
-		prefix1 := strings.SplitN(id1, "-", 2)[0]
-		prefix2 := strings.SplitN(id2, "-", 2)[0]
+		prefix1, _, _ := strings.Cut(id1, "-")
+		prefix2, _, _ := strings.Cut(id2, "-")
 		if prefix1 != prefix2 {
 			t.Errorf("instance prefix changed between calls: %q vs %q", prefix1, prefix2)
 		}

@@ -392,7 +392,7 @@ func populateListStorm(ctx context.Context, clients []*clientv3.Client, cfg Conf
 
 	startTime := time.Now()
 	lastReport := startTime
-	for i := 0; i < totalKeys; i++ {
+	for i := range totalKeys {
 		if ctx.Err() != nil {
 			break
 		}

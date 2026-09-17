@@ -60,11 +60,9 @@ func (g *postgresReplayGate) start(ctx context.Context) {
 	deadline := g.started.Add(3 * time.Second)
 	budget, cancel := context.WithDeadline(ctx, deadline)
 	g.ctx = budget
-	g.wg.Add(1)
 	// Explicit release, method cancellation or deadline terminates this worker;
 	// cleanup prevents later starts, releases the gate and joins it.
-	go func() {
-		defer g.wg.Done()
+	g.wg.Go(func() {
 		defer cancel()
 		select {
 		case <-budget.Done():
@@ -74,7 +72,7 @@ func (g *postgresReplayGate) start(ctx context.Context) {
 		if g.releasedAt.Load() >= deadline.UnixNano() {
 			g.expired.Store(true)
 		}
-	}()
+	})
 }
 
 func (g *postgresReplayGate) close() {
@@ -270,10 +268,8 @@ func (r *postgresReplayRun) watch(t *testing.T, budget context.Context, key stri
 	case <-budget.Done():
 		t.Fatal("Created: ", budget.Err())
 	}
-	r.wg.Add(1)
 	// Continuously drain the shared client's logical channel until cleanup.
-	go func() {
-		defer r.wg.Done()
+	r.wg.Go(func() {
 		for {
 			select {
 			case <-r.ctx.Done():
@@ -297,7 +293,7 @@ func (r *postgresReplayRun) watch(t *testing.T, budget context.Context, key stri
 				r.mu.Unlock()
 			}
 		}
-	}()
+	})
 }
 
 func (r *postgresReplayRun) seed(t *testing.T, key, value string, previous []postgresReplayEvent) postgresReplayEvent {
@@ -373,7 +369,7 @@ func (r *postgresReplayRun) finish(t *testing.T, keys []string, expected map[str
 			w.deliveryMu.Lock()
 			pending, queued := len(w.outstanding), len(w.ch)
 			w.deliveryMu.Unlock()
-			delivered := atomic.LoadInt64(&w.eventsDelivered)
+			delivered := w.eventsDelivered.Load()
 			require.LessOrEqual(t, delivered, int64(len(want)))
 			if pending != 0 || queued != 0 || delivered != int64(len(want)) {
 				return false
@@ -390,8 +386,8 @@ func (r *postgresReplayRun) finish(t *testing.T, keys []string, expected map[str
 		require.Same(t, session, aw.session)
 		require.False(t, aw.finalized.Load())
 		require.NoError(t, aw.session.ctx.Err())
-		require.Zero(t, atomic.LoadInt64(&aw.watcher.deliveryErrors))
-		require.Zero(t, atomic.LoadInt64(&aw.watcher.eventsDropped))
+		require.Zero(t, aw.watcher.deliveryErrors.Load())
+		require.Zero(t, aw.watcher.eventsDropped.Load())
 	}
 	require.Equal(t, int64(1), r.f.rpcCount.Load())
 	require.Equal(t, int64(len(keys)), r.f.createCount.Load())
@@ -492,7 +488,7 @@ func testWatchPostgresReplayLargePages(t *testing.T) {
 		full := 0
 		r.f.broadcaster.watchers.Range(func(_, value any) bool {
 			w := value.(*WatcherInfo)
-			require.Zero(t, atomic.LoadInt64(&w.eventsDelivered), "SQL progress cannot depend on any successful send")
+			require.Zero(t, w.eventsDelivered.Load(), "SQL progress cannot depend on any successful send")
 			if len(w.ch) == cap(w.ch) {
 				full++
 			}
@@ -688,11 +684,9 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 	results := make(chan writeResult, 1)
 	var successful, reads atomic.Int64
 	var writerDone atomic.Bool
-	r.wg.Add(1)
 	// One bounded writer, no retry and no catch-up burst. Cleanup cancels Put
 	// and pacing waits, then joins this worker before closing the client.
-	go func() {
-		defer r.wg.Done()
+	r.wg.Go(func() {
 		defer writerDone.Store(true)
 		ctx, cancel := context.WithTimeout(r.ctx, 45*time.Second)
 		defer cancel()
@@ -729,14 +723,12 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 				create: expected[key][0].create, version: int64(18 + i/len(keys))})
 			successful.Add(1)
 		}
-	}()
+	})
 	readerCtx, stopReader := context.WithCancel(r.ctx)
 	defer stopReader()
-	r.wg.Add(1)
 	// At most one KV read in flight: two gated snapshots occupy only two of
 	// the real read pool's four connections. No per-write SQL probing.
-	go func() {
-		defer r.wg.Done()
+	r.wg.Go(func() {
 		for {
 			ctx, cancel := context.WithTimeout(readerCtx, time.Second)
 			response, err := r.f.cli.Get(ctx, keys[0])
@@ -757,7 +749,7 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 			case <-timer.C:
 			}
 		}
-	}()
+	})
 	var marker int64
 	var controlIndex, controlEvent, controlLatest, watchIndex, watchEvent, watchLatest bool
 	probe := func(ctx context.Context) {
@@ -860,9 +852,9 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 		w.deliveryMu.Unlock()
 		require.Zero(t, pending)
 		require.Zero(t, queued)
-		require.Equal(t, int64(len(expected[key])), atomic.LoadInt64(&w.eventsDelivered))
-		require.Zero(t, atomic.LoadInt64(&w.deliveryErrors))
-		require.Zero(t, atomic.LoadInt64(&w.eventsDropped))
+		require.Equal(t, int64(len(expected[key])), w.eventsDelivered.Load())
+		require.Zero(t, w.deliveryErrors.Load())
+		require.Zero(t, w.eventsDropped.Load())
 	}
 	t.Logf("registered-watch cleanup: marker=%d passed watched revision=%d; index and source deleted", marker, oldWatch.revision)
 }

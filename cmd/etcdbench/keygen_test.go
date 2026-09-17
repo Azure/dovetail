@@ -75,7 +75,6 @@ func TestMakeValue_Sizes(t *testing.T) {
 		{"compressible_partial", 100, entropyCompressible},
 	}
 	for _, tc := range tests {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got := makeValue(tc.size, tc.entropy)
@@ -142,7 +141,6 @@ func TestParseResourceMix(t *testing.T) {
 		{"non_numeric_weight", "pods:abc", true, nil},
 	}
 	for _, tc := range tests {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got, err := parseResourceMix(tc.input)

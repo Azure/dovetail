@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	mrand "math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -205,10 +206,8 @@ func makeValue(size int, entropy string) []byte {
 // validateEntropy returns an error if the given --value-entropy value is not
 // one of the supported modes.
 func validateEntropy(s string) error {
-	for _, v := range validEntropies {
-		if s == v {
-			return nil
-		}
+	if slices.Contains(validEntropies, s) {
+		return nil
 	}
 	return fmt.Errorf("--value-entropy=%q must be one of %v", s, validEntropies)
 }
@@ -222,10 +221,7 @@ func validateKeyLength(cfg Config, batches []keyBatch) error {
 		return nil
 	}
 	// Mirror writer.go's namespace formatter: "ns-<i>" where i in [0, Namespaces).
-	maxNS := cfg.Namespaces - 1
-	if maxNS < 0 {
-		maxNS = 0
-	}
+	maxNS := max(cfg.Namespaces-1, 0)
 	nsStr := fmt.Sprintf("ns-%d", maxNS)
 	for _, b := range batches {
 		if b.count <= 0 {

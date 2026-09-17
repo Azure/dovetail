@@ -38,7 +38,7 @@ func TestSequenceManager_NextSequence(t *testing.T) {
 
 	// Get multiple sequence numbers and verify they're unique
 	seen := make(map[uint64]bool)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		seq, err := sm.NextSequence([]byte("test-pattern"))
 		if err != nil {
 			t.Fatalf("NextSequence() error = %v", err)
@@ -60,7 +60,7 @@ func TestSequenceManager_NextSequence_Monotonic(t *testing.T) {
 
 	// Verify sequences are monotonically increasing
 	var prev uint64
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		seq, err := sm.NextSequence([]byte("test-pattern"))
 		if err != nil {
 			t.Fatalf("NextSequence() error = %v", err)
@@ -87,11 +87,9 @@ func TestSequenceManager_NextSequence_Concurrent(t *testing.T) {
 	results := make(chan uint64, numGoroutines*numIterations)
 
 	// Spawn goroutines to call NextSequence concurrently
-	for i := 0; i < numGoroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < numIterations; j++ {
+	for range numGoroutines {
+		wg.Go(func() {
+			for range numIterations {
 				seq, err := sm.NextSequence([]byte("concurrent-pattern"))
 				if err != nil {
 					t.Errorf("NextSequence() error = %v", err)
@@ -99,7 +97,7 @@ func TestSequenceManager_NextSequence_Concurrent(t *testing.T) {
 				}
 				results <- seq
 			}
-		}()
+		})
 	}
 
 	wg.Wait()

@@ -59,10 +59,7 @@ func (w *directRangeChunkWriter) appendBytes(value []byte) error {
 		}
 		last := len(w.chunks) - 1
 		available := cap(w.chunks[last]) - len(w.chunks[last])
-		copied := len(value)
-		if copied > available {
-			copied = available
-		}
+		copied := min(len(value), available)
 		w.chunks[last] = append(w.chunks[last], value[:copied]...)
 		w.logical += copied
 		value = value[copied:]
@@ -430,7 +427,7 @@ func BenchmarkDirectRangeEncodingPostgres(b *testing.B) {
 	for _, mode := range []string{"current", "direct"} {
 		b.Run(mode, func(b *testing.B) {
 			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				rows, err := conn.Query(ctx, query)
 				if err != nil {
 					b.Fatal(err)
@@ -469,8 +466,7 @@ func BenchmarkDirectRangeEncodingSynthetic(b *testing.B) {
 			b.Run("current", func(b *testing.B) {
 				rows := newBenchmarkDirectRows(tc.rows, tc.valueSize, tc.nullEvery)
 				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
+				for b.Loop() {
 					rows.reset()
 					encoded, err := encodeCurrentRangeRows(rows, header, tc.limit, count)
 					if err != nil {
@@ -482,8 +478,7 @@ func BenchmarkDirectRangeEncodingSynthetic(b *testing.B) {
 			b.Run("direct", func(b *testing.B) {
 				rows := newBenchmarkDirectRows(tc.rows, tc.valueSize, tc.nullEvery)
 				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
+				for b.Loop() {
 					rows.reset()
 					encoded, err := encodeDirectRangeRows(context.Background(), rows, header, tc.limit, count, 0)
 					if err != nil {

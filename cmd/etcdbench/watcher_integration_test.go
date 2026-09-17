@@ -124,12 +124,10 @@ func TestWatcherActualGRPCClient(t *testing.T) {
 				pb.RegisterWatchServer(server, upstream)
 				var serving sync.WaitGroup
 				served := make(chan error, 1)
-				serving.Add(1)
 				// Stop closes the listener and cancels all server stream contexts.
-				go func() {
-					defer serving.Done()
+				serving.Go(func() {
 					served <- server.Serve(listener)
-				}()
+				})
 				t.Cleanup(func() {
 					server.Stop()
 					listener.Close()
@@ -168,17 +166,15 @@ func TestWatcherActualGRPCClient(t *testing.T) {
 				var watching sync.WaitGroup
 				started := make(chan error, 1)
 				stopped := make(chan struct{})
-				watching.Add(1)
 				// Shutdown cancels startup or the established watches and joins ownership.
-				go func() {
-					defer watching.Done()
+				watching.Go(func() {
 					defer close(stopped)
 					cancel, wg, err := w.Start(ctx)
 					started <- err
 					<-ctx.Done()
 					cancel()
 					wg.Wait()
-				}()
+				})
 				t.Cleanup(func() {
 					shutdown()
 					select {

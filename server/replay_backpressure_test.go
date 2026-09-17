@@ -124,25 +124,21 @@ func TestReplayPageBackpressurePendingFIFO(t *testing.T) {
 			requests: make(chan watchSendRequest), fatal: make(chan error, 1), done: make(chan struct{})}
 		testActiveWatch(snd, w.watchID, w)
 		w.snd.Store(snd)
-		workers.Add(1)
 		// Cleanup cancels and joins the pump and gated transport.
-		go func() {
-			defer workers.Done()
+		workers.Go(func() {
 			defer pumpCancel()
 			snd.run()
-		}()
+		})
 	}
 	startReplay := func(w *WatcherInfo) <-chan struct{} {
 		done := make(chan struct{})
 		w.setReplaying(true)
 		b.wg.Add(1)
-		workers.Add(1)
 		// Exhaustion or cleanup cancellation ends replay and any live poller.
-		go func() {
-			defer workers.Done()
+		workers.Go(func() {
 			defer close(done)
 			b.replayHistoricalEvents(ctx, w)
-		}()
+		})
 		return done
 	}
 	a, bw, c := watchers[0], watchers[1], watchers[2]
@@ -184,7 +180,7 @@ func TestReplayPageBackpressurePendingFIFO(t *testing.T) {
 		w := watchers[i]
 		require.Len(t, w.ch, buffer)
 		require.Zero(t, w.drainGeneration.Load(), "C enters SQL before ANY A/B drain")
-		require.Zero(t, atomic.LoadInt64(&w.eventsDelivered))
+		require.Zero(t, w.eventsDelivered.Load())
 		w.deliveryMu.Lock()
 		complete := w.producerComplete
 		w.deliveryMu.Unlock()
@@ -207,8 +203,9 @@ func TestReplayPageBackpressurePendingFIFO(t *testing.T) {
 	// Only now start consumers. Continue gating real scans and SendMsg calls;
 	// each owner must deliver all 5001 rows without gaps or duplicates.
 	for _, q := range srv.watchSendShards {
-		srv.wg.Add(1)
-		go srv.runWatchSendShard(ctx, q) // Worker exits on cleanup cancellation.
+		srv.wg.Go(func() {
+			srv.runWatchSendShard(ctx, q)
+		}) // Worker exits on cleanup cancellation.
 	}
 	var scans []replayCharacterizationScan
 	aFinished, bFinished := false, false
@@ -241,7 +238,7 @@ func TestReplayPageBackpressurePendingFIFO(t *testing.T) {
 		}
 	}
 	for i, w := range watchers[:2] {
-		require.Eventually(t, func() bool { return atomic.LoadInt64(&w.eventsDelivered) == pageSize+1 }, 5*time.Second, time.Millisecond)
+		require.Eventually(t, func() bool { return w.eventsDelivered.Load() == pageSize+1 }, 5*time.Second, time.Millisecond)
 		require.Equal(t, high, w.DeliveryCertificate(high))
 		rev, seq := w.LastDeliveredCursor()
 		require.Equal(t, high, rev)

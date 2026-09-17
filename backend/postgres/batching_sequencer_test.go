@@ -130,11 +130,9 @@ func TestBatchingSequencer_Concurrent(t *testing.T) {
 	var wg sync.WaitGroup
 	results := make(chan uint64, numGoroutines*numAllocations)
 
-	for i := 0; i < numGoroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < numAllocations; j++ {
+	for range numGoroutines {
+		wg.Go(func() {
+			for range numAllocations {
 				val, err := seq.Next(ctx)
 				if err != nil {
 					t.Errorf("Failed to allocate: %v", err)
@@ -142,7 +140,7 @@ func TestBatchingSequencer_Concurrent(t *testing.T) {
 				}
 				results <- val
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -179,7 +177,7 @@ func TestBatchingSequencer_SetCurrent(t *testing.T) {
 	ctx := context.Background()
 
 	// Allocate a few values
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		seq.Next(ctx)
 	}
 
@@ -244,7 +242,7 @@ func TestBatchingSequencer_ReducesDBCalls(t *testing.T) {
 	// Allocate 5000 values
 	numAllocations := 5000
 	start := time.Now()
-	for i := 0; i < numAllocations; i++ {
+	for i := range numAllocations {
 		_, err := seq.Next(ctx)
 		if err != nil {
 			t.Fatalf("Failed to allocate value %d: %v", i, err)
@@ -286,8 +284,7 @@ func BenchmarkBatchingSequencer(b *testing.B) {
 
 	ctx := context.Background()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, err := seq.Next(ctx)
 		if err != nil {
 			b.Fatalf("Failed to allocate: %v", err)
@@ -353,8 +350,7 @@ func BenchmarkRegularSequencer(b *testing.B) {
 
 	ctx := context.Background()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, err := seq.Next(ctx)
 		if err != nil {
 			b.Fatalf("Failed to allocate: %v", err)

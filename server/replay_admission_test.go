@@ -34,13 +34,11 @@ func startReplayAcquire(t *testing.T, a *replayAdmission, ctx, wctx context.Cont
 	result := make(chan replayAcquireResult, 1)
 	var wg sync.WaitGroup
 	var acquired replayAcquireResult
-	wg.Add(1)
 	// Cleanup cancels and joins the waiter, including on assertion failure.
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		acquired.lease, acquired.err = a.acquire(ctx, wctx)
 		result <- acquired
-	}()
+	})
 	t.Cleanup(func() {
 		cancel()
 		wg.Wait()

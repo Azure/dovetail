@@ -78,7 +78,7 @@ func TestWriterWriteKeyWithSubRev(t *testing.T) {
 	defer writer.Close()
 
 	// Write multiple keys at same revision with explicit sub-revisions
-	for subRev := int64(0); subRev < 5; subRev++ {
+	for subRev := range int64(5) {
 		kv := &mvccpb.KeyValue{
 			Key:            []byte("/test/key" + string(rune('0'+subRev))),
 			Value:          []byte("value"),

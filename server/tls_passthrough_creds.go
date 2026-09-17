@@ -68,8 +68,7 @@ func extractTLSConn(conn net.Conn) *tls.Conn {
 		v = v.Elem()
 	}
 	if v.Kind() == reflect.Struct {
-		for fieldIndex := range v.NumField() {
-			field := v.Field(fieldIndex)
+		for _, field := range v.Fields() {
 			if !field.CanInterface() {
 				continue
 			}

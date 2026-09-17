@@ -65,9 +65,7 @@ func TestDeliveryCertificatePublicationRace(t *testing.T) {
 	defer w.Cancel()
 	w.ch = make(chan watchEvent, 1)
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for range 1000 {
 			for {
 				if msg, ok := w.tryReceive(); ok {
@@ -81,7 +79,7 @@ func TestDeliveryCertificatePublicationRace(t *testing.T) {
 				}
 			}
 		}
-	}()
+	})
 	b := NewBroadcaster(&mockBroadcasterStorer{}).(*DefaultBroadcaster)
 	for range 1000 {
 		require.NoError(t, b.publishReplay(t.Context(), w, frontierEvent(10, 9)))
@@ -140,7 +138,7 @@ func TestFrontierLivePagesAtSafe(t *testing.T) {
 	complete.SetLastDeliveredCursor(10, 0)
 	complete.advanceProducerComplete(10)
 	p := &patternPoller{watchers: map[*WatcherInfo]struct{}{w: {}, complete: {}}}
-	for page := 0; page < 4; page++ {
+	for page := range 4 {
 		result, err := b.pollEventsForPattern(t.Context(), p)
 		require.NoError(t, err)
 		assert.True(t, result.minCursorAdvanced)
@@ -241,7 +239,7 @@ func TestFrontierSendOwnership(t *testing.T) {
 					sent, err := srv.sendWatchProgress(snd, aw, nil, 8)
 					require.NoError(t, err)
 					assert.False(t, sent, "all representations raise the event floor")
-					assert.Zero(t, atomic.LoadInt64(&w.batchesSent))
+					assert.Zero(t, w.batchesSent.Load())
 				}
 			})
 		}
@@ -361,7 +359,7 @@ func TestFrontierConsumerFilteredCompletion(t *testing.T) {
 				<-aw.streamDone
 			}
 			assert.Equal(t, int64(20), w.DeliveryCertificate(20))
-			assert.Equal(t, int64(1), atomic.LoadInt64(&w.eventsDropped))
+			assert.Equal(t, int64(1), w.eventsDropped.Load())
 			mock.mu.Lock()
 			assert.Empty(t, mock.responses)
 			mock.mu.Unlock()
@@ -415,8 +413,8 @@ func TestFrontierExplicitProgressInterleave(t *testing.T) {
 	sent, err = srv.sendWatchProgress(snd, aw, nil, 10)
 	require.NoError(t, err)
 	require.False(t, sent)
-	assert.Zero(t, atomic.LoadInt64(&w.batchesSent), "suppression records no send")
-	assert.Zero(t, atomic.LoadInt64(&w.deliveryErrors))
+	assert.Zero(t, w.batchesSent.Load(), "suppression records no send")
+	assert.Zero(t, w.deliveryErrors.Load())
 	assert.Equal(t, watchStreamFailureStats{}, srv.watchStreamFailureStats())
 	mock.mu.Lock()
 	defer mock.mu.Unlock()
@@ -591,9 +589,7 @@ func TestFrontierReplayCapacityDeadline(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		ticker := time.NewTicker(time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -604,7 +600,7 @@ func TestFrontierReplayCapacityDeadline(t *testing.T) {
 				w.RecordDrain() // Spurious capacity wakes must not extend the deadline.
 			}
 		}
-	}()
+	})
 	start := time.Now()
 	err := b.publishReplay(ctx, w, frontierEvent(2, 2))
 	cancel()

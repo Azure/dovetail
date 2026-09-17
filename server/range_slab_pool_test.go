@@ -215,12 +215,10 @@ func TestManagedMessageConcurrentFreeReleasesOnce(t *testing.T) {
 	// after the last outstanding reference is freed.
 	var wg sync.WaitGroup
 	for range chunkCount {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			buffers.Ref()
 			buffers.Free()
-		}()
+		})
 	}
 	wg.Wait()
 	buffers.Free()
