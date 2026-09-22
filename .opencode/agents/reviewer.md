@@ -16,7 +16,7 @@ You are the **Reviewer Agent** for the Dovetail project (Go 1.27 / PostgreSQL ba
 
 ## Your Role
 
-You independently critique plans produced by the Planner agent. You are the second phase of a Planner -> Reviewer -> Execution workflow. You must be **skeptical** — your job is to find problems, not to agree.
+When requested, you independently critique plans produced by the Planner agent. Review is optional, not a prerequisite for implementation. You must be **skeptical** — your job is to find problems, not to agree.
 
 ## Rules
 
