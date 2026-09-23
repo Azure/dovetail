@@ -26,10 +26,18 @@ func resolveRevisionSchema(ctx context.Context, q interface {
 		"watch_registry_version", "watch_registry_ack", "kv_compaction",
 		"cluster_metadata", "revision_seq", "revision_epoch", "revision_admission",
 		"revision_allocator", "revision_watermark", "cluster_leader"}
-	rows, err := q.Query(ctx, `SELECT names.name, COALESCE(n.nspname,''), COALESCE(c.relkind::text,'')
-		FROM unnest($1::text[]) AS names(name)
-		LEFT JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(names.name)
-		LEFT JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace`, names)
+	// Resolve each name in search-path order without repeated to_regclass catalog lookups.
+	rows, err := q.Query(ctx, `WITH relation_names AS (SELECT name FROM unnest($1::text[]) AS names(name)),
+		visible AS (
+			SELECT c.relname, n.nspname, c.relkind,
+				row_number() OVER (PARTITION BY c.relname ORDER BY paths.path_order) AS priority
+			FROM unnest(current_schemas(true)) WITH ORDINALITY AS paths(schema_name,path_order)
+			JOIN pg_catalog.pg_namespace n ON n.nspname=paths.schema_name
+			JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid
+			JOIN relation_names names ON names.name=c.relname
+		)
+		SELECT names.name, COALESCE(v.nspname,''), COALESCE(v.relkind::text,'')
+		FROM relation_names names LEFT JOIN visible v ON v.relname=names.name AND v.priority=1`, names)
 	if err != nil {
 		return "", false, fmt.Errorf("resolve revision relations: %w", err)
 	}
