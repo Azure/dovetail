@@ -448,7 +448,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 					return nil, err
 				}
 				if original == nil {
-					return nil, fmt.Errorf("missing pending-cap baseline")
+					return nil, errors.New("missing pending-cap baseline")
 				}
 				if err := txn.SetEventDirect([]byte("pending-cap/a"), &RevisionEntry{Key: []byte("pending-cap/a"), Value: []byte("expired-pending"), Revision: revision, ModRevision: revision, CreateRevision: original.CreateRevision, Version: original.Version + 1, Lease: 77123, PrevEventID: original.EventID}, revision); err != nil {
 					return nil, err
@@ -846,7 +846,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 		require.NoError(t, compactionStore.SetCompactedRevision(compactionCtx, forwarded.Header.Revision))
 		require.NoError(t, compactionStore.compactFencedRows(compactionCtx))
 
-		t.Log(fmt.Sprintf("production fencing: follower forwarded revision %d; leaked allocation %d recovered without a later write", forwarded.Header.Revision, r.Start))
+		t.Logf("production fencing: follower forwarded revision %d; leaked allocation %d recovered without a later write", forwarded.Header.Revision, r.Start)
 		return
 	}
 	_, compactionStore, compactionHandle := readyOwner(backend.RevisionToken{})
@@ -869,7 +869,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 			return nil, err
 		}
 		if previous == nil || string(previous.Value) != "forwarded" {
-			return nil, fmt.Errorf("DELETE setup baseline is not forwarded")
+			return nil, errors.New("DELETE setup baseline is not forwarded")
 		}
 		result, err := txn.CommitBatch(ctx, &backend.CommitBatchRequest{RevisionToken: deleteHandle.Token, Events: []backend.EventWrite{{Key: []byte("key"), Revision: revision, ModRevision: revision, CreateRevision: previous.CreateRevision, Version: previous.Version, PrevEventID: previous.EventID, IsDelete: true}}})
 		if err != nil && result != nil {
@@ -959,7 +959,7 @@ func testRevisionRuntimeOffline(t *testing.T, parent context.Context, be *postgr
 		require.Equal(t, "on", durability)
 		_, err := tx.Exec(ctx, `DELETE FROM kv_latest`)
 		require.NoError(t, err)
-		return 0, fmt.Errorf("injected import failure")
+		return 0, errors.New("injected import failure")
 	})
 	require.ErrorContains(t, err, "injected import failure")
 	after, err := manager.LoadRevisionState(ctx)

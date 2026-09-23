@@ -5,6 +5,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -71,7 +72,7 @@ func (c *RevisionCoordinator) RunOfflineRevisionMaintenance(ctx context.Context,
 		return err
 	}
 	if durability != "on" {
-		return fmt.Errorf("offline revision maintenance requires synchronous_commit=on")
+		return errors.New("offline revision maintenance requires synchronous_commit=on")
 	}
 	if err := revisionSingleton(tx.Exec(ctx, `UPDATE `+c.table("revision_epoch")+` SET counter=CASE WHEN counter=9223372036854775807 THEN 0 ELSE counter+1 END WHERE id AND epoch=$1 AND owner=$2`, r.Token.Epoch, r.Token.Owner)); err != nil {
 		return err

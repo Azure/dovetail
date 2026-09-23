@@ -32,6 +32,7 @@ func TestPostgresKVEventsPartitionTopology(t *testing.T) {
 	require.NoError(t, pg.ClearData())
 
 	assertKVEventsPartitionTopology(t, ctx, pg)
+	assertKVEventsStorageReloptions(t, ctx, pg)
 
 	_, err := pg.Pool().Exec(ctx, `DROP TABLE kv_events_p31`)
 	require.NoError(t, err)
@@ -47,6 +48,34 @@ func TestPostgresKVEventsPartitionTopology(t *testing.T) {
 	backend.Close()
 
 	assertKVEventsPartitionTopology(t, ctx, pg)
+	assertKVEventsStorageReloptions(t, ctx, pg)
+}
+
+func assertKVEventsStorageReloptions(t *testing.T, ctx context.Context, pg *postgres) {
+	t.Helper()
+
+	var parentOptions []string
+	require.NoError(t, pg.Pool().QueryRow(ctx, `
+		SELECT COALESCE(reloptions, '{}'::text[])
+		FROM pg_class
+		WHERE oid = 'kv_events'::regclass
+	`).Scan(&parentOptions))
+	require.NotContains(t, parentOptions, "autovacuum_vacuum_scale_factor=0.01")
+	require.NotContains(t, parentOptions, "autovacuum_analyze_scale_factor=0.01")
+	require.NotContains(t, parentOptions, "toast_tuple_target=8160")
+
+	for i := range 32 {
+		name := fmt.Sprintf("kv_events_p%02d", i)
+		var options []string
+		require.NoError(t, pg.Pool().QueryRow(ctx, `
+			SELECT COALESCE(reloptions, '{}'::text[])
+			FROM pg_class
+			WHERE oid = $1::regclass
+		`, name).Scan(&options))
+		require.Contains(t, options, "autovacuum_vacuum_scale_factor=0.01", name)
+		require.Contains(t, options, "autovacuum_analyze_scale_factor=0.01", name)
+		require.Contains(t, options, "toast_tuple_target=8160", name)
+	}
 }
 
 func assertKVEventsPartitionTopology(t *testing.T, ctx context.Context, pg *postgres) {

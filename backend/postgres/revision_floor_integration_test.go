@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strconv"
 	"testing"
 	"time"
 
@@ -68,7 +69,7 @@ func TestRevisionBootstrapDurableFloor(t *testing.T) {
 
 func TestRevisionActivationDurableFloor(t *testing.T) {
 	for _, cap := range []int64{0, 1024, math.MaxInt64 - 2, math.MaxInt64 - 1} {
-		t.Run(fmt.Sprint(cap), func(t *testing.T) {
+		t.Run(strconv.FormatInt(cap, 10), func(t *testing.T) {
 			_, c, pool, _ := newRevisionCoreFixture(t)
 			ctx := coreTestContext(t)
 			// Model restored initialized metadata before admitting any writer.

@@ -254,14 +254,6 @@ func (r revisionDiagnosticAdmissionRow) Scan(dest ...any) error {
 	return r.capture.rawErr
 }
 
-func revisionDiagnosticSQLState(err error) string {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		return pgErr.Code
-	}
-	return ""
-}
-
 func TestRevisionAdmissionExecutorPreservesDecisions(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {

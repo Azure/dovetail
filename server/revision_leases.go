@@ -60,7 +60,7 @@ func (w *leaseBatchWorker) executeFencedLeaseBatch(batch []*leaseRequest) {
 	if discovery.State.Token.Owner == store.instanceID {
 		client, clientErr = NewLocalFencedRevisionClient(s.revisionController.Sequencer(), discovery.State.Token)
 	} else {
-		var transport credentials.TransportCredentials = insecure.NewCredentials()
+		transport := insecure.NewCredentials()
 		if tls := s.intraClusterClientTLSConfig(); tls != nil {
 			transport = credentials.NewTLS(tls)
 		}

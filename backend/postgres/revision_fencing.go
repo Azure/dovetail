@@ -34,7 +34,7 @@ var _ backend.RevisionManager = (*RevisionCoordinator)(nil)
 
 func NewRevisionCoordinator(ctx context.Context, controlPool *pgxpool.Pool, limits backend.RevisionExecutionLimits) (*RevisionCoordinator, error) {
 	if controlPool == nil || controlPool.Config().MaxConns < 2 {
-		return nil, fmt.Errorf("revision control pool requires at least two connections")
+		return nil, errors.New("revision control pool requires at least two connections")
 	}
 	if err := limits.Validate(); err != nil {
 		return nil, err

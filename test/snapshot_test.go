@@ -5,7 +5,6 @@ package test
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -964,49 +963,6 @@ func TestSnapshotRestore_GRPC_RequiresOffline(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 	assert.Contains(t, status.Convert(err).Message(), "offline maintenance")
-}
-
-// sendGRPCRestore is a helper that streams a snapshot file to the gRPC restore endpoint.
-func sendGRPCRestore(ctx context.Context, conn *grpc.ClientConn, snapshotPath string, force bool) error {
-	restoreClient := pb.NewRestoreServiceClient(conn)
-	stream, err := restoreClient.Restore(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to create restore stream: %w", err)
-	}
-
-	// Send metadata
-	if err := stream.Send(&pb.RestoreRequest{
-		Payload: &pb.RestoreRequest_Metadata{
-			Metadata: &pb.RestoreMetadata{Force: force},
-		},
-	}); err != nil {
-		return fmt.Errorf("failed to send metadata: %w", err)
-	}
-
-	// Stream file
-	f, err := os.Open(snapshotPath)
-	if err != nil {
-		return fmt.Errorf("failed to open snapshot: %w", err)
-	}
-	defer f.Close()
-
-	buf := make([]byte, 32*1024)
-	for {
-		n, readErr := f.Read(buf)
-		if n > 0 {
-			if err := stream.Send(&pb.RestoreRequest{
-				Payload: &pb.RestoreRequest_Chunk{Chunk: buf[:n]},
-			}); err != nil {
-				return fmt.Errorf("failed to send chunk: %w", err)
-			}
-		}
-		if readErr != nil {
-			break
-		}
-	}
-
-	_, err = stream.CloseAndRecv()
-	return err
 }
 
 // createTestKV creates an mvccpb.KeyValue for testing

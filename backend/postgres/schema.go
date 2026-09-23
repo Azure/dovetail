@@ -96,6 +96,22 @@ func kvEventsLayoutForFlavor(flavor PGFlavor) kvEventsLayout {
 	}
 }
 
+func kvEventsStorageReloptionStatements(partitioned bool) []string {
+	const reloptions = ` SET (
+			autovacuum_vacuum_scale_factor = 0.01,
+			autovacuum_analyze_scale_factor = 0.01,
+			toast_tuple_target = 8160
+		)`
+	if !partitioned {
+		return []string{"ALTER TABLE kv_events" + reloptions}
+	}
+	statements := make([]string, kvEventsPartitions)
+	for i := range kvEventsPartitions {
+		statements[i] = fmt.Sprintf("ALTER TABLE kv_events_p%02d%s", i, reloptions)
+	}
+	return statements
+}
+
 // missingNewTablesOnly checks whether the database has the original 11-table
 // schema and only the 2 new watch-registry tables are missing. This is a
 // one-time migration bridge: when upgrading from 11 tables to 13 tables, we
@@ -465,13 +481,16 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLa
 	// toast_tuple_target = 8160 prevents PG from moving columns out-of-line unless the
 	// row physically cannot fit on a page (>8 KB). Combined with SET STORAGE MAIN below,
 	// this eliminates TOAST overhead for the vast majority of etcd values (≤8 KB).
-	_, _ = pool.Exec(ddlCtx, `
-		ALTER TABLE kv_events SET (
-			autovacuum_vacuum_scale_factor = 0.01,
-			autovacuum_analyze_scale_factor = 0.01,
-			toast_tuple_target = 8160
-		)
-	`)
+	kind, kindErr := kvEventsRelationKind(ddlCtx, pool)
+	if kindErr != nil {
+		logger.Warn("Schema: failed to inspect kv_events before setting storage parameters", "error", kindErr)
+	} else {
+		for _, statement := range kvEventsStorageReloptionStatements(kind == "p") {
+			if _, err := pool.Exec(ddlCtx, statement); err != nil {
+				logger.Warn("Schema: failed to set kv_events storage parameters", "error", err)
+			}
+		}
+	}
 
 	// Migration: store key and value inline in the heap row to avoid TOAST overhead.
 	// kv_events values are ≤2 KB (protobuf-encoded K8s objects) and keys are ~32-42 bytes;

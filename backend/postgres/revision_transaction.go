@@ -78,7 +78,7 @@ func setRevisionTimeouts(ctx context.Context, tx pgx.Tx, limits backend.Revision
 		return err
 	}
 	if durability != "on" {
-		return fmt.Errorf("revision fencing requires synchronous_commit=on")
+		return errors.New("revision fencing requires synchronous_commit=on")
 	}
 	return nil
 }
@@ -343,8 +343,8 @@ func (r *revisionRows) Scan(dest ...any) error {
 }
 func (r *revisionRows) Next() bool {
 	next := r.Rows.Next()
-	if !next && r.Rows.Err() != nil {
-		r.tx.failure = r.Rows.Err()
+	if !next && r.Err() != nil {
+		r.tx.failure = r.Err()
 	}
 	return next
 }
@@ -383,7 +383,7 @@ type revisionBatchError struct{ err error }
 
 func (r revisionBatchError) Exec() (pgconn.CommandTag, error) { return pgconn.CommandTag{}, r.err }
 func (r revisionBatchError) Query() (pgx.Rows, error)         { return nil, r.err }
-func (r revisionBatchError) QueryRow() pgx.Row                { return revisionRowError{r.err} }
+func (r revisionBatchError) QueryRow() pgx.Row                { return revisionRowError(r) }
 func (r revisionBatchError) Close() error                     { return r.err }
 func (t *revisionTx) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults {
 	if err := t.preflight(batch.Len(), true); err != nil {
