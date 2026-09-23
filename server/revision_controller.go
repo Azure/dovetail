@@ -317,7 +317,9 @@ func (c *RevisionController) reconcile() error {
 	}
 	d, err := c.observer.Discovery(c.ctx)
 	if err != nil {
-		c.withdraw()
+		// A failed observation is not evidence that the durable claim was lost.
+		// Routing remains unavailable until discovery recovers; heartbeat still
+		// checks ownership and retires the term if the claim is no longer live.
 		return err
 	}
 	c.mu.Lock()

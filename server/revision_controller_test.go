@@ -24,6 +24,7 @@ type controllerTestManager struct {
 	releases      int
 	activateHook  func(context.Context) error
 	afterActivate func() error
+	discoveryErr  error
 	heartbeatErr  error
 	releaseErr    error
 }
@@ -35,6 +36,9 @@ func newControllerTestManager() *controllerTestManager {
 func (m *controllerTestManager) LoadRevisionDiscovery(context.Context) (backend.RevisionDiscovery, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.discoveryErr != nil {
+		return backend.RevisionDiscovery{}, m.discoveryErr
+	}
 	return backend.RevisionDiscovery{State: m.state, Address: m.address}, nil
 }
 
@@ -113,6 +117,63 @@ func controllerTestOptions() RevisionControllerOptions {
 	return RevisionControllerOptions{Owner: "incarnation", Address: "localhost:1234", LeaseTimeout: time.Second,
 		HeartbeatInterval: 5 * time.Millisecond, OperationTimeout: 50 * time.Millisecond,
 		ElectionInterval: time.Millisecond, ObservationInterval: time.Millisecond, RecoveryDetection: time.Hour, InitialReservation: 10}
+}
+
+func TestRevisionControllerDiscoveryTimeoutRetainsClaim(t *testing.T) {
+	t.Parallel()
+	m := newControllerTestManager()
+	ready := make(chan RevisionRuntimeHandle, 2)
+	retired := make(chan backend.RevisionToken, 2)
+	opts := controllerTestOptions()
+	opts.ElectionInterval = time.Hour
+	opts.ObservationInterval = time.Hour
+	opts.OnReady = func(h RevisionRuntimeHandle) { ready <- h }
+	opts.OnRetired = func(token backend.RevisionToken) { retired <- token }
+	c, err := NewRevisionController(m, opts)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.Start(t.Context()))
+	controllerTestReady(t, ready)
+	h, err := c.Capture()
+	require.NoError(t, err)
+
+	m.mu.Lock()
+	claim, epoch := m.state.Claim, m.state.Token.Epoch
+	m.discoveryErr = context.DeadlineExceeded
+	m.mu.Unlock()
+	require.ErrorIs(t, c.Observer().Refresh(t.Context()), context.DeadlineExceeded)
+	require.ErrorIs(t, c.reconcile(), context.DeadlineExceeded)
+	require.False(t, c.IsLeader(), "routing must fail closed while discovery is unavailable")
+	_, err = c.Capture()
+	require.ErrorIs(t, err, backend.ErrRevisionAdmissionClosed)
+	require.NoError(t, h.Context.Err())
+
+	m.mu.Lock()
+	state := m.state
+	m.discoveryErr = nil
+	m.mu.Unlock()
+	require.True(t, state.Ready)
+	require.True(t, state.Open)
+	require.Equal(t, claim, state.Claim)
+	require.Equal(t, epoch, state.Token.Epoch)
+	require.NoError(t, c.Observer().Refresh(t.Context()))
+	require.NoError(t, c.reconcile())
+	require.True(t, c.IsLeader())
+	select {
+	case <-ready:
+		t.Fatal("transient discovery failure started a new term")
+	default:
+	}
+	select {
+	case <-retired:
+		t.Fatal("transient discovery failure retired the term")
+	default:
+	}
+	m.mu.Lock()
+	claims, finalEpoch := m.claims, m.state.Token.Epoch
+	m.mu.Unlock()
+	require.Equal(t, 1, claims)
+	require.Equal(t, epoch, finalEpoch)
 }
 
 func TestRevisionControllerRejectsZeroActivation(t *testing.T) {
