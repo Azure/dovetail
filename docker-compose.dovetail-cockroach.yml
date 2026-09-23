@@ -94,7 +94,6 @@ services:
       - --pprof-address=0.0.0.0
       - --backend=postgres
       - --postgres-dsn=postgres://root@cockroach:26257/dovetail?sslmode=disable
-      - --watermark-sync-interval=500ms
       - --grpc-address=dovetail-crdb-server:50051
       - --cert-file=/etc/dovetail/certs/server.crt
       - --key-file=/etc/dovetail/certs/server.key
