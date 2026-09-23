@@ -99,7 +99,7 @@ func (s *Server) startRevisionRuntime(ctx context.Context) error {
 		if token.Owner == s.store.(*Store).instanceID {
 			client, err = NewLocalFencedRevisionClient(s.revisionController.Sequencer(), token)
 		} else {
-			var transport credentials.TransportCredentials = insecure.NewCredentials()
+			transport := insecure.NewCredentials()
 			if tlsConfig := s.intraClusterClientTLSConfig(); tlsConfig != nil {
 				transport = credentials.NewTLS(tlsConfig)
 			}

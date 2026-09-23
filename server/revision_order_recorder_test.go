@@ -65,16 +65,17 @@ func validateRevisionOrder(attempts []*revisionOrderAttempt, original backend.Re
 			if !attempt.commitEntered || attempt.err != nil || attempt.result == nil {
 				return fail("inconsistent committed receipt")
 			}
-			if committed == 0 {
+			switch committed {
+			case 0:
 				if len(attempt.keys) != 2 || attempt.lastRevision <= 0 || attempt.result.MaxRevision != attempt.lastRevision {
 					return fail("first committed segment is not the ordered point batch")
 				}
 				firstSegmentRevision = attempt.lastRevision
-			} else if committed == 1 {
+			case 1:
 				if len(attempt.keys) != 0 || attempt.lastRevision != 0 || attempt.result.MaxRevision != 0 {
 					return fail("second committed segment is not the empty read transaction")
 				}
-			} else {
+			default:
 				return fail("duplicate committed segment")
 			}
 			committed++

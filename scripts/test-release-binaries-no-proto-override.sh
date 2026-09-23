@@ -127,6 +127,11 @@ for flag in --help --version; do
 done
 run 10s 'etcdbench help without override' env -u GOLANG_PROTOBUF_REGISTRATION_CONFLICT "$work/probe/etcdbench" --help
 
+run 120s 'Initialize revision fencing for direct release probe' \
+    env GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn "$work/probe/dovetail-ctl" db fencing-init \
+    '--dsn=postgres://postgres:postgres@127.0.0.1:5432/dovetail?sslmode=disable' \
+    --confirm-offline --timeout=2m
+
 # scratch is a Dockerfile base, not a runnable image. Build metadata only;
 # the directly compiled binaries are mounted read-only, never copied/rebuilt.
 printf 'FROM scratch\nCOPY Dockerfile /probe-runtime.Dockerfile\nENTRYPOINT ["/probe/dovetail"]\n' >"$work/image/Dockerfile"

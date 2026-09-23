@@ -5,6 +5,7 @@ package postgres
 
 import (
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -20,8 +21,8 @@ func TestRevisionCoreEventBaselineOrdering(t *testing.T) {
 	_, r := coreTestActivate(t, c, "ordering")
 	ctx := coreTestContext(t)
 	for _, prepared := range []bool{false, true} {
-		t.Run(fmt.Sprint(prepared), func(t *testing.T) {
-			key := []byte(prefix + fmt.Sprint(prepared))
+		t.Run(strconv.FormatBool(prepared), func(t *testing.T) {
+			key := []byte(prefix + strconv.FormatBool(prepared))
 			newer, err := b.BeginRevisionPreparation(ctx, r.Token, backend.RevisionPreparationLimits{StatementTimeout: time.Second, IdleTimeout: time.Second})
 			require.NoError(t, err)
 			_, err = newer.CommitBatch(ctx, &backend.CommitBatchRequest{RevisionToken: r.Token, Events: []backend.EventWrite{{Key: key, Value: []byte("newer"), Revision: r.Start + 1, ModRevision: r.Start + 1, CreateRevision: r.Start + 1, Version: 1}}})

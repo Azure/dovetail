@@ -55,21 +55,6 @@ type leaderForwarder struct {
 	forwardedTotal atomic.Uint64
 }
 
-// newLeaderForwarder constructs a forwarder and registers for leader-change
-// notifications so the connection follows the current leader.
-func newLeaderForwarder(leaderElection *LeaderElection, tlsConfig *tls.Config) *leaderForwarder {
-	f := &leaderForwarder{
-		leaderElection: leaderElection,
-		tlsConfig:      tlsConfig,
-	}
-	leaderElection.OnLeaderChange(func(leader *LeaderInfo) {
-		if leader != nil {
-			go f.connect(leader.GRPCAddress)
-		}
-	})
-	return f
-}
-
 // Start connects to the current leader. A missing leader is not fatal; the RPC
 // path returns Unavailable until a leader is discovered via OnLeaderChange.
 func (f *leaderForwarder) Start(ctx context.Context) {

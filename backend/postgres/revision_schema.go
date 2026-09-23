@@ -5,6 +5,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -99,7 +100,7 @@ func (c *RevisionCoordinator) BootstrapRevisionFencing(ctx context.Context, offl
 		return backend.RevisionState{}, err
 	}
 	if present {
-		return backend.RevisionState{}, fmt.Errorf("revision fencing already initialized")
+		return backend.RevisionState{}, errors.New("revision fencing already initialized")
 	}
 	var watermarkRows, compactionRows int
 	if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM `+c.table("revision_watermark")+` WHERE id),(SELECT count(*) FROM `+c.table("kv_compaction")+` WHERE id=1)`).Scan(&watermarkRows, &compactionRows); err != nil {

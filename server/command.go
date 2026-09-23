@@ -23,7 +23,6 @@ import (
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
 
-	"github.com/Azure/dovetail/pkg/etcderrors"
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 )
 
@@ -42,22 +41,6 @@ const (
 	// to prevent connection pool exhaustion. With 8 executors and 10 in-flight batches
 	// each, max concurrent batches = 80, within the default write pool of 100.
 	maxInFlightBatchesPerExecutor = 10
-
-	// commitSkewRevisionWindow limits how far ahead a completed batch may publish
-	// revisions beyond the current visible revision before briefly waiting for older
-	// batches to catch up. This reduces large prefix holes without serializing execution.
-	commitSkewRevisionWindow = int64(128)
-
-	// commitSkewMaxWait bounds how long a completed batch may wait for the visible
-	// revision to advance before publishing anyway.
-	commitSkewMaxWait = 2 * time.Millisecond
-
-	// slowCommitThreshold is the batch-commit duration above which we log a
-	// warning. A commit this slow holds the batch's allocated revisions unmarked,
-	// stalling the contiguous watermark (and every writer behind it). Logging
-	// these makes it possible to attribute watermark stalls to backend commit
-	// latency (e.g. row-lock waits) rather than in-process scheduling.
-	slowCommitThreshold = 250 * time.Millisecond
 
 	// goSchedThreshold is the batch size below which the drain loop yields the CPU
 	// once via runtime.Gosched() before flushing. This gives in-flight Submit() calls
@@ -422,8 +405,6 @@ type CommandQueue struct {
 	timerFlushMode bool
 	batchTimeout   time.Duration // Context timeout for executing a single batch group
 
-	commitSkew commitSkewControl
-
 	// Global per-key ownership tracking for cross-executor write serialization.
 	// Writes are routed to executors by their FIRST key only, so a multi-key
 	// command touching {A,B} (or a single-key write to B) can land on different
@@ -450,11 +431,6 @@ type CommandQueue struct {
 	cancel     context.CancelFunc
 	executorWg sync.WaitGroup // WaitGroup for executors only
 	metricsWg  sync.WaitGroup // WaitGroup for metrics logger
-}
-
-type commitSkewControl struct {
-	window  int64
-	maxWait time.Duration
 }
 
 // Executor represents one independent executor with its own batch
@@ -497,8 +473,6 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 	maxRetries := commandQueueMaxRetries
 	maxInflight := maxInFlightBatchesPerExecutor
 	batchTimeout := batchExecutionTimeout
-	commitSkewWindow := commitSkewRevisionWindow
-	commitSkewMaxWaitDuration := commitSkewMaxWait
 	if s.opts != nil {
 		if s.opts.WriteMaxRetries > 0 {
 			maxRetries = s.opts.WriteMaxRetries
@@ -508,12 +482,6 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 		}
 		if s.opts.WriteBatchTimeout > 0 {
 			batchTimeout = s.opts.WriteBatchTimeout
-		}
-		if s.opts.WriteCommitSkewWindow > 0 {
-			commitSkewWindow = s.opts.WriteCommitSkewWindow
-		}
-		if s.opts.WriteCommitSkewMaxWait > 0 {
-			commitSkewMaxWaitDuration = s.opts.WriteCommitSkewMaxWait
 		}
 	}
 
@@ -529,10 +497,6 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 			lastTime: time.Now(),
 		},
 		batchTimeout: batchTimeout,
-		commitSkew: commitSkewControl{
-			window:  commitSkewWindow,
-			maxWait: commitSkewMaxWaitDuration,
-		},
 	}
 	// With WatermarkManager, transactions commit independently and visibility
 	// is controlled by the database-backed watermark. No commit ordering needed.
@@ -1353,307 +1317,9 @@ func releaseAllocatedRange(client RevisionClient, start, end int64) {
 	revisionRangeSlicePool.Put(w)
 }
 
-func waitForCommitSkewWindow(ctx context.Context, store *Store, control commitSkewControl, maxAllocated int64) {
-	if store == nil {
-		return
-	}
-	window := control.window
-	maxWait := control.maxWait
-	if window <= 0 || maxWait <= 0 {
-		return
-	}
-	targetVisible := maxAllocated - window
-	if targetVisible <= 0 {
-		return
-	}
-	if store.SafeRevision() >= targetVisible {
-		return
-	}
-	waitCtx, cancel := context.WithTimeout(ctx, maxWait)
-	defer cancel()
-	_ = store.WaitForRevision(waitCtx, targetVisible)
-}
-
 // executeBatchGroup executes a group of non-conflicting commands in a single backend transaction
 func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
 	return cq.executeFencedBatchGroup(batch)
-}
-
-func (cq *CommandQueue) executeLegacyBatchGroup(batch *BatchGroup) func() {
-	if len(batch.commands) == 0 {
-		return nil
-	}
-
-	// Use cq.ctx as parent so shutdown cancellation propagates to all operations.
-	// The timeout prevents infinite retries under sustained contention.
-	ctx, cancel := context.WithTimeout(cq.ctx, cq.batchTimeout)
-	defer cancel()
-
-	// Check for shutdown (context may already be cancelled)
-	if ctx.Err() != nil {
-		broadcastError(batch, errors.New("command queue closed"))
-		return nil
-	}
-
-	store := cq.server.store.(*Store)
-	revisionClient := store.GetRevisionClient()
-
-	// Track allocated revision range and whether it has been completed in the success path.
-	var allocStart, allocEnd int64
-	var allocated bool
-	var revisionsCompleted bool
-
-	// Reuse prefetch results across retries to avoid redundant work.
-	// Prefetch data is read-only metadata (version, create_revision, etc.) that
-	// doesn't change during retries, so we can safely reuse it.
-	// Declared before defer so the closure can capture it.
-	var prefetched map[string]*PrefetchedData
-	var prefetchDone bool
-
-	defer func() {
-		if r := recover(); r != nil {
-			logger.Error("Panic in batch execution", "panic", r)
-		}
-
-		// Mark allocated revisions complete (advances watermark).
-		// Skip if already done in the success path (which marks them complete
-		// before broadcasting results, so clients see updated SafeRevision).
-		if !revisionsCompleted && allocated {
-			releaseAllocatedRange(revisionClient, allocStart, allocEnd)
-		}
-
-		// Return prefetched data to pool
-		returnPrefetchedDataMap(prefetched)
-	}()
-
-	// Variables hoisted outside loop for use in success path
-	var txn *Transaction
-	var resultsWrapper *commandResultsWrapper
-	var results []CommandResult
-	var commitSucceeded bool
-
-	// Return the (final) transaction to the pool on exit. Intermediate retry
-	// transactions are released at the top of each retry iteration below. Placed
-	// after the prefetch-return defer above so txn is released first (it no
-	// longer references the prefetched map by then).
-	defer func() { releaseTransaction(txn); txn = nil }()
-
-	// Retry loop for handling retriable errors (e.g., serialization conflicts)
-	for retries := 0; retries < cq.maxRetries; retries++ {
-		// Mark previous retry's revisions as complete before allocating new ones.
-		// This advances the watermark for revisions that will never be committed.
-		if retries > 0 {
-			if allocated {
-				releaseAllocatedRange(revisionClient, allocStart, allocEnd)
-				allocated = false
-				allocStart = 0
-				allocEnd = 0
-			}
-			// Release previous results wrapper before acquiring new one
-			releaseCommandResults(resultsWrapper)
-			// Release the previous iteration's transaction (already finalized;
-			// its Revision() was logged before the retry).
-			releaseTransaction(txn)
-			txn = nil
-		}
-
-		// Create transaction without a fixed revision.
-		// Each command sets its revision from the allocated batch range.
-		var err error
-		txn, err = store.BeginWithRevision(ctx, 0) // revision 0 = placeholder, will be set per-command
-		if err != nil {
-			broadcastError(batch, err)
-			return nil // defer marks allocated revisions complete
-		}
-
-		// Prefetch current versions/values for all keys in the batch
-		// This reduces N individual Get queries to 1 BatchGet query
-		// Also pre-computes version data to eliminate per-command GetLatest() calls
-		// Only do this once - reuse cached results on retries
-		if !prefetchDone {
-			prefetched, err = cq.prefetchBatchKeys(ctx, store, txn, batch)
-			if err != nil {
-				// Rollback and send error to all commands in batch
-				txn.Rollback(ctx)
-				broadcastError(batch, err)
-				return nil // defer marks allocated revisions complete
-			}
-			prefetchDone = true
-		}
-
-		// Store prefetched data in the transaction for commands to use
-		txn.prefetchedData = prefetched
-
-		logger.Debug("executing batch group",
-			"commands", len(batch.commands),
-			"prefetched_keys", len(prefetched),
-			"retry", retries)
-
-		// Allocate a contiguous revision range for the whole batch.
-		allocStart, allocEnd, err = revisionClient.AllocateRevisions(ctx, len(batch.commands))
-		if err != nil {
-			txn.Rollback(ctx)
-			broadcastError(batch, err)
-			return nil // no revisions allocated to complete
-		}
-		allocated = true
-
-		// Execute all commands in the batch using the SAME transaction.
-		// Use pool to reduce allocations (wrapper tracks slice for proper return to pool)
-		resultsWrapper, results = acquireCommandResults(len(batch.commands))
-		var executeErr error
-
-		// Execute commands in a consistent global key order so that concurrent
-		// batch transactions acquire kv_latest row locks in the same order.
-		// Without this, two batches whose key sets overlap in different arrival
-		// orders can deadlock (SQLSTATE 40P01), which also drives broad lock-wait
-		// cascades (multi-second execTime while both nodes sit idle). Batches are
-		// conflict-free — each command owns distinct keys — so ordering by first
-		// key is a total order. Revisions stay assigned in arrival order
-		// (allocStart+arrivalIndex) and results stay indexed by arrival position,
-		// so revision/PrevKv semantics and result dispatch are unchanged.
-		execOrder := batchExecOrder(batch.commands)
-
-		for _, idx := range execOrder {
-			qc := batch.commands[idx]
-			revision := allocStart + int64(idx)
-
-			txn.SetRevision(revision)
-			// A caller may cancel after its command has been accepted. Use the
-			// batch context so one canceled caller cannot roll back healthy peers.
-			result, err := qc.Command.Execute(ctx, txn, revision)
-			if err != nil {
-				executeErr = err
-				break
-			}
-			results[idx] = CommandResult{Result: result}
-		}
-
-		if executeErr != nil {
-			txn.Rollback(ctx)
-			if backend.IsRetriableError(executeErr) {
-				logger.Debug("command execution hit retriable error, retrying",
-					"num_commands", len(batch.commands),
-					"retry", retries+1,
-					"error", executeErr,
-				)
-				continue // retry with next iteration
-			}
-			// Non-retriable execution error
-			broadcastError(batch, executeErr)
-			return nil // defer marks allocated revisions complete
-		}
-
-		// Commit the transaction (which commits the backend transaction)
-		commitStart := time.Now()
-		if err := txn.Commit(ctx); err != nil {
-			if backend.IsRetriableError(err) {
-				// Rollback the old transaction before retrying.
-				txn.Rollback(ctx)
-				logger.Debug("command batch write conflict, retrying",
-					"num_commands", len(batch.commands),
-					"retry", retries+1, "revision", txn.Revision(),
-				)
-				continue // retry with next iteration
-			}
-
-			// Rollback for non-retriable errors.
-			txn.Rollback(ctx)
-			broadcastError(batch, err)
-			return nil // defer marks allocated revisions complete
-		}
-
-		// A slow commit holds this batch's allocated revisions unmarked, which
-		// stalls the contiguous watermark for every writer behind it (they block
-		// in WaitForRevision). Log it so stalls can be attributed to backend
-		// lock-wait vs. goroutine scheduling during diagnosis.
-		if commitDur := time.Since(commitStart); commitDur > slowCommitThreshold {
-			logger.Warn("slow batch commit stalled watermark",
-				"duration", commitDur,
-				"commands", len(batch.commands),
-				"allocStart", allocStart,
-				"allocEnd", allocEnd)
-		}
-
-		// Commit succeeded - exit retry loop
-		commitSucceeded = true
-		break
-	}
-
-	// Check if we exhausted all retries without success
-	if !commitSucceeded {
-		broadcastError(batch, etcderrors.ErrTooManyRequests)
-		return nil // defer marks allocated revisions complete
-	}
-
-	// --- Success path ---
-
-	// Compute which watch patterns match the written keys BEFORE advancing
-	// the watermark. This is a pure in-memory operation against the
-	// WatchRegistry (no I/O). The result is used by NotifyKeys to wake
-	// only the watchers interested in these keys.
-	var matchedPatterns map[string]struct{}
-	if len(batch.keys) > 0 {
-		writtenKeys := make([]string, 0, len(batch.keys))
-		for k := range batch.keys {
-			writtenKeys = append(writtenKeys, k)
-		}
-		matchedPatterns = cq.server.store.MatchWatchPatternKeys(writtenKeys)
-	}
-
-	// Mark this batch's revisions complete immediately after commit (still under
-	// the in-flight semaphore, which the caller holds until this function
-	// returns), so the contiguous watermark can advance as soon as contiguity
-	// allows. An allocated-but-unmarked revision is a hole that stalls the
-	// watermark for every writer behind it, so the commit→mark window is minimal.
-	maxAllocated := allocEnd
-	releaseAllocatedRange(revisionClient, allocStart, allocEnd)
-	revisionsCompleted = true
-
-	if logger.IsDebug() {
-		logger.Debug("Batch committed",
-			"batchSize", len(batch.commands),
-			"maxRevision", allocEnd,
-			"allocatedCount", int(allocEnd-allocStart+1))
-	}
-
-	// Return post-commit work to run AFTER the caller releases the in-flight
-	// semaphore. Waiting for the watermark (WaitForRevision) must NOT hold an
-	// in-flight slot: if it did, a lagging watermark would fill every executor's
-	// slots with waiters and stall all new writes behind the slowest one — the
-	// dominant tail amplifier. Correctness is unchanged: the client is still not
-	// acked (broadcastResults) until SafeRevision >= this batch's revision. The
-	// results are self-contained proto responses, so broadcasting them after this
-	// function's pooled txn/prefetch buffers are returned is safe.
-	return func() {
-		// executeBatchGroup's ctx is cancelled once it returns, so use a fresh
-		// bounded context off cq.ctx for the watermark wait.
-		wctx, wcancel := context.WithTimeout(cq.ctx, cq.batchTimeout)
-		defer wcancel()
-
-		// Throttle how far ahead of the visible watermark this batch may publish.
-		waitForCommitSkewWindow(wctx, store, cq.commitSkew, maxAllocated)
-
-		// Wait for the watermark to reach this batch's max revision so a client's
-		// immediate follow-up read (served at SafeRevision) sees its own write.
-		if err := store.WaitForRevision(wctx, maxAllocated); err != nil {
-			// Context cancelled (shutdown or batch timeout) — still ack since the
-			// DB commit already succeeded.
-			logger.WarnContext(wctx, "WaitForRevision interrupted after commit",
-				"maxRevision", maxAllocated,
-				"safeRevision", store.SafeRevision(),
-				"error", err)
-		}
-
-		// Ack the clients now that their writes are durably visible.
-		broadcastResults(batch, results)
-		releaseCommandResults(resultsWrapper)
-
-		// Wake interested watchers.
-		if len(matchedPatterns) > 0 {
-			cq.server.broadcaster.NotifyKeys(matchedPatterns)
-		}
-	}
 }
 
 // PrefetchedData holds pre-computed data for a key to avoid GetLatest() calls during execution

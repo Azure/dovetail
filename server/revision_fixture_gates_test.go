@@ -192,7 +192,7 @@ func (m *fixtureActivationManager) ActivateRevisionEpoch(ctx context.Context, cl
 	g.mu.Unlock()
 	defer func() { g.mu.Lock(); g.active--; g.mu.Unlock() }()
 	if h != nil {
-		state, err := m.RevisionManager.LoadRevisionState(ctx)
+		state, err := m.LoadRevisionState(ctx)
 		if err == nil && state.Token != token {
 			err = errors.New("activation gate predecessor changed")
 		}

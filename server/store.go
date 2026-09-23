@@ -697,30 +697,6 @@ func (s *Store) SetMinActiveRevisionFn(fn func() int64) {
 	s.minActiveRevisionFn = fn
 }
 
-// loadCompactedRevision loads the compacted revision from the backend
-// This should be called during Store.Open() to initialize the cached value
-func (s *Store) loadCompactedRevision(ctx context.Context) int64 {
-	// Get a snapshot to read from backend
-	snap, err := s.backend.GetSnapshot(ctx)
-	if err != nil {
-		// Error getting snapshot, return 0
-		return 0
-	}
-	defer snap.Close()
-
-	// Read the compacted revision from the dedicated backend method
-	revision, err := snap.GetCompactedRevision(ctx)
-	if err != nil {
-		// Error reading, return 0
-		return 0
-	}
-
-	// Store in atomic variable for fast access
-	s.compactedRevision.Store(revision)
-
-	return revision
-}
-
 func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error {
 	if revision < s.CompactedRevision() {
 		return errAlreadyCompacted
@@ -1009,42 +985,6 @@ func (s *Store) stopCompactionWorker() {
 	}
 }
 
-// startWatermarkRevisionSyncer starts a background goroutine that subscribes
-// to watermark (visibleRevision) updates and advances maxCommittedRevision.
-// This is essential for multi-instance support: on a follower, transactions are
-// committed by the leader, so the follower's maxCommittedRevision never advances
-// from local commits. The watermark is propagated via pg_notify, and this goroutine
-// ensures maxCommittedRevision stays in sync so that Range/Put/Watch response
-// headers report the correct cluster-wide committed revision.
-func (s *Store) startWatermarkRevisionSyncer(ctx context.Context) {
-	if s.revisionSequencer == nil {
-		return
-	}
-
-	s.wg.Go(func() {
-		s.watermarkRevisionSyncer(ctx)
-	})
-}
-
-// watermarkRevisionSyncer subscribes to watermark updates from the RevisionSequencer
-// and advances maxCommittedRevision accordingly. Runs until the context is cancelled.
-func (s *Store) watermarkRevisionSyncer(ctx context.Context) {
-	ch := s.revisionSequencer.Subscribe()
-	defer s.revisionSequencer.Unsubscribe(ch)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case watermark, ok := <-ch:
-			if !ok {
-				return // Channel closed
-			}
-			s.SetMaxCommittedRevision(watermark)
-		}
-	}
-}
-
 // SetNotifier installs an explicit Notifier implementation. If never called,
 // ensureNotifier lazily constructs a pgNotifier from s.pool when the pool is
 // non-nil. Must be called before Open.
@@ -1052,13 +992,6 @@ func (s *Store) SetNotifier(n Notifier) {
 	s.notifierMu.Lock()
 	defer s.notifierMu.Unlock()
 	s.notifier = n
-}
-
-// getNotifier returns the currently installed Notifier or nil.
-func (s *Store) getNotifier() Notifier {
-	s.notifierMu.Lock()
-	defer s.notifierMu.Unlock()
-	return s.notifier
 }
 
 // GetWatchRegistry returns the WatchRegistry associated with the Store. It
