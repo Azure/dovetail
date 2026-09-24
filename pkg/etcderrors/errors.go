@@ -18,6 +18,8 @@ var (
 	ErrGRPCFutureRev = status.Error(codes.OutOfRange, "etcdserver: mvcc: required revision is a future revision")
 	// ErrGRPCLeaseProvided is returned when a lease is unexpectedly provided in a request.
 	ErrGRPCLeaseProvided = status.Error(codes.InvalidArgument, "etcdserver: lease is provided")
+	// ErrGRPCLeaseNotFound is returned when a Put references a missing lease.
+	ErrGRPCLeaseNotFound = status.Error(codes.NotFound, "etcdserver: requested lease not found")
 	// ErrGRPCValueProvided is returned when a value is unexpectedly provided in a request.
 	ErrGRPCValueProvided = status.Error(codes.InvalidArgument, "etcdserver: value is provided")
 	// ErrGRPCDuplicateKey is returned when a transaction request contains duplicate keys.

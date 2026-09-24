@@ -8,13 +8,13 @@ import (
 	"errors"
 	"time"
 
-	"github.com/Azure/dovetail/pkg/logger"
-
-	"github.com/Azure/dovetail/pkg/etcderrors"
-	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
-	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/Azure/dovetail/pkg/etcderrors"
+	"github.com/Azure/dovetail/pkg/logger"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 const (
@@ -125,7 +125,7 @@ func (s *Server) putWithLock(ctx context.Context, txn *Transaction, request *etc
 			return nil, err
 		}
 		if lease == nil {
-			return nil, errLeaseNotFound
+			return nil, etcderrors.ErrGRPCLeaseNotFound
 		}
 	}
 	// Create a response
