@@ -61,16 +61,29 @@ func (w *WatcherInfo) deliveryCertificateLocked(safe int64) int64 {
 
 func (w *WatcherInfo) advanceProducerComplete(revision int64) {
 	w.deliveryMu.Lock()
+	advanced := revision > w.producerComplete
 	w.producerComplete = max(w.producerComplete, revision)
 	w.deliveryMu.Unlock()
+	if advanced && w.hasPendingRevision.Load() {
+		w.signalEventReady()
+		if w.owner != nil && w.owner.sendReadyHook != nil {
+			w.owner.sendReadyHook(w)
+		}
+	}
+}
+
+func (w *WatcherInfo) producerCompleteRevision() int64 {
+	w.deliveryMu.Lock()
+	defer w.deliveryMu.Unlock()
+	return w.producerComplete
 }
 
 // tryPublish counts and publishes atomically with tryReceive. Hooks and capacity
 // waits must run outside deliveryMu. Markers freeze C, not a later cursor read.
 func (w *WatcherInfo) tryPublish(msg watchEvent) bool {
 	w.deliveryMu.Lock()
-	defer w.deliveryMu.Unlock()
 	if w.ctx.Err() != nil || w.cancelSignaled {
+		w.deliveryMu.Unlock()
 		return false
 	}
 	if msg.event.Kv == nil {
@@ -78,7 +91,13 @@ func (w *WatcherInfo) tryPublish(msg watchEvent) bool {
 	}
 	select {
 	case w.ch <- msg:
+		advanced := false
 		if msg.storageRevision > 0 {
+			if w.lastPublishedStorageRevision > 0 && msg.storageRevision > w.lastPublishedStorageRevision && msg.storageRevision-1 > w.producerComplete {
+				w.producerComplete = msg.storageRevision - 1
+				advanced = true
+			}
+			w.lastPublishedStorageRevision = max(w.lastPublishedStorageRevision, msg.storageRevision)
 			if w.outstanding == nil {
 				w.outstanding = make(map[int64]*outstandingRevision)
 			}
@@ -90,8 +109,16 @@ func (w *WatcherInfo) tryPublish(msg watchEvent) bool {
 			}
 			n.count++
 		}
+		w.deliveryMu.Unlock()
+		if advanced && w.hasPendingRevision.Load() {
+			w.signalEventReady()
+			if w.owner != nil && w.owner.sendReadyHook != nil {
+				w.owner.sendReadyHook(w)
+			}
+		}
 		return true
 	default:
+		w.deliveryMu.Unlock()
 		return false
 	}
 }
@@ -106,6 +133,18 @@ func (w *WatcherInfo) completeDelivery(revisions []int64) {
 				heap.Remove(&w.outstandingHeap, n.index)
 				delete(w.outstanding, rev)
 			}
+		}
+	}
+}
+
+func (w *WatcherInfo) completeFragmentDelivery(revision int64, count int) {
+	w.deliveryMu.Lock()
+	defer w.deliveryMu.Unlock()
+	if n := w.outstanding[revision]; n != nil {
+		n.count -= count
+		if n.count == 0 {
+			heap.Remove(&w.outstandingHeap, n.index)
+			delete(w.outstanding, revision)
 		}
 	}
 }

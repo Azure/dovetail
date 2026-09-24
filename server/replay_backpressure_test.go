@@ -221,12 +221,12 @@ func TestReplayPageBackpressurePendingFIFO(t *testing.T) {
 			close(scan.release)
 		case send := <-streams[0].entered:
 			require.NotEmpty(t, send.response.Events)
-			require.LessOrEqual(t, len(send.response.Events), batch)
+			require.Equal(t, pageSize+1, len(send.response.Events), "default watch must send the complete revision")
 			delivered[0] += len(send.response.Events)
 			close(send.release)
 		case send := <-streams[1].entered:
 			require.NotEmpty(t, send.response.Events)
-			require.LessOrEqual(t, len(send.response.Events), batch)
+			require.Equal(t, pageSize+1, len(send.response.Events), "default watch must send the complete revision")
 			delivered[1] += len(send.response.Events)
 			close(send.release)
 		case <-aDone:

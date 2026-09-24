@@ -393,10 +393,13 @@ type WatcherInfo struct {
 	deliveryMu       sync.Mutex
 	cancelSignaled   bool
 	producerComplete int64
-	outstanding      map[int64]*outstandingRevision
-	outstandingHeap  revisionHeap
-	capacityReadyCh  chan struct{}
-	createdRevision  int64 // Captured once before registration publishes the watch.
+	// Last successfully enqueued storage revision. A later ordered revision
+	// proves all earlier events have been published, even mid replay/poll page.
+	lastPublishedStorageRevision int64
+	outstanding                  map[int64]*outstandingRevision
+	outstandingHeap              revisionHeap
+	capacityReadyCh              chan struct{}
+	createdRevision              int64 // Captured once before registration publishes the watch.
 	// owner is assigned before registration publishes this watcher. Nil for
 	// standalone watchers; metrics never depend on process-global state.
 	owner *DefaultBroadcaster
@@ -415,6 +418,9 @@ type WatcherInfo struct {
 
 	// prevKv indicates whether to include the previous key-value in DELETE events.
 	prevKv bool
+	// fragment permits etcd-style byte-sized response fragmentation. Set by
+	// watch creation before delivery is enabled; immutable afterward.
+	fragment bool
 
 	// progressNotify indicates whether to send periodic progress notifications
 	// when the watcher is caught up and no new events are available.
@@ -526,6 +532,18 @@ type WatcherInfo struct {
 	// delivery owner (shard worker or spill goroutine) may access it. Spillover
 	// finishes all owner-state access before publishing spilled=false.
 	pendingProgress *watchEvent
+	// pending events, wire frames and storage revisions are aligned and owned by
+	// the delivery worker (or the legacy stream). They can span several bounded
+	// turns while the producer finishes a revision.
+	pendingEvents      []*mvccpb.Event
+	pendingFrames      [][]byte
+	pendingStorage     []int64
+	pendingBytes       int64
+	fragmentSentEvents int
+	fragmentParked     atomic.Bool
+	// Set before testing producer completion, so a proof published concurrently
+	// with parking cannot be lost. The producer only reads this atomic flag.
+	hasPendingRevision atomic.Bool
 
 	// snd is the stream sender the pool worker uses to deliver this watcher's
 	// events. Stored atomically because RegisterWithFilter publishes the watcher
