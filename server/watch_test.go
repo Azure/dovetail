@@ -806,6 +806,7 @@ func (m *mockWatchStream) SendMsg(msg any) error {
 		Canceled:        resp.Canceled,
 		CancelReason:    resp.CancelReason,
 		CompactRevision: resp.CompactRevision,
+		Fragment:        resp.Fragment,
 	}
 	if resp.Header != nil {
 		copied.Header = resp.Header.CloneVT()
@@ -2818,7 +2819,7 @@ func TestReceivePumpDoneAfterTransportCancellation(t *testing.T) {
 	mock := &mockWatchStream{ctx: transportCtx, recvCh: make(chan watchRecvResult), recvEntered: make(chan struct{})}
 	wsCtx, wsCancel := context.WithCancel(transportCtx)
 	ws := &watchSession{
-		w: mock, ctx: wsCtx, recvCh: make(chan watchRecvResult), recvDone: make(chan struct{}),
+		w: mock, ctx: wsCtx, sender: &streamSender{}, recvCh: make(chan watchRecvResult), recvDone: make(chan struct{}),
 	}
 	go ws.receivePump()
 	<-mock.recvEntered

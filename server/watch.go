@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -26,10 +27,6 @@ import (
 )
 
 const (
-	// watchFlushTickerInterval is how often the watch response loop flushes
-	// accumulated events to the client, even if the batch is not full.
-	watchFlushTickerInterval = 250 * time.Millisecond
-
 	// defaultWatchSyncTimeout is the default maximum time to wait for peer instances
 	// to acknowledge a new watch pattern before sending the Created response.
 	// Fail-open: if peers don't ack in time, the watch proceeds with a warning.
@@ -39,7 +36,8 @@ const (
 	// When HTTP/2 flow control backpressure blocks Send (via writeQuota.get()),
 	// the entire watch pipeline stalls. This timeout breaks the deadlock by
 	// returning an error that tears down and recreates the watcher.
-	sendTimeout = 5 * time.Second
+	sendTimeout          = 5 * time.Second
+	fragmentLeaseTimeout = 30 * time.Second
 )
 
 // watchHeaderRevision computes the correct Header.Revision for a watch response
@@ -153,6 +151,11 @@ func (aw *activeWatch) requestClose(reason error, sendCancel bool) {
 		aw.close = &watchCloseRequest{reason: reason, sendCancel: sendCancel}
 	}
 	aw.closeMu.Unlock()
+	// A true fragment without a final false one cannot be safely canceled on
+	// this stream. Tear down the RPC so clientv3 reconnects every watch.
+	if aw.session != nil && aw.session.sender != nil && aw.session.sender.fragmentOwner.Load() == aw.id {
+		aw.session.sender.fail(status.Error(codes.Unavailable, "fragmented watch canceled before revision completed"), watchStreamFailureSendError)
+	}
 	select {
 	case aw.session.closeWake <- struct{}{}:
 	default:
@@ -227,10 +230,12 @@ func (s *Server) minLastDeliveredRevision(activeWatches map[int64]*activeWatch) 
 func (s *Server) watch(w etcdserverpb.Watch_WatchServer) (err error) {
 	ctx, cancel := context.WithCancel(w.Context())
 	ws := &watchSession{
-		server:    s,
-		w:         w,
-		ctx:       ctx,
-		recvCh:    make(chan watchRecvResult),
+		server: s,
+		w:      w,
+		ctx:    ctx,
+		// Bounded read-ahead lets the receive pump observe owner cancellation
+		// even while the session awaits a control response behind fragments.
+		recvCh:    make(chan watchRecvResult, 32),
 		recvDone:  make(chan struct{}),
 		closeWake: make(chan struct{}, 1),
 		active:    make(map[int64]*activeWatch),
@@ -285,10 +290,38 @@ func (ws *watchSession) receivePump() {
 	defer close(ws.recvDone)
 	for {
 		req, err := ws.w.Recv()
-		select {
-		case ws.recvCh <- watchRecvResult{req: req, err: err}:
-		case <-ws.ctx.Done():
-			return
+		// The session may be waiting for a control response deferred behind a
+		// fragment lease. It must still notice cancellation of that lease's
+		// owner: a partial fragment cannot be followed by a watch-local cancel.
+		if err == nil && req != nil {
+			if cancelReq := req.GetCancelRequest(); cancelReq != nil && ws.sender.fragmentOwner.Load() == cancelReq.WatchId {
+				ws.sender.fail(status.Error(codes.Unavailable, "fragmented watch canceled before revision completed"), watchStreamFailureSendError)
+				return
+			}
+		}
+		result := watchRecvResult{req: req, err: err}
+	admit:
+		for {
+			if ws.sender.fragmentOwner.Load() != 0 {
+				select {
+				case ws.recvCh <- result:
+					break admit
+				case <-ws.ctx.Done():
+					return
+				default:
+					ws.sender.fail(status.Error(codes.ResourceExhausted, "watch request backlog during fragmented revision"), watchStreamFailureSendError)
+					return
+				}
+			}
+			select {
+			case ws.recvCh <- result:
+				break admit
+			case <-ws.sender.fragmentStart:
+				// The owner opened a fragment sequence while admission was
+				// blocked. Recheck the bounded read-ahead policy.
+			case <-ws.ctx.Done():
+				return
+			}
 		}
 		if err != nil {
 			return
@@ -365,6 +398,7 @@ func (ws *watchSession) handleRequest(req *etcdserverpb.WatchRequest) error {
 			filters,
 		)
 		wi := s.broadcaster.Get(watchID)
+		wi.fragment = t.CreateRequest.Fragment
 		aw := &activeWatch{
 			id: watchID, key: append([]byte(nil), t.CreateRequest.Key...),
 			rangeEnd: append([]byte(nil), t.CreateRequest.RangeEnd...),
@@ -453,11 +487,9 @@ func (ws *watchSession) handleRequest(req *etcdserverpb.WatchRequest) error {
 		// snd was set, the send hook skips the watcher). The per-watch
 		// stream() goroutine then handles only lifecycle (ctx / cancel).
 		poolMode := len(s.watchSendShards) > 0
+		wi.snd.Store(ws.sender)
 		if poolMode {
-			if wi != nil {
-				wi.snd.Store(ws.sender)
-				s.enqueueWatchSend(wi)
-			}
+			s.enqueueWatchSend(wi)
 		}
 		aw.streamStarted.Store(true)
 		go s.stream(ws.ctx, aw, ws.sender, poolMode)
@@ -623,6 +655,7 @@ const (
 )
 
 var errStaleWatchDelivery = errors.New("stale watch delivery")
+var errWatchFragmentBusy = errors.New("another watch owns the fragment sequence")
 
 type watchStreamFailureReason uint8
 
@@ -650,9 +683,13 @@ func (s *Server) watchStreamFailureStats() watchStreamFailureStats {
 }
 
 type watchSendRequest struct {
-	watch            *activeWatch
-	kind             watchSendKind
-	msg              any
+	watch *activeWatch
+	kind  watchSendKind
+	msg   any
+	// fragments are one logical response, sent contiguously by the sole stream
+	// sender so clientv3 never merges another watch between its pieces.
+	fragments        []*etcdserverpb.WatchResponse
+	partialFragment  bool
 	pooled           *etcdserverpb.WatchResponse
 	done             chan error
 	storageRevisions []int64
@@ -676,9 +713,15 @@ type streamSender struct {
 	done     chan struct{}
 	deadline atomic.Int64
 	watches  sync.Map // watchID -> *activeWatch; delivery gate lookup for pool/spill workers
-	failOnce sync.Once
-	failMu   sync.RWMutex
-	failErr  error
+	// The sender pump is the sole writer. The atomic mirror lets delivery owners
+	// park instead of blocking shard workers while another watch is fragmented.
+	fragmentOwner atomic.Int64
+	fragmentSince atomic.Int64
+	fragmentStart chan struct{}
+	parked        map[int64]*WatcherInfo // sender-pump owned
+	failOnce      sync.Once
+	failMu        sync.RWMutex
+	failErr       error
 }
 
 func (s *Server) newStreamSender(ctx context.Context, w etcdserverpb.Watch_WatchServer) *streamSender {
@@ -687,6 +730,7 @@ func (s *Server) newStreamSender(ctx context.Context, w etcdserverpb.Watch_Watch
 		server: s,
 		w:      w, ctx: pumpCtx, cancel: cancel,
 		requests: make(chan watchSendRequest), fatal: make(chan error, 1), done: make(chan struct{}),
+		fragmentStart: make(chan struct{}, 1),
 	}
 	globalSendWatchdog.add(snd)
 	go snd.run()
@@ -702,77 +746,157 @@ func (snd *streamSender) closeSender() {
 // cancels the actual gRPC transport; the watchdog never creates another sender.
 func (snd *streamSender) run() {
 	defer close(snd.done)
+	var deferred []watchSendRequest
+	defer func() {
+		for _, req := range deferred {
+			releaseWatchResponse(req.pooled)
+			req.done <- snd.failure()
+		}
+	}()
 	for {
-		select {
-		case <-snd.ctx.Done():
-			return
-		case req := <-snd.requests:
+		var req watchSendRequest
+		if snd.fragmentOwner.Load() == 0 && len(deferred) > 0 {
+			req = deferred[0]
+			deferred[0] = watchSendRequest{}
+			deferred = deferred[1:]
+		} else {
+			select {
+			case <-snd.ctx.Done():
+				return
+			case req = <-snd.requests:
+			}
+		}
+		if owner := snd.fragmentOwner.Load(); owner != 0 &&
+			(req.watch == nil || req.watch.id != owner || req.kind != watchSendDelivery || req.progress) {
+			if req.kind == watchSendDelivery && req.watch != nil {
+				req.watch.watcher.fragmentParked.Store(true)
+				if snd.parked == nil {
+					snd.parked = make(map[int64]*WatcherInfo)
+				}
+				snd.parked[req.watch.id] = req.watch.watcher
+				releaseWatchResponse(req.pooled)
+				req.done <- errWatchFragmentBusy
+				continue
+			}
+			// Preserve control ordering while the owner continues to send
+			// fragments. The session is released when the sequence ends.
+			deferred = append(deferred, req)
+			continue
+		}
+		if req.watch != nil {
+			valid := !req.watch.finalized.Load()
+			switch req.kind {
+			case watchSendCreated:
+				valid = valid && !req.watch.created.Load()
+			case watchSendDelivery:
+				valid = valid && req.watch.created.Load() && req.watch.delivering.Load()
+			case watchSendCancel:
+				valid = valid && req.watch.created.Load()
+			}
+			if !valid {
+				releaseWatchResponse(req.pooled)
+				req.done <- errStaleWatchDelivery
+				continue
+			}
+		}
+		if req.progress {
+			safe := req.progressSafe()
+			candidate := max(0, safe)
 			if req.watch != nil {
-				valid := !req.watch.finalized.Load()
-				switch req.kind {
-				case watchSendCreated:
-					valid = valid && !req.watch.created.Load()
-				case watchSendDelivery:
-					valid = valid && req.watch.created.Load() && req.watch.delivering.Load()
-				case watchSendCancel:
-					valid = valid && req.watch.created.Load()
+				candidate = min(candidate, req.frozenComplete)
+			}
+			for _, target := range req.progressTargets {
+				candidate = min(candidate, target.watcher.DeliveryCertificate(safe))
+			}
+			suppress := false
+			for _, target := range req.progressTargets {
+				if candidate < target.sentFloor {
+					suppress = true
 				}
-				if !valid {
-					releaseWatchResponse(req.pooled)
-					req.done <- errStaleWatchDelivery
-					continue
+			}
+			if suppress {
+				releaseWatchResponse(req.pooled)
+				req.done <- errWatchProgressSuppressed
+				continue
+			}
+			req.headerRevision = candidate
+			req.pooled.Header.Revision = candidate
+		}
+		if req.partialFragment {
+			opening := snd.fragmentOwner.Load() == 0
+			if opening {
+				snd.fragmentSince.Store(time.Now().UnixNano())
+			}
+			snd.fragmentOwner.Store(req.watch.id)
+			if opening {
+				if snd.fragmentStart != nil {
+					select {
+					case snd.fragmentStart <- struct{}{}:
+					default:
+					}
 				}
+			}
+		}
+		sendStart := time.Now()
+		send := func(msg any) error {
+			snd.deadline.Store(time.Now().Add(sendTimeout).UnixNano())
+			err := snd.w.SendMsg(msg)
+			snd.deadline.Store(0)
+			return err
+		}
+		var err error
+		if len(req.fragments) == 0 {
+			err = send(req.msg)
+		} else {
+			for _, fragment := range req.fragments {
+				if err = snd.ctx.Err(); err != nil {
+					break
+				}
+				if err = send(fragment); err != nil {
+					break
+				}
+			}
+		}
+		if err == nil {
+			if !req.partialFragment && req.watch != nil && snd.fragmentOwner.Load() == req.watch.id && req.kind == watchSendDelivery && !req.progress {
+				snd.fragmentOwner.Store(0)
+				snd.fragmentSince.Store(0)
+				snd.wakeParked()
+			}
+			if req.watch != nil && req.kind == watchSendDelivery && !req.progress && !req.partialFragment {
+				if len(req.storageRevisions) > 0 {
+					req.watch.watcher.completeDelivery(req.storageRevisions)
+				}
+				req.watch.sentFloor = max(req.watch.sentFloor, req.headerRevision)
 			}
 			if req.progress {
-				safe := req.progressSafe()
-				candidate := max(0, safe)
+				for _, target := range req.progressTargets {
+					target.sentFloor = max(target.sentFloor, req.headerRevision)
+				}
 				if req.watch != nil {
-					candidate = min(candidate, req.frozenComplete)
-				}
-				for _, target := range req.progressTargets {
-					candidate = min(candidate, target.watcher.DeliveryCertificate(safe))
-				}
-				suppress := false
-				for _, target := range req.progressTargets {
-					if candidate < target.sentFloor {
-						suppress = true
-					}
-				}
-				if suppress {
-					releaseWatchResponse(req.pooled)
-					req.done <- errWatchProgressSuppressed
-					continue
-				}
-				req.headerRevision = candidate
-				req.pooled.Header.Revision = candidate
-			}
-			snd.deadline.Store(time.Now().Add(sendTimeout).UnixNano())
-			sendStart := time.Now()
-			err := snd.w.SendMsg(req.msg)
-			snd.deadline.Store(0)
-			if err == nil {
-				if req.watch != nil && req.kind == watchSendDelivery && !req.progress {
-					if len(req.storageRevisions) > 0 {
-						req.watch.watcher.completeDelivery(req.storageRevisions)
-					}
-					req.watch.sentFloor = max(req.watch.sentFloor, req.headerRevision)
-				}
-				if req.progress {
-					for _, target := range req.progressTargets {
-						target.sentFloor = max(target.sentFloor, req.headerRevision)
-					}
-					if req.watch != nil {
-						req.watch.watcher.RecordSend(time.Since(sendStart), 0)
-					}
+					req.watch.watcher.RecordSend(time.Since(sendStart), 0)
 				}
 			}
-			releaseWatchResponse(req.pooled)
-			if err != nil {
-				snd.fail(err, watchStreamFailureSendError)
-				req.done <- snd.failure()
-				return
-			}
-			req.done <- nil
+		}
+		releaseWatchResponse(req.pooled)
+		if err != nil {
+			snd.fail(err, watchStreamFailureSendError)
+			req.done <- snd.failure()
+			return
+		}
+		req.done <- nil
+	}
+}
+
+func (snd *streamSender) wakeParked() {
+	for id, w := range snd.parked {
+		delete(snd.parked, id)
+		w.fragmentParked.Store(false)
+		w.signalEventReady()
+		if w.owner != nil && w.owner.sendReadyHook != nil {
+			w.owner.sendReadyHook(w)
+		} else if snd.server != nil {
+			snd.server.enqueueWatchSend(w)
 		}
 	}
 }
@@ -896,16 +1020,22 @@ func (wd *sendWatchdog) run() {
 // exceeded its deadline. Split out from run() for testability.
 func (wd *sendWatchdog) scanOnce(nowNanos int64) {
 	var expired []*streamSender
+	var fragmentExpired []*streamSender
 	wd.mu.Lock()
 	for snd := range wd.senders {
 		if d := snd.deadline.Load(); d != 0 && nowNanos > d {
 			expired = append(expired, snd)
+		} else if since := snd.fragmentSince.Load(); snd.fragmentOwner.Load() != 0 && since != 0 && nowNanos-since > int64(fragmentLeaseTimeout) {
+			fragmentExpired = append(fragmentExpired, snd)
 		}
 	}
 	wd.mu.Unlock()
 	// Report outside the lock so the supervisor can remove this sender.
 	for _, snd := range expired {
 		snd.fail(status.Error(codes.DeadlineExceeded, "watch send timeout"), watchStreamFailureSendTimeout)
+	}
+	for _, snd := range fragmentExpired {
+		snd.fail(status.Error(codes.DeadlineExceeded, "watch fragment completion timeout"), watchStreamFailureSendTimeout)
 	}
 }
 
@@ -963,7 +1093,49 @@ func allFramed(framed [][]byte) bool {
 // individual zero-copy buffers in one WatchResponse. Above this the batch falls
 // back to a single-buffer copy to avoid handing gRPC an unreasonably large
 // scatter/gather buffer list (writev IOV limits).
-const maxWatchMultiBufferFrames = 1024
+const (
+	maxWatchMultiBufferFrames        = 1024
+	defaultWatchFragmentRequestBytes = 1572864   // etcd's default max-request-bytes
+	watchFragmentOverheadBytes       = 512 << 10 // etcd's gRPC overhead allowance
+)
+
+func (s *Server) watchResponseByteLimit() int64 {
+	limit := s.opts.MaxRequestBytes
+	if limit <= 0 {
+		limit = defaultWatchFragmentRequestBytes
+	}
+	if limit > math.MaxInt64-watchFragmentOverheadBytes {
+		return math.MaxInt64
+	}
+	return limit + watchFragmentOverheadBytes
+}
+
+// Account conservatively for the enclosing length-delimited protobuf field.
+// This enforces a memory bound without repeatedly measuring a growing batch.
+func watchEventBytes(event *mvccpb.Event) int64 {
+	return int64(event.SizeVT()) + 11
+}
+
+func watchEventWireBytes(event *mvccpb.Event) int64 {
+	size := uint64(event.SizeVT())
+	lengthBytes := int64(1)
+	for n := size; n >= 0x80; n >>= 7 {
+		lengthBytes++
+	}
+	return int64(size) + 1 + lengthBytes // field tag + varint length + event
+}
+
+func (s *Server) watchRevisionTooLarge(w *WatcherInfo, size int64) bool {
+	if w.fragment || size <= s.watchResponseByteLimit() {
+		return false
+	}
+	if snd := w.snd.Load(); snd != nil {
+		if aw := snd.watch(w.watchID); aw != nil {
+			aw.requestClose(status.Error(codes.ResourceExhausted, "watch revision exceeds maximum unfragmented response size; recreate with fragment enabled"), true)
+		}
+	}
+	return true
+}
 
 // buildPreEncodedBatch assembles a pre-encoded WatchResponse for an event batch
 // using the shared per-event frames, with header revision hdrRev. The caller
@@ -992,6 +1164,43 @@ func (s *Server) buildPreEncodedBatch(watchID, hdrRev int64, framed [][]byte) an
 	return &preEncodedMessage{data: data}
 }
 
+// fragmentWatchBatch follows etcd's opt-in, serialized-size boundary. It
+// returns nil when no fragmentation is needed; an individual oversized event
+// remains a single fragment, as in etcd. The stream sender sends the resulting
+// response group without admitting another watch between its pieces.
+func (s *Server) fragmentWatchBatch(watchID, hdrRev int64, events []*mvccpb.Event) []*etcdserverpb.WatchResponse {
+	if len(events) < 2 {
+		return nil
+	}
+	limit := s.watchResponseByteLimit()
+	hdr := &etcdserverpb.ResponseHeader{Revision: hdrRev}
+	s.setCommonHeaders(hdr)
+	full := &etcdserverpb.WatchResponse{Header: hdr, WatchId: watchID, Events: events}
+	if int64(full.SizeVT()) < limit {
+		return nil
+	}
+	newFragment := func() *etcdserverpb.WatchResponse {
+		return &etcdserverpb.WatchResponse{Header: hdr, WatchId: watchID, Fragment: true}
+	}
+	var fragments []*etcdserverpb.WatchResponse
+	current := newFragment()
+	currentSize := int64(current.SizeVT())
+	for _, event := range events {
+		eventSize := watchEventWireBytes(event)
+		current.Events = append(current.Events, event)
+		currentSize += eventSize
+		if len(current.Events) > 1 && currentSize >= limit {
+			current.Events = current.Events[:len(current.Events)-1]
+			fragments = append(fragments, current)
+			current = newFragment()
+			current.Events = append(current.Events, event)
+			currentSize = int64(current.SizeVT())
+		}
+	}
+	current.Fragment = false
+	return append(fragments, current)
+}
+
 // sendEventBatch synchronously sends one WatchResponse carrying events with the
 // given header revision. framed holds the per-event pre-marshalled frames
 // aligned 1:1 with events; when every frame is present the response is assembled
@@ -1007,6 +1216,12 @@ func (s *Server) sendEventBatch(snd *streamSender, watchID, hdrRev int64, events
 	// The caller can return on cancellation and reuse its batch. The pump
 	// owns independent metadata, even after the pooled response is reset.
 	req.storageRevisions = append([]int64(nil), storage...)
+	if aw.watcher.fragment {
+		if fragments := s.fragmentWatchBatch(watchID, hdrRev, events); len(fragments) > 0 {
+			req.fragments = fragments
+			return snd.sendRequest(req)
+		}
+	}
 	if allFramed(framed) {
 		if pre := s.buildPreEncodedBatch(watchID, hdrRev, framed); pre != nil {
 			req.msg = pre
@@ -1022,229 +1237,67 @@ func (s *Server) sendEventBatch(snd *streamSender, watchID, hdrRev int64, events
 	return snd.sendRequest(req)
 }
 
+func (s *Server) sendPartialWatchFragment(snd *streamSender, watchID, hdrRev int64, events []*mvccpb.Event) error {
+	aw := snd.watch(watchID)
+	if aw == nil {
+		return errStaleWatchDelivery
+	}
+	response := &etcdserverpb.WatchResponse{
+		Header:  &etcdserverpb.ResponseHeader{Revision: hdrRev},
+		WatchId: watchID, Events: events, Fragment: true,
+	}
+	s.setCommonHeaders(response.Header)
+	return snd.sendRequest(watchSendRequest{
+		watch: aw, kind: watchSendDelivery, msg: response, partialFragment: true,
+		done: make(chan error, 1), headerRevision: hdrRev,
+	})
+}
+
 func (s *Server) stream(ctx context.Context, aw *activeWatch, snd *streamSender, poolMode bool) {
 	defer aw.finishStream()
-	watchID := aw.id
-
-	var (
-		batch []*mvccpb.Event
-		// framedBatch holds the pre-marshalled wire frame for each event in
-		// batch, aligned 1:1 (framedBatch[i] corresponds to batch[i]). A nil
-		// entry means that event was not pre-marshalled (replay/fallback), which
-		// forces the whole containing send to use the per-watcher marshal path.
-		framedBatch  [][]byte
-		storageBatch []int64
-		maxRev       int64
-	)
-	flushInterval := watchFlushTickerInterval
-	if s.opts.WatchFlushInterval > 0 {
-		flushInterval = s.opts.WatchFlushInterval
-	}
-	// Per-watcher flush timer, used only as a backstop. The event path below
-	// flushes its batch immediately, so the batch is normally empty between
-	// events; arming a periodic ticker here would wake every idle watcher every
-	// flushInterval (e.g. 10k watchers × 250ms ≈ 40k needless wakeups/s of
-	// scheduler churn, which starves the KV write goroutines and inflates their
-	// commit latency). Start it stopped and arm it only if a batch is ever left
-	// pending after processing; an idle watcher then blocks purely on its event
-	// readiness notification / ctx with zero periodic wakeups.
-	flushTimer := time.NewTimer(flushInterval)
-	flushTimer.Stop()
-	defer flushTimer.Stop()
-
-	watcherInfo := s.broadcaster.Get(watchID)
-	if watcherInfo == nil {
+	w := s.broadcaster.Get(aw.id)
+	if w == nil {
 		return
 	}
+	if !poolMode {
+		w.snd.Store(snd)
+		s.streamLegacyDelivery(ctx, aw, w)
+		return
+	}
+	// In pool mode the shard/spill owner delivers events; the per-watch stream
+	// goroutine owns only lifecycle and signals session cleanup on cancellation.
+	select {
+	case <-ctx.Done():
+	case <-w.ctx.Done():
+		aw.requestClose(etcderrors.ErrGRPCWatchCanceled, false)
+	}
+}
 
-	// In pool mode the shared send-worker pool drains watcherInfo.ch and delivers
-	// events; this goroutine handles only lifecycle (ctx cancel / compaction
-	// cancel). Only legacy delivery waits for event readiness here.
-
+// Legacy mode owns the same bounded revision state as the pool, but waits in
+// the per-watch stream goroutine instead of scheduling a shard worker.
+func (s *Server) streamLegacyDelivery(ctx context.Context, aw *activeWatch, w *WatcherInfo) {
 	for {
-		var eventReady <-chan struct{}
-		if !poolMode {
-			eventReady = watcherInfo.eventReady()
+		var ready <-chan struct{} = w.eventReadyCh
+		if !w.fragmentParked.Load() {
+			ready = w.eventReady()
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-watcherInfo.ctx.Done():
-			// Unregister may originate outside this session. Do not emit another
-			// cancel response, but hand final pattern/map cleanup to the owner.
+		case <-w.ctx.Done():
 			aw.requestClose(etcderrors.ErrGRPCWatchCanceled, false)
 			return
-		case <-flushTimer.C:
-			// Backstop flush for any batch left pending (normally none, since the
-			// event path flushes immediately). Leave the timer stopped afterward
-			// so an idle watcher does not keep waking.
-			if logger.IsDebug() {
-				for _, event := range batch {
-					logger.DebugContext(ctx, "Sending event", "watchID", watchID, "key", string(event.Kv.Key), "modRev", event.Kv.ModRevision, "type", event.Type, "maxRev", maxRev)
-				}
-			}
-
-			for len(batch) > s.opts.MaxWatchBatchSize && s.opts.MaxWatchBatchSize > 0 {
-				sendStart := time.Now()
-				if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch[:s.opts.MaxWatchBatchSize]), batch[:s.opts.MaxWatchBatchSize], framedBatch[:s.opts.MaxWatchBatchSize], storageBatch[:s.opts.MaxWatchBatchSize]); err != nil {
-					if isWatchDeliveryClosedErr(err) {
-						logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
-						return
-					}
-					logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
-					watcherInfo.IncrDeliveryErrors()
-					return
-				}
-				watcherInfo.RecordSend(time.Since(sendStart), int64(s.opts.MaxWatchBatchSize))
-				batch = batch[s.opts.MaxWatchBatchSize:]
-				framedBatch = framedBatch[s.opts.MaxWatchBatchSize:]
-				storageBatch = storageBatch[s.opts.MaxWatchBatchSize:]
-			}
-
-			if len(batch) == 0 {
+		case <-ready:
+			if w.fragmentParked.Load() {
 				continue
 			}
-
-			sendStart := time.Now()
-			if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch), batch, framedBatch, storageBatch); err != nil {
-				if isWatchDeliveryClosedErr(err) {
-					logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
-					return
-				}
-				logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
-				watcherInfo.IncrDeliveryErrors()
+			ok, _ := s.deliverWatchBatch(w)
+			if !ok {
 				return
 			}
-			watcherInfo.RecordSend(time.Since(sendStart), int64(len(batch)))
-
-			batch = batch[:0]
-			framedBatch = framedBatch[:0]
-			storageBatch = storageBatch[:0]
-
-		case <-eventReady:
-			msg, ok := watcherInfo.tryReceive()
-			if !ok {
-				continue
+			if !w.fragmentParked.Load() && (len(w.ch) > 0 || w.readyPendingRevision() || w.pendingProgress != nil && !w.hasPendingRevision.Load()) {
+				w.signalEventReady()
 			}
-
-			// Handle progress notification events (marked by nil Kv)
-			if msg.event.Kv == nil {
-				// The marker's producer frontier is frozen at publication; the
-				// sender additionally caps it by the current delivery certificate.
-				if _, err := s.sendWatchProgress(snd, aw, nil, msg.progressComplete); err != nil {
-					if isWatchDeliveryClosedErr(err) {
-						logger.DebugContext(ctx, "watch stream closed during progress notify", "watchID", watchID, "error", err)
-						return
-					}
-					logger.ErrorContext(ctx, "Failed watch progress notify", "watchID", watchID, "error", err)
-					return
-				}
-				continue
-			}
-
-			// Process the first event
-			if evt := s.processWatchEvent(ctx, msg.event, watchID, watcherInfo, watcherInfo.prevKv, &maxRev); evt != nil {
-				batch = append(batch, evt)
-				framedBatch = append(framedBatch, msg.framed)
-				storageBatch = append(storageBatch, msg.storageRevision)
-			} else {
-				watcherInfo.completeDelivery([]int64{msg.storageRevision})
-			}
-
-			// Non-blocking drain: collect all additionally-ready events from the
-			// channel up to MaxWatchBatchSize. This enables natural batching under
-			// load while preserving low-latency single-event delivery when events
-			// arrive slowly (the drain loop exits immediately via default when
-			// the channel is empty).
-		drainLoop:
-			for len(batch) < s.opts.MaxWatchBatchSize {
-				nextMsg, ok := watcherInfo.tryReceive()
-				if !ok {
-					break drainLoop
-				}
-
-				// Progress notification in drain: flush current batch first,
-				// then send the progress notification.
-				if nextMsg.event.Kv == nil {
-					// Send accumulated real events first
-					if len(batch) > 0 {
-						sendStart := time.Now()
-						if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch), batch, framedBatch, storageBatch); err != nil {
-							if isWatchDeliveryClosedErr(err) {
-								logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
-								return
-							}
-							logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
-							watcherInfo.IncrDeliveryErrors()
-							return
-						}
-						watcherInfo.RecordSend(time.Since(sendStart), int64(len(batch)))
-						batch = batch[:0]
-						framedBatch = framedBatch[:0]
-						storageBatch = storageBatch[:0]
-					}
-
-					// Preserve the marker's original producer frontier.
-					if _, err := s.sendWatchProgress(snd, aw, nil, nextMsg.progressComplete); err != nil {
-						if isWatchDeliveryClosedErr(err) {
-							logger.DebugContext(ctx, "watch stream closed during progress notify", "watchID", watchID, "error", err)
-							return
-						}
-						logger.ErrorContext(ctx, "Failed watch progress notify", "watchID", watchID, "error", err)
-						return
-					}
-					break drainLoop
-				}
-
-				if evt := s.processWatchEvent(ctx, nextMsg.event, watchID, watcherInfo, watcherInfo.prevKv, &maxRev); evt != nil {
-					batch = append(batch, evt)
-					framedBatch = append(framedBatch, nextMsg.framed)
-					storageBatch = append(storageBatch, nextMsg.storageRevision)
-				} else {
-					watcherInfo.completeDelivery([]int64{nextMsg.storageRevision})
-				}
-			}
-
-			// Flush the accumulated batch
-			if len(batch) > 0 {
-				// Respect MaxWatchBatchSize: split into multiple sends if needed
-				for len(batch) > 0 {
-					end := len(batch)
-					if s.opts.MaxWatchBatchSize > 0 && end > s.opts.MaxWatchBatchSize {
-						end = s.opts.MaxWatchBatchSize
-					}
-
-					if logger.IsDebug() {
-						logger.DebugContext(ctx, "Sending batch", "watchID", watchID, "batchSize", end, "firstKey", string(batch[0].Kv.Key))
-					}
-
-					sendStart := time.Now()
-					if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch[:end]), batch[:end], framedBatch[:end], storageBatch[:end]); err != nil {
-						if isWatchDeliveryClosedErr(err) {
-							logger.DebugContext(ctx, "watch stream closed during send", "watchID", watchID, "error", err)
-							return
-						}
-						logger.ErrorContext(ctx, "Failed watch send", "watchID", watchID, "error", err)
-						watcherInfo.IncrDeliveryErrors()
-						return
-					}
-					watcherInfo.RecordSend(time.Since(sendStart), int64(end))
-					batch = batch[end:]
-					framedBatch = framedBatch[end:]
-					storageBatch = storageBatch[end:]
-				}
-				batch = batch[:0]
-				framedBatch = framedBatch[:0]
-				storageBatch = storageBatch[:0]
-			}
-
-			// Defensive backstop: the block above flushes everything, so the batch
-			// is normally empty here. If any events remain, arm the timer so they
-			// still get flushed even if no further events arrive.
-			if len(batch) > 0 {
-				flushTimer.Reset(flushInterval)
-			}
-
 		}
 	}
 }
@@ -1381,6 +1434,9 @@ func (s *Server) enqueueWatchSend(w *WatcherInfo) {
 	if len(s.watchSendShards) == 0 || w.snd.Load() == nil {
 		return
 	}
+	if w.fragmentParked.Load() {
+		return // The sender will wake it once the sibling's fragment lease ends.
+	}
 	// A spilled watcher's dedicated goroutine waits on eventReadyCh; the
 	// broadcaster already signaled it after enqueue, so no shard work is needed.
 	if w.spilled.Load() {
@@ -1395,9 +1451,9 @@ func (s *Server) enqueueWatchSend(w *WatcherInfo) {
 }
 
 // deliverWatchBatch examines a bounded number of messages and sends at most one
-// response. Filtered messages also consume the turn budget. A progress marker
-// behind real events is retained for the next turn, ahead of any future events.
-// Only the delivery owner may call this shared pool/spillover core.
+// event response. Filtered messages also consume the turn budget. The delivery
+// owner retains an incomplete revision across turns until the producer has
+// certified it and every event in that revision has left the channel.
 //
 // Returns ok=false on cancellation/send failure, and sawSlow=true if the send
 // exceeded spilloverSendThreshold. Suppressed progress is a successful no-op.
@@ -1415,28 +1471,115 @@ func (s *Server) deliverWatchBatch(w *WatcherInfo) (ok bool, sawSlow bool) {
 		maxBatch = 100
 	}
 
-	var batch []*mvccpb.Event
-	var framedBatch [][]byte
-	var storageBatch []int64
 	maxRev := w.maxDeliveredModRev.Load()
 	defer func() { w.maxDeliveredModRev.Store(maxRev) }()
 
-	flush := func() bool {
-		if len(batch) > 0 {
-			sendStart := time.Now()
-			if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(batch), batch, framedBatch, storageBatch); err != nil {
-				if !isWatchDeliveryClosedErr(err) {
-					logger.ErrorContext(ctx, "Failed watch send (pool)", "watchID", watchID, "error", err)
-					w.IncrDeliveryErrors()
+	readyPrefix := func() int {
+		complete := w.producerCompleteRevision()
+		var end int
+		for i, rev := range w.pendingStorage {
+			if rev > complete {
+				break
+			}
+			if i > 0 && rev != w.pendingStorage[0] {
+				break
+			}
+			// A later buffered revision or an empty channel plus source
+			// completion proves no same-revision events remain unread.
+			if i+1 < len(w.pendingStorage) && w.pendingStorage[i+1] == rev {
+				continue
+			}
+			if rev == 0 || i+1 < len(w.pendingStorage) || len(w.ch) == 0 {
+				end = i + 1
+			}
+		}
+		return end
+	}
+	flush := func(end int) bool {
+		if end == 0 {
+			return true
+		}
+		sendStart := time.Now()
+		if err := s.sendEventBatch(snd, watchID, watchHeaderRevision(w.pendingEvents[:end]),
+			w.pendingEvents[:end], w.pendingFrames[:end], w.pendingStorage[:end]); err != nil {
+			if errors.Is(err, errWatchFragmentBusy) {
+				return true
+			}
+			if !isWatchDeliveryClosedErr(err) {
+				logger.ErrorContext(ctx, "Failed watch send (pool)", "watchID", watchID, "error", err)
+				w.IncrDeliveryErrors()
+			}
+			return false
+		}
+		if w.fragmentSentEvents > 0 {
+			w.completeFragmentDelivery(w.pendingStorage[0], w.fragmentSentEvents)
+			w.fragmentSentEvents = 0
+		}
+		d := time.Since(sendStart)
+		if d > spilloverSendThreshold {
+			sawSlow = true
+		}
+		w.RecordSend(d, int64(end))
+		clear(w.pendingEvents[:end])
+		clear(w.pendingFrames[:end])
+		clear(w.pendingStorage[:end])
+		w.pendingEvents = w.pendingEvents[end:]
+		w.pendingFrames = w.pendingFrames[end:]
+		w.pendingStorage = w.pendingStorage[end:]
+		if len(w.pendingEvents) == 0 {
+			w.pendingEvents, w.pendingFrames, w.pendingStorage = nil, nil, nil
+			w.pendingBytes = 0
+		}
+		w.hasPendingRevision.Store(len(w.pendingEvents) > 0)
+		return true
+	}
+	flushPartial := func() bool {
+		if !w.fragment || w.pendingBytes <= s.watchResponseByteLimit() || len(w.pendingEvents) < 2 {
+			return true
+		}
+		// A later storage revision is producer evidence that the earlier one
+		// ended. Finish that revision first, then split only the current one;
+		// otherwise a multi-revision batch could become one enormous fragment.
+		for w.pendingStorage[0] != w.pendingStorage[len(w.pendingStorage)-1] {
+			prefix := readyPrefix()
+			if prefix == 0 {
+				if aw := snd.watch(watchID); aw != nil {
+					aw.requestClose(status.Error(codes.Unavailable, "watch revision boundary unproven at fragment limit"), true)
 				}
 				return false
 			}
-			d := time.Since(sendStart)
-			if d > spilloverSendThreshold {
-				sawSlow = true
+			if !flush(prefix) {
+				return false
 			}
-			w.RecordSend(d, int64(len(batch)))
+			if w.fragmentParked.Load() {
+				return true
+			}
+			if w.pendingBytes <= s.watchResponseByteLimit() || len(w.pendingEvents) < 2 {
+				return true
+			}
 		}
+		end := len(w.pendingEvents) - 1
+		start := time.Now()
+		err := s.sendPartialWatchFragment(snd, watchID, watchHeaderRevision(w.pendingEvents[:end]), w.pendingEvents[:end])
+		if errors.Is(err, errWatchFragmentBusy) {
+			return true
+		}
+		if err != nil {
+			if !isWatchDeliveryClosedErr(err) {
+				logger.ErrorContext(ctx, "Failed watch fragment send (pool)", "watchID", watchID, "error", err)
+				w.IncrDeliveryErrors()
+			}
+			return false
+		}
+		w.fragmentSentEvents += end
+		w.RecordSend(time.Since(start), int64(end))
+		clear(w.pendingEvents[:end])
+		clear(w.pendingFrames[:end])
+		clear(w.pendingStorage[:end])
+		w.pendingEvents = w.pendingEvents[end:]
+		w.pendingFrames = w.pendingFrames[end:]
+		w.pendingStorage = w.pendingStorage[end:]
+		w.pendingBytes = watchEventBytes(w.pendingEvents[0])
 		return true
 	}
 
@@ -1448,6 +1591,10 @@ func (s *Server) deliverWatchBatch(w *WatcherInfo) (ok bool, sawSlow bool) {
 		sendStart := time.Now()
 		sent, err := s.sendWatchProgress(snd, aw, nil, marker.progressComplete)
 		if err != nil {
+			if errors.Is(err, errWatchFragmentBusy) {
+				w.pendingProgress = &marker
+				return true
+			}
 			if !isWatchDeliveryClosedErr(err) {
 				logger.ErrorContext(ctx, "Failed watch progress notify (pool)", "watchID", watchID, "error", err)
 			}
@@ -1466,11 +1613,28 @@ func (s *Server) deliverWatchBatch(w *WatcherInfo) (ok bool, sawSlow bool) {
 	if ctx.Err() != nil || snd.ctx.Err() != nil {
 		return false, false
 	}
+	if w.fragmentParked.Load() {
+		return true, false
+	}
+	if !flushPartial() {
+		return false, false
+	}
+	if w.fragmentParked.Load() {
+		return true, false
+	}
 	if w.pendingProgress != nil {
-		marker := *w.pendingProgress
-		w.pendingProgress = nil
-		sent := sendProgress(marker)
-		return sent, sawSlow
+		if end := readyPrefix(); end > 0 {
+			return flush(end), sawSlow
+		}
+		if snd.fragmentOwner.Load() != watchID {
+			marker := *w.pendingProgress
+			w.pendingProgress = nil
+			sent := sendProgress(marker)
+			return sent, sawSlow
+		}
+		if len(w.ch) == 0 {
+			return true, false
+		}
 	}
 
 	for range maxBatch {
@@ -1479,23 +1643,53 @@ func (s *Server) deliverWatchBatch(w *WatcherInfo) (ok bool, sawSlow bool) {
 			break
 		}
 		if msg.event.Kv == nil {
-			if len(batch) > 0 {
-				w.pendingProgress = &msg
+			if len(w.pendingEvents) > 0 {
+				if w.pendingProgress == nil {
+					w.pendingProgress = &msg
+				}
+				break
+			}
+			if snd.fragmentOwner.Load() == watchID {
+				if w.pendingProgress == nil {
+					w.pendingProgress = &msg
+				}
 				break
 			}
 			sent := sendProgress(msg)
 			return sent, sawSlow
 		}
 		if evt := s.processWatchEvent(ctx, msg.event, watchID, w, prevKv, &maxRev); evt != nil {
-			batch = append(batch, evt)
-			framedBatch = append(framedBatch, msg.framed)
-			storageBatch = append(storageBatch, msg.storageRevision)
+			if len(w.pendingStorage) == 0 || w.pendingStorage[len(w.pendingStorage)-1] != msg.storageRevision {
+				w.pendingBytes = 0
+			}
+			w.pendingBytes += watchEventBytes(evt)
+			if s.watchRevisionTooLarge(w, w.pendingBytes) {
+				return false, false
+			}
+			w.pendingEvents = append(w.pendingEvents, evt)
+			w.pendingFrames = append(w.pendingFrames, msg.framed)
+			w.pendingStorage = append(w.pendingStorage, msg.storageRevision)
+			w.hasPendingRevision.Store(true)
+			if !flushPartial() {
+				return false, sawSlow
+			}
+			if w.fragmentParked.Load() {
+				return true, sawSlow
+			}
 		} else {
 			w.completeDelivery([]int64{msg.storageRevision})
 		}
 	}
-	flushed := flush()
-	return flushed, sawSlow
+	if end := readyPrefix(); end > 0 {
+		return flush(end), sawSlow
+	}
+	return true, false
+}
+
+// Only the delivery owner reads pendingStorage. Source completion plus an empty
+// channel makes the next retained revision eligible even without another event.
+func (w *WatcherInfo) readyPendingRevision() bool {
+	return len(w.pendingStorage) > 0 && len(w.ch) == 0 && w.producerCompleteRevision() >= w.pendingStorage[0]
 }
 
 // poolPumpWatch delivers a watcher's currently-ready events on the shard worker.
@@ -1505,6 +1699,9 @@ func (s *Server) deliverWatchBatch(w *WatcherInfo) (ok bool, sawSlow bool) {
 // down). If a send was slow, the watcher is spilled onto a dedicated goroutine
 // so it can't stall its shard-mates.
 func (s *Server) poolPumpWatch(w *WatcherInfo) {
+	if w.fragmentParked.Load() {
+		return
+	}
 	ok, sawSlow := s.deliverWatchBatch(w)
 	if !ok {
 		return
@@ -1513,7 +1710,7 @@ func (s *Server) poolPumpWatch(w *WatcherInfo) {
 		s.spillWatch(w)
 		return // Spillover now owns pendingProgress and all delivery state.
 	}
-	if w.pendingProgress != nil || len(w.ch) > 0 {
+	if !w.fragmentParked.Load() && (len(w.ch) > 0 || w.readyPendingRevision() || w.pendingProgress != nil && !w.hasPendingRevision.Load()) {
 		s.enqueueWatchSend(w)
 	}
 }
@@ -1539,11 +1736,16 @@ func (s *Server) spilledSendLoop(w *WatcherInfo) {
 		if w.ctx.Err() != nil {
 			return
 		}
-		if w.pendingProgress == nil && len(w.ch) == 0 {
+		readyRevision := w.readyPendingRevision()
+		if w.fragmentParked.Load() || len(w.ch) == 0 && !readyRevision && (w.pendingProgress == nil || w.hasPendingRevision.Load()) {
+			var ready <-chan struct{} = w.eventReadyCh
+			if !w.fragmentParked.Load() {
+				ready = w.eventReady()
+			}
 			select {
 			case <-w.ctx.Done():
 				return
-			case <-w.eventReady():
+			case <-ready:
 			}
 			continue
 		}
@@ -1551,7 +1753,7 @@ func (s *Server) spilledSendLoop(w *WatcherInfo) {
 		if !ok {
 			return
 		}
-		if !sawSlow && w.pendingProgress == nil && len(w.ch) == 0 {
+		if !sawSlow && w.pendingProgress == nil && len(w.ch) == 0 && !w.hasPendingRevision.Load() {
 			// Complete all owner-state access before release. A stale queued entry
 			// may immediately let the pool take ownership after this store.
 			w.spilled.Store(false)

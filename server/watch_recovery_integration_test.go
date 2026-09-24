@@ -262,10 +262,24 @@ func (h *realWatchRecovery) ready(key string) *activeWatch {
 
 func (h *realWatchRecovery) event(ch clientv3.WatchChan, aw *activeWatch, rev int64) {
 	h.t.Helper()
-	require.Eventually(h.t, func() bool { return len(aw.watcher.ch) > 0 }, 5*time.Second, time.Millisecond)
-	ok, _ := h.srv.deliverWatchBatch(aw.watcher)
-	require.True(h.t, ok)
-	response := h.receive(ch)
+	var response clientv3.WatchResponse
+	for {
+		if len(aw.watcher.ch) > 0 || len(aw.watcher.pendingEvents) > 0 {
+			ok, _ := h.srv.deliverWatchBatch(aw.watcher)
+			require.True(h.t, ok)
+		}
+		select {
+		case got, open := <-ch:
+			require.True(h.t, open, "watch closed before the expected event")
+			response = got
+			goto delivered
+		case <-aw.watcher.eventReady():
+			// The producer finished the revision after the first bounded turn.
+		case <-h.ctx.Done():
+			h.t.Fatal("watch response timed out: ", h.ctx.Err())
+		}
+	}
+delivered:
 	require.NoError(h.t, response.Err())
 	require.False(h.t, response.Created)
 	require.Len(h.t, response.Events, 1)
