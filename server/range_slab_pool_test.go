@@ -5,10 +5,8 @@ package server
 
 import (
 	"bytes"
-	"runtime"
 	"sync"
 	"testing"
-	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
@@ -149,10 +147,10 @@ func TestCarrierDiscardRecycles(t *testing.T) {
 	require.Nil(t, carrier.staged)
 }
 
-// TestReleaseBufferPoolPutRecyclesAndFiresOnce verifies the codec release path
-// recycles a 1 MiB slab and fires its release callback exactly once, and tolerates
-// non-pooled buffers.
-func TestReleaseBufferPoolPutRecyclesAndFiresOnce(t *testing.T) {
+// TestReleaseBufferPoolPutClearsBufferAndFiresOnce verifies Put relinquishes
+// ownership and fires its callback exactly once. Pool retention is not
+// guaranteed by sync.Pool, including after a successful Put.
+func TestReleaseBufferPoolPutClearsBufferAndFiresOnce(t *testing.T) {
 	t.Parallel()
 
 	var releases int
@@ -160,11 +158,13 @@ func TestReleaseBufferPoolPutRecyclesAndFiresOnce(t *testing.T) {
 
 	slab := acquireDirectRangeSlab()[:directRangeChunkSize]
 	pool.Put(&slab)
+	require.Nil(t, slab, "Put must relinquish the slab after recycling")
 	require.Equal(t, 1, releases, "release must fire on first Put")
 
 	// Second Put must not fire release again (sync.Once).
 	other := acquireDirectRangeSlab()[:directRangeChunkSize]
 	pool.Put(&other)
+	require.Nil(t, other)
 	require.Equal(t, 1, releases, "release must fire only once")
 
 	// A non-pooled buffer and nil must not panic.
@@ -226,23 +226,18 @@ func TestManagedMessageConcurrentFreeReleasesOnce(t *testing.T) {
 	require.Equal(t, 1, byteReleases, "aggregate byteRelease must fire exactly once")
 }
 
-// TestCodecMarshalFreeRecyclesSlabsToPool is the end-to-end (Low-2) assertion
-// that success-path 1 MiB slabs handed to the codec are returned to
-// directRangeSlabPool exactly once after the transport frees them. It tags the
-// backing-array pointers of the pooled chunks, runs the full codec Marshal+Free
-// recycle cycle, then re-acquires slabs and asserts a tagged backing array is
-// handed back (recycle happened) with no double-Put.
-func TestCodecMarshalFreeRecyclesSlabsToPool(t *testing.T) {
-	// Not parallel: asserts sync.Pool Put/Get identity, which shares process
-	// state with other pool users.
+// TestCodecMarshalFreeReleasesChunks checks that Free completes the release
+// callback for chunks handed to the codec. sync.Pool may discard returned
+// slabs; callback completion does not prove a later Get will reuse one.
+func TestCodecMarshalFreeReleasesChunks(t *testing.T) {
+	t.Parallel()
 
 	const chunkCount = 3
 	chunks := make([][]byte, chunkCount)
-	tagged := make(map[uintptr]bool, chunkCount)
 	for i := range chunks {
 		s := acquireDirectRangeSlab()[:directRangeChunkSize]
 		chunks[i] = s
-		tagged[uintptr(unsafe.Pointer(unsafe.SliceData(s)))] = true
+		require.Equal(t, directRangeChunkSize, cap(s))
 	}
 
 	var byteReleases int
@@ -255,26 +250,14 @@ func TestCodecMarshalFreeRecyclesSlabsToPool(t *testing.T) {
 
 	buffers, err := (&passthroughCodecV2{}).Marshal(message)
 	require.NoError(t, err)
+	require.Len(t, buffers, chunkCount)
+	require.Zero(t, byteReleases, "the transport still owns all slabs before Free")
 
-	// Transport finishes writing and frees every buffer. Each chunk's
-	// releaseBufferPool.Put recycles its 1 MiB slab back into the pool.
-	buffers.Free()
-	require.Equal(t, 1, byteReleases, "aggregate byteRelease must fire exactly once")
-
-	// Re-acquire slabs; at least one must be a recycled (tagged) backing array,
-	// proving the codec Free path returned pooled slabs. Keep references alive so
-	// GC cannot reclaim them mid-check.
-	seenRecycled := false
-	reacquired := make([][]byte, 0, chunkCount)
-	for range chunkCount * 4 {
-		s := acquireDirectRangeSlab()
-		require.Equal(t, directRangeChunkSize, cap(s), "recycled slabs retain 1 MiB capacity")
-		reacquired = append(reacquired, s)
-		if tagged[uintptr(unsafe.Pointer(unsafe.SliceData(s[:1])))] {
-			seenRecycled = true
-			break
-		}
+	// The callback must not fire while the transport still owns any buffer.
+	for _, buffer := range buffers[:len(buffers)-1] {
+		buffer.Free()
+		require.Zero(t, byteReleases, "a chunk is still owned by the transport")
 	}
-	require.True(t, seenRecycled, "codec Free must recycle a pooled 1 MiB slab back to the pool")
-	runtime.KeepAlive(reacquired)
+	buffers[len(buffers)-1].Free()
+	require.Equal(t, 1, byteReleases, "aggregate byteRelease must fire exactly once")
 }
