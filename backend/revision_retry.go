@@ -6,8 +6,9 @@ package backend
 import (
 	"context"
 	"errors"
-	"github.com/jackc/pgx/v5/pgconn"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const RevisionOperationTimeout = 5 * time.Second
@@ -28,8 +29,8 @@ func (e *RevisionRetryError) Error() string { return e.Phase + ": " + e.Err.Erro
 func (e *RevisionRetryError) Unwrap() error { return e.Err }
 
 func IsRevisionAbortRetryable(err error) bool {
-	var outcome *RevisionOutcomeError
-	return errors.As(err, &outcome) && outcome.Outcome == RevisionOutcomeAborted && IsRetriableError(err)
+	outcome, ok := errors.AsType[*RevisionOutcomeError](err)
+	return ok && outcome.Outcome == RevisionOutcomeAborted && IsRetriableError(err)
 }
 
 // RetryRevisionOperation never rebinds a token. The caller must release every
@@ -64,8 +65,7 @@ func RetryRevisionOperation(ctx context.Context, token RevisionToken, phase stri
 		attempts++
 		err = attempt(ctx)
 		if firstCode == "" {
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) {
+			if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 				firstCode = pgErr.Code
 			}
 		}

@@ -19,8 +19,7 @@ func IsRetriableError(err error) bool {
 	if errors.As(err, &finalization) {
 		return false
 	}
-	var outcome *RevisionOutcomeError
-	if errors.As(err, &outcome) && outcome.Outcome == RevisionOutcomeUnknown {
+	if outcome, ok := errors.AsType[*RevisionOutcomeError](err); ok && outcome.Outcome == RevisionOutcomeUnknown {
 		return false
 	}
 

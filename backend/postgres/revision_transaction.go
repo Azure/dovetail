@@ -414,8 +414,7 @@ func (t *revisionTx) Commit(ctx context.Context) error {
 	t.finished = true
 	t.outcome = backend.RevisionOutcomeCommitted
 	if err != nil {
-		var outcome *backend.RevisionOutcomeError
-		if errors.As(err, &outcome) {
+		if outcome, ok := errors.AsType[*backend.RevisionOutcomeError](err); ok {
 			t.outcome = outcome.Outcome
 		}
 	}

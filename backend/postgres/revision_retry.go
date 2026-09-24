@@ -7,9 +7,10 @@ import (
 	"context"
 	"errors"
 
-	"github.com/Azure/dovetail/backend"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/Azure/dovetail/backend"
 )
 
 // Before COMMIT, a successful rollback or explicit transaction-abort SQLSTATE
@@ -18,13 +19,12 @@ func revisionAttemptError(err error, rollbackErr error) error {
 	if err == nil {
 		return nil
 	}
-	var outcome *backend.RevisionOutcomeError
-	if errors.As(err, &outcome) {
+	if _, ok := errors.AsType[*backend.RevisionOutcomeError](err); ok {
 		return err
 	}
 	state := backend.RevisionOutcomeUnknown
-	var pgErr *pgconn.PgError
-	if rollbackErr == nil || (errors.As(err, &pgErr) && (pgErr.Code == "40001" || pgErr.Code == "40P01")) {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	if rollbackErr == nil || (ok && (pgErr.Code == "40001" || pgErr.Code == "40P01")) {
 		state = backend.RevisionOutcomeAborted
 	}
 	return &backend.RevisionOutcomeError{Outcome: state, Err: err}

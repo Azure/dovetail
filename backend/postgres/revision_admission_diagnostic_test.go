@@ -311,8 +311,7 @@ func revisionDiagnosticError(err error) string {
 	if err == nil {
 		return "ok"
 	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		category := "server-error"
 		message := strings.ToLower(pgErr.Message)
 		if strings.Contains(message, "column") && (strings.Contains(message, "invalid") || strings.Contains(message, "does not exist") || strings.Contains(message, "not found")) {
