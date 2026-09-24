@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -363,10 +364,7 @@ func pageList(ctx context.Context, fetch pageFn, startKey string, progress pageP
 // nextKey returns the smallest key strictly greater than k (k followed by a 0 byte),
 // used as the exclusive continue point for the next LIST page.
 func nextKey(k []byte) string {
-	nk := make([]byte, len(k)+1)
-	copy(nk, k)
-	nk[len(k)] = 0
-	return string(nk)
+	return string(append(bytes.Clone(k), 0))
 }
 
 // populateListStorm CAS-creates totalKeys keys (cm-<i>) under cfg.ListStormPrefix
