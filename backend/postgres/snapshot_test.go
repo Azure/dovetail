@@ -401,7 +401,7 @@ func TestForEachEventInRevisionRangeFilteredAfterCloseError(t *testing.T) {
 			rows := &replayCursorTestRows{remaining: 2, closeErr: closeErr}
 			snapshot := &Snapshot{tx: &replayCursorTestTx{rows: rows}}
 			calls := 0
-			err := snapshot.ForEachEventInRevisionRangeFilteredAfter(context.Background(), 10, 11, 103, 2, nil, nil, func(*backend.Event) bool {
+			err := snapshot.ForEachEventInRevisionRangeFilteredAfter(t.Context(), 10, 11, 103, 2, nil, nil, func(*backend.Event) bool {
 				calls++
 				return calls != tt.stopAfter
 			})
@@ -416,7 +416,7 @@ func TestForEachEventInRevisionRangeFilteredAfterClosed(t *testing.T) {
 	t.Parallel()
 
 	snapshot := &Snapshot{closed: true}
-	err := snapshot.ForEachEventInRevisionRangeFilteredAfter(context.Background(), 10, 11, 0, 2, nil, nil, func(*backend.Event) bool {
+	err := snapshot.ForEachEventInRevisionRangeFilteredAfter(t.Context(), 10, 11, 0, 2, nil, nil, func(*backend.Event) bool {
 		t.Fatal("closed snapshot must not invoke the callback")
 		return true
 	})
