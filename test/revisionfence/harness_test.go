@@ -132,8 +132,8 @@ func takeoverDiagnostic(enabled, engine, mode, policy, scenario string, err erro
 		scenario != "TestRevisionFenceContract/real_update/default/RetainedGuardMutationDelayed" {
 		return ""
 	}
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	if !ok {
 		return ""
 	}
 	message := strings.Map(func(r rune) rune {
@@ -158,8 +158,7 @@ func takeoverDiagnostic(enabled, engine, mode, policy, scenario string, err erro
 }
 
 func sqlState(err error) string {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && sqlStatePattern.MatchString(pgErr.Code) {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && sqlStatePattern.MatchString(pgErr.Code) {
 		return pgErr.Code
 	}
 	return ""
@@ -184,8 +183,7 @@ func captureCommitEvidence(ctx context.Context, err error, closed bool, status b
 		ContextCanceled: errors.Is(ctx.Err(), context.Canceled), ContextDeadlineExceeded: errors.Is(ctx.Err(), context.DeadlineExceeded),
 		ConnIsClosed: closed, TxStatus: status,
 	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
+	if netErr, ok := errors.AsType[net.Error](err); ok {
 		evidence.NetTimeout = netErr.Timeout()
 	}
 	for current := err; current != nil && len(evidence.ChainTypes) < 8; current = errors.Unwrap(current) {
@@ -625,8 +623,8 @@ func optionalShareUnsupported(engine string, err error) bool {
 	if engine != "cockroach" && engine != "yugabyte" {
 		return false
 	}
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "0A000" {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	if !ok || pgErr.Code != "0A000" {
 		return false
 	}
 	// Inspect only for this known capability error; never print server text.
