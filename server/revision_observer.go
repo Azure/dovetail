@@ -146,8 +146,7 @@ func (o *RevisionObserver) Refresh(ctx context.Context) error {
 		if err == nil {
 			return ""
 		}
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) {
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 			return "sqlstate:" + pgErr.Code
 		}
 		if errors.Is(err, context.Canceled) {

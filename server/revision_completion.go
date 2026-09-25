@@ -24,12 +24,10 @@ type CompletionError struct {
 }
 
 func attachApplicationCause(completion error, cause error) error {
-	var failure *CompletionError
-	if errors.As(completion, &failure) {
+	if failure, ok := errors.AsType[*CompletionError](completion); ok {
 		failure.ApplicationCause = cause
-		var pgErr *pgconn.PgError
 		code := ""
-		if errors.As(cause, &pgErr) {
+		if pgErr, ok := errors.AsType[*pgconn.PgError](cause); ok {
 			code = pgErr.Code
 		}
 		logger.Warn("revision application failed before finalization", "phase", failure.Phase, "application_outcome", failure.ApplicationOutcome, "application_sqlstate", code)
@@ -59,8 +57,7 @@ func (e *CompletionError) GRPCStatus() *status.Status {
 }
 
 func revisionApplicationRetryable(err error) bool {
-	var completion *CompletionError
-	if errors.As(err, &completion) {
+	if _, ok := errors.AsType[*CompletionError](err); ok {
 		return false
 	}
 	return backend.IsRetriableError(err) || errors.Is(err, backend.ErrRevisionPreparationChanged)
@@ -73,21 +70,18 @@ func completionFailure(outcome backend.TransactionOutcome, cause error, phase st
 }
 
 func logRevisionFailure(cause error, phase string, outcome backend.TransactionOutcome, started time.Time) {
-	var pgErr *pgconn.PgError
 	code := ""
-	if errors.As(cause, &pgErr) {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](cause); ok {
 		code = pgErr.Code
 	}
-	var transaction *backend.RevisionOutcomeError
 	publicationOutcome := backend.RevisionOutcomeUnknown
-	if errors.As(cause, &transaction) {
+	if transaction, ok := errors.AsType[*backend.RevisionOutcomeError](cause); ok {
 		publicationOutcome = transaction.Outcome
 	}
-	var retry *backend.RevisionRetryError
 	attempts := 0
 	var deadline time.Time
 	firstCode, firstPhase := "", ""
-	if errors.As(cause, &retry) {
+	if retry, ok := errors.AsType[*backend.RevisionRetryError](cause); ok {
 		attempts = retry.Attempts
 		deadline = retry.Deadline
 		firstCode, firstPhase = retry.FirstSQLState, retry.FirstPhase

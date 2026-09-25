@@ -54,8 +54,7 @@ func (s *Server) rangeRequestTimeoutUnaryInterceptor(ctx context.Context, req an
 	case ctx.Err() != nil:
 		return resp, status.FromContextError(ctx.Err()).Err()
 	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "57014" {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "57014" {
 		code := codes.Canceled
 		if pgErr.Message == "canceling statement due to statement timeout" {
 			code = codes.DeadlineExceeded

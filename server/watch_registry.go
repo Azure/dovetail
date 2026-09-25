@@ -1175,8 +1175,7 @@ func (wr *WatchRegistry) discoverClusterPatterns() {
 	wr.installRevisionPatterns(registrations)
 	if err := wr.ackCurrentVersion(wr.ctx, currentVersion); err != nil {
 		// Retried metadata failures are already logged by the operation owner.
-		var retried *backend.RevisionRetryError
-		if !errors.As(err, &retried) {
+		if _, ok := errors.AsType[*backend.RevisionRetryError](err); !ok {
 			logger.Warn("WatchRegistry: Failed to acknowledge discovered version", "version", currentVersion, "error", err)
 		}
 	}
