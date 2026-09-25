@@ -715,12 +715,12 @@ func (w *PGMaintenanceWorker) nextWindowString() string {
 
 // parseWindow parses "HH:MM-HH:MM" into minutes-of-day.
 func parseWindow(window string) (start, end int, ok bool) {
-	parts := strings.SplitN(window, "-", 2)
-	if len(parts) != 2 {
+	startText, endText, found := strings.Cut(window, "-")
+	if !found {
 		return 0, 0, false
 	}
-	s, sOk := parseHHMM(parts[0])
-	e, eOk := parseHHMM(parts[1])
+	s, sOk := parseHHMM(startText)
+	e, eOk := parseHHMM(endText)
 	if !sOk || !eOk {
 		return 0, 0, false
 	}
@@ -728,15 +728,15 @@ func parseWindow(window string) (start, end int, ok bool) {
 }
 
 func parseHHMM(s string) (int, bool) {
-	parts := strings.SplitN(s, ":", 2)
-	if len(parts) != 2 {
+	hour, minute, found := strings.Cut(s, ":")
+	if !found {
 		return 0, false
 	}
 	var h, m int
-	if _, err := fmt.Sscanf(parts[0], "%d", &h); err != nil || h < 0 || h > 23 {
+	if _, err := fmt.Sscanf(hour, "%d", &h); err != nil || h < 0 || h > 23 {
 		return 0, false
 	}
-	if _, err := fmt.Sscanf(parts[1], "%d", &m); err != nil || m < 0 || m > 59 {
+	if _, err := fmt.Sscanf(minute, "%d", &m); err != nil || m < 0 || m > 59 {
 		return 0, false
 	}
 	return h*60 + m, true

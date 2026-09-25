@@ -24,6 +24,8 @@ func TestParseWindow(t *testing.T) {
 		{"valid", "02:00-06:00", 120, 360, true},
 		{"midnight crossing", "22:00-04:00", 1320, 240, true},
 		{"invalid format", "invalid", 0, 0, false},
+		{"missing start", "-06:00", 0, 0, false},
+		{"missing end", "02:00-", 0, 0, false},
 		{"bad hour", "25:00-06:00", 0, 0, false},
 		{"bad minute", "02:60-06:00", 0, 0, false},
 	}

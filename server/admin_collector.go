@@ -429,8 +429,8 @@ func watchPatternTypeName(t WatchPatternType) string {
 // For range keys like "/registry/pods/ → /registry/pods0", it uses the first segment.
 func extractResourceType(key string) string {
 	// Handle range display keys (contain " → ")
-	if idx := strings.Index(key, " → "); idx >= 0 {
-		key = key[:idx]
+	if start, _, found := strings.Cut(key, " → "); found {
+		key = start
 	}
 
 	if strings.HasPrefix(key, "/registry/") {
