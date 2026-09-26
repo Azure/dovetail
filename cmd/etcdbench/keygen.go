@@ -73,12 +73,12 @@ func parseResourceMix(s string) ([]resourceWeight, error) {
 		if p == "" {
 			continue
 		}
-		colon := strings.Index(p, ":")
-		if colon <= 0 || colon == len(p)-1 {
+		name, weight, found := strings.Cut(p, ":")
+		if !found || name == "" || weight == "" {
 			return nil, fmt.Errorf("invalid resource entry %q: expected name:weight", p)
 		}
-		name := strings.TrimSpace(p[:colon])
-		wStr := strings.TrimSpace(p[colon+1:])
+		name = strings.TrimSpace(name)
+		wStr := strings.TrimSpace(weight)
 		w, err := strconv.ParseFloat(wStr, 64)
 		if err != nil {
 			return nil, fmt.Errorf("invalid weight in resource entry %q: %w", p, err)

@@ -197,9 +197,8 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 		beginOutcome = backend.RevisionOutcomePending
 		txn, err = store.beginRevisionPreparation(ctx, h, reads, false)
 		if err != nil {
-			var receipt *backend.RevisionOutcomeError
 			beginOutcome = backend.RevisionOutcomeUnknown
-			if errors.As(err, &receipt) {
+			if receipt, ok := errors.AsType[*backend.RevisionOutcomeError](err); ok {
 				beginOutcome = receipt.Outcome
 			}
 			if beginOutcome != backend.RevisionOutcomeAborted {

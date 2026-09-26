@@ -643,8 +643,8 @@ func detectPgstattupleCapabilities(ctx context.Context, queryer pgHealthQueryRow
 }
 
 func isPgstattupleCapabilityError(err error) bool {
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	if !ok {
 		return false
 	}
 	return pgErr.Code == "42501" || pgErr.Code == "42883"

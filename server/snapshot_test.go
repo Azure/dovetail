@@ -384,7 +384,7 @@ func TestRevisionsFiltered(t *testing.T) {
 			}
 
 			snap := NewSnapshot(mock)
-			ctx := context.Background()
+			ctx := t.Context()
 
 			var gotKeys []string
 			callCount := 0
@@ -444,7 +444,7 @@ func TestRevisionsFiltered_PackedEntryData(t *testing.T) {
 	}
 
 	snap := NewSnapshot(mock)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	err := snap.RevisionsFiltered(ctx, 1, 200, 0, nil, nil, func(k []byte, entry PackedRevisionEntry) (bool, error) {
 		assert.Equal(t, []byte("/test/key"), k)
@@ -475,7 +475,7 @@ func TestRevisionsFiltered_EmptyResultSet(t *testing.T) {
 	}
 
 	snap := NewSnapshot(mock)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	called := false
 	err := snap.RevisionsFiltered(ctx, 1, 100, 0, nil, nil, func(_ []byte, _ PackedRevisionEntry) (bool, error) {

@@ -510,8 +510,7 @@ func (s *Store) withRevisionMetadataOperation(ctx context.Context, run func(cont
 	if err != nil {
 		logRevisionFailure(err, "metadata", backend.RevisionOutcomePending, started)
 	}
-	var outcome *backend.RevisionOutcomeError
-	if errors.As(err, &outcome) && outcome.Outcome == backend.RevisionOutcomeUnknown {
+	if outcome, ok := errors.AsType[*backend.RevisionOutcomeError](err); ok && outcome.Outcome == backend.RevisionOutcomeUnknown {
 		logger.Warn("revision metadata outcome unknown", "phase", "metadata", "instance", s.instanceID, "epoch", token.Epoch, "owner", token.Owner, "draining", s.revisionOperationsStopping(), "outcome", outcome.Outcome)
 		if h, ok := ctx.Value(revisionRuntimeContextKey{}).(RevisionRuntimeHandle); ok && h.Client != nil {
 			retireRevisionRuntime(h)

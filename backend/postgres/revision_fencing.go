@@ -92,11 +92,10 @@ func revisionCommitError(err error) error {
 		return nil
 	}
 	outcome := backend.RevisionOutcomeUnknown
-	var serverErr *pgconn.PgError
 	if errors.Is(err, pgx.ErrTxCommitRollback) {
 		outcome = backend.RevisionOutcomeAborted
 	}
-	if errors.As(err, &serverErr) {
+	if serverErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		switch serverErr.Code {
 		case "40001", "40P01", "25P02", "23502", "23503", "23505", "23514":
 			outcome = backend.RevisionOutcomeAborted

@@ -126,9 +126,8 @@ func TestRevisionLeaseAliveUnfencedInterferenceDiagnostic(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx, `SELECT expires_at FROM kv_leases WHERE lease_id=42`).Scan(&after))
 	require.False(t, before.Equal(after))
 	_, commitErr := tx.CommitBatch(ctx, nil)
-	var pgErr *pgconn.PgError
 	code := ""
-	if errors.As(commitErr, &pgErr) {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](commitErr); ok {
 		code = pgErr.Code
 	}
 	t.Logf("DIAGNOSTIC_ONLY unfenced interference: expiry_changed=%t commit_success=%t transaction_outcome=%d sqlstate=%s; not portable safety proof", !before.Equal(after), commitErr == nil, tx.TransactionOutcome(), code)

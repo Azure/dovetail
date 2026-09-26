@@ -12,6 +12,7 @@ import (
 )
 
 func TestNextKey(t *testing.T) {
+	t.Parallel()
 	got := nextKey([]byte("abc"))
 	want := "abc\x00"
 	if got != want {
@@ -19,6 +20,13 @@ func TestNextKey(t *testing.T) {
 	}
 	if nextKey([]byte{}) != "\x00" {
 		t.Fatalf("nextKey(empty) = %q, want %q", nextKey([]byte{}), "\x00")
+	}
+	backing := []byte{'a', 'b', 'c', 'x'}
+	if got := nextKey(backing[:3]); got != "abc\x00" {
+		t.Fatalf("nextKey(spare capacity) = %q, want %q", got, "abc\x00")
+	}
+	if backing[3] != 'x' {
+		t.Fatalf("nextKey mutated its input backing array: %q", backing)
 	}
 }
 

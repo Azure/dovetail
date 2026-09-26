@@ -155,9 +155,8 @@ func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expir
 			}()
 			txn, err = store.beginRevisionPreparation(ctx, h, len(leaseIDs)+2, true)
 			if err != nil {
-				var receipt *backend.RevisionOutcomeError
 				beginOutcome = backend.RevisionOutcomeUnknown
-				if errors.As(err, &receipt) {
+				if receipt, ok := errors.AsType[*backend.RevisionOutcomeError](err); ok {
 					beginOutcome = receipt.Outcome
 				}
 				if beginOutcome != backend.RevisionOutcomeAborted {

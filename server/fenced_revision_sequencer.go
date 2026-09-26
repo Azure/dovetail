@@ -537,8 +537,7 @@ func (s *FencedRevisionSequencer) MarkComplete(ctx context.Context, token backen
 }
 
 func revisionOperationFailureReason(err error) FencedRevisionRecoveryReason {
-	var outcome *backend.RevisionOutcomeError
-	if errors.As(err, &outcome) && outcome.Outcome == backend.RevisionOutcomeAborted {
+	if outcome, ok := errors.AsType[*backend.RevisionOutcomeError](err); ok && outcome.Outcome == backend.RevisionOutcomeAborted {
 		return FencedRevisionOperationFailure
 	}
 	if errors.Is(err, backend.ErrRevisionAdmissionClosed) || errors.Is(err, backend.ErrRevisionClaimLost) || errors.Is(err, backend.ErrRevisionLimit) || errors.Is(err, backend.ErrRevisionOverflow) {

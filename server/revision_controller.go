@@ -359,8 +359,7 @@ func (c *RevisionController) reconcile() error {
 	r, err := c.manager.ActivateRevisionEpoch(ctx, claim, c.options.InitialReservation)
 	cancel()
 	if err != nil {
-		var outcome *backend.RevisionOutcomeError
-		if errors.As(err, &outcome) && outcome.Outcome == backend.RevisionOutcomeUnknown {
+		if outcome, ok := errors.AsType[*backend.RevisionOutcomeError](err); ok && outcome.Outcome == backend.RevisionOutcomeUnknown {
 			c.mu.Lock()
 			c.renew = true
 			c.mu.Unlock()

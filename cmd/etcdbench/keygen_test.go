@@ -136,6 +136,7 @@ func TestParseResourceMix(t *testing.T) {
 		{"missing_colon", "pods60,events:15", true, nil},
 		{"empty_name", ":60", true, nil},
 		{"empty_weight", "pods:", true, nil},
+		{"multiple_colons", "pods:60:extra", true, nil},
 		{"negative_weight", "pods:-5", true, nil},
 		{"zero_sum", "pods:0,events:0", true, nil},
 		{"non_numeric_weight", "pods:abc", true, nil},

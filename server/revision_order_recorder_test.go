@@ -28,8 +28,7 @@ type revisionOrderAttempt struct {
 }
 
 func revisionOrderSQLState(err error) string {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr != nil {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr != nil {
 		return pgErr.Code
 	}
 	return ""
