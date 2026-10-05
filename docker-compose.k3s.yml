@@ -1,6 +1,6 @@
 services:
   k3s-server:
-    image: rancher/k3s:v1.37.0-k3s1
+    image: rancher/k3s:v1.37.1-k3s1
     container_name: dovetail-k3s-server
     ports:
       - "6443:6443"  # Kubernetes API server port
@@ -66,7 +66,7 @@ services:
 
   # Optional: k3s agent node (worker) - uncomment to add worker nodes
   k3s-agent:
-    image: rancher/k3s:v1.37.0-k3s1
+    image: rancher/k3s:v1.37.1-k3s1
     container_name: dovetail-k3s-agent
     environment:
       - K3S_TOKEN=dovetail-cluster-token
