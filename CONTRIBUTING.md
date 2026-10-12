@@ -15,8 +15,8 @@ or contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with any addi
 
 ## Development Toolchain
 
-Dovetail requires Go 1.27 or later. The main module and isolated etcd-client
-fixtures request Go 1.27.1 through Go's automatic toolchain selection. macOS
+Dovetail requires Go 1.27.2 or later. The main module and isolated etcd-client
+fixtures request Go 1.27.2 through Go's automatic toolchain selection. macOS
 builds require macOS 13 Ventura or later.
 
 ```bash
