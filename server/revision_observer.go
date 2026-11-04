@@ -319,6 +319,12 @@ func (o *RevisionObserver) WaitForRevision(ctx context.Context, revision int64) 
 		if s.discovery.State.VisibleRevision >= revision {
 			return nil
 		}
+		// A waiter's revision is typically already published (writers wait
+		// after MarkComplete). Ask the poller for an early load instead of
+		// sleeping until the next tick. Requests coalesce into at most one
+		// pending load, and only Refresh accepts metadata, so this changes
+		// observation latency, not what is accepted.
+		o.RequestRefresh()
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

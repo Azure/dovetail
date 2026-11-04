@@ -126,7 +126,9 @@ func TestRevisionObserverSharedWaitAndShutdown(t *testing.T) {
 	}
 	<-sub
 	p.mu.Lock()
-	require.Equal(t, 2, p.calls)
+	// Start and the explicit Refresh load once each; waiters below the
+	// visible revision may add coalesced early loads.
+	require.GreaterOrEqual(t, p.calls, 2)
 	p.mu.Unlock()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -140,6 +142,26 @@ func TestRevisionObserverSharedWaitAndShutdown(t *testing.T) {
 	require.False(t, open)
 	o.Unsubscribe(sub)
 	require.ErrorIs(t, o.Refresh(t.Context()), ErrRevisionObserverClosed)
+}
+
+// A revision that is already durably published must become visible to a
+// waiter without waiting for the poll interval.
+func TestRevisionObserverWaitRequestsEarlyRefresh(t *testing.T) {
+	t.Parallel()
+	p := &observationTestProvider{d: observerTestDiscovery()}
+	o, err := NewRevisionObserver(p, RevisionObserverOptions{Interval: time.Hour})
+	require.NoError(t, err)
+	defer o.Close()
+	require.NoError(t, o.Start(t.Context()))
+	for _, target := range []int64{101, 105, 110} {
+		p.mu.Lock()
+		p.d.State.VisibleRevision = target
+		p.mu.Unlock()
+		waitCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		require.NoError(t, o.WaitForRevision(waitCtx, target))
+		cancel()
+		require.GreaterOrEqual(t, o.VisibleRevision(), target)
+	}
 }
 
 func TestRevisionObserverPollsAndParentCancellation(t *testing.T) {
