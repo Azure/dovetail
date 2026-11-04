@@ -77,7 +77,7 @@ func main() {
 
 	// Mode
 	var mode string
-	flag.StringVar(&mode, "mode", "full", "Benchmark mode: full (default CL2 simulation), delete (focused delete benchmark), load (write a dataset and exit), liststorm (thundering-herd full-namespace LIST), lease (lease update throughput sweep), or slowwatch (slow-consumer watch benchmark)")
+	flag.StringVar(&mode, "mode", "full", "Benchmark mode: full (default CL2 simulation), delete (focused delete benchmark), load (write a dataset and exit), liststorm (thundering-herd full-namespace LIST), lease (lease update throughput sweep), slowwatch (slow-consumer watch benchmark), or micro (single hot-path micro workloads)")
 
 	// Clients
 	var numClients int
@@ -115,6 +115,28 @@ func main() {
 	flag.DurationVar(&cfg.SlowWatchPauseInterval, "slowwatch-pause-interval", cfg.SlowWatchPauseInterval, "slowwatch: interval between pause starts (0 = one-shot pause)")
 	flag.DurationVar(&cfg.SlowWatchDrainTimeout, "slowwatch-drain-timeout", cfg.SlowWatchDrainTimeout, "slowwatch: catch-up time allowed after writes stop")
 
+	// Micro flags (--mode=micro)
+	var micro MicroConfig
+	var microConcurrency string
+	flag.StringVar(&micro.Workload, "micro-workload", "cas", "micro: workload (cas, get, paginate, watchlat, watchcreate)")
+	flag.StringVar(&microConcurrency, "micro-concurrency", "1,16,64,256", "micro: CSV concurrency sweep (cas, get)")
+	flag.DurationVar(&micro.StepDuration, "micro-step-duration", 20*time.Second, "micro: measured duration per step")
+	flag.DurationVar(&micro.Warmup, "micro-warmup", 3*time.Second, "micro: unmeasured warm-up per step")
+	flag.IntVar(&micro.Keys, "micro-keys", 10000, "micro: working-set keys (cas, get, paginate)")
+	flag.IntVar(&micro.ValueSize, "micro-value-size", 1024, "micro: value size in bytes")
+	flag.StringVar(&micro.Prefix, "micro-prefix", "/registry/micro/", "micro: benchmark-owned key prefix")
+	flag.BoolVar(&micro.Serializable, "micro-serializable", false, "micro/get: serializable instead of linearizable reads")
+	flag.IntVar(&micro.PreloadRevs, "micro-preload-revisions", 0, "micro/cas: revisions to write before measuring")
+	flag.IntVar(&micro.PageLimit, "micro-page-limit", 500, "micro/paginate: page size")
+	flag.IntVar(&micro.Iterations, "micro-iterations", 20, "micro: full lists (paginate) or creates (watchcreate)")
+	flag.IntVar(&micro.IdlePrefixes, "micro-idle-prefixes", 100, "micro/watchlat: watched prefixes receiving no writes")
+	flag.IntVar(&micro.WriteQPS, "micro-write-qps", 50, "micro/watchlat: writes per second on the active prefix")
+	flag.IntVar(&micro.WatchersPerOp, "micro-create-workers", 16, "micro/watchcreate: concurrent create workers")
+	flag.StringVar(&micro.JSONOut, "micro-json", "", "micro: write results as JSON to this path")
+	flag.BoolVar(&micro.SeedOnly, "micro-seed-only", false, "micro: write the workload dataset and exit")
+	flag.BoolVar(&micro.SkipSeed, "micro-skip-seed", false, "micro: skip dataset writes (dataset from a prior --micro-seed-only run)")
+	flag.StringVar(&micro.Label, "micro-label", "", "micro: label copied into results")
+
 	flag.Parse()
 	if err := validateWatchConfig(cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid watch configuration: %v\n", err)
@@ -123,6 +145,19 @@ func main() {
 	if numClients <= 0 {
 		fmt.Fprintln(os.Stderr, "--clients must be positive")
 		os.Exit(2)
+	}
+
+	if mode == "micro" {
+		c, err := parseConcurrencyList(microConcurrency)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid --micro-concurrency: %v\n", err)
+			os.Exit(2)
+		}
+		micro.Concurrency = c
+		if micro.Keys <= 0 || micro.PageLimit <= 0 || micro.Iterations <= 0 || micro.WriteQPS <= 0 || micro.StepDuration <= 0 {
+			fmt.Fprintln(os.Stderr, "micro: keys, page-limit, iterations, write-qps and step-duration must be positive")
+			os.Exit(2)
+		}
 	}
 
 	// Resolve endpoints
@@ -301,8 +336,13 @@ func main() {
 			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
 			os.Exit(1)
 		}
+	case "micro":
+		if err := runMicro(ctx, clients, watchClients, micro); err != nil && err != context.Canceled {
+			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
+			os.Exit(1)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: full, delete, load, liststorm, lease, slowwatch)\n", mode)
+		fmt.Fprintf(os.Stderr, "unknown mode: %s (valid: full, delete, load, liststorm, lease, slowwatch, micro)\n", mode)
 		os.Exit(1)
 	}
 }

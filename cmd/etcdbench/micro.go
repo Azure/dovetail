@@ -1,0 +1,576 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	clientv3 "go.etcd.io/etcd/client/v3"
+)
+
+// MicroConfig holds the parameters for --mode=micro. Micro workloads isolate a
+// single hot path (CAS txn, linearizable Get, paginated List, watch delivery,
+// watch creation) so before/after comparisons of server changes are
+// attributable to that path.
+type MicroConfig struct {
+	Workload      string        // cas, get, paginate, watchlat, watchcreate
+	Concurrency   []int         // concurrency sweep (cas, get)
+	StepDuration  time.Duration // measured duration per sweep step
+	Warmup        time.Duration // unmeasured warm-up per sweep step
+	Keys          int           // working-set keys (cas, get, paginate)
+	ValueSize     int           // value bytes
+	Prefix        string        // benchmark-owned key prefix
+	Serializable  bool          // get: issue serializable instead of linearizable reads
+	PreloadRevs   int           // cas: writes issued before measuring (advances revisions)
+	PageLimit     int           // paginate: page size
+	Iterations    int           // paginate: full lists; watchcreate: creates
+	IdlePrefixes  int           // watchlat: watched prefixes that receive no writes
+	WriteQPS      int           // watchlat: writes per second on the active prefix
+	JSONOut       string        // optional path for machine-readable results
+	Label         string        // free-form label copied into results
+	WatchersPerOp int           // watchcreate: concurrent create workers
+	SeedOnly      bool          // write the workload's dataset and exit
+	SkipSeed      bool          // assume the dataset was written by a SeedOnly run
+}
+
+// MicroResult is one measured step of a micro workload.
+type MicroResult struct {
+	Label       string             `json:"label,omitempty"`
+	Workload    string             `json:"workload"`
+	Metric      string             `json:"metric"`
+	Concurrency int                `json:"concurrency"`
+	Ops         int64              `json:"ops"`
+	TotalOps    int64              `json:"total_ops"` // includes unmeasured warm-up ops
+	Errors      int64              `json:"errors"`
+	Seconds     float64            `json:"seconds"`
+	Throughput  float64            `json:"throughput"`
+	P50Ms       float64            `json:"p50_ms"`
+	P90Ms       float64            `json:"p90_ms"`
+	P99Ms       float64            `json:"p99_ms"`
+	MaxMs       float64            `json:"max_ms"`
+	Extra       map[string]float64 `json:"extra,omitempty"`
+}
+
+func parseConcurrencyList(s string) ([]int, error) {
+	var out []int
+	for part := range strings.SplitSeq(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("invalid concurrency %q", part)
+		}
+		out = append(out, n)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("empty concurrency list")
+	}
+	return out, nil
+}
+
+// latencies is a goroutine-safe latency sample collector.
+type latencies struct {
+	mu      sync.Mutex
+	samples []time.Duration
+	errs    atomic.Int64
+	total   atomic.Int64 // successful ops including warm-up, for server-side per-op ratios
+}
+
+func (l *latencies) add(d time.Duration) {
+	l.mu.Lock()
+	l.samples = append(l.samples, d)
+	l.mu.Unlock()
+}
+
+func (l *latencies) result(workload, metric string, concurrency int, elapsed time.Duration) MicroResult {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := slices.Clone(l.samples)
+	slices.Sort(s)
+	ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
+	r := MicroResult{
+		Workload:    workload,
+		Metric:      metric,
+		Concurrency: concurrency,
+		Ops:         int64(len(s)),
+		Errors:      l.errs.Load(),
+		Seconds:     elapsed.Seconds(),
+		TotalOps:    max(l.total.Load(), int64(len(s))),
+	}
+	if elapsed > 0 {
+		r.Throughput = float64(len(s)) / elapsed.Seconds()
+	}
+	if len(s) > 0 {
+		r.P50Ms = ms(percentile(s, 50))
+		r.P90Ms = ms(percentile(s, 90))
+		r.P99Ms = ms(percentile(s, 99))
+		r.MaxMs = ms(s[len(s)-1])
+	}
+	return r
+}
+
+func microKey(prefix string, i int) string {
+	return fmt.Sprintf("%s%08d", prefix, i)
+}
+
+// microSeed writes the dataset a workload expects. It runs as a separate
+// --micro-seed-only invocation so server-side statistics can be reset between
+// seeding and measurement.
+func microSeed(ctx context.Context, clients []*clientv3.Client, mc MicroConfig) error {
+	switch mc.Workload {
+	case "cas":
+		fmt.Printf("micro/cas: seeding %d keys under %s\n", max(mc.Keys, slices.Max(mc.Concurrency)), mc.Prefix)
+		if err := seedKeys(ctx, clients, mc.Prefix, max(mc.Keys, slices.Max(mc.Concurrency)), mc.ValueSize); err != nil {
+			return err
+		}
+		if mc.PreloadRevs > 0 {
+			fmt.Printf("micro/cas: preloading %d revisions\n", mc.PreloadRevs)
+			return seedKeys(ctx, clients, mc.Prefix+"preload/", mc.PreloadRevs, 64)
+		}
+		return nil
+	case "get", "paginate":
+		fmt.Printf("micro/%s: seeding %d keys under %s\n", mc.Workload, mc.Keys, mc.Prefix)
+		return seedKeys(ctx, clients, mc.Prefix, mc.Keys, mc.ValueSize)
+	default:
+		return nil
+	}
+}
+
+func runMicro(ctx context.Context, clients, watchClients []*clientv3.Client, mc MicroConfig) error {
+	if !mc.SkipSeed {
+		if err := microSeed(ctx, clients, mc); err != nil {
+			return err
+		}
+	}
+	if mc.SeedOnly {
+		return nil
+	}
+	var (
+		results []MicroResult
+		err     error
+	)
+	switch mc.Workload {
+	case "cas":
+		results, err = microCAS(ctx, clients, mc)
+	case "get":
+		results, err = microGet(ctx, clients, mc)
+	case "paginate":
+		results, err = microPaginate(ctx, clients, mc)
+	case "watchlat":
+		results, err = microWatchLatency(ctx, clients, watchClients, mc)
+	case "watchcreate":
+		results, err = microWatchCreate(ctx, clients, watchClients, mc)
+	default:
+		return fmt.Errorf("unknown micro workload %q (valid: cas, get, paginate, watchlat, watchcreate)", mc.Workload)
+	}
+	if err != nil {
+		return err
+	}
+	for i := range results {
+		results[i].Label = mc.Label
+		r := results[i]
+		fmt.Printf("%-12s %-14s c=%-4d ops=%-8d err=%-4d %9.1f/s  p50=%7.2fms p90=%7.2fms p99=%7.2fms max=%7.2fms",
+			r.Workload, r.Metric, r.Concurrency, r.Ops, r.Errors, r.Throughput, r.P50Ms, r.P90Ms, r.P99Ms, r.MaxMs)
+		for _, k := range slices.Sorted(func(yield func(string) bool) {
+			for k := range r.Extra {
+				if !yield(k) {
+					return
+				}
+			}
+		}) {
+			fmt.Printf(" %s=%.2f", k, r.Extra[k])
+		}
+		fmt.Println()
+	}
+	if mc.JSONOut != "" {
+		data, err := json.MarshalIndent(results, "", "  ")
+		if err != nil {
+			return fmt.Errorf("failed to marshal results: %w", err)
+		}
+		if err := os.WriteFile(mc.JSONOut, data, 0o644); err != nil {
+			return fmt.Errorf("failed to write results: %w", err)
+		}
+	}
+	return nil
+}
+
+// seedKeys writes keys [0,n) under prefix using bounded parallelism.
+func seedKeys(ctx context.Context, clients []*clientv3.Client, prefix string, n, valueSize int) error {
+	value := string(makeValue(valueSize, "prng"))
+	var (
+		next    atomic.Int64
+		wg      sync.WaitGroup
+		firstMu sync.Mutex
+		first   error
+	)
+	workers := min(64, max(1, n))
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cli := clients[w%len(clients)]
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= n || ctx.Err() != nil {
+					return
+				}
+				if _, err := cli.Put(ctx, microKey(prefix, i), value); err != nil {
+					firstMu.Lock()
+					if first == nil {
+						first = fmt.Errorf("seed put %d: %w", i, err)
+					}
+					firstMu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return first
+}
+
+// sweep runs worker at each concurrency level for warmup+step. Samples are
+// recorded only while measuring is set. Each worker gets its own index for
+// key partitioning; workers exit when their context is cancelled.
+func sweep(ctx context.Context, mc MicroConfig, workload, metric string, worker func(ctx context.Context, idx, concurrency int, lat *latencies, measuring *atomic.Bool)) []MicroResult {
+	var results []MicroResult
+	for _, c := range mc.Concurrency {
+		if ctx.Err() != nil {
+			break
+		}
+		lat := &latencies{}
+		var measuring atomic.Bool
+		stepCtx, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		for i := range c {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				worker(stepCtx, i, c, lat, &measuring)
+			}()
+		}
+		select {
+		case <-time.After(mc.Warmup):
+		case <-ctx.Done():
+		}
+		measuring.Store(true)
+		start := time.Now()
+		select {
+		case <-time.After(mc.StepDuration):
+		case <-ctx.Done():
+		}
+		measuring.Store(false)
+		elapsed := time.Since(start)
+		cancel()
+		wg.Wait()
+		results = append(results, lat.result(workload, metric, c, elapsed))
+	}
+	return results
+}
+
+// microCAS issues Kubernetes-shaped optimistic updates:
+// Txn(If ModRevision(k)==rev).Then(Put k).Else(Get k). Each worker owns a
+// disjoint key slice, so the compare normally succeeds.
+func microCAS(ctx context.Context, clients []*clientv3.Client, mc MicroConfig) ([]MicroResult, error) {
+	keys := max(mc.Keys, slices.Max(mc.Concurrency))
+	value := string(makeValue(mc.ValueSize, "prng"))
+	return sweep(ctx, mc, "cas", "txn", func(ctx context.Context, idx, c int, lat *latencies, measuring *atomic.Bool) {
+		cli := clients[idx%len(clients)]
+		// Worker idx owns keys idx, idx+c, idx+2c, ...
+		owned := make([]string, 0, keys/c+1)
+		for k := idx; k < keys; k += c {
+			owned = append(owned, microKey(mc.Prefix, k))
+		}
+		revs := make(map[string]int64, len(owned))
+		for i := 0; ctx.Err() == nil; i++ {
+			key := owned[i%len(owned)]
+			rev, ok := revs[key]
+			if !ok {
+				resp, err := cli.Get(ctx, key)
+				if err != nil || len(resp.Kvs) == 0 {
+					continue
+				}
+				rev = resp.Kvs[0].ModRevision
+			}
+			start := time.Now()
+			resp, err := cli.Txn(ctx).
+				If(clientv3.Compare(clientv3.ModRevision(key), "=", rev)).
+				Then(clientv3.OpPut(key, value)).
+				Else(clientv3.OpGet(key)).
+				Commit()
+			d := time.Since(start)
+			if err != nil {
+				if ctx.Err() == nil && measuring.Load() {
+					lat.errs.Add(1)
+				}
+				delete(revs, key)
+				continue
+			}
+			lat.total.Add(1)
+			if measuring.Load() {
+				lat.add(d)
+			}
+			if resp.Succeeded {
+				revs[key] = resp.Header.Revision
+			} else {
+				delete(revs, key)
+			}
+		}
+	}), nil
+}
+
+// microGet issues single-key Gets on random keys from the working set.
+func microGet(ctx context.Context, clients []*clientv3.Client, mc MicroConfig) ([]MicroResult, error) {
+	metric := "get_linearizable"
+	var opts []clientv3.OpOption
+	if mc.Serializable {
+		metric = "get_serializable"
+		opts = append(opts, clientv3.WithSerializable())
+	}
+	return sweep(ctx, mc, "get", metric, func(ctx context.Context, idx, _ int, lat *latencies, measuring *atomic.Bool) {
+		cli := clients[idx%len(clients)]
+		rng := rand.New(rand.NewPCG(uint64(idx), 0x5eed))
+		for ctx.Err() == nil {
+			key := microKey(mc.Prefix, rng.IntN(mc.Keys))
+			start := time.Now()
+			_, err := cli.Get(ctx, key, opts...)
+			d := time.Since(start)
+			if err == nil {
+				lat.total.Add(1)
+			}
+			if !measuring.Load() {
+				continue
+			}
+			if err != nil {
+				if ctx.Err() == nil {
+					lat.errs.Add(1)
+				}
+				continue
+			}
+			lat.add(d)
+		}
+	}), nil
+}
+
+// microPaginate performs full paginated Lists the way the Kubernetes
+// apiserver does: the first page at the latest revision, subsequent pages
+// pinned to the first page's revision and started at the continue key.
+func microPaginate(ctx context.Context, clients []*clientv3.Client, mc MicroConfig) ([]MicroResult, error) {
+	cli := clients[0]
+	end := clientv3.GetPrefixRangeEnd(mc.Prefix)
+	first, rest, full := &latencies{}, &latencies{}, &latencies{}
+	var pagesTotal, keysTotal int64
+	start := time.Now()
+	for it := 0; it < mc.Iterations && ctx.Err() == nil; it++ {
+		listStart := time.Now()
+		key := mc.Prefix
+		var rev int64
+		ok := true
+		for page := 0; ; page++ {
+			opts := []clientv3.OpOption{clientv3.WithRange(end), clientv3.WithLimit(int64(mc.PageLimit))}
+			if rev != 0 {
+				opts = append(opts, clientv3.WithRev(rev))
+			}
+			pStart := time.Now()
+			resp, err := cli.Get(ctx, key, opts...)
+			d := time.Since(pStart)
+			if err != nil {
+				full.errs.Add(1)
+				ok = false
+				break
+			}
+			if page == 0 {
+				first.add(d)
+				rev = resp.Header.Revision
+			} else {
+				rest.add(d)
+			}
+			pagesTotal++
+			keysTotal += int64(len(resp.Kvs))
+			if !resp.More || len(resp.Kvs) == 0 {
+				break
+			}
+			key = string(resp.Kvs[len(resp.Kvs)-1].Key) + "\x00"
+		}
+		if ok {
+			full.add(time.Since(listStart))
+		}
+	}
+	elapsed := time.Since(start)
+	fr := full.result("paginate", "full_list", 1, elapsed)
+	fr.Extra = map[string]float64{"pages": float64(pagesTotal), "keys": float64(keysTotal)}
+	return []MicroResult{
+		fr,
+		first.result("paginate", "first_page", 1, elapsed),
+		rest.result("paginate", "continue_page", 1, elapsed),
+	}, nil
+}
+
+// microWatchLatency measures commit-to-delivery latency on one active prefix
+// while IdlePrefixes other prefixes are watched but receive no writes. Values
+// carry the send timestamp so latency is measured in one process clock.
+func microWatchLatency(ctx context.Context, clients, watchClients []*clientv3.Client, mc MicroConfig) ([]MicroResult, error) {
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for i := range mc.IdlePrefixes {
+		wc := watchClients[i%len(watchClients)]
+		ch := wc.Watch(wctx, fmt.Sprintf("%sidle/%04d/", mc.Prefix, i), clientv3.WithPrefix(), clientv3.WithPrevKV(), clientv3.WithCreatedNotify())
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		go func() {
+			for range ch { //nolint:revive // drain until wctx is cancelled
+			}
+		}()
+	}
+	active := mc.Prefix + "active/"
+	ch := watchClients[0].Watch(wctx, active, clientv3.WithPrefix(), clientv3.WithPrevKV(), clientv3.WithCreatedNotify())
+	select {
+	case <-ch:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	fmt.Printf("micro/watchlat: %d idle prefixes + 1 active, %d writes/s\n", mc.IdlePrefixes, mc.WriteQPS)
+
+	delivery, writes := &latencies{}, &latencies{}
+	var measuring atomic.Bool
+	var events atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for resp := range ch {
+			now := time.Now()
+			for _, ev := range resp.Events {
+				if len(ev.Kv.Value) < 8 {
+					continue
+				}
+				sent := time.Unix(0, int64(binary.BigEndian.Uint64(ev.Kv.Value)))
+				if measuring.Load() {
+					delivery.add(now.Sub(sent))
+					events.Add(1)
+				}
+			}
+		}
+	}()
+
+	pad := makeValue(max(mc.ValueSize, 8), "prng")
+	interval := time.Second / time.Duration(max(mc.WriteQPS, 1))
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	warmEnd := time.Now().Add(mc.Warmup)
+	stop := warmEnd.Add(mc.StepDuration)
+	var start time.Time
+	cli := clients[0]
+	for i := 0; ; i++ {
+		if !measuring.Load() && time.Now().After(warmEnd) {
+			measuring.Store(true)
+			start = time.Now()
+		}
+		if time.Now().After(stop) || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+		}
+		val := slices.Clone(pad)
+		now := time.Now()
+		binary.BigEndian.PutUint64(val, uint64(now.UnixNano()))
+		_, err := cli.Put(ctx, microKey(active, i%64), string(val))
+		if err == nil {
+			writes.total.Add(1)
+		}
+		if measuring.Load() {
+			if err != nil {
+				writes.errs.Add(1)
+			} else {
+				writes.add(time.Since(now))
+			}
+		}
+	}
+	elapsed := time.Since(start)
+	// Allow in-flight events to arrive before closing the watch.
+	time.Sleep(time.Second)
+	measuring.Store(false)
+	cancel()
+	wg.Wait()
+	dr := delivery.result("watchlat", "delivery", 1, elapsed)
+	dr.Extra = map[string]float64{"idle_prefixes": float64(mc.IdlePrefixes)}
+	return []MicroResult{dr, writes.result("watchlat", "put", 1, elapsed)}, nil
+}
+
+// microWatchCreate measures watch-create latency (until the Created response)
+// for prefixes that are already watched, as in an apiserver reconnect storm.
+func microWatchCreate(ctx context.Context, clients, watchClients []*clientv3.Client, mc MicroConfig) ([]MicroResult, error) {
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	const prefixes = 8
+	for i := range prefixes {
+		p := fmt.Sprintf("%screate/%02d/", mc.Prefix, i)
+		ch := watchClients[0].Watch(wctx, p, clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		go func() {
+			for range ch { //nolint:revive // drain until wctx is cancelled
+			}
+		}()
+	}
+	lat := &latencies{}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	start := time.Now()
+	for w := range max(mc.WatchersPerOp, 1) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			wc := watchClients[w%len(watchClients)]
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= mc.Iterations || ctx.Err() != nil {
+					return
+				}
+				p := fmt.Sprintf("%screate/%02d/", mc.Prefix, i%prefixes)
+				t0 := time.Now()
+				ch := wc.Watch(wctx, p, clientv3.WithPrefix(), clientv3.WithPrevKV(), clientv3.WithCreatedNotify())
+				select {
+				case resp, ok := <-ch:
+					if !ok || resp.Err() != nil || !resp.Created {
+						lat.errs.Add(1)
+						continue
+					}
+					lat.add(time.Since(t0))
+				case <-ctx.Done():
+					return
+				}
+				go func() {
+					for range ch { //nolint:revive // drain until wctx is cancelled
+					}
+				}()
+			}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	return []MicroResult{lat.result("watchcreate", "create", max(mc.WatchersPerOp, 1), elapsed)}, nil
+}

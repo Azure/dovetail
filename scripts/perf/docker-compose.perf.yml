@@ -1,0 +1,105 @@
+# Isolated Dovetail + PostgreSQL stack for before/after performance runs.
+#
+# Driven by scripts/perf/run.sh; not intended for direct use. Differences from
+# docker-compose.dovetail.yml:
+#   - Postgres is not published on the host (avoids clashing with local stacks).
+#   - A netem sidecar shares the Postgres network namespace and delays every
+#     packet Postgres sends by $PG_DELAY, adding that much RTT to each
+#     Dovetail -> Postgres round trip.
+#   - The Dovetail image is prebuilt and selected with $DOVETAIL_IMAGE so each
+#     commit under test is measured with its own binary.
+#
+# Required env: DOVETAIL_IMAGE, PERF_CERT_DIR. Optional: PG_DELAY (default 0ms),
+# DOVETAIL_PORT (default 23379).
+
+name: dovetail-perf
+
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=dovetail
+    command: >
+      postgres
+      -c shared_preload_libraries=pg_stat_statements
+      -c pg_stat_statements.track=all
+      -c max_connections=500
+      -c shared_buffers=256MB
+      -c work_mem=16MB
+      -c wal_buffers=16MB
+      -c synchronous_commit=off
+      -c checkpoint_completion_target=0.9
+      -c max_wal_size=4GB
+      -c min_wal_size=1GB
+    volumes:
+      - ../../packaging/postgres/initdb.d:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks:
+      - perf-net
+
+  netem:
+    image: nicolaka/netshoot:v0.13
+    network_mode: "service:postgres"
+    cap_add:
+      - NET_ADMIN
+    command: ["sh", "-c", "tc qdisc replace dev eth0 root netem delay ${PG_DELAY:-0ms} && touch /tmp/ready && sleep infinity"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      retries: 30
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  fencing-init:
+    image: ${DOVETAIL_IMAGE:?DOVETAIL_IMAGE required}
+    entrypoint: ["/dovetail-ctl"]
+    command: ["db", "fencing-init", "--confirm-offline", "--dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable"]
+    environment:
+      GOLANG_PROTOBUF_REGISTRATION_CONFLICT: warn
+    depends_on:
+      netem:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - perf-net
+
+  dovetail:
+    image: ${DOVETAIL_IMAGE:?DOVETAIL_IMAGE required}
+    hostname: dovetail-server
+    ports:
+      - "127.0.0.1:${DOVETAIL_PORT:-23379}:3379"
+    environment:
+      - LOG_LEVEL=WARN
+    volumes:
+      - ${PERF_CERT_DIR:?PERF_CERT_DIR required}:/etc/dovetail/certs:ro
+    command:
+      - --port=3379
+      - --backend=postgres
+      - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
+      - --grpc-address=dovetail-server:50051
+      - --max-range-response-bytes=268435456
+      - --range-max-inflight=8
+      - --latest-direct-range-max-inflight=16
+      - --latest-direct-range-encoded-budget-bytes=536870912
+      - --client-cert-auth
+      - --trusted-ca-file=/etc/dovetail/certs/ca.crt
+      - --trusted-ca-key=/etc/dovetail/certs/ca.key
+      - --cert-file=/etc/dovetail/certs/server.crt
+      - --key-file=/etc/dovetail/certs/server.key
+    depends_on:
+      fencing-init:
+        condition: service_completed_successfully
+    restart: "no"
+    networks:
+      - perf-net
+
+networks:
+  perf-net:
+    driver: bridge
