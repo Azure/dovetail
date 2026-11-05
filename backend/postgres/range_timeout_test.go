@@ -6,7 +6,6 @@ package postgres
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -57,45 +56,91 @@ type rangeTestRow func(...any) error
 
 func (r rangeTestRow) Scan(dest ...any) error { return r(dest...) }
 
+// rangeTestTx models PostgreSQL's handling of the pipelined Range batch: the
+// timeout statement reads the session ceiling only when the caller has none,
+// and an error aborts the rest of the pipeline before the serving SQL runs.
 type rangeTestTx struct {
 	pgx.Tx
 	admin         int64
 	settingsReads int
-	settingsErr   error
 	setErr        error
 	queryErr      error
 	scanErr       error
-	afterSettings func()
-	commands      []string
-	timeouts      []int64
+	commands      []string // serving SQL that PostgreSQL executed
+	timeouts      []int64  // effective transaction-local timeouts
 	rollback      func(context.Context) error
 }
 
 func (tx *rangeTestTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 	tx.commands = append(tx.commands, sql)
-	if sql == "SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'" {
-		tx.settingsReads++
-		return rangeTestRow(func(dest ...any) error {
-			*dest[0].(*int64) = tx.admin
-			if tx.afterSettings != nil {
-				tx.afterSettings()
-			}
-			return tx.settingsErr
-		})
-	}
 	return rangeTestRow(func(...any) error { return tx.scanErr })
 }
 
-func (tx *rangeTestTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
-	tx.commands = append(tx.commands, sql)
-	var timeout int64
-	if _, err := fmt.Sscanf(sql, "SET LOCAL statement_timeout = '%dms'", &timeout); err != nil {
-		return pgconn.CommandTag{}, err
+func (tx *rangeTestTx) SendBatch(_ context.Context, b *pgx.Batch) pgx.BatchResults {
+	results := &rangeTestBatchResults{}
+	timeout, serving := b.QueuedQueries[0], b.QueuedQueries[1]
+	budget := timeout.Arguments[0].(int64)
+	admin := tx.admin
+	if known := timeout.Arguments[1].(*int64); known != nil {
+		admin = *known
+	} else {
+		tx.settingsReads++
 	}
-	tx.timeouts = append(tx.timeouts, timeout)
-	tx.admin = timeout // A subsequent settings read would see the local override.
-	return pgconn.CommandTag{}, tx.setErr
+	if tx.setErr != nil {
+		results.items = []rangeTestBatchItem{{err: tx.setErr}, {err: tx.setErr}}
+		return results
+	}
+	effective := admin
+	if budget > 0 {
+		effective = budget
+		if admin > 0 {
+			effective = min(admin, budget)
+		}
+	}
+	tx.timeouts = append(tx.timeouts, effective)
+	tx.commands = append(tx.commands, serving.SQL)
+	results.items = []rangeTestBatchItem{
+		{row: func(dest ...any) error { *dest[0].(*int64) = admin; return nil }},
+		{err: tx.queryErr, row: func(...any) error { return tx.scanErr }},
+	}
+	return results
 }
+
+type rangeTestBatchItem struct {
+	err error
+	row func(...any) error
+}
+
+type rangeTestBatchResults struct {
+	items  []rangeTestBatchItem
+	next   int
+	closes int
+}
+
+func (r *rangeTestBatchResults) item() rangeTestBatchItem {
+	item := r.items[r.next]
+	r.next++
+	return item
+}
+
+func (r *rangeTestBatchResults) Exec() (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, r.item().err
+}
+
+func (r *rangeTestBatchResults) Query() (pgx.Rows, error) {
+	item := r.item()
+	return &rangeTestRows{}, item.err
+}
+
+func (r *rangeTestBatchResults) QueryRow() pgx.Row {
+	item := r.item()
+	if item.err != nil {
+		return rangeTestRow(func(...any) error { return item.err })
+	}
+	return rangeTestRow(item.row)
+}
+
+func (r *rangeTestBatchResults) Close() error { r.closes++; return nil }
 
 func (tx *rangeTestTx) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
 	tx.commands = append(tx.commands, sql)
@@ -104,7 +149,7 @@ func (tx *rangeTestTx) Query(_ context.Context, sql string, _ ...any) (pgx.Rows,
 
 func (tx *rangeTestTx) Rollback(ctx context.Context) error { return tx.rollback(ctx) }
 
-// A controlled deadline avoids sleeps and lets the settings read consume budget.
+// A controlled deadline avoids sleeps and never cancels on its own.
 type rangeTestContext struct {
 	context.Context
 	deadline time.Time
@@ -125,18 +170,18 @@ func TestRangeTimeoutTxRefresh(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			ctx := &rangeTestContext{Context: backend.WithRangeRequest(context.Background()), deadline: time.Now().Add(time.Hour)}
+			ctx := &rangeTestContext{Context: backend.WithRangeRequest(context.Background()), deadline: time.Now().Add(10 * time.Second)}
 			underlying := &rangeTestTx{admin: tt.admin}
-			underlying.afterSettings = func() { ctx.deadline = time.Now().Add(10 * time.Second) }
 			tx := &rangeTimeoutTx{Tx: underlying}
 			require.NoError(t, tx.QueryRow(ctx, "SELECT page").Scan())
 			require.Len(t, underlying.timeouts, 1)
 			assert.InDelta(t, 10000, underlying.timeouts[0], 100)
-			// A different statement deadline must not mistake the first local
-			// timeout for the administrative ceiling.
+			// The first local timeout must not be mistaken for the ceiling.
+			underlying.admin = underlying.timeouts[0]
 			ctx.deadline = time.Now().Add(time.Minute)
 			rows, err := tx.Query(ctx, "SELECT count")
 			require.NoError(t, err)
+			assert.False(t, rows.Next())
 			rows.Close()
 			require.Len(t, underlying.timeouts, 2)
 			assert.InDelta(t, tt.wantSecond, underlying.timeouts[1], 100)
@@ -144,10 +189,7 @@ func TestRangeTimeoutTxRefresh(t *testing.T) {
 			require.NoError(t, tx.QueryRow(ctx, "SELECT value").Scan())
 			assert.InDelta(t, 5000, underlying.timeouts[2], 100)
 			assert.Equal(t, 1, underlying.settingsReads)
-			require.Len(t, underlying.commands, 7)
-			assert.Equal(t, "SELECT page", underlying.commands[2])
-			assert.Equal(t, "SELECT count", underlying.commands[4])
-			assert.Equal(t, "SELECT value", underlying.commands[6])
+			assert.Equal(t, []string{"SELECT page", "SELECT count", "SELECT value"}, underlying.commands)
 		})
 	}
 }
@@ -160,10 +202,8 @@ func TestRangeTimeoutTxErrors(t *testing.T) {
 		setup func(*rangeTestTx, context.CancelFunc)
 		want  error
 	}{
-		{name: "read settings", setup: func(tx *rangeTestTx, _ context.CancelFunc) { tx.settingsErr = failure }, want: failure},
 		{name: "set timeout", setup: func(tx *rangeTestTx, _ context.CancelFunc) { tx.setErr = failure }, want: failure},
-		{name: "canceled before read", setup: func(_ *rangeTestTx, cancel context.CancelFunc) { cancel() }, want: context.Canceled},
-		{name: "canceled during read", setup: func(tx *rangeTestTx, cancel context.CancelFunc) { tx.afterSettings = cancel }, want: context.Canceled},
+		{name: "canceled before send", setup: func(_ *rangeTestTx, cancel context.CancelFunc) { cancel() }, want: context.Canceled},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -174,22 +214,22 @@ func TestRangeTimeoutTxErrors(t *testing.T) {
 			tt.setup(underlying, cancel)
 			tx := &rangeTimeoutTx{Tx: underlying}
 			require.ErrorIs(t, tx.QueryRow(ctx, "SELECT serving").Scan(), tt.want)
-			assert.NotContains(t, underlying.commands, "SELECT serving")
 			_, err := tx.Query(ctx, "SELECT serving")
 			require.ErrorIs(t, err, tt.want)
-			assert.NotContains(t, underlying.commands, "SELECT serving")
+			assert.Empty(t, underlying.commands, "serving SQL must not run")
+			assert.Empty(t, underlying.timeouts)
 		})
 	}
 }
 
-func TestRangeTimeoutTxExpiredAfterSettings(t *testing.T) {
+func TestRangeTimeoutTxExpiredBeforeSend(t *testing.T) {
 	t.Parallel()
-	ctx := &rangeTestContext{Context: backend.WithRangeRequest(context.Background()), deadline: time.Now().Add(time.Minute)}
-	underlying := &rangeTestTx{afterSettings: func() { ctx.deadline = time.Now().Add(-time.Second) }}
+	ctx := &rangeTestContext{Context: backend.WithRangeRequest(context.Background()), deadline: time.Now().Add(-time.Second)}
+	underlying := &rangeTestTx{}
 	tx := &rangeTimeoutTx{Tx: underlying}
 	require.ErrorIs(t, tx.QueryRow(ctx, "SELECT serving").Scan(), context.DeadlineExceeded)
-	assert.Empty(t, underlying.timeouts)
-	assert.Len(t, underlying.commands, 1)
+	assert.Zero(t, underlying.settingsReads, "nothing may be sent")
+	assert.Empty(t, underlying.commands)
 }
 
 func TestRangeTimeoutTxUnmarked(t *testing.T) {
@@ -204,6 +244,7 @@ func TestRangeTimeoutTxUnmarked(t *testing.T) {
 	rows.Close()
 	assert.Equal(t, []string{"SELECT point", "SELECT page"}, underlying.commands)
 	assert.Zero(t, underlying.settingsReads)
+	assert.Empty(t, underlying.timeouts)
 }
 
 func TestRangeTimeoutTxNoDeadline(t *testing.T) {
@@ -242,6 +283,20 @@ func TestRangeTimeoutTxServingErrors(t *testing.T) {
 	require.ErrorAs(t, err, &pgErr)
 	assert.Equal(t, 1, underlying.settingsReads)
 	assert.Len(t, underlying.timeouts, 2)
+}
+
+// Rows read to EOF must complete the pipeline themselves; a later Close must
+// not touch it again.
+func TestRangeTimeoutTxBatchRowsEOF(t *testing.T) {
+	t.Parallel()
+	results := &rangeTestBatchResults{}
+	rows := &batchRows{Rows: &rangeTestRows{}, results: results}
+	assert.False(t, rows.Next())
+	assert.Equal(t, 1, results.closes, "EOF closes the pipeline while the context is live")
+	rows.Close()
+	assert.False(t, rows.Next())
+	assert.Equal(t, 1, results.closes)
+	require.NoError(t, rows.Err())
 }
 
 type rangeTestRows struct {
