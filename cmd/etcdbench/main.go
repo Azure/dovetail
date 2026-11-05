@@ -133,6 +133,7 @@ func main() {
 	flag.IntVar(&micro.Iterations, "micro-iterations", 20, "micro: full lists (paginate) or creates (watchcreate)")
 	flag.IntVar(&micro.IdlePrefixes, "micro-idle-prefixes", 100, "micro/watchlat: watched prefixes receiving no writes")
 	flag.IntVar(&micro.WriteQPS, "micro-write-qps", 50, "micro/watchlat: writes per second on the active prefix")
+	flag.IntVar(&micro.Stalled, "micro-stalled-watchers", 0, "micro/watchlat: watchers on the active prefix that stop reading during measurement")
 	flag.IntVar(&micro.WatchersPerOp, "micro-create-workers", 16, "micro/watchcreate: concurrent create workers")
 	flag.StringVar(&micro.JSONOut, "micro-json", "", "micro: write results as JSON to this path")
 	flag.BoolVar(&micro.SeedOnly, "micro-seed-only", false, "micro: write the workload dataset and exit")
