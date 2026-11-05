@@ -32,6 +32,19 @@ func rangeTimeoutMilliseconds(remaining time.Duration, admin int64) (int64, erro
 	return ms, nil
 }
 
+// rangeTimeoutSQL installs the transaction-local Range timeout in one
+// statement. $1 is the deadline-derived budget in milliseconds (0 when there
+// is no deadline) and $2 the administrative ceiling, or NULL on the first
+// statement of a transaction, when it is still the session's current value.
+// current_setting renders statement_timeout as an integer with a unit suffix
+// (ms, s, min, h, d) or "0", all of which interval input accepts; unlike
+// pg_settings, it does not materialize every GUC on each call.
+const rangeTimeoutSQL = `SELECT a, set_config('statement_timeout', (CASE
+	WHEN $1::bigint = 0 THEN a WHEN a = 0 THEN $1::bigint ELSE least(a, $1::bigint)
+	END)::text || 'ms', true)
+FROM (SELECT coalesce($2::bigint,
+	(extract(epoch FROM current_setting('statement_timeout')::interval) * 1000)::bigint) AS a) s`
+
 // rangeTimeoutTx keeps the original administrative ceiling, not the timeout set
 // for an earlier statement. The embedded transaction retains its isolation level.
 type rangeTimeoutTx struct {
@@ -40,61 +53,117 @@ type rangeTimeoutTx struct {
 	adminLoaded  bool
 }
 
-func (tx *rangeTimeoutTx) setRangeTimeout(ctx context.Context) error {
-	if !backend.IsRangeRequest(ctx) {
-		return nil
-	}
+// sendRange pipelines the timeout statement and the serving SQL in one round
+// trip. PostgreSQL (13+) disarms the statement timer after each extended-protocol
+// Execute and re-arms it with the current setting for the next statement, so
+// the serving SQL runs under the timeout installed just before it. The caller
+// owns the returned results and must Close them.
+func (tx *rangeTimeoutTx) sendRange(ctx context.Context, sql string, args []any) (pgx.BatchResults, error) {
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("range context ended: %w", err)
+		return nil, fmt.Errorf("range context ended: %w", err)
 	}
-	if !tx.adminLoaded {
-		// pg_settings.setting is numeric milliseconds, unlike SHOW's unit strings.
-		if err := tx.Tx.QueryRow(ctx, "SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'").Scan(&tx.adminTimeout); err != nil {
-			return fmt.Errorf("failed to read Range administrative statement timeout: %w", err)
-		}
-		tx.adminLoaded = true
-	}
-	timeout := tx.adminTimeout
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("range context ended after reading statement timeout: %w", err)
-	}
+	var budget int64
 	if deadline, ok := ctx.Deadline(); ok {
-		// Recompute after the settings query has consumed part of the budget.
 		var err error
-		timeout, err = rangeTimeoutMilliseconds(time.Until(deadline), tx.adminTimeout)
-		if err != nil {
-			return err
+		if budget, err = rangeTimeoutMilliseconds(time.Until(deadline), 0); err != nil {
+			return nil, err
 		}
 	}
-	// SET must complete separately, before PostgreSQL starts the serving SQL.
-	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", timeout)); err != nil {
-		return fmt.Errorf("failed to set Range statement timeout: %w", err)
+	var admin *int64
+	if tx.adminLoaded {
+		admin = &tx.adminTimeout
 	}
-	return nil
+	batch := &pgx.Batch{}
+	batch.Queue(rangeTimeoutSQL, budget, admin)
+	batch.Queue(sql, args...)
+	results := tx.Tx.SendBatch(ctx, batch)
+	var loaded int64
+	if err := results.QueryRow().Scan(&loaded, nil); err != nil {
+		_ = results.Close()
+		return nil, fmt.Errorf("failed to set Range statement timeout: %w", err)
+	}
+	tx.adminTimeout, tx.adminLoaded = loaded, true
+	return results, nil
 }
 
 func (tx *rangeTimeoutTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
 	if !backend.IsRangeRequest(ctx) {
 		return tx.Tx.Query(ctx, sql, args...)
 	}
-	if err := tx.setRangeTimeout(ctx); err != nil {
+	results, err := tx.sendRange(ctx, sql, args)
+	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.Tx.Query(ctx, sql, args...)
+	rows, err := results.Query()
 	if err != nil {
+		_ = results.Close()
 		return nil, fmt.Errorf("failed to query Range statement: %w", err)
 	}
-	return rows, nil
+	return &batchRows{Rows: rows, results: results}, nil
 }
 
 func (tx *rangeTimeoutTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	if !backend.IsRangeRequest(ctx) {
 		return tx.Tx.QueryRow(ctx, sql, args...)
 	}
-	if err := tx.setRangeTimeout(ctx); err != nil {
+	return &rangeRow{Row: tx.queryRow(ctx, sql, args)}
+}
+
+func (tx *rangeTimeoutTx) queryRow(ctx context.Context, sql string, args []any) pgx.Row {
+	results, err := tx.sendRange(ctx, sql, args)
+	if err != nil {
 		return rangeErrorRow{err: err}
 	}
-	return &rangeRow{Row: tx.Tx.QueryRow(ctx, sql, args...)}
+	return batchRow{results: results}
+}
+
+// batchRows closes the pipeline after its serving rows, so the connection is
+// idle again before the statement's transaction is rolled back.
+type batchRows struct {
+	pgx.Rows
+	results  pgx.BatchResults
+	closed   bool
+	closeErr error
+}
+
+func (r *batchRows) Close() {
+	if r.closed {
+		return
+	}
+	r.closed = true
+	r.Rows.Close()
+	r.closeErr = r.results.Close()
+}
+
+// Next completes the pipeline at EOF, while the statement context is still
+// live: rangeRows cancels that context before Close to avoid draining unread
+// rows, which would otherwise discard a healthy connection.
+func (r *batchRows) Next() bool {
+	if r.closed {
+		return false
+	}
+	if r.Rows.Next() {
+		return true
+	}
+	r.Close()
+	return false
+}
+
+func (r *batchRows) Err() error {
+	if err := r.Rows.Err(); err != nil {
+		return err
+	}
+	return r.closeErr
+}
+
+type batchRow struct{ results pgx.BatchResults }
+
+func (r batchRow) Scan(dest ...any) error {
+	err := r.results.QueryRow().Scan(dest...)
+	if closeErr := r.results.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 type rangeErrorRow struct{ err error }
@@ -157,11 +226,12 @@ func (b *Backend) queryRangeRow(ctx context.Context, sql string, args ...any) pg
 	if err != nil {
 		return rangeErrorRow{err: err}
 	}
-	if err := tx.setRangeTimeout(ctx); err != nil {
+	row := tx.queryRow(ctx, sql, args)
+	if errRow, ok := row.(rangeErrorRow); ok {
 		statement.close()
-		return rangeErrorRow{err: err}
+		return errRow
 	}
-	return &rangeRow{Row: tx.Tx.QueryRow(ctx, sql, args...), statement: statement}
+	return &rangeRow{Row: row, statement: statement}
 }
 
 type rangeRows struct {

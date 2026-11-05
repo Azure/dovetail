@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"math"
 	"os"
 	"sync"
 	"testing"
@@ -465,4 +466,95 @@ func TestRangeTimeoutIntegrationSuccessfulLookaheadReuse(t *testing.T) {
 		require.NoError(t, ctx.Err())
 		requireRangePoolRecovered(t, b, pid, 0)
 	})
+}
+
+// The serving SQL is pipelined behind the statement that installs its timeout.
+// The context reports a deadline but never cancels, so only PostgreSQL's own
+// statement timeout can stop the sleep. With a 60s administrative timeout a
+// timer may already be armed; PostgreSQL must re-arm it with the lower value.
+func TestRangeTimeoutIntegrationPipelinedTimeout(t *testing.T) {
+	t.Parallel()
+	for _, admin := range []string{"0", "60s"} {
+		for _, method := range []string{"Query", "QueryRow", "Snapshot"} {
+			t.Run(fmt.Sprintf("admin=%s/%s", admin, method), func(t *testing.T) {
+				t.Parallel()
+				b, _ := newRangeTimeoutIntegrationBackend(t, admin)
+				setup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				var pid uint32
+				require.NoError(t, b.readPool.QueryRow(setup, "SELECT pg_backend_pid()").Scan(&pid))
+				ctx := &rangeTestContext{Context: backend.WithRangeRequest(context.Background()), deadline: time.Now().Add(150 * time.Millisecond)}
+				started := time.Now()
+				var err error
+				var value any
+				switch method {
+				case "QueryRow":
+					err = b.queryRangeRow(ctx, "SELECT pg_sleep(5)").Scan(&value)
+				case "Snapshot":
+					// The snapshot deadline is checked at acquisition; serve later.
+					ctx.deadline = time.Now().Add(time.Minute)
+					snapshot, snapErr := b.GetSnapshot(ctx)
+					require.NoError(t, snapErr)
+					ctx.deadline = time.Now().Add(150 * time.Millisecond)
+					err = snapshot.(*Snapshot).tx.QueryRow(ctx, "SELECT pg_sleep(5)").Scan(&value)
+					require.NoError(t, snapshot.Close())
+				default:
+					var rows pgx.Rows
+					rows, err = b.queryRange(ctx, "SELECT pg_sleep(5)")
+					if err == nil {
+						for rows.Next() {
+						}
+						err = rows.Err()
+						rows.Close()
+					}
+				}
+				var pgErr *pgconn.PgError
+				require.ErrorAs(t, err, &pgErr)
+				assert.Equal(t, "57014", pgErr.Code)
+				assert.Equal(t, "canceling statement due to statement timeout", pgErr.Message)
+				assert.Less(t, time.Since(started), 3*time.Second, "deadline-derived timeout must apply, not the sleep")
+				requireRangePoolRecovered(t, b, pid, map[string]int64{"0": 0, "60s": 60000}[admin])
+			})
+		}
+	}
+}
+
+// current_setting renders statement_timeout with the largest exact unit; each
+// rendering must parse back to the administrative ceiling in milliseconds.
+// A later statement in the same transaction must use that ceiling, not the
+// transaction-local value installed for the previous statement.
+func TestRangeTimeoutIntegrationAdministrativeUnits(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		admin string
+		want  int64
+	}{
+		{"0", 0}, {"250ms", 250}, {"1500ms", 1500}, {"30s", 30000}, {"2min", 120000},
+		{"1h", 3600000}, {"1d", 86400000}, {"2147483647ms", math.MaxInt32},
+	} {
+		t.Run(tt.admin, func(t *testing.T) {
+			t.Parallel()
+			b, _ := newRangeTimeoutIntegrationBackend(t, tt.admin)
+			ctx := &rangeTestContext{Context: backend.WithRangeRequest(context.Background()), deadline: time.Now().Add(time.Minute)}
+			snapshot, err := b.GetSnapshot(ctx)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, snapshot.Close()) }()
+			tx := snapshot.(*Snapshot).tx.(*rangeTimeoutTx)
+			var local string
+			require.NoError(t, tx.QueryRow(ctx, "SELECT current_setting('statement_timeout')").Scan(&local))
+			assert.Equal(t, tt.want, tx.adminTimeout)
+			ctx.deadline = time.Now().Add(10 * time.Second)
+			var got int64
+			require.NoError(t, tx.QueryRow(ctx, "SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'").Scan(&got))
+			want := int64(10000)
+			if tt.want > 0 {
+				want = min(want, tt.want)
+			}
+			assert.InDelta(t, want, got, 50)
+			// Without a deadline the ceiling itself is restored, not the 10s above.
+			noDeadline := backend.WithRangeRequest(context.Background())
+			require.NoError(t, tx.QueryRow(noDeadline, "SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'").Scan(&got))
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }
