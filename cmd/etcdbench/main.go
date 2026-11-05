@@ -43,6 +43,8 @@ func main() {
 	// Connection flags
 	var endpoints string
 	flag.StringVar(&endpoints, "endpoints", "localhost:2379", "Comma-separated etcd endpoints")
+	var watchEndpoints string
+	flag.StringVar(&watchEndpoints, "watch-endpoints", "", "Comma-separated endpoints for watch clients (default: --endpoints)")
 	flag.StringVar(&cfg.TLS.CertFile, "cert", "", "TLS client certificate file")
 	flag.StringVar(&cfg.TLS.KeyFile, "key", "", "TLS client key file")
 	flag.StringVar(&cfg.TLS.CAFile, "cacert", "", "TLS CA certificate file")
@@ -257,7 +259,12 @@ func main() {
 
 	// Create separate client pool for watches to avoid starving write operations.
 	// Watch streams are long-lived and can saturate gRPC connections.
-	watchClients, err := createClients(cfg, numClients)
+	watchCfg := cfg
+	if watchEndpoints != "" {
+		watchCfg.Endpoints = strings.Split(watchEndpoints, ",")
+		fmt.Printf("Watch clients connect to %v\n", watchCfg.Endpoints)
+	}
+	watchClients, err := createClients(watchCfg, numClients)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to create watch clients: %v\n", err)
 		os.Exit(1)

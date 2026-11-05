@@ -12,7 +12,9 @@
 #   PERF_REPS          repetitions per workload                (default 3)
 #   PERF_WORKLOADS     space-separated workload names          (default: all)
 #   PERF_STEP          measured duration per step              (default 20s)
-#   The admin dashboard/pprof listener binds 0.0.0.0:6060 on the app host for
+#   PERF_SRC           source tree the Dovetail image is built from; etcdbench
+#                      always comes from this checkout       (default: this checkout)
+#   The admin dashboard/pprof listener binds 0.0.0.0:6060 (follower: 6061) on the app host for
 #   monitoring during runs (conflicts with a running dovetail.service, hence:)
 #   PERF_STOP_SERVICE  systemd unit on the app host to stop for the session
 #                      and restart afterwards; empty to skip    (default dovetail.service)
@@ -36,9 +38,11 @@ APP_SSH=${PERF_APP_SSH:?set PERF_APP_SSH to the ssh target that runs Dovetail}
 REPS=${PERF_REPS:-3}
 STEP=${PERF_STEP:-20s}
 STOP_SERVICE=${PERF_STOP_SERVICE-dovetail.service}
-WORKLOADS=${PERF_WORKLOADS:-"cas-serial cas-sweep get-lin paginate watchlat watchcreate cas-longrun"}
+WORKLOADS=${PERF_WORKLOADS:-"cas-serial cas-sweep get-lin paginate watchlat watchlat-follower watchcreate cas-longrun"}
+SRC=$(cd "${PERF_SRC:-$ROOT}" && pwd)
 REMOTE_DIR='~/dovetail-perf'
 PORT=23379
+FOLLOWER_PORT=23380
 CERTS="$OUT/certs"
 export GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
 
@@ -49,13 +53,13 @@ pgsql() { pg "sudo -u postgres psql -v ON_ERROR_STOP=1 -At $*"; }
 
 mkdir -p "$OUT/$LABEL" "$OUT/bin"
 
-SHA=$(git -C "$ROOT" rev-parse --short HEAD)
+SHA=$(git -C "$SRC" rev-parse --short HEAD)
 IMAGE="dovetail-perf:$SHA"
-if [[ -n "$(git -C "$ROOT" status --porcelain)" ]]; then
+if [[ -n "$(git -C "$SRC" status --porcelain)" ]]; then
 	IMAGE="$IMAGE-dirty"
 fi
 echo "==> building $IMAGE"
-docker build -q -t "$IMAGE" "$ROOT" >/dev/null
+docker build -q -t "$IMAGE" "$SRC" >/dev/null
 if ! app docker image inspect "$IMAGE" >/dev/null 2>&1 || [[ "$IMAGE" == *-dirty ]]; then
 	echo "==> copying $IMAGE to $APP_SSH"
 	docker save "$IMAGE" | gzip -1 | app 'gunzip | docker load -q' >/dev/null
@@ -86,7 +90,7 @@ printf 'postgres://dovetail_perf:%s@$PG_ADDR:5432/dovetail_perf?sslmode=require\
 chmod 644 $REMOTE_DIR/dsn"
 
 restore_service() {
-	app "docker rm -f dovetail-perf >/dev/null 2>&1 || true"
+	app "docker rm -f dovetail-perf dovetail-perf-2 >/dev/null 2>&1 || true"
 	if [[ -n "$STOP_SERVICE" ]]; then
 		echo "==> restarting $STOP_SERVICE on $APP_SSH"
 		app "sudo systemctl start $STOP_SERVICE" || true
@@ -110,6 +114,8 @@ workload_args() {
 	get-lin) echo "--micro-workload get --micro-concurrency 1,16,64,256" ;;
 	paginate) echo "--micro-workload paginate --micro-keys 50000 --micro-page-limit 500 --micro-iterations 10" ;;
 	watchlat) echo "--micro-workload watchlat --micro-idle-prefixes 100 --micro-write-qps 50" ;;
+	# Writes go to the leader; the watch runs on a second instance (follower).
+	watchlat-follower) echo "--micro-workload watchlat --micro-idle-prefixes 100 --micro-write-qps 50 --watch-endpoints 127.0.0.1:$FOLLOWER_PORT" ;;
 	watchcreate) echo "--micro-workload watchcreate --micro-iterations 2000 --micro-create-workers 16" ;;
 	*) echo "unknown workload $1" >&2; return 1 ;;
 	esac
@@ -122,29 +128,47 @@ reset_db() {
 	pgsql -q -d dovetail_perf -c "'CREATE EXTENSION pg_stat_statements'" >/dev/null
 }
 
-start_dovetail() {
-	app "set -e; docker rm -f dovetail-perf >/dev/null 2>&1 || true
-docker run --rm --network host --entrypoint /dovetail-ctl -e GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn \
-  -v $REMOTE_DIR/dsn:/etc/dovetail/dsn:ro $IMAGE \
-  db fencing-init --confirm-offline --dsn=\"\$(cat $REMOTE_DIR/dsn)\" >/dev/null
-docker run -d --name dovetail-perf --network host -e LOG_LEVEL=WARN \
+needs_follower() { [[ "$1" == *-follower ]]; }
+
+# run_instance <container> <client-port> <grpc-port> <admin-port>
+run_instance() {
+	app "set -e; docker run -d --name $1 --network host -e LOG_LEVEL=WARN \
   -e DOVETAIL_POSTGRES_DSN_FILE=/etc/dovetail/dsn \
   -v $REMOTE_DIR/dsn:/etc/dovetail/dsn:ro -v $REMOTE_DIR/certs:/etc/dovetail/certs:ro $IMAGE \
-  --port=$PORT --backend=postgres --grpc-address=127.0.0.1:50052 --pprof-address=0.0.0.0 \
+  --port=$2 --backend=postgres --grpc-address=127.0.0.1:$3 --pprof-address=0.0.0.0 --pprof-port=$4 \
   --max-range-response-bytes=268435456 --range-max-inflight=8 --latest-direct-range-max-inflight=16 \
   --latest-direct-range-encoded-budget-bytes=536870912 \
   --client-cert-auth --trusted-ca-file=/etc/dovetail/certs/ca.crt --trusted-ca-key=/etc/dovetail/certs/ca.key \
   --cert-file=/etc/dovetail/certs/server.crt --key-file=/etc/dovetail/certs/server.key >/dev/null"
+}
+
+# wait_ready <client-port> <container>
+wait_ready() {
 	for _ in $(seq 1 120); do
-		if app "$BENCH --micro-workload get --micro-keys 1 --micro-concurrency 1 --micro-step-duration 100ms \
---micro-warmup 0s --micro-prefix /perf-ready/" >/dev/null 2>&1; then
+		if app "${BENCH/--endpoints 127.0.0.1:$PORT/--endpoints 127.0.0.1:$1} --micro-workload get --micro-keys 1 \
+--micro-concurrency 1 --micro-step-duration 100ms --micro-warmup 0s --micro-prefix /perf-ready/" >/dev/null 2>&1; then
 			return 0
 		fi
 		sleep 1
 	done
-	echo "dovetail did not become ready" >&2
-	app "docker logs --tail 50 dovetail-perf" >&2
+	echo "$2 did not become ready" >&2
+	app "docker logs --tail 50 $2" >&2
 	return 1
+}
+
+# start_dovetail <workload>: the first instance becomes the revision leader
+# before any follower starts.
+start_dovetail() {
+	app "set -e; docker rm -f dovetail-perf dovetail-perf-2 >/dev/null 2>&1 || true
+docker run --rm --network host --entrypoint /dovetail-ctl -e GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn \
+  -v $REMOTE_DIR/dsn:/etc/dovetail/dsn:ro $IMAGE \
+  db fencing-init --confirm-offline --dsn=\"\$(cat $REMOTE_DIR/dsn)\" >/dev/null"
+	run_instance dovetail-perf "$PORT" 50052 6060
+	wait_ready "$PORT" dovetail-perf
+	if needs_follower "$1"; then
+		run_instance dovetail-perf-2 "$FOLLOWER_PORT" 50053 6061
+		wait_ready "$FOLLOWER_PORT" dovetail-perf-2
+	fi
 }
 
 for wl in $WORKLOADS; do
@@ -152,9 +176,9 @@ for wl in $WORKLOADS; do
 		name="$wl-net-r$rep"
 		base="$OUT/$LABEL/$name"
 		echo "==> [$LABEL] $wl rep=$rep"
-		app "docker rm -f dovetail-perf >/dev/null 2>&1 || true"
+		app "docker rm -f dovetail-perf dovetail-perf-2 >/dev/null 2>&1 || true"
 		reset_db
-		start_dovetail
+		start_dovetail "$wl"
 		app "$BENCH $(workload_args "$wl") --micro-seed-only" >"$base.seed.log" 2>&1
 		pgsql -d dovetail_perf -c "'SELECT pg_stat_statements_reset()'" >/dev/null
 		app "$BENCH $(workload_args "$wl") --micro-skip-seed --micro-json $REMOTE_DIR/out/$name.json" 2>&1 |
@@ -166,6 +190,9 @@ for wl in $WORKLOADS; do
   FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = 'dovetail_perf')
   ORDER BY calls DESC LIMIT 60) t\"" >"$base.pgss.json"
 		app "docker logs dovetail-perf 2>&1 | tail -200" >"$base.server.log" 2>&1 || true
+		if needs_follower "$wl"; then
+			app "docker logs dovetail-perf-2 2>&1 | tail -200" >"$base.follower.log" 2>&1 || true
+		fi
 	done
 done
 echo "==> results in $OUT/$LABEL"
