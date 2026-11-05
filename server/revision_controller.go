@@ -113,6 +113,7 @@ func NewRevisionController(manager backend.RevisionManager, options RevisionCont
 	}
 	c.sequencer, err = NewFencedRevisionSequencer(manager, FencedRevisionSequencerOptions{
 		StuckWatermarkTimeout: options.RecoveryDetection,
+		ReservationBlock:      options.InitialReservation,
 		OnRecoveryRequest: func(event FencedRevisionRecoveryRequest) {
 			select {
 			case c.recovery <- event:

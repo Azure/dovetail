@@ -147,7 +147,7 @@ func TestFencedRevisionSequencerActivationValidation(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			m := &fencedTestManager{state: state}
-			s, err := NewFencedRevisionSequencer(m, FencedRevisionSequencerOptions{time.Hour, func(FencedRevisionRecoveryRequest) {}})
+			s, err := NewFencedRevisionSequencer(m, FencedRevisionSequencerOptions{StuckWatermarkTimeout: time.Hour, OnRecoveryRequest: func(FencedRevisionRecoveryRequest) {}})
 			require.NoError(t, err)
 			defer s.Close()
 			bad, reservation := state, r
@@ -157,7 +157,7 @@ func TestFencedRevisionSequencerActivationValidation(t *testing.T) {
 	}
 	t.Run("actual readiness required", func(t *testing.T) {
 		m := &fencedTestManager{state: state}
-		s, err := NewFencedRevisionSequencer(m, FencedRevisionSequencerOptions{time.Hour, func(FencedRevisionRecoveryRequest) {}})
+		s, err := NewFencedRevisionSequencer(m, FencedRevisionSequencerOptions{StuckWatermarkTimeout: time.Hour, OnRecoveryRequest: func(FencedRevisionRecoveryRequest) {}})
 		require.NoError(t, err)
 		defer s.Close()
 		m.state.Ready = true
@@ -171,6 +171,53 @@ func TestFencedRevisionSequencerActivationValidation(t *testing.T) {
 		require.Equal(t, 1, m.readyCalls)
 		require.ErrorIs(t, s.InstallTerm(t.Context(), state, r), backend.ErrRevisionAdmissionClosed)
 	})
+}
+
+func TestFencedRevisionSequencerReservationBlock(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		block        int64
+		counts       []int64
+		wantReserves []int64
+		wantReserved int64
+	}{
+		{name: "block covers many allocations", block: 50, counts: []int64{6, 7, 1, 1}, wantReserves: []int64{50}, wantReserved: 160},
+		{name: "large allocation exceeds block", block: 5, counts: []int64{6, 20}, wantReserves: []int64{16}, wantReserved: 126},
+		{name: "zero block reserves the shortfall", block: 0, counts: []int64{6, 7, 1}, wantReserves: []int64{3, 1}, wantReserved: 114},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			state, r := fencedTestActivation(1, 100, 10)
+			m := &fencedTestManager{state: state}
+			s, err := NewFencedRevisionSequencer(m, FencedRevisionSequencerOptions{StuckWatermarkTimeout: time.Hour,
+				ReservationBlock: tt.block, OnRecoveryRequest: func(FencedRevisionRecoveryRequest) {}})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, s.Close()) })
+			require.NoError(t, s.InstallTerm(t.Context(), state, r))
+			require.NoError(t, s.MarkReady(t.Context(), state.Claim, state.Token))
+			next := int64(101)
+			for _, n := range tt.counts {
+				a, err := s.Allocate(t.Context(), state.Token, n)
+				require.NoError(t, err)
+				require.Equal(t, backend.RevisionReservation{Token: state.Token, Start: next, EndExclusive: next + n}, a)
+				next += n
+			}
+			require.Equal(t, tt.wantReserves, m.reserves)
+			got, err := s.State(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, tt.wantReserved, got.ReservedThrough)
+			require.Equal(t, m.state.ReservedThrough, got.ReservedThrough, "local and durable reservations agree")
+		})
+	}
+}
+
+func TestFencedRevisionSequencerRejectsNegativeReservationBlock(t *testing.T) {
+	t.Parallel()
+	_, err := NewFencedRevisionSequencer(&fencedTestManager{}, FencedRevisionSequencerOptions{StuckWatermarkTimeout: time.Hour,
+		ReservationBlock: -1, OnRecoveryRequest: func(FencedRevisionRecoveryRequest) {}})
+	require.ErrorIs(t, err, backend.ErrRevisionLimit)
 }
 
 func TestFencedRevisionSequencerExactReservationAndAtomicCompletion(t *testing.T) {
@@ -565,7 +612,7 @@ func TestFencedRevisionSequencerMaximumRevision(t *testing.T) {
 	t.Parallel()
 	state, reservation := fencedTestActivation(1, math.MaxInt64-3, 1)
 	m := &fencedTestManager{state: state}
-	s, err := NewFencedRevisionSequencer(m, FencedRevisionSequencerOptions{time.Hour, func(FencedRevisionRecoveryRequest) {}})
+	s, err := NewFencedRevisionSequencer(m, FencedRevisionSequencerOptions{StuckWatermarkTimeout: time.Hour, OnRecoveryRequest: func(FencedRevisionRecoveryRequest) {}})
 	require.NoError(t, err)
 	defer s.Close()
 	require.NoError(t, s.InstallTerm(t.Context(), state, reservation))
@@ -612,11 +659,11 @@ func TestFencedRevisionSequencerRecoveryQueueNeverDrops(t *testing.T) {
 
 func TestFencedRevisionSequencerOptions(t *testing.T) {
 	t.Parallel()
-	for _, options := range []FencedRevisionSequencerOptions{{}, {StuckWatermarkTimeout: time.Second}, {OnRecoveryRequest: func(FencedRevisionRecoveryRequest) {}}, {-time.Second, func(FencedRevisionRecoveryRequest) {}}} {
+	for _, options := range []FencedRevisionSequencerOptions{{}, {StuckWatermarkTimeout: time.Second}, {OnRecoveryRequest: func(FencedRevisionRecoveryRequest) {}}, {StuckWatermarkTimeout: -time.Second, OnRecoveryRequest: func(FencedRevisionRecoveryRequest) {}}} {
 		_, err := NewFencedRevisionSequencer(&fencedTestManager{}, options)
 		require.ErrorIs(t, err, backend.ErrRevisionLimit)
 	}
-	_, err := NewFencedRevisionSequencer(nil, FencedRevisionSequencerOptions{time.Second, func(FencedRevisionRecoveryRequest) {}})
+	_, err := NewFencedRevisionSequencer(nil, FencedRevisionSequencerOptions{StuckWatermarkTimeout: time.Second, OnRecoveryRequest: func(FencedRevisionRecoveryRequest) {}})
 	require.ErrorIs(t, err, backend.ErrRevisionLimit)
 }
 
