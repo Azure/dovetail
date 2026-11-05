@@ -52,6 +52,17 @@ type RevisionObserver struct {
 	cancel          context.CancelFunc
 	started, closed bool
 	wg              sync.WaitGroup
+
+	// Barrier rounds: barrierNext collects readers until a round starts, so
+	// every round begins after all of its readers arrived.
+	barrierMu      sync.Mutex
+	barrierRunning bool
+	barrierNext    *barrierRound
+}
+
+type barrierRound struct {
+	done chan struct{}
+	err  error
 }
 
 func NewRevisionObserver(provider backend.RevisionDiscoveryProvider, options RevisionObserverOptions) (*RevisionObserver, error) {
@@ -173,6 +184,63 @@ func (o *RevisionObserver) Refresh(ctx context.Context) error {
 		o.options.OnInvalid(err)
 	}
 	return err
+}
+
+// Barrier returns after a load that began after the call, which is what a
+// linearizable read needs. Concurrent callers share loads: callers arriving
+// while a load runs join the next round, which starts when that load ends,
+// so at most one round is in flight and one is gathering. A caller's context
+// bounds only its wait; the round's load is bounded by the observer.
+func (o *RevisionObserver) Barrier(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	o.barrierMu.Lock()
+	round := o.barrierNext
+	if round == nil {
+		round = &barrierRound{done: make(chan struct{})}
+		o.barrierNext = round
+	}
+	if !o.barrierRunning {
+		// Add under the lifecycle lock so Close cannot finish before the runner.
+		o.mu.Lock()
+		if o.closed {
+			o.mu.Unlock()
+			o.barrierNext = nil
+			o.barrierMu.Unlock()
+			return ErrRevisionObserverClosed
+		}
+		o.wg.Add(1)
+		o.mu.Unlock()
+		o.barrierRunning = true
+		go o.runBarrierRounds()
+	}
+	o.barrierMu.Unlock()
+	select {
+	case <-round.done:
+		return round.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// runBarrierRounds runs gathered rounds back to back and exits when none is
+// waiting. Close cancels o.ctx, which fails any remaining round promptly.
+func (o *RevisionObserver) runBarrierRounds() {
+	defer o.wg.Done()
+	for {
+		o.barrierMu.Lock()
+		round := o.barrierNext
+		if round == nil {
+			o.barrierRunning = false
+			o.barrierMu.Unlock()
+			return
+		}
+		o.barrierNext = nil
+		o.barrierMu.Unlock()
+		round.err = o.Refresh(o.ctx)
+		close(round.done)
+	}
 }
 
 func (o *RevisionObserver) notifyLocked() {

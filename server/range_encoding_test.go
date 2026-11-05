@@ -614,7 +614,10 @@ func TestRangeEncodingZeroPrefixWire(t *testing.T) {
 			observed := make(chan bool, 1)
 			o, err := NewRevisionObserver(readDiscoveryFunc(func(ctx context.Context) (backend.RevisionDiscovery, error) {
 				loads.Add(1)
-				admitted := directRangeCarrierFromContext(ctx) != nil && s.rangeEncodingMetrics.lifecycleActive.Load() == 1 && s.rangeEncodingMetrics.reservedBytes.Load() == reservation
+				// The barrier load runs while the request holds its admission. Loads are
+				// shared across concurrent readers, so they run on the observer's context
+				// rather than the request's.
+				admitted := s.rangeEncodingMetrics.lifecycleActive.Load() == 1 && s.rangeEncodingMetrics.reservedBytes.Load() == reservation
 				observed <- admitted
 				state, _ := fencedTestActivation(1, 0, 10)
 				state.Ready = true
