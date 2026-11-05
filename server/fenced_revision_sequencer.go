@@ -46,6 +46,12 @@ type FencedRevisionSequencerOptions struct {
 	// recovery controller. It must not perform SQL or call Close (which joins
 	// this callback worker). The parent owns recovery and durable admission.
 	OnRecoveryRequest func(FencedRevisionRecoveryRequest)
+	// ReservationBlock is the minimum size of a reservation extension. Zero
+	// reserves only the shortfall, which costs a durable round trip per
+	// allocation once the activation reservation is spent. A block never
+	// exceeds what activation already reserves, so failover gaps keep their
+	// existing bound.
+	ReservationBlock int64
 }
 
 type fencedRevisionInterval struct{ start, end int64 } // end is exclusive
@@ -110,7 +116,7 @@ type FencedRevisionSequencer struct {
 }
 
 func NewFencedRevisionSequencer(manager backend.RevisionManager, options FencedRevisionSequencerOptions) (*FencedRevisionSequencer, error) {
-	if manager == nil || options.StuckWatermarkTimeout <= 0 || options.OnRecoveryRequest == nil {
+	if manager == nil || options.StuckWatermarkTimeout <= 0 || options.OnRecoveryRequest == nil || options.ReservationBlock < 0 {
 		return nil, backend.ErrRevisionLimit
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -389,11 +395,15 @@ func (s *FencedRevisionSequencer) Allocate(ctx context.Context, token backend.Re
 		}
 	}
 	start, end, reservedEnd := t.next, t.next+count, t.end
+	newEnd := max(reservedEnd, end)
+	if block := s.options.ReservationBlock; end > reservedEnd && block > end-reservedEnd && block <= math.MaxInt64-reservedEnd {
+		newEnd = reservedEnd + block // extend a block at a time, never past MaxInt64
+	}
 	s.mu.Unlock()
 	if end > reservedEnd {
-		extension, reserveErr := s.manager.ReserveRevisions(dbCtx, token, end-reservedEnd)
+		extension, reserveErr := s.manager.ReserveRevisions(dbCtx, token, newEnd-reservedEnd)
 		err = reserveErr
-		if err == nil && (extension.Token != token || extension.Start != reservedEnd || extension.EndExclusive != end) {
+		if err == nil && (extension.Token != token || extension.Start != reservedEnd || extension.EndExclusive != newEnd) {
 			err = backend.ErrRevisionToken
 		}
 		s.mu.Lock()
@@ -418,7 +428,7 @@ func (s *FencedRevisionSequencer) Allocate(ctx context.Context, token backend.Re
 		}
 		return result, err
 	}
-	t.end = max(reservedEnd, end)
+	t.end = newEnd
 	t.state.ReservedThrough = t.end - 1
 	t.next = end
 	t.pending = append(t.pending, fencedRevisionAllocation{fencedRevisionInterval{start, end}, time.Now()})
