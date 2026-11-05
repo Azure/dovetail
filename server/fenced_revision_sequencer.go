@@ -70,6 +70,7 @@ type fencedRevisionTerm struct {
 	next, end           int64
 	pending             []fencedRevisionAllocation
 	completed           []fencedRevisionInterval
+	publishWaiters      int // MarkComplete callers with accepted, unpublished completions
 	wake                chan struct{}
 	announcementClaimed bool // one shot for this term; MarkReady never resets it
 }
@@ -255,6 +256,27 @@ func (s *FencedRevisionSequencer) checkStuck(now time.Time) {
 		}
 		logger.Warn("revision allocation stuck", "phase", "allocation", "epoch", t.state.Token.Epoch, "missing_revision", missing, "oldest_age", now.Sub(issued), "visible_revision", t.state.VisibleRevision, "publication_target", t.publicationTarget, "publication_busy", t.publicationBusy, "publication_elapsed", publicationElapsed, "publication_deadline", publicationDeadline, "allocated_through", t.next-1)
 		s.retireLocked(t, FencedRevisionStuckAllocation)
+		return
+	}
+	// Completions accepted for a group publish whose waiters all gave up
+	// have no publisher. Treat them like an incomplete allocation of the
+	// same age, as before group commit.
+	if t.publishWaiters > 0 || (t.publication != nil && t.publication.active) {
+		return
+	}
+	target := contiguousCompletionTarget(t.completed, t.state.VisibleRevision)
+	if target == t.state.VisibleRevision {
+		return
+	}
+	for _, allocation := range t.pending {
+		if allocation.end-1 <= t.state.VisibleRevision {
+			continue
+		}
+		if now.Sub(allocation.issued) > s.options.StuckWatermarkTimeout {
+			logger.Warn("revision completion unpublished", "phase", "publication", "epoch", t.state.Token.Epoch, "visible_revision", t.state.VisibleRevision, "completed_through", target, "oldest_age", now.Sub(allocation.issued))
+			s.retireLocked(t, FencedRevisionStuckAllocation)
+		}
+		return
 	}
 }
 
@@ -450,6 +472,25 @@ func (s *FencedRevisionSequencer) MarkComplete(ctx context.Context, token backen
 	}
 	dbCtx, cancel := s.termContext(ctx, t)
 	defer cancel()
+	// Accept completions before queueing for publication, so one publish
+	// covers every completion accepted while the previous one was in flight
+	// (group commit).
+	s.mu.Lock()
+	target, err := s.acceptCompletionsLocked(t, dbCtx, revisions)
+	s.mu.Unlock()
+	if err != nil || target == 0 {
+		return err
+	}
+	// While any waiter remains, accepted completions will be published; the
+	// stuck check retires a term whose completions every waiter abandoned.
+	s.mu.Lock()
+	t.publishWaiters++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		t.publishWaiters--
+		s.mu.Unlock()
+	}()
 	select {
 	case s.completeGate <- struct{}{}:
 		defer func() { <-s.completeGate }()
@@ -465,43 +506,11 @@ func (s *FencedRevisionSequencer) MarkComplete(ctx context.Context, token backen
 		s.mu.Unlock()
 		return err
 	}
-	for _, revision := range revisions {
-		if revision <= t.state.Floor || revision >= t.next {
-			s.mu.Unlock()
-			return backend.ErrRevisionLimit
-		}
-	}
-	// Scratch is bounded at 8192 intervals and cannot mutate accepted state.
-	scratch := make([]fencedRevisionInterval, 0, len(t.completed)+len(revisions))
-	scratch = append(scratch, t.completed...)
-	for _, revision := range revisions {
-		if revision > t.state.VisibleRevision {
-			scratch = append(scratch, fencedRevisionInterval{revision, revision + 1})
-		}
-	}
-	sort.Slice(scratch, func(i, j int) bool { return scratch[i].start < scratch[j].start })
-	merged := scratch[:0]
-	for _, interval := range scratch {
-		if len(merged) == 0 || interval.start > merged[len(merged)-1].end {
-			merged = append(merged, interval)
-		} else {
-			merged[len(merged)-1].end = max(merged[len(merged)-1].end, interval.end)
-		}
-	}
-	if len(merged) > FencedRevisionCompletionLimit {
-		s.retireLocked(t, FencedRevisionCompletionBudget)
+	if t.state.VisibleRevision >= target {
 		s.mu.Unlock()
-		return backend.ErrRevisionLimit
+		return nil // an earlier publish covered these completions durably
 	}
-	t.completed = merged
-	target := t.state.VisibleRevision
-	if len(merged) > 0 && merged[0].start == target+1 {
-		target = merged[0].end - 1
-	}
-	if target == t.state.VisibleRevision {
-		s.mu.Unlock()
-		return nil
-	}
+	target = contiguousCompletionTarget(t.completed, t.state.VisibleRevision)
 	t.publicationTarget, t.publicationBusy = target, true
 	publicationCtx, publicationCancel := context.WithTimeout(dbCtx, backend.RevisionOperationTimeout)
 	p := &fencedRevisionPublication{ctx: publicationCtx, cancel: publicationCancel, started: time.Now(), target: target, active: true}
@@ -535,7 +544,7 @@ func (s *FencedRevisionSequencer) MarkComplete(ctx context.Context, token backen
 	}
 	s.finishPublicationLocked(t)
 	t.state.VisibleRevision = target
-	t.completed = t.completed[1:]
+	t.completed = trimCompletedThrough(t.completed, target)
 	n := 0
 	for n < len(t.pending) && t.pending[n].end-1 <= target {
 		n++
@@ -544,6 +553,73 @@ func (s *FencedRevisionSequencer) MarkComplete(ctx context.Context, token backen
 	close(t.wake)
 	t.wake = make(chan struct{})
 	return nil
+}
+
+// acceptCompletionsLocked merges revisions into the term's completed set and
+// returns the contiguous target they require, or zero when no publication is
+// needed (already visible, or not yet contiguous).
+func (s *FencedRevisionSequencer) acceptCompletionsLocked(t *fencedRevisionTerm, dbCtx context.Context, revisions []int64) (int64, error) {
+	if s.term != t || t.ctx.Err() != nil || !t.state.Ready {
+		return 0, backend.ErrRevisionAdmissionClosed
+	}
+	if err := dbCtx.Err(); err != nil {
+		return 0, err
+	}
+	for _, revision := range revisions {
+		if revision <= t.state.Floor || revision >= t.next {
+			return 0, backend.ErrRevisionLimit
+		}
+	}
+	// Scratch is bounded at 8192 intervals and cannot mutate accepted state.
+	scratch := make([]fencedRevisionInterval, 0, len(t.completed)+len(revisions))
+	scratch = append(scratch, t.completed...)
+	for _, revision := range revisions {
+		if revision > t.state.VisibleRevision {
+			scratch = append(scratch, fencedRevisionInterval{revision, revision + 1})
+		}
+	}
+	sort.Slice(scratch, func(i, j int) bool { return scratch[i].start < scratch[j].start })
+	merged := scratch[:0]
+	for _, interval := range scratch {
+		if len(merged) == 0 || interval.start > merged[len(merged)-1].end {
+			merged = append(merged, interval)
+		} else {
+			merged[len(merged)-1].end = max(merged[len(merged)-1].end, interval.end)
+		}
+	}
+	if len(merged) > FencedRevisionCompletionLimit {
+		s.retireLocked(t, FencedRevisionCompletionBudget)
+		return 0, backend.ErrRevisionLimit
+	}
+	t.completed = merged
+	target := contiguousCompletionTarget(merged, t.state.VisibleRevision)
+	if target == t.state.VisibleRevision {
+		return 0, nil
+	}
+	return target, nil
+}
+
+// contiguousCompletionTarget returns the highest revision completed without
+// a gap above visible.
+func contiguousCompletionTarget(completed []fencedRevisionInterval, visible int64) int64 {
+	if len(completed) > 0 && completed[0].start == visible+1 {
+		return completed[0].end - 1
+	}
+	return visible
+}
+
+// trimCompletedThrough drops completed revisions at or below target, keeping
+// any merged past it while the publication was in flight.
+func trimCompletedThrough(completed []fencedRevisionInterval, target int64) []fencedRevisionInterval {
+	n := 0
+	for n < len(completed) && completed[n].end-1 <= target {
+		n++
+	}
+	completed = completed[n:]
+	if len(completed) > 0 && completed[0].start <= target {
+		completed[0].start = target + 1
+	}
+	return completed
 }
 
 func revisionOperationFailureReason(err error) FencedRevisionRecoveryReason {
