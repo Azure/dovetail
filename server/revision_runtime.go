@@ -295,6 +295,7 @@ func (s *Store) openFenced(ctx context.Context) error {
 		}
 	}()
 	s.startCompactionListener(ctx)
+	s.startWatermarkNotify(ctx)
 	return nil
 }
 
