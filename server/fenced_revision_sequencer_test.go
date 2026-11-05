@@ -676,3 +676,119 @@ func TestFencedRevisionSequencerRejectsRegressingActivationFloor(t *testing.T) {
 	m.mu.Unlock()
 	require.ErrorIs(t, s.InstallTerm(t.Context(), state, r), backend.ErrRevisionAdmissionClosed)
 }
+
+func fencedTestPublishWaiters(s *FencedRevisionSequencer) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.term.publishWaiters
+}
+
+// Completions accepted while a publish is in flight share the next publish,
+// including revisions contiguous with the in-flight target.
+func TestFencedRevisionSequencerGroupCommitsPublication(t *testing.T) {
+	t.Parallel()
+	s, m, token, _ := newFencedTestSequencer(t, 10)
+	for range 5 {
+		_, err := s.Allocate(t.Context(), token, 1)
+		require.NoError(t, err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	m.publishHook = func(context.Context, int64) error {
+		once.Do(func() { close(entered); <-release })
+		return nil
+	}
+	results := make(chan error, 5)
+	go func() { results <- s.MarkComplete(t.Context(), token, []int64{101}) }()
+	<-entered
+	for _, revision := range []int64{102, 103, 104, 105} {
+		go func() { results <- s.MarkComplete(t.Context(), token, []int64{revision}) }()
+	}
+	require.Eventually(t, func() bool { return fencedTestPublishWaiters(s) == 5 }, 5*time.Second, time.Millisecond)
+	close(release)
+	for range 5 {
+		require.NoError(t, <-results)
+	}
+	m.mu.Lock()
+	require.Equal(t, []int64{101, 105}, m.publications, "one publish covers every completion that waited")
+	m.mu.Unlock()
+	state, err := s.State(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, int64(105), state.VisibleRevision)
+	require.Zero(t, fencedTestPublishWaiters(s))
+}
+
+// A canceled waiter leaves its completion accepted. Without another writer,
+// the stuck check retires the term after the usual timeout.
+func TestFencedRevisionSequencerAbandonedCompletionRetires(t *testing.T) {
+	t.Parallel()
+	s, m, token, events := newFencedTestSequencer(t, 10)
+	for range 2 {
+		_, err := s.Allocate(t.Context(), token, 1)
+		require.NoError(t, err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	m.publishHook = func(context.Context, int64) error {
+		once.Do(func() { close(entered); <-release })
+		return nil
+	}
+	first := make(chan error, 1)
+	go func() { first <- s.MarkComplete(t.Context(), token, []int64{101}) }()
+	<-entered
+	ctx, cancel := context.WithCancel(t.Context())
+	second := make(chan error, 1)
+	go func() { second <- s.MarkComplete(ctx, token, []int64{102}) }()
+	require.Eventually(t, func() bool { return fencedTestPublishWaiters(s) == 2 }, 5*time.Second, time.Millisecond)
+	cancel()
+	require.ErrorIs(t, <-second, context.Canceled)
+	close(release)
+	require.NoError(t, <-first)
+
+	s.checkStuck(time.Now()) // young: no retirement yet
+	state, err := s.State(t.Context())
+	require.NoError(t, err)
+	require.True(t, state.Ready)
+	require.Equal(t, int64(101), state.VisibleRevision)
+
+	s.checkStuck(time.Now().Add(2 * time.Hour))
+	require.Equal(t, FencedRevisionStuckAllocation, fencedTestEvent(t, events).Reason)
+	state, err = s.State(t.Context())
+	require.NoError(t, err)
+	require.False(t, state.Ready)
+}
+
+// A later writer publishes completions that an earlier waiter abandoned.
+func TestFencedRevisionSequencerLaterWriterPublishesAbandonedCompletion(t *testing.T) {
+	t.Parallel()
+	s, m, token, _ := newFencedTestSequencer(t, 10)
+	for range 3 {
+		_, err := s.Allocate(t.Context(), token, 1)
+		require.NoError(t, err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	m.publishHook = func(context.Context, int64) error {
+		once.Do(func() { close(entered); <-release })
+		return nil
+	}
+	first := make(chan error, 1)
+	go func() { first <- s.MarkComplete(t.Context(), token, []int64{101}) }()
+	<-entered
+	ctx, cancel := context.WithCancel(t.Context())
+	second := make(chan error, 1)
+	go func() { second <- s.MarkComplete(ctx, token, []int64{102}) }()
+	require.Eventually(t, func() bool { return fencedTestPublishWaiters(s) == 2 }, 5*time.Second, time.Millisecond)
+	cancel()
+	require.ErrorIs(t, <-second, context.Canceled)
+	close(release)
+	require.NoError(t, <-first)
+	require.NoError(t, s.MarkComplete(t.Context(), token, []int64{103}))
+	state, err := s.State(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, int64(103), state.VisibleRevision)
+	s.checkStuck(time.Now().Add(2 * time.Hour))
+	state, err = s.State(t.Context())
+	require.NoError(t, err)
+	require.True(t, state.Ready)
+}

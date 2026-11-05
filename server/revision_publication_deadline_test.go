@@ -169,7 +169,7 @@ func TestPublicationDeadlineRetiresIgnoringManager(t *testing.T) {
 
 func TestPublicationDoesNotProtectGenuineHoles(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"partial allocation", "higher allocation", "completion gate waiter", "partial ACK"} {
+	for _, mode := range []string{"partial allocation", "higher allocation", "partial ACK"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, m, token, events := publicationTestSequencer(t)
@@ -191,12 +191,6 @@ func TestPublicationDoesNotProtectGenuineHoles(t *testing.T) {
 				done := make(chan error, 1)
 				go func() { done <- s.MarkComplete(t.Context(), token, []int64{r.Start}) }()
 				<-entered
-				var waiter chan error
-				if mode == "completion gate waiter" {
-					waiter = make(chan error, 1)
-					go func() { waiter <- s.MarkComplete(t.Context(), token, []int64{r.Start + 1}) }()
-					synctest.Wait()
-				}
 				if mode == "partial ACK" {
 					time.Sleep(500 * time.Millisecond)
 					close(release)
@@ -217,12 +211,43 @@ func TestPublicationDoesNotProtectGenuineHoles(t *testing.T) {
 				} else {
 					require.Equal(t, r.Start, state.VisibleRevision)
 				}
-				if waiter != nil {
-					require.Error(t, <-waiter)
-				}
 			})
 		})
 	}
+}
+
+// A completion queued behind an in-flight publish is accepted, not a hole:
+// the stuck check leaves it to the publication's own deadline, and the next
+// publish covers it.
+func TestPublicationGateWaiterIsNotAHole(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, m, token, events := publicationTestSequencer(t)
+		defer s.Close()
+		r, err := s.Allocate(t.Context(), token, 2)
+		require.NoError(t, err)
+		issued := time.Now()
+		release := make(chan struct{})
+		entered := make(chan struct{}, 2)
+		m.publishHook = func(context.Context, int64) error { entered <- struct{}{}; <-release; return nil }
+		done := make(chan error, 1)
+		go func() { done <- s.MarkComplete(t.Context(), token, []int64{r.Start}) }()
+		<-entered
+		waiter := make(chan error, 1)
+		go func() { waiter <- s.MarkComplete(t.Context(), token, []int64{r.Start + 1}) }()
+		synctest.Wait()
+		time.Sleep(1100*time.Millisecond - time.Since(issued))
+		s.checkStuck(time.Now())
+		synctest.Wait()
+		require.Empty(t, events)
+		close(release)
+		require.NoError(t, <-done)
+		require.NoError(t, <-waiter)
+		state, err := s.State(t.Context())
+		require.NoError(t, err)
+		require.True(t, state.Ready)
+		require.Equal(t, r.EndExclusive-1, state.VisibleRevision)
+	})
 }
 
 func TestPublicationKnownAbortKeepsClassification(t *testing.T) {
