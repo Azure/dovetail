@@ -33,7 +33,7 @@ func (s *Store) AcquireReadRevision(ctx context.Context, serializable bool) (int
 		return s.SafeRevision(), nil
 	}
 	if !serializable {
-		if err := s.revisionObserver.Refresh(ctx); err != nil {
+		if err := s.revisionObserver.Barrier(ctx); err != nil {
 			return 0, err
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Azure/dovetail/backend"
@@ -186,4 +187,139 @@ func TestRevisionObserverPollsAndParentCancellation(t *testing.T) {
 	case <-waitCtx.Done():
 		t.Fatal("subscriber not closed")
 	}
+}
+
+// gatedProvider blocks each load until the test releases it and reports
+// how many loads have started.
+type gatedProvider struct {
+	mu      sync.Mutex
+	d       backend.RevisionDiscovery
+	err     error
+	started chan int
+	release chan struct{}
+	calls   int
+}
+
+func newGatedProvider() *gatedProvider {
+	return &gatedProvider{d: observerTestDiscovery(), started: make(chan int, 64), release: make(chan struct{})}
+}
+
+func (p *gatedProvider) LoadRevisionDiscovery(ctx context.Context) (backend.RevisionDiscovery, error) {
+	p.mu.Lock()
+	p.calls++
+	n := p.calls
+	p.mu.Unlock()
+	p.started <- n
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+		return backend.RevisionDiscovery{}, ctx.Err()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.d, p.err
+}
+
+func (p *gatedProvider) set(visible int64, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.d.State.VisibleRevision, p.d.State.ReservedThrough, p.err = visible, visible+10, err
+}
+
+func TestRevisionObserverBarrierCoalescesAfterArrival(t *testing.T) {
+	t.Parallel()
+	p := newGatedProvider()
+	o, err := NewRevisionObserver(p, RevisionObserverOptions{Interval: time.Hour})
+	require.NoError(t, err)
+	defer o.Close()
+
+	// Reader A starts load 1, which is held while more readers arrive.
+	first := make(chan error, 1)
+	go func() { first <- o.Barrier(t.Context()) }()
+	require.Equal(t, 1, <-p.started)
+
+	const late = 10
+	results := make(chan int64, late)
+	var wg sync.WaitGroup
+	for range late {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			assert.NoError(t, o.Barrier(t.Context()))
+			results <- o.VisibleRevision()
+		}()
+	}
+	// Every late reader has joined the gathering round once it is waiting.
+	require.Eventually(t, func() bool {
+		o.barrierMu.Lock()
+		defer o.barrierMu.Unlock()
+		return o.barrierNext != nil
+	}, time.Second, time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+
+	// Load 1 began before the late readers arrived, so it must not satisfy them.
+	p.release <- struct{}{}
+	require.NoError(t, <-first)
+	require.Equal(t, 2, <-p.started, "late readers share one new load")
+	p.set(105, nil)
+	p.release <- struct{}{}
+	wg.Wait()
+	close(results)
+	for got := range results {
+		assert.Equal(t, int64(105), got, "a late reader saw a load that began before it arrived")
+	}
+	p.mu.Lock()
+	assert.Equal(t, 2, p.calls)
+	p.mu.Unlock()
+	o.barrierMu.Lock()
+	assert.False(t, o.barrierRunning, "runner exits when no round is waiting")
+	o.barrierMu.Unlock()
+}
+
+func TestRevisionObserverBarrierErrorsAndCancellation(t *testing.T) {
+	t.Parallel()
+	p := newGatedProvider()
+	o, err := NewRevisionObserver(p, RevisionObserverOptions{Interval: time.Hour})
+	require.NoError(t, err)
+	defer o.Close()
+
+	// A canceled reader stops waiting; the shared load still serves others.
+	ctx, cancel := context.WithCancel(t.Context())
+	canceled := make(chan error, 1)
+	go func() { canceled <- o.Barrier(ctx) }()
+	require.Equal(t, 1, <-p.started)
+	other := make(chan error, 1)
+	go func() { other <- o.Barrier(t.Context()) }()
+	cancel()
+	require.ErrorIs(t, <-canceled, context.Canceled)
+	transient := errors.New("temporarily offline")
+	p.set(100, transient)
+	p.release <- struct{}{}
+	require.Equal(t, 2, <-p.started)
+	p.release <- struct{}{}
+	require.ErrorIs(t, <-other, transient, "round errors reach every reader")
+
+	require.ErrorIs(t, o.Barrier(func() context.Context { c, cancel := context.WithCancel(t.Context()); cancel(); return c }()), context.Canceled)
+	require.NoError(t, o.Close())
+	require.ErrorIs(t, o.Barrier(t.Context()), ErrRevisionObserverClosed)
+}
+
+// Close must not wait forever behind a barrier load, and must fail the
+// readers of any round it interrupts.
+func TestRevisionObserverBarrierClose(t *testing.T) {
+	t.Parallel()
+	p := newGatedProvider()
+	o, err := NewRevisionObserver(p, RevisionObserverOptions{Interval: time.Hour})
+	require.NoError(t, err)
+	result := make(chan error, 1)
+	go func() { result <- o.Barrier(t.Context()) }()
+	require.Equal(t, 1, <-p.started)
+	closed := make(chan struct{})
+	go func() { _ = o.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close blocked behind a barrier load")
+	}
+	require.Error(t, <-result)
 }
