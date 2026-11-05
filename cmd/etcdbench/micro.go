@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -39,6 +40,7 @@ type MicroConfig struct {
 	Iterations    int           // paginate: full lists; watchcreate: creates
 	IdlePrefixes  int           // watchlat: watched prefixes that receive no writes
 	WriteQPS      int           // watchlat: writes per second on the active prefix
+	Stalled       int           // watchlat: paused watchers on the active prefix during measurement
 	JSONOut       string        // optional path for machine-readable results
 	Label         string        // free-form label copied into results
 	WatchersPerOp int           // watchcreate: concurrent create workers
@@ -447,7 +449,7 @@ func microWatchLatency(ctx context.Context, clients, watchClients []*clientv3.Cl
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	fmt.Printf("micro/watchlat: %d idle prefixes + 1 active, %d writes/s\n", mc.IdlePrefixes, mc.WriteQPS)
+	fmt.Printf("micro/watchlat: %d idle prefixes + 1 active (%d stalled watchers), %d writes/s\n", mc.IdlePrefixes, mc.Stalled, mc.WriteQPS)
 
 	delivery, writes := &latencies{}, &latencies{}
 	var measuring atomic.Bool
@@ -483,6 +485,9 @@ func microWatchLatency(ctx context.Context, clients, watchClients []*clientv3.Cl
 		if !measuring.Load() && time.Now().After(warmEnd) {
 			measuring.Store(true)
 			start = time.Now()
+			if mc.Stalled > 0 {
+				go pauseWatchers(wctx, watchClients, active, mc.Stalled)
+			}
 		}
 		if time.Now().After(stop) || ctx.Err() != nil {
 			break
@@ -513,7 +518,7 @@ func microWatchLatency(ctx context.Context, clients, watchClients []*clientv3.Cl
 	cancel()
 	wg.Wait()
 	dr := delivery.result("watchlat", "delivery", 1, elapsed)
-	dr.Extra = map[string]float64{"idle_prefixes": float64(mc.IdlePrefixes)}
+	dr.Extra = map[string]float64{"idle_prefixes": float64(mc.IdlePrefixes), "stalled_watchers": float64(mc.Stalled)}
 	return []MicroResult{dr, writes.result("watchlat", "put", 1, elapsed)}, nil
 }
 
@@ -573,4 +578,31 @@ func microWatchCreate(ctx context.Context, clients, watchClients []*clientv3.Cli
 	wg.Wait()
 	elapsed := time.Since(start)
 	return []MicroResult{lat.result("watchcreate", "create", max(mc.WatchersPerOp, 1), elapsed)}, nil
+}
+
+// pauseWatchers models clients that stop reading (GC pause, CPU starvation,
+// network stall) on the measured pattern. Each round opens n watch streams
+// that never read; the server fills their buffers and ends them with its
+// send timeout, and the next round starts. Streams use other connections
+// than the measured watch so only server-side effects show.
+func pauseWatchers(ctx context.Context, watchClients []*clientv3.Client, prefix string, n int) {
+	create := &pb.WatchCreateRequest{Key: []byte(prefix), RangeEnd: []byte(clientv3.GetPrefixRangeEnd(prefix))}
+	for {
+		roundCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		for i := range n {
+			conn := watchClients[(i+1)%len(watchClients)].ActiveConnection()
+			stream, err := pb.NewWatchClient(conn).Watch(roundCtx)
+			if err == nil {
+				err = stream.Send(&pb.WatchRequest{RequestUnion: &pb.WatchRequest_CreateRequest{CreateRequest: create}})
+			}
+			if err != nil && ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "micro/watchlat: paused watch: %v\n", err)
+			}
+		}
+		<-roundCtx.Done()
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+	}
 }

@@ -116,6 +116,9 @@ workload_args() {
 	watchlat) echo "--micro-workload watchlat --micro-idle-prefixes 100 --micro-write-qps 50" ;;
 	# Writes go to the leader; the watch runs on a second instance (follower).
 	watchlat-follower) echo "--micro-workload watchlat --micro-idle-prefixes 100 --micro-write-qps 50 --watch-endpoints 127.0.0.1:$FOLLOWER_PORT" ;;
+	# During measurement a watcher on the active prefix stops reading every 8s;
+	# measures whether it holds back the measured watcher on the same pattern.
+	watchlat-stalled) echo "--micro-workload watchlat --micro-idle-prefixes 0 --micro-write-qps 200 --micro-value-size 32768 --micro-stalled-watchers 1 --micro-step-duration 40s" ;;
 	watchcreate) echo "--micro-workload watchcreate --micro-iterations 2000 --micro-create-workers 16" ;;
 	*) echo "unknown workload $1" >&2; return 1 ;;
 	esac
