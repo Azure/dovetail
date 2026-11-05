@@ -12,6 +12,14 @@
 #   PERF_REPS          repetitions per workload                (default 3)
 #   PERF_WORKLOADS     space-separated workload names          (default: all)
 #   PERF_STEP          measured duration per step              (default 20s)
+#   PERF_POST_SEED_SQL SQL run in the benchmark database after seeding and
+#                      before measuring, e.g. VACUUM ANALYZE      (default: none)
+#   PERF_TRACK_PLANNING 1 to record planning time in pg_stat_statements
+#                      (exported as plan_ms)                     (default: off)
+#   PERF_PPROF_SECONDS capture an N-second Dovetail CPU profile per rep,
+#                      starting 5s into the measured step         (default: off)
+#   PERF_WAIT_SAMPLE   1 to sample backend wait events every 20ms during the
+#                      measured step and record pg_stat_wal deltas (default: off)
 #   PERF_SRC           source tree the Dovetail image is built from; etcdbench
 #                      always comes from this checkout       (default: this checkout)
 #   The admin dashboard/pprof listener binds 0.0.0.0:6060 (follower: 6061) on the app host for
@@ -110,6 +118,7 @@ workload_args() {
 	case "$1" in
 	cas-serial) echo "--micro-workload cas --micro-concurrency 1" ;;
 	cas-sweep) echo "--micro-workload cas --micro-concurrency 16,64,256" ;;
+	cas-longrun1) echo "--micro-workload cas --micro-concurrency 1 --micro-preload-revisions 110000" ;;
 	cas-longrun) echo "--micro-workload cas --micro-concurrency 1,64 --micro-preload-revisions 110000" ;;
 	get-lin) echo "--micro-workload get --micro-concurrency 1,16,64,256" ;;
 	paginate) echo "--micro-workload paginate --micro-keys 50000 --micro-page-limit 500 --micro-iterations 10" ;;
@@ -129,6 +138,9 @@ reset_db() {
 	pgsql -q -c "'CREATE DATABASE dovetail_perf OWNER dovetail_perf'" >/dev/null
 	pgsql -q -c "'ALTER DATABASE dovetail_perf SET synchronous_commit = off'" >/dev/null
 	pgsql -q -d dovetail_perf -c "'CREATE EXTENSION pg_stat_statements'" >/dev/null
+	if [[ "${PERF_TRACK_PLANNING:-}" == 1 ]]; then
+		pgsql -q -c "'ALTER DATABASE dovetail_perf SET pg_stat_statements.track_planning = on'" >/dev/null
+	fi
 }
 
 needs_follower() { [[ "$1" == *-follower ]]; }
@@ -183,12 +195,41 @@ for wl in $WORKLOADS; do
 		reset_db
 		start_dovetail "$wl"
 		app "$BENCH $(workload_args "$wl") --micro-seed-only" >"$base.seed.log" 2>&1
+		if [[ -n "${PERF_POST_SEED_SQL:-}" ]]; then
+			pgsql -d dovetail_perf -c "'$PERF_POST_SEED_SQL'" >/dev/null
+		fi
 		pgsql -d dovetail_perf -c "'SELECT pg_stat_statements_reset()'" >/dev/null
+		sampler=""
+		if [[ "${PERF_WAIT_SAMPLE:-}" == 1 ]]; then
+			pgsql -c "'SELECT wal_records, wal_fpi, wal_bytes FROM pg_stat_wal'" >"$base.wal.before"
+			# Sample backends of the benchmark database for 15s, starting 5s
+			# into the measured step.
+			(sleep 5 && pg "sudo -u postgres psql -At -d dovetail_perf -c \"CREATE TEMP TABLE s (t text, e text, st text);
+DO \\\$\\\$ BEGIN FOR i IN 1..750 LOOP
+  INSERT INTO s SELECT coalesce(wait_event_type, 'CPU'), coalesce(wait_event, '-'), state
+    FROM pg_stat_activity WHERE datname = 'dovetail_perf' AND pid <> pg_backend_pid() AND state <> 'idle';
+  PERFORM pg_sleep(0.02);
+END LOOP; END \\\$\\\$;
+SELECT count(*), t, e, st FROM s GROUP BY 2, 3, 4 ORDER BY 1 DESC;\"" >"$base.waits") &
+			sampler=$!
+		fi
+		profiler=""
+		if [[ -n "${PERF_PPROF_SECONDS:-}" ]]; then
+			(sleep 5 && app "curl -sf -o $REMOTE_DIR/out/$name.cpu.pprof \
+http://127.0.0.1:6060/debug/pprof/profile?seconds=$PERF_PPROF_SECONDS" &&
+				scp -q -o BatchMode=yes "$APP_SSH:dovetail-perf/out/$name.cpu.pprof" "$base.cpu.pprof") &
+			profiler=$!
+		fi
 		app "$BENCH $(workload_args "$wl") --micro-skip-seed --micro-json $REMOTE_DIR/out/$name.json" 2>&1 |
 			grep -v '"level":"warn"' | tee "$base.log"
+		[[ -z "$profiler" ]] || wait "$profiler" || echo "profile capture failed" >&2
+		if [[ -n "$sampler" ]]; then
+			wait "$sampler" || echo "wait sampling failed" >&2
+			pgsql -c "'SELECT wal_records, wal_fpi, wal_bytes FROM pg_stat_wal'" >"$base.wal.after"
+		fi
 		scp -q -o BatchMode=yes "$APP_SSH:dovetail-perf/out/$name.json" "$base.json"
 		pgsql -d dovetail_perf -c "\"SELECT coalesce(json_agg(t), '[]') FROM (
-  SELECT calls, round(total_exec_time::numeric, 2) AS total_ms, rows,
+  SELECT calls, round(total_exec_time::numeric, 2) AS total_ms, round(total_plan_time::numeric, 2) AS plan_ms, rows,
          left(regexp_replace(query, '\\s+', ' ', 'g'), 300) AS query
   FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = 'dovetail_perf')
   ORDER BY calls DESC LIMIT 60) t\"" >"$base.pgss.json"
