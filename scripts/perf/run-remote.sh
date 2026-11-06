@@ -132,6 +132,8 @@ workload_args() {
 	watchlat) echo "--micro-workload watchlat --micro-idle-prefixes 100 --micro-write-qps 50" ;;
 	# Writes go to the leader; the watch runs on a second instance (follower).
 	watchlat-follower) echo "--micro-workload watchlat --micro-idle-prefixes 100 --micro-write-qps 50 --watch-endpoints 127.0.0.1:$FOLLOWER_PORT" ;;
+	watchgap) echo "--mode watchgap --watchgap-rounds 300" ;;
+	watchgap-follower) echo "--mode watchgap --watchgap-rounds 300 --watch-endpoints 127.0.0.1:$FOLLOWER_PORT" ;;
 	# During measurement a watcher on the active prefix stops reading every 8s;
 	# measures whether it holds back the measured watcher on the same pattern.
 	watchlat-stalled) echo "--micro-workload watchlat --micro-idle-prefixes 0 --micro-write-qps 200 --micro-value-size 32768 --micro-stalled-watchers 1 --micro-step-duration 40s" ;;
@@ -227,6 +229,15 @@ for wl in $WORKLOADS; do
 		app "docker rm -f dovetail-perf dovetail-perf-2 >/dev/null 2>&1 || true"
 		reset_db
 		start_dovetail "$wl"
+		if [[ "$wl" == watchgap* ]]; then
+			# Bound the run: a watch that is never created blocks a round forever.
+			app "timeout 30m $BENCH $(workload_args "$wl")" 2>&1 | grep -v '"level":"warn"' | tee "$base.log" | grep -E "watchgap" || true
+			app "docker logs dovetail-perf 2>&1 | tail -300" >"$base.server.log" 2>&1 || true
+			if needs_follower "$wl"; then
+				app "docker logs dovetail-perf-2 2>&1 | tail -300" >"$base.follower.log" 2>&1 || true
+			fi
+			continue
+		fi
 		if [[ "$wl" == crash ]]; then
 			crash_cycle "$name" "$base"
 			continue
