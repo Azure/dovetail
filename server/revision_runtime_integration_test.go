@@ -519,6 +519,86 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 			read := func(key string) *etcdserverpb.RequestOp {
 				return &etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestRange{RequestRange: &etcdserverpb.RangeRequest{Key: []byte(key)}}}
 			}
+			// A command's own error fails only that command, not the others
+			// batched with it.
+			runRaw := func(commands ...Command) []CommandResult {
+				batch := &BatchGroup{}
+				channels := make([]chan CommandResult, len(commands))
+				for i, command := range commands {
+					channels[i] = make(chan CommandResult, 1)
+					batch.commands = append(batch.commands, &QueuedCommand{Command: command, ResultCh: channels[i]})
+				}
+				if after := queue.executeFencedBatchGroup(batch); after != nil {
+					after()
+				}
+				results := make([]CommandResult, len(commands))
+				for i, ch := range channels {
+					results[i] = <-ch
+				}
+				return results
+			}
+			isolated := runRaw(
+				AcquirePutCommand(a, &etcdserverpb.PutRequest{Key: []byte("isolate/bad"), Value: []byte("v"), Lease: 424242}),
+				put("isolate/good", "v"),
+			)
+			require.ErrorIs(t, isolated[0].Error, etcderrors.ErrGRPCLeaseNotFound)
+			require.NoError(t, isolated[1].Error, "a neighbor's lease error must not fail this put")
+			good, err := kvA.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte("isolate/good")})
+			require.NoError(t, err)
+			require.Len(t, good.Kvs, 1)
+			bad, err := kvA.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte("isolate/bad")})
+			require.NoError(t, err)
+			require.Empty(t, bad.Kvs)
+
+			// Disjoint CAS txns share a segment and keep per-command outcomes.
+			casTxn := func(key string, modRevision int64, lease int64) Command {
+				return NewTxnCommand(a, &etcdserverpb.TxnRequest{
+					Compare: []*etcdserverpb.Compare{{Key: []byte(key), Target: etcdserverpb.Compare_MOD, Result: etcdserverpb.Compare_EQUAL,
+						TargetUnion: &etcdserverpb.Compare_ModRevision{ModRevision: modRevision}}},
+					Success: []*etcdserverpb.RequestOp{{Request: &etcdserverpb.RequestOp_RequestPut{RequestPut: &etcdserverpb.PutRequest{Key: []byte(key), Value: []byte("cas"), Lease: lease}}}},
+					Failure: []*etcdserverpb.RequestOp{{Request: &etcdserverpb.RequestOp_RequestRange{RequestRange: &etcdserverpb.RangeRequest{Key: []byte(key)}}}},
+				})
+			}
+			seed := map[string]int64{}
+			for _, key := range []string{"cas/a", "cas/b", "cas/c"} {
+				resp, err := kvA.Put(ctx, &etcdserverpb.PutRequest{Key: []byte(key), Value: []byte("seed")})
+				require.NoError(t, err)
+				seed[key] = resp.Header.Revision
+			}
+			casResults := run(casTxn("cas/a", seed["cas/a"], 0), casTxn("cas/b", seed["cas/b"]-1, 0), casTxn("cas/c", seed["cas/c"], 0))
+			aResp := casResults[0].Result.(*etcdserverpb.TxnResponse)
+			bResp := casResults[1].Result.(*etcdserverpb.TxnResponse)
+			cResp := casResults[2].Result.(*etcdserverpb.TxnResponse)
+			require.True(t, aResp.Succeeded)
+			require.False(t, bResp.Succeeded, "stale compare takes the failure branch")
+			require.True(t, cResp.Succeeded)
+			require.Less(t, aResp.Header.Revision, cResp.Header.Revision)
+			bRange := bResp.Responses[0].GetResponseRange()
+			require.Len(t, bRange.Kvs, 1)
+			require.Equal(t, "seed", string(bRange.Kvs[0].Value))
+			for key, want := range map[string]string{"cas/a": "cas", "cas/b": "seed", "cas/c": "cas"} {
+				got, err := kvA.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte(key)})
+				require.NoError(t, err)
+				require.Len(t, got.Kvs, 1)
+				require.Equal(t, want, string(got.Kvs[0].Value), key)
+			}
+			// One txn's lease error fails only that txn.
+			for _, key := range []string{"cas/d", "cas/e", "cas/f"} {
+				resp, err := kvA.Put(ctx, &etcdserverpb.PutRequest{Key: []byte(key), Value: []byte("seed")})
+				require.NoError(t, err)
+				seed[key] = resp.Header.Revision
+			}
+			mixed := runRaw(casTxn("cas/d", seed["cas/d"], 0), casTxn("cas/e", seed["cas/e"], 424242), casTxn("cas/f", seed["cas/f"], 0))
+			require.NoError(t, mixed[0].Error)
+			require.ErrorIs(t, mixed[1].Error, etcderrors.ErrGRPCLeaseNotFound)
+			require.NoError(t, mixed[2].Error)
+			require.True(t, mixed[0].Result.(*etcdserverpb.TxnResponse).Succeeded)
+			require.True(t, mixed[2].Result.(*etcdserverpb.TxnResponse).Succeeded)
+			for key, want := range map[string]string{"cas/d": "cas", "cas/e": "seed", "cas/f": "cas"} {
+				got, err := kvA.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte(key)})
+				require.NoError(t, err)
+				require.Equal(t, want, string(got.Kvs[0].Value), key)
+			}
 			baseline, err := kvA.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("cross/a"), Value: []byte("baseline")})
 			require.NoError(t, err)
 			results := run(NewTxnCommand(a, &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{

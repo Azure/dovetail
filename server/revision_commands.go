@@ -105,16 +105,26 @@ func (cq *CommandQueue) executeFencedBatchGroup(batch *BatchGroup) func() {
 	// Isolate commands with potentially overlapping read/range predicates.
 	// One immutable term owns all segments, and no segment allocates until the
 	// previous one has committed, completed, and become durably visible.
+	// A segment aborted by one command's own error is re-run one command at a
+	// time, so only that command receives the error.
+	singlesUntil := 0
 	for start := 0; start < len(batch.commands); {
-		end := start + fencedSegmentLength(batch.commands[start:])
-		after, succeeded := cq.executeFencedBatch(ctx, h, &BatchGroup{commands: batch.commands[start:end], keys: batch.keys})
-		if succeeded && end == len(batch.commands) {
+		end := start + 1
+		if start >= singlesUntil {
+			end = start + fencedSegmentLength(batch.commands[start:])
+		}
+		after, proceed, split := cq.executeFencedBatch(ctx, h, &BatchGroup{commands: batch.commands[start:end], keys: batch.keys})
+		if split {
+			singlesUntil = end
+			continue
+		}
+		if proceed && end == len(batch.commands) {
 			return after
 		}
 		if after != nil {
 			after()
 		}
-		if !succeeded {
+		if !proceed {
 			broadcastError(&BatchGroup{commands: batch.commands[end:]}, status.Error(codes.Unavailable, "preceding revision segment did not become durably visible"))
 			return nil
 		}
@@ -123,26 +133,106 @@ func (cq *CommandQueue) executeFencedBatchGroup(batch *BatchGroup) func() {
 	return nil
 }
 
+// fencedSegmentLength returns how many leading commands share one revision
+// transaction. Point writes share freely, as before. A Txn joins only if it
+// touches single keys (point compares and point Put/Delete/Range ops, no
+// nested Txn) and none of them is touched by another command in the segment,
+// and later commands must avoid its keys; so no command's compare or read
+// can observe another's write in the same transaction. Range deletes and
+// other Txns stay isolated.
 func fencedSegmentLength(commands []*QueuedCommand) int {
-	for i, qc := range commands[:min(len(commands), FencedRevisionCompletionLimit)] {
-		isolated := false
-		switch command := qc.Command.(type) {
-		case *TxnCommand:
-			isolated = true
-		case *DeleteRangeCommand:
-			isolated = len(command.request.RangeEnd) != 0
+	limit := min(len(commands), FencedRevisionCompletionLimit)
+	allKeys := make(map[string]struct{})
+	txnKeys := make(map[string]struct{})
+	for i, qc := range commands[:limit] {
+		keys, isTxn, shareable := fencedCommandFootprint(qc.Command)
+		if shareable {
+			conflicts := txnKeys
+			if isTxn {
+				conflicts = allKeys
+			}
+			for _, key := range keys {
+				if _, overlap := conflicts[key]; overlap {
+					shareable = false
+					break
+				}
+			}
 		}
-		if isolated {
+		if !shareable {
 			if i == 0 {
 				return 1
 			}
 			return i
 		}
+		for _, key := range keys {
+			allKeys[key] = struct{}{}
+			if isTxn {
+				txnKeys[key] = struct{}{}
+			}
+		}
 	}
-	return min(len(commands), FencedRevisionCompletionLimit)
+	return limit
 }
 
-func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntimeHandle, batch *BatchGroup) (after func(), succeeded bool) {
+// fencedCommandFootprint returns every key a command reads or writes, and
+// whether it can share a segment at all.
+func fencedCommandFootprint(command Command) (keys []string, isTxn, shareable bool) {
+	switch c := command.(type) {
+	case *PutCommand:
+		if c.request == nil {
+			return nil, false, true
+		}
+		return []string{string(c.request.Key)}, false, true
+	case *DeleteRangeCommand:
+		if c.request == nil {
+			return nil, false, true
+		}
+		if len(c.request.RangeEnd) != 0 {
+			return nil, false, false
+		}
+		return []string{string(c.request.Key)}, false, true
+	case *TxnCommand:
+		if c.request == nil {
+			return nil, true, false
+		}
+		for _, cmp := range c.request.Compare {
+			if len(cmp.RangeEnd) != 0 {
+				return nil, true, false
+			}
+			keys = append(keys, string(cmp.Key))
+		}
+		for _, branch := range [][]*etcdserverpb.RequestOp{c.request.Success, c.request.Failure} {
+			for _, op := range branch {
+				switch r := op.Request.(type) {
+				case *etcdserverpb.RequestOp_RequestPut:
+					keys = append(keys, string(r.RequestPut.Key))
+				case *etcdserverpb.RequestOp_RequestDeleteRange:
+					if len(r.RequestDeleteRange.RangeEnd) != 0 {
+						return nil, true, false
+					}
+					keys = append(keys, string(r.RequestDeleteRange.Key))
+				case *etcdserverpb.RequestOp_RequestRange:
+					if len(r.RequestRange.RangeEnd) != 0 {
+						return nil, true, false
+					}
+					keys = append(keys, string(r.RequestRange.Key))
+				default: // nested Txn or unknown
+					return nil, true, false
+				}
+			}
+		}
+		return keys, true, true
+	}
+	return nil, false, false
+}
+
+// executeFencedBatch runs one segment. proceed reports that every command was
+// answered and later segments may run: the segment committed and became
+// visible, or its single command failed with its own error and was cleanly
+// aborted. split reports that a command's own non-retryable error aborted a
+// multi-command segment; nothing was answered, and the caller re-runs the
+// commands one at a time.
+func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntimeHandle, batch *BatchGroup) (after func(), proceed, split bool) {
 	store := cq.server.store.(*Store)
 	commands := make([]Command, len(batch.commands))
 	for i, qc := range batch.commands {
@@ -151,7 +241,7 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 	reads, err := PreparationReadBudgetForCommands(commands)
 	if err != nil {
 		broadcastError(batch, err)
-		return nil, false
+		return nil, false, false
 	}
 	var txn *Transaction
 	var revisions []int64
@@ -184,11 +274,11 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 		reservation, allocErr := h.Client.Allocate(ctx, int64(len(batch.commands)))
 		if allocErr != nil {
 			retireRevisionRuntime(h)
-			return nil, false
+			return nil, false, false
 		}
 		if reservation.Token != h.Token || reservation.EndExclusive-reservation.Start != int64(len(batch.commands)) {
 			retireRevisionRuntime(h)
-			return nil, false
+			return nil, false, false
 		}
 		revisions = make([]int64, len(batch.commands))
 		for i := range revisions {
@@ -206,21 +296,21 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 				revisions = nil
 				broadcastError(batch, attachApplicationCause(completionFailure(beginOutcome, err, "application_outcome", time.Now()), err))
 				responded = true
-				return nil, false
+				return nil, false, false
 			}
 			completionErr := completeRevisionAttempt(h, nil, revisions)
 			revisions = nil
 			if completionErr != nil {
 				broadcastError(batch, attachApplicationCause(completionErr, err))
 				responded = true
-				return nil, false
+				return nil, false, false
 			}
 			if backend.IsRevisionAbortRetryable(err) {
 				continue
 			}
 			broadcastError(batch, err)
 			responded = true
-			return nil, false
+			return nil, false, false
 		}
 		prefetched, err = cq.prefetchBatchKeys(ctx, store, txn, batch)
 		if err == nil {
@@ -244,7 +334,7 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 			revisions = nil
 			broadcastError(batch, attachApplicationCause(completionErr, err))
 			responded = true
-			return nil, false
+			return nil, false, false
 		}
 		maxRevision := revisions[len(revisions)-1]
 		revisions = nil
@@ -252,7 +342,7 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 			if err = store.WaitForRevision(ctx, maxRevision); err != nil {
 				broadcastError(batch, completionFailure(backend.RevisionOutcomeCommitted, err, "visibility", time.Now()))
 				responded = true
-				return nil, false
+				return nil, false, false
 			}
 			keys := make([]string, 0, len(batch.keys))
 			for key := range batch.keys {
@@ -265,15 +355,20 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 				if len(patterns) > 0 {
 					cq.server.broadcaster.NotifyKeys(patterns)
 				}
-			}, true
+			}, true, false
 		}
 		if outcome != backend.RevisionOutcomeAborted {
-			return nil, false
+			return nil, false, false
 		}
 		if !revisionApplicationRetryable(err) {
-			broadcastError(batch, err)
 			responded = true
-			return nil, false
+			if len(batch.commands) > 1 {
+				return nil, false, true
+			}
+			// The command's own error, cleanly aborted and completed: the term is
+			// unaffected, so later segments may proceed.
+			broadcastError(batch, err)
+			return nil, true, false
 		}
 		// Observations and revisions belong to one attempt, never a retry.
 		releaseTransaction(txn)
@@ -283,5 +378,5 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 		releaseCommandResults(resultsWrapper)
 		resultsWrapper = nil
 	}
-	return nil, false
+	return nil, false, false
 }
