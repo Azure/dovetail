@@ -166,6 +166,17 @@ func revisionAdmissionQuery(schema string) string {
 		FROM ` + table("revision_admission") + ` a JOIN ` + table("cluster_leader") + ` l ON l.id=a.id WHERE a.id AND a.epoch=$1 AND a.owner=$2`
 }
 
+// epochGuardSQL bumps the epoch row's counter for the current token. The row
+// lock it takes serializes writers with each other and with epoch changes
+// until COMMIT; zero affected rows means the token was superseded.
+func (t *revisionTx) epochGuardSQL() string {
+	return `UPDATE ` + t.epochTable + ` SET counter=CASE WHEN counter=9223372036854775807 THEN 0 ELSE counter+1 END WHERE id AND epoch=$1 AND owner=$2`
+}
+
+func (t *revisionTx) allocatorReadSQL() string {
+	return `SELECT floor,reserved_through FROM ` + t.allocatorTable + ` WHERE epoch=$1 AND owner=$2`
+}
+
 func (t *revisionTx) guard(ctx context.Context) error {
 	if t.preparation != nil && !t.preparation.sealed {
 		t.failure = backend.ErrRevisionPlanRequired
@@ -190,7 +201,7 @@ func (t *revisionTx) guard(ctx context.Context) error {
 	if err := t.charge(1); err != nil {
 		return err
 	}
-	tag, err := t.Tx.Exec(ctx, `UPDATE `+t.epochTable+` SET counter=CASE WHEN counter=9223372036854775807 THEN 0 ELSE counter+1 END WHERE id AND epoch=$1 AND owner=$2`, t.token.Epoch, t.token.Owner)
+	tag, err := t.Tx.Exec(ctx, t.epochGuardSQL(), t.token.Epoch, t.token.Owner)
 	if err == nil && tag.RowsAffected() != 1 {
 		err = backend.ErrRevisionAdmissionClosed
 	}
@@ -202,7 +213,7 @@ func (t *revisionTx) guard(ctx context.Context) error {
 	if err := t.charge(1); err != nil {
 		return err
 	}
-	if err := t.Tx.QueryRow(ctx, `SELECT floor,reserved_through FROM `+t.allocatorTable+` WHERE epoch=$1 AND owner=$2`, t.token.Epoch, t.token.Owner).Scan(&t.floor, &t.reservedThrough); err != nil {
+	if err := t.Tx.QueryRow(ctx, t.allocatorReadSQL(), t.token.Epoch, t.token.Owner).Scan(&t.floor, &t.reservedThrough); err != nil {
 		t.failure = err
 		return err
 	}
@@ -260,20 +271,24 @@ func (t *revisionTx) preflight(statements int, mutation bool) error {
 	return nil
 }
 
+// revisionStatementMutates reports whether sql must run under the guard:
+// direct mutators, CTE DML and row/advisory locks.
+func revisionStatementMutates(sql string) bool {
+	upper := strings.ToUpper(sql)
+	for _, word := range []string{"INSERT", "UPDATE", "DELETE", "PG_ADVISORY", "FOR SHARE"} {
+		if strings.Contains(upper, word) {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *revisionTx) before(ctx context.Context, sql string) error {
 	if err := ctx.Err(); err != nil {
 		t.failure = err
 		return err
 	}
-	upper := strings.ToUpper(sql)
-	mutation := false
-	// All direct mutators, CTE DML and row/advisory locks must guard first.
-	for _, word := range []string{"INSERT", "UPDATE", "DELETE", "PG_ADVISORY", "FOR SHARE"} {
-		if strings.Contains(upper, word) {
-			mutation = true
-			break
-		}
-	}
+	mutation := revisionStatementMutates(sql)
 	if p := t.preparation; p != nil && !p.sealed {
 		if mutation {
 			t.failure = backend.ErrRevisionPlanRequired

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,6 +126,7 @@ type preparationTestTx struct {
 	stale                             bool
 	guardArgs                         []any
 	commits, rollbacks, guards, sends int
+	validationBatches                 int
 }
 
 func (t *preparationTestTx) Exec(_ context.Context, _ string, args ...any) (pgconn.CommandTag, error) {
@@ -175,10 +177,45 @@ func (t *preparationTestTx) QueryRow(context.Context, string, ...any) pgx.Row {
 }
 func (t *preparationTestTx) Commit(context.Context) error   { t.commits++; return nil }
 func (t *preparationTestTx) Rollback(context.Context) error { t.rollbacks++; return nil }
-func (t *preparationTestTx) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults {
-	t.sends++
-	return revisionBatchError{errors.New("unexpected mutation batch")}
+
+// SendBatch replays a pipelined guard/validation batch through Exec, Query and
+// QueryRow in order, so the counters mean the same as for sequential calls.
+// Any other batch is a mutation batch, which these tests count in sends.
+func (t *preparationTestTx) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	for _, q := range b.QueuedQueries {
+		if !strings.Contains(q.SQL, "SET counter=") && revisionStatementMutates(q.SQL) {
+			t.sends++
+			return revisionBatchError{errors.New("unexpected mutation batch")}
+		}
+	}
+	t.validationBatches++
+	return &replayBatchResults{ctx: ctx, tx: t, queued: b.QueuedQueries}
 }
+
+type replayBatchResults struct {
+	ctx    context.Context
+	tx     *preparationTestTx
+	queued []*pgx.QueuedQuery
+}
+
+func (r *replayBatchResults) pop() *pgx.QueuedQuery {
+	q := r.queued[0]
+	r.queued = r.queued[1:]
+	return q
+}
+func (r *replayBatchResults) Exec() (pgconn.CommandTag, error) {
+	q := r.pop()
+	return r.tx.Exec(r.ctx, q.SQL, q.Arguments...)
+}
+func (r *replayBatchResults) Query() (pgx.Rows, error) {
+	q := r.pop()
+	return r.tx.Query(r.ctx, q.SQL, q.Arguments...)
+}
+func (r *replayBatchResults) QueryRow() pgx.Row {
+	q := r.pop()
+	return r.tx.QueryRow(r.ctx, q.SQL, q.Arguments...)
+}
+func (r *replayBatchResults) Close() error { return nil }
 
 func (t *preparationTestTx) Query(context.Context, string, ...any) (pgx.Rows, error) {
 	t.queries++
@@ -312,6 +349,7 @@ func TestRevisionPreparationCommitOrderingAndOutcome(t *testing.T) {
 				wantGuards = 0
 			}
 			require.Equal(t, wantGuards, raw.guards)
+			require.Equal(t, wantGuards, raw.validationBatches, "guard and validation reads share one round trip")
 		})
 	}
 }
