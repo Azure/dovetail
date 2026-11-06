@@ -144,6 +144,13 @@ func main() {
 	flag.StringVar(&crash.Prefix, "crash-prefix", "/registry/crash/", "crash-write: key prefix")
 	flag.IntVar(&crash.Workers, "crash-workers", 32, "crash-write: concurrent writers")
 	flag.DurationVar(&crash.Duration, "crash-duration", 60*time.Second, "crash-write: how long to keep writing")
+	var gap WatchGapConfig
+	flag.StringVar(&gap.Prefix, "watchgap-prefix", "/registry/watchgap/", "watchgap: key prefix (a new sub-prefix per round)")
+	flag.IntVar(&gap.Rounds, "watchgap-rounds", 100, "watchgap: rounds, each registering a new watch pattern")
+	flag.IntVar(&gap.Writers, "watchgap-writers", 16, "watchgap: concurrent writers per round")
+	flag.DurationVar(&gap.WriteFor, "watchgap-write-for", 600*time.Millisecond, "watchgap: write duration per round")
+	flag.DurationVar(&gap.WatchAfter, "watchgap-watch-after", 200*time.Millisecond, "watchgap: create the watch this long into the round")
+	flag.DurationVar(&gap.DrainWithin, "watchgap-drain", 2*time.Second, "watchgap: time allowed for delivery after writes stop")
 
 	flag.Parse()
 	if err := validateWatchConfig(cfg); err != nil {
@@ -352,6 +359,11 @@ func main() {
 	case "micro":
 		if err := runMicro(ctx, clients, watchClients, micro); err != nil && err != context.Canceled {
 			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "watchgap":
+		if err := runWatchGap(ctx, clients, watchClients, gap); err != nil {
+			fmt.Fprintf(os.Stderr, "watchgap failed: %v\n", err)
 			os.Exit(1)
 		}
 	case "crash-write":
