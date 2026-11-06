@@ -36,7 +36,7 @@ func TestRevisionRuntimeProduction(t *testing.T) {
 			t.Run(group, func(t *testing.T) { testRevisionRuntimeProduction(t, group) })
 		}
 	})
-	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "ShutdownDrain", "Recovery", "Offline"} {
+	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "FollowerWatch", "ShutdownDrain", "Recovery", "Offline"} {
 		t.Run(group, func(t *testing.T) {
 			if group == "Recovery" {
 				for _, child := range []string{"TakeoverAndUnknown", "VisibilityAndRelinquish"} {
@@ -710,6 +710,10 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 		testRuntimeCompactionPeerAcknowledgment(t, ctx, a, b, kvA, be)
 		return
 	}
+	if group == "FollowerWatch" {
+		testRuntimeFollowerWatchFence(t, ctx, a, b, kvA, kvB, etcdserverpb.NewWatchClient(clients[len(clients)-1]))
+		return
+	}
 	readyOwner := func(previous backend.RevisionToken) (*Server, *Store, RevisionRuntimeHandle) {
 		t.Helper()
 		var owner *Server
@@ -1167,4 +1171,40 @@ func (t *revisionRetryPreparation) CommitBatch(ctx context.Context, req *backend
 	result, err := t.PreparedRevisionTxn.CommitBatch(ctx, req)
 	t.backend.outcomes = append(t.backend.outcomes, t.TransactionOutcome())
 	return result, err
+}
+
+// testRuntimeFollowerWatchFence creates a watch for a new pattern on the
+// follower. Its revision fence must be allocated through the leader; the
+// follower cannot allocate locally, and failing to do so left the create
+// unanswered.
+func testRuntimeFollowerWatchFence(t *testing.T, ctx context.Context, a, b *Server, kvA, kvB etcdserverpb.KVClient, watchB etcdserverpb.WatchClient) {
+	t.Helper()
+	leader, err := a.revisionController.RoutingInfo(ctx)
+	require.NoError(t, err)
+	require.Equal(t, a.store.(*Store).instanceID, leader.State.Token.Owner, "the first server leads")
+	first, err := kvA.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("follower-watch/0"), Value: []byte("before")})
+	require.NoError(t, err)
+	streamCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	stream, err := watchB.Watch(streamCtx)
+	require.NoError(t, err)
+	require.NoError(t, stream.Send(&etcdserverpb.WatchRequest{RequestUnion: &etcdserverpb.WatchRequest_CreateRequest{CreateRequest: &etcdserverpb.WatchCreateRequest{
+		Key: []byte("follower-watch/"), RangeEnd: []byte("follower-watch0"), StartRevision: first.Header.Revision}}}))
+	want := map[int64]bool{first.Header.Revision: true}
+	for i, kv := range []etcdserverpb.KVClient{kvB, kvA} {
+		put, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: fmt.Appendf(nil, "follower-watch/%d", i+1), Value: []byte("after")})
+		require.NoError(t, err)
+		want[put.Header.Revision] = true
+	}
+	created := false
+	for len(want) > 0 {
+		resp, err := stream.Recv()
+		require.NoError(t, err, "follower watch create must be answered")
+		require.False(t, resp.Canceled, "follower watch canceled: %s", resp.CancelReason)
+		created = created || resp.Created
+		for _, ev := range resp.Events {
+			delete(want, ev.Kv.ModRevision)
+		}
+	}
+	require.True(t, created)
 }

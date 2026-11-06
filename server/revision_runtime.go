@@ -420,6 +420,64 @@ func retireRevisionRuntime(h RevisionRuntimeHandle) {
 	_ = h.Client.Retire(ctx)
 }
 
+// routedRevisionClient returns a client for the current revision leader:
+// the local sequencer on the leader, otherwise the leader's fenced revision
+// RPC. The caller must close the returned client.
+func (s *Server) routedRevisionClient(ctx context.Context) (backend.RevisionToken, FencedRevisionClient, error) {
+	discovery, err := s.revisionController.RoutingInfo(ctx)
+	if err != nil {
+		return backend.RevisionToken{}, nil, fmt.Errorf("%w: %v", backend.ErrRevisionAdmissionClosed, err)
+	}
+	if !discovery.State.Ready || !discovery.State.Open {
+		return backend.RevisionToken{}, nil, backend.ErrRevisionAdmissionClosed
+	}
+	token := discovery.State.Token
+	if token.Owner == s.store.(*Store).instanceID {
+		client, err := NewLocalFencedRevisionClient(s.revisionController.Sequencer(), token)
+		return token, client, err
+	}
+	transport := insecure.NewCredentials()
+	if tls := s.intraClusterClientTLSConfig(); tls != nil {
+		transport = credentials.NewTLS(tls)
+	}
+	client, err := NewRemoteFencedRevisionClient(discovery.Address, token, grpc.WithTransportCredentials(transport))
+	return token, client, err
+}
+
+// allocateRevisionFence allocates one revision from the revision leader and
+// completes it unused. The leader orders allocations, so any write allocated
+// after it began after this call; callers use it to bound what an earlier
+// observation can miss. A follower allocates through the leader's RPC, as
+// follower lease grants do. It uses its own deadline: an abandoned caller must
+// not fail an allocation that retires the term on error. Without fencing it
+// returns zero.
+func (s *Server) allocateRevisionFence() (int64, error) {
+	if s.revisionController == nil {
+		return 0, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), revisionOperationTimeout)
+	defer cancel()
+	token, client, err := s.routedRevisionClient(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer client.Close()
+	h := RevisionRuntimeHandle{Token: token, Client: client, Context: ctx}
+	reservation, err := client.Allocate(ctx, 1)
+	if err != nil {
+		retireRevisionRuntime(h)
+		return 0, err
+	}
+	if reservation.Token != token || reservation.EndExclusive-reservation.Start != 1 {
+		retireRevisionRuntime(h)
+		return 0, backend.ErrRevisionToken
+	}
+	if err := completeRevisionAttempt(h, nil, []int64{reservation.Start}); err != nil {
+		return 0, err
+	}
+	return reservation.Start, nil
+}
+
 func completeRevisionAttempt(h RevisionRuntimeHandle, txn *Transaction, revisions []int64) error {
 	started := time.Now()
 	outcome := backend.RevisionOutcomeAborted // no transaction began

@@ -393,6 +393,11 @@ type WatcherInfo struct {
 	deliveryMu       sync.Mutex
 	cancelSignaled   bool
 	producerComplete int64
+
+	// replayThrough is the revision through which replay must read history
+	// before the watcher polls the watch index; zero when the pattern needs
+	// no fence. Set before the watcher is published, then read-only.
+	replayThrough int64
 	// Last successfully enqueued storage revision. A later ordered revision
 	// proves all earlier events have been published, even mid replay/poll page.
 	lastPublishedStorageRevision int64
@@ -1208,17 +1213,37 @@ func (b *DefaultBroadcaster) Open(ctx context.Context) error {
 }
 
 func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rangeEnd []byte, prevKv bool, progressNotify bool, filters []mvccpb.Event_EventType) int64 {
+	return b.RegisterWithFilterFenced(startRev, 0, key, rangeEnd, prevKv, progressNotify, filters)
+}
+
+// fencedWatchRegistrar is implemented by broadcasters that can deliver a new
+// pattern's pre-registration writes from history.
+type fencedWatchRegistrar interface {
+	RegisterWithFilterFenced(startRev, fence int64, key []byte, rangeEnd []byte, prevKv bool, progressNotify bool, filters []mvccpb.Event_EventType) int64
+}
+
+var _ fencedWatchRegistrar = (*DefaultBroadcaster)(nil)
+
+// RegisterWithFilterFenced registers a watcher whose pattern was just
+// registered. A write that matched patterns before every instance installed
+// this one has no watch index row for it, and may become visible at any
+// revision through fence (allocated after every instance acknowledged the
+// pattern). The watcher therefore reads history through at least fence
+// before polling the index, even when it starts at the current revision.
+func (b *DefaultBroadcaster) RegisterWithFilterFenced(startRev, fence int64, key []byte, rangeEnd []byte, prevKv bool, progressNotify bool, filters []mvccpb.Event_EventType) int64 {
 	r0 := b.store.SafeRevision()
 	needsReplay := startRev > 0
 	if startRev == 0 {
 		startRev = r0 + 1
 	}
+	needsReplay = needsReplay || fence >= startRev
 	// Pre-allocate watcher outside the lock — pure constructor, no shared state.
 	// watchID is assigned below under the lock before the struct becomes visible.
 	watcherInfo := NewWatcherInfo(0, startRev, key, rangeEnd, prevKv, progressNotify, filters)
 	watcherInfo.owner = b
 	watcherInfo.createdRevision = r0
 	watcherInfo.producerComplete = max(0, min(r0, startRev-1))
+	watcherInfo.replayThrough = fence
 
 	// Override the default channel buffer size with the broadcaster's configured value.
 	// watcherEventBufSize is immutable after construction, safe to read without lock.
@@ -2101,7 +2126,8 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 
 		// Only the exhaustion subscription survives admission. Settling retains
 		// no page memory or slot; consequently subscriber count can exceed K.
-		advanced := newerObserved
+		// A pass that ended below the fence is never final.
+		advanced := newerObserved || safeRev < w.replayThrough
 		if !advanced {
 			timer := time.NewTimer(settleWait)
 			select {
@@ -2174,6 +2200,12 @@ func (b *DefaultBroadcaster) admitReplayPage(ctx context.Context, w *WatcherInfo
 		}
 	}()
 	latest := b.store.SafeRevision()
+	if newPass && latest < w.replayThrough {
+		// Every write that may lack an index row for this pattern is at or
+		// below the fence: wait until it is visible, then read history through it.
+		page.pendingTarget = w.replayThrough
+		return
+	}
 	if newPass {
 		high = latest
 	}
