@@ -316,6 +316,139 @@ func (t *revisionTx) validatePreparation(ctx context.Context, plan *commitPlan) 
 	return nil
 }
 
+// guardAndValidate runs guard, validatePreparation and
+// validateCommitPrerequisites as one pipelined round trip. The statements,
+// their order, the budget charges and the result checks are those of the
+// sequential calls; only the number of round trips taken while holding the
+// epoch row lock changes. Writers serialize on that lock from the guard to
+// COMMIT, so each round trip saved shortens every writer's critical section.
+// Any failure still aborts before the mutation batch is sent.
+func (t *revisionTx) guardAndValidate(ctx context.Context, plan *commitPlan) error {
+	if t.preparation != nil && !t.preparation.sealed {
+		t.failure = backend.ErrRevisionPlanRequired
+		return t.failure
+	}
+	for _, observation := range plan.validations {
+		if revisionStatementMutates(observation.query) {
+			return t.validateSequentially(ctx, plan) // would need the guard first
+		}
+	}
+	for _, check := range plan.prerequisites {
+		if revisionStatementMutates(check.query) {
+			return t.validateSequentially(ctx, plan)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		t.failure = err
+		return err
+	}
+	if t.failure != nil {
+		return t.failure
+	}
+	if t.finished {
+		return pgx.ErrTxClosed
+	}
+	batch := &pgx.Batch{}
+	guarding := !t.guarded
+	if guarding {
+		// guard's checks and charges, in its order.
+		if err := t.preflight(0, true); err != nil {
+			return err
+		}
+		if err := t.charge(1); err != nil {
+			return err
+		}
+		batch.Queue(t.epochGuardSQL(), t.token.Epoch, t.token.Owner)
+		if err := t.charge(1); err != nil {
+			return err
+		}
+		batch.Queue(t.allocatorReadSQL(), t.token.Epoch, t.token.Owner)
+	}
+	// Query and QueryRow charge each read through before.
+	for _, observation := range plan.validations {
+		if err := t.before(ctx, observation.query); err != nil {
+			return err
+		}
+		batch.Queue(observation.query, observation.args...)
+	}
+	for _, check := range plan.prerequisites {
+		if err := t.before(ctx, check.query); err != nil {
+			return err
+		}
+		batch.Queue(check.query, check.args...)
+	}
+	if batch.Len() == 0 {
+		return nil
+	}
+	results := t.Tx.SendBatch(ctx, batch)
+	err := t.consumeGuardAndValidate(results, guarding, plan)
+	if closeErr := results.Close(); err == nil && closeErr != nil {
+		t.failure = closeErr
+		err = closeErr
+	}
+	return err
+}
+
+func (t *revisionTx) consumeGuardAndValidate(results pgx.BatchResults, guarding bool, plan *commitPlan) error {
+	if guarding {
+		tag, err := results.Exec()
+		if err == nil && tag.RowsAffected() != 1 {
+			err = backend.ErrRevisionAdmissionClosed
+		}
+		if err != nil {
+			t.failure = err
+			return err
+		}
+		t.guarded = true
+		if err := results.QueryRow().Scan(&t.floor, &t.reservedThrough); err != nil {
+			t.failure = err
+			return err
+		}
+	}
+	for _, observation := range plan.validations {
+		rows, err := results.Query()
+		if err != nil {
+			t.failure = err
+			return err
+		}
+		var actual []string
+		for rows.Next() {
+			actual = append(actual, preparationRowKey(rows.RawValues()))
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.failure = err
+			return err
+		}
+		slices.Sort(actual)
+		if !slices.Equal(actual, observation.rows) {
+			t.failure = backend.ErrRevisionPreparationChanged
+			return t.failure
+		}
+	}
+	for range plan.prerequisites {
+		var valid bool
+		if err := results.QueryRow().Scan(&valid); err != nil {
+			if !errors.Is(err, pgx.ErrNoRows) {
+				t.failure = err
+			}
+			return err
+		}
+		if !valid {
+			t.failure = backend.ErrRevisionPreparationChanged
+			return t.failure
+		}
+	}
+	return nil
+}
+
+func (t *revisionTx) validateSequentially(ctx context.Context, plan *commitPlan) error {
+	if err := t.validatePreparation(ctx, plan); err != nil {
+		return err
+	}
+	return t.validateCommitPrerequisites(ctx, plan)
+}
+
 // Called with Transaction.mu held. Before COMMIT is sent, all failures are
 // definitively aborted even if cleanup loses its connection (no commit request).
 func (t *Transaction) commitPreparation(ctx context.Context, req *backend.CommitBatchRequest) (result *backend.CommitBatchResult, err error) {
@@ -343,10 +476,7 @@ func (t *Transaction) commitPreparation(ctx context.Context, req *backend.Commit
 	if err = t.fenced.sealPreparation(plan); err != nil {
 		return nil, err
 	}
-	if err = t.fenced.validatePreparation(ctx, plan); err != nil {
-		return nil, err
-	}
-	if err = t.fenced.validateCommitPrerequisites(ctx, plan); err != nil {
+	if err = t.fenced.guardAndValidate(ctx, plan); err != nil {
 		return nil, err
 	}
 	for _, revision := range plan.revisions {
