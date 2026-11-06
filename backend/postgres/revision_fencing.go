@@ -380,6 +380,37 @@ func (c *RevisionCoordinator) PublishReady(ctx context.Context, claim backend.Re
 	return commitRevisionControl(ctx, tx)
 }
 
+// publicationTransaction is tokenTransaction without the epoch guard. Writers
+// hold the revision_epoch row lock from their guard to COMMIT, so a guarded
+// publication made every writer wait through the publication's synchronous
+// WAL flush. Publication needs no epoch lock: it only raises
+// revision_watermark for its own token, and every operation that changes
+// that row's token (activation, maintenance, bootstrap) writes the same row.
+// The watermark UPDATE therefore serializes with them on the row lock, and
+// PostgreSQL re-checks its epoch/owner predicate against the committed row,
+// so a superseded token updates nothing. An activation that commits after a
+// publication sets the watermark to its floor, which is at or above the
+// predecessor's reservation and so at or above anything it published.
+// Closing admission never locks the epoch row, so the guard never ordered
+// publication against it. Reservation keeps the guard: activation reads the
+// predecessor's reservation under the epoch lock.
+func (c *RevisionCoordinator) publicationTransaction(ctx context.Context, token backend.RevisionToken) (pgx.Tx, error) {
+	if err := revisionControlBudget(c.limits, 1); err != nil {
+		return nil, err
+	}
+	conn, err := c.pool.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := beginRevisionTx(ctx, conn, token, c.limits, c.schema, revisionCommitSynchronous)
+	if err != nil {
+		conn.Release()
+		return nil, revisionAttemptError(err, err)
+	}
+	tx.control = true
+	return tx, nil
+}
+
 func (c *RevisionCoordinator) tokenTransaction(ctx context.Context, token backend.RevisionToken) (pgx.Tx, error) {
 	// Guard, allocator read, one mutation, plus setup/COMMIT.
 	if err := revisionControlBudget(c.limits, 3); err != nil {
@@ -446,7 +477,7 @@ func (c *RevisionCoordinator) PublishRevisionWatermark(ctx context.Context, toke
 	}
 	defer release()
 	return backend.RetryRevisionOperation(ctx, token, "publish", c.LoadRevisionState, func(ctx context.Context) (attemptErr error) {
-		tx, err := c.tokenTransaction(ctx, token)
+		tx, err := c.publicationTransaction(ctx, token)
 		if err != nil {
 			return err
 		}

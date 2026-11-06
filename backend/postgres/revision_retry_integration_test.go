@@ -135,13 +135,15 @@ func TestRevisionCoreWholeTransactionRetries(t *testing.T) {
 }
 
 func TestRevisionCorePublicationLeavesClaimLaneAvailable(t *testing.T) {
-	b, c, _, _ := newRevisionCoreFixture(t)
+	_, c, pool, _ := newRevisionCoreFixture(t)
 	ctx := coreTestContext(t)
 	claim, r := coreTestActivate(t, c, "lanes")
-	guard, err := b.BeginFenced(ctx, r.Token, coreTestLimits())
+	// Publication waits on the revision_watermark row, not the epoch guard.
+	blocker, err := pool.Begin(ctx)
 	require.NoError(t, err)
-	defer guard.Rollback()
-	require.NoError(t, guard.(backend.RevisionGuardTxn).GuardRevision(ctx))
+	defer func() { _ = blocker.Rollback(context.Background()) }()
+	_, err = blocker.Exec(ctx, `UPDATE revision_watermark SET updated_at=now() WHERE id`)
+	require.NoError(t, err)
 	publicationCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 1)

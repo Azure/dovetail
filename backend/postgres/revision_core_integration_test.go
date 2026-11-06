@@ -407,7 +407,7 @@ func TestRevisionCoreControlBudgets(t *testing.T) {
 					}
 				}
 			}
-			counts := map[string]int{"bootstrap": 21, "claim": 10, "close": 10, "activate": 16, "ready": 10, "heartbeat": 9, "release": 10, "reserve": 11, "watermark": 11}
+			counts := map[string]int{"bootstrap": 21, "claim": 10, "close": 10, "activate": 16, "ready": 10, "heartbeat": 9, "release": 10, "reserve": 11, "watermark": 9}
 			invoke := func() error {
 				switch name {
 				case "bootstrap":
@@ -452,6 +452,46 @@ func TestRevisionCoreControlBudgets(t *testing.T) {
 			}
 			c.limits.MaxStatements = counts[name]
 			require.NoError(t, invoke(), "exact-fit operation")
+		})
+	}
+}
+
+// Publication takes no epoch guard; the revision_watermark row lock orders it
+// against a token change, and the re-checked predicate rejects a superseded
+// token.
+func TestRevisionCorePublicationFencedByWatermarkRow(t *testing.T) {
+	for _, commit := range []bool{true, false} {
+		t.Run(fmt.Sprintf("token change commits=%t", commit), func(t *testing.T) {
+			_, c, pool, _ := newRevisionCoreFixture(t)
+			_, a := coreTestActivate(t, c, "A")
+			ctx := coreTestContext(t)
+			var before int64
+			require.NoError(t, pool.QueryRow(ctx, `SELECT visible_revision FROM revision_watermark WHERE id`).Scan(&before))
+			change, err := pool.Begin(ctx)
+			require.NoError(t, err)
+			defer func() { _ = change.Rollback(context.Background()) }()
+			_, err = change.Exec(ctx, `UPDATE revision_watermark SET epoch=$1, owner='B' WHERE id`, a.Token.Epoch+1)
+			require.NoError(t, err)
+			done := make(chan error, 1)
+			go func() { done <- c.PublishRevisionWatermark(ctx, a.Token, a.Start) }()
+			select {
+			case err := <-done:
+				t.Fatalf("publication did not wait for the token change: %v", err)
+			case <-time.After(300 * time.Millisecond):
+			}
+			if commit {
+				require.NoError(t, change.Commit(ctx))
+				require.ErrorIs(t, <-done, backend.ErrRevisionToken)
+				var after int64
+				require.NoError(t, pool.QueryRow(ctx, `SELECT visible_revision FROM revision_watermark WHERE id`).Scan(&after))
+				require.Equal(t, before, after, "a superseded token must not raise the watermark")
+				return
+			}
+			require.NoError(t, change.Rollback(ctx))
+			require.NoError(t, <-done)
+			var after int64
+			require.NoError(t, pool.QueryRow(ctx, `SELECT visible_revision FROM revision_watermark WHERE id`).Scan(&after))
+			require.Equal(t, a.Start, after)
 		})
 	}
 }
