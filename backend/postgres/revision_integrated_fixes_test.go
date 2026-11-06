@@ -193,3 +193,31 @@ func TestRevisionPlanPrerequisitesFrozenAndBudgeted(t *testing.T) {
 	require.NoError(t, gate.sealPreparation(p))
 	require.Equal(t, 10+len(p.statements)+len(p.prerequisites), gate.limits.MaxStatements)
 }
+
+// Prepared revision writes defer their WAL flush to the synchronous watermark
+// publication; every other fenced transaction commits synchronously.
+func TestRevisionCoreCommitDurabilityByPath(t *testing.T) {
+	b, c, _, _ := newRevisionCoreFixture(t)
+	_, r := coreTestActivate(t, c, "durability")
+	ctx := coreTestContext(t)
+	show := func(tx *Transaction) string {
+		t.Helper()
+		var setting string
+		require.NoError(t, tx.fenced.Tx.QueryRow(ctx, `SHOW synchronous_commit`).Scan(&setting))
+		return setting
+	}
+	prepared, err := b.BeginRevisionPreparation(ctx, r.Token, backend.RevisionPreparationLimits{MaxReadStatements: 4, StatementTimeout: 3 * time.Second, IdleTimeout: 5 * time.Second})
+	require.NoError(t, err)
+	require.Equal(t, "off", show(prepared.(*Transaction)))
+	require.NoError(t, prepared.Rollback())
+
+	fenced, err := b.BeginFenced(ctx, r.Token, coreTestLimits())
+	require.NoError(t, err)
+	require.Equal(t, "on", show(fenced.(*Transaction)))
+	require.NoError(t, fenced.Rollback())
+
+	lease, err := b.BeginLeaseFenced(ctx, r.Token, coreTestLimits())
+	require.NoError(t, err)
+	require.Equal(t, "on", show(lease.(*fencedPipeline).Transaction))
+	lease.Release()
+}

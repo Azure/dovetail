@@ -93,7 +93,7 @@ func TestRevisionCorePreparedChanged(t *testing.T) {
 				write(&backend.CommitBatchRequest{LeaseGrants: []backend.LeaseGrant{{LeaseID: 12, TTLSeconds: 30}}})
 			case "historical-compacted":
 				// Fixture-only compaction under the same production guard.
-				tx, err := b.beginFenced(ctx, b.pool, reservation.Token, coreTestLimits())
+				tx, err := b.beginFenced(ctx, b.pool, reservation.Token, coreTestLimits(), revisionCommitSynchronous)
 				require.NoError(t, err)
 				defer tx.Rollback()
 				require.NoError(t, tx.GuardRevision(ctx))
