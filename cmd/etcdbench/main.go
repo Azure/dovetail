@@ -139,6 +139,11 @@ func main() {
 	flag.BoolVar(&micro.SeedOnly, "micro-seed-only", false, "micro: write the workload dataset and exit")
 	flag.BoolVar(&micro.SkipSeed, "micro-skip-seed", false, "micro: skip dataset writes (dataset from a prior --micro-seed-only run)")
 	flag.StringVar(&micro.Label, "micro-label", "", "micro: label copied into results")
+	var crash CrashConfig
+	flag.StringVar(&crash.Log, "crash-log", "", "crash-write/crash-verify: log of attempted and acknowledged writes")
+	flag.StringVar(&crash.Prefix, "crash-prefix", "/registry/crash/", "crash-write: key prefix")
+	flag.IntVar(&crash.Workers, "crash-workers", 32, "crash-write: concurrent writers")
+	flag.DurationVar(&crash.Duration, "crash-duration", 60*time.Second, "crash-write: how long to keep writing")
 
 	flag.Parse()
 	if err := validateWatchConfig(cfg); err != nil {
@@ -347,6 +352,16 @@ func main() {
 	case "micro":
 		if err := runMicro(ctx, clients, watchClients, micro); err != nil && err != context.Canceled {
 			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "crash-write":
+		if err := runCrashWrite(ctx, clients, crash); err != nil {
+			fmt.Fprintf(os.Stderr, "crash-write failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "crash-verify":
+		if err := runCrashVerify(ctx, clients, crash); err != nil {
+			fmt.Fprintf(os.Stderr, "crash-verify failed: %v\n", err)
 			os.Exit(1)
 		}
 	default:

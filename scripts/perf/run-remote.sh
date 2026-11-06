@@ -22,6 +22,11 @@
 #                      starting 5s into the measured step         (default: off)
 #   PERF_WAIT_SAMPLE   1 to sample backend wait events every 20ms during the
 #                      measured step and record pg_stat_wal deltas (default: off)
+#   PERF_CRASH_AFTER   crash workload: seconds of writes before PostgreSQL is
+#                      stopped with -m immediate               (default 20)
+#   PERF_CRASH_DOWN    crash workload: seconds PostgreSQL stays down (default 5)
+#   PERF_PG_CLUSTER    crash workload: pg_ctlcluster version and name
+#                                                              (default "18 main")
 #   PERF_SRC           source tree the Dovetail image is built from; etcdbench
 #                      always comes from this checkout       (default: this checkout)
 #   The admin dashboard/pprof listener binds 0.0.0.0:6060 (follower: 6061) on the app host for
@@ -147,6 +152,32 @@ reset_db() {
 
 needs_follower() { [[ "$1" == *-follower ]]; }
 
+# crash_cycle <name> <base>: write while PostgreSQL crashes (immediate stop
+# discards WAL still in shared buffers), restart it, then require every
+# acknowledged write to be present at its acknowledged revision.
+crash_cycle() {
+	local name=$1 base=$2 cluster=${PERF_PG_CLUSTER:-18 main}
+	local log="$REMOTE_DIR/out/$name.crash.jsonl"
+	app "$BENCH --mode crash-write --crash-log $log --crash-duration 60s" >"$base.write.log" 2>&1 &
+	local writer=$!
+	sleep "${PERF_CRASH_AFTER:-20}"
+	echo "    crashing PostgreSQL ($cluster) at $(date -u +%T)"
+	pg "sudo pg_ctlcluster $cluster stop -m immediate"
+	sleep "${PERF_CRASH_DOWN:-5}"
+	pg "sudo pg_ctlcluster $cluster start"
+	echo "    PostgreSQL restarted at $(date -u +%T)"
+	wait "$writer" || echo "    writer exited non-zero" >&2
+	if [[ "$(app "docker inspect -f '{{.State.Running}}' dovetail-perf" 2>/dev/null)" != true ]]; then
+		echo "    dovetail exited; restarting container"
+		app "docker start dovetail-perf >/dev/null"
+	fi
+	wait_ready "$PORT" dovetail-perf
+	app "$BENCH --mode crash-verify --crash-log $log" 2>&1 | grep -v '"level":"warn"' | tee "$base.verify.log"
+	grep -h "crash-write:" "$base.write.log" | tee -a "$base.verify.log"
+	scp -q -o BatchMode=yes "$APP_SSH:dovetail-perf/out/$name.crash.jsonl" "$base.crash.jsonl" || true
+	app "docker logs dovetail-perf 2>&1 | tail -300" >"$base.server.log" 2>&1 || true
+}
+
 # run_instance <container> <client-port> <grpc-port> <admin-port>
 run_instance() {
 	app "set -e; docker run -d --name $1 --network host -e LOG_LEVEL=WARN \
@@ -196,6 +227,10 @@ for wl in $WORKLOADS; do
 		app "docker rm -f dovetail-perf dovetail-perf-2 >/dev/null 2>&1 || true"
 		reset_db
 		start_dovetail "$wl"
+		if [[ "$wl" == crash ]]; then
+			crash_cycle "$name" "$base"
+			continue
+		fi
 		app "$BENCH $(workload_args "$wl") --micro-seed-only" >"$base.seed.log" 2>&1
 		if [[ -n "${PERF_POST_SEED_SQL:-}" ]]; then
 			pgsql -d dovetail_perf -c "'$PERF_POST_SEED_SQL'" >/dev/null
