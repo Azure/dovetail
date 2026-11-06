@@ -136,6 +136,7 @@ type Options struct {
 	MaxReplayConcurrency                int           // Max admitted replay pages through publication (default 4)
 	WatchPoolMaxConns                   int           // Max connections in dedicated watch pool (0 = auto-size from read pool)
 	WatchIndexScanLimit                 int           // Max entries per watch index scan / historical replay page (default 5000)
+	WatchIndexPolling                   bool          // Poll the per-pattern watch index for live events instead of tailing kv_events (legacy)
 
 	// WatchSendWorkers controls the shared watch send-worker pool: a fixed pool
 	// of goroutines drains watchers' event channels and delivers to gRPC, instead
@@ -879,6 +880,9 @@ func (s *Server) Open(ctx context.Context) (openErr error) {
 		}
 		if s.opts.WatchIndexScanLimit > 0 {
 			db.watchIndexScanLimit = s.opts.WatchIndexScanLimit
+		}
+		if !s.opts.WatchIndexPolling {
+			db.useWatchTailer()
 		}
 	}
 	s.broadcaster = broadcaster
