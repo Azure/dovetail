@@ -129,6 +129,7 @@ func main() {
 	flag.StringVar(&micro.Prefix, "micro-prefix", "/registry/micro/", "micro: benchmark-owned key prefix")
 	flag.BoolVar(&micro.Serializable, "micro-serializable", false, "micro/get: serializable instead of linearizable reads")
 	flag.IntVar(&micro.PreloadRevs, "micro-preload-revisions", 0, "micro/cas: revisions to write before measuring")
+	flag.IntVar(&micro.CASWatches, "micro-cas-watches", 0, "micro/cas: nested prefix watches matching every written key")
 	flag.IntVar(&micro.PageLimit, "micro-page-limit", 500, "micro/paginate: page size")
 	flag.IntVar(&micro.Iterations, "micro-iterations", 20, "micro: full lists (paginate) or creates (watchcreate)")
 	flag.IntVar(&micro.IdlePrefixes, "micro-idle-prefixes", 100, "micro/watchlat: watched prefixes receiving no writes")

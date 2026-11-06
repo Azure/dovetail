@@ -36,6 +36,7 @@ type MicroConfig struct {
 	Prefix        string        // benchmark-owned key prefix
 	Serializable  bool          // get: issue serializable instead of linearizable reads
 	PreloadRevs   int           // cas: writes issued before measuring (advances revisions)
+	CASWatches    int           // cas: nested prefix watches matching every written key
 	PageLimit     int           // paginate: page size
 	Iterations    int           // paginate: full lists; watchcreate: creates
 	IdlePrefixes  int           // watchlat: watched prefixes that receive no writes
@@ -126,6 +127,34 @@ func (l *latencies) result(workload, metric string, concurrency int, elapsed tim
 	return r
 }
 
+// openMatchingWatches opens n prefix watches on successively shorter
+// prefixes of prefix, so every key under it matches all n patterns, and
+// drains them until the returned stop is called.
+func openMatchingWatches(ctx context.Context, watchClients []*clientv3.Client, prefix string, n int) (func(), error) {
+	if n > len(prefix) {
+		return nil, fmt.Errorf("--micro-cas-watches %d exceeds the %d prefixes of %q", n, len(prefix), prefix)
+	}
+	watchCtx, cancel := context.WithCancel(clientv3.WithRequireLeader(ctx))
+	var wg sync.WaitGroup
+	for i := range n {
+		ch := watchClients[i%len(watchClients)].Watch(watchCtx, prefix[:len(prefix)-i], clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+		created, ok := <-ch
+		if !ok || created.Err() != nil || !created.Created {
+			cancel()
+			wg.Wait()
+			return nil, fmt.Errorf("watch %q was not created: %v", prefix[:len(prefix)-i], created.Err())
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range ch {
+			}
+		}()
+	}
+	fmt.Printf("micro/cas: %d matching prefix watches\n", n)
+	return func() { cancel(); wg.Wait() }, nil
+}
+
 func microKey(prefix string, i int) string {
 	return fmt.Sprintf("%s%08d", prefix, i)
 }
@@ -168,7 +197,7 @@ func runMicro(ctx context.Context, clients, watchClients []*clientv3.Client, mc 
 	)
 	switch mc.Workload {
 	case "cas":
-		results, err = microCAS(ctx, clients, mc)
+		results, err = microCAS(ctx, clients, watchClients, mc)
 	case "get":
 		results, err = microGet(ctx, clients, mc)
 	case "paginate":
@@ -288,9 +317,16 @@ func sweep(ctx context.Context, mc MicroConfig, workload, metric string, worker 
 // microCAS issues Kubernetes-shaped optimistic updates:
 // Txn(If ModRevision(k)==rev).Then(Put k).Else(Get k). Each worker owns a
 // disjoint key slice, so the compare normally succeeds.
-func microCAS(ctx context.Context, clients []*clientv3.Client, mc MicroConfig) ([]MicroResult, error) {
+func microCAS(ctx context.Context, clients, watchClients []*clientv3.Client, mc MicroConfig) ([]MicroResult, error) {
 	keys := max(mc.Keys, slices.Max(mc.Concurrency))
 	value := string(makeValue(mc.ValueSize, "prng"))
+	if mc.CASWatches > 0 {
+		stop, err := openMatchingWatches(ctx, watchClients, mc.Prefix, mc.CASWatches)
+		if err != nil {
+			return nil, err
+		}
+		defer stop()
+	}
 	return sweep(ctx, mc, "cas", "txn", func(ctx context.Context, idx, c int, lat *latencies, measuring *atomic.Bool) {
 		cli := clients[idx%len(clients)]
 		// Worker idx owns keys idx, idx+c, idx+2c, ...
