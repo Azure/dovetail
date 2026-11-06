@@ -18,6 +18,8 @@
 #                      (exported as plan_ms)                     (default: off)
 #   PERF_PPROF_SECONDS capture an N-second Dovetail CPU profile per rep,
 #                      starting 5s into the measured step         (default: off)
+#   PERF_TRACE_SECONDS capture an N-second Dovetail execution trace per rep,
+#                      starting 5s into the measured step         (default: off)
 #   PERF_WAIT_SAMPLE   1 to sample backend wait events every 20ms during the
 #                      measured step and record pg_stat_wal deltas (default: off)
 #   PERF_SRC           source tree the Dovetail image is built from; etcdbench
@@ -213,6 +215,13 @@ END LOOP; END \\\$\\\$;
 SELECT count(*), t, e, st FROM s GROUP BY 2, 3, 4 ORDER BY 1 DESC;\"" >"$base.waits") &
 			sampler=$!
 		fi
+		tracer=""
+		if [[ -n "${PERF_TRACE_SECONDS:-}" ]]; then
+			(sleep 5 && app "curl -sf -o $REMOTE_DIR/out/$name.trace \
+http://127.0.0.1:6060/debug/pprof/trace?seconds=$PERF_TRACE_SECONDS" &&
+				scp -q -o BatchMode=yes "$APP_SSH:dovetail-perf/out/$name.trace" "$base.trace") &
+			tracer=$!
+		fi
 		profiler=""
 		if [[ -n "${PERF_PPROF_SECONDS:-}" ]]; then
 			(sleep 5 && app "curl -sf -o $REMOTE_DIR/out/$name.cpu.pprof \
@@ -223,6 +232,7 @@ http://127.0.0.1:6060/debug/pprof/profile?seconds=$PERF_PPROF_SECONDS" &&
 		app "$BENCH $(workload_args "$wl") --micro-skip-seed --micro-json $REMOTE_DIR/out/$name.json" 2>&1 |
 			grep -v '"level":"warn"' | tee "$base.log"
 		[[ -z "$profiler" ]] || wait "$profiler" || echo "profile capture failed" >&2
+		[[ -z "$tracer" ]] || wait "$tracer" || echo "trace capture failed" >&2
 		if [[ -n "$sampler" ]]; then
 			wait "$sampler" || echo "wait sampling failed" >&2
 			pgsql -c "'SELECT wal_records, wal_fpi, wal_bytes FROM pg_stat_wal'" >"$base.wal.after"
