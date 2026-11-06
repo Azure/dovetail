@@ -127,6 +127,10 @@ workload_args() {
 	cas-sweep) echo "--micro-workload cas --micro-concurrency 16,64,256" ;;
 	cas-longrun1) echo "--micro-workload cas --micro-concurrency 1 --micro-preload-revisions 110000" ;;
 	cas-longrun) echo "--micro-workload cas --micro-concurrency 1,64 --micro-preload-revisions 110000" ;;
+	# CAS with every written key matched by 3 or 10 registered prefix watches.
+	cas-watch0) echo "--micro-workload cas --micro-concurrency 1,64" ;;
+	cas-watch3) echo "--micro-workload cas --micro-concurrency 1,64 --micro-cas-watches 3" ;;
+	cas-watch10) echo "--micro-workload cas --micro-concurrency 1,64 --micro-cas-watches 10" ;;
 	get-lin) echo "--micro-workload get --micro-concurrency 1,16,64,256" ;;
 	paginate) echo "--micro-workload paginate --micro-keys 50000 --micro-page-limit 500 --micro-iterations 10" ;;
 	watchlat) echo "--micro-workload watchlat --micro-idle-prefixes 100 --micro-write-qps 50" ;;
