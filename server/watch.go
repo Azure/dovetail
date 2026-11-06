@@ -340,20 +340,20 @@ func (ws *watchSession) handleRequest(req *etcdserverpb.WatchRequest) error {
 			return nil
 		}
 
-		// Register the watch pattern in the registry for write-time indexing.
-		// This enables efficient watch scanning by writing matching events to dedicated indexes.
-		// version > 0 means a new pattern was created; version == 0 means refcount increment.
+		// With index polling, register the watch pattern in the registry for
+		// write-time indexing: every writer then records matching events in
+		// kv_watch_index. version > 0 means a new pattern was created;
+		// version == 0 means refcount increment. The tailer reads kv_events,
+		// so it needs no registration.
 		var patternVersion int64
 		var registrationErr error
-		if len(t.CreateRequest.RangeEnd) == 0 {
-			// Single key watch (exact match)
-			patternVersion, registrationErr = s.store.RegisterExactWatch(t.CreateRequest.Key)
-		} else {
-			if isPrefixWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd) {
-				// This is a prefix watch
+		if s.watchIndexPolling() {
+			switch {
+			case len(t.CreateRequest.RangeEnd) == 0:
+				patternVersion, registrationErr = s.store.RegisterExactWatch(t.CreateRequest.Key)
+			case isPrefixWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd):
 				patternVersion, registrationErr = s.store.RegisterPrefixWatch(t.CreateRequest.Key)
-			} else {
-				// This is a range watch [start, end)
+			default: // range watch [start, end)
 				patternVersion, registrationErr = s.store.RegisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
 			}
 		}
@@ -390,6 +390,15 @@ func (ws *watchSession) handleRequest(req *etcdserverpb.WatchRequest) error {
 					s.store.UnregisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
 				}
 				return status.Error(codes.Unavailable, "watch pattern synchronization failed")
+			}
+		} else if !s.watchIndexPolling() && t.CreateRequest.StartRevision == 0 {
+			// A default watch starts at the current revision. This instance's
+			// safe revision can trail writes another instance has already
+			// acknowledged; the fence orders after all of them, so the watch
+			// starts past it.
+			var err error
+			if fence, err = s.allocateRevisionFence(); err != nil {
+				return status.Error(codes.Unavailable, "watch start revision allocation failed")
 			}
 		}
 
@@ -1847,9 +1856,18 @@ func (s *Server) processWatchEvent(
 	return out
 }
 
+// watchIndexPolling reports whether live watch delivery polls the
+// per-pattern watch index, which needs patterns registered with every writer.
+func (s *Server) watchIndexPolling() bool {
+	return s.opts != nil && s.opts.WatchIndexPolling
+}
+
 // unregisterWatchPattern removes the watch pattern registration from the store.
 // This must be called when a watcher is torn down to avoid leaking pattern entries.
 func (s *Server) unregisterWatchPattern(key, rangeEnd []byte) {
+	if !s.watchIndexPolling() {
+		return // the tailer registers no pattern
+	}
 	if len(rangeEnd) == 0 {
 		s.store.UnregisterExactWatch(key)
 	} else {

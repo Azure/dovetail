@@ -38,7 +38,7 @@ const (
 	defaultCompactionBatchSize = 1000
 
 	// defaultCompactionWorkMem is the work_mem setting for Phase 3 anti-join
-	// queries. Phase 3 joins kv_events against kv_latest and kv_watch_index;
+	// queries. Phase 3 joins kv_events against kv_latest and later kv_events;
 	// if the hash tables spill to temp files the query slows drastically.
 	defaultCompactionWorkMem = "256MB"
 
@@ -145,11 +145,12 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 //  1. Delete tombstones from kv_latest (event_type=1 below compacted revision)
 //  2. Delete old watch index entries below compacted revision (BEFORE Phase 3
 //     so that surviving entries bound the Phase 3 anti-join scan)
-//  3. Delete old events from kv_events not referenced by kv_latest or surviving
-//     kv_watch_index entries. Uses a PK-based anti-join on kv_latest (l.key = e.key)
-//     to avoid secondary indexes, enabling HOT updates on kv_latest. Preserves
-//     both the current and immediate predecessor event per live key, plus events
-//     still needed by surviving watch index entries for PrevKv lookups.
+//  3. Delete old events from kv_events not referenced by kv_latest and not the
+//     previous value of a retained event. Uses a PK-based anti-join on kv_latest
+//     (l.key = e.key) to avoid secondary indexes, enabling HOT updates on
+//     kv_latest. Preserves both the current and immediate predecessor event per
+//     live key, plus each key's last event below the compacted revision when a
+//     retained event follows it, so PrevKv survives compaction.
 //
 // The incremental frontier is supplemented by a bounded orphan sweep that
 // revisits rows which were temporarily protected by a reference. Both cursors
@@ -409,7 +410,7 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 	}
 
 	// Phase 3: Delete old events from kv_events not referenced by kv_latest
-	// or surviving kv_watch_index entries.
+	// and not the previous value of a retained event.
 	// Uses a PK-based anti-join on kv_latest (l.key = e.key) to avoid secondary
 	// indexes, enabling HOT updates on kv_latest (fillfactor=70 leaves room for
 	// in-page updates as long as no indexed columns change):
@@ -424,9 +425,16 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 	// Therefore joining on l.key = e.key is sufficient to scope the anti-join
 	// without needing a separate index on event_id or prev_event_id.
 	//
-	// A second NOT EXISTS on kv_watch_index preserves events still needed for
-	// PrevKv lookups by surviving watch index entries (Phase 2 already removed
-	// entries below compactedRev, bounding this scan).
+	// A retained event's previous value is below compactedRev only when it is
+	// its key's first event at or after compactedRev, so keeping that event's
+	// predecessor keeps every PrevKv watch delivery and replay can read. The
+	// (key, revision) index finds it; this covers every key, watched or not.
+	//
+	// Batches page through [lastCleaned, compactedRev) by (revision, event_id)
+	// cursor with the orphan sweep's query, so a kept event is examined once
+	// per pass rather than by every later batch: the successor lookup probes
+	// every kv_events partition, and rescanning kept rows made the last
+	// batches of a pass slow in proportion to the number of keys kept.
 	//
 	// We wrap each batch in a transaction with SET LOCAL work_mem so the
 	// anti-join can use a larger sort budget without inflating the global setting.
@@ -437,6 +445,7 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 		workMem = defaultCompactionWorkMem
 	}
 	sessionGUCs := append([]string{"SET LOCAL work_mem = '" + workMem + "'"}, s.compactionTimeoutGUCs()...)
+	cursorRevision, cursorEventID := lastCleaned, int64(0) // event IDs are positive
 	for {
 		select {
 		case <-ctx.Done():
@@ -462,19 +471,10 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 		if gucFailed {
 			return
 		}
-		result, err := tx.Exec(ctx, `
-			DELETE FROM kv_events WHERE (revision, event_id) IN (
-				SELECT e.revision, e.event_id FROM kv_events e
-				WHERE e.revision >= $1 AND e.revision < $2
-				  AND NOT EXISTS (
-				      SELECT 1 FROM kv_latest l
-				      WHERE l.key = e.key
-				        AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id)
-				  )
-				  AND NOT EXISTS (SELECT 1 FROM kv_watch_index w WHERE w.prev_event_id = e.event_id)
-				ORDER BY e.revision LIMIT $3
-			)
-		`, lastCleaned, compactedRev, batchSize)
+		var lastRevision, lastEventID pgtype.Int8
+		var candidates, deleted int64
+		err := tx.QueryRow(ctx, buildOrphanSweepQuery(productionCompactionTables), compactedRev, cursorRevision, cursorEventID, batchSize).
+			Scan(&lastRevision, &lastEventID, &candidates, &deleted)
 		if err != nil {
 			_ = tx.Rollback(ctx)
 			if isCompactionTimeoutErr(err) {
@@ -490,13 +490,12 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 			logger.WarnContext(ctx, "Compaction: failed to commit Phase 3 batch", "error", commitErr)
 			return
 		}
-		s.recordCompactionBatch(ctx, "3", time.Since(start), batchSize, result.RowsAffected(), compactedRev)
-
-		if result.RowsAffected() < int64(batchSize) {
-			s.compactionDeletedTotal.Add(result.RowsAffected())
+		s.recordCompactionBatch(ctx, "3", time.Since(start), batchSize, deleted, compactedRev)
+		s.compactionDeletedTotal.Add(deleted)
+		if candidates < int64(batchSize) {
 			break // Done with this phase
 		}
-		s.compactionDeletedTotal.Add(result.RowsAffected())
+		cursorRevision, cursorEventID = lastRevision.Int64, lastEventID.Int64
 		time.Sleep(compactionBatchSleep)
 	}
 
@@ -594,6 +593,63 @@ func (s *Store) sweepOrphanEventRows(ctx context.Context, pool compactionPool, t
 	return nil
 }
 
+// buildEventSweepSelectionQuery is the read half of buildOrphanSweepQuery: it
+// examines up to $4 events below $1 after the cursor ($2, $3) and returns the
+// last examined event (NULL when none), how many it examined, and the
+// (revision, event_id) pairs of those eligible for deletion. It takes no
+// locks, so fenced compaction runs it outside the epoch guard.
+func buildEventSweepSelectionQuery(tables compactionTables) string {
+	return fmt.Sprintf(`
+		WITH candidates AS MATERIALIZED (
+			SELECT e.revision, e.event_id, e.key
+			FROM %[1]s e
+			WHERE e.revision < $1
+			  AND (e.revision, e.event_id) > ($2, $3)
+			ORDER BY e.revision, e.event_id
+			LIMIT $4
+		), eligible AS MATERIALIZED (
+			SELECT c.revision, c.event_id FROM candidates c
+			WHERE NOT EXISTS (
+			      SELECT 1 FROM %[2]s l
+			      WHERE l.key = c.key
+			        AND (l.event_id = c.event_id OR l.prev_event_id = c.event_id)
+			  )
+			  AND c.event_id IS DISTINCT FROM (
+			      SELECT n.prev_event_id FROM %[1]s n
+			      WHERE n.key = c.key AND n.revision >= $1
+			      ORDER BY n.revision, n.event_id LIMIT 1
+			  )
+		)
+		SELECT
+			(SELECT revision FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1),
+			(SELECT event_id FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1),
+			(SELECT COUNT(*) FROM candidates),
+			COALESCE((SELECT array_agg(revision ORDER BY revision, event_id) FROM eligible), '{}'::bigint[]),
+			COALESCE((SELECT array_agg(event_id ORDER BY revision, event_id) FROM eligible), '{}'::bigint[])
+	`, tables.events, tables.latest)
+}
+
+// buildEventSweepDeleteQuery deletes the events selected by
+// buildEventSweepSelectionQuery ($1 revisions, $2 event IDs) that kv_latest
+// still does not reference.
+func buildEventSweepDeleteQuery(tables compactionTables) string {
+	return fmt.Sprintf(`
+		DELETE FROM %[1]s e
+		USING unnest($1::bigint[], $2::bigint[]) AS d(revision, event_id)
+		WHERE e.revision = d.revision AND e.event_id = d.event_id
+		  AND NOT EXISTS (
+		      SELECT 1 FROM %[2]s l
+		      WHERE l.key = e.key
+		        AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id)
+		  )
+	`, tables.events, tables.latest)
+}
+
+// buildOrphanSweepQuery examines up to $4 events below $1 after the cursor
+// ($2, $3) and deletes those kv_latest does not reference and that are not
+// the previous value of their key's first event at or after $1. It returns
+// the last examined event (NULL when none), how many it examined, and how many
+// it deleted. Phase 3 and the orphan sweep share it.
 func buildOrphanSweepQuery(tables compactionTables) string {
 	// Keep reference filtering on the bounded candidate set before locating
 	// DELETE targets. Both materialization boundaries are intentional; cursor
@@ -613,7 +669,11 @@ func buildOrphanSweepQuery(tables compactionTables) string {
 			      WHERE l.key = c.key
 			        AND (l.event_id = c.event_id OR l.prev_event_id = c.event_id)
 			  )
-			  AND NOT EXISTS (SELECT 1 FROM %s w WHERE w.prev_event_id = c.event_id)
+			  AND c.event_id IS DISTINCT FROM (
+			      SELECT n.prev_event_id FROM %s n
+			      WHERE n.key = c.key AND n.revision >= $1
+			      ORDER BY n.revision, n.event_id LIMIT 1
+			  )
 		), deleted AS (
 			DELETE FROM %s e
 			USING eligible c
@@ -626,5 +686,5 @@ func buildOrphanSweepQuery(tables compactionTables) string {
 			(SELECT event_id FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1),
 			(SELECT COUNT(*) FROM candidates),
 			(SELECT COUNT(*) FROM deleted)
-	`, tables.events, tables.latest, tables.watchIndex, tables.events)
+	`, tables.events, tables.latest, tables.events, tables.events)
 }

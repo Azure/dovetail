@@ -2834,8 +2834,9 @@ func mustSetupMultiPostgres(t *testing.T) *clientv3.Client {
 
 // mustSetupMultiPostgresWithServers is like mustSetupMultiPostgres but also
 // returns the individual server instances. This allows integration tests to
-// inspect per-server state such as WatchRegistryStats().
-func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*server.Server) {
+// inspect per-server state such as WatchRegistryStats(). Each override is
+// applied to every instance's options before it opens.
+func mustSetupMultiPostgresWithServers(t *testing.T, overrides ...func(*server.Options)) (*clientv3.Client, []*server.Server) {
 	t.Helper()
 
 	// Acquire the test lock to prevent parallel execution
@@ -2915,6 +2916,9 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 			opts.ClientCertAuth = true
 			opts.TrustedCAFile = tlsMat.caCertPath
 			opts.TrustedCAKeyFile = tlsMat.caKeyPath
+		}
+		for _, override := range overrides {
+			override(opts)
 		}
 		s, err := server.NewServer(opts)
 		require.NoError(t, err)

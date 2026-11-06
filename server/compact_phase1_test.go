@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +23,12 @@ import (
 
 func phase1Pool(t *testing.T) (context.Context, *pgxpool.Pool) {
 	t.Helper()
+	return phase1PoolTraced(t, nil)
+}
+
+// phase1PoolTraced is phase1Pool with an optional query tracer.
+func phase1PoolTraced(t *testing.T, tracer pgx.QueryTracer) (context.Context, *pgxpool.Pool) {
+	t.Helper()
 	if testing.Short() || os.Getenv("DOVETAIL_TEST_DSN") == "" {
 		t.Skip("requires explicit isolated DOVETAIL_TEST_DSN; skipped in short mode")
 	}
@@ -34,6 +41,7 @@ func phase1Pool(t *testing.T) (context.Context, *pgxpool.Pool) {
 	cfg.MinConns, cfg.MinIdleConns = 0, 0
 	cfg.ConnConfig.RuntimeParams["search_path"] = pgx.Identifier{schema}.Sanitize()
 	cfg.ConnConfig.RuntimeParams["statement_timeout"] = "10s"
+	cfg.ConnConfig.Tracer = tracer
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
@@ -48,7 +56,7 @@ func phase1Pool(t *testing.T) (context.Context, *pgxpool.Pool) {
 	_, err = pool.Exec(ctx, `CREATE TABLE kv_latest (
 		key BYTEA PRIMARY KEY, revision BIGINT NOT NULL, event_type SMALLINT NOT NULL,
 		event_id BIGINT NOT NULL, prev_event_id BIGINT NOT NULL DEFAULT 0);
-		CREATE TABLE kv_events (key BYTEA, revision BIGINT, event_id BIGINT, PRIMARY KEY(revision,event_id));
+		CREATE TABLE kv_events (key BYTEA, revision BIGINT, event_id BIGINT, prev_event_id BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(revision,event_id));
 		CREATE TABLE kv_watch_index (revision BIGINT, prev_event_id BIGINT)`)
 	require.NoError(t, err)
 	return ctx, pool
@@ -260,4 +268,99 @@ func TestCompactionPhase1FailurePreservesFrontier(t *testing.T) {
 			})
 		}
 	}
+}
+
+// sweepCursorTracer records the cursor arguments of each event sweep batch.
+type sweepCursorTracer struct {
+	mu      sync.Mutex
+	cursors [][2]int64
+}
+
+func (r *sweepCursorTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "WITH candidates AS MATERIALIZED") && len(data.Args) == 4 {
+		rev, _ := data.Args[1].(int64)
+		eid, _ := data.Args[2].(int64)
+		r.mu.Lock()
+		r.cursors = append(r.cursors, [2]int64{rev, eid})
+		r.mu.Unlock()
+	}
+	return ctx
+}
+
+func (r *sweepCursorTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// Phase 3 pages past the events it keeps instead of rescanning them in every
+// later batch, and still deletes everything eligible.
+func TestCompactionPhase3PagesPastKeptEvents(t *testing.T) {
+	t.Parallel()
+	tracer := &sweepCursorTracer{}
+	ctx, pool := phase1PoolTraced(t, tracer)
+	// K1..K4: events 1..4 are the previous values of their keys' first events
+	// at or after the compaction revision (11..14), so they are kept; the
+	// latest events 21..24 reference 11..14. D1..D4: events 5..8 nothing
+	// references, so they are deleted.
+	_, err := pool.Exec(ctx, `
+		INSERT INTO kv_events VALUES
+			('K1',1,1,0),('K2',2,2,0),('K3',3,3,0),('K4',4,4,0),
+			('D1',5,5,0),('D2',6,6,0),('D3',7,7,0),('D4',8,8,0),
+			('K1',11,11,1),('K2',12,12,2),('K3',13,13,3),('K4',14,14,4),
+			('K1',21,21,11),('K2',22,22,12),('K3',23,23,13),('K4',24,24,14);
+		INSERT INTO kv_latest VALUES ('K1',21,0,21,11),('K2',22,0,22,12),('K3',23,0,23,13),('K4',24,0,24,14)`)
+	require.NoError(t, err)
+
+	s := &Store{}
+	s.compactIncrementalEventRows(ctx, pool, 0, 10, 2)
+
+	require.Equal(t, int64(10), s.lastCleanedRevision.Load())
+	require.Equal(t, int64(4), s.compactionDeletedTotal.Load())
+	var left []int64
+	require.NoError(t, pool.QueryRow(ctx, "SELECT array_agg(event_id ORDER BY event_id) FROM kv_events").Scan(&left))
+	require.Equal(t, []int64{1, 2, 3, 4, 11, 12, 13, 14, 21, 22, 23, 24}, left)
+	tracer.mu.Lock()
+	defer tracer.mu.Unlock()
+	require.Equal(t, [][2]int64{{0, 0}, {2, 2}, {4, 4}, {6, 6}, {8, 8}}, tracer.cursors,
+		"each batch resumes after the last event the previous one examined")
+}
+
+// Fenced compaction selects deletable events outside the epoch guard and
+// deletes them under it; the delete re-checks kv_latest.
+func TestCompactionSweepSelectThenDelete(t *testing.T) {
+	t.Parallel()
+	ctx, pool := phase1Pool(t)
+	_, err := pool.Exec(ctx, `
+		INSERT INTO kv_events VALUES
+			('K1',1,1,0),('K2',2,2,0),
+			('D1',5,5,0),('D2',6,6,0),('D3',7,7,0),
+			('K1',11,11,1),('K2',12,12,2),
+			('K1',21,21,11),('K2',22,22,12);
+		INSERT INTO kv_latest VALUES ('K1',21,0,21,11),('K2',22,0,22,12)`)
+	require.NoError(t, err)
+
+	var lastRevision, lastEventID *int64
+	var candidates int64
+	var revisions, eventIDs []int64
+	require.NoError(t, pool.QueryRow(ctx, buildEventSweepSelectionQuery(productionCompactionTables), int64(10), int64(0), int64(0), 100).
+		Scan(&lastRevision, &lastEventID, &candidates, &revisions, &eventIDs))
+	require.Equal(t, int64(5), candidates)
+	require.Equal(t, int64(7), *lastRevision)
+	require.Equal(t, []int64{5, 6, 7}, eventIDs, "kept: 1 and 2 are previous values of retained events")
+	require.Equal(t, []int64{5, 6, 7}, revisions)
+
+	// A selected event that kv_latest references by the time of the delete
+	// survives it.
+	_, err = pool.Exec(ctx, `INSERT INTO kv_latest VALUES ('D2',6,0,6,0)`)
+	require.NoError(t, err)
+	tag, err := pool.Exec(ctx, buildEventSweepDeleteQuery(productionCompactionTables), revisions, eventIDs)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), tag.RowsAffected())
+	var left []int64
+	require.NoError(t, pool.QueryRow(ctx, "SELECT array_agg(event_id ORDER BY event_id) FROM kv_events").Scan(&left))
+	require.Equal(t, []int64{1, 2, 6, 11, 12, 21, 22}, left)
+
+	var none []int64
+	require.NoError(t, pool.QueryRow(ctx, buildEventSweepSelectionQuery(productionCompactionTables), int64(10), *lastRevision, *lastEventID, 100).
+		Scan(&lastRevision, &lastEventID, &candidates, &revisions, &none))
+	require.Zero(t, candidates)
+	require.Nil(t, lastRevision)
+	require.Empty(t, none)
 }

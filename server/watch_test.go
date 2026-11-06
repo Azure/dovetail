@@ -123,7 +123,7 @@ func TestUnregisterWatchPattern(t *testing.T) {
 			t.Parallel()
 
 			mock := &mockWatchStorer{}
-			s := &Server{store: mock}
+			s := &Server{store: mock, opts: &Options{WatchIndexPolling: true}}
 
 			s.unregisterWatchPattern(tt.key, tt.rangeEnd)
 
@@ -2464,7 +2464,7 @@ func TestWatchSessionCancelIsLocalAndFinalizesOnce(t *testing.T) {
 	broadcaster := &mockStreamBroadcaster{watchers: make(map[int64]*WatcherInfo)}
 	store := &mockWatchStorer{}
 	ws := &watchSession{
-		server: &Server{store: store, broadcaster: broadcaster}, w: mock, ctx: ctx,
+		server: &Server{store: store, broadcaster: broadcaster, opts: &Options{WatchIndexPolling: true}}, w: mock, ctx: ctx,
 		sender: snd, closeWake: make(chan struct{}, 1), active: make(map[int64]*activeWatch),
 	}
 	for id := int64(1); id <= 2; id++ {
@@ -2704,7 +2704,7 @@ func TestExternalWatcherCancelRequestsSessionCleanupWithoutResponse(t *testing.T
 	snd := newTestStreamSender(mock, nil)
 	defer snd.closeSender()
 	ws := &watchSession{
-		server: &Server{store: store, broadcaster: broadcaster, opts: &Options{}},
+		server: &Server{store: store, broadcaster: broadcaster, opts: &Options{WatchIndexPolling: true}},
 		w:      mock, ctx: ctx, sender: snd, closeWake: make(chan struct{}, 1), active: make(map[int64]*activeWatch),
 	}
 	aw := &activeWatch{
@@ -2863,7 +2863,7 @@ func TestWatchDeliveryStallReturnsUnavailableAndCleansMultiplexer(t *testing.T) 
 	store := &mockWatchStorer{}
 	broadcaster := &mockStreamBroadcaster{watchers: make(map[int64]*WatcherInfo)}
 	srv := &Server{
-		store: store, broadcaster: broadcaster, opts: &Options{},
+		store: store, broadcaster: broadcaster, opts: &Options{WatchIndexPolling: true},
 		// An intentionally unserviced pool simulates delivery that never drains.
 		watchSendShards: []*watchSendShard{{wake: make(chan struct{}, 1)}},
 	}

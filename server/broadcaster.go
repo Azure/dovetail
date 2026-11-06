@@ -1257,8 +1257,18 @@ var _ fencedWatchRegistrar = (*DefaultBroadcaster)(nil)
 // revision through fence (allocated after every instance acknowledged the
 // pattern). The watcher therefore reads history through at least fence
 // before polling the index, even when it starts at the current revision.
+//
+// The tailer has no index to fill, so there fence means the current revision
+// instead: a watch starting at the current revision starts after the fence,
+// and nothing at or below it is owed.
 func (b *DefaultBroadcaster) RegisterWithFilterFenced(startRev, fence int64, key []byte, rangeEnd []byte, prevKv bool, progressNotify bool, filters []mvccpb.Event_EventType) int64 {
 	r0 := b.store.SafeRevision()
+	if b.tailer != nil {
+		if startRev == 0 {
+			r0 = max(r0, fence)
+		}
+		fence = 0
+	}
 	needsReplay := startRev > 0
 	if startRev == 0 {
 		startRev = r0 + 1

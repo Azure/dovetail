@@ -122,7 +122,7 @@ func orphanQueryFixture(t *testing.T, ctx context.Context, partitions bool) *pgx
 	if partitions {
 		suffix = " PARTITION BY HASH(event_id)"
 	}
-	_, err = pool.Exec(ctx, `CREATE TABLE kv_events(revision bigint,event_id bigint,key bytea,value bytea,PRIMARY KEY(revision,event_id))`+suffix)
+	_, err = pool.Exec(ctx, `CREATE TABLE kv_events(revision bigint,event_id bigint,key bytea,value bytea,prev_event_id bigint NOT NULL DEFAULT 0,PRIMARY KEY(revision,event_id))`+suffix)
 	require.NoError(t, err)
 	if partitions {
 		for i := range 32 {
@@ -147,7 +147,7 @@ func TestOrphanCandidateCursorAndReferences(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
 				pool := orphanQueryFixture(t, ctx, partitioned)
-				_, err := pool.Exec(ctx, `INSERT INTO kv_events VALUES(1,1,'A','x'),(1,2,'B','x'),(2,3,'C','x'),(2,4,'D','x'),(10,5,'E','x');
+				_, err := pool.Exec(ctx, `INSERT INTO kv_events VALUES(1,1,'A','x',0),(1,2,'B','x',0),(2,3,'C','x',0),(2,4,'D','x',0),(10,5,'C','x',3);
 					INSERT INTO kv_latest VALUES('A',1,0),('B',999,2); INSERT INTO kv_watch_index VALUES(3)`)
 				require.NoError(t, err)
 				q := buildOrphanSweepQuery(productionCompactionTables)
@@ -186,6 +186,23 @@ func TestOrphanCandidateCursorAndReferences(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The previous value of a key's first event at or after the boundary
+// survives without any watch index row; an older version does not.
+func TestOrphanSweepKeepsRetainedPrevious(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool := orphanQueryFixture(t, ctx, true)
+	_, err := pool.Exec(ctx, `INSERT INTO kv_events VALUES(1,1,'K','x',0),(2,2,'K','x',1),(12,3,'K','x',2),(13,4,'K','x',3);
+		INSERT INTO kv_latest VALUES('K',4,3)`)
+	require.NoError(t, err)
+	s := &Store{compactionWorkMem: "4MB"}
+	require.NoError(t, s.sweepOrphanEventRows(ctx, pool, productionCompactionTables, 12, 10))
+	var survivors []int64
+	require.NoError(t, pool.QueryRow(ctx, "SELECT array_agg(event_id ORDER BY event_id) FROM kv_events").Scan(&survivors))
+	require.Equal(t, []int64{2, 3, 4}, survivors)
 }
 
 func TestOrphanCandidateConcurrentTransitionAndCancel(t *testing.T) {
@@ -284,6 +301,11 @@ func TestOrphanCandidatePreparedQualification(t *testing.T) {
 				CASE WHEN event_id%3=1 THEN event_id ELSE 0 END FROM kv_events WHERE event_id%100 >= $1 AND event_id%3<>2`, percent)
 			require.NoError(t, err)
 			_, err = pool.Exec(ctx, "INSERT INTO kv_watch_index SELECT event_id FROM kv_events WHERE event_id%100 >= $1 AND event_id%3=2", percent)
+			require.NoError(t, err)
+			// The same rows are protected for the current query by a retained
+			// successor naming them as its previous value.
+			_, err = pool.Exec(ctx, `INSERT INTO kv_events SELECT 100001+event_id,200000+event_id,key,'',event_id
+				FROM kv_events WHERE event_id%100 >= $1 AND event_id%3=2`, percent)
 			require.NoError(t, err)
 			for i := range 32 {
 				_, err = pool.Exec(ctx, fmt.Sprintf("ANALYZE events_p%d", i))

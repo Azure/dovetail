@@ -241,6 +241,28 @@ func TestWatchTailerReplayHandoff(t *testing.T) {
 	require.Equal(t, want[5:], got)
 }
 
+// A default-start watch on an instance whose safe revision trails the fence
+// starts after the fence: writes acknowledged before it are not delivered, and
+// Created reports the fence.
+func TestWatchTailerDefaultStartAfterFence(t *testing.T) {
+	t.Parallel()
+	log := &tailLog{}
+	log.write("/k")
+	b := newTailerBroadcaster(t, log, 100, 10)
+	fence := log.safe.Load() + 2 // the leader allocated past two writes not yet visible here
+	w := b.Get(b.RegisterWithFilterFenced(0, fence, []byte("/k"), nil, false, false, nil))
+	require.Equal(t, fence, w.createdRevision)
+	require.Equal(t, fence+1, w.StartRevision())
+
+	log.write("/k")
+	log.write("/k")
+	pump(t, b.tailer)
+	require.Empty(t, drain(w), "writes at or below the fence precede the watch")
+	rev := log.write("/k")
+	pump(t, b.tailer)
+	require.Equal(t, []delivered{{"/k", rev}}, drain(w))
+}
+
 func TestWatchTailerUnregisterLeaves(t *testing.T) {
 	t.Parallel()
 	log := &tailLog{}
