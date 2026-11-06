@@ -1083,6 +1083,10 @@ type DefaultBroadcaster struct {
 	// on the next registration for that pattern; entries are not eagerly deleted.
 	patternPollers *partmap.Map[*patternPoller]
 
+	// tailer delivers live events from kv_events; nil means each pattern
+	// polls the watch index instead. Set before Open.
+	tailer *watchTailer
+
 	// store is the underlying storage backend being monitored for events.
 	store Storer
 
@@ -1209,7 +1213,30 @@ func (b *DefaultBroadcaster) Open(ctx context.Context) error {
 		b.sendPeriodicProgress(ctx)
 	})
 
+	if b.tailer != nil {
+		b.wg.Go(func() {
+			b.tailer.run(ctx)
+		})
+	}
+
 	return nil
+}
+
+// useWatchTailer makes live delivery read kv_events through one tailer
+// instead of polling the watch index per pattern. It must be called before
+// Open.
+func (b *DefaultBroadcaster) useWatchTailer() {
+	b.tailer = newWatchTailer(b)
+}
+
+// goLive hands a watcher that is caught up to its cursor to live delivery.
+func (b *DefaultBroadcaster) goLive(w *WatcherInfo) {
+	if b.tailer != nil {
+		b.tailer.join(w)
+		return
+	}
+	w.setReplaying(false)
+	b.addToPatternPoller(w)
 }
 
 func (b *DefaultBroadcaster) RegisterWithFilter(startRev int64, key []byte, rangeEnd []byte, prevKv bool, progressNotify bool, filters []mvccpb.Event_EventType) int64 {
@@ -1253,7 +1280,9 @@ func (b *DefaultBroadcaster) RegisterWithFilterFenced(startRev, fence int64, key
 
 	// Mark replaying before inserting into the map so concurrent readers
 	// (e.g., pollLoop) never observe the watcher in a live state prematurely.
-	if needsReplay {
+	// A tailer joiner stays replaying until it is a member, so no progress
+	// notification takes channel capacity its gap read was sized for.
+	if needsReplay || b.tailer != nil {
 		watcherInfo.setReplaying(true)
 	}
 
@@ -1264,8 +1293,8 @@ func (b *DefaultBroadcaster) RegisterWithFilterFenced(startRev, fence int64, key
 	if needsReplay {
 		b.wg.Add(1)
 	} else {
-		// No historical replay needed — add to pattern poller for live polling.
-		b.addToPatternPoller(watcherInfo)
+		// No historical replay needed — go live from the current revision.
+		b.goLive(watcherInfo)
 	}
 	// Publish the watcher last, after it is fully wired, so lookups never see a
 	// half-constructed watcher.
@@ -1455,7 +1484,11 @@ func (b *DefaultBroadcaster) Unregister(id int64) {
 	v, ok := b.watchers.LoadAndDelete(id)
 	if ok {
 		wi := v.(*WatcherInfo)
-		b.removeFromPatternPoller(wi)
+		if b.tailer != nil {
+			b.tailer.remove(wi)
+		} else {
+			b.removeFromPatternPoller(wi)
+		}
 		wi.Cancel()
 	}
 }
@@ -2040,7 +2073,12 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 	defer b.wg.Done()
 	replaySucceeded := false
 	defer func() {
-		defer w.setReplaying(false)
+		live := false
+		defer func() {
+			if !live {
+				w.setReplaying(false)
+			}
+		}()
 		// Spawn a live watcherLoop for this watcher now that replay is complete,
 		// but only if neither the broadcaster nor the watcher has been cancelled.
 		if replaySucceeded && w.ctx.Err() == nil && ctx.Err() == nil {
@@ -2060,9 +2098,9 @@ func (b *DefaultBroadcaster) replayHistoricalEvents(ctx context.Context, w *Watc
 				}
 			}
 
-			// Add to pattern poller for live polling now that replay is done.
-			w.setReplaying(false)
-			b.addToPatternPoller(w)
+			// Go live now that replay is done.
+			live = true
+			b.goLive(w)
 		}
 	}()
 
@@ -2128,6 +2166,14 @@ func (b *DefaultBroadcaster) sendHistoricalEvents(ctx context.Context, w *Watche
 		// no page memory or slot; consequently subscriber count can exceed K.
 		// A pass that ended below the fence is never final.
 		advanced := newerObserved || safeRev < w.replayThrough
+		if !advanced && b.tailer != nil {
+			// The tailer reads the rest from kv_events when the watcher
+			// joins, so nothing can be missed past this pass.
+			if subCh != nil {
+				b.store.(WatermarkSubscriber).UnsubscribeWatermark(subCh)
+			}
+			return nil
+		}
 		if !advanced {
 			timer := time.NewTimer(settleWait)
 			select {
@@ -2569,6 +2615,10 @@ func (b *DefaultBroadcaster) watermarkSubscriber(ctx context.Context, ws Waterma
 // Notify fans out a notification to all pattern pollers so they poll
 // immediately without waiting for the next ticker tick.
 func (b *DefaultBroadcaster) Notify() {
+	if b.tailer != nil {
+		b.tailer.wake()
+		return
+	}
 	_ = b.patternPollers.Each(func(_ string, p *patternPoller) error {
 		if p != nil {
 			select {
@@ -2589,6 +2639,10 @@ func (b *DefaultBroadcaster) Notify() {
 // so that the watermarkSubscriber can skip the redundant broadcast Notify()
 // for the same watermark advance.
 func (b *DefaultBroadcaster) NotifyKeys(matchedPatternKeys map[string]struct{}) {
+	if b.tailer != nil {
+		b.tailer.wake()
+		return
+	}
 	if len(matchedPatternKeys) == 0 {
 		return
 	}

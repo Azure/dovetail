@@ -103,6 +103,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&watchPoolMaxConns, "watch-pool-max-conns", 10, "")
 	cmd.Flags().IntVar(&watchPoolMinConns, "watch-pool-min-conns", 0, "")
 	cmd.Flags().IntVar(&watchIndexScanLimit, "watch-index-scan-limit", 0, "")
+	cmd.Flags().BoolVar(&watchIndexPolling, "watch-index-polling", false, "")
 
 	// Watch registry tuning (C4)
 	cmd.Flags().StringVar(&registryHeartbeatInterval, "registry-heartbeat-interval", "10s", "")

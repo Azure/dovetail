@@ -177,6 +177,7 @@ Keep `--write-pool-max-conns` near `--write-executors × --write-max-inflight-ba
 | `--watch-flush-interval` | `DOVETAIL_WATCH_FLUSH_INTERVAL` | `250ms` | How often watch responses flush accumulated events. |
 | `--max-watch-batch-size` | `DOVETAIL_MAX_WATCH_BATCH_SIZE` | `1000` | Maximum events per watch response message. |
 | `--watch-index-scan-limit` | `DOVETAIL_WATCH_INDEX_SCAN_LIMIT` | `0` | Max entries per watch index scan and historical replay page (0 = default 5000). |
+| `--watch-index-polling` | `DOVETAIL_WATCH_INDEX_POLLING` | `false` | Deliver live watch events by polling the per-pattern watch index instead of tailing `kv_events` (legacy). Every instance in a cluster must use the same setting. |
 
 ### Watch Registry Tuning Flags
 

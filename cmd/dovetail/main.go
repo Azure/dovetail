@@ -167,6 +167,7 @@ var (
 	watchPoolMaxConns            int
 	watchPoolMinConns            int
 	watchIndexScanLimit          int
+	watchIndexPolling            bool
 	// Watch registry tuning (C4)
 	registryHeartbeatInterval string
 	registryCleanupInterval   string
@@ -341,6 +342,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "watch-pool-max-conns", envVar: "DOVETAIL_WATCH_POOL_MAX_CONNS"},
 	{flag: "watch-pool-min-conns", envVar: "DOVETAIL_WATCH_POOL_MIN_CONNS"},
 	{flag: "watch-index-scan-limit", envVar: "DOVETAIL_WATCH_INDEX_SCAN_LIMIT"},
+	{flag: "watch-index-polling", envVar: "DOVETAIL_WATCH_INDEX_POLLING"},
 
 	// Watch registry tuning (C4)
 	{flag: "registry-heartbeat-interval", envVar: "DOVETAIL_REGISTRY_HEARTBEAT_INTERVAL"},
@@ -695,6 +697,7 @@ func main() {
 	rootCmd.Flags().IntVar(&watchPoolMaxConns, "watch-pool-max-conns", 0, "Max connections in dedicated watch pool (0 = auto-size from read pool)")
 	rootCmd.Flags().IntVar(&watchPoolMinConns, "watch-pool-min-conns", 0, "Min connections kept warm in dedicated watch pool (0 = half the watch pool max)")
 	rootCmd.Flags().IntVar(&watchIndexScanLimit, "watch-index-scan-limit", 0, "Max entries per watch index scan and historical replay page (0 = default 5000)")
+	rootCmd.Flags().BoolVar(&watchIndexPolling, "watch-index-polling", false, "Deliver live watch events by polling the per-pattern watch index instead of tailing kv_events (legacy; every instance must use the same setting)")
 
 	// Watch registry tuning flags (C4)
 	rootCmd.Flags().StringVar(&registryHeartbeatInterval, "registry-heartbeat-interval", "10s", "How often each instance heartbeats watch patterns (default: 10s)")
@@ -1272,6 +1275,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		MaxReplayConcurrency:                maxReplayConcurrency,
 		WatchPoolMaxConns:                   watchPoolMaxConns,
 		WatchIndexScanLimit:                 watchIndexScanLimit,
+		WatchIndexPolling:                   watchIndexPolling,
 		WatchFlushInterval:                  watchFlushDuration,
 		// Watch registry tuning (C4)
 		RegistryHeartbeatInterval: regHeartbeatDuration,
