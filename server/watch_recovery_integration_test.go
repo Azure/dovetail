@@ -164,7 +164,7 @@ func newRealWatchRecovery(t *testing.T, safe int64, events []*backend.Event) *re
 	// Only start the real registration/replay/poller lifecycle. The test owns
 	// draining, and explicitly invokes health/progress rather than wall-clock jobs.
 	h.b.ctx, h.b.cancelFn = context.WithCancel(ctx)
-	h.srv = &Server{store: h.source, broadcaster: h.b, opts: &Options{MaxWatchBatchSize: 1},
+	h.srv = &Server{store: h.source, broadcaster: h.b, opts: &Options{MaxWatchBatchSize: 1, WatchIndexPolling: true},
 		watchSendShards: []*watchSendShard{{wake: make(chan struct{}, 1)}}}
 	h.source.marker.SetMinActiveCompactionBoundFn(h.b.MinActiveCompactionBound)
 	gs := grpc.NewServer(grpc.WaitForHandlers(true), grpc.StreamInterceptor(func(service any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
@@ -664,7 +664,7 @@ func testWatchRecoveryClientV3DeliveryStall(t *testing.T, compactQueued, deliver
 		broadcaster.channelCap = 3
 	}
 	srv := &Server{
-		store: store, broadcaster: broadcaster, opts: &Options{MaxWatchBatchSize: 1},
+		store: store, broadcaster: broadcaster, opts: &Options{MaxWatchBatchSize: 1, WatchIndexPolling: true},
 		// The test is the sole drain worker, so queued-but-unsent events are
 		// deterministic rather than dependent on HTTP/2 buffer sizes or sleeps.
 		watchSendShards: []*watchSendShard{{wake: make(chan struct{}, 1)}},

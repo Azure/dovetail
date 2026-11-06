@@ -15,6 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/client/v3"
+
+	"github.com/Azure/dovetail/server"
 )
 
 // compareKeyValues compares two KeyValue objects and returns whether they are equal
@@ -2988,7 +2990,8 @@ func TestWatch_PeerAckSynchronization(t *testing.T) {
 		t.Skip("skipping: requires DOVETAIL_INSTANCES=2 or 3")
 	}
 
-	cli, servers := mustSetupMultiPostgresWithServers(t)
+	// Patterns are registered with peers only when watches poll the index.
+	cli, servers := mustSetupMultiPostgresWithServers(t, func(o *server.Options) { o.WatchIndexPolling = true })
 	ctx := context.Background()
 
 	t.Run("CrossPeerPatternPropagation", func(t *testing.T) {

@@ -610,14 +610,30 @@ func (s *Store) compactFencedRows(ctx context.Context) error {
 	// Candidate pagination revisits protected events after references disappear.
 	s.orphanSweepMu.Lock()
 	defer s.orphanSweepMu.Unlock()
+	pgBackend, ok := s.backend.(*postgres.Backend)
+	if !ok {
+		return nil
+	}
+	// Choose the batch outside the epoch guard: its successor lookup probes
+	// every kv_events partition, and the guard would hold every writer for
+	// it. For a fixed compacted revision the choice cannot be invalidated by
+	// a concurrent write: new events are above it, and a new event's previous
+	// value is its key's latest event, which kv_latest protects. The guarded
+	// delete re-checks kv_latest anyway.
 	var lastRevision, lastEventID *int64
-	var candidates, deleted int64
-	err := s.withRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
-		return tx.QueryRow(ctx, buildOrphanSweepQuery(productionCompactionTables), compacted, s.orphanSweepRevision, s.orphanSweepEventID, batchSize).
-			Scan(&lastRevision, &lastEventID, &candidates, &deleted)
-	})
-	if err != nil {
-		return err
+	var candidates int64
+	var revisions, eventIDs []int64
+	if err := pgBackend.GetPool().QueryRow(ctx, buildEventSweepSelectionQuery(productionCompactionTables), compacted, s.orphanSweepRevision, s.orphanSweepEventID, batchSize).
+		Scan(&lastRevision, &lastEventID, &candidates, &revisions, &eventIDs); err != nil {
+		return fmt.Errorf("failed to select compacted events: %w", err)
+	}
+	if len(revisions) > 0 {
+		if err := s.withRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
+			_, err := tx.Exec(ctx, buildEventSweepDeleteQuery(productionCompactionTables), revisions, eventIDs)
+			return err
+		}); err != nil {
+			return err
+		}
 	}
 	if candidates == 0 {
 		s.orphanSweepRevision, s.orphanSweepEventID = 0, 0

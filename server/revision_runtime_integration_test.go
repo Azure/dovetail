@@ -36,7 +36,7 @@ func TestRevisionRuntimeProduction(t *testing.T) {
 			t.Run(group, func(t *testing.T) { testRevisionRuntimeProduction(t, group) })
 		}
 	})
-	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "FollowerWatch", "ShutdownDrain", "Recovery", "Offline"} {
+	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "FollowerWatch", "FollowerWatchIndexPolling", "ShutdownDrain", "Recovery", "Offline"} {
 		t.Run(group, func(t *testing.T) {
 			if group == "Recovery" {
 				for _, child := range []string{"TakeoverAndUnknown", "VisibilityAndRelinquish"} {
@@ -141,8 +141,8 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 		}
 		s, err := NewServer(&Options{Backend: be, ListenAddress: "127.0.0.1:0", NotifyMode: "poll", CompactionInterval: -1,
 			MaxRangeResponseBytes: responseLimit, RangeMaxInflight: rangeInflight, LatestDirectRangeMaxInflight: rangeInflight, LatestDirectRangeEncodedBudgetBytes: encodedBudget,
-			WatermarkSyncInterval: observationInterval,
-			MaxRequestBytes:       1572864, WatchSendWorkers: -1, StuckWatermarkTimeout: time.Second,
+			WatermarkSyncInterval: observationInterval, WatchIndexPolling: group == "FollowerWatchIndexPolling",
+			MaxRequestBytes: 1572864, WatchSendWorkers: -1, StuckWatermarkTimeout: time.Second,
 			LeaderElection: &LeaderElectionConfig{GRPCAddress: "127.0.0.1:0"}})
 		require.NoError(t, err)
 		servers = append(servers, s)
@@ -710,7 +710,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 		testRuntimeCompactionPeerAcknowledgment(t, ctx, a, b, kvA, be)
 		return
 	}
-	if group == "FollowerWatch" {
+	if group == "FollowerWatch" || group == "FollowerWatchIndexPolling" {
 		testRuntimeFollowerWatchFence(t, ctx, a, b, kvA, kvB, etcdserverpb.NewWatchClient(clients[len(clients)-1]))
 		return
 	}
@@ -1174,9 +1174,10 @@ func (t *revisionRetryPreparation) CommitBatch(ctx context.Context, req *backend
 }
 
 // testRuntimeFollowerWatchFence creates a watch for a new pattern on the
-// follower. Its revision fence must be allocated through the leader; the
-// follower cannot allocate locally, and failing to do so left the create
-// unanswered.
+// follower and requires every write, on either instance, to reach it. With
+// index polling its revision fence is allocated through the leader, since a
+// follower cannot allocate locally; with the tailer no instance registers the
+// pattern, so writers record no watch index rows.
 func testRuntimeFollowerWatchFence(t *testing.T, ctx context.Context, a, b *Server, kvA, kvB etcdserverpb.KVClient, watchB etcdserverpb.WatchClient) {
 	t.Helper()
 	leader, err := a.revisionController.RoutingInfo(ctx)
@@ -1207,4 +1208,9 @@ func testRuntimeFollowerWatchFence(t *testing.T, ctx context.Context, a, b *Serv
 		}
 	}
 	require.True(t, created)
+	if !a.opts.WatchIndexPolling {
+		for _, srv := range []*Server{a, b} {
+			require.Zero(t, srv.store.WatchRegistryStats().TotalWatches, "the tailer registers no pattern")
+		}
+	}
 }

@@ -38,7 +38,7 @@ historical/revisioned reads and for materializing a watch event's `PrevKv`
 
 The `kv_events` table is a regular (non-partitioned) table. Dovetail uses background row-level DELETE compaction to remove superseded events and reclaim storage.
 
-A background worker runs every few seconds to advance the compaction point and delete old rows in three phases: (1) delete tombstones from `kv_latest`, (2) delete old events from `kv_events` using a NOT EXISTS anti-join against `kv_latest`, and (3) delete old watch index entries. Rows are deleted in configurable batches to limit lock contention and WAL pressure.
+A background worker runs every few seconds to advance the compaction point and delete old rows in three phases: (1) delete tombstones from `kv_latest`, (2) delete old watch index entries, and (3) delete old events from `kv_events`. Phase 3 keeps every event `kv_latest` references, and each key's last event below the compaction point when the key's first retained event names it as its previous value, so watches and replays that ask for previous values still find them. Rows are deleted in configurable batches to limit lock contention and WAL pressure.
 
 Autovacuum is tuned aggressively on `kv_events`, `kv_latest`, and `kv_watch_index` to reclaim space promptly after compaction deletes. A `kv_compaction` table (single row) tracks the current compaction watermark.
 
@@ -50,17 +50,15 @@ When a lease is renewed via KeepAlive, the expiration timestamp is updated using
 
 At startup, all active leases are loaded into an in-memory map for fast expiration checks during reads, avoiding a database round-trip for every range query that encounters a leased key.
 
-## Watch Index
+## Watch Delivery
 
-Watches need to efficiently deliver events to clients that are observing specific keys or key prefixes. Rather than scanning the full event log for every watcher, Dovetail maintains a denormalized `kv_watch_index` table that pre-indexes events by watch pattern at write time.
+Each Dovetail instance delivers live watch events with a single tailer. The tailer reads every event after its position through the safe revision from `kv_events` in one query, in revision order, and matches each event against the watches registered on that instance in memory. With no watches registered it reads nothing.
 
-When a key is written, Dovetail checks which active watch patterns match that key — exact key matches, prefix matches, or range matches. For each matching pattern, it writes a copy of the event data into the watch index, tagged with the pattern type and pattern key. This happens atomically in the same transaction as the event insert, so the watch index is always consistent with the event log.
+A watch that starts in the past first replays history from `kv_events`, filtered by its key range, and then joins the tailer. A watch whose client falls behind leaves the tailer and catches up from history on its own, so a slow client never holds back the others. Because delivery reads the event log itself, a write reaches every matching watch on every instance without any coordination between instances at write time.
 
-Watchers poll the watch index by their pattern, scanning forward from their last-delivered revision. Because the index is pre-filtered by pattern, each watcher only reads the events it cares about rather than scanning all events and filtering client-side.
+### Legacy watch index
 
-When multiple Dovetail instances serve the same namespace, watch patterns are shared across instances through a `kv_watch_registry` table. Each instance periodically heartbeats its active patterns and discovers patterns registered by other instances, ensuring that all instances write watch index entries for all active watchers regardless of which instance the watcher is connected to.
-
-The watch index is cleaned up during compaction — when old events are deleted from `kv_events`, the corresponding watch index entries for those revisions are also deleted.
+With `--watch-index-polling`, Dovetail instead maintains a denormalized `kv_watch_index` table that pre-indexes events by watch pattern at write time. Each write checks which registered watch patterns match its key and inserts a copy of the event for each one in the same transaction, and each pattern polls the index from its last-delivered revision. Patterns are shared across instances through a `kv_watch_registry` table, and a new watch waits for every instance to acknowledge its pattern. Every instance in a cluster must use the same setting. Compaction deletes index entries below the compaction point.
 
 ## Revision Allocation
 
