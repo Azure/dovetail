@@ -706,8 +706,12 @@ func (s *Snapshot) RangeAtRevisionWithOptions(ctx context.Context, revision int6
 		return nil, count, false, err
 	}
 
-	// Build the query with DISTINCT ON for historical queries
+	// Build the query with DISTINCT ON for historical queries, or reconstruct
+	// from kv_latest when the request allows it.
 	query, args := s.buildAtRevisionWithOptionsQuery(revision, opts)
+	if latestReconstructable(opts) {
+		query, args = buildAtRevisionFromLatestQuery(revision, opts)
+	}
 
 	rows, err := s.tx.Query(ctx, query, args...)
 	if err != nil {
@@ -761,6 +765,9 @@ func (s *Snapshot) RangeAtRevisionWithOptions(ctx context.Context, revision int6
 // countAtRevisionWithOptions returns the count for historical queries.
 func (s *Snapshot) countAtRevisionWithOptions(ctx context.Context, revision int64, opts *backend.RangeQueryOptions) (int64, error) {
 	query, args := s.buildAtRevisionCountQuery(revision, opts)
+	if latestReconstructable(opts) {
+		query, args = buildAtRevisionFromLatestCountQuery(revision, opts)
+	}
 
 	var count int64
 	err := s.tx.QueryRow(ctx, query, args...).Scan(&count)
@@ -887,6 +894,73 @@ func (s *Snapshot) buildAtRevisionCountQuery(revision int64, opts *backend.Range
 		WHERE %s
 	`, innerWhere, outerWhere)
 
+	return query, args
+}
+
+// latestReconstructable reports whether a historical range can be served by
+// reconstructing state at the revision from kv_latest: key order, ascending,
+// and no revision filters (those apply to reconstructed metadata the
+// reconstruction does not carry).
+func latestReconstructable(opts *backend.RangeQueryOptions) bool {
+	return opts.SortTarget == backend.SortByKey && opts.SortOrder == backend.SortAscend && !opts.HasRevisionFilters()
+}
+
+// latestAsOfEventID is the event ID live for l.key at revision $2, or NULL
+// when the key does not exist there. kv_latest holds every key's latest event
+// (deletes included) until compaction removes tombstones below the compacted
+// revision, so:
+//   - l.revision <= $2: the latest event is the state at $2;
+//   - l.revision > $2: the state at $2 is the key's last event at or before
+//     $2 in kv_events, found by key, which only keys changed since $2 need;
+//   - keys absent from kv_latest were deleted below the compacted revision,
+//     which a read at $2 never precedes, so they are absent at $2.
+//
+// This matches the DISTINCT ON reconstruction over kv_events while reading
+// each unchanged key once instead of every one of its versions.
+const latestAsOfEventID = `CASE WHEN l.revision <= $2 THEN CASE WHEN l.event_type = 0 THEN l.event_id END
+		ELSE (SELECT CASE WHEN e.event_type = 0 THEN e.event_id END FROM kv_events e
+			WHERE e.key = l.key AND e.revision <= $2
+			ORDER BY e.revision DESC, e.event_id DESC LIMIT 1) END`
+
+// buildAtRevisionFromLatestQuery is buildAtRevisionWithOptionsQuery for
+// latestReconstructable requests.
+func buildAtRevisionFromLatestQuery(revision int64, opts *backend.RangeQueryOptions) (string, []any) {
+	where := "l.key >= $1"
+	args := []any{opts.StartKey, revision}
+	if len(opts.EndKey) > 0 {
+		where += " AND l.key < $3"
+		args = append(args, opts.EndKey)
+	}
+	limitClause := ""
+	if opts.Limit > 0 {
+		limitClause = fmt.Sprintf(" LIMIT $%d", len(args)+1)
+		args = append(args, opts.Limit+1)
+	}
+	query := fmt.Sprintf(`
+		SELECT key, event_id FROM (
+			SELECT l.key, %s AS event_id
+			FROM kv_latest l
+			WHERE %s
+		) subq
+		WHERE event_id IS NOT NULL
+		ORDER BY key%s
+	`, latestAsOfEventID, where, limitClause)
+	return query, args
+}
+
+// buildAtRevisionFromLatestCountQuery is buildAtRevisionCountQuery for
+// latestReconstructable requests.
+func buildAtRevisionFromLatestCountQuery(revision int64, opts *backend.RangeQueryOptions) (string, []any) {
+	where := "l.key >= $1"
+	args := []any{opts.StartKey, revision}
+	if len(opts.EndKey) > 0 {
+		where += " AND l.key < $3"
+		args = append(args, opts.EndKey)
+	}
+	query := fmt.Sprintf(`
+		SELECT COUNT(*) FROM kv_latest l
+		WHERE %s AND (%s) IS NOT NULL
+	`, where, latestAsOfEventID)
 	return query, args
 }
 

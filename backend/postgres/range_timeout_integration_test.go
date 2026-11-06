@@ -310,6 +310,8 @@ func TestRangeTimeoutIntegrationHistoricalSnapshot(t *testing.T) {
 				// Drop only this test's table and schema, never cascade into other objects.
 				_, err := writer.Exec(cleanupCtx, "DROP TABLE IF EXISTS "+schema+".kv_events")
 				assert.NoError(t, err)
+				_, err = writer.Exec(cleanupCtx, "DROP TABLE IF EXISTS "+schema+".kv_latest")
+				assert.NoError(t, err)
 				_, err = writer.Exec(cleanupCtx, "DROP SCHEMA "+schema)
 				assert.NoError(t, err)
 			})
@@ -322,6 +324,15 @@ func TestRangeTimeoutIntegrationHistoricalSnapshot(t *testing.T) {
 			require.NoError(t, err)
 			_, err = writer.Exec(ctx, "INSERT INTO "+schema+`.kv_events (event_id, revision, key, value) VALUES
 				(1, 1, '/a', 'old-a'), (2, 2, '/b', 'b'), (3, 3, '/c', 'c'), (4, 4, '/a', 'new-a')`)
+			require.NoError(t, err)
+			// kv_latest holds each key's latest event, as the write path keeps it.
+			_, err = writer.Exec(ctx, "CREATE TABLE "+schema+`.kv_latest (
+				key bytea PRIMARY KEY, event_id bigint NOT NULL, revision bigint NOT NULL,
+				event_type smallint NOT NULL DEFAULT 0
+			)`)
+			require.NoError(t, err)
+			_, err = writer.Exec(ctx, "INSERT INTO "+schema+`.kv_latest (key, event_id, revision) VALUES
+				('/a', 4, 4), ('/b', 2, 2), ('/c', 3, 3)`)
 			require.NoError(t, err)
 			_, err = b.readPool.Exec(ctx, "SET search_path = "+schema)
 			require.NoError(t, err)
@@ -350,7 +361,8 @@ func TestRangeTimeoutIntegrationHistoricalSnapshot(t *testing.T) {
 
 			// A separately committed event at the requested revision must not change
 			// the page/count/value view of this snapshot. A new snapshot sees it.
-			_, err = writer.Exec(ctx, "INSERT INTO "+schema+".kv_events (event_id, revision, key, value) VALUES (5, 3, '/d', 'd')")
+			_, err = writer.Exec(ctx, "WITH e AS (INSERT INTO "+schema+".kv_events (event_id, revision, key, value) VALUES (5, 3, '/d', 'd') RETURNING 1) "+
+				"INSERT INTO "+schema+".kv_latest (key, event_id, revision) SELECT '/d', 5, 3 FROM e")
 			require.NoError(t, err)
 			for _, budget := range []time.Duration{30 * time.Second, 2 * time.Second} {
 				requestCtx, stop := context.WithTimeout(backend.WithRangeRequest(ctx), budget)
