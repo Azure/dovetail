@@ -5183,6 +5183,48 @@ func TestWatermarkSubscriber_SuppressesRedundantNotify(t *testing.T) {
 	}
 }
 
+// A watcher for a newly registered pattern reads history through the fence
+// before polling the index, even when it starts at the current revision.
+func TestRegisterWithFilterFencedReplaysThroughFence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		startRev      int64
+		fence         int64
+		wantReplaying bool
+	}{
+		{name: "current start below fence replays", fence: 105, wantReplaying: true},
+		{name: "current start above fence goes live", fence: 50, wantReplaying: false},
+		{name: "no fence goes live", fence: 0, wantReplaying: false},
+		{name: "past start replays", startRev: 90, fence: 0, wantReplaying: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			block := make(chan struct{})
+			store := &mockBroadcasterStorer{
+				revisionFn:     func() int64 { return 100 },
+				safeRevisionFn: func() int64 { return 100 },
+				snapshotFn: func(ctx context.Context) (*Snapshot, error) {
+					<-block // keep any replay in flight while asserting
+					return nil, ctx.Err()
+				},
+			}
+			b := NewBroadcaster(store).(*DefaultBroadcaster)
+			ctx, cancel := context.WithCancel(t.Context())
+			require.NoError(t, b.Open(ctx))
+			t.Cleanup(func() {
+				close(block)
+				cancel()
+				b.Close()
+			})
+			id := b.RegisterWithFilterFenced(tc.startRev, tc.fence, []byte("/k/"), []byte("/k0"), false, false, nil)
+			w := b.Get(id)
+			require.Equal(t, tc.fence, w.replayThrough)
+			require.Equal(t, tc.wantReplaying, w.isReplaying())
+		})
+	}
+}
+
 // ============================================================
 // Poll Semaphore Tests
 // ============================================================

@@ -366,13 +366,22 @@ func (ws *watchSession) handleRequest(req *etcdserverpb.WatchRequest) error {
 		// sending the Created response. This prevents a race where an event
 		// arrives at a peer that hasn't yet loaded the new watch pattern.
 		// Skipped when patternVersion == 0 (refcount increment — peers already know).
+		var fence int64
 		if patternVersion > 0 {
 			syncTimeout := s.opts.WatchSyncTimeout
 			if syncTimeout <= 0 {
 				syncTimeout = defaultWatchSyncTimeout
 			}
-			wr := s.store.(*Store).watchRegistry
-			if err := wr.WaitForPeerAck(ws.w.Context(), patternVersion, syncTimeout); err != nil {
+			store := s.store.(*Store)
+			wr := store.watchRegistry
+			err := wr.WaitForPeerAck(ws.w.Context(), patternVersion, syncTimeout)
+			if err == nil {
+				// Writes that matched patterns before every instance installed
+				// this one have no index row for it; all are allocated below
+				// the fence, so the watcher reads history through it.
+				fence, err = s.allocateRevisionFence()
+			}
+			if err != nil {
 				if len(t.CreateRequest.RangeEnd) == 0 {
 					s.store.UnregisterExactWatch(t.CreateRequest.Key)
 				} else if isPrefixWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd) {
@@ -389,14 +398,14 @@ func (ws *watchSession) handleRequest(req *etcdserverpb.WatchRequest) error {
 
 		startRev := t.CreateRequest.StartRevision
 
-		watchID := s.broadcaster.RegisterWithFilter(
-			startRev,
-			t.CreateRequest.Key,
-			t.CreateRequest.RangeEnd,
-			t.CreateRequest.PrevKv,
-			t.CreateRequest.ProgressNotify,
-			filters,
-		)
+		var watchID int64
+		if fenced, ok := s.broadcaster.(fencedWatchRegistrar); ok {
+			watchID = fenced.RegisterWithFilterFenced(startRev, fence,
+				t.CreateRequest.Key, t.CreateRequest.RangeEnd, t.CreateRequest.PrevKv, t.CreateRequest.ProgressNotify, filters)
+		} else {
+			watchID = s.broadcaster.RegisterWithFilter(startRev,
+				t.CreateRequest.Key, t.CreateRequest.RangeEnd, t.CreateRequest.PrevKv, t.CreateRequest.ProgressNotify, filters)
+		}
 		wi := s.broadcaster.Get(watchID)
 		wi.fragment = t.CreateRequest.Fragment
 		aw := &activeWatch{

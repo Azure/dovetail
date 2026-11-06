@@ -9,10 +9,7 @@ import (
 	"math/rand"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
 	"github.com/Azure/dovetail/backend"
@@ -48,32 +45,19 @@ func (w *leaseBatchWorker) executeFencedLeaseBatch(batch []*leaseRequest) {
 	if len(requests) == 0 {
 		return
 	}
-	discovery, discoveryErr := s.revisionController.RoutingInfo(ctx)
-	if discoveryErr != nil || !discovery.State.Ready || !discovery.State.Open {
-		for _, req := range requests {
-			req.resultCh <- leaseResult{err: status.Error(codes.Unavailable, "revision leader not ready")}
-		}
-		return
-	}
-	var client FencedRevisionClient
-	var clientErr error
-	if discovery.State.Token.Owner == store.instanceID {
-		client, clientErr = NewLocalFencedRevisionClient(s.revisionController.Sequencer(), discovery.State.Token)
-	} else {
-		transport := insecure.NewCredentials()
-		if tls := s.intraClusterClientTLSConfig(); tls != nil {
-			transport = credentials.NewTLS(tls)
-		}
-		client, clientErr = NewRemoteFencedRevisionClient(discovery.Address, discovery.State.Token, grpc.WithTransportCredentials(transport))
-	}
+	token, client, clientErr := s.routedRevisionClient(ctx)
 	if clientErr != nil {
+		msg := "revision recovery client unavailable"
+		if errors.Is(clientErr, backend.ErrRevisionAdmissionClosed) {
+			msg = "revision leader not ready"
+		}
 		for _, req := range requests {
-			req.resultCh <- leaseResult{err: status.Error(codes.Unavailable, "revision recovery client unavailable")}
+			req.resultCh <- leaseResult{err: status.Error(codes.Unavailable, msg)}
 		}
 		return
 	}
 	defer client.Close()
-	handle := RevisionRuntimeHandle{Token: discovery.State.Token, Client: client, Context: ctx}
+	handle := RevisionRuntimeHandle{Token: token, Client: client, Context: ctx}
 	ctx = context.WithValue(ctx, revisionRuntimeContextKey{}, handle)
 	// Guard before the renewal DML; no result is acknowledged until COMMIT.
 	var renewed map[int64]int32
