@@ -32,8 +32,12 @@ func rangeTimeoutMilliseconds(remaining time.Duration, admin int64) (int64, erro
 	return ms, nil
 }
 
-// rangeTimeoutSQL installs the transaction-local Range timeout in one
-// statement. $1 is the deadline-derived budget in milliseconds (0 when there
+// rangeTimeoutSQL installs the transaction-local Range settings in one
+// statement: the statement timeout and jit = off. Range statements are short
+// OLTP reads, but a wide range can push a custom plan's estimated cost past
+// the JIT thresholds (the planner charges a CASE-guarded history lookup to
+// every row), and compiling then costs hundreds of milliseconds on a query
+// that runs in a few. $1 is the deadline-derived budget in milliseconds (0 when there
 // is no deadline) and $2 the administrative ceiling, or NULL on the first
 // statement of a transaction, when it is still the session's current value.
 // current_setting renders statement_timeout as an integer with a unit suffix
@@ -41,7 +45,7 @@ func rangeTimeoutMilliseconds(remaining time.Duration, admin int64) (int64, erro
 // pg_settings, it does not materialize every GUC on each call.
 const rangeTimeoutSQL = `SELECT a, set_config('statement_timeout', (CASE
 	WHEN $1::bigint = 0 THEN a WHEN a = 0 THEN $1::bigint ELSE least(a, $1::bigint)
-	END)::text || 'ms', true)
+	END)::text || 'ms', true), set_config('jit', 'off', true)
 FROM (SELECT coalesce($2::bigint,
 	(extract(epoch FROM current_setting('statement_timeout')::interval) * 1000)::bigint) AS a) s`
 
@@ -78,7 +82,7 @@ func (tx *rangeTimeoutTx) sendRange(ctx context.Context, sql string, args []any)
 	batch.Queue(sql, args...)
 	results := tx.Tx.SendBatch(ctx, batch)
 	var loaded int64
-	if err := results.QueryRow().Scan(&loaded, nil); err != nil {
+	if err := results.QueryRow().Scan(&loaded, nil, nil); err != nil {
 		_ = results.Close()
 		return nil, fmt.Errorf("failed to set Range statement timeout: %w", err)
 	}

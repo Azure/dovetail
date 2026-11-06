@@ -558,3 +558,19 @@ func TestRangeTimeoutIntegrationAdministrativeUnits(t *testing.T) {
 		})
 	}
 }
+
+// Range statements run with JIT off for their transaction only.
+func TestRangeTimeoutIntegrationDisablesJIT(t *testing.T) {
+	t.Parallel()
+	b, _ := newRangeTimeoutIntegrationBackend(t, "0")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var sessionJIT string
+	require.NoError(t, b.readPool.QueryRow(ctx, "SELECT current_setting('jit')").Scan(&sessionJIT))
+	var rangeJIT string
+	require.NoError(t, b.queryRangeRow(backend.WithRangeRequest(ctx), "SELECT current_setting('jit')").Scan(&rangeJIT))
+	assert.Equal(t, "off", rangeJIT)
+	var after string
+	require.NoError(t, b.readPool.QueryRow(ctx, "SELECT current_setting('jit')").Scan(&after))
+	assert.Equal(t, sessionJIT, after, "the setting is transaction-local")
+}
