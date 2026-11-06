@@ -136,8 +136,11 @@ func TestRevisionRuntimeNeverBeganAllocationCanComplete(t *testing.T) {
 	cq := &CommandQueue{server: s, ctx: t.Context(), batchTimeout: opts.LeaseTimeout, maxRetries: 1}
 	result := make(chan CommandResult, 1)
 	nextResult := make(chan CommandResult, 1)
-	qc := &QueuedCommand{Command: &TxnCommand{request: &etcdserverpb.TxnRequest{}}, ResultCh: result}
-	next := &QueuedCommand{Command: &TxnCommand{request: &etcdserverpb.TxnRequest{}}, ResultCh: nextResult}
+	// Both read the same key, so they run as separate segments.
+	read := &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{{Request: &etcdserverpb.RequestOp_RequestRange{RequestRange: &etcdserverpb.RangeRequest{Key: []byte("k")}}}}}
+	qc := &QueuedCommand{Command: &TxnCommand{request: read}, ResultCh: result}
+	next := &QueuedCommand{Command: &TxnCommand{request: read}, ResultCh: nextResult}
+	require.Equal(t, 1, fencedSegmentLength([]*QueuedCommand{qc, next}))
 	cq.executeFencedBatchGroup(&BatchGroup{commands: []*QueuedCommand{qc, next}})
 	require.ErrorIs(t, (<-result).Error, io.ErrUnexpectedEOF)
 	require.Equal(t, codes.Unavailable, status.Code((<-nextResult).Error))

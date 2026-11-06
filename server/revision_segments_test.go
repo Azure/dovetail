@@ -19,6 +19,31 @@ func TestFencedCommandSegments(t *testing.T) {
 	pointDelete := &QueuedCommand{Command: &DeleteRangeCommand{request: &etcdserverpb.DeleteRangeRequest{}}}
 	txn := &QueuedCommand{Command: &TxnCommand{}}
 	rangeDelete := &QueuedCommand{Command: &DeleteRangeCommand{request: &etcdserverpb.DeleteRangeRequest{RangeEnd: []byte{0}}}}
+	putKey := func(key string) *QueuedCommand {
+		return &QueuedCommand{Command: &PutCommand{request: &etcdserverpb.PutRequest{Key: []byte(key)}}}
+	}
+	putOp := func(key string) *etcdserverpb.RequestOp {
+		return &etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestPut{RequestPut: &etcdserverpb.PutRequest{Key: []byte(key)}}}
+	}
+	rangeOp := func(key, end string) *etcdserverpb.RequestOp {
+		return &etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestRange{RequestRange: &etcdserverpb.RangeRequest{Key: []byte(key), RangeEnd: []byte(end)}}}
+	}
+	txnOf := func(req *etcdserverpb.TxnRequest) *QueuedCommand {
+		return &QueuedCommand{Command: &TxnCommand{request: req}}
+	}
+	cas := func(key string) *QueuedCommand {
+		return txnOf(&etcdserverpb.TxnRequest{
+			Compare: []*etcdserverpb.Compare{{Key: []byte(key), Target: etcdserverpb.Compare_MOD}},
+			Success: []*etcdserverpb.RequestOp{putOp(key)},
+			Failure: []*etcdserverpb.RequestOp{rangeOp(key, "")},
+		})
+	}
+	readTxn := func(key, end string) *QueuedCommand {
+		return txnOf(&etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{rangeOp(key, end)}})
+	}
+	rangeCompare := txnOf(&etcdserverpb.TxnRequest{Compare: []*etcdserverpb.Compare{{Key: []byte("a"), RangeEnd: []byte("b")}}})
+	nested := txnOf(&etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{{Request: &etcdserverpb.RequestOp_RequestTxn{RequestTxn: &etcdserverpb.TxnRequest{}}}}})
+	txnRangeDelete := txnOf(&etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{{Request: &etcdserverpb.RequestOp_RequestDeleteRange{RequestDeleteRange: &etcdserverpb.DeleteRangeRequest{Key: []byte("a"), RangeEnd: []byte("b")}}}}})
 	for _, tc := range []struct {
 		name     string
 		commands []*QueuedCommand
@@ -30,6 +55,16 @@ func TestFencedCommandSegments(t *testing.T) {
 		{"put then txn", []*QueuedCommand{put, txn}, []int{1, 1}},
 		{"range delete", []*QueuedCommand{put, rangeDelete, put, pointDelete}, []int{1, 1, 2}},
 		{"adjacent isolated", []*QueuedCommand{txn, txn, rangeDelete}, []int{1, 1, 1}},
+		{"disjoint CAS txns share", []*QueuedCommand{cas("a"), cas("b"), cas("c")}, []int{3}},
+		{"txn after put on its key", []*QueuedCommand{putKey("a"), cas("a"), cas("b")}, []int{1, 2}},
+		{"put after txn on its key", []*QueuedCommand{cas("a"), putKey("b"), putKey("a")}, []int{2, 1}},
+		{"overlapping txns", []*QueuedCommand{cas("a"), cas("a")}, []int{1, 1}},
+		{"puts may overlap each other", []*QueuedCommand{putKey("a"), putKey("a"), cas("b")}, []int{3}},
+		{"point read in txn", []*QueuedCommand{readTxn("a", ""), cas("b")}, []int{2}},
+		{"range read in txn", []*QueuedCommand{readTxn("a", "b"), cas("c")}, []int{1, 1}},
+		{"range compare", []*QueuedCommand{rangeCompare, cas("c")}, []int{1, 1}},
+		{"nested txn", []*QueuedCommand{nested, cas("c")}, []int{1, 1}},
+		{"range delete inside txn", []*QueuedCommand{txnRangeDelete, cas("c")}, []int{1, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
