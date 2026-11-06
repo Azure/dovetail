@@ -46,7 +46,31 @@ type revisionTx struct {
 	preparation            *revisionPreparation
 }
 
-func setRevisionTimeouts(ctx context.Context, tx pgx.Tx, limits backend.RevisionExecutionLimits) error {
+// revisionCommitDurability is the synchronous_commit setting of a fenced
+// transaction.
+type revisionCommitDurability string
+
+const (
+	// revisionCommitSynchronous: COMMIT returns once the transaction is
+	// durable. Required wherever a caller may act on the commit or answer a
+	// client directly: watermark publication, reservation, activation,
+	// maintenance, guarded metadata and leases.
+	revisionCommitSynchronous revisionCommitDurability = "on"
+	// revisionCommitDeferred: COMMIT does not wait for the WAL flush. Only
+	// for prepared revision writes, whose effects reach clients solely
+	// through a later watermark publication. That publication commits
+	// synchronously after this commit, and PostgreSQL flushes WAL in order,
+	// so the publication's flush makes this commit durable before any
+	// client can observe or be acknowledged for it. A PostgreSQL crash
+	// before that flush can lose only revisions that were never published
+	// or acknowledged, which a later term treats as never applied.
+	revisionCommitDeferred revisionCommitDurability = "off"
+)
+
+func setRevisionTimeouts(ctx context.Context, tx pgx.Tx, limits backend.RevisionExecutionLimits, durability revisionCommitDurability) error {
+	if durability != revisionCommitSynchronous && durability != revisionCommitDeferred {
+		return backend.ErrRevisionLimit
+	}
 	if err := limits.Validate(); err != nil {
 		return err
 	}
@@ -70,15 +94,15 @@ func setRevisionTimeouts(ctx context.Context, tx pgx.Tx, limits backend.Revision
 			return fmt.Errorf("unverified revision timeout %s", setting.name)
 		}
 	}
-	if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = 'on'`); err != nil {
+	if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = '`+string(durability)+`'`); err != nil {
 		return err
 	}
-	var durability string
-	if err := tx.QueryRow(ctx, `SHOW synchronous_commit`).Scan(&durability); err != nil {
+	var actual string
+	if err := tx.QueryRow(ctx, `SHOW synchronous_commit`).Scan(&actual); err != nil {
 		return err
 	}
-	if durability != "on" {
-		return errors.New("revision fencing requires synchronous_commit=on")
+	if actual != string(durability) {
+		return fmt.Errorf("revision fencing requires synchronous_commit=%s, got %q", durability, actual)
 	}
 	return nil
 }
@@ -101,7 +125,7 @@ func parseRevisionTimeout(value string) (time.Duration, error) {
 	return time.ParseDuration(value)
 }
 
-func beginRevisionTx(ctx context.Context, conn *pgxpool.Conn, token backend.RevisionToken, limits backend.RevisionExecutionLimits, schema string) (result *revisionTx, resultErr error) {
+func beginRevisionTx(ctx context.Context, conn *pgxpool.Conn, token backend.RevisionToken, limits backend.RevisionExecutionLimits, schema string, durability revisionCommitDurability) (result *revisionTx, resultErr error) {
 	beginAttempted := false
 	defer func() {
 		if resultErr != nil && !beginAttempted {
@@ -136,7 +160,7 @@ func beginRevisionTx(ctx context.Context, conn *pgxpool.Conn, token backend.Revi
 	if err != nil {
 		return nil, revisionAttemptError(err, err)
 	}
-	if err := setRevisionTimeouts(ctx, tx, limits); err != nil {
+	if err := setRevisionTimeouts(ctx, tx, limits, durability); err != nil {
 		return nil, revisionAttemptError(err, rollbackRevisionAttempt(ctx, tx))
 	}
 	return &revisionTx{Tx: tx, conn: revisionPoolConnection{conn}, token: token, limits: limits, used: 7, epochTable: table("revision_epoch"), allocatorTable: table("revision_allocator")}, nil
@@ -499,7 +523,7 @@ func (b *Backend) RefreshRevisionFencingConnections(offlineConfirmed bool) error
 	return nil
 }
 
-func (b *Backend) beginFenced(ctx context.Context, pool *pgxpool.Pool, token backend.RevisionToken, limits backend.RevisionExecutionLimits) (result *Transaction, resultErr error) {
+func (b *Backend) beginFenced(ctx context.Context, pool *pgxpool.Pool, token backend.RevisionToken, limits backend.RevisionExecutionLimits, durability revisionCommitDurability) (result *Transaction, resultErr error) {
 	beginAttempted := false
 	defer func() {
 		if resultErr != nil && !beginAttempted {
@@ -522,7 +546,7 @@ func (b *Backend) beginFenced(ctx context.Context, pool *pgxpool.Pool, token bac
 		return nil, err
 	}
 	beginAttempted = true
-	tx, err := beginRevisionTx(acquireCtx, conn, token, limits, "")
+	tx, err := beginRevisionTx(acquireCtx, conn, token, limits, "", durability)
 	if err != nil {
 		conn.Release()
 		return nil, err
@@ -530,14 +554,14 @@ func (b *Backend) beginFenced(ctx context.Context, pool *pgxpool.Pool, token bac
 	return &Transaction{tx: tx, ctx: ctx, fenced: tx}, nil
 }
 func (b *Backend) BeginFenced(ctx context.Context, token backend.RevisionToken, limits backend.RevisionExecutionLimits) (backend.Txn, error) {
-	tx, err := b.beginFenced(ctx, b.pool, token, limits)
+	tx, err := b.beginFenced(ctx, b.pool, token, limits, revisionCommitSynchronous)
 	if err != nil {
 		return nil, err
 	}
 	return tx, nil
 }
 func (b *Backend) BeginPipelinedFenced(ctx context.Context, token backend.RevisionToken, limits backend.RevisionExecutionLimits) (backend.PipelinedTxn, error) {
-	tx, err := b.beginFenced(ctx, b.pool, token, limits)
+	tx, err := b.beginFenced(ctx, b.pool, token, limits, revisionCommitSynchronous)
 	if err != nil {
 		return nil, err
 	}
@@ -548,7 +572,7 @@ func (b *Backend) BeginLeaseFenced(ctx context.Context, token backend.RevisionTo
 	if pool == nil {
 		pool = b.pool
 	}
-	tx, err := b.beginFenced(ctx, pool, token, limits)
+	tx, err := b.beginFenced(ctx, pool, token, limits, revisionCommitSynchronous)
 	if err != nil {
 		return nil, err
 	}

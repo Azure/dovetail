@@ -65,7 +65,7 @@ func (c *RevisionCoordinator) begin(ctx context.Context, statements int) (*revis
 		conn.Release()
 		return nil, err
 	}
-	if err := setRevisionTimeouts(ctx, tx, c.limits); err != nil {
+	if err := setRevisionTimeouts(ctx, tx, c.limits, revisionCommitSynchronous); err != nil {
 		rollbackWithTimeout(tx)
 		conn.Release()
 		return nil, err
@@ -389,7 +389,7 @@ func (c *RevisionCoordinator) tokenTransaction(ctx context.Context, token backen
 	if err != nil {
 		return nil, err
 	}
-	tx, err := beginRevisionTx(ctx, conn, token, c.limits, c.schema)
+	tx, err := beginRevisionTx(ctx, conn, token, c.limits, c.schema, revisionCommitSynchronous)
 	if err != nil {
 		conn.Release()
 		return nil, revisionAttemptError(err, err)

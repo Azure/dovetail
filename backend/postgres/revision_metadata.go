@@ -69,7 +69,7 @@ func (b *Backend) RunRevisionMetadata(ctx context.Context, token backend.Revisio
 }
 
 func (b *Backend) runRevisionMetadataAttempt(ctx context.Context, token backend.RevisionToken, limits backend.RevisionExecutionLimits, fn func(RevisionMetadataSQL) error) (resultErr error) {
-	txn, err := b.beginFenced(ctx, b.pool, token, limits)
+	txn, err := b.beginFenced(ctx, b.pool, token, limits, revisionCommitSynchronous)
 	if err != nil {
 		return revisionAttemptError(err, err)
 	}
@@ -93,7 +93,7 @@ func (b *Backend) RunRevisionMetadataTxn(ctx context.Context, token backend.Revi
 		if lease && b.leasePool != nil {
 			pool = b.leasePool
 		}
-		tx, err := b.beginFenced(ctx, pool, token, limits)
+		tx, err := b.beginFenced(ctx, pool, token, limits, revisionCommitSynchronous)
 		if err != nil {
 			return revisionAttemptError(err, err)
 		}

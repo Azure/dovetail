@@ -57,9 +57,11 @@ func (b *Backend) beginRevisionPreparation(ctx context.Context, pool *pgxpool.Po
 	}
 	// Reuse admission on the retained connection and the verified seven-execution
 	// setup. The constructor reserves COMMIT; preparation has its own read cap.
+	// Prepared writes reach clients only through a later synchronous
+	// watermark publication; see revisionCommitDeferred.
 	t, err := b.beginFenced(ctx, pool, token, backend.RevisionExecutionLimits{
 		MaxStatements: 8 + limits.MaxReadStatements, StatementTimeout: limits.StatementTimeout, IdleTimeout: limits.IdleTimeout,
-	})
+	}, revisionCommitDeferred)
 	if err != nil {
 		return nil, err
 	}

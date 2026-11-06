@@ -94,9 +94,17 @@ control-operation timeout, 30-second transaction statement/idle timeouts, and a
 20-millisecond durable discovery interval. The existing heartbeat, lease, and
 watermark interval flags and environment variables configure these intervals.
 Invalid timing combinations fail startup rather than weakening fencing.
-Fenced transactions require `synchronous_commit=on` regardless of relaxed pool
-defaults. Their verified 30-second statement timeout also bounds physical
-compaction; legacy compaction timeout/work-memory settings do not weaken it.
+Fenced transactions set `synchronous_commit` themselves, regardless of pool
+defaults. Watermark publication, reservation, activation, maintenance, leases
+and other guarded metadata commit with `synchronous_commit=on`. Prepared
+revision writes commit with `synchronous_commit=off`: clients observe and are
+acknowledged for them only through a later watermark publication, which commits
+synchronously after them, and PostgreSQL flushes WAL in order, so that
+publication makes the write durable first. A PostgreSQL crash can therefore lose
+only writes that were never published or acknowledged (their clients saw an
+error), never an acknowledged write. The verified 30-second statement timeout of
+fenced transactions also bounds physical compaction; legacy compaction
+timeout/work-memory settings do not weaken it.
 
 The existing intra-cluster address and TLS configuration are retained. The
 fenced revision service is bound before a candidate publishes readiness. KV
