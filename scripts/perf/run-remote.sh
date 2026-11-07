@@ -365,6 +365,7 @@ for wl in $WORKLOADS; do
 			# The first warnings show why a run went wrong; the tail is often
 			# only the clients' resulting deadline errors.
 			app "docker logs dovetail-perf 2>&1 | grep -E ' (WRN|ERR) ' | grep -v 'context deadline exceeded' | head -300" >"$base.server-warn.log" 2>&1 || true
+			app "docker logs dovetail-perf 2>&1 | grep -E 'revision (term retired|allocation stuck|completion unpublished|operation failed)|reason=' | grep -v 'gRPC unary error' | head -100" >"$base.retire.log" 2>&1 || true
 			continue
 		fi
 		if [[ "$wl" == crash ]]; then
@@ -433,6 +434,9 @@ wait" &&
   ORDER BY calls DESC LIMIT 60) t\"" >"$base.pgss.json"
 		app "docker logs dovetail-perf 2>&1 | tail -200" >"$base.server.log" 2>&1 || true
 		app "docker logs dovetail-perf 2>&1 | grep -E ' (WRN|ERR) ' | grep -v 'context deadline exceeded' | head -300" >"$base.server-warn.log" 2>&1 || true
+		# Term retirements and their triggers, which the first warnings can miss
+		# once clients start failing.
+		app "docker logs dovetail-perf 2>&1 | grep -E 'revision (term retired|allocation stuck|completion unpublished|operation failed)|reason=' | grep -v 'gRPC unary error' | head -100" >"$base.retire.log" 2>&1 || true
 		if needs_follower "$wl"; then
 			app "docker logs dovetail-perf-2 2>&1 | tail -200" >"$base.follower.log" 2>&1 || true
 		fi
