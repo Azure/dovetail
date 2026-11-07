@@ -7,10 +7,13 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Azure/dovetail/backend"
@@ -78,6 +81,30 @@ func (m *fencedTestManager) PublishRevisionWatermark(ctx context.Context, token 
 		return m.publishHook(ctx, revision)
 	}
 	return nil
+}
+
+// reserveCounts returns the reservation sizes requested so far. Extensions run
+// in the background, so tests read them under the manager's lock.
+func (m *fencedTestManager) reserveCounts() []int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.reserves)
+}
+
+func (m *fencedTestManager) reservedThrough() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.state.ReservedThrough
+}
+
+// fencedTestSettle waits until no reservation extension is in flight.
+func fencedTestSettle(t *testing.T, s *FencedRevisionSequencer) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.term == nil || s.term.extending == nil
+	}, 5*time.Second, time.Millisecond)
 }
 
 func fencedTestActivation(epoch, floor, size int64) (backend.RevisionState, backend.RevisionReservation) {
@@ -175,15 +202,20 @@ func TestFencedRevisionSequencerActivationValidation(t *testing.T) {
 
 func TestFencedRevisionSequencerReservationBlock(t *testing.T) {
 	t.Parallel()
+	// A positive block extends in the background once the unallocated part
+	// of the reservation falls to the low-water mark, so the first extension
+	// is the configured block (or the shortfall, if larger) and later ones are
+	// sized from the measured rate; only the first is deterministic here.
 	tests := []struct {
 		name         string
 		block        int64
 		counts       []int64
-		wantReserves []int64
-		wantReserved int64
+		wantFirst    int64
+		wantReserves []int64 // exact, for the foreground zero-block mode
+		wantReserved int64   // exact, for the foreground zero-block mode
 	}{
-		{name: "block covers many allocations", block: 50, counts: []int64{6, 7, 1, 1}, wantReserves: []int64{50}, wantReserved: 160},
-		{name: "large allocation exceeds block", block: 5, counts: []int64{6, 20}, wantReserves: []int64{16}, wantReserved: 126},
+		{name: "block covers many allocations", block: 50, counts: []int64{6, 7, 1, 1}, wantFirst: 50},
+		{name: "large allocation exceeds block", block: 5, counts: []int64{6, 20}, wantFirst: 16},
 		{name: "zero block reserves the shortfall", block: 0, counts: []int64{6, 7, 1}, wantReserves: []int64{3, 1}, wantReserved: 114},
 	}
 	for _, tt := range tests {
@@ -204,11 +236,17 @@ func TestFencedRevisionSequencerReservationBlock(t *testing.T) {
 				require.Equal(t, backend.RevisionReservation{Token: state.Token, Start: next, EndExclusive: next + n}, a)
 				next += n
 			}
-			require.Equal(t, tt.wantReserves, m.reserves)
+			fencedTestSettle(t, s)
 			got, err := s.State(t.Context())
 			require.NoError(t, err)
-			require.Equal(t, tt.wantReserved, got.ReservedThrough)
-			require.Equal(t, m.state.ReservedThrough, got.ReservedThrough, "local and durable reservations agree")
+			if tt.block == 0 {
+				require.Equal(t, tt.wantReserves, m.reserveCounts())
+				require.Equal(t, tt.wantReserved, got.ReservedThrough)
+			} else {
+				require.Equal(t, tt.wantFirst, m.reserveCounts()[0])
+				require.GreaterOrEqual(t, got.ReservedThrough, next-1)
+			}
+			require.Equal(t, m.reservedThrough(), got.ReservedThrough, "local and durable reservations agree")
 		})
 	}
 }
@@ -230,7 +268,7 @@ func TestFencedRevisionSequencerExactReservationAndAtomicCompletion(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, int64(107), b.Start)
 	require.Equal(t, int64(114), b.EndExclusive)
-	require.Equal(t, []int64{3}, m.reserves, "preserve four unused revisions, reserve only missing three")
+	require.Equal(t, []int64{3}, m.reserveCounts(), "preserve four unused revisions, reserve only missing three")
 	require.NoError(t, s.MarkComplete(t.Context(), token, []int64{105, 103, 104, 105}))
 	before, _ := s.State(t.Context())
 	require.Equal(t, int64(100), before.VisibleRevision)
@@ -297,7 +335,7 @@ func TestFencedRevisionSequencerReservationFailuresRetire(t *testing.T) {
 			require.Equal(t, FencedRevisionUnknownOutcome, event.Reason)
 			_, err = s.Allocate(t.Context(), token, 1)
 			require.ErrorIs(t, err, backend.ErrRevisionAdmissionClosed)
-			require.Len(t, m.reserves, 1, "no blind retry")
+			require.Len(t, m.reserveCounts(), 1, "no blind retry")
 		})
 	}
 }
@@ -416,7 +454,7 @@ func TestFencedRevisionSequencerBudgetsAndOverflow(t *testing.T) {
 	}
 	_, err := s.Allocate(t.Context(), backend.RevisionToken{}, 1)
 	require.ErrorIs(t, err, backend.ErrRevisionToken)
-	require.Empty(t, m.reserves)
+	require.Empty(t, m.reserveCounts())
 	require.ErrorIs(t, s.MarkComplete(t.Context(), token, make([]int64, FencedRevisionCompletionLimit+1)), backend.ErrRevisionLimit)
 	r, err := s.Allocate(t.Context(), token, fencedRevisionWindow+1)
 	require.NoError(t, err, "oversized allocation is allowed only with empty outstanding window")
@@ -425,7 +463,7 @@ func TestFencedRevisionSequencerBudgetsAndOverflow(t *testing.T) {
 	cancel()
 	_, err = s.Allocate(ctx, token, 1)
 	require.ErrorIs(t, err, context.Canceled)
-	require.Len(t, m.reserves, 1)
+	require.Len(t, m.reserveCounts(), 1)
 }
 
 func TestFencedRevisionSequencerCompletionFragmentBudget(t *testing.T) {
@@ -525,7 +563,9 @@ func TestFencedRevisionSequencerCancellationAndClose(t *testing.T) {
 
 func TestFencedRevisionSequencerCanceledAckRetiresCapturedTerm(t *testing.T) {
 	t.Parallel()
-	for _, operation := range []string{"allocate", "complete", "ready"} {
+	// A canceled Allocate no longer retires the term: the extension runs on the
+	// term's context (TestFencedRevisionSequencerCallerCancelDuringExtensionKeepsTerm).
+	for _, operation := range []string{"complete", "ready"} {
 		t.Run(operation, func(t *testing.T) {
 			t.Parallel()
 			s, m, token, events := newFencedTestSequencer(t, 1)
@@ -533,14 +573,6 @@ func TestFencedRevisionSequencerCanceledAckRetiresCapturedTerm(t *testing.T) {
 			defer cancel()
 			var err error
 			switch operation {
-			case "allocate":
-				m.reserveHook = func(_ context.Context, r backend.RevisionReservation) (backend.RevisionReservation, error) {
-					cancel()
-					return r, nil
-				}
-				var r backend.RevisionReservation
-				r, err = s.Allocate(ctx, token, 2)
-				require.Zero(t, r)
 			case "complete":
 				_, err = s.Allocate(ctx, token, 1)
 				require.NoError(t, err)
@@ -620,14 +652,14 @@ func TestFencedRevisionSequencerMaximumRevision(t *testing.T) {
 	r, err := s.Allocate(t.Context(), state.Token, 2)
 	require.NoError(t, err)
 	require.Equal(t, int64(math.MaxInt64), r.EndExclusive)
-	require.Equal(t, []int64{1}, m.reserves)
+	require.Equal(t, []int64{1}, m.reserveCounts())
 	require.NoError(t, s.MarkComplete(t.Context(), state.Token, []int64{math.MaxInt64 - 1, math.MaxInt64 - 2}))
 	got, err := s.State(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, int64(math.MaxInt64-1), got.VisibleRevision)
 	_, err = s.Allocate(t.Context(), state.Token, 1)
 	require.ErrorIs(t, err, backend.ErrRevisionOverflow)
-	require.Len(t, m.reserves, 1, "overflow rejected before another manager call")
+	require.Len(t, m.reserveCounts(), 1, "overflow rejected before another manager call")
 }
 
 func TestFencedRevisionSequencerRecoveryQueueNeverDrops(t *testing.T) {
@@ -791,4 +823,138 @@ func TestFencedRevisionSequencerLaterWriterPublishesAbandonedCompletion(t *testi
 	state, err = s.State(t.Context())
 	require.NoError(t, err)
 	require.True(t, state.Ready)
+}
+
+func newFencedTestBlockSequencer(t *testing.T, size, block int64) (*FencedRevisionSequencer, *fencedTestManager, backend.RevisionState, <-chan FencedRevisionRecoveryRequest) {
+	t.Helper()
+	state, r := fencedTestActivation(1, 100, size)
+	m := &fencedTestManager{state: state}
+	events := make(chan FencedRevisionRecoveryRequest, 16)
+	s, err := NewFencedRevisionSequencer(m, FencedRevisionSequencerOptions{StuckWatermarkTimeout: time.Hour,
+		ReservationBlock: block, OnRecoveryRequest: func(event FencedRevisionRecoveryRequest) { events <- event }})
+	require.NoError(t, err)
+	require.NoError(t, s.InstallTerm(t.Context(), state, r))
+	require.NoError(t, s.MarkReady(t.Context(), state.Claim, state.Token))
+	return s, m, state, events
+}
+
+// TestFencedRevisionSequencerPrefetchesBeforeExhaustion holds a background
+// extension in flight and requires allocations that still fit the current
+// reservation to proceed without waiting for it.
+func TestFencedRevisionSequencerPrefetchesBeforeExhaustion(t *testing.T) {
+	t.Parallel()
+	s, m, state, events := newFencedTestBlockSequencer(t, 10, 100)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	entered, release := make(chan struct{}), make(chan struct{})
+	var first sync.Once
+	m.reserveHook = func(_ context.Context, r backend.RevisionReservation) (backend.RevisionReservation, error) {
+		// Hold only the first extension; the fast rate measured here makes the
+		// sequencer prefetch a larger one as soon as the first lands.
+		first.Do(func() {
+			close(entered)
+			<-release
+		})
+		return r, nil
+	}
+	// 8 of 10 used leaves 2, below 30% of the 100 block: extend in the background.
+	_, err := s.Allocate(t.Context(), state.Token, 8)
+	require.NoError(t, err)
+	<-entered
+	for want := int64(109); want <= 110; want++ {
+		r, err := s.Allocate(t.Context(), state.Token, 1)
+		require.NoError(t, err, "fits the current reservation while the extension is in flight")
+		require.Equal(t, want, r.Start)
+	}
+	// The reservation is spent: the next allocation waits for the extension.
+	got := make(chan backend.RevisionReservation, 1)
+	go func() {
+		r, err := s.Allocate(t.Context(), state.Token, 1)
+		assert.NoError(t, err)
+		got <- r
+	}()
+	select {
+	case <-got:
+		t.Fatal("allocation beyond the reservation must wait for the extension")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	require.Equal(t, int64(111), (<-got).Start)
+	fencedTestSettle(t, s)
+	require.Equal(t, int64(100), m.reserveCounts()[0], "the first extension is the configured block")
+	current, err := s.State(t.Context())
+	require.NoError(t, err)
+	require.True(t, current.Ready)
+	require.GreaterOrEqual(t, current.ReservedThrough, int64(210))
+	require.Equal(t, m.reservedThrough(), current.ReservedThrough, "local and durable reservations agree")
+	require.Empty(t, events)
+}
+
+// TestFencedRevisionSequencerCallerCancelDuringExtensionKeepsTerm cancels the
+// allocation that needed an extension while the extension is in flight. The
+// caller gets its cancellation, but the term stays ready, the extension lands,
+// and no recovery is requested.
+func TestFencedRevisionSequencerCallerCancelDuringExtensionKeepsTerm(t *testing.T) {
+	t.Parallel()
+	s, m, state, events := newFencedTestBlockSequencer(t, 1, 10)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	ctx, cancel := context.WithCancel(t.Context())
+	release := make(chan struct{})
+	m.reserveHook = func(_ context.Context, r backend.RevisionReservation) (backend.RevisionReservation, error) {
+		cancel()
+		<-release
+		return r, nil
+	}
+	_, err := s.Allocate(ctx, state.Token, 2)
+	require.ErrorIs(t, err, context.Canceled)
+	close(release)
+	fencedTestSettle(t, s)
+	current, err := s.State(t.Context())
+	require.NoError(t, err)
+	require.True(t, current.Ready, "a caller's cancellation does not retire the term")
+	require.Equal(t, m.reservedThrough(), current.ReservedThrough)
+	r, err := s.Allocate(t.Context(), state.Token, 2)
+	require.NoError(t, err)
+	require.Equal(t, int64(101), r.Start, "the canceled allocation took no revisions")
+	require.Empty(t, events)
+}
+
+// TestFencedRevisionSequencerAdaptiveBlock checks that extensions grow to last
+// fencedRevisionExtensionTarget at the measured rate, stop at
+// fencedRevisionMaxBlockFactor blocks, and shrink back when the rate drops.
+func TestFencedRevisionSequencerAdaptiveBlock(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const block = 100
+		s, m, state, _ := newFencedTestBlockSequencer(t, block, block)
+		defer func() { require.NoError(t, s.Close()) }()
+		allocate := func(n int64) {
+			t.Helper()
+			_, err := s.Allocate(t.Context(), state.Token, n)
+			require.NoError(t, err)
+			synctest.Wait() // the started extension lands
+		}
+		// The activation reserved 101..200. Using 70 leaves 30, the low-water
+		// mark of a 100 block: the first extension is the configured block.
+		allocate(70)
+		require.Equal(t, []int64{block}, m.reserveCounts())
+
+		// 100 more in 1s leaves 30 of 301, and 100/s for the 10s target asks
+		// for 1000.
+		time.Sleep(time.Second)
+		allocate(100)
+		require.Equal(t, []int64{block, 1000}, m.reserveCounts())
+
+		// 1000 in 10ms would ask for 1,000,000: capped at 16 blocks.
+		time.Sleep(10 * time.Millisecond)
+		allocate(1000)
+		require.Equal(t, []int64{block, 1000, 16 * block}, m.reserveCounts())
+
+		// 1600 over ten minutes asks for about 27: the configured block again.
+		time.Sleep(10 * time.Minute)
+		allocate(16 * block)
+		require.Equal(t, []int64{block, 1000, 16 * block, block}, m.reserveCounts())
+		current, err := s.State(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, m.reservedThrough(), current.ReservedThrough)
+	})
 }

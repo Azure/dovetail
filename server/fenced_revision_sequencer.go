@@ -21,6 +21,19 @@ const (
 	// transaction-size limit. Callers must not silently split completion batches.
 	FencedRevisionCompletionLimit = 4096
 	fencedRevisionWindow          = int64(1 << 20)
+
+	// fencedRevisionExtensionTarget is how long a reservation extension aims
+	// to last at the recently measured allocation rate. Extensions take the
+	// epoch guard and a durable round trip, so fewer is cheaper.
+	fencedRevisionExtensionTarget = 10 * time.Second
+	// fencedRevisionMaxBlockFactor caps an adaptive extension at this many
+	// times the configured ReservationBlock, which bounds the revisions a
+	// failover can skip.
+	fencedRevisionMaxBlockFactor = 16
+	// fencedRevisionLowWaterPercent starts the next extension in the
+	// background once the unallocated part of the reservation falls to this
+	// share of the current block.
+	fencedRevisionLowWaterPercent = 30
 )
 
 type FencedRevisionRecoveryReason uint8
@@ -46,11 +59,14 @@ type FencedRevisionSequencerOptions struct {
 	// recovery controller. It must not perform SQL or call Close (which joins
 	// this callback worker). The parent owns recovery and durable admission.
 	OnRecoveryRequest func(FencedRevisionRecoveryRequest)
-	// ReservationBlock is the minimum size of a reservation extension. Zero
-	// reserves only the shortfall, which costs a durable round trip per
-	// allocation once the activation reservation is spent. A block never
-	// exceeds what activation already reserves, so failover gaps keep their
-	// existing bound.
+	// ReservationBlock is the minimum size of a reservation extension. With a
+	// positive block, the next extension starts in the background before the
+	// reservation is spent, on the term's context rather than a caller's, and
+	// later extensions grow with the measured allocation rate up to
+	// fencedRevisionMaxBlockFactor blocks so that one lasts about
+	// fencedRevisionExtensionTarget. Zero reserves only the shortfall, in the
+	// foreground, which costs a durable round trip per allocation once the
+	// activation reservation is spent.
 	ReservationBlock int64
 }
 
@@ -73,6 +89,14 @@ type fencedRevisionTerm struct {
 	publishWaiters      int // MarkComplete callers with accepted, unpublished completions
 	wake                chan struct{}
 	announcementClaimed bool // one shot for this term; MarkReady never resets it
+
+	// extending is closed when the term's single in-flight reservation
+	// extension finishes; nil when none is running. lastExtendAt and
+	// lastExtendNext record the previous extension's start, to measure the
+	// allocation rate that sizes the next one.
+	extending      chan struct{}
+	lastExtendAt   time.Time
+	lastExtendNext int64
 }
 
 type fencedRevisionPublication struct {
@@ -416,45 +440,125 @@ func (s *FencedRevisionSequencer) Allocate(ctx context.Context, token backend.Re
 			return result, dbCtx.Err()
 		}
 	}
-	start, end, reservedEnd := t.next, t.next+count, t.end
-	newEnd := max(reservedEnd, end)
-	if block := s.options.ReservationBlock; end > reservedEnd && block > end-reservedEnd && block <= math.MaxInt64-reservedEnd {
-		newEnd = reservedEnd + block // extend a block at a time, never past MaxInt64
+	// mu is held. Allocate within the reservation, or wait for an extension;
+	// the wait honours the caller's context, but a canceled caller never
+	// abandons or retires the extension itself.
+	for {
+		start, end := t.next, t.next+count
+		if end <= t.end {
+			t.next = end
+			t.pending = append(t.pending, fencedRevisionAllocation{fencedRevisionInterval{start, end}, time.Now()})
+			s.maybeExtendLocked(t)
+			s.mu.Unlock()
+			return backend.RevisionReservation{Token: token, Start: start, EndExclusive: end}, nil
+		}
+		done := t.extending
+		if done == nil {
+			done = s.startExtensionLocked(t, end)
+		}
+		s.mu.Unlock()
+		select {
+		case <-done:
+		case <-dbCtx.Done():
+			return result, dbCtx.Err()
+		}
+		s.mu.Lock()
+		if s.term != t || t.ctx.Err() != nil || !t.state.Ready {
+			s.mu.Unlock()
+			return result, backend.ErrRevisionAdmissionClosed
+		}
+		if err := dbCtx.Err(); err != nil {
+			s.mu.Unlock()
+			return result, err
+		}
 	}
-	s.mu.Unlock()
-	if end > reservedEnd {
-		extension, reserveErr := s.manager.ReserveRevisions(dbCtx, token, newEnd-reservedEnd)
-		err = reserveErr
-		if err == nil && (extension.Token != token || extension.Start != reservedEnd || extension.EndExclusive != newEnd) {
+}
+
+// maybeExtendLocked starts a background extension once the unallocated part
+// of the reservation falls to the low-water mark. Requires mu.
+func (s *FencedRevisionSequencer) maybeExtendLocked(t *fencedRevisionTerm) {
+	block := s.options.ReservationBlock
+	if block <= 0 || t.extending != nil || t.end == math.MaxInt64 {
+		return
+	}
+	if t.end-t.next > s.nextBlockLocked(t, time.Now())*fencedRevisionLowWaterPercent/100 {
+		return
+	}
+	s.startExtensionLocked(t, t.end)
+}
+
+// nextBlockLocked sizes the next extension: the configured block, or enough
+// for fencedRevisionExtensionTarget at the allocation rate measured since the
+// previous extension started, capped at fencedRevisionMaxBlockFactor blocks.
+// Requires mu.
+func (s *FencedRevisionSequencer) nextBlockLocked(t *fencedRevisionTerm, now time.Time) int64 {
+	block := s.options.ReservationBlock
+	if block <= 0 || t.lastExtendAt.IsZero() {
+		return block
+	}
+	elapsed, used := now.Sub(t.lastExtendAt), t.next-t.lastExtendNext
+	if elapsed <= 0 || used <= 0 {
+		return block
+	}
+	maxBlock := block
+	if block <= math.MaxInt64/fencedRevisionMaxBlockFactor {
+		maxBlock = block * fencedRevisionMaxBlockFactor
+	}
+	want := float64(used) * float64(fencedRevisionExtensionTarget) / float64(elapsed)
+	if want >= float64(maxBlock) {
+		return maxBlock
+	}
+	return max(block, int64(want))
+}
+
+// startExtensionLocked starts the term's single reservation extension, to at
+// least need, and returns the channel closed when it finishes. The extension
+// runs on the term's context and is joined by Close; a failure retires the
+// term. Requires mu and no extension in flight.
+func (s *FencedRevisionSequencer) startExtensionLocked(t *fencedRevisionTerm, need int64) chan struct{} {
+	now := time.Now()
+	from := t.end
+	size := s.nextBlockLocked(t, now)
+	if size > math.MaxInt64-from {
+		size = math.MaxInt64 - from
+	}
+	to := max(from+size, need)
+	t.lastExtendAt, t.lastExtendNext = now, t.next
+	done := make(chan struct{})
+	t.extending = done
+	s.wg.Add(1)
+	go s.extend(t, from, to, done)
+	return done
+}
+
+func (s *FencedRevisionSequencer) extend(t *fencedRevisionTerm, from, to int64, done chan struct{}) {
+	defer s.wg.Done()
+	token := t.state.Token // immutable for the term
+	var extension backend.RevisionReservation
+	err := t.ctx.Err()
+	if err == nil && to > from {
+		extension, err = s.manager.ReserveRevisions(t.ctx, token, to-from)
+		if err == nil && (extension.Token != token || extension.Start != from || extension.EndExclusive != to) {
 			err = backend.ErrRevisionToken
 		}
-		s.mu.Lock()
-		if err == nil {
-			err = dbCtx.Err()
-		}
-		if err != nil {
-			s.retireLocked(t, revisionOperationFailureReason(err))
-			s.mu.Unlock()
-			return result, fmt.Errorf("reserve revision extension: %w", err)
-		}
-	} else {
-		s.mu.Lock()
 	}
+	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.term != t || t.ctx.Err() != nil || !t.state.Ready {
-		return result, backend.ErrRevisionAdmissionClosed
+	t.extending = nil
+	close(done)
+	if s.term != t || t.ctx.Err() != nil || to <= from {
+		return
 	}
-	if err := dbCtx.Err(); err != nil {
-		if end > reservedEnd {
-			s.retireLocked(t, FencedRevisionUnknownOutcome)
-		}
-		return result, err
+	if err != nil {
+		s.retireLocked(t, revisionOperationFailureReason(err))
+		logger.Warn("revision reservation extension failed", "epoch", token.Epoch, "from", from, "to", to, "error", err)
+		return
 	}
-	t.end = newEnd
-	t.state.ReservedThrough = t.end - 1
-	t.next = end
-	t.pending = append(t.pending, fencedRevisionAllocation{fencedRevisionInterval{start, end}, time.Now()})
-	return backend.RevisionReservation{Token: token, Start: start, EndExclusive: end}, nil
+	t.end = to
+	t.state.ReservedThrough = to - 1
+	// The reservation grew; start the next extension now if allocations
+	// already used this one down to the low-water mark.
+	s.maybeExtendLocked(t)
 }
 
 // MarkComplete atomically accepts a bounded batch. Out-of-order completion may
