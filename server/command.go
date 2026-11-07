@@ -437,7 +437,7 @@ type CommandQueue struct {
 type Executor struct {
 	id      int
 	queue   *CommandQueue
-	inputCh chan *QueuedCommand
+	inbox   *commandInbox
 	batch   *BatchGroup
 	batchMu sync.Mutex
 	ctx     context.Context
@@ -529,7 +529,7 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 		executor := &Executor{
 			id:          i,
 			queue:       cq,
-			inputCh:     make(chan *QueuedCommand, cq.maxBatchSize), // Large buffer to avoid blocking
+			inbox:       newCommandInbox(),
 			ctx:         ctx,
 			inFlightSem: make(chan struct{}, maxInflight),
 			batch: &BatchGroup{
@@ -556,11 +556,9 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 // Close shuts down the command queue
 func (cq *CommandQueue) Close() {
 	cq.cancel()
-	// Do NOT close executor.inputCh here. Each executor's run() loop terminates
-	// via its own ctx.Done() case (which fires when cq.cancel() is called above).
-	// Closing the channel here races with Submit() goroutines that are in a select
-	// with the send case — if the scheduler picks the send case after the channel
-	// is closed, it panics. Context cancellation is the sole shutdown signal.
+	// Each executor's run() loop terminates via its own ctx.Done() case (which
+	// fires when cq.cancel() is called above), closes its inbox, and answers
+	// every command still queued there with "command queue closed".
 
 	// Wait for all executors to finish.
 	cq.executorWg.Wait()
@@ -592,35 +590,33 @@ func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (any, error) {
 	}
 
 	// Route writes to executors based on key hash to ensure same-key writes
-	// go to the same executor for proper serialization
-	var executorIdx uint64
+	// go to the same executor for proper serialization. The high bits pick the
+	// executor's inbox shard, so same-key writes also share a shard and keep
+	// their order.
+	var keyHash uint64
 	if len(cmdKeys) > 0 {
 		// Use inline FNV-1a hash to avoid allocating a hasher per request
-		executorIdx = fnv64a(cmdKeys[0]) % uint64(len(cq.executors))
+		keyHash = fnv64a(cmdKeys[0])
 	} else {
 		// Fallback to random for commands without keys
-		executorIdx = uint64(rand.IntN(len(cq.executors)))
+		keyHash = rand.Uint64()
 	}
+	executorIdx := keyHash % uint64(len(cq.executors))
 
 	// Capture ResultCh before handing queuedCmd to the executor. Once the executor
 	// processes the command it returns the struct to the pool, and another goroutine
 	// may overwrite the ResultCh field. Reading the field after that point is a data race.
 	resultCh := queuedCmd.ResultCh
 
-	// Block until we can queue the command (key-based routing means
-	// retrying would just pick the same executor anyway)
-	select {
-	case cq.executors[executorIdx].inputCh <- queuedCmd:
-		// Command queued successfully
-	case <-ctx.Done():
-		returnQueuedCommand(queuedCmd)
-		return nil, ctx.Err()
-	case <-cq.ctx.Done():
+	if !cq.executors[executorIdx].inbox.push(keyHash>>32, queuedCmd) {
 		returnQueuedCommand(queuedCmd)
 		return nil, errors.New("command queue closed")
 	}
 
-	// Wait for result
+	// Wait for result. Every queued command gets one: from its batch, or from
+	// the executor's shutdown, which answers whatever is still queued. The wait
+	// deliberately has no case on the queue-wide context: thousands of waiters
+	// selecting on one shared Done channel serialize on that channel's lock.
 	// Note: The executor always returns commands to the pool after sending the result,
 	// using returnOnce to ensure single return even if context is cancelled.
 	select {
@@ -630,9 +626,6 @@ func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (any, error) {
 	case <-ctx.Done():
 		// Context cancelled while waiting - executor will return to pool after processing
 		return nil, ctx.Err()
-	case <-cq.ctx.Done():
-		// Command queue closing - executor will return to pool after processing
-		return nil, errors.New("command queue closed")
 	}
 }
 
@@ -676,33 +669,40 @@ func (e *Executor) runDrainFlush() {
 	defer safetyTimer.Stop()
 
 	for {
-		// Phase 1: Block waiting for the first command. The batch is always empty
-		// here, and the timer is stopped, so an idle executor blocks purely on
-		// inputCh/ctx and consumes zero CPU (no periodic wakeups).
+		// Phase 1: Take the first command, blocking only when the inbox is empty.
+		// The batch is always empty here, and the timer is stopped, so an idle
+		// executor blocks purely on the inbox wake token/ctx and consumes zero
+		// CPU (no periodic wakeups). A size flush can leave commands queued with
+		// no wake token pending, so the inbox is always checked before blocking.
 		select {
 		case <-e.ctx.Done():
 			e.flushAndShutdown()
 			return
-
-		case <-safetyTimer.C:
-			// A batch armed during a prior drain phase timed out (rare). Flush any
-			// pending batch, then leave the timer stopped so we don't churn.
-			e.batchMu.Lock()
-			hasBatch := len(e.batch.commands) > 0
-			e.batchMu.Unlock()
-			if hasBatch {
-				e.executeBatch()
-				e.queue.metrics.timerFlushes.Add(1)
-			}
-			safetyTimer.Stop()
-			continue
-
-		case cmd, ok := <-e.inputCh:
-			if !ok {
+		default:
+		}
+		cmd, ok := e.inbox.pop()
+		if !ok {
+			select {
+			case <-e.ctx.Done():
 				e.flushAndShutdown()
 				return
+			case <-e.inbox.wake:
+				continue
+			case <-safetyTimer.C:
+				// A batch armed during a prior drain phase timed out (rare). Flush any
+				// pending batch, then leave the timer stopped so we don't churn.
+				e.batchMu.Lock()
+				hasBatch := len(e.batch.commands) > 0
+				e.batchMu.Unlock()
+				if hasBatch {
+					e.executeBatch()
+					e.queue.metrics.timerFlushes.Add(1)
+				}
+				safetyTimer.Stop()
+				continue
 			}
-
+		}
+		{
 			// Add the first command to the batch.
 			e.batchMu.Lock()
 			if e.canAddToBatchLocked(cmd) {
@@ -732,7 +732,7 @@ func (e *Executor) runDrainFlush() {
 
 		// Phase 2: Non-blocking drain — pull all immediately available commands.
 		// This is the key insight from the LMAX Disruptor: when the executor was
-		// busy executing the previous batch, commands accumulated in inputCh.
+		// busy executing the previous batch, commands accumulated in the inbox.
 		// Drain them all into the current batch before flushing.
 		goSchedDone := false
 	draining:
@@ -748,14 +748,7 @@ func (e *Executor) runDrainFlush() {
 				break draining
 			}
 
-			select {
-			case cmd, ok := <-e.inputCh:
-				if !ok {
-					// Channel closed mid-drain — flush what we have and shut down.
-					e.flushAndShutdown()
-					return
-				}
-
+			if cmd, ok := e.inbox.pop(); ok {
 				e.batchMu.Lock()
 				if e.canAddToBatchLocked(cmd) {
 					e.addToBatchLocked(cmd)
@@ -769,12 +762,11 @@ func (e *Executor) runDrainFlush() {
 					e.addToBatchLocked(cmd)
 					e.batchMu.Unlock()
 				}
-
-			default:
-				// Channel empty — drain complete.
+			} else {
+				// Inbox empty — drain complete.
 				// Gosched hint (gRPC-Go technique): if the batch is small, yield
 				// the CPU once to let in-flight Submit() goroutines complete their
-				// channel sends. Re-check the channel after yielding.
+				// pushes. Re-check the inbox after yielding.
 				e.batchMu.Lock()
 				batchLen := len(e.batch.commands)
 				e.batchMu.Unlock()
@@ -815,11 +807,17 @@ func (e *Executor) runTimerFlush() {
 		case <-e.ctx.Done():
 			e.flushAndShutdown()
 			return
-		case cmd, ok := <-e.inputCh:
-			if !ok {
+		default:
+		}
+		if cmd, ok := e.inbox.pop(); !ok {
+			select {
+			case <-e.ctx.Done():
 				e.flushAndShutdown()
 				return
+			case <-e.inbox.wake:
 			}
+			continue
+		} else {
 			batchFull := e.addFirstTimerCommand(cmd)
 			if batchFull {
 				e.flushBatch()
@@ -831,6 +829,8 @@ func (e *Executor) runTimerFlush() {
 
 	accumulating:
 		for {
+			// Check the deadline before every command so a steady stream of
+			// arrivals cannot postpone the flush.
 			select {
 			case <-e.ctx.Done():
 				timer.Stop()
@@ -840,13 +840,24 @@ func (e *Executor) runTimerFlush() {
 				e.flushBatch()
 				e.queue.metrics.timerFlushes.Add(1)
 				break accumulating
-			case cmd, ok := <-e.inputCh:
-				if !ok {
+			default:
+			}
+			cmd, ok := e.inbox.pop()
+			if !ok {
+				select {
+				case <-e.ctx.Done():
 					timer.Stop()
 					e.flushAndShutdown()
 					return
+				case <-timer.C:
+					e.flushBatch()
+					e.queue.metrics.timerFlushes.Add(1)
+					break accumulating
+				case <-e.inbox.wake:
 				}
-
+				continue
+			}
+			{
 				e.batchMu.Lock()
 				if e.canAddToBatchLocked(cmd) {
 					e.addToBatchLocked(cmd)
@@ -892,8 +903,11 @@ func (e *Executor) flushBatch() {
 	e.executeBatch()
 }
 
-// flushAndShutdown executes any pending batch and waits for in-flight batches.
+// flushAndShutdown closes the inbox, executes any pending batch, waits for
+// in-flight batches, and answers every command left in the inbox with
+// "command queue closed" (Submit no longer watches the queue context).
 func (e *Executor) flushAndShutdown() {
+	rest := e.inbox.close()
 	e.batchMu.Lock()
 	hasBatch := len(e.batch.commands) > 0
 	e.batchMu.Unlock()
@@ -901,6 +915,17 @@ func (e *Executor) flushAndShutdown() {
 		e.flushBatch()
 	}
 	e.waitForInFlight()
+	closedErr := errors.New("command queue closed")
+	for _, qc := range rest {
+		qc.ResultCh <- CommandResult{Error: closedErr}
+		var shouldReturn bool
+		qc.returnOnce.Do(func() {
+			shouldReturn = true
+		})
+		if shouldReturn {
+			returnQueuedCommand(qc)
+		}
+	}
 }
 
 // canAddToBatchLocked checks if a command can be added (must be called with batchMu held)
@@ -1100,7 +1125,7 @@ func (e *Executor) executeBatch() {
 
 	// Acquire semaphore slot BEFORE spawning goroutine.
 	// This creates backpressure: if all slots are taken, the run() loop blocks here,
-	// which stops pulling from inputCh, which makes Submit() block on channel send.
+	// which stops pulling from the inbox, so commands wait there.
 	// This prevents unbounded goroutine accumulation waiting for DB connections.
 	select {
 	case e.inFlightSem <- struct{}{}:
