@@ -516,7 +516,7 @@ func newTestExecutor(maxBatchSize int) *Executor {
 	e := &Executor{
 		id:          0,
 		queue:       cq,
-		inputCh:     make(chan *QueuedCommand, maxBatchSize),
+		inbox:       newCommandInbox(),
 		ctx:         cq.ctx,
 		inFlightSem: make(chan struct{}, maxInFlightBatchesPerExecutor),
 		batch: &BatchGroup{
@@ -557,9 +557,9 @@ func TestTimerFlushAccumulatesUntilAnchoredDeadline(t *testing.T) {
 	t.Parallel()
 
 	e, flushed := runTimerExecutorTest(t, 10, 80*time.Millisecond)
-	e.inputCh <- newMockQueuedCommand("a")
+	e.inbox.push(0, newMockQueuedCommand("a"))
 	time.Sleep(50 * time.Millisecond)
-	e.inputCh <- newMockQueuedCommand("b")
+	e.inbox.push(0, newMockQueuedCommand("b"))
 
 	select {
 	case batch := <-flushed:
@@ -573,7 +573,7 @@ func TestTimerFlushFlushesAtMaxBatchSize(t *testing.T) {
 	t.Parallel()
 
 	e, flushed := runTimerExecutorTest(t, 1, time.Second)
-	e.inputCh <- newMockQueuedCommand("a")
+	e.inbox.push(0, newMockQueuedCommand("a"))
 
 	select {
 	case batch := <-flushed:
@@ -587,8 +587,8 @@ func TestTimerFlushConflictStartsNewWindow(t *testing.T) {
 	t.Parallel()
 
 	e, flushed := runTimerExecutorTest(t, 10, 80*time.Millisecond)
-	e.inputCh <- newMockQueuedCommand("a")
-	e.inputCh <- newMockQueuedCommand("a")
+	e.inbox.push(0, newMockQueuedCommand("a"))
+	e.inbox.push(0, newMockQueuedCommand("a"))
 
 	select {
 	case batch := <-flushed:
@@ -608,7 +608,7 @@ func TestTimerFlushShutdownFlushesPending(t *testing.T) {
 	t.Parallel()
 
 	e, flushed := runTimerExecutorTest(t, 10, time.Second)
-	e.inputCh <- newMockQueuedCommand("a")
+	e.inbox.push(0, newMockQueuedCommand("a"))
 	require.Eventually(t, func() bool {
 		e.batchMu.Lock()
 		defer e.batchMu.Unlock()
@@ -644,10 +644,9 @@ func TestDrainFlush_SingleCommand(t *testing.T) {
 	require.Equal(t, 1, batchLen)
 
 	// Simulate Phase 2: non-blocking drain — channel is empty.
-	select {
-	case <-e.inputCh:
+	if _, ok := e.inbox.pop(); ok {
 		t.Fatal("channel should be empty")
-	default:
+	} else {
 		// Good — channel empty, drain would complete immediately.
 	}
 
@@ -672,11 +671,11 @@ func TestDrainFlush_BurstAccumulation(t *testing.T) {
 	cmds := make([]*QueuedCommand, burstSize)
 	for i := range burstSize {
 		cmds[i] = newMockQueuedCommand(fmt.Sprintf("key-%d", i))
-		e.inputCh <- cmds[i]
+		e.inbox.push(0, cmds[i])
 	}
 
 	// Simulate Phase 1: pick up first command from channel.
-	first := <-e.inputCh
+	first, _ := e.inbox.pop()
 	e.batchMu.Lock()
 	e.addToBatchLocked(first)
 	e.batchMu.Unlock()
@@ -684,15 +683,14 @@ func TestDrainFlush_BurstAccumulation(t *testing.T) {
 	// Simulate Phase 2: non-blocking drain of remaining commands.
 	drained := 0
 	for {
-		select {
-		case cmd := <-e.inputCh:
+		if cmd, ok := e.inbox.pop(); ok {
 			e.batchMu.Lock()
 			if e.canAddToBatchLocked(cmd) {
 				e.addToBatchLocked(cmd)
 			}
 			e.batchMu.Unlock()
 			drained++
-		default:
+		} else {
 			goto doneDraining
 		}
 	}
@@ -722,12 +720,12 @@ func TestDrainFlush_KeyConflictSplitsBatch(t *testing.T) {
 	cmd2 := newMockQueuedCommand("key-b")
 	cmd3 := newMockQueuedCommand("key-a") // conflicts with cmd1
 
-	e.inputCh <- cmd1
-	e.inputCh <- cmd2
-	e.inputCh <- cmd3
+	e.inbox.push(0, cmd1)
+	e.inbox.push(0, cmd2)
+	e.inbox.push(0, cmd3)
 
 	// Phase 1: pick first command.
-	first := <-e.inputCh
+	first, _ := e.inbox.pop()
 	e.batchMu.Lock()
 	e.addToBatchLocked(first)
 	e.batchMu.Unlock()
@@ -736,8 +734,7 @@ func TestDrainFlush_KeyConflictSplitsBatch(t *testing.T) {
 	conflictCount := 0
 	flushedBatches := 0
 	for {
-		select {
-		case cmd := <-e.inputCh:
+		if cmd, ok := e.inbox.pop(); ok {
 			e.batchMu.Lock()
 			if e.canAddToBatchLocked(cmd) {
 				e.addToBatchLocked(cmd)
@@ -755,7 +752,7 @@ func TestDrainFlush_KeyConflictSplitsBatch(t *testing.T) {
 				e.addToBatchLocked(cmd)
 				e.batchMu.Unlock()
 			}
-		default:
+		} else {
 			goto done
 		}
 	}
@@ -788,11 +785,11 @@ func TestDrainFlush_MaxBatchSizeCeiling(t *testing.T) {
 	cmds := make([]*QueuedCommand, 10)
 	for i := range 10 {
 		cmds[i] = newMockQueuedCommand(fmt.Sprintf("key-%d", i))
-		e.inputCh <- cmds[i]
+		e.inbox.push(0, cmds[i])
 	}
 
 	// Phase 1: pick first command.
-	first := <-e.inputCh
+	first, _ := e.inbox.pop()
 	e.batchMu.Lock()
 	e.addToBatchLocked(first)
 	e.batchMu.Unlock()
@@ -814,13 +811,12 @@ func TestDrainFlush_MaxBatchSizeCeiling(t *testing.T) {
 			e.batchMu.Unlock()
 		}
 
-		select {
-		case cmd := <-e.inputCh:
+		if cmd, ok := e.inbox.pop(); ok {
 			e.batchMu.Lock()
 			e.addToBatchLocked(cmd)
 			e.batchMu.Unlock()
 			totalCommands++
-		default:
+		} else {
 			goto done
 		}
 	}
@@ -1099,15 +1095,15 @@ func TestTimerFlushRearmsAfterIdle(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		executor, flushed := runTimerExecutorTest(t, 2, time.Second)
-		executor.inputCh <- newMockQueuedCommand("first")
-		executor.inputCh <- newMockQueuedCommand("second")
+		executor.inbox.push(0, newMockQueuedCommand("first"))
+		executor.inbox.push(0, newMockQueuedCommand("second"))
 		synctest.Wait()
 		require.Equal(t, []string{"first", "second"}, <-flushed)
 
 		synctest.Sleep(2 * time.Second)
 		require.Empty(t, flushed)
 
-		executor.inputCh <- newMockQueuedCommand("third")
+		executor.inbox.push(0, newMockQueuedCommand("third"))
 		synctest.Wait()
 		synctest.Sleep(999 * time.Millisecond)
 		require.Empty(t, flushed)
