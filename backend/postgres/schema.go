@@ -28,18 +28,23 @@ const (
 	// kv_latest rows are frequently updated in place.
 	defaultFillFactor = 70
 
-	// kvEventsPartitions is the number of HASH partitions for kv_events.
-	// kv_events is append-only and every write inserts a row, so under high
-	// write concurrency all backends serialise on the single relation-extension
-	// lock (only one backend can add a page to a table's file at a time),
-	// producing multi-second commit-latency tails. Hash-partitioning by event_id
-	// spreads concurrent inserts across N independent physical files, each with
-	// its own extension lock, so contention drops ~N-fold. event_id is the
-	// partition key because it is part of the PRIMARY KEY (revision, event_id),
-	// hash-distributes uniformly (it is a shared IDENTITY sequence), and keeps
-	// partition pruning for the hot point-lookup path (kv_latest JOIN ON event_id
-	// and BatchGetEventsByIDs).
-	kvEventsPartitions = 32
+	// kvEventsPartitions is the number of HASH partitions a new kv_events gets.
+	// kv_events is append-only and every write inserts a row; hash-partitioning
+	// by event_id spreads concurrent inserts across independent physical files,
+	// each with its own relation-extension lock. event_id is the partition key
+	// because it is part of the PRIMARY KEY (revision, event_id) and
+	// hash-distributes uniformly (it is a shared IDENTITY sequence).
+	//
+	// The count is kept small because a lookup by event_id that is not a
+	// constant at plan time (kv_latest JOIN kv_events ON event_id) cannot prune
+	// partitions: its plan includes, and locks, every partition and its
+	// indexes. With 32 partitions a point read took 201 relation locks, more
+	// than the 64 fast-path lock slots of a default max_locks_per_transaction,
+	// so every read went through the shared lock manager and reads stalled on
+	// LWLock:LockManager under load. 8 partitions keep a read at about 50 locks.
+	// Existing databases keep whatever complete hash layout they were created
+	// with; see kvEventsPartitionCount.
+	kvEventsPartitions = 8
 
 	// ddlTimeout is the maximum time allowed for DDL statements during schema
 	// migration. Only applies when a migration is actually needed (schemaIsComplete
@@ -96,17 +101,19 @@ func kvEventsLayoutForFlavor(flavor PGFlavor) kvEventsLayout {
 	}
 }
 
-func kvEventsStorageReloptionStatements(partitioned bool) []string {
+// kvEventsStorageReloptionStatements returns the storage parameter statements
+// for kv_events with the given number of hash partitions (0: an ordinary table).
+func kvEventsStorageReloptionStatements(partitions int) []string {
 	const reloptions = ` SET (
 			autovacuum_vacuum_scale_factor = 0.01,
 			autovacuum_analyze_scale_factor = 0.01,
 			toast_tuple_target = 8160
 		)`
-	if !partitioned {
+	if partitions <= 0 {
 		return []string{"ALTER TABLE kv_events" + reloptions}
 	}
-	statements := make([]string, kvEventsPartitions)
-	for i := range kvEventsPartitions {
+	statements := make([]string, partitions)
+	for i := range partitions {
 		statements[i] = fmt.Sprintf("ALTER TABLE kv_events_p%02d%s", i, reloptions)
 	}
 	return statements
@@ -281,6 +288,16 @@ func kvEventsRelationKind(ctx context.Context, pool *pgxpool.Pool) (string, erro
 }
 
 func kvEventsPartitionTopologyComplete(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
+	bounds, err := kvEventsPartitionBounds(ctx, pool)
+	if err != nil {
+		return false, err
+	}
+	return kvEventsTopologyComplete(bounds), nil
+}
+
+// kvEventsPartitionBounds returns kv_events' child partitions by name, each
+// with its bound expression lowercased and without whitespace.
+func kvEventsPartitionBounds(ctx context.Context, pool *pgxpool.Pool) (map[string]string, error) {
 	rows, err := pool.Query(ctx, `
 		SELECT child.relname, pg_get_expr(child.relpartbound, child.oid)
 		FROM pg_inherits i
@@ -290,38 +307,64 @@ func kvEventsPartitionTopologyComplete(ctx context.Context, pool *pgxpool.Pool) 
 		WHERE n.nspname = 'public' AND parent.relname = 'kv_events'
 	`)
 	if err != nil {
-		return false, fmt.Errorf("failed to inspect kv_events partitions: %w", err)
+		return nil, fmt.Errorf("failed to inspect kv_events partitions: %w", err)
 	}
 	defer rows.Close()
 
-	seen := make(map[string]string, kvEventsPartitions)
+	bounds := make(map[string]string)
 	for rows.Next() {
 		var name, bound string
 		if err := rows.Scan(&name, &bound); err != nil {
-			return false, fmt.Errorf("failed to scan kv_events partition: %w", err)
+			return nil, fmt.Errorf("failed to scan kv_events partition: %w", err)
 		}
-		seen[name] = strings.Join(strings.Fields(strings.ToLower(bound)), "")
+		bounds[name] = strings.Join(strings.Fields(strings.ToLower(bound)), "")
 	}
 	if err := rows.Err(); err != nil {
-		return false, fmt.Errorf("failed to iterate kv_events partitions: %w", err)
+		return nil, fmt.Errorf("failed to iterate kv_events partitions: %w", err)
 	}
-	if len(seen) != kvEventsPartitions {
-		return false, nil
+	return bounds, nil
+}
+
+// kvEventsPartitionCount returns the hash modulus shared by the existing
+// partitions in bounds: 0 when there are none, -1 when a bound is not a hash
+// bound or the partitions disagree.
+func kvEventsPartitionCount(bounds map[string]string) int {
+	modulus := 0
+	for _, bound := range bounds {
+		var m, r int
+		if n, err := fmt.Sscanf(bound, "forvalueswith(modulus%d,remainder%d)", &m, &r); err != nil || n != 2 || m <= 0 {
+			return -1
+		}
+		if modulus != 0 && m != modulus {
+			return -1
+		}
+		modulus = m
 	}
-	for i := range kvEventsPartitions {
-		name := fmt.Sprintf("kv_events_p%02d", i)
-		want := fmt.Sprintf("forvalueswith(modulus%d,remainder%d)", kvEventsPartitions, i)
-		if seen[name] != want {
-			return false, nil
+	return modulus
+}
+
+// kvEventsTopologyComplete reports whether bounds is a complete hash layout:
+// kv_events_p00..p<M-1> with remainders 0..M-1 of one modulus M. Any modulus is
+// accepted, so a database created with an earlier partition count keeps it.
+func kvEventsTopologyComplete(bounds map[string]string) bool {
+	m := kvEventsPartitionCount(bounds)
+	if m <= 0 || len(bounds) != m {
+		return false
+	}
+	for i := range m {
+		want := fmt.Sprintf("forvalueswith(modulus%d,remainder%d)", m, i)
+		if bounds[fmt.Sprintf("kv_events_p%02d", i)] != want {
+			return false
 		}
 	}
-	return true, nil
+	return true
 }
 
 // ensureKVEvents creates kv_events using the selected backend-compatible
 // layout. It never rewrites an existing ordinary table: converting live data
 // to partitions requires a separately coordinated migration. If the existing
-// relation is partitioned, all expected child partitions are ensured.
+// relation is partitioned, the child partitions of its existing modulus (or
+// kvEventsPartitions for a new parent) are ensured.
 func ensureKVEvents(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLayout) error {
 	kind, err := kvEventsRelationKind(ctx, pool)
 	if err != nil {
@@ -365,10 +408,18 @@ func ensureKVEvents(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLayo
 		return nil
 	}
 
-	for i := range kvEventsPartitions {
+	bounds, err := kvEventsPartitionBounds(ctx, pool)
+	if err != nil {
+		return err
+	}
+	partitions := kvEventsPartitions
+	if m := kvEventsPartitionCount(bounds); m > 0 {
+		partitions = m
+	}
+	for i := range partitions {
 		partSQL := fmt.Sprintf(
 			`CREATE TABLE IF NOT EXISTS kv_events_p%02d PARTITION OF kv_events FOR VALUES WITH (MODULUS %d, REMAINDER %d)`,
-			i, kvEventsPartitions, i)
+			i, partitions, i)
 		if _, err := pool.Exec(ctx, partSQL); err != nil {
 			return fmt.Errorf("failed to create kv_events partition %d: %w", i, err)
 		}
@@ -526,11 +577,18 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLa
 	// toast_tuple_target = 8160 prevents PG from moving columns out-of-line unless the
 	// row physically cannot fit on a page (>8 KB). Combined with SET STORAGE MAIN below,
 	// this eliminates TOAST overhead for the vast majority of etcd values (≤8 KB).
+	partitions := 0
 	kind, kindErr := kvEventsRelationKind(ddlCtx, pool)
+	if kindErr == nil && kind == "p" {
+		var bounds map[string]string
+		if bounds, kindErr = kvEventsPartitionBounds(ddlCtx, pool); kindErr == nil {
+			partitions = max(kvEventsPartitionCount(bounds), 0)
+		}
+	}
 	if kindErr != nil {
 		logger.Warn("Schema: failed to inspect kv_events before setting storage parameters", "error", kindErr)
-	} else {
-		for _, statement := range kvEventsStorageReloptionStatements(kind == "p") {
+	} else if kind != "p" || partitions > 0 {
+		for _, statement := range kvEventsStorageReloptionStatements(partitions) {
 			if _, err := pool.Exec(ddlCtx, statement); err != nil {
 				logger.Warn("Schema: failed to set kv_events storage parameters", "error", err)
 			}

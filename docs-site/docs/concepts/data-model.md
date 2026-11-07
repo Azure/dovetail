@@ -36,7 +36,11 @@ historical/revisioned reads and for materializing a watch event's `PrevKv`
 
 ## Compaction
 
-The `kv_events` table is a regular (non-partitioned) table. Dovetail uses background row-level DELETE compaction to remove superseded events and reclaim storage.
+On PostgreSQL, `kv_events` is hash-partitioned by `event_id` into 8 partitions, so concurrent inserts spread across separate files instead of queueing to extend one. Partitioning is not used for retention: every partition holds events of every age, so old events are removed by compaction, not by dropping partitions. A database created by an earlier release with 32 partitions keeps them. On CockroachDB, YugabyteDB and other PostgreSQL-compatible databases `kv_events` is an ordinary table.
+
+Point reads join `kv_latest` to `kv_events` on `event_id`, which is not known when the query is planned, so each read locks every partition and its indexes. With 8 partitions that is about 50 relation locks, within PostgreSQL's 64 fast-path lock slots per backend at the default `max_locks_per_transaction`. A database that keeps 32 partitions takes about 200 locks per read, which overflow into PostgreSQL's shared lock table and contend under heavy read load (`LWLock:LockManager` waits); on PostgreSQL 18, setting `max_locks_per_transaction` to 256 or more keeps them on the fast path.
+
+Dovetail uses background row-level DELETE compaction to remove superseded events and reclaim storage.
 
 A background worker runs every few seconds to advance the compaction point and delete old rows in two phases: (1) delete tombstones from `kv_latest`, and (2) delete old events from `kv_events`. Phase 2 keeps every event `kv_latest` references, and each key's last event below the compaction point when the key's first retained event names it as its previous value, so watches and replays that ask for previous values still find them. Rows are deleted in configurable batches to limit lock contention and WAL pressure.
 
