@@ -25,6 +25,7 @@ import (
 type RevisionCoordinator struct {
 	pool      *pgxpool.Pool
 	schema    string
+	schemas   revisionSchemaCache
 	limits    backend.RevisionExecutionLimits
 	epochGate chan struct{}
 	claimGate chan struct{}
@@ -45,6 +46,7 @@ func NewRevisionCoordinator(ctx context.Context, controlPool *pgxpool.Pool, limi
 	if err != nil {
 		return nil, err
 	}
+	c.schemas.expected = c.schema
 	return c, nil
 }
 
@@ -56,7 +58,7 @@ func (c *RevisionCoordinator) begin(ctx context.Context, statements int) (*revis
 	if err != nil {
 		return nil, err
 	}
-	if _, _, err := resolveRevisionSchema(ctx, conn, c.schema); err != nil {
+	if _, _, err := c.schemas.resolve(ctx, conn); err != nil {
 		conn.Release()
 		return nil, err
 	}
@@ -145,7 +147,7 @@ func (c *RevisionCoordinator) LoadRevisionDiscovery(ctx context.Context) (backen
 		return d, err
 	}
 	defer conn.Release()
-	_, present, err := resolveRevisionSchema(ctx, conn, c.schema)
+	_, present, err := c.schemas.resolve(ctx, conn)
 	if err != nil {
 		return d, err
 	}
@@ -402,7 +404,7 @@ func (c *RevisionCoordinator) publicationTransaction(ctx context.Context, token 
 	if err != nil {
 		return nil, err
 	}
-	tx, err := beginRevisionTx(ctx, conn, token, c.limits, c.schema, revisionCommitSynchronous)
+	tx, err := beginRevisionTx(ctx, conn, token, c.limits, &c.schemas, revisionCommitSynchronous)
 	if err != nil {
 		conn.Release()
 		return nil, revisionAttemptError(err, err)
@@ -420,7 +422,7 @@ func (c *RevisionCoordinator) tokenTransaction(ctx context.Context, token backen
 	if err != nil {
 		return nil, err
 	}
-	tx, err := beginRevisionTx(ctx, conn, token, c.limits, c.schema, revisionCommitSynchronous)
+	tx, err := beginRevisionTx(ctx, conn, token, c.limits, &c.schemas, revisionCommitSynchronous)
 	if err != nil {
 		conn.Release()
 		return nil, revisionAttemptError(err, err)

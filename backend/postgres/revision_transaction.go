@@ -125,7 +125,7 @@ func parseRevisionTimeout(value string) (time.Duration, error) {
 	return time.ParseDuration(value)
 }
 
-func beginRevisionTx(ctx context.Context, conn *pgxpool.Conn, token backend.RevisionToken, limits backend.RevisionExecutionLimits, schema string, durability revisionCommitDurability) (result *revisionTx, resultErr error) {
+func beginRevisionTx(ctx context.Context, conn *pgxpool.Conn, token backend.RevisionToken, limits backend.RevisionExecutionLimits, schemas *revisionSchemaCache, durability revisionCommitDurability) (result *revisionTx, resultErr error) {
 	beginAttempted := false
 	defer func() {
 		if resultErr != nil && !beginAttempted {
@@ -142,14 +142,13 @@ func beginRevisionTx(ctx context.Context, conn *pgxpool.Conn, token backend.Revi
 	if limits.MaxStatements < 8 {
 		return nil, backend.ErrRevisionLimit
 	}
-	resolved, active, err := resolveRevisionSchema(ctx, conn, schema)
+	schema, active, err := schemas.resolve(ctx, conn)
 	if err != nil {
 		return nil, err
 	}
 	if !active {
 		return nil, backend.ErrRevisionFencingInactive
 	}
-	schema = resolved
 	table := func(name string) string { return pgx.Identifier{schema, name}.Sanitize() }
 	// This is a fresh autocommit snapshot on the retained connection, before BEGIN.
 	if err := executeRevisionAdmission(ctx, conn, schema, token); err != nil {
@@ -546,7 +545,7 @@ func (b *Backend) beginFenced(ctx context.Context, pool *pgxpool.Pool, token bac
 		return nil, err
 	}
 	beginAttempted = true
-	tx, err := beginRevisionTx(acquireCtx, conn, token, limits, "", durability)
+	tx, err := beginRevisionTx(acquireCtx, conn, token, limits, &b.revisionSchema, durability)
 	if err != nil {
 		conn.Release()
 		return nil, err

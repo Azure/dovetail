@@ -289,6 +289,7 @@ type Backend struct {
 	leasePool          *pgxpool.Pool // Lease pool - dedicated for lease write operations (nil if not configured)
 	controlPool        *pgxpool.Pool
 	revisionManager    *RevisionCoordinator
+	revisionSchema     revisionSchemaCache
 	clusterID          uint64
 	ctx                context.Context    // Backend-level context for cancellation
 	cancel             context.CancelFunc // Cancel function to stop pending operations

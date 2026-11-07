@@ -53,6 +53,11 @@ reconstructs the visible prefix from `MAX(kv_events.revision)`.
 4. Start only fencing-capable Dovetail binaries. Do not restart older binaries
    against this database.
 
+Dovetail resolves the schema its tables live in, through the role's
+`search_path`, when it starts and again until it observes fencing active; it
+does not re-resolve on every transaction. Restart Dovetail after changing the
+role's `search_path` or creating, moving or dropping tables in its schemas.
+
 `--confirm-offline` is an **operator attestation**, not an automated proof that
 writers are stopped. Initialization validates an already initialized database
 without resetting its epoch or allocator. `--dry-run` performs no connection or
