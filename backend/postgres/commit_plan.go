@@ -72,6 +72,13 @@ func (p *commitPlan) appendStatement(s commitStatement) error {
 // Wrappers perform their existing committed/nil/empty checks before calling it.
 // fenced is trusted executor state, never inferred from the request token.
 func buildCommitPlan(req *backend.CommitBatchRequest, fenced bool) (*commitPlan, error) {
+	return buildCommitPlanWithKeyLocks(req, fenced, false)
+}
+
+// buildCommitPlanWithKeyLocks is buildCommitPlan that, with keyLocks, keeps the
+// per-key advisory lock of live-transition tracking even when fenced: a shared
+// epoch guard no longer serializes writers.
+func buildCommitPlanWithKeyLocks(req *backend.CommitBatchRequest, fenced, keyLocks bool) (*commitPlan, error) {
 	frozen := *req
 	frozen.Events = slices.Clone(frozen.Events)
 	frozen.LeaseGrants = slices.Clone(frozen.LeaseGrants)
@@ -147,7 +154,7 @@ func buildCommitPlan(req *backend.CommitBatchRequest, fenced bool) (*commitPlan,
 		for i, q := range eventBatch.QueuedQueries {
 			// The epoch guard already serializes fenced writers across all keys.
 			// Keep the transition CTE intact; omit only its advisory-lock descriptor.
-			if fenced && frozen.TrackLiveTransitions && i == 0 {
+			if fenced && !keyLocks && frozen.TrackLiveTransitions && i == 0 {
 				continue
 			}
 			s := commitStatement{query: q.SQL, args: q.Arguments, errorContext: "failed to execute batched event"}

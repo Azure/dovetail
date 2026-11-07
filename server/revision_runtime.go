@@ -322,7 +322,7 @@ func (t *Transaction) TransactionOutcome() backend.TransactionOutcome {
 	return backend.RevisionOutcomeUnknown
 }
 
-func (s *Store) beginRevisionPreparation(ctx context.Context, h RevisionRuntimeHandle, reads int, lease bool) (*Transaction, error) {
+func (s *Store) beginRevisionPreparation(ctx context.Context, h RevisionRuntimeHandle, reads int, lease, sharedGuard bool) (*Transaction, error) {
 	if !s.revisionOperationAllowed(ctx) || h.Context.Err() != nil {
 		return nil, &backend.RevisionOutcomeError{Outcome: backend.RevisionOutcomeAborted, Err: backend.ErrRevisionAdmissionClosed}
 	}
@@ -330,7 +330,7 @@ func (s *Store) beginRevisionPreparation(ctx context.Context, h RevisionRuntimeH
 	if !ok {
 		return nil, backend.ErrRevisionFencingRequired
 	}
-	limits := backend.RevisionPreparationLimits{MaxReadStatements: reads, StatementTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second}
+	limits := backend.RevisionPreparationLimits{MaxReadStatements: reads, StatementTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, SharedGuard: sharedGuard}
 	var prepared backend.PreparedRevisionTxn
 	var err error
 	if lease {

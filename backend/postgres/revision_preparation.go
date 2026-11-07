@@ -67,6 +67,7 @@ func (b *Backend) beginRevisionPreparation(ctx context.Context, pool *pgxpool.Po
 	}
 	t.fenced.limits.MaxStatements = 7 + limits.MaxReadStatements
 	t.fenced.preparation = &revisionPreparation{maxReads: limits.MaxReadStatements}
+	t.fenced.sharedGuard = limits.SharedGuard
 	return t, nil
 }
 
@@ -471,7 +472,9 @@ func (t *Transaction) commitPreparation(ctx context.Context, req *backend.Commit
 	if req.RevisionToken != t.fenced.token && (!req.IsEmpty() || req.RevisionToken != (backend.RevisionToken{})) {
 		return nil, backend.ErrRevisionToken
 	}
-	plan, err := buildCommitPlan(req, true)
+	// Under a shared guard writers are not serialized, so keep the per-key
+	// advisory lock the fenced plan otherwise omits.
+	plan, err := buildCommitPlanWithKeyLocks(req, true, t.fenced.sharedGuard)
 	if err != nil {
 		return nil, err
 	}

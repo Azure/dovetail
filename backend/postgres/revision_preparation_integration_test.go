@@ -274,3 +274,62 @@ func TestRevisionCorePreparedMutationAndToken(t *testing.T) {
 	require.ErrorAs(t, err, &outcome)
 	require.Equal(t, backend.RevisionOutcomeAborted, outcome.Outcome)
 }
+
+// A shared epoch guard lets prepared writers hold the guard together while
+// still fencing takeover: activation waits for every shared holder, and a
+// shared writer with a superseded token is rejected.
+func TestRevisionCoreSharedGuardFencesTakeover(t *testing.T) {
+	b, c, pool, prefix := newRevisionCoreFixture(t)
+	claimA, a := coreTestActivate(t, c, "shared-A")
+	ctx := coreTestContext(t)
+	limits := backend.RevisionPreparationLimits{MaxReadStatements: 1, StatementTimeout: 3 * time.Second, IdleTimeout: 5 * time.Second, SharedGuard: true}
+	begin := func(token backend.RevisionToken) backend.PreparedRevisionTxn {
+		t.Helper()
+		tx, err := b.BeginRevisionPreparation(ctx, token, limits)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = tx.Rollback() })
+		return tx
+	}
+	write := func(token backend.RevisionToken, revision int64, key string) *backend.CommitBatchRequest {
+		return &backend.CommitBatchRequest{RevisionToken: token, Events: []backend.EventWrite{{Key: []byte(prefix + key), Value: []byte("v"), Revision: revision, ModRevision: revision, CreateRevision: revision, Version: 1}}}
+	}
+
+	holder := begin(a.Token)
+	// Take the guard as a prepared commit does, then hold it uncommitted.
+	held := holder.(*Transaction).fenced
+	_, err := held.Tx.Exec(ctx, held.epochGuardSQL(), a.Token.Epoch, a.Token.Owner)
+	require.NoError(t, err)
+	// A second shared writer takes the guard and commits while the first holds it.
+	other := begin(a.Token)
+	otherCtx, otherCancel := context.WithTimeout(ctx, 2*time.Second)
+	_, err = other.CommitBatch(otherCtx, write(a.Token, a.Start+1, "other"))
+	otherCancel()
+	require.NoError(t, err, "shared writers must not wait for each other")
+
+	_, err = pool.Exec(ctx, `UPDATE cluster_leader SET heartbeat_at=now()-interval '1 hour' WHERE id`)
+	require.NoError(t, err)
+	claimB, err := c.ClaimRevisionLeadership(ctx, "shared-B", "address", time.Second)
+	require.NoError(t, err)
+	require.NoError(t, c.CloseRevisionAdmission(ctx, claimB))
+	require.ErrorIs(t, c.HeartbeatRevisionLeadership(ctx, claimA), backend.ErrRevisionClaimLost)
+	waitCtx, waitCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	_, err = c.ActivateRevisionEpoch(waitCtx, claimB, 100)
+	waitCancel()
+	require.Error(t, err, "activation must wait for the shared holder")
+
+	_, err = holder.CommitBatch(ctx, write(a.Token, a.Start, "holder"))
+	require.NoError(t, err)
+	next, err := c.ActivateRevisionEpoch(ctx, claimB, 100)
+	require.NoError(t, err)
+	require.NoError(t, c.PublishReady(ctx, claimB, next.Token))
+
+	_, err = b.BeginRevisionPreparation(ctx, a.Token, limits)
+	require.ErrorIs(t, err, backend.ErrRevisionAdmissionClosed, "a superseded token is not admitted")
+	stale := begin(next.Token)
+	stale.(*Transaction).fenced.token = a.Token // forge an old-epoch writer past admission
+	_, err = stale.CommitBatch(ctx, write(a.Token, a.Start+2, "stale"))
+	require.Error(t, err, "the shared guard rejects a superseded token")
+	var count int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM kv_latest WHERE key=$1`, []byte(prefix+"stale")).Scan(&count))
+	require.Zero(t, count)
+}

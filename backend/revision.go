@@ -87,6 +87,10 @@ type RevisionExecutionLimits struct {
 type RevisionPreparationLimits struct {
 	MaxReadStatements             int
 	StatementTimeout, IdleTimeout time.Duration
+	// SharedGuard takes the epoch guard in shared mode: it still fences
+	// takeover, but no longer serializes writers with each other. Only for
+	// writes whose keys the caller already serializes.
+	SharedGuard bool
 }
 
 func (l RevisionPreparationLimits) Validate() error {

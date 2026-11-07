@@ -162,7 +162,7 @@ func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expir
 				return ownErr
 			}
 			defer owned.release()
-			txn, err = store.beginRevisionPreparation(ctx, h, len(leaseIDs)+2, true)
+			txn, err = store.beginRevisionPreparation(ctx, h, len(leaseIDs)+2, true, false)
 			if err != nil {
 				beginOutcome := backend.RevisionOutcomeUnknown
 				if receipt, ok := errors.AsType[*backend.RevisionOutcomeError](err); ok {

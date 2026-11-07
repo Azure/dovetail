@@ -44,6 +44,10 @@ type revisionTx struct {
 	failure                error
 	outcome                backend.TransactionOutcome
 	preparation            *revisionPreparation
+	// sharedGuard takes the epoch row FOR SHARE instead of updating it: a
+	// takeover still waits for the holder, but writers no longer wait for
+	// each other (see RevisionPreparationLimits.SharedGuard).
+	sharedGuard bool
 }
 
 // revisionCommitDurability is the synchronous_commit setting of a fenced
@@ -193,6 +197,9 @@ func revisionAdmissionQuery(schema string) string {
 // lock it takes serializes writers with each other and with epoch changes
 // until COMMIT; zero affected rows means the token was superseded.
 func (t *revisionTx) epochGuardSQL() string {
+	if t.sharedGuard {
+		return `SELECT 1 FROM ` + t.epochTable + ` WHERE id AND epoch=$1 AND owner=$2 FOR SHARE`
+	}
 	return `UPDATE ` + t.epochTable + ` SET counter=CASE WHEN counter=9223372036854775807 THEN 0 ELSE counter+1 END WHERE id AND epoch=$1 AND owner=$2`
 }
 

@@ -302,12 +302,16 @@ func returnQueuedCommand(qc *QueuedCommand) {
 	qc.Ctx = nil
 	// Reset keyStrings slice (keep capacity)
 	qc.keyStrings = qc.keyStrings[:0]
+	qc.ranges = nil
 	queuedCommandPool.Put(qc)
 }
 
 // CommandQueueMetrics tracks performance metrics for the command queue pipeline.
 // All fields use atomic operations for thread-safe access.
 type CommandQueueMetrics struct {
+	// sharedGuardBatches counts fenced batches that took the epoch guard in
+	// shared mode.
+	sharedGuardBatches atomic.Int64
 	// Counters
 	batchesExecuted   atomic.Int64
 	commandsProcessed atomic.Int64
@@ -382,6 +386,9 @@ type QueuedCommand struct {
 	// []byte to string conversions in hot paths like batch conflict detection.
 	// Populated once at Submit time.
 	keyStrings []string
+	// ranges are the key ranges the command reads or deletes as a whole.
+	// Populated once at Submit time.
+	ranges []keyRange
 	// submitTime tracks when the command was submitted for latency analysis
 	submitTime time.Time
 	// returnOnce ensures the command is returned to the pool exactly once.
@@ -422,6 +429,9 @@ type CommandQueue struct {
 	// keys hash to, always in ascending shard order (deadlock-free), so it remains
 	// atomic across the batch's keys while disjoint batches proceed in parallel.
 	keyShards [activeKeyShardCount]keyShard
+	// activeRanges extends key ownership to the key ranges of in-flight
+	// range deletes and range reads, so they order with writes inside them.
+	activeRanges activeRanges
 
 	// Metrics tracking
 	metrics *CommandQueueMetrics
@@ -454,7 +464,9 @@ type Executor struct {
 // inFlightBatch tracks a batch currently being executed
 type inFlightBatch struct {
 	keys map[string]struct{}
-	done chan struct{}
+	// ranges are the key intervals the batch reads or deletes as a whole.
+	ranges []keyRange
+	done   chan struct{}
 }
 
 // NewCommandQueue creates a new command queue with round-robin distribution
@@ -588,6 +600,7 @@ func (cq *CommandQueue) Submit(ctx context.Context, cmd Command) (any, error) {
 	for _, k := range cmdKeys {
 		queuedCmd.keyStrings = append(queuedCmd.keyStrings, string(k))
 	}
+	queuedCmd.ranges = commandRanges(cmd)
 
 	// Route writes to executors based on key hash to ensure same-key writes
 	// go to the same executor for proper serialization. The high bits pick the
@@ -930,6 +943,11 @@ func (e *Executor) flushAndShutdown() {
 
 // canAddToBatchLocked checks if a command can be added (must be called with batchMu held)
 func (e *Executor) canAddToBatchLocked(cmd *QueuedCommand) bool {
+	// A command with key ranges runs in a batch of its own: batch members are
+	// only checked for equal keys, not for keys inside each other's ranges.
+	if len(e.batch.ranges) > 0 || (len(cmd.ranges) > 0 && len(e.batch.commands) > 0) {
+		return false
+	}
 	// Check for key conflicts - same key writes must serialize for proper PrevKv chaining.
 	// When the same key is written multiple times, each write needs to see the previous
 	// write's committed state to correctly compute Version and PrevEventKey.
@@ -954,6 +972,7 @@ func (e *Executor) canAddToBatchLocked(cmd *QueuedCommand) bool {
 // addToBatchLocked adds a command to the current batch (must be called with batchMu held)
 func (e *Executor) addToBatchLocked(cmd *QueuedCommand) {
 	e.batch.commands = append(e.batch.commands, cmd)
+	e.batch.ranges = append(e.batch.ranges, cmd.ranges...)
 	// Use pre-converted keyStrings to avoid allocation per key when available
 	if len(cmd.keyStrings) > 0 {
 		for _, keyStr := range cmd.keyStrings {
@@ -1065,22 +1084,46 @@ func (cq *CommandQueue) initKeyShards(perShard int) {
 // before revision allocation, so a waiting batch holds no revision and cannot
 // stall the contiguous watermark. A batch locks only the shards its keys hash to
 // (ascending order), so disjoint batches never contend.
+//
+// A batch with key ranges also waits for every in-flight owner of a key inside
+// them and for every in-flight overlapping range, and a later batch writing a
+// key inside one of them waits for it. It locks every shard while it registers
+// so no point registration interleaves. Because ownership precedes revision
+// allocation, a range operation's revision then orders with every write inside
+// it: a write allocated below it has committed before it reads, and one
+// allocated above it has not started.
 func (cq *CommandQueue) registerBatchAndWaits(thisBatch *inFlightBatch) []chan struct{} {
 	mask := cq.shardMask(thisBatch.keys)
+	if len(thisBatch.ranges) > 0 {
+		mask = ^uint64(0)
+	}
 	cq.lockShards(mask)
 	defer cq.unlockShards(mask)
 	seen := make(map[*inFlightBatch]struct{}, seenMapPreSize) // few dependencies in the common case
 	var waitFor []chan struct{}
+	if len(thisBatch.ranges) > 0 {
+		for i := range cq.keyShards {
+			for key, owner := range cq.keyShards[i].keys {
+				for _, r := range thisBatch.ranges {
+					if r.contains(key) {
+						addWait(owner, seen, &waitFor)
+						break
+					}
+				}
+			}
+		}
+		cq.activeRanges.registerLocked(thisBatch, seen, &waitFor)
+	}
 	for key := range thisBatch.keys {
 		m := &cq.keyShards[keyShardIndex(key)].keys
 		if owner, exists := (*m)[key]; exists {
-			if _, already := seen[owner]; !already {
-				seen[owner] = struct{}{}
-				waitFor = append(waitFor, owner.done)
-			}
+			addWait(owner, seen, &waitFor)
 		}
+		cq.activeRanges.waitsForKeyLocked(key, seen, &waitFor)
 		(*m)[key] = thisBatch
 	}
+	delete(seen, thisBatch)
+	waitFor = slices.DeleteFunc(waitFor, func(done chan struct{}) bool { return done == thisBatch.done })
 	return waitFor
 }
 
@@ -1096,6 +1139,9 @@ func (cq *CommandQueue) releaseBatchKeys(thisBatch *inFlightBatch) {
 		if m[key] == thisBatch {
 			delete(m, key)
 		}
+	}
+	if len(thisBatch.ranges) > 0 {
+		cq.activeRanges.release(thisBatch)
 	}
 }
 
@@ -1167,8 +1213,9 @@ func (e *Executor) executeBatch() {
 
 	// Create in-flight entry for this batch
 	thisBatch := &inFlightBatch{
-		keys: batchToExecute.keys,
-		done: make(chan struct{}),
+		keys:   batchToExecute.keys,
+		ranges: batchToExecute.ranges,
+		done:   make(chan struct{}),
 	}
 
 	// Register this batch as owner of its keys in the global map and get the
@@ -1256,6 +1303,7 @@ type BatchGroup struct {
 	commands    []*QueuedCommand
 	commandsPtr *[]*QueuedCommand // Original pool pointer for proper return
 	keys        map[string]struct{}
+	ranges      []keyRange
 }
 
 // broadcastError sends the same error to all commands in a batch and returns them to the pool.
@@ -1914,6 +1962,12 @@ func (c *TxnCommand) collectKeys(operations []*etcdserverpb.RequestOp, keys map[
 			keys[string(req.RequestDeleteRange.Key)] = struct{}{}
 			if len(req.RequestDeleteRange.RangeEnd) > 0 {
 				keys[string(req.RequestDeleteRange.RangeEnd)] = struct{}{}
+			}
+		case *etcdserverpb.RequestOp_RequestRange:
+			// A point read orders with writes to its key; range reads are
+			// covered by commandRanges.
+			if len(req.RequestRange.RangeEnd) == 0 {
+				keys[string(req.RequestRange.Key)] = struct{}{}
 			}
 		case *etcdserverpb.RequestOp_RequestTxn:
 			for _, cmp := range req.RequestTxn.Compare {
