@@ -72,7 +72,7 @@ func StartPostgres(ctx context.Context) (*postgres, error) {
 	// Configure max_connections=500 to handle stress tests and test suite connection pooling
 	cmd := exec.CommandContext(ctx, "docker", "run",
 		"--name", "postgres-test",
-		"-p", "5432:5432",
+		"-p", testPostgresPort()+":5432",
 		"--rm",
 		"-e", "POSTGRES_PASSWORD=postgres",
 		"-e", "POSTGRES_DB=dovetail",
@@ -89,7 +89,7 @@ func StartPostgres(ctx context.Context) (*postgres, error) {
 	}
 
 	// Wait for PostgreSQL to be ready
-	dsn := "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=dovetail sslmode=disable"
+	dsn := "host=127.0.0.1 port=" + testPostgresPort() + " user=postgres password=postgres dbname=dovetail sslmode=disable"
 
 	var pool *pgxpool.Pool
 	maxRetries := postgresMaxStartupRetries // Wait up to 60 seconds
@@ -127,7 +127,7 @@ func StartPostgres(ctx context.Context) (*postgres, error) {
 	c := &container{
 		cmd:  nil, // We don't have a cmd since we used -d
 		name: "postgres-test",
-		URI:  "127.0.0.1:5432",
+		URI:  "127.0.0.1:" + testPostgresPort(),
 	}
 
 	return &postgres{
@@ -262,4 +262,13 @@ func CloseSharedPostgres() {
 		sharedPostgres.Close()
 		sharedPostgres = nil
 	}
+}
+
+// testPostgresPort is the host port of the test PostgreSQL container:
+// DOVETAIL_TEST_PG_PORT, or 5432.
+func testPostgresPort() string {
+	if port := os.Getenv("DOVETAIL_TEST_PG_PORT"); port != "" {
+		return port
+	}
+	return "5432"
 }
