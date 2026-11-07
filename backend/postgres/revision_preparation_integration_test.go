@@ -333,3 +333,40 @@ func TestRevisionCoreSharedGuardFencesTakeover(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM kv_latest WHERE key=$1`, []byte(prefix+"stale")).Scan(&count))
 	require.Zero(t, count)
 }
+
+// TestRevisionCoreReservationSharesGuard extends a reservation while a write
+// batch holds the shared epoch guard: the extension must not wait for it. A
+// takeover must still start above the extension, and the superseded token can
+// no longer reserve.
+func TestRevisionCoreReservationSharesGuard(t *testing.T) {
+	b, c, pool, _ := newRevisionCoreFixture(t)
+	claimA, a := coreTestActivate(t, c, "reserve-A")
+	ctx := coreTestContext(t)
+	limits := backend.RevisionPreparationLimits{MaxReadStatements: 1, StatementTimeout: 3 * time.Second, IdleTimeout: 5 * time.Second, SharedGuard: true}
+	holder, err := b.BeginRevisionPreparation(ctx, a.Token, limits)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = holder.Rollback() })
+	held := holder.(*Transaction).fenced
+	_, err = held.Tx.Exec(ctx, held.epochGuardSQL(), a.Token.Epoch, a.Token.Owner)
+	require.NoError(t, err)
+
+	reserveCtx, reserveCancel := context.WithTimeout(ctx, 2*time.Second)
+	extension, err := c.ReserveRevisions(reserveCtx, a.Token, 10)
+	reserveCancel()
+	require.NoError(t, err, "an extension must not wait for a shared write batch")
+	require.Equal(t, a.EndExclusive, extension.Start)
+	require.Equal(t, a.EndExclusive+10, extension.EndExclusive)
+	require.NoError(t, holder.Rollback())
+
+	_, err = pool.Exec(ctx, `UPDATE cluster_leader SET heartbeat_at=now()-interval '1 hour' WHERE id`)
+	require.NoError(t, err)
+	claimB, err := c.ClaimRevisionLeadership(ctx, "reserve-B", "address", time.Second)
+	require.NoError(t, err)
+	require.NoError(t, c.CloseRevisionAdmission(ctx, claimB))
+	require.ErrorIs(t, c.HeartbeatRevisionLeadership(ctx, claimA), backend.ErrRevisionClaimLost)
+	next, err := c.ActivateRevisionEpoch(ctx, claimB, 100)
+	require.NoError(t, err)
+	require.Equal(t, extension.EndExclusive, next.Start, "the takeover starts above the extension")
+	_, err = c.ReserveRevisions(ctx, a.Token, 10)
+	require.Error(t, err, "a superseded token cannot reserve")
+}

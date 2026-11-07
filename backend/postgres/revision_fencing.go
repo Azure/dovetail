@@ -413,6 +413,12 @@ func (c *RevisionCoordinator) publicationTransaction(ctx context.Context, token 
 	return tx, nil
 }
 
+// tokenTransaction begins a reservation transaction under the shared epoch
+// guard. The allocator row's own UPDATE serializes reservations, and FOR SHARE
+// still makes an activation's epoch UPDATE wait for the reservation to commit
+// before it reads the predecessor's reserved_through, so a takeover never
+// starts below a committed reservation. Unlike the exclusive guard, it does not
+// wait for, or block, the write batches holding the shared guard.
 func (c *RevisionCoordinator) tokenTransaction(ctx context.Context, token backend.RevisionToken) (pgx.Tx, error) {
 	// Guard, allocator read, one mutation, plus setup/COMMIT.
 	if err := revisionControlBudget(c.limits, 3); err != nil {
@@ -427,6 +433,7 @@ func (c *RevisionCoordinator) tokenTransaction(ctx context.Context, token backen
 		conn.Release()
 		return nil, revisionAttemptError(err, err)
 	}
+	tx.sharedGuard = true
 	if err := tx.guard(ctx); err != nil {
 		return nil, revisionAttemptError(err, tx.rollbackAttempt(ctx))
 	}
