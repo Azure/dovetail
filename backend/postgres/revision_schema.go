@@ -7,12 +7,37 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Azure/dovetail/backend"
 )
+
+// revisionSchemaCache resolves the revision schema until fencing is observed
+// active, then reuses that answer. Fencing is activated and deactivated only
+// with every process offline, and a role's search_path or the schema layout
+// changes only with Dovetail restarted, so a running process need not
+// re-resolve per transaction. While fencing is inactive every call resolves,
+// so activation is still observed.
+type revisionSchemaCache struct {
+	expected string
+	active   atomic.Pointer[string]
+}
+
+func (c *revisionSchemaCache) resolve(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}) (string, bool, error) {
+	if schema := c.active.Load(); schema != nil {
+		return *schema, true, nil
+	}
+	schema, active, err := resolveRevisionSchema(ctx, q, c.expected)
+	if err == nil && active {
+		c.active.Store(&schema)
+	}
+	return schema, active, err
+}
 
 // Validate actual search_path resolution, not current_schema(): an empty prefix
 // must not hide fencing on the schema where unqualified data writes will land.

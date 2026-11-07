@@ -287,7 +287,7 @@ func TestRevisionCoreSearchPath(t *testing.T) {
 	state, err := manager.LoadRevisionState(ctx)
 	require.NoError(t, err)
 	require.Equal(t, r.Token, state.Token)
-	check := func(t *testing.T, want error) {
+	check := func(t *testing.T, b *Backend, want error) {
 		t.Helper()
 		tx, err := b.Begin(ctx)
 		coreTestCleanupTxn(t, tx)
@@ -299,7 +299,7 @@ func TestRevisionCoreSearchPath(t *testing.T) {
 		coreTestCleanupTxn(t, tx)
 		require.ErrorIs(t, err, want)
 	}
-	check(t, backend.ErrRevisionFencingRequired)
+	check(t, b, backend.ErrRevisionFencingRequired)
 	for _, mode := range []string{"normal", "pipeline", "lease"} {
 		var tx backend.Txn
 		switch mode {
@@ -315,7 +315,10 @@ func TestRevisionCoreSearchPath(t *testing.T) {
 		require.NoError(t, tx.GrantLease(ctx, 42, 30))
 		require.NoError(t, tx.Rollback())
 	}
-	// Shadow each protected relation individually, including a fake epoch table.
+	// Shadow each protected relation individually, including a fake epoch
+	// table. A running process resolves the schema once fencing is active and
+	// a layout change requires a restart, so each case starts a fresh backend
+	// and coordinator, as a restarted process would.
 	for _, relation := range []string{"kv_latest", "kv_leases", "kv_watch_index", "revision_epoch", "revision_watermark"} {
 		t.Run(relation, func(t *testing.T) {
 			_, err := pool.Exec(ctx, `CREATE TABLE `+neighbor+`.`+pgx.Identifier{relation}.Sanitize()+` (shadow INTEGER)`)
@@ -324,12 +327,13 @@ func TestRevisionCoreSearchPath(t *testing.T) {
 				_, err := pool.Exec(ctx, `DROP TABLE `+neighbor+`.`+pgx.Identifier{relation}.Sanitize())
 				require.NoError(t, err)
 			}()
-			check(t, backend.ErrSchemaIncomplete)
-			tx, err := b.BeginFenced(ctx, r.Token, coreTestLimits())
+			fresh := &Backend{pool: prefixed, leasePool: prefixed, ctx: ctx, acquireTimeout: 3 * time.Second}
+			check(t, fresh, backend.ErrSchemaIncomplete)
+			tx, err := fresh.BeginFenced(ctx, r.Token, coreTestLimits())
 			coreTestCleanupTxn(t, tx)
 			require.ErrorIs(t, err, backend.ErrSchemaIncomplete)
 			require.Nil(t, tx)
-			_, err = manager.LoadRevisionState(ctx)
+			_, err = NewRevisionCoordinator(ctx, prefixed, coreTestLimits())
 			require.ErrorIs(t, err, backend.ErrSchemaIncomplete)
 		})
 	}
