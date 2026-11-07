@@ -278,7 +278,11 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 			revisions[i] = reservation.Start + int64(i)
 		}
 		beginOutcome = backend.RevisionOutcomePending
-		txn, err = store.beginRevisionPreparation(ctx, h, reads, false)
+		sharedGuard := cq.sharedGuardBatch(batch)
+		if sharedGuard && cq.metrics != nil {
+			cq.metrics.sharedGuardBatches.Add(1)
+		}
+		txn, err = store.beginRevisionPreparation(ctx, h, reads, false, sharedGuard)
 		if err != nil {
 			beginOutcome = backend.RevisionOutcomeUnknown
 			if receipt, ok := errors.AsType[*backend.RevisionOutcomeError](err); ok {

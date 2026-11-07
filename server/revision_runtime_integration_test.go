@@ -10,11 +10,13 @@ import (
 	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -36,7 +38,7 @@ func TestRevisionRuntimeProduction(t *testing.T) {
 			t.Run(group, func(t *testing.T) { testRevisionRuntimeProduction(t, group) })
 		}
 	})
-	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "FollowerWatch", "ShutdownDrain", "Recovery", "Offline"} {
+	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "FollowerWatch", "ShutdownDrain", "Recovery", "Offline", "RangeOrdering", "CASStress"} {
 		t.Run(group, func(t *testing.T) {
 			if group == "Recovery" {
 				for _, child := range []string{"TakeoverAndUnknown", "VisibilityAndRelinquish"} {
@@ -164,6 +166,16 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 	storeA := a.store.(*Store)
 	require.Nil(t, storeA.revisionSequencer)
 	require.Nil(t, a.leaderElection)
+	if group == "RangeOrdering" {
+		testRuntimeRangeDeleteOrdering(t, ctx, kvA)
+		requireSharedGuardUse(t, a)
+		return
+	}
+	if group == "CASStress" {
+		testRuntimeConcurrentCAS(t, ctx, kvA)
+		requireSharedGuardUse(t, a)
+		return
+	}
 	if group == "ShutdownDrain" {
 		entered, release := make(chan struct{}), make(chan struct{})
 		var releaseOnce sync.Once
@@ -425,7 +437,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 			require.NoError(t, be.GetPool().QueryRow(setupCtx, `SELECT expires_at <= NOW() FROM kv_leases WHERE lease_id=77123`).Scan(&expired))
 			require.True(t, expired)
 			response, _, err := runFixtureRevision(setupCtx, h, false, storeA.WaitForRevision, func(ctx context.Context) (fixtureRevisionTxn, error) {
-				tx, err := storeA.beginRevisionPreparation(ctx, h, 3, false)
+				tx, err := storeA.beginRevisionPreparation(ctx, h, 3, false, false)
 				if err != nil {
 					return nil, err
 				}
@@ -766,7 +778,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 		defer remote.Close()
 		r, err := remote.Allocate(ctx, 1)
 		require.NoError(t, err)
-		old, err := ownerStore.beginRevisionPreparation(ctx, h, 1, false)
+		old, err := ownerStore.beginRevisionPreparation(ctx, h, 1, false, false)
 		require.NoError(t, err)
 		defer old.Rollback(ctx)
 		prior, err := old.prepared.GetLatestEvent(ctx, []byte("key"))
@@ -849,7 +861,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 		defer activationControl.release(activationHold)
 		var committed *Transaction
 		_, unknownOwnership, err := runFixtureRevision(ctx, current, true, nil, func(ctx context.Context) (fixtureRevisionTxn, error) {
-			txn, err := currentStore.beginRevisionPreparation(ctx, current, 0, false)
+			txn, err := currentStore.beginRevisionPreparation(ctx, current, 0, false, false)
 			if err != nil {
 				return nil, err
 			}
@@ -916,7 +928,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 	// reconstruct the previous value until the durable prefix includes it.
 	_, deleteStore, deleteHandle := readyOwner(backend.RevisionToken{})
 	_, deleteOwnership, err := runFixtureRevision(ctx, deleteHandle, true, nil, func(ctx context.Context) (fixtureRevisionTxn, error) {
-		txn, err := deleteStore.beginRevisionPreparation(ctx, deleteHandle, 1, false)
+		txn, err := deleteStore.beginRevisionPreparation(ctx, deleteHandle, 1, false, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1180,4 +1192,113 @@ func testRuntimeFollowerWatchFence(t *testing.T, ctx context.Context, a, b *Serv
 		}
 	}
 	require.True(t, created)
+}
+
+// testRuntimeRangeDeleteOrdering races a range delete against Puts that
+// create new keys inside its range. Revision order is the history: a key
+// put at or below the delete's revision must be gone afterwards, and one put
+// above it must survive.
+func testRuntimeRangeDeleteOrdering(t *testing.T, ctx context.Context, kv etcdserverpb.KVClient) {
+	t.Helper()
+	const rounds, writers = 150, 8
+	type put struct {
+		key string
+		rev int64
+	}
+	var violations []string
+	for round := range rounds {
+		prefix := fmt.Sprintf("rangeorder/%03d/", round)
+		rangeEnd := []byte(prefix[:len(prefix)-1] + "0") // the prefix with its trailing '/' incremented
+		puts := make([]put, writers)
+		var deleted *etcdserverpb.DeleteRangeResponse
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := range writers {
+			wg.Go(func() {
+				<-start
+				key := fmt.Sprintf("%s%02d", prefix, i)
+				resp, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte(key), Value: []byte("v")})
+				if assert.NoError(t, err) {
+					puts[i] = put{key, resp.Header.Revision}
+				}
+			})
+		}
+		wg.Go(func() {
+			<-start
+			resp, err := kv.DeleteRange(ctx, &etcdserverpb.DeleteRangeRequest{Key: []byte(prefix), RangeEnd: rangeEnd})
+			if assert.NoError(t, err) {
+				deleted = resp
+			}
+		})
+		close(start)
+		wg.Wait()
+		require.NotNil(t, deleted)
+		left, err := kv.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte(prefix), RangeEnd: rangeEnd})
+		require.NoError(t, err)
+		alive := map[string]bool{}
+		for _, kvp := range left.Kvs {
+			alive[string(kvp.Key)] = true
+		}
+		deleteRev := deleted.Header.Revision
+		for _, p := range puts {
+			if p.rev <= deleteRev && alive[p.key] {
+				violations = append(violations, fmt.Sprintf("round %d: %s put at %d survived delete at %d (deleted %d)", round, p.key, p.rev, deleteRev, deleted.Deleted))
+			}
+			if p.rev > deleteRev && !alive[p.key] {
+				violations = append(violations, fmt.Sprintf("round %d: %s put at %d lost to delete at %d", round, p.key, p.rev, deleteRev))
+			}
+		}
+	}
+	require.Empty(t, violations)
+}
+
+// testRuntimeConcurrentCAS runs compare-and-swap from many clients on a few
+// keys. Each success must build on the value it compared: a key's final
+// version is one more than its successful swaps.
+func testRuntimeConcurrentCAS(t *testing.T, ctx context.Context, kv etcdserverpb.KVClient) {
+	t.Helper()
+	const keys, clients, attempts = 4, 32, 40
+	for k := range keys {
+		_, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: fmt.Appendf(nil, "cas-stress/%d", k), Value: []byte("seed")})
+		require.NoError(t, err)
+	}
+	var successes [keys]atomic.Int64
+	var wg sync.WaitGroup
+	for c := range clients {
+		wg.Go(func() {
+			key := fmt.Appendf(nil, "cas-stress/%d", c%keys)
+			for range attempts {
+				got, err := kv.Range(ctx, &etcdserverpb.RangeRequest{Key: key})
+				if !assert.NoError(t, err) || !assert.Len(t, got.Kvs, 1) {
+					return
+				}
+				resp, err := kv.Txn(ctx, &etcdserverpb.TxnRequest{
+					Compare: []*etcdserverpb.Compare{{Key: key, Target: etcdserverpb.Compare_MOD, Result: etcdserverpb.Compare_EQUAL,
+						TargetUnion: &etcdserverpb.Compare_ModRevision{ModRevision: got.Kvs[0].ModRevision}}},
+					Success: []*etcdserverpb.RequestOp{{Request: &etcdserverpb.RequestOp_RequestPut{RequestPut: &etcdserverpb.PutRequest{Key: key, Value: fmt.Appendf(nil, "c%d", c)}}}},
+				})
+				if !assert.NoError(t, err) {
+					return
+				}
+				if resp.Succeeded {
+					successes[c%keys].Add(1)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for k := range keys {
+		got, err := kv.Range(ctx, &etcdserverpb.RangeRequest{Key: fmt.Appendf(nil, "cas-stress/%d", k)})
+		require.NoError(t, err)
+		require.Len(t, got.Kvs, 1)
+		require.Positive(t, successes[k].Load())
+		require.Equal(t, 1+successes[k].Load(), got.Kvs[0].Version, "key %d: every successful swap must build on the last", k)
+	}
+}
+
+// requireSharedGuardUse checks that the group's point writes took the epoch
+// guard in shared mode.
+func requireSharedGuardUse(t *testing.T, s *Server) {
+	t.Helper()
+	require.Positive(t, s.commandQueue.metrics.sharedGuardBatches.Load(), "the shared guard was never taken")
 }
