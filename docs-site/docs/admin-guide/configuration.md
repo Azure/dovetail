@@ -176,17 +176,19 @@ Keep `--write-pool-max-conns` near `--write-executors × --write-max-inflight-ba
 | `--watch-pool-max-conns` | `DOVETAIL_WATCH_POOL_MAX_CONNS` | `0` | Max connections in dedicated watch pool (0 = auto-size from read pool). |
 | `--watch-flush-interval` | `DOVETAIL_WATCH_FLUSH_INTERVAL` | `250ms` | How often watch responses flush accumulated events. |
 | `--max-watch-batch-size` | `DOVETAIL_MAX_WATCH_BATCH_SIZE` | `1000` | Maximum events per watch response message. |
-| `--watch-index-scan-limit` | `DOVETAIL_WATCH_INDEX_SCAN_LIMIT` | `0` | Max entries per watch index scan and historical replay page (0 = default 5000). |
-| `--watch-index-polling` | `DOVETAIL_WATCH_INDEX_POLLING` | `false` | Deliver live watch events by polling the per-pattern watch index instead of tailing `kv_events` (legacy). Every instance in a cluster must use the same setting. |
+| `--watch-index-scan-limit` | `DOVETAIL_WATCH_INDEX_SCAN_LIMIT` | `0` | Max events per live watch tailer page and historical replay page (0 = default 5000). |
 
-### Watch Registry Tuning Flags
+Live watch events are always delivered by tailing `kv_events`. The flags of the removed watch-index polling path, `--watch-index-polling` (`DOVETAIL_WATCH_INDEX_POLLING`) and `--watch-sync-timeout` (`DOVETAIL_WATCH_SYNC_TIMEOUT`), are deprecated: they are still accepted, with any value, so existing configurations start, but they are hidden from `--help` and ignored.
+
+### Compaction Acknowledgement Tuning Flags
+
+Every instance heartbeats a row in `watch_registry_ack`, whether or not it serves watches, and records the compacted revision it has applied there. A compaction does not return until every live peer (an instance whose heartbeat is younger than `--registry-ttl`) has acknowledged it.
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--registry-heartbeat-interval` | `DOVETAIL_REGISTRY_HEARTBEAT_INTERVAL` | `10s` | How often each instance heartbeats watch patterns. |
-| `--registry-cleanup-interval` | `DOVETAIL_REGISTRY_CLEANUP_INTERVAL` | `30s` | How often the registry scans for stale patterns. |
-| `--registry-ttl` | `DOVETAIL_REGISTRY_TTL` | `1h` | How long a pattern registration remains valid. |
-| `--watch-sync-timeout` | `DOVETAIL_WATCH_SYNC_TIMEOUT` | `2s` | Max time to wait for peers to ack a new watch pattern. |
+| `--registry-heartbeat-interval` | `DOVETAIL_REGISTRY_HEARTBEAT_INTERVAL` | `10s` | How often each instance refreshes its liveness heartbeat. |
+| `--registry-cleanup-interval` | `DOVETAIL_REGISTRY_CLEANUP_INTERVAL` | `30s` | How often acknowledgement rows of instances that stopped heartbeating are removed. |
+| `--registry-ttl` | `DOVETAIL_REGISTRY_TTL` | `1h` | How long an instance counts as a live peer after its last heartbeat. |
 
 ### Revision Sequencer Tuning Flags
 
@@ -220,7 +222,7 @@ Controls how Dovetail propagates cross-instance wake-up signals (leader changes,
 | `--notify-poll-leader-interval` | `DOVETAIL_NOTIFY_POLL_LEADER_INTERVAL` | `1s` | Poll cadence for leader changes when notify mode is poll. |
 | `--notify-poll-watermark-interval` | `DOVETAIL_NOTIFY_POLL_WATERMARK_INTERVAL` | `250ms` | Poll cadence for watermark advances when notify mode is poll. |
 | `--notify-poll-pattern-interval` | `DOVETAIL_NOTIFY_POLL_PATTERN_INTERVAL` | `1s` | Poll cadence for watch-pattern changes when notify mode is poll. |
-| `--notify-poll-ack-interval` | `DOVETAIL_NOTIFY_POLL_ACK_INTERVAL` | `500ms` | Poll cadence for watch registry ack advances when notify mode is poll. |
+| `--notify-poll-ack-interval` | `DOVETAIL_NOTIFY_POLL_ACK_INTERVAL` | `500ms` | Poll cadence for peer compaction acknowledgements when notify mode is poll. |
 | `--notify-poll-compaction-interval` | `DOVETAIL_NOTIFY_POLL_COMPACTION_INTERVAL` | `2s` | Poll cadence for compaction advances when notify mode is poll. |
 
 ### Lease Management Flags
@@ -341,7 +343,7 @@ Dovetail validates flag combinations at startup and rejects invalid configuratio
 | Constraint | Rule |
 |:---|:---|
 | Sequence bump | `--sequence-bump-threshold` must be less than `--sequence-bump-size` |
-| Watch registry | `--registry-ttl` must be greater than `--registry-heartbeat-interval` |
+| Compaction acknowledgement | `--registry-ttl` must be greater than `--registry-heartbeat-interval` |
 | Revision block size | `--revision-block-size` must be &ge; 100 |
 | Compaction batch size | `--compaction-batch-size` must be &ge; 100 |
 | DSN exclusivity | `--postgres-dsn` and `--postgres-dsn-file` are mutually exclusive |

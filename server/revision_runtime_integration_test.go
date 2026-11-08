@@ -36,7 +36,7 @@ func TestRevisionRuntimeProduction(t *testing.T) {
 			t.Run(group, func(t *testing.T) { testRevisionRuntimeProduction(t, group) })
 		}
 	})
-	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "FollowerWatch", "FollowerWatchIndexPolling", "ShutdownDrain", "Recovery", "Offline"} {
+	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "FollowerWatch", "ShutdownDrain", "Recovery", "Offline"} {
 		t.Run(group, func(t *testing.T) {
 			if group == "Recovery" {
 				for _, child := range []string{"TakeoverAndUnknown", "VisibilityAndRelinquish"} {
@@ -141,8 +141,8 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 		}
 		s, err := NewServer(&Options{Backend: be, ListenAddress: "127.0.0.1:0", NotifyMode: "poll", CompactionInterval: -1,
 			MaxRangeResponseBytes: responseLimit, RangeMaxInflight: rangeInflight, LatestDirectRangeMaxInflight: rangeInflight, LatestDirectRangeEncodedBudgetBytes: encodedBudget,
-			WatermarkSyncInterval: observationInterval, WatchIndexPolling: group == "FollowerWatchIndexPolling",
-			MaxRequestBytes: 1572864, WatchSendWorkers: -1, StuckWatermarkTimeout: time.Second,
+			WatermarkSyncInterval: observationInterval,
+			MaxRequestBytes:       1572864, WatchSendWorkers: -1, StuckWatermarkTimeout: time.Second,
 			LeaderElection: &LeaderElectionConfig{GRPCAddress: "127.0.0.1:0"}})
 		require.NoError(t, err)
 		servers = append(servers, s)
@@ -239,13 +239,11 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 		require.NoError(t, err)
 		_, err = storeA.Restore(ctx, "unused", true)
 		require.Error(t, err)
-		_, err = storeA.RegisterExactWatch([]byte("shutdown-cleanup"))
-		require.NoError(t, err)
 		require.NoError(t, a.Close())
 		var leftovers int
 		inspect, err := pgx.Connect(ctx, databaseDSN)
 		require.NoError(t, err)
-		require.NoError(t, inspect.QueryRow(ctx, `SELECT (SELECT count(*) FROM watch_registry_ack WHERE instance_id=$1)+(SELECT count(*) FROM kv_watch_registry WHERE instance_id=$1)`, storeA.instanceID).Scan(&leftovers))
+		require.NoError(t, inspect.QueryRow(ctx, `SELECT count(*) FROM watch_registry_ack WHERE instance_id=$1`, storeA.instanceID).Scan(&leftovers))
 		require.Zero(t, leftovers)
 		require.NoError(t, inspect.Close(ctx))
 		maintenance := newBackend()
@@ -253,7 +251,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 		return
 	}
 	if group == "Basic" {
-		t.Run("publication and registration retry without application replay", func(t *testing.T) {
+		t.Run("publication retry without application replay", func(t *testing.T) {
 			if be.Features(ctx).Flavor != postgres.PGFlavorVanilla {
 				t.Skip("PostgreSQL trigger injection")
 			}
@@ -261,7 +259,6 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 				var cleanupErrors []error
 				for _, sql := range []string{
 					`DROP TRIGGER IF EXISTS runtime_retry_trigger ON revision_watermark`,
-					`DROP TRIGGER IF EXISTS runtime_retry_trigger ON watch_registry_version`,
 					`DROP FUNCTION IF EXISTS runtime_retry_once()`,
 					`DROP SEQUENCE IF EXISTS runtime_retry_fault`,
 				} {
@@ -290,14 +287,6 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 			after, err := storeA.captureRevisionRuntime(ctx)
 			require.NoError(t, err)
 			require.Equal(t, h.Token, after.Token)
-			_, err = be.GetPool().Exec(ctx, `DROP TRIGGER runtime_retry_trigger ON revision_watermark; SELECT setval('runtime_retry_fault',1,false); CREATE CONSTRAINT TRIGGER runtime_retry_trigger AFTER UPDATE ON watch_registry_version DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION runtime_retry_once()`)
-			require.NoError(t, err)
-			var before int64
-			require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT version FROM watch_registry_version WHERE id`).Scan(&before))
-			registered, err := storeA.RegisterExactWatch([]byte("registration-retry"))
-			require.NoError(t, err)
-			require.Equal(t, before+1, registered)
-			storeA.UnregisterExactWatch([]byte("registration-retry"))
 		})
 	}
 	first, err := kvA.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("key"), Value: []byte("first")})
@@ -309,7 +298,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 		retryHandle, err := storeA.captureRevisionRuntime(ctx)
 		require.NoError(t, err)
 		gate := &revisionRetryBackend{Backend: be, handle: retryHandle}
-		retryStore := &Store{backend: gate, revisionController: a.revisionController, revisionObserver: storeA.revisionObserver, watchRegistry: storeA.watchRegistry, sequenceManager: storeA.sequenceManager}
+		retryStore := &Store{backend: gate, revisionController: a.revisionController, revisionObserver: storeA.revisionObserver, compactionAcker: storeA.compactionAcker, sequenceManager: storeA.sequenceManager}
 		retryServer := &Server{store: retryStore, opts: a.opts, clusterInfo: a.clusterInfo, broadcaster: a.broadcaster}
 		queue := &CommandQueue{server: retryServer, ctx: ctx, batchTimeout: 5 * time.Second, maxRetries: 3}
 		result := make(chan CommandResult, 1)
@@ -503,9 +492,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 					channels[i] = make(chan CommandResult, 1)
 					batch.commands = append(batch.commands, &QueuedCommand{Command: command, ResultCh: channels[i]})
 				}
-				if after := queue.executeFencedBatchGroup(batch); after != nil {
-					after()
-				}
+				queue.executeFencedBatchGroup(batch)
 				results := make([]CommandResult, len(commands))
 				for i, ch := range channels {
 					results[i] = <-ch
@@ -528,9 +515,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 					channels[i] = make(chan CommandResult, 1)
 					batch.commands = append(batch.commands, &QueuedCommand{Command: command, ResultCh: channels[i]})
 				}
-				if after := queue.executeFencedBatchGroup(batch); after != nil {
-					after()
-				}
+				queue.executeFencedBatchGroup(batch)
 				results := make([]CommandResult, len(commands))
 				for i, ch := range channels {
 					results[i] = <-ch
@@ -640,7 +625,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 			originalHandle, err := storeA.captureRevisionRuntime(ctx)
 			require.NoError(t, err)
 			capture := &revisionSegmentBackend{Backend: be, store: storeA}
-			segmentStore := &Store{backend: capture, revisionController: a.revisionController, revisionObserver: storeA.revisionObserver, watchRegistry: storeA.watchRegistry, sequenceManager: storeA.sequenceManager}
+			segmentStore := &Store{backend: capture, revisionController: a.revisionController, revisionObserver: storeA.revisionObserver, compactionAcker: storeA.compactionAcker, sequenceManager: storeA.sequenceManager}
 			segmentServer := &Server{store: segmentStore, opts: a.opts, clusterInfo: a.clusterInfo, broadcaster: a.broadcaster}
 			segmentQueue := &CommandQueue{server: segmentServer, ctx: ctx, batchTimeout: 5 * time.Second, maxRetries: 3}
 			commands := []Command{
@@ -653,9 +638,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 				batch.commands = append(batch.commands, &QueuedCommand{Command: command, ResultCh: make(chan CommandResult, 1)})
 			}
 			channels := []chan CommandResult{batch.commands[0].ResultCh, batch.commands[1].ResultCh, batch.commands[2].ResultCh}
-			if after := segmentQueue.executeFencedBatchGroup(batch); after != nil {
-				after()
-			}
+			segmentQueue.executeFencedBatchGroup(batch)
 			orderResults := make([]CommandResult, len(channels))
 			for i, ch := range channels {
 				orderResults[i] = <-ch
@@ -710,7 +693,7 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 		testRuntimeCompactionPeerAcknowledgment(t, ctx, a, b, kvA, be)
 		return
 	}
-	if group == "FollowerWatch" || group == "FollowerWatchIndexPolling" {
+	if group == "FollowerWatch" {
 		testRuntimeFollowerWatchFence(t, ctx, a, b, kvA, kvB, etcdserverpb.NewWatchClient(clients[len(clients)-1]))
 		return
 	}
@@ -772,14 +755,6 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 	deleted, err := kvB.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte("leased")})
 	require.NoError(t, err)
 	require.Empty(t, deleted.Kvs)
-	version, err := b.store.RegisterExactWatch([]byte("watched"))
-	require.NoError(t, err)
-	require.NoError(t, b.store.(*Store).watchRegistry.WaitForPeerAck(ctx, version, 5*time.Second))
-	_, err = kvB.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("watched"), Value: []byte("indexed")})
-	require.NoError(t, err)
-	var watchRows int
-	require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT count(*) FROM kv_watch_index WHERE event_key=$1`, []byte("watched")).Scan(&watchRows))
-	require.Positive(t, watchRows)
 	isRecovery := group == "TakeoverAndUnknown" || group == "VisibilityAndRelinquish"
 	if !isRecovery {
 		return
@@ -1173,11 +1148,8 @@ func (t *revisionRetryPreparation) CommitBatch(ctx context.Context, req *backend
 	return result, err
 }
 
-// testRuntimeFollowerWatchFence creates a watch for a new pattern on the
-// follower and requires every write, on either instance, to reach it. With
-// index polling its revision fence is allocated through the leader, since a
-// follower cannot allocate locally; with the tailer no instance registers the
-// pattern, so writers record no watch index rows.
+// testRuntimeFollowerWatchFence creates a watch on the follower and requires
+// every write, on either instance, to reach it through the follower's tailer.
 func testRuntimeFollowerWatchFence(t *testing.T, ctx context.Context, a, b *Server, kvA, kvB etcdserverpb.KVClient, watchB etcdserverpb.WatchClient) {
 	t.Helper()
 	leader, err := a.revisionController.RoutingInfo(ctx)
@@ -1208,9 +1180,4 @@ func testRuntimeFollowerWatchFence(t *testing.T, ctx context.Context, a, b *Serv
 		}
 	}
 	require.True(t, created)
-	if !a.opts.WatchIndexPolling {
-		for _, srv := range []*Server{a, b} {
-			require.Zero(t, srv.store.WatchRegistryStats().TotalWatches, "the tailer registers no pattern")
-		}
-	}
 }

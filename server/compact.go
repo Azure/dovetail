@@ -37,8 +37,8 @@ const (
 	// that block autovacuum and concurrent queries.
 	defaultCompactionBatchSize = 1000
 
-	// defaultCompactionWorkMem is the work_mem setting for Phase 3 anti-join
-	// queries. Phase 3 joins kv_events against kv_latest and later kv_events;
+	// defaultCompactionWorkMem is the work_mem setting for Phase 2 anti-join
+	// queries. Phase 2 joins kv_events against kv_latest and later kv_events;
 	// if the hash tables spill to temp files the query slows drastically.
 	defaultCompactionWorkMem = "256MB"
 
@@ -49,8 +49,7 @@ const (
 	// compactionSlowBatchThreshold is the wall-clock duration above which a single
 	// compaction batch is considered slow and a WARN is emitted. recordCompactionBatch
 	// is called from every compaction phase (Phase 1 kv_latest tombstones, Phase 2
-	// kv_watch_index, Phase 3 kv_events DELETE, and the orphan sweep), so a slow batch
-	// is a phase-agnostic signal of lock contention or I/O pressure worth investigating.
+	// kv_events DELETE, and the orphan sweep), so a slow batch is a phase-agnostic signal of lock contention or I/O pressure worth investigating.
 	compactionSlowBatchThreshold = 5 * time.Second
 )
 
@@ -140,12 +139,10 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 }
 
 // compactEventRows performs background row-level deletion of compacted data.
-// It deletes rows in three phases, each in small batches to avoid blocking:
+// It deletes rows in two phases, each in small batches to avoid blocking:
 //
 //  1. Delete tombstones from kv_latest (event_type=1 below compacted revision)
-//  2. Delete old watch index entries below compacted revision (BEFORE Phase 3
-//     so that surviving entries bound the Phase 3 anti-join scan)
-//  3. Delete old events from kv_events not referenced by kv_latest and not the
+//  2. Delete old events from kv_events not referenced by kv_latest and not the
 //     previous value of a retained event. Uses a PK-based anti-join on kv_latest
 //     (l.key = e.key) to avoid secondary indexes, enabling HOT updates on
 //     kv_latest. Preserves both the current and immediate predecessor event per
@@ -371,45 +368,7 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 		return
 	}
 
-	// Phase 2: Delete old watch index entries (BEFORE kv_events deletion)
-	// Must run before Phase 3 so that surviving watch index entries are bounded
-	// and the Phase 3 anti-join against kv_watch_index.prev_event_id is efficient.
-	s.compactionPhase.Store(2)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		start := time.Now()
-		result, err := s.execCompactionDeleteBatch(ctx, pool, `
-			DELETE FROM kv_watch_index WHERE ctid IN (
-				SELECT ctid FROM kv_watch_index WHERE revision < $1 LIMIT $2
-			)
-		`, compactedRev, batchSize)
-		elapsed := time.Since(start)
-		if err != nil {
-			if isCompactionTimeoutErr(err) {
-				logger.WarnContext(ctx, "Compaction: kv_watch_index batch aborted by timeout, will retry",
-					"error", err, "compacted_revision", compactedRev, "duration", elapsed)
-			} else {
-				logger.WarnContext(ctx, "Compaction: failed to delete kv_watch_index rows",
-					"error", err, "compacted_revision", compactedRev)
-			}
-			return
-		}
-		s.recordCompactionBatch(ctx, "2", elapsed, batchSize, result.RowsAffected(), compactedRev)
-
-		if result.RowsAffected() < int64(batchSize) {
-			s.compactionDeletedTotal.Add(result.RowsAffected())
-			break // Done with this phase
-		}
-		s.compactionDeletedTotal.Add(result.RowsAffected())
-		time.Sleep(compactionBatchSleep)
-	}
-
-	// Phase 3: Delete old events from kv_events not referenced by kv_latest
+	// Phase 2: Delete old events from kv_events not referenced by kv_latest
 	// and not the previous value of a retained event.
 	// Uses a PK-based anti-join on kv_latest (l.key = e.key) to avoid secondary
 	// indexes, enabling HOT updates on kv_latest (fillfactor=70 leaves room for
@@ -418,7 +377,7 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 	//   NOT EXISTS (SELECT 1 FROM kv_latest l
 	//               WHERE l.key = e.key
 	//                 AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id))
-	s.compactionPhase.Store(3)
+	s.compactionPhase.Store(2)
 	//
 	// Invariant: prev_event_id in kv_latest always references the same key's prior
 	// event (set by the UPSERT: prev_event_id = kv_latest.event_id ON CONFLICT).
@@ -456,13 +415,13 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 		start := time.Now()
 		tx, txErr := pool.Begin(ctx)
 		if txErr != nil {
-			logger.WarnContext(ctx, "Compaction: failed to begin Phase 3 transaction", "error", txErr)
+			logger.WarnContext(ctx, "Compaction: failed to begin Phase 2 transaction", "error", txErr)
 			return
 		}
 		gucFailed := false
 		for _, guc := range sessionGUCs {
 			if _, setErr := tx.Exec(ctx, guc); setErr != nil {
-				logger.WarnContext(ctx, "Compaction: failed to set Phase 3 session GUC", "error", setErr, "guc", guc)
+				logger.WarnContext(ctx, "Compaction: failed to set Phase 2 session GUC", "error", setErr, "guc", guc)
 				_ = tx.Rollback(ctx)
 				gucFailed = true
 				break
@@ -487,10 +446,10 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 			return
 		}
 		if commitErr := tx.Commit(ctx); commitErr != nil {
-			logger.WarnContext(ctx, "Compaction: failed to commit Phase 3 batch", "error", commitErr)
+			logger.WarnContext(ctx, "Compaction: failed to commit Phase 2 batch", "error", commitErr)
 			return
 		}
-		s.recordCompactionBatch(ctx, "3", time.Since(start), batchSize, deleted, compactedRev)
+		s.recordCompactionBatch(ctx, "2", time.Since(start), batchSize, deleted, compactedRev)
 		s.compactionDeletedTotal.Add(deleted)
 		if candidates < int64(batchSize) {
 			break // Done with this phase
@@ -505,15 +464,13 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 }
 
 type compactionTables struct {
-	events     string
-	latest     string
-	watchIndex string
+	events string
+	latest string
 }
 
 var productionCompactionTables = compactionTables{
-	events:     "kv_events",
-	latest:     "kv_latest",
-	watchIndex: "kv_watch_index",
+	events: "kv_events",
+	latest: "kv_latest",
 }
 
 type compactionPool interface {
@@ -649,7 +606,7 @@ func buildEventSweepDeleteQuery(tables compactionTables) string {
 // ($2, $3) and deletes those kv_latest does not reference and that are not
 // the previous value of their key's first event at or after $1. It returns
 // the last examined event (NULL when none), how many it examined, and how many
-// it deleted. Phase 3 and the orphan sweep share it.
+// it deleted. Phase 2 and the orphan sweep share it.
 func buildOrphanSweepQuery(tables compactionTables) string {
 	// Keep reference filtering on the bounded candidate set before locating
 	// DELETE targets. Both materialization boundaries are intentional; cursor

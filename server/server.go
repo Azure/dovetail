@@ -79,9 +79,6 @@ type Options struct {
 	WriteBatchWaitMs    int  // Maximum wait time (ms) before flushing write batch
 	WriteTimerFlushMode bool // Intentionally accumulate commands until the batch wait expires
 
-	// Test configuration
-	SkipInitialDiscovery bool // Skip initial WatchRegistry discovery for faster test startup
-
 	// Request limits
 	MaxRequestBytes       int64 // Maximum size of any request in bytes (default 1.5 MiB)
 	MaxDeleteRange        int64 // Maximum keys per DeleteRange operation (0 = unlimited)
@@ -135,8 +132,7 @@ type Options struct {
 	WatcherReplayDeliveryTimeout        time.Duration // Per-event delivery timeout during historical replay (default 30s)
 	MaxReplayConcurrency                int           // Max admitted replay pages through publication (default 4)
 	WatchPoolMaxConns                   int           // Max connections in dedicated watch pool (0 = auto-size from read pool)
-	WatchIndexScanLimit                 int           // Max entries per watch index scan / historical replay page (default 5000)
-	WatchIndexPolling                   bool          // Poll the per-pattern watch index for live events instead of tailing kv_events (legacy)
+	WatchIndexScanLimit                 int           // Max events per live watch tailer page / historical replay page (default 5000)
 
 	// WatchSendWorkers controls the shared watch send-worker pool: a fixed pool
 	// of goroutines drains watchers' event channels and delivers to gRPC, instead
@@ -148,11 +144,11 @@ type Options struct {
 	// per-watch delivery goroutine); a positive value sets an explicit count.
 	WatchSendWorkers int
 
-	// Watch registry tuning (C4)
-	RegistryHeartbeatInterval time.Duration // How often each instance heartbeats watch patterns (default 10s)
-	RegistryCleanupInterval   time.Duration // How often the registry scans for stale patterns (default 30s)
-	RegistryTTL               time.Duration // How long a pattern registration remains valid (default 1h)
-	WatchSyncTimeout          time.Duration // Max time to wait for peers to ack a new watch pattern (default 2s)
+	// Compaction acknowledgement tuning (C4): every instance heartbeats its
+	// watch_registry_ack row; compaction waits for live peers to acknowledge.
+	RegistryHeartbeatInterval time.Duration // How often each instance heartbeats its liveness (default 10s)
+	RegistryCleanupInterval   time.Duration // How often stale peer ack rows are removed (default 30s)
+	RegistryTTL               time.Duration // How long an instance counts as a live peer after its last heartbeat (default 1h)
 
 	// Revision sequencer tuning (C5)
 	SequenceBumpSize        int64         // How much to increment the sequence when bumping (default 100000)
@@ -171,7 +167,7 @@ type Options struct {
 	NotifyPollLeaderInterval     time.Duration // Poll cadence for leader changes (default 1s)
 	NotifyPollWatermarkInterval  time.Duration // Poll cadence for watermark advances (default 250ms)
 	NotifyPollPatternInterval    time.Duration // Poll cadence for watch pattern changes (default 1s)
-	NotifyPollAckInterval        time.Duration // Poll cadence for watch_registry_ack advances (default 500ms)
+	NotifyPollAckInterval        time.Duration // Poll cadence for peer compaction acknowledgements (default 500ms)
 	NotifyPollCompactionInterval time.Duration // Poll cadence for compaction advances (default 2s)
 
 	// Lease management (C7)
@@ -211,7 +207,7 @@ type Options struct {
 	// Compaction tuning (C15)
 	RevisionBlockSize   int64  // Revisions allocated per sequence block (default 10000)
 	CompactionBatchSize int    // Rows deleted per batch during background compaction (CLI default 10000; 0 falls back to the Store default of 1000)
-	CompactionWorkMem   string // SET LOCAL work_mem for Phase 3 compaction anti-join (default "256MB")
+	CompactionWorkMem   string // SET LOCAL work_mem for Phase 2 compaction anti-join (default "256MB")
 
 	// CompactionStatementTimeout bounds a single compaction DELETE statement
 	// (SET LOCAL statement_timeout) so a runaway DELETE cannot hold kv_events
@@ -449,7 +445,7 @@ func NewServer(opts *Options) (*Server, error) {
 	}
 
 	// Resolve the Notifier transport (LISTEN/NOTIFY vs polling) and install it
-	// on the Store, WatchRegistry, RevisionSequencer (later, in Store.Open),
+	// on the Store, compaction acker, RevisionSequencer (later, in Store.Open),
 	// and LeaderElection so all four cross-instance wake-up channels use the
 	// same transport. This must happen after store + leaderElection are
 	// constructed but before Open is called so initial listeners pick it up.
@@ -457,10 +453,10 @@ func NewServer(opts *Options) (*Server, error) {
 		notifier := resolveNotifier(opts, pgBackend)
 		if concreteStore, ok := store.(*Store); ok {
 			concreteStore.SetNotifier(notifier)
-			if wr := concreteStore.GetWatchRegistry(); wr != nil {
-				wr.SetNotifier(notifier)
+			if acker := concreteStore.compactionAcker; acker != nil {
+				acker.SetNotifier(notifier)
 				if opts.NotifyPollAckInterval > 0 {
-					wr.pollAckInterval = opts.NotifyPollAckInterval
+					acker.pollAckInterval = opts.NotifyPollAckInterval
 				}
 			}
 		}
@@ -881,9 +877,6 @@ func (s *Server) Open(ctx context.Context) (openErr error) {
 		if s.opts.WatchIndexScanLimit > 0 {
 			db.watchIndexScanLimit = s.opts.WatchIndexScanLimit
 		}
-		if !s.opts.WatchIndexPolling {
-			db.useWatchTailer()
-		}
 	}
 	s.broadcaster = broadcaster
 
@@ -918,30 +911,25 @@ func (s *Server) Open(ctx context.Context) (openErr error) {
 		return err
 	}
 
-	// Configure watch registry and start cluster coordination
 	if err := s.startRevisionRuntime(ctx); err != nil {
 		return err
 	}
 
 	if store, ok := s.store.(*Store); ok {
-		// Configure skipInitialDiscovery for faster test startup
-		if s.opts.SkipInitialDiscovery {
-			store.watchRegistry.SetSkipInitialDiscovery(true)
-		}
-
-		// Wire watch registry intervals from opts
+		// Wire compaction acknowledgement intervals from opts
+		acker := store.compactionAcker
 		if s.opts.RegistryHeartbeatInterval > 0 {
-			store.watchRegistry.registryHeartbeatInterval = s.opts.RegistryHeartbeatInterval
+			acker.heartbeatInterval = s.opts.RegistryHeartbeatInterval
 		}
 		if s.opts.RegistryCleanupInterval > 0 {
-			store.watchRegistry.registryCleanupInterval = s.opts.RegistryCleanupInterval
+			acker.cleanupInterval = s.opts.RegistryCleanupInterval
 		}
 		if s.opts.RegistryTTL > 0 {
-			store.watchRegistry.registryTTL = s.opts.RegistryTTL
+			acker.ttl = s.opts.RegistryTTL
 		}
 
-		// Start watch registry cluster coordination
-		if err := store.watchRegistry.Start(ctx); err != nil {
+		// Publish liveness and start acknowledging compactions
+		if err := acker.Start(ctx); err != nil {
 			return err
 		}
 	}
@@ -1088,9 +1076,9 @@ func (s *Server) closeDrained() error {
 	if store, ok := s.store.(*Store); ok {
 		<-store.stopRevisionOperations()
 	}
-	// Registry cleanup still needs the controller's live token and pools.
-	if store, ok := s.store.(*Store); ok && store.watchRegistry != nil {
-		closeErr = errors.Join(closeErr, store.watchRegistry.Stop())
+	// Ack row cleanup still needs the controller's live token and pools.
+	if store, ok := s.store.(*Store); ok && store.compactionAcker != nil {
+		closeErr = errors.Join(closeErr, store.compactionAcker.Stop())
 	}
 
 	// Gracefully shutdown HTTP server with a timeout
@@ -1221,7 +1209,7 @@ func (s *Server) CountPendingCompactionRows(ctx context.Context) (PendingCompact
 }
 
 // GetStore returns the server's Storer instance.
-// Used by integration tests to inspect watch registry state on specific server instances.
+// Used by integration tests to inspect per-instance store state.
 func (s *Server) GetStore() Storer {
 	return s.store
 }

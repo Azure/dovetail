@@ -28,8 +28,8 @@ func (s *pendingReplayStore) WaitForRevision(context.Context, int64) error {
 	panic("pending replay must poll instead of calling the optional waiter")
 }
 
-// The pending row predates pattern registration and is deliberately absent from
-// the live index. Only historical replay can deliver it.
+// The live tailer sees no rows, so only historical replay can deliver the
+// pending row.
 func (s *pendingReplayStore) WatchSnapshot(context.Context) (*Snapshot, error) {
 	return NewSnapshot(&mockBackendSnapshot{}), nil
 }
@@ -71,10 +71,11 @@ func TestReplayPendingCommittedHistory(t *testing.T) {
 				w := b.Get(id)
 				synctest.Wait()
 				require.Empty(t, scans())
-				assertReplaySubscriptions(t, s.replayPageStore, 2, 1, 1)
+				// Only the fixed-target wait subscribes; replay pages do not.
+				assertReplaySubscriptions(t, s.replayPageStore, 1, 0, 1)
 				waitReplayAdmission(t, b.replayAdmission, 0, 0)
 				require.True(t, w.isReplaying())
-				require.Nil(t, w.patternPoller.Load())
+				require.False(t, tailerHas(b, w))
 				require.Empty(t, w.ch)
 				require.Equal(t, int64(5), w.DeliveryCertificate(target))
 
@@ -84,7 +85,7 @@ func TestReplayPendingCommittedHistory(t *testing.T) {
 				require.NoError(t, b.sendHistoricalEvents(t.Context(), other))
 				require.Len(t, scans(), 1)
 				require.Equal(t, int64(5), scans()[0].calls[0].max)
-				assertReplaySubscriptions(t, s.replayPageStore, 3, 2, 1)
+				assertReplaySubscriptions(t, s.replayPageStore, 1, 0, 1)
 
 				committed.Store(target + 1)
 				if target == 9 {
@@ -105,9 +106,9 @@ func TestReplayPendingCommittedHistory(t *testing.T) {
 				require.Len(t, scans(), 1, "silent advance waits for the ticker")
 				synctest.Sleep(20 * time.Millisecond)
 				require.Len(t, scans(), 2, "ticker must release the fixed-target wait")
-				synctest.Sleep(201 * time.Millisecond)
-				require.False(t, w.isReplaying())
-				require.NotNil(t, w.patternPoller.Load())
+				synctest.Wait()
+				// Handed to the tailer, which (not running here) admits it.
+				require.True(t, tailerHas(b, w))
 				require.Len(t, scans(), 2)
 				require.Equal(t, int64(6), scans()[1].calls[0].min)
 				require.Equal(t, target, scans()[1].calls[0].max)
@@ -122,7 +123,7 @@ func TestReplayPendingCommittedHistory(t *testing.T) {
 				require.Nil(t, marker.event.Kv)
 				require.Empty(t, w.ch)
 				require.Equal(t, ReplayStats{}, b.ReplayStats())
-				assertReplaySubscriptions(t, s.replayPageStore, 4, 4, 0)
+				assertReplaySubscriptions(t, s.replayPageStore, 1, 1, 0)
 			})
 		})
 	}
@@ -147,7 +148,7 @@ func TestReplayPendingCancellation(t *testing.T) {
 				b.wg.Add(1)
 				go b.replayHistoricalEvents(ctx, w) // Joined below; either owner ends the wait.
 				synctest.Wait()
-				assertReplaySubscriptions(t, s.replayPageStore, 2, 1, 1)
+				assertReplaySubscriptions(t, s.replayPageStore, 1, 0, 1)
 				switch mode {
 				case "broadcaster cancellation":
 					cancel()
@@ -155,11 +156,11 @@ func TestReplayPendingCancellation(t *testing.T) {
 					w.Cancel()
 				}
 				b.wg.Wait()
-				assertReplaySubscriptions(t, s.replayPageStore, 2, 2, 0)
+				assertReplaySubscriptions(t, s.replayPageStore, 1, 1, 0)
 				waitReplayAdmission(t, b.replayAdmission, 0, 0)
 				require.Empty(t, w.cancelCh)
 				require.Equal(t, ReplayStats{}, b.ReplayStats())
-				require.Nil(t, w.patternPoller.Load())
+				require.False(t, tailerHas(b, w))
 				require.Empty(t, w.ch)
 			})
 		})
@@ -276,12 +277,12 @@ func TestReplayPendingCreated(t *testing.T) {
 	require.Eventually(t, func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		return s.subscribed == 2 && s.unsubscribed == 1
+		return s.subscribed == 1 && s.unsubscribed == 0
 	}, 5*time.Second, time.Millisecond, "replay did not enter pending wait")
 	aw := h.ready("/pending")
 	require.True(t, aw.watcher.isReplaying())
-	require.Nil(t, aw.watcher.patternPoller.Load())
+	require.False(t, tailerHas(h.b, aw.watcher))
 	require.Empty(t, aw.watcher.ch)
-	assertReplaySubscriptions(t, s.replayPageStore, 2, 1, 1)
+	assertReplaySubscriptions(t, s.replayPageStore, 1, 0, 1)
 	waitReplayAdmission(t, h.b.replayAdmission, 0, 0)
 }

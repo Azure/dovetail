@@ -54,9 +54,6 @@ func (s *Server) configureRevisionRuntime() error {
 		HeartbeatInterval: config.HeartbeatInterval, LeaseTimeout: config.LeaseTimeout,
 		OperationTimeout: revisionOperationTimeout, ObservationInterval: s.opts.WatermarkSyncInterval,
 		InitialReservation: s.opts.SequenceBumpSize, RecoveryDetection: s.opts.StuckWatermarkTimeout,
-		PrepareServing: func(ctx context.Context, h RevisionRuntimeHandle) error {
-			return store.watchRegistry.prepareRevisionServing(ctx)
-		},
 		OnReady: func(RevisionRuntimeHandle) { signal() }, OnRetired: func(backend.RevisionToken) { signal() },
 	})
 	if err != nil {
@@ -344,7 +341,7 @@ func (s *Store) beginRevisionPreparation(ctx context.Context, h RevisionRuntimeH
 	if err != nil {
 		return nil, err
 	}
-	t := &Transaction{prepared: prepared, revisionHandle: h, store: s, watchRegistry: s.watchRegistry, transactionManager: s,
+	t := &Transaction{prepared: prepared, revisionHandle: h, store: s, transactionManager: s,
 		pendingLatest: make(map[string]*pendingEntry), queuedEntries: make([]queuedEntry, 0, queuedEntriesPreAllocCapacity)}
 	if s.canonicalPrefixShadow != nil {
 		t.shadowGeneration, t.trackShadowTransitions = s.canonicalPrefixShadow.captureMutationGeneration()
@@ -380,7 +377,7 @@ func (s *Store) beginRevisionMetadata(ctx context.Context) (*Transaction, error)
 	if err != nil {
 		return nil, err
 	}
-	return &Transaction{backendTxn: tx, revisionHandle: h, store: s, watchRegistry: s.watchRegistry, transactionManager: s,
+	return &Transaction{backendTxn: tx, revisionHandle: h, store: s, transactionManager: s,
 		pendingLatest: make(map[string]*pendingEntry)}, nil
 }
 
@@ -596,8 +593,6 @@ func (s *Store) compactFencedRows(ctx context.Context) error {
 	}
 	queries := []string{
 		`DELETE FROM kv_latest WHERE key IN (SELECT key FROM kv_latest WHERE event_type=1 AND revision<$1 ORDER BY key LIMIT $2)`,
-		`DELETE FROM kv_watch_index WHERE id IN
-		 (SELECT id FROM kv_watch_index WHERE revision<$1 ORDER BY revision LIMIT $2)`,
 	}
 	for _, query := range queries {
 		if err := s.withRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {

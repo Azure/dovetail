@@ -180,7 +180,7 @@ func (c *PGHealthCollector) collectSlow(ctx context.Context) {
 		bloat, c.bloatLeafCursor = c.backend.CollectTableBloatRoundRobin(
 			ctx,
 			feats,
-			[]string{"kv_events", "kv_latest", "kv_watch_index"},
+			[]string{"kv_events", "kv_latest"},
 			2,
 			c.bloatLeafCursor,
 		)

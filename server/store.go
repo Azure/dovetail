@@ -90,7 +90,6 @@ func releaseTransaction(t *Transaction) {
 	t.shadowGeneration = 0
 	t.trackShadowTransitions = false
 	t.transactionManager = nil
-	t.watchRegistry = nil
 	transactionPool.Put(t)
 }
 
@@ -118,23 +117,6 @@ type Storer interface {
 
 	// Database info
 	DatabaseSize(ctx context.Context) (int64, error)
-
-	// Watch registry methods
-	RegisterExactWatch(key []byte) (int64, error)
-	RegisterPrefixWatch(prefix []byte) (int64, error)
-	RegisterRangeWatch(start, end []byte) (int64, error)
-	UnregisterExactWatch(key []byte)
-	UnregisterPrefixWatch(prefix []byte)
-	UnregisterRangeWatch(start, end []byte)
-	WatchRegistryStats() WatchStats
-	WatchRegistryPatternStats() []WatchPatternInfo
-
-	// MatchWatchPatternKeys returns the set of watch pattern key strings that
-	// match one or more of the given keys. The returned set uses the same
-	// PatternKey format as WatchRegistry.Match() (exact key string,
-	// "prefix:<prefix>", or "range:<encoded>"), enabling O(1) comparison
-	// against WatcherInfo.patternKey in the broadcaster's NotifyKeys method.
-	MatchWatchPatternKeys(keys []string) map[string]struct{}
 }
 
 // WatermarkSubscriber provides a channel-based subscription for watermark updates.
@@ -175,8 +157,9 @@ type Store struct {
 	mu sync.RWMutex
 	wg sync.WaitGroup
 
-	// Watch registry for managing watch patterns and writing watch indexes
-	watchRegistry *WatchRegistry
+	// compactionAcker publishes this instance's liveness and applied compacted
+	// revision, and waits for peers to acknowledge new compactions.
+	compactionAcker *compactionAcker
 
 	// SequenceManager for pattern sequencers and Snowflake ID generation
 	sequenceManager *SequenceManager
@@ -227,7 +210,7 @@ type Store struct {
 	compactionInterval  time.Duration // How often background compaction runs (0 = use package default)
 	compactionGap       int64         // Revisions behind current for auto-compaction (0 = use package default)
 	compactionBatchSize int           // Rows deleted per batch during background compaction (0 = use package default)
-	compactionWorkMem   string        // SET LOCAL work_mem for Phase 3 anti-join query (empty = "256MB")
+	compactionWorkMem   string        // SET LOCAL work_mem for Phase 2 anti-join query (empty = "256MB")
 
 	// compactionStatementTimeout bounds a single compaction DELETE statement via
 	// SET LOCAL statement_timeout. Prevents a runaway DELETE from holding kv_events
@@ -258,7 +241,7 @@ type Store struct {
 	orphanSweepBoundary int64
 
 	// Compaction progress counters (atomic, memory-only). Reset each cycle.
-	compactionPhase        atomic.Int64 // 0=idle, 1=tombstones, 2=watch_index, 3=events
+	compactionPhase        atomic.Int64 // 0=idle, 1=tombstones, 2=events
 	compactionDeletedTotal atomic.Int64 // cumulative rows deleted across all phases since startup
 	compactionLastBatchMs  atomic.Int64 // wall-clock duration (ms) of the most recent compaction batch
 
@@ -300,14 +283,14 @@ func NewStore(be backend.Backend) Storer {
 		sequenceManager: sequenceManager,
 	}
 
-	// Create watch registry with cluster coordination
-	// Pass pool for reactive pattern discovery via pg_notify when using postgres
+	// The compaction acker uses the pool for peer ack reads and pg_notify
+	// wake-ups when using postgres.
 	var pool *pgxpool.Pool
 	if pgBackend, ok := be.(*postgres.Backend); ok {
 		pool = pgBackend.GetPool()
 	}
 	store.pool = pool
-	store.watchRegistry = NewWatchRegistry(store, pool, instanceID)
+	store.compactionAcker = newCompactionAcker(store, pool, instanceID)
 
 	return store
 }
@@ -469,9 +452,9 @@ func (s *Store) closeResources() error {
 	// Stop compaction worker if running
 	s.stopCompactionWorker()
 
-	// Stop watch registry first
-	if s.watchRegistry != nil {
-		closeErr = errors.Join(closeErr, s.watchRegistry.Stop())
+	// Stop the compaction acker first
+	if s.compactionAcker != nil {
+		closeErr = errors.Join(closeErr, s.compactionAcker.Stop())
 	}
 	s.closed.Store(true)
 	if s.revisionController != nil && s.serverOwner == nil {
@@ -557,7 +540,6 @@ func (s *Store) BeginLease(ctx context.Context) (*Transaction, error) {
 
 	t := &Transaction{
 		backendTxn:         backendTxn,
-		watchRegistry:      s.watchRegistry,
 		transactionManager: s,
 		store:              s,
 		pendingLatest:      make(map[string]*pendingEntry, pendingLatestMapPreSize),
@@ -606,7 +588,6 @@ func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transac
 	t := transactionPool.Get().(*Transaction)
 	t.backendTxn = backendTxn
 	t.revision = revision
-	t.watchRegistry = s.watchRegistry
 	t.transactionManager = s
 	t.store = s
 	if s.canonicalPrefixShadow != nil {
@@ -617,22 +598,6 @@ func (s *Store) BeginWithRevision(ctx context.Context, revision int64) (*Transac
 	// pendingLatest (cleared) and queuedEntries ([:0]) were reset on release.
 
 	return t, nil
-}
-
-// NextSequence allocates and returns the next sequence number for a pattern.
-// Uses a Snowflake-style ID generator for globally unique, monotonically increasing IDs.
-// This method is thread-safe.
-func (s *Store) NextSequence(seqKey []byte) (uint64, error) {
-	if s.closed.Load() {
-		return 0, errors.New("store is closed")
-	}
-	return s.sequenceManager.NextSequence(seqKey)
-}
-
-// GetCurrentSequence returns the current sequence number for a pattern.
-// Creates a sequencer if one doesn't exist yet, which will load the current value from the backend.
-func (s *Store) GetCurrentSequence(seqKey []byte) uint64 {
-	return s.sequenceManager.GetCurrentSequence(seqKey)
 }
 
 func (s *Store) Snapshot(ctx context.Context) (*Snapshot, error) {
@@ -673,8 +638,8 @@ func (s *Store) CompactedRevision() int64 {
 func (s *Store) applyCompactedRevision(revision int64) {
 	for old := s.CompactedRevision(); revision > old; old = s.CompactedRevision() {
 		if s.compactedRevision.CompareAndSwap(old, revision) {
-			if s.watchRegistry != nil {
-				s.watchRegistry.requestCompactionAck()
+			if s.compactionAcker != nil {
+				s.compactionAcker.requestCompactionAck()
 			}
 			return
 		}
@@ -739,84 +704,13 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 	// This ensures Compact does not return until every live peer has applied the
 	// new value in its own watch_registry_ack heartbeat, preventing a race where
 	// a Range request routed to a peer returns pre-compaction data.
-	if s.watchRegistry != nil {
-		if err := s.watchRegistry.WaitForPeerCompactionAck(ctx, revision, compactionTimeout); err != nil {
+	if s.compactionAcker != nil {
+		if err := s.compactionAcker.WaitForPeerCompactionAck(ctx, revision, compactionTimeout); err != nil {
 			return fmt.Errorf("wait for peer compaction acknowledgment: %w", err)
 		}
 	}
 
 	return nil
-}
-
-// Watch Registry Methods
-// These methods expose the watch registry for managing watch patterns
-
-// RegisterExactWatch registers an exact key watch pattern.
-// Returns the durable watch registry version that peers must acknowledge.
-func (s *Store) RegisterExactWatch(key []byte) (int64, error) {
-	return s.watchRegistry.RegisterExact(key)
-}
-
-// RegisterPrefixWatch registers a prefix watch pattern.
-// Returns the durable watch registry version that peers must acknowledge.
-func (s *Store) RegisterPrefixWatch(prefix []byte) (int64, error) {
-	return s.watchRegistry.RegisterPrefix(prefix)
-}
-
-// RegisterRangeWatch registers a range watch pattern.
-// Returns the durable watch registry version that peers must acknowledge.
-func (s *Store) RegisterRangeWatch(start, end []byte) (int64, error) {
-	return s.watchRegistry.RegisterRange(start, end)
-}
-
-// UnregisterExactWatch removes an exact key watch pattern
-func (s *Store) UnregisterExactWatch(key []byte) {
-	s.watchRegistry.UnregisterExact(key)
-}
-
-// UnregisterPrefixWatch removes a prefix watch pattern
-func (s *Store) UnregisterPrefixWatch(prefix []byte) {
-	s.watchRegistry.UnregisterPrefix(prefix)
-}
-
-// UnregisterRangeWatch removes a range watch pattern
-func (s *Store) UnregisterRangeWatch(start, end []byte) {
-	s.watchRegistry.UnregisterRange(start, end)
-}
-
-// WatchRegistryStats returns statistics about registered watches
-func (s *Store) WatchRegistryStats() WatchStats {
-	return s.watchRegistry.Stats()
-}
-
-// WatchRegistryPatternStats returns per-pattern detail for every registered watch.
-func (s *Store) WatchRegistryPatternStats() []WatchPatternInfo {
-	return s.watchRegistry.PatternStats()
-}
-
-// MatchWatchPatternKeys returns the deduplicated set of watch pattern key strings
-// that match one or more of the given keys. Each key is checked against exact,
-// prefix, and range patterns in the WatchRegistry. The returned set uses the same
-// PatternKey format as WatchRegistry.Match(), enabling targeted watcher notification.
-func (s *Store) MatchWatchPatternKeys(keys []string) map[string]struct{} {
-	if s.watchRegistry == nil || len(keys) == 0 {
-		return nil
-	}
-	// Fast path: no watchers anywhere in the cluster — skip the per-key trie
-	// Match (which allocates) entirely. Common for write-heavy workloads.
-	if !s.watchRegistry.HasWatchers() {
-		return nil
-	}
-	matched := make(map[string]struct{})
-	for _, k := range keys {
-		for _, wik := range s.watchRegistry.Match([]byte(k)) {
-			matched[wik.PatternKey] = struct{}{}
-		}
-	}
-	if len(matched) == 0 {
-		return nil
-	}
-	return matched
 }
 
 // GetLatestStateless fetches the latest value for a key using direct pool queries.
@@ -992,13 +886,6 @@ func (s *Store) SetNotifier(n Notifier) {
 	s.notifierMu.Lock()
 	defer s.notifierMu.Unlock()
 	s.notifier = n
-}
-
-// GetWatchRegistry returns the WatchRegistry associated with the Store. It
-// is exposed primarily so that callers (e.g. Server) can install a shared
-// Notifier on the registry after Store construction.
-func (s *Store) GetWatchRegistry() *WatchRegistry {
-	return s.watchRegistry
 }
 
 // ensureNotifier lazily constructs the default pgNotifier from s.pool if no

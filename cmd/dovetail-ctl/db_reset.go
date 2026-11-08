@@ -103,7 +103,7 @@ func runDBReset(flags dbFlags, confirmClusterID uint64, confirmOffline bool) err
 		}
 		manager := backend.RevisionManager().(*postgres.RevisionCoordinator)
 		if err := manager.RunOfflineRevisionMaintenance(ctx, true, func(tx pgx.Tx) (int64, error) {
-			_, err := tx.Exec(ctx, `TRUNCATE kv_key_leases,kv_leases,kv_latest,kv_watch_index,kv_watch_sequences,kv_watch_registry,kv_events,watch_registry_ack`)
+			_, err := tx.Exec(ctx, `TRUNCATE kv_key_leases,kv_leases,kv_latest,kv_events,watch_registry_ack`)
 			if err != nil {
 				return 0, err
 			}
@@ -147,9 +147,6 @@ func runDBReset(flags dbFlags, confirmClusterID uint64, confirmOffline bool) err
 		"kv_key_leases",
 		"kv_leases",
 		"kv_latest",
-		"kv_watch_index",
-		"kv_watch_sequences",
-		"kv_watch_registry",
 	}
 
 	for _, table := range tables {

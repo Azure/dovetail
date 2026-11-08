@@ -103,7 +103,7 @@ REINDEX DATABASE dovetail;
 On PostgreSQL 12 and newer, use `CONCURRENTLY` to avoid locking the table.
 
 ### Compaction Management
-The `kv_events` table is a regular (non-partitioned) table. Dovetail runs background row-level DELETE compaction to remove superseded events in batches. Autovacuum is tuned aggressively on `kv_events`, `kv_latest`, and `kv_watch_index` to reclaim space after compaction. You can monitor compaction progress with:
+The `kv_events` table is a regular (non-partitioned) table. Dovetail runs background row-level DELETE compaction to remove superseded events in batches. Autovacuum is tuned aggressively on `kv_events` and `kv_latest` to reclaim space after compaction. You can monitor compaction progress with:
 
 ```sql
 SELECT compacted_revision, compacted_event_id, updated_at
@@ -134,6 +134,10 @@ We recommend keeping application logs for at least 7 days and audit logs for 1 y
 1.  **Backup**: Always perform a database backup before upgrading.
 2.  **Rolling Restart**: Upgrade one instance at a time to maintain availability.
 3.  **Schema Migrations**: Dovetail automatically applies any necessary schema changes when the new version starts.
+
+#### Upgrading to a version without the watch index
+
+Versions that deliver live watches only by tailing `kv_events` drop the legacy watch-index tables (`kv_watch_index`, `kv_watch_sequences`, `kv_watch_registry`, and `watch_registry_version`) when they start. Older versions still use those tables, so this upgrade cannot be a mixed-version rolling upgrade: stop all instances of the older version before starting any instance of the new version. The `watch_registry_ack` table is kept and is still used to acknowledge compactions across instances. The drop is bounded by a short lock timeout; if it cannot take the lock (for example because an older instance is still running), startup continues and the next start retries it.
 
 ## Maintenance Schedule
 

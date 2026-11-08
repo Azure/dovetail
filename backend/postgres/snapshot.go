@@ -613,67 +613,6 @@ func (s *Snapshot) GetEventByID(ctx context.Context, eventID int64) (*Event, err
 	return &event, nil
 }
 
-// ScanWatchIndex returns an iterator over watch index entries for a pattern.
-// Entries are ordered by (revision, sequence) and filtered to the given revision range.
-// The compound cursor (minRevision, minSequence) skips entries at or before that point.
-// If limit > 0, at most limit entries are returned. Pass 0 for unlimited.
-func (s *Snapshot) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (backend.WatchIndexIterator, error) {
-	if s.closed {
-		return nil, errors.New("snapshot is closed")
-	}
-
-	query, args := buildScanWatchIndexQuery(patternType, patternKey, minRevision, maxRevision, minSequence, limit)
-
-	rows, err := s.tx.Query(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to scan watch index: %w", err)
-	}
-
-	return &WatchIndexIteratorImpl{
-		rows:  rows,
-		valid: false,
-	}, nil
-}
-
-func buildScanWatchIndexQuery(patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (string, []any) {
-	var query string
-	var args []any
-
-	if minSequence > 0 {
-		// Compound cursor: skip entries at or before (minRevision, minSequence).
-		// This handles the case where a previous poll delivered some but not all
-		// events at minRevision.
-		query = `
-		SELECT pattern_type, pattern_key, revision, sequence, event_key, event_type,
-		       event_value, create_revision, mod_revision, version, COALESCE(lease_id, 0), event_id, COALESCE(prev_event_id, 0)
-		FROM kv_watch_index
-		WHERE pattern_type = $1
-		  AND pattern_key = $2
-		  AND (revision, sequence) > ($3, $4)
-		  AND revision <= $5
-		ORDER BY revision, sequence`
-		args = []any{patternType, patternKey, minRevision, minSequence, maxRevision}
-	} else {
-		// Simple revision range (no sequence cursor).
-		query = `
-		SELECT pattern_type, pattern_key, revision, sequence, event_key, event_type,
-		       event_value, create_revision, mod_revision, version, COALESCE(lease_id, 0), event_id, COALESCE(prev_event_id, 0)
-		FROM kv_watch_index
-		WHERE pattern_type = $1
-		  AND pattern_key = $2
-		  AND revision >= $3
-		  AND revision <= $4
-		ORDER BY revision, sequence`
-		args = []any{patternType, patternKey, minRevision, maxRevision}
-	}
-
-	if limit > 0 {
-		query += fmt.Sprintf(" LIMIT %d", limit)
-	}
-
-	return query, args
-}
-
 // GetCompactedRevision retrieves the compacted revision from storage.
 func (s *Snapshot) GetCompactedRevision(ctx context.Context) (int64, error) {
 	if s.closed {

@@ -103,13 +103,12 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&watchPoolMaxConns, "watch-pool-max-conns", 10, "")
 	cmd.Flags().IntVar(&watchPoolMinConns, "watch-pool-min-conns", 0, "")
 	cmd.Flags().IntVar(&watchIndexScanLimit, "watch-index-scan-limit", 0, "")
-	cmd.Flags().BoolVar(&watchIndexPolling, "watch-index-polling", false, "")
 
-	// Watch registry tuning (C4)
+	// Compaction acknowledgement tuning (C4)
 	cmd.Flags().StringVar(&registryHeartbeatInterval, "registry-heartbeat-interval", "10s", "")
 	cmd.Flags().StringVar(&registryCleanupInterval, "registry-cleanup-interval", "30s", "")
 	cmd.Flags().StringVar(&registryTTL, "registry-ttl", "1h", "")
-	cmd.Flags().StringVar(&watchSyncTimeout, "watch-sync-timeout", "2s", "")
+	registerRemovedWatchFlags(cmd.Flags())
 
 	// Revision sequencer tuning (C5)
 	cmd.Flags().Int64Var(&sequenceBumpSize, "sequence-bump-size", 100000, "")
@@ -294,7 +293,7 @@ func resetFlags() {
 	maxWatchBatchSize = 0
 	maxReplayConcurrency = 0
 	watchPoolMaxConns = 0
-	// Watch registry tuning (C4)
+	// Compaction acknowledgement tuning (C4)
 	registryHeartbeatInterval = ""
 	registryCleanupInterval = ""
 	registryTTL = ""
@@ -692,6 +691,49 @@ func TestResolveEnvVars_InvalidValues(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
+	}
+}
+
+// TestRemovedWatchFlags verifies that the flags of the removed watch-index
+// polling path are still accepted (with any value, from the command line or
+// the environment), ignored, hidden, and marked deprecated.
+func TestRemovedWatchFlags(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		envVars map[string]string
+	}{
+		{name: "bare bool form", args: []string{"--watch-index-polling"}},
+		{name: "explicit true", args: []string{"--watch-index-polling=true"}},
+		{name: "explicit false", args: []string{"--watch-index-polling=false"}},
+		{name: "non-bool value", args: []string{"--watch-index-polling=legacy"}},
+		{name: "sync timeout duration", args: []string{"--watch-sync-timeout=5s"}},
+		{name: "sync timeout garbage", args: []string{"--watch-sync-timeout", "not-a-duration"}},
+		{name: "environment", envVars: map[string]string{
+			"DOVETAIL_WATCH_INDEX_POLLING": "true",
+			"DOVETAIL_WATCH_SYNC_TIMEOUT":  "garbage",
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetFlags()
+			cmd := newTestCmd()
+			for k, v := range tt.envVars {
+				t.Setenv(k, v)
+			}
+			require.NoError(t, cmd.ParseFlags(tt.args))
+			require.NoError(t, resolveEnvVars(cmd))
+			require.Empty(t, cmd.Flags().Args())
+		})
+	}
+
+	resetFlags()
+	cmd := newTestCmd()
+	for _, name := range []string{"watch-index-polling", "watch-sync-timeout"} {
+		f := cmd.Flags().Lookup(name)
+		require.NotNil(t, f, name)
+		assert.True(t, f.Hidden, name)
+		assert.NotEmpty(t, f.Deprecated, name)
 	}
 }
 

@@ -53,15 +53,6 @@ WITH prior AS MATERIALIZED (
 SELECT COALESCE((SELECT event_type = 0 FROM prior), false),
  COALESCE((SELECT event_type = 0 FROM updated), false)`
 
-const planTestWatchSQL = `
-INSERT INTO kv_watch_index
- (pattern_type, pattern_key, revision, sequence, event_key, event_type,
- event_value, create_revision, mod_revision, version, lease_id, event_id, prev_event_id)
-SELECT * FROM unnest(
- $1::smallint[], $2::bytea[], $3::bigint[], $4::bigint[], $5::bytea[], $6::smallint[],
- $7::bytea[], $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[]
-)`
-
 func planTestRequest(track bool) *backend.CommitBatchRequest {
 	return &backend.CommitBatchRequest{
 		TrackLiveTransitions: track,
@@ -70,11 +61,6 @@ func planTestRequest(track bool) *backend.CommitBatchRequest {
 			{Key: []byte("key"), Value: []byte{}, Revision: 10, CreateRevision: 2, ModRevision: 10, Version: 4, LeaseID: 41, PrevEventID: 8, IsDelete: true},
 			{Key: nil, Value: nil, Revision: -1},
 		},
-		WatchIndexes: []*backend.WatchIndexEntry{{
-			PatternType: backend.WatchPatternType(2), PatternKey: []byte("pat"), Revision: 999, Sequence: 12,
-			EventKey: []byte("key"), EventType: backend.EventTypeDelete, EventValue: []byte("watch"),
-			CreateRevision: 2, ModRevision: 10, Version: 4, LeaseID: 41, EventID: 21, PrevEventID: 20,
-		}},
 		LeaseGrants:     []backend.LeaseGrant{{LeaseID: 41, TTLSeconds: 30}},
 		LeaseKeepalives: []int64{41}, LeaseDeletes: []int64{42, 42}, LeaseExpiryDeletes: []int64{43, 42},
 	}
@@ -116,10 +102,6 @@ func planTestExpected(track bool) []commitStatement {
 		}
 	}
 	return append(want,
-		commitStatement{query: planTestWatchSQL, args: []any{
-			[]int16{2}, [][]byte{[]byte("pat")}, []int64{999}, []int64{12}, [][]byte{[]byte("key")}, []int16{1},
-			[][]byte{[]byte("watch")}, []int64{2}, []int64{10}, []int64{4}, []int64{41}, []int64{21}, []int64{20},
-		}, errorContext: "watch index bulk write failed"},
 		commitStatement{query: `INSERT INTO kv_leases (lease_id, ttl_seconds, expires_at) VALUES ($1, $2, now() + interval '1 second' * $3::INTEGER)`, args: []any{int64(41), int32(30), int32(30)}, errorContext: "lease grant failed"},
 		commitStatement{query: `UPDATE kv_leases SET expires_at = now() + interval '1 second' * ttl_seconds WHERE lease_id = $1`, args: []any{int64(41)}, errorContext: "lease keepalive failed"},
 		commitStatement{query: `DELETE FROM kv_leases WHERE lease_id = $1`, args: []any{int64(42)}, errorContext: "lease delete failed"},
@@ -165,15 +147,6 @@ func TestCommitPlanMixedOwnership(t *testing.T) {
 				}
 				req.Events[i] = backend.EventWrite{Revision: 5000}
 			}
-			for i, w := range req.WatchIndexes {
-				for _, b := range [][]byte{w.PatternKey, w.EventKey, w.EventValue} {
-					for j := range b {
-						b[j] = 'x'
-					}
-				}
-				*w = backend.WatchIndexEntry{Revision: 6000}
-				req.WatchIndexes[i] = nil
-			}
 			req.LeaseGrants[0] = backend.LeaseGrant{LeaseID: 100, TTLSeconds: -1}
 			for _, ids := range [][]int64{req.LeaseKeepalives, req.LeaseDeletes, req.LeaseExpiryDeletes} {
 				for i := range ids {
@@ -185,8 +158,7 @@ func TestCommitPlanMixedOwnership(t *testing.T) {
 			want := planTestExpected(track)
 			assertPlanStatements(t, p, want)
 			assert.Equal(t, 3, p.eventInputCount)
-			assert.Equal(t, 1, p.watchInputCount)
-			assert.Equal(t, 22, p.logicalBytes) // 3+5+3 event bytes, 3+3+5 watch bytes.
+			assert.Equal(t, 11, p.logicalBytes) // 3+5+3 event bytes.
 			assert.Equal(t, int64(10), p.maxRevision)
 			// SendBatch may rewrite query bookkeeping. Never reuse a queued batch.
 			first, second := p.queue(), p.queue()
@@ -310,8 +282,6 @@ func TestCommitPlanStatementCount(t *testing.T) {
 		{name: "leased delete", req: backend.CommitBatchRequest{Events: []backend.EventWrite{{IsDelete: true, LeaseID: 1}}}, count: 2},
 		{name: "tracked put", req: backend.CommitBatchRequest{TrackLiveTransitions: true, Events: []backend.EventWrite{{}}}, count: 2},
 		{name: "tracked leased delete", req: backend.CommitBatchRequest{TrackLiveTransitions: true, Events: []backend.EventWrite{{IsDelete: true, LeaseID: 1}}}, count: 3},
-		{name: "watch only", req: backend.CommitBatchRequest{WatchIndexes: []*backend.WatchIndexEntry{{Revision: 100}}}, count: 1},
-		{name: "tracked watch only", req: backend.CommitBatchRequest{TrackLiveTransitions: true, WatchIndexes: []*backend.WatchIndexEntry{{Revision: 100}}}, count: 1},
 		{name: "grant", req: backend.CommitBatchRequest{LeaseGrants: []backend.LeaseGrant{{}}}, count: 1},
 		{name: "keepalive", req: backend.CommitBatchRequest{LeaseKeepalives: []int64{1}}, count: 1},
 		{name: "delete lease", req: backend.CommitBatchRequest{LeaseDeletes: []int64{1}}, count: 2},
@@ -328,7 +298,6 @@ func TestCommitPlanStatementCount(t *testing.T) {
 			assert.Equal(t, tt.count, p.queue().Len())
 			assert.Zero(t, p.maxRevision)
 			assert.Equal(t, len(tt.req.Events), p.eventInputCount)
-			assert.Equal(t, len(tt.req.WatchIndexes), p.watchInputCount)
 			if len(tt.req.Events) == 0 {
 				want := make([]commitStatement, tt.count) // Every non-event statement uses Exec.
 				br := &planTestResults{t: t, want: want, failAt: -1}
@@ -345,21 +314,19 @@ func TestCommitPlanStatementCount(t *testing.T) {
 			req := backend.CommitBatchRequest{TrackLiveTransitions: track}
 			for range 1000 {
 				req.Events = append(req.Events, backend.EventWrite{Key: []byte("same"), Value: []byte("v"), LeaseID: 1})
-				req.WatchIndexes = append(req.WatchIndexes, &backend.WatchIndexEntry{PatternKey: []byte("p"), EventKey: []byte("same"), EventValue: []byte("v")})
 			}
 			p, err := buildCommitPlan(&req, false)
 			require.NoError(t, err)
 			// Raw invariant: one mutation + one mapping per event; tracking adds
-			// one lock per event; all 1000 watches share exactly one statement.
-			count := 2001
+			// one lock per event.
+			count := 2000
 			if track {
-				count = 3001
+				count = 3000
 			}
 			assert.Len(t, p.statements, count)
 			assert.Equal(t, count, p.queue().Len())
 			assert.Equal(t, 1000, p.eventInputCount)
-			assert.Equal(t, 1000, p.watchInputCount)
-			assert.Equal(t, 11000, p.logicalBytes)
+			assert.Equal(t, 5000, p.logicalBytes)
 		})
 	}
 }
@@ -381,21 +348,17 @@ func TestCommitPlanNilAndEmptyBytes(t *testing.T) {
 			p, err := buildCommitPlan(&backend.CommitBatchRequest{
 				TrackLiveTransitions: true,
 				Events:               []backend.EventWrite{{Key: b, Value: b}},
-				WatchIndexes:         []*backend.WatchIndexEntry{{PatternKey: b, EventKey: b, EventValue: b}},
 			}, false)
 			require.NoError(t, err)
 			batch := p.queue()
 			assert.Equal(t, b, batch.QueuedQueries[0].Arguments[0])
 			assert.Equal(t, b, batch.QueuedQueries[1].Arguments[1])
 			assert.Equal(t, b, batch.QueuedQueries[1].Arguments[2])
-			for _, i := range []int{1, 4, 6} {
-				assert.Equal(t, [][]byte{b}, batch.QueuedQueries[2].Arguments[i])
-			}
-			br := &planTestResults{t: t, want: []commitStatement{{}, {resultKind: commitTransition}, {}}, failAt: -1}
+			br := &planTestResults{t: t, want: []commitStatement{{}, {resultKind: commitTransition}}, failAt: -1}
 			result, err := p.consume(br)
 			require.NoError(t, err)
 			require.Equal(t, tt.resultKey, result.LiveTransitions[0].Key)
-			assert.Equal(t, 5*len(b), p.logicalBytes)
+			assert.Equal(t, 2*len(b), p.logicalBytes)
 			if len(b) > 0 {
 				result.LiveTransitions[0].Key[0] = 'x'
 				assert.Equal(t, []byte("key"), b)
@@ -404,9 +367,6 @@ func TestCommitPlanNilAndEmptyBytes(t *testing.T) {
 			}
 		})
 	}
-	assert.Panics(t, func() {
-		_, _ = buildCommitPlan(&backend.CommitBatchRequest{WatchIndexes: []*backend.WatchIndexEntry{nil}}, false)
-	})
 }
 
 func TestCheckedCommitAdd(t *testing.T) {
@@ -553,8 +513,8 @@ func TestCommitPlanWrapperFastPaths(t *testing.T) {
 	for _, pipeline := range []bool{false, true} {
 		t.Run(fmt.Sprintf("already committed/pipeline=%t", pipeline), func(t *testing.T) {
 			t.Parallel()
-			// Invalid watch entry must never reach the builder after committed.
-			req := &backend.CommitBatchRequest{WatchIndexes: []*backend.WatchIndexEntry{nil}}
+			// A committed transaction rejects the request before building it.
+			req := &backend.CommitBatchRequest{Events: []backend.EventWrite{{Key: []byte("k")}}}
 			var result *backend.CommitBatchResult
 			var err error
 			if pipeline {

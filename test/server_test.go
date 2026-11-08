@@ -2539,12 +2539,11 @@ func TestCompact_PrevKvPreservation(t *testing.T) {
 
 	// Use a very short compaction interval so the background worker fires quickly.
 	s, err := server.NewServer(&server.Options{
-		ListenAddress:        "127.0.0.1:0",
-		Backend:              be,
-		MaxWatchBatchSize:    1,
-		SkipInitialDiscovery: true,
-		MaxRequestBytes:      1572864,
-		CompactionInterval:   100 * time.Millisecond,
+		ListenAddress:      "127.0.0.1:0",
+		Backend:            be,
+		MaxWatchBatchSize:  1,
+		MaxRequestBytes:    1572864,
+		CompactionInterval: 100 * time.Millisecond,
 		// CompactionGap=0 uses the default (100 000) so auto-advance never fires
 		// during this short test, keeping the compacted revision under our control.
 		CompactionGap:       0,
@@ -2780,7 +2779,6 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 		Backend:                             backend,
 		MaxWatchBatchSize:                   1,
 		WatchSendWorkers:                    envInt("DOVETAIL_WATCH_SEND_WORKERS", 0),
-		SkipInitialDiscovery:                true,    // Skip initial WatchRegistry discovery for faster startup
 		MaxRequestBytes:                     1572864, // 1.5 MiB, matches etcd default
 		MaxRangeResponseBytes:               4 << 20,
 		RangeMaxInflight:                    2,
@@ -2833,10 +2831,9 @@ func mustSetupMultiPostgres(t *testing.T) *clientv3.Client {
 }
 
 // mustSetupMultiPostgresWithServers is like mustSetupMultiPostgres but also
-// returns the individual server instances. This allows integration tests to
-// inspect per-server state such as WatchRegistryStats(). Each override is
-// applied to every instance's options before it opens.
-func mustSetupMultiPostgresWithServers(t *testing.T, overrides ...func(*server.Options)) (*clientv3.Client, []*server.Server) {
+// returns the individual server instances, so integration tests can inspect
+// per-server state.
+func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*server.Server) {
 	t.Helper()
 
 	// Acquire the test lock to prevent parallel execution
@@ -2895,7 +2892,6 @@ func mustSetupMultiPostgresWithServers(t *testing.T, overrides ...func(*server.O
 			Backend:                             be,
 			MaxWatchBatchSize:                   1,
 			WatchSendWorkers:                    envInt("DOVETAIL_WATCH_SEND_WORKERS", 0),
-			SkipInitialDiscovery:                true,
 			MaxRequestBytes:                     1572864,
 			MaxRangeResponseBytes:               4 << 20,
 			RangeMaxInflight:                    2,
@@ -2916,9 +2912,6 @@ func mustSetupMultiPostgresWithServers(t *testing.T, overrides ...func(*server.O
 			opts.ClientCertAuth = true
 			opts.TrustedCAFile = tlsMat.caCertPath
 			opts.TrustedCAKeyFile = tlsMat.caKeyPath
-		}
-		for _, override := range overrides {
-			override(opts)
 		}
 		s, err := server.NewServer(opts)
 		require.NoError(t, err)
@@ -2969,23 +2962,6 @@ func waitForWatchCreated(t *testing.T, ch clientv3.WatchChan, timeout time.Durat
 		t.Fatal("timed out waiting for watch Created response")
 		return clientv3.WatchResponse{} // unreachable
 	}
-}
-
-// waitForPatternCount polls the WatchRegistryStats on a server until the
-// TotalWatches count reaches the expected value or the timeout expires.
-func waitForPatternCount(t *testing.T, s *server.Server, count int, timeout time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		stats := s.GetStore().WatchRegistryStats()
-		if stats.TotalWatches >= count {
-			t.Logf("Pattern count reached %d (target %d)", stats.TotalWatches, count)
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	stats := s.GetStore().WatchRegistryStats()
-	t.Fatalf("timed out waiting for pattern count %d, got %d", count, stats.TotalWatches)
 }
 
 // KV operation types for porcupine linearizability testing

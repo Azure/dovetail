@@ -535,7 +535,7 @@
     setText('rev-watcher-cap', data.watcher_cap_revision > 0 ? fmtNum(data.watcher_cap_revision) : '0 / no known cap');
     const watcherCapLabel = document.querySelector('#rev-watcher-cap')?.closest('tr')?.querySelector('[data-tip]');
     if (watcherCapLabel) watcherCapLabel.dataset.tip = 'Inclusive local active-watch cap for automatic compaction only. Zero can mean an active zero bound or no known cap; it does not mean no watches are blocking. Not a client ACK or a reconnect retention guarantee.';
-    const phaseNames = ['Idle', 'Tombstones', 'Watch Index', 'Events'];
+    const phaseNames = ['Idle', 'Tombstones', 'Events'];
     setText('rev-compact-phase', phaseNames[data.compaction_phase] || 'Unknown');
     setText('rev-compact-deleted', fmtCompact(data.compaction_deleted || 0));
 
@@ -710,13 +710,12 @@
       storageWaterfallChart = initChart('storage-waterfall-chart');
       if (!storageWaterfallChart) return;
     }
-    const times = [], events = [], latest = [], watch = [];
+    const times = [], events = [], latest = [];
     for (let i = 0; i < pgSizeHistory.length; i++) {
       const e = pgSizeHistory[i];
       times.push(fmtTime(e.time));
       events.push(e.kvEvents || 0);
       latest.push(e.kvLatest || 0);
-      watch.push(e.kvWatchIndex || 0);
     }
     storageWaterfallChart.setOption({
       animation: false,
@@ -738,7 +737,6 @@
       series: [
         { name: 'kv_events', type: 'line', stack: 'storage', data: events, symbol: 'none', areaStyle: { opacity: 0.45 }, lineStyle: { width: 1 }, itemStyle: { color: COLORS.warning } },
         { name: 'kv_latest', type: 'line', stack: 'storage', data: latest, symbol: 'none', areaStyle: { opacity: 0.45 }, lineStyle: { width: 1 }, itemStyle: { color: COLORS.primary } },
-        { name: 'kv_watch_index', type: 'line', stack: 'storage', data: watch, symbol: 'none', areaStyle: { opacity: 0.45 }, lineStyle: { width: 1 }, itemStyle: { color: COLORS.success } },
       ],
     });
   }
@@ -2966,12 +2964,11 @@
   function recordPGSizeHistory(sizes) {
     const s = unwrap(sizes);
     if (!s || !Array.isArray(s.tables)) return;
-    const sample = { time: new Date(), kvEvents: 0, kvLatest: 0, kvWatchIndex: 0 };
+    const sample = { time: new Date(), kvEvents: 0, kvLatest: 0 };
     for (let i = 0; i < s.tables.length; i++) {
       const t = s.tables[i];
       if (t.table_name === 'kv_events') sample.kvEvents = t.total_bytes || 0;
       else if (t.table_name === 'kv_latest') sample.kvLatest = t.total_bytes || 0;
-      else if (t.table_name === 'kv_watch_index') sample.kvWatchIndex = t.total_bytes || 0;
     }
     pgSizeHistory.push(sample);
     if (pgSizeHistory.length > MAX_HISTORY_POINTS) pgSizeHistory.shift();

@@ -37,7 +37,6 @@ func NewDBCommand() *cobra.Command {
 	cmd.AddCommand(NewDBEventsCommand())
 	cmd.AddCommand(NewDBCompactionCommand())
 	cmd.AddCommand(NewDBLeasesCommand())
-	cmd.AddCommand(NewDBWatchCommand())
 	cmd.AddCommand(NewDBResetCommand())
 	cmd.AddCommand(NewDBFencingInitCommand())
 

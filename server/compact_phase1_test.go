@@ -56,8 +56,7 @@ func phase1PoolTraced(t *testing.T, tracer pgx.QueryTracer) (context.Context, *p
 	_, err = pool.Exec(ctx, `CREATE TABLE kv_latest (
 		key BYTEA PRIMARY KEY, revision BIGINT NOT NULL, event_type SMALLINT NOT NULL,
 		event_id BIGINT NOT NULL, prev_event_id BIGINT NOT NULL DEFAULT 0);
-		CREATE TABLE kv_events (key BYTEA, revision BIGINT, event_id BIGINT, prev_event_id BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(revision,event_id));
-		CREATE TABLE kv_watch_index (revision BIGINT, prev_event_id BIGINT)`)
+		CREATE TABLE kv_events (key BYTEA, revision BIGINT, event_id BIGINT, prev_event_id BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(revision,event_id))`)
 	require.NoError(t, err)
 	return ctx, pool
 }
@@ -81,8 +80,7 @@ func TestCompactionPhase1DeferredFrontier(t *testing.T) {
 			t.Parallel()
 			ctx, pool := phase1Pool(t)
 			_, err := pool.Exec(ctx, `INSERT INTO kv_latest VALUES ('A',5,1,5,0),('B',6,1,6,0),('C',10,1,10,0),('D',1,0,1,0);
-				INSERT INTO kv_events VALUES ('A',5,5),('Z',7,7);
-				INSERT INTO kv_watch_index VALUES (6,0)`)
+				INSERT INTO kv_events VALUES ('A',5,5),('Z',7,7)`)
 			require.NoError(t, err)
 			writer, err := pool.Begin(ctx)
 			require.NoError(t, err)
@@ -97,11 +95,10 @@ func TestCompactionPhase1DeferredFrontier(t *testing.T) {
 			require.NoError(t, short.Err(), "locked rows must be skipped, not waited on")
 			require.Equal(t, int64(3), s.lastCleanedRevision.Load())
 			require.Equal(t, int64(1), s.compactionDeletedTotal.Load())
-			var latest, events, watches int
-			require.NoError(t, pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM kv_latest),(SELECT count(*) FROM kv_events),(SELECT count(*) FROM kv_watch_index)`).Scan(&latest, &events, &watches))
+			var latest, events int
+			require.NoError(t, pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM kv_latest),(SELECT count(*) FROM kv_events)`).Scan(&latest, &events))
 			require.Equal(t, 3, latest)
-			require.Equal(t, 2, events, "Phase 3 must not run after deferral")
-			require.Equal(t, 1, watches, "Phase 2 must not run after deferral")
+			require.Equal(t, 2, events, "Phase 2 must not run after deferral")
 			if resurrect {
 				_, err = writer.Exec(ctx, "UPDATE kv_latest SET revision=20,event_type=0 WHERE key='A'")
 				require.NoError(t, err)
@@ -289,9 +286,9 @@ func (r *sweepCursorTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, da
 
 func (r *sweepCursorTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-// Phase 3 pages past the events it keeps instead of rescanning them in every
+// Phase 2 pages past the events it keeps instead of rescanning them in every
 // later batch, and still deletes everything eligible.
-func TestCompactionPhase3PagesPastKeptEvents(t *testing.T) {
+func TestCompactionPhase2PagesPastKeptEvents(t *testing.T) {
 	t.Parallel()
 	tracer := &sweepCursorTracer{}
 	ctx, pool := phase1PoolTraced(t, tracer)

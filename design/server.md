@@ -44,13 +44,13 @@ The watch API lets clients subscribe to changes on a key or prefix starting from
 
 First, if the requested start revision is in the past, the server replays historical events from the cache or database. Once replay catches up to the present, the watcher is handed off to the broadcaster.
 
-The broadcaster consolidates watchers by pattern — all watchers on the same key or prefix share a single pattern poller goroutine. Each poller wakes on either a direct notification from the write path or a short timer fallback, queries the watch index for new events, and then fans out the results to its watchers entirely in memory. A concurrency semaphore bounds the number of pollers that can query PostgreSQL simultaneously.
+The broadcaster runs a single tailer per instance. The tailer wakes on a watermark advance or a short timer fallback, reads every new event from `kv_events` once, in revision order, and fans each event out to the matching watchers entirely in memory. A watcher that falls behind leaves the tailer and catches up from history on its own, so a slow client never holds back the others.
 
-This architecture completely decouples watcher count from database load. A thousand watchers on the same prefix result in one database query per poll cycle, with the fan-out to individual watchers happening through in-memory channel writes. Adding more watchers increases CPU work for event matching and delivery, but adds zero additional PostgreSQL connections or queries. The dedicated watch polling pool ensures that even under heavy watch load, read and write connections remain unaffected.
+This architecture completely decouples watcher count from database load. Any number of watchers result in one database query per tailer read, with the fan-out to individual watchers happening through in-memory channel writes. Adding more watchers increases CPU work for event matching and delivery, but adds zero additional PostgreSQL connections or queries. Because delivery reads the event log itself, a write made on one instance reaches matching watchers on every instance without any write-time coordination.
 
-## Watch Registry
+## Compaction Acknowledgement
 
-In a multi-instance deployment, a client may create a watch on one instance while the relevant write happens on another. The watch registry solves this by maintaining a shared index in PostgreSQL of which instances are watching which key patterns. Each instance periodically heartbeats its registrations and scans for new events matching its watchers. A TTL-based cleanup removes stale registrations from instances that have stopped heartbeating.
+In a multi-instance deployment, each instance heartbeats a row in `watch_registry_ack` and records the compacted revision it has applied. A compaction does not return until every instance with a fresh heartbeat has acknowledged it. A TTL-based cleanup removes rows of instances that have stopped heartbeating.
 
 ## Compare-and-Swap Transactions
 

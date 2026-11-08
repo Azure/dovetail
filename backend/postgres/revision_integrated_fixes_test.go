@@ -91,7 +91,6 @@ func TestRevisionCoreExpiryAllOrNothing(t *testing.T) {
 					require.NoError(t, err)
 				}
 				req := &backend.CommitBatchRequest{RevisionToken: r.Token, Events: []backend.EventWrite{{Key: []byte(prefix + "key"), Revision: r.Start, ModRevision: r.Start, IsDelete: true, LeaseID: 123}}, LeaseExpiryDeletes: []int64{123}}
-				req.WatchIndexes = []*backend.WatchIndexEntry{{PatternType: backend.WatchPatternExact, PatternKey: []byte(prefix + "key"), EventKey: []byte(prefix + "key"), Revision: r.Start, Sequence: 1, EventType: backend.EventTypeDelete}}
 				if mode == "duplicate" {
 					req.LeaseExpiryDeletes = append(req.LeaseExpiryDeletes, 123)
 				}
@@ -109,8 +108,6 @@ func TestRevisionCoreExpiryAllOrNothing(t *testing.T) {
 				require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM kv_events`).Scan(&count))
 				require.Zero(t, count)
 				require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM kv_key_leases`).Scan(&count))
-				require.Zero(t, count)
-				require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM kv_watch_index`).Scan(&count))
 				require.Zero(t, count)
 				if mode == "renewed_in_batch" {
 					var expired bool

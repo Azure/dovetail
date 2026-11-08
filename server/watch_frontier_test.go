@@ -15,7 +15,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
@@ -102,64 +101,6 @@ func TestFrontierCursorOrdering(t *testing.T) {
 	assert.Equal(t, int64(10), rev)
 	assert.Zero(t, seq)
 	assert.Zero(t, w.DeliveryCertificate(20), "cursor setters are not source proof")
-	partial := NewWatcherInfo(2, 1, nil, nil, false, false, nil)
-	defer partial.Cancel()
-	partial.SetLastDeliveredCursor(10, 5)
-	for _, watchers := range [][]*WatcherInfo{{w, partial}, {partial, w}} {
-		r, s := minWatcherCursor(watchers)
-		assert.Equal(t, int64(10), r)
-		assert.Equal(t, int64(5), s)
-		r, s = minimumWatcherCursor(watchers, false)
-		assert.Equal(t, int64(10), r)
-		assert.Equal(t, int64(5), s)
-	}
-}
-
-func TestFrontierLivePagesAtSafe(t *testing.T) {
-	t.Parallel()
-	var calls int
-	storage := &mockBackendSnapshot{scanWatchIndexFn: func(_ context.Context, _ backend.WatchPatternType, _ []byte, from, through, after int64, limit int) (backend.WatchIndexIterator, error) {
-		calls++
-		require.Equal(t, int64(10), through)
-		var entries []backend.WatchIndexEntry
-		for seq := int64(1); seq <= 7 && len(entries) < limit; seq++ {
-			if from <= 10 && seq > after {
-				entries = append(entries, backend.WatchIndexEntry{Revision: 10, Sequence: seq, ModRevision: 9, EventKey: []byte("key")})
-			}
-		}
-		return newMockWatchIndexIterator(entries), nil
-	}}
-	b := NewBroadcaster(&mockBroadcasterStorer{safeRevisionFn: func() int64 { return 10 }, snapshotFn: func(context.Context) (*Snapshot, error) { return NewSnapshot(storage), nil }}).(*DefaultBroadcaster)
-	b.watchIndexScanLimit = 2
-	w := NewWatcherInfo(1, 1, nil, nil, false, false, nil)
-	complete := NewWatcherInfo(2, 1, nil, nil, false, false, nil)
-	defer w.Cancel()
-	defer complete.Cancel()
-	complete.SetLastDeliveredCursor(10, 0)
-	complete.advanceProducerComplete(10)
-	p := &patternPoller{watchers: map[*WatcherInfo]struct{}{w: {}, complete: {}}}
-	for page := range 4 {
-		result, err := b.pollEventsForPattern(t.Context(), p)
-		require.NoError(t, err)
-		assert.True(t, result.minCursorAdvanced)
-		assert.Equal(t, page < 3, result.hasMore)
-		wantC := int64(9)
-		if page == 3 {
-			wantC = 10
-		}
-		assert.Equal(t, wantC, w.producerComplete)
-	}
-	assert.Equal(t, 4, calls)
-	assert.Len(t, w.ch, 7)
-	assert.Empty(t, complete.ch, "complete sibling must not duplicate revision 10")
-	assert.Equal(t, int64(9), w.DeliveryCertificate(10))
-	for range 7 {
-		msg, ok := w.tryReceive()
-		require.True(t, ok)
-		assert.Equal(t, int64(10), msg.storageRevision)
-		w.completeDelivery([]int64{msg.storageRevision})
-	}
-	assert.Equal(t, int64(10), w.DeliveryCertificate(10))
 }
 
 func TestFrontierSendOwnership(t *testing.T) {
@@ -282,56 +223,6 @@ func TestFrontierCompactionPresenceAndInitialization(t *testing.T) {
 			b.Unregister(id)
 			_, present = b.MinActiveCompactionBound()
 			assert.False(t, present)
-		})
-	}
-}
-
-func TestFrontierLiveProof(t *testing.T) {
-	t.Parallel()
-	for _, mode := range []string{"empty", "filtered", "full", "error", "blocked"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
-			entries := []backend.WatchIndexEntry{{Revision: 10, Sequence: 1, ModRevision: 9, EventKey: []byte("key")}}
-			if mode == "empty" {
-				entries = nil
-			}
-			storage := &mockBackendSnapshot{scanWatchIndexFn: func(context.Context, backend.WatchPatternType, []byte, int64, int64, int64, int) (backend.WatchIndexIterator, error) {
-				if mode == "error" {
-					return &mockWatchIndexIterator{nextErr: errors.New("scan error")}, nil
-				}
-				return newMockWatchIndexIterator(entries), nil
-			}}
-			b := NewBroadcaster(&mockBroadcasterStorer{safeRevisionFn: func() int64 { return 20 }, snapshotFn: func(context.Context) (*Snapshot, error) { return NewSnapshot(storage), nil }}).(*DefaultBroadcaster)
-			if mode == "full" {
-				b.watchIndexScanLimit = 1
-			}
-			w := NewWatcherInfo(1, 1, nil, nil, false, false, nil)
-			defer w.Cancel()
-			w.advanceProducerComplete(4)
-			if mode == "filtered" {
-				w.filters = []mvccpb.Event_EventType{mvccpb.DELETE}
-			}
-			if mode == "blocked" {
-				w.ch = make(chan watchEvent, 1)
-				require.True(t, w.tryPublish(frontierEvent(5, 5)))
-			}
-			_, err := b.pollEventsForWatcher(t.Context(), w)
-			if mode == "error" {
-				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
-			}
-			want := int64(20)
-			switch mode {
-			case "full":
-				want = 9
-			case "error", "blocked":
-				want = 4
-			}
-			assert.Equal(t, want, w.producerComplete)
-			if mode == "filtered" || mode == "empty" || mode == "error" {
-				assert.Empty(t, w.outstanding)
-			}
 		})
 	}
 }
@@ -571,8 +462,8 @@ func TestFrontierReplayPageProofAndEndMarker(t *testing.T) {
 	}
 	require.NotNil(t, marker)
 	assert.Equal(t, int64(20), marker.progressComplete)
-	assert.False(t, w.isReplaying())
-	assert.NotNil(t, w.patternPoller.Load())
+	require.Eventually(t, func() bool { return !w.isReplaying() && tailerHas(b, w) }, 5*time.Second, time.Millisecond,
+		"replayed watcher joins the tailer")
 	assert.Equal(t, int64(9), w.DeliveryCertificate(20), "dequeued replay remains outstanding")
 	w.completeDelivery([]int64{10, 10, 10, 10, 10})
 	assert.Equal(t, int64(20), w.DeliveryCertificate(20))

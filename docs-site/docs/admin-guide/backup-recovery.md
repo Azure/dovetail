@@ -102,7 +102,7 @@ This streams the snapshot file to the server via gRPC. The server:
 1. Pauses all client transactions (Put/Delete/Txn return `UNAVAILABLE`)
 2. Clears all existing data
 3. Restores keys, leases, and metadata from the snapshot
-4. Reinitializes in-memory state (revision sequencer, watch registry)
+4. Reinitializes in-memory state (revision sequencer)
 5. Resumes normal operations
 
 **Flags:**
@@ -137,7 +137,7 @@ When restoring via gRPC to a running server:
 3. **Data clear** — All tables are truncated: `kv_events`, `kv_latest`, `kv_leases`, `kv_key_leases`, `kv_compaction`, watch tables.
 4. **Data insert** — Keys, leases, and metadata are inserted from the snapshot in a single transaction.
 5. **Sequence reset** — PostgreSQL sequences and `revision_watermark` are set to match the restored max revision.
-6. **State reinit** — The revision sequencer, watch registry, and sequence manager are reinitialized from the new database state.
+6. **State reinit** — The revision sequencer and sequence manager are reinitialized from the new database state.
 7. **Resume** — The `restoring` flag is cleared. Normal operations resume.
 
 **Important:** Existing watch streams will be disrupted. Clients should handle disconnects and reconnect.
@@ -410,5 +410,5 @@ pg_restore -d dovetail -n tenant_prod prod_backup.dump
 After restore:
 - Revision numbers continue from the restored state
 - New writes receive revisions higher than the snapshot's max revision
-- Watches need to reconnect (the watch registry is cleared during restore)
+- Watches need to reconnect
 - Clients should handle `ErrCompacted` for revisions below the compacted revision

@@ -281,7 +281,7 @@ func TestReplayHistoricalEvents_ReplayCursorFailure(t *testing.T) {
 			b.wg.Wait()
 			require.Len(t, w2.cancelCh, 1)
 			assert.ErrorIs(t, <-w2.cancelCh, etcderrors.ErrGRPCWatchCanceled)
-			assert.Nil(t, w2.patternPoller.Load())
+			assert.False(t, tailerHas(b, w2))
 			assert.False(t, w2.isReplaying())
 			assert.Len(t, w2.ch, wantDelivered)
 			assert.Less(t, w2.LastDeliveredRevision(), int64(20))
@@ -325,11 +325,9 @@ func TestReplayPageAdmissionFairness(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
 		name   string
-		moving bool
 		cancel bool
 	}{
 		{name: "multipage replay yields after each page"},
-		{name: "finite advancing safe watermark passes yield", moving: true},
 		{name: "cancelling multipage replay releases page", cancel: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -341,13 +339,6 @@ func TestReplayPageAdmissionFairness(t *testing.T) {
 			a := NewWatcherInfo(1, 5, []byte("/key/"), []byte("/key0"), false, false, nil)
 			other := NewWatcherInfo(2, 5, []byte("/other"), nil, false, false, nil)
 			events := replayCursorEvents(5)
-			if tt.moving {
-				events = replayCursorEvents(9)
-				for i := 5; i < len(events); i++ {
-					events[i].Revision = int64(20 + 10*((i-5)/2))
-					events[i].ModRevision = events[i].Revision
-				}
-			}
 			var safe atomic.Int64
 			safe.Store(10)
 			entered := make(chan replayCharacterizationScan)
@@ -425,14 +416,6 @@ func TestReplayPageAdmissionFairness(t *testing.T) {
 				{min: 10, max: 10, after: 102, limit: 2, raw: 2},
 				{min: 10, max: 10, after: 104, limit: 2, raw: 1},
 			}
-			if tt.moving {
-				wantCalls = append(wantCalls,
-					replayCursorCall{min: 11, max: 20, limit: 2, raw: 2},
-					replayCursorCall{min: 20, max: 20, after: 107, limit: 2},
-					replayCursorCall{min: 21, max: 30, limit: 2, raw: 2},
-					replayCursorCall{min: 30, max: 30, after: 109, limit: 2},
-				)
-			}
 			aDone := startReplay(aCtx, a)
 			var otherDone <-chan struct{}
 			var scans []replayCharacterizationScan
@@ -457,18 +440,6 @@ func TestReplayPageAdmissionFairness(t *testing.T) {
 				if tt.cancel && i == len(wantCalls)-1 {
 					cancelA() // Leave the scan gated to exercise cancellation-aware release.
 					break
-				}
-				if wantCalls[i].raw < b.watchIndexScanLimit {
-					if tt.moving && wantCalls[i].max < 30 {
-						safe.Store(wantCalls[i].max + 10)
-					}
-					// A notification with unchanged SafeRevision ends the final pass
-					// without relying on the production settle timer.
-					select {
-					case watermarks <- safe.Load():
-					case <-ctx.Done():
-						t.Fatal("replay did not consume the previous watermark: ", ctx.Err())
-					}
 				}
 				close(scan.release)
 				if i == 0 {
@@ -650,7 +621,6 @@ func TestReplayPageSubscriptionsGap(t *testing.T) {
 	w := NewWatcherInfo(1, 5, nil, nil, false, false, nil)
 	aDone := startPageReplay(t, b, t.Context(), w)
 	a1 := waitReplayScan(t, entered)
-	assertReplaySubscriptions(t, store, 1, 0, 1)
 
 	// B is an actual queued replay, not a synthetic semaphore occupant.
 	other := NewWatcherInfo(2, 5, []byte("/other"), nil, false, false, nil)
@@ -658,33 +628,27 @@ func TestReplayPageSubscriptionsGap(t *testing.T) {
 	defer cancelB()
 	bDone := startPageReplay(t, b, bCtx, other)
 	waitReplayAdmission(t, b.replayAdmission, 1, 1)
-	assertReplaySubscriptions(t, store, 1, 0, 1)
 	close(a1.release)
 	b1 := waitReplayScan(t, entered)
 	require.Equal(t, other.Key(), b1.call.key)
 	waitReplayAdmission(t, b.replayAdmission, 1, 1)
-	assertReplaySubscriptions(t, store, 2, 1, 1)
 	// Advance while A is unsubscribed. There can be no notification for A.
 	store.safe.Store(20)
 	cancelB()
 	require.ErrorIs(t, waitPageReplay(t, bDone), context.Canceled)
 	a2 := waitReplayScan(t, entered)
 	require.Equal(t, replayCursorCall{min: 10, max: 10, after: 102, limit: 2}, a2.call)
-	assertReplaySubscriptions(t, store, 3, 2, 1)
 	close(a2.release)
 	a3 := waitReplayScan(t, entered)
 	require.Equal(t, replayCursorCall{min: 10, max: 10, after: 104, limit: 2}, a3.call)
-	assertReplaySubscriptions(t, store, 4, 3, 1)
 	close(a3.release)
 	// A remembered the gap advance through every remaining page of H=10,
 	// and re-enters FIFO to scan (H,20] without needing a settle notification.
 	a4 := waitReplayScan(t, entered)
 	require.Equal(t, replayCursorCall{min: 11, max: 20, limit: 2}, a4.call)
-	assertReplaySubscriptions(t, store, 5, 4, 1)
-	store.notify(-1, false) // Stale payload must trigger an authoritative read.
 	close(a4.release)
 	require.NoError(t, waitPageReplay(t, aDone))
-	assertReplaySubscriptions(t, store, 5, 5, 0)
+	assertReplaySubscriptions(t, store, 0, 0, 0) // Replay pages hold no watermark subscription.
 	waitReplayAdmission(t, b.replayAdmission, 0, 0)
 	for _, e := range events {
 		msg, ok := w.tryReceive()
@@ -698,85 +662,11 @@ func TestReplayPageSubscriptionsGap(t *testing.T) {
 	}
 }
 
-func TestReplayPageSubscriptionSettle(t *testing.T) {
-	t.Parallel()
-	for _, mode := range []string{"unchanged notification", "coalesced stale advance", "closed", "closed advance", "nil", "unnotified timeout", "replay cancellation", "watcher cancellation"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
-			entered := make(chan replayCharacterizationScan)
-			store := &replayPageStore{mode: mode, mockBroadcasterStorer: &mockBroadcasterStorer{
-				snapshotFn: func(context.Context) (*Snapshot, error) {
-					return NewSnapshot(&replayCharacterizationSnapshot{
-						replayCursorSnapshot: &replayCursorSnapshot{&replayLegacySnapshot{}}, entered: entered,
-					}), nil
-				},
-			}}
-			store.safe.Store(10)
-			b := NewBroadcaster(store).(*DefaultBroadcaster)
-			b.replayAdmission = newReplayAdmission(1)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			w := NewWatcherInfo(1, 5, nil, nil, false, false, nil)
-			done := startPageReplay(t, b, ctx, w)
-			scan := waitReplayScan(t, entered)
-			advance := mode == "coalesced stale advance" || mode == "closed advance"
-			if advance || mode == "unnotified timeout" {
-				store.safe.Store(20)
-			}
-			switch mode {
-			case "unchanged notification", "coalesced stale advance":
-				store.notify(-1, false)
-				store.notify(-2, false)
-			case "closed", "closed advance":
-				store.notify(0, true)
-			}
-			close(scan.release)
-			if advance {
-				next := waitReplayScan(t, entered)
-				require.Equal(t, int64(11), next.call.min)
-				require.Equal(t, int64(20), next.call.max)
-				assertReplaySubscriptions(t, store, 2, 1, 1)
-				store.notify(0, false)
-				close(next.release)
-			}
-			if mode == "replay cancellation" || mode == "watcher cancellation" {
-				// Slot release proves DB work and publication ended before cancel.
-				waitReplayAdmission(t, b.replayAdmission, 0, 0)
-				assertReplaySubscriptions(t, store, 1, 0, 1)
-				if mode == "replay cancellation" {
-					cancel()
-				} else {
-					w.Cancel()
-				}
-				require.ErrorIs(t, waitPageReplay(t, done), context.Canceled)
-			} else {
-				require.NoError(t, waitPageReplay(t, done))
-			}
-			wantSubscriptions := 1
-			if advance {
-				wantSubscriptions = 2
-			}
-			wantUnsubscribed := wantSubscriptions
-			if mode == "nil" {
-				wantUnsubscribed = 0
-			}
-			assertReplaySubscriptions(t, store, wantSubscriptions, wantUnsubscribed, 0)
-			waitReplayAdmission(t, b.replayAdmission, 0, 0)
-			wantRevision := int64(10)
-			if advance {
-				wantRevision = 20
-			}
-			assert.Equal(t, wantRevision, w.LastDeliveredRevision())
-			if mode == "nil" || mode == "unnotified timeout" {
-				store.mu.Lock()
-				assert.Equal(t, 1, store.reads, "timeout must not sample an unnotified advance")
-				store.mu.Unlock()
-			}
-		})
-	}
-}
-
-func TestReplayPageReleasedBeforeSettle(t *testing.T) {
+// TestReplayPageExhaustionLeavesAdvanceToTailer verifies that a replay pass
+// that observed no advance returns as soon as it is exhausted: it neither
+// subscribes nor settles, and an advance after its watermark sample is left
+// to the tailer the watcher joins next.
+func TestReplayPageExhaustionLeavesAdvanceToTailer(t *testing.T) {
 	t.Parallel()
 	entered := make(chan replayCharacterizationScan)
 	store := &replayPageStore{mockBroadcasterStorer: &mockBroadcasterStorer{
@@ -789,30 +679,16 @@ func TestReplayPageReleasedBeforeSettle(t *testing.T) {
 	store.safe.Store(10)
 	b := NewBroadcaster(store).(*DefaultBroadcaster)
 	b.replayAdmission = newReplayAdmission(1)
-	a := NewWatcherInfo(1, 5, []byte("A"), nil, false, false, nil)
-	aDone := startPageReplay(t, b, t.Context(), a)
-	aScan := waitReplayScan(t, entered)
-	bw := NewWatcherInfo(2, 5, []byte("B"), nil, false, false, nil)
-	bDone := startPageReplay(t, b, t.Context(), bw)
-	waitReplayAdmission(t, b.replayAdmission, 1, 1)
-	assertReplaySubscriptions(t, store, 1, 0, 1)
-	close(aScan.release)
-	bScan := waitReplayScan(t, entered)
-	require.Equal(t, bw.Key(), bScan.call.key)
-	// Two subscriptions with K=1: A retains only its settle subscription and
-	// B owns the page slot. No strict subscriber-count bound is asserted.
-	assertReplaySubscriptions(t, store, 2, 0, 2)
-	select {
-	case <-aDone:
-		t.Fatal("A should still be settling while B enters storage")
-	default:
-	}
-	store.notify(10, false)
-	close(bScan.release)
-	require.NoError(t, waitPageReplay(t, aDone))
-	require.NoError(t, waitPageReplay(t, bDone))
-	assertReplaySubscriptions(t, store, 2, 2, 0)
+	w := NewWatcherInfo(1, 5, nil, nil, false, false, nil)
+	done := startPageReplay(t, b, t.Context(), w)
+	scan := waitReplayScan(t, entered)
+	require.Equal(t, int64(10), scan.call.max)
+	store.safe.Store(20) // After the pass sampled its watermark.
+	close(scan.release)
+	require.NoError(t, waitPageReplay(t, done))
+	assertReplaySubscriptions(t, store, 0, 0, 0)
 	waitReplayAdmission(t, b.replayAdmission, 0, 0)
+	assert.Equal(t, int64(10), w.LastDeliveredRevision())
 }
 
 type replayCloseGateSnapshot struct {
@@ -878,7 +754,7 @@ func TestReplayPageLeaseCoversCloseAndPublication(t *testing.T) {
 	c := NewWatcherInfo(3, 5, nil, nil, false, false, nil)
 	cDone := startPageReplay(t, b, ctx, c)
 	waitReplayAdmission(t, b.replayAdmission, 2, 1)
-	assertReplaySubscriptions(t, store, 2, 0, 2)
+	assertReplaySubscriptions(t, store, 0, 0, 0)
 	assert.Equal(t, int64(2), snapshots.Load(), "Close still owns both page slots")
 	assert.Empty(t, a.ch)
 	assert.Empty(t, bw.ch)
@@ -900,7 +776,7 @@ func TestReplayPageLeaseCoversCloseAndPublication(t *testing.T) {
 	require.ErrorIs(t, waitPageReplay(t, aDone), context.Canceled)
 	bw.Cancel()
 	require.ErrorIs(t, waitPageReplay(t, bDone), context.Canceled)
-	assertReplaySubscriptions(t, store, 3, 3, 0)
+	assertReplaySubscriptions(t, store, 0, 0, 0)
 	waitReplayAdmission(t, b.replayAdmission, 0, 0)
 }
 
@@ -923,7 +799,7 @@ func TestReplayPageWatcherCancellationWaitsForDatabase(t *testing.T) {
 	w.Cancel()
 	next := startReplayAcquire(t, b.replayAdmission, t.Context(), t.Context())
 	waitReplayAdmission(t, b.replayAdmission, 1, 1)
-	assertReplaySubscriptions(t, store, 1, 0, 1)
+	assertReplaySubscriptions(t, store, 0, 0, 0)
 	select {
 	case <-done:
 		t.Fatal("watcher cancellation must not release admission while DB work is running")
@@ -935,7 +811,7 @@ func TestReplayPageWatcherCancellationWaitsForDatabase(t *testing.T) {
 	assert.Equal(t, 1, scan.storage.closeCount)
 	assert.Empty(t, w.ch, "successful DB result after watcher cancellation must be discarded")
 	assert.Less(t, w.DeliveryCertificate(20), int64(10))
-	assertReplaySubscriptions(t, store, 1, 1, 0)
+	assertReplaySubscriptions(t, store, 0, 0, 0)
 	waitReplayAdmission(t, b.replayAdmission, 0, 0)
 }
 
@@ -960,7 +836,7 @@ func TestReplayPageFinalizerHoldsNoLease(t *testing.T) {
 	b.sendReadyHook = func(got *WatcherInfo) {
 		assert.Same(t, w, got)
 		assert.True(t, got.isReplaying(), "marker is published before the live transition")
-		assert.Nil(t, got.patternPoller.Load())
+		assert.False(t, tailerHas(b, got))
 		marker <- struct{}{}
 	}
 	var workers sync.WaitGroup
@@ -1001,8 +877,9 @@ func TestReplayPageFinalizerHoldsNoLease(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("live transition did not finish")
 	}
-	assert.False(t, w.isReplaying())
-	assert.NotNil(t, w.patternPoller.Load())
+	// The watcher is handed to the tailer, which (not running here) clears
+	// replaying when it admits it.
+	assert.True(t, tailerHas(b, w))
 	assert.Equal(t, ReplayStats{}, b.ReplayStats())
 }
 
@@ -1037,7 +914,7 @@ func TestReplayPageFailureCleansSubscription(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			require.ErrorIs(t, b.sendHistoricalEvents(ctx, w), failure)
-			assertReplaySubscriptions(t, store, 1, 1, 0)
+			assertReplaySubscriptions(t, store, 0, 0, 0)
 			waitReplayAdmission(t, b.replayAdmission, 0, 0)
 			wantClose, wantEvents := 1, 0
 			if mode == "snapshot" {
@@ -1079,7 +956,7 @@ func TestReplayPageAdmissionPrecedesFutureCheck(t *testing.T) {
 			} else {
 				lease.release()
 				require.NoError(t, waitPageReplay(t, done))
-				assertReplaySubscriptions(t, store, 1, 1, 0)
+				assertReplaySubscriptions(t, store, 0, 0, 0)
 				assert.Equal(t, int64(20), w.DeliveryCertificate(20))
 			}
 			lease.release()
@@ -1118,11 +995,8 @@ func TestReplayPageCapacityLimit(t *testing.T) {
 			for range tt.prefill {
 				require.True(t, w.tryPublish(progressEvent()))
 			}
-			page, sub, err := b.admitReplayPage(t.Context(), w, 5, 0, 0, true)
+			page, err := b.admitReplayPage(t.Context(), w, 5, 0, 0, true)
 			require.NoError(t, err)
-			if sub != nil {
-				store.UnsubscribeWatermark(sub)
-			}
 			require.Equal(t, []replayCursorCall{{min: 5, max: 20, limit: tt.limit, raw: min(tt.limit, tt.count)}}, storage.calls)
 			require.Equal(t, 1, storage.closeCount)
 			require.Equal(t, tt.count >= tt.limit, page.full)
@@ -1187,14 +1061,14 @@ func TestReplayPageCapacityWait(t *testing.T) {
 					// All rows consume SQL limit even when none consume channel slots.
 					require.Len(t, storage.calls, 2)
 					require.Zero(t, storage.calls[1].raw)
-					cancel() // End settle without creating a live poller in this unit test.
+					cancel()
 				} else {
 					wantScans := 0
 					if exact {
 						wantScans = 1
 					}
 					require.Len(t, storage.calls, wantScans)
-					assertReplaySubscriptions(t, store, wantScans, wantScans, 0)
+					assertReplaySubscriptions(t, store, 0, 0, 0)
 					for range 29 {
 						time.Sleep(time.Second)
 						w.RecordDrain() // Stale notifications do not reset the 30s deadline.
@@ -1241,7 +1115,10 @@ func TestReplayPageCapacityWait(t *testing.T) {
 					require.Equal(t, ReplayStats{}, b.ReplayStats())
 					require.Empty(t, w.cancelCh)
 				}
-				require.Nil(t, w.patternPoller.Load())
+				// Replay that completed its exhaustion hands the watcher to the
+				// tailer; every other outcome leaves it out of live delivery.
+				completed := mode == "exact full drain" || mode == "filtered exact full"
+				require.Equal(t, completed, tailerHas(b, w))
 				waitReplayAdmission(t, b.replayAdmission, 0, 0)
 			})
 		})
@@ -1276,7 +1153,7 @@ func TestReplayPageCapacityRecheckedAfterFIFO(t *testing.T) {
 		require.True(t, ok)
 		synctest.Wait()
 		require.NoError(t, <-done)
-		assertReplaySubscriptions(t, store, 1, 1, 0)
+		assertReplaySubscriptions(t, store, 0, 0, 0)
 	})
 }
 
@@ -1312,8 +1189,8 @@ func TestReplayPageUnexpectedPublicationFailure(t *testing.T) {
 			require.Equal(t, want, b.ReplayStats(), "rejection must fail immediately, not fall back to a delivery timeout")
 			require.Equal(t, int64(4), w.producerComplete)
 			require.Equal(t, 1, w.outstanding[10].count, "rejected row creates no obligation")
-			require.Nil(t, w.patternPoller.Load())
-			assertReplaySubscriptions(t, store, 1, 1, 0)
+			require.False(t, tailerHas(b, w))
+			assertReplaySubscriptions(t, store, 0, 0, 0)
 			waitReplayAdmission(t, b.replayAdmission, 0, 0)
 		})
 	}

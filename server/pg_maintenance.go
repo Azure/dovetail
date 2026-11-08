@@ -101,7 +101,6 @@ var maintenanceTables = []string{
 	"kv_events",
 	"kv_latest",
 	"kv_leases",
-	"kv_watch_index",
 }
 
 // maintenanceIndexes is the list of indexes the maintenance worker monitors.
@@ -112,8 +111,6 @@ var maintenanceIndexes = []string{
 	"kv_events_event_id_idx",
 	"kv_leases_expires_at_idx",
 	"kv_key_leases_key_idx",
-	"kv_watch_index_scan_idx",
-	"kv_watch_index_revision_idx",
 }
 
 // TableStats holds pg_stat_user_tables metrics for a single table.

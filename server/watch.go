@@ -27,11 +27,6 @@ import (
 )
 
 const (
-	// defaultWatchSyncTimeout is the default maximum time to wait for peer instances
-	// to acknowledge a new watch pattern before sending the Created response.
-	// Fail-open: if peers don't ack in time, the watch proceeds with a warning.
-	defaultWatchSyncTimeout = 2 * time.Second
-
 	// sendTimeout is the maximum time to wait for a gRPC Send to complete.
 	// When HTTP/2 flow control backpressure blocks Send (via writeQuota.get()),
 	// the entire watch pipeline stalls. This timeout breaks the deadlock by
@@ -122,11 +117,9 @@ type watchCloseRequest struct {
 // activeWatch is owned and finalized by watchSession. Delivery goroutines only
 // read its atomic gates and may request closure; they never unregister it.
 type activeWatch struct {
-	id       int64
-	key      []byte
-	rangeEnd []byte
-	watcher  *WatcherInfo
-	session  *watchSession
+	id      int64
+	watcher *WatcherInfo
+	session *watchSession
 
 	created        atomic.Bool
 	delivering     atomic.Bool
@@ -340,58 +333,8 @@ func (ws *watchSession) handleRequest(req *etcdserverpb.WatchRequest) error {
 			return nil
 		}
 
-		// With index polling, register the watch pattern in the registry for
-		// write-time indexing: every writer then records matching events in
-		// kv_watch_index. version > 0 means a new pattern was created;
-		// version == 0 means refcount increment. The tailer reads kv_events,
-		// so it needs no registration.
-		var patternVersion int64
-		var registrationErr error
-		if s.watchIndexPolling() {
-			switch {
-			case len(t.CreateRequest.RangeEnd) == 0:
-				patternVersion, registrationErr = s.store.RegisterExactWatch(t.CreateRequest.Key)
-			case isPrefixWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd):
-				patternVersion, registrationErr = s.store.RegisterPrefixWatch(t.CreateRequest.Key)
-			default: // range watch [start, end)
-				patternVersion, registrationErr = s.store.RegisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
-			}
-		}
-
-		if registrationErr != nil {
-			return status.Error(codes.Unavailable, "watch pattern registration failed")
-		}
-
-		// Wait for peer instances to acknowledge the new pattern before
-		// sending the Created response. This prevents a race where an event
-		// arrives at a peer that hasn't yet loaded the new watch pattern.
-		// Skipped when patternVersion == 0 (refcount increment — peers already know).
 		var fence int64
-		if patternVersion > 0 {
-			syncTimeout := s.opts.WatchSyncTimeout
-			if syncTimeout <= 0 {
-				syncTimeout = defaultWatchSyncTimeout
-			}
-			store := s.store.(*Store)
-			wr := store.watchRegistry
-			err := wr.WaitForPeerAck(ws.w.Context(), patternVersion, syncTimeout)
-			if err == nil {
-				// Writes that matched patterns before every instance installed
-				// this one have no index row for it; all are allocated below
-				// the fence, so the watcher reads history through it.
-				fence, err = s.allocateRevisionFence()
-			}
-			if err != nil {
-				if len(t.CreateRequest.RangeEnd) == 0 {
-					s.store.UnregisterExactWatch(t.CreateRequest.Key)
-				} else if isPrefixWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd) {
-					s.store.UnregisterPrefixWatch(t.CreateRequest.Key)
-				} else {
-					s.store.UnregisterRangeWatch(t.CreateRequest.Key, t.CreateRequest.RangeEnd)
-				}
-				return status.Error(codes.Unavailable, "watch pattern synchronization failed")
-			}
-		} else if !s.watchIndexPolling() && t.CreateRequest.StartRevision == 0 {
+		if t.CreateRequest.StartRevision == 0 {
 			// A default watch starts at the current revision. This instance's
 			// safe revision can trail writes another instance has already
 			// acknowledged; the fence orders after all of them, so the watch
@@ -418,9 +361,7 @@ func (ws *watchSession) handleRequest(req *etcdserverpb.WatchRequest) error {
 		wi := s.broadcaster.Get(watchID)
 		wi.fragment = t.CreateRequest.Fragment
 		aw := &activeWatch{
-			id: watchID, key: append([]byte(nil), t.CreateRequest.Key...),
-			rangeEnd: append([]byte(nil), t.CreateRequest.RangeEnd...),
-			watcher:  wi, session: ws, streamDone: make(chan struct{}), cancelDone: make(chan struct{}),
+			id: watchID, watcher: wi, session: ws, streamDone: make(chan struct{}), cancelDone: make(chan struct{}),
 			cancelReady: make(chan struct{}), cancelBarrier: make(chan chan struct{}),
 		}
 		ws.active[watchID] = aw
@@ -438,8 +379,8 @@ func (ws *watchSession) handleRequest(req *etcdserverpb.WatchRequest) error {
 		}
 
 		instanceID := ""
-		if store, ok := s.store.(*Store); ok && store.watchRegistry != nil {
-			instanceID = store.watchRegistry.GetInstanceID()
+		if store, ok := s.store.(*Store); ok {
+			instanceID = store.instanceID
 		}
 		logger.InfoContext(ws.w.Context(), "New watch created",
 			"watchID", watchID,
@@ -652,7 +593,6 @@ func (ws *watchSession) finalize(aw *activeWatch) {
 	}
 	ws.sender.watches.Delete(aw.id)
 	ws.server.broadcaster.Unregister(aw.id)
-	ws.server.unregisterWatchPattern(aw.key, aw.rangeEnd)
 	delete(ws.active, aw.id)
 	if !aw.streamStarted.Load() {
 		aw.finishStream()
@@ -1446,7 +1386,7 @@ func (s *Server) runWatchSendShard(ctx context.Context, q *watchSendShard) {
 
 // enqueueWatchSend schedules a watcher with pending events onto its owning
 // worker's shard queue. Deduplicated: a watcher is enqueued at most once until
-// its worker drains it. Safe for concurrent producers (fan-out poller, replay,
+// its worker drains it. Safe for concurrent producers (tailer fan-out, replay,
 // progress). Wired as the broadcaster's sendReadyHook when the pool is enabled.
 func (s *Server) enqueueWatchSend(w *WatcherInfo) {
 	if len(s.watchSendShards) == 0 || w.snd.Load() == nil {
@@ -1856,33 +1796,6 @@ func (s *Server) processWatchEvent(
 	return out
 }
 
-// watchIndexPolling reports whether live watch delivery polls the
-// per-pattern watch index, which needs patterns registered with every writer.
-func (s *Server) watchIndexPolling() bool {
-	return s.opts != nil && s.opts.WatchIndexPolling
-}
-
-// unregisterWatchPattern removes the watch pattern registration from the store.
-// This must be called when a watcher is torn down to avoid leaking pattern entries.
-func (s *Server) unregisterWatchPattern(key, rangeEnd []byte) {
-	if !s.watchIndexPolling() {
-		return // the tailer registers no pattern
-	}
-	if len(rangeEnd) == 0 {
-		s.store.UnregisterExactWatch(key)
-	} else {
-		isPrefix := len(key) > 0 &&
-			len(rangeEnd) == len(key) &&
-			bytes.Equal(rangeEnd[:len(rangeEnd)-1], key[:len(key)-1]) &&
-			rangeEnd[len(rangeEnd)-1] == key[len(key)-1]+1
-		if isPrefix {
-			s.store.UnregisterPrefixWatch(key)
-		} else {
-			s.store.UnregisterRangeWatch(key, rangeEnd)
-		}
-	}
-}
-
 func (s *Server) eventMatchesWatcher(evt *mvccpb.Event, watcher *WatcherInfo) bool {
 	// Check revision - send events from startRev onwards (inclusive when startRev > 0)
 	if watcher.startRev > 0 && evt.Kv.ModRevision < watcher.startRev {
@@ -1934,18 +1847,6 @@ func eventMatchesKeyAndFilters(evt *mvccpb.Event, key, rangeEnd []byte, filters 
 	}
 
 	return true
-}
-
-// isPrefixWatch reports whether the key/rangeEnd pair represents a prefix watch.
-// A prefix watch has rangeEnd equal to key with the last byte incremented by one.
-func isPrefixWatch(key, rangeEnd []byte) bool {
-	if len(key) == 0 || len(rangeEnd) != len(key) {
-		return false
-	}
-	if !bytes.Equal(rangeEnd[:len(rangeEnd)-1], key[:len(key)-1]) {
-		return false
-	}
-	return rangeEnd[len(rangeEnd)-1] == key[len(key)-1]+1
 }
 
 // parseWatchFilters converts etcd watch filter types

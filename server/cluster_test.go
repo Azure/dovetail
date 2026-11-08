@@ -40,18 +40,7 @@ func (m *mockStorer) GetBackendSnapshot(_ context.Context) (backend.Snapshot, er
 	return nil, nil
 }
 func (m *mockStorer) CompactEvents(_ context.Context, _ int64) error { return nil }
-func (m *mockStorer) RegisterExactWatch(_ []byte) (int64, error)     { return 0, nil }
-func (m *mockStorer) RegisterPrefixWatch(_ []byte) (int64, error)    { return 0, nil }
-func (m *mockStorer) RegisterRangeWatch(_, _ []byte) (int64, error)  { return 0, nil }
-func (m *mockStorer) UnregisterExactWatch(_ []byte)                  {}
-func (m *mockStorer) UnregisterPrefixWatch(_ []byte)                 {}
-func (m *mockStorer) UnregisterRangeWatch(_, _ []byte)               {}
-func (m *mockStorer) WatchRegistryStats() WatchStats                 { return WatchStats{} }
-func (m *mockStorer) WatchRegistryPatternStats() []WatchPatternInfo  { return nil }
 func (m *mockStorer) DatabaseSize(_ context.Context) (int64, error)  { return 0, nil }
-func (m *mockStorer) MatchWatchPatternKeys(_ []string) map[string]struct{} {
-	return nil
-}
 
 func TestClusterHandler_MemberList(t *testing.T) {
 	t.Parallel()

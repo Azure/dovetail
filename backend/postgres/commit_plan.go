@@ -44,10 +44,9 @@ type commitPlan struct {
 	trackLiveTransitions bool
 	maxRevision          int64
 	eventInputCount      int
-	watchInputCount      int
-	// logicalBytes counts event Key/Value and watch PatternKey/EventKey/EventValue
-	// bytes once per input, including duplicates. It excludes fixed scalars, SQL,
-	// encodings, slice/struct overhead, and additional argument/result copies.
+	// logicalBytes counts event Key/Value bytes once per input, including
+	// duplicates. It excludes fixed scalars, SQL, encodings, slice/struct
+	// overhead, and additional argument/result copies.
 	logicalBytes int
 }
 
@@ -75,7 +74,6 @@ func (p *commitPlan) appendStatement(s commitStatement) error {
 func buildCommitPlan(req *backend.CommitBatchRequest, fenced bool) (*commitPlan, error) {
 	frozen := *req
 	frozen.Events = slices.Clone(frozen.Events)
-	frozen.WatchIndexes = slices.Clone(frozen.WatchIndexes)
 	frozen.LeaseGrants = slices.Clone(frozen.LeaseGrants)
 	frozen.LeaseKeepalives = slices.Clone(frozen.LeaseKeepalives)
 	frozen.LeaseDeletes = slices.Clone(frozen.LeaseDeletes)
@@ -84,7 +82,6 @@ func buildCommitPlan(req *backend.CommitBatchRequest, fenced bool) (*commitPlan,
 		revisionToken:        frozen.RevisionToken,
 		trackLiveTransitions: frozen.TrackLiveTransitions,
 		eventInputCount:      len(frozen.Events),
-		watchInputCount:      len(frozen.WatchIndexes),
 	}
 	cloneBytes := func(b []byte) ([]byte, error) {
 		var err error
@@ -103,20 +100,6 @@ func buildCommitPlan(req *backend.CommitBatchRequest, fenced bool) (*commitPlan,
 		if ev.Value, err = cloneBytes(ev.Value); err != nil {
 			return nil, err
 		}
-	}
-	for i, entry := range frozen.WatchIndexes {
-		w := *entry // Preserve the existing panic for a nil entry, rather than skip it.
-		var err error
-		if w.PatternKey, err = cloneBytes(w.PatternKey); err != nil {
-			return nil, err
-		}
-		if w.EventKey, err = cloneBytes(w.EventKey); err != nil {
-			return nil, err
-		}
-		if w.EventValue, err = cloneBytes(w.EventValue); err != nil {
-			return nil, err
-		}
-		frozen.WatchIndexes[i] = &w
 	}
 
 	if fenced {
@@ -188,16 +171,6 @@ func buildCommitPlan(req *backend.CommitBatchRequest, fenced bool) (*commitPlan,
 			}); err != nil {
 				return nil, err
 			}
-		}
-	}
-	var watchBatch pgx.Batch
-	for _, entry := range frozen.WatchIndexes {
-		p.revisions = append(p.revisions, entry.Revision)
-	}
-	queueWatchIndexUnnest(&watchBatch, frozen.WatchIndexes)
-	for _, q := range watchBatch.QueuedQueries {
-		if err := p.appendStatement(commitStatement{query: q.SQL, args: q.Arguments, errorContext: "watch index bulk write failed"}); err != nil {
-			return nil, err
 		}
 	}
 	for _, grant := range frozen.LeaseGrants {

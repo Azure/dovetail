@@ -318,60 +318,6 @@ func (t *Transaction) ForEachDeleteCandidate(ctx context.Context, startKey, endK
 	return count, nil
 }
 
-// GetNextWatchSequence returns the next sequence number for a pattern and atomically increments it.
-func (t *Transaction) GetNextWatchSequence(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte) (int64, error) {
-	var seq int64
-	err := t.tx.QueryRow(ctx, `
-		INSERT INTO kv_watch_sequences (pattern_type, pattern_key, next_sequence)
-		VALUES ($1, $2, 1)
-		ON CONFLICT (pattern_type, pattern_key)
-		DO UPDATE SET next_sequence = kv_watch_sequences.next_sequence + 1
-		RETURNING next_sequence
-	`, patternType, patternKey).Scan(&seq)
-	if err != nil {
-		return 0, fmt.Errorf("failed to get next watch sequence: %w", err)
-	}
-	return seq, nil
-}
-
-// RegisterWatchPattern registers a watch pattern for cluster visibility.
-func (t *Transaction) RegisterWatchPattern(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, instanceID string) error {
-	_, err := t.tx.Exec(ctx, `
-		INSERT INTO kv_watch_registry (pattern_type, pattern_key, instance_id, heartbeat_at)
-		VALUES ($1, $2, $3, now())
-		ON CONFLICT (pattern_type, pattern_key, instance_id)
-		DO UPDATE SET heartbeat_at = now()
-	`, patternType, patternKey, instanceID)
-	if err != nil {
-		return fmt.Errorf("failed to register watch pattern: %w", err)
-	}
-	return nil
-}
-
-// UnregisterWatchPattern removes a watch pattern registration.
-func (t *Transaction) UnregisterWatchPattern(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, instanceID string) error {
-	_, err := t.tx.Exec(ctx, `
-		DELETE FROM kv_watch_registry
-		WHERE pattern_type = $1 AND pattern_key = $2 AND instance_id = $3
-	`, patternType, patternKey, instanceID)
-	if err != nil {
-		return fmt.Errorf("failed to unregister watch pattern: %w", err)
-	}
-	return nil
-}
-
-// CleanupStaleWatchPatterns removes patterns with heartbeat older than the given time.
-// Returns the number of patterns removed.
-func (t *Transaction) CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error) {
-	result, err := t.tx.Exec(ctx, `
-		DELETE FROM kv_watch_registry WHERE heartbeat_at < $1
-	`, olderThan)
-	if err != nil {
-		return 0, fmt.Errorf("failed to cleanup stale watch patterns: %w", err)
-	}
-	return result.RowsAffected(), nil
-}
-
 // GetCompactedRevision retrieves the compacted revision from storage.
 func (t *Transaction) GetCompactedRevision(ctx context.Context) (int64, error) {
 	var revision int64
@@ -516,7 +462,7 @@ func (t *Transaction) DeleteEvent(ctx context.Context, revision int64, key []byt
 	return eventID, nil
 }
 
-// CommitBatch atomically commits a batch of events, watch indexes, and lease operations.
+// CommitBatch atomically commits a batch of events and lease operations.
 // For regular Transaction (already in a transaction), this sends a batch and commits.
 func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchRequest) (result *backend.CommitBatchResult, resultErr error) {
 	t.mu.Lock()
@@ -805,22 +751,10 @@ func (t *Transaction) DeleteLease(ctx context.Context, leaseID int64) error {
 	return nil
 }
 
-// IncrementWatchRegistryVersion atomically increments the watch registry version
-// and returns the new version.
-func (t *Transaction) IncrementWatchRegistryVersion(ctx context.Context) (int64, error) {
-	var version int64
-	err := t.tx.QueryRow(ctx, `
-		UPDATE watch_registry_version SET version = version + 1 WHERE id = true RETURNING version
-	`).Scan(&version)
-	if err != nil {
-		return 0, fmt.Errorf("failed to increment watch registry version: %w", err)
-	}
-	return version, nil
-}
-
-// UpdateWatchRegistryAck records that an instance has acknowledged a watch registry version
-// and its current compacted revision. The compacted_revision is used by SetCompactedRevision
-// to wait for all peers to acknowledge a new compaction before returning.
+// UpdateWatchRegistryAck refreshes an instance's liveness heartbeat and records
+// its current compacted revision, which SetCompactedRevision uses to wait for
+// all live peers to acknowledge a new compaction before returning. version is
+// the legacy acked_version column, kept monotonic.
 func (t *Transaction) UpdateWatchRegistryAck(ctx context.Context, instanceID string, version int64, startupEpoch int64, compactedRevision int64) error {
 	_, err := t.tx.Exec(ctx, `
 		INSERT INTO watch_registry_ack (instance_id, acked_version, startup_epoch, heartbeat_at, compacted_revision)
@@ -832,7 +766,7 @@ func (t *Transaction) UpdateWatchRegistryAck(ctx context.Context, instanceID str
 		              compacted_revision = GREATEST(watch_registry_ack.compacted_revision, $4)
 	`, instanceID, version, startupEpoch, compactedRevision)
 	if err != nil {
-		return fmt.Errorf("failed to update watch registry ack: %w", err)
+		return fmt.Errorf("failed to update compaction ack: %w", err)
 	}
 	return nil
 }
@@ -844,7 +778,7 @@ func (t *Transaction) CleanupStaleWatchRegistryAcks(ctx context.Context, olderTh
 		DELETE FROM watch_registry_ack WHERE heartbeat_at < $1
 	`, olderThan)
 	if err != nil {
-		return 0, fmt.Errorf("failed to cleanup stale watch registry acks: %w", err)
+		return 0, fmt.Errorf("failed to cleanup stale compaction acks: %w", err)
 	}
 	return result.RowsAffected(), nil
 }

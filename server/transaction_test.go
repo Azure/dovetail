@@ -154,71 +154,9 @@ func TestPrefetchedDataToPackedEntry_NilValue(t *testing.T) {
 }
 
 // mockTransactionManager implements the transactionManager interface for testing.
-type mockTransactionManager struct {
-	seq uint64
-}
-
-func (m *mockTransactionManager) NextSequence(_ []byte) (uint64, error) {
-	m.seq++
-	return m.seq, nil
-}
+type mockTransactionManager struct{}
 
 func (m *mockTransactionManager) SetMaxCommittedRevision(_ int64) {}
-
-// TestBuildCommitRequest_WatchIndexesSurvivePoolReturn verifies that watch index
-// entries returned by buildCommitRequest are not corrupted when the internal pool
-// reclaims the working slice. This is a regression test: a prior implementation
-// assigned the pooled slice directly to WatchIndexes, and the deferred pool return
-// zeroed the entries before CommitBatch could use them, causing nil-pointer panics.
-func TestBuildCommitRequest_WatchIndexesSurvivePoolReturn(t *testing.T) {
-	t.Parallel()
-
-	// Set up a WatchRegistry with a prefix pattern that matches our test key.
-	registry := NewWatchRegistry(nil, nil, "test-instance")
-	registry.RegisterPrefix([]byte("/registry/pods/"))
-
-	txn := &Transaction{
-		revision:           100,
-		watchRegistry:      registry,
-		pendingLatest:      make(map[string]*pendingEntry),
-		prefetchedData:     make(map[string]*PrefetchedData),
-		transactionManager: &mockTransactionManager{},
-	}
-
-	// Queue a PUT entry under the watched prefix.
-	key := []byte("/registry/pods/ns-1/pod-1")
-	entry := &RevisionEntry{
-		Key:            key,
-		Value:          []byte("test-value"),
-		Revision:       100,
-		CreateRevision: 100,
-		ModRevision:    100,
-		Version:        1,
-		Type:           mvccpb.PUT,
-	}
-	txn.queuedEntries = append(txn.queuedEntries, queuedEntry{
-		key:   key,
-		entry: entry,
-	})
-
-	req := txn.buildCommitRequest()
-
-	// The critical assertion: WatchIndexes must be non-empty and entries must not be nil.
-	// Before the fix, the pooled slice was returned and zeroed by the defer, leaving
-	// req.WatchIndexes populated with nil pointers.
-	require.NotEmpty(t, req.WatchIndexes, "WatchIndexes should contain entries for matching prefix watch")
-	require.Len(t, req.Events, 1)
-
-	for i, wi := range req.WatchIndexes {
-		require.NotNilf(t, wi, "WatchIndexes[%d] should not be nil (pool corruption)", i)
-		assert.Equal(t, []byte("/registry/pods/"), wi.PatternKey)
-		assert.Equal(t, key, wi.EventKey)
-		assert.Equal(t, int64(100), wi.Revision)
-		assert.Equal(t, backend.EventTypePut, wi.EventType)
-	}
-	txn.watchRegistry = nil
-	require.Nil(t, txn.buildCommitRequest().WatchIndexes)
-}
 
 // TestGetLatest_UsesPrefetchedData verifies that GetLatest() checks prefetchedData
 // before falling through to the database query.

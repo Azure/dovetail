@@ -1,6 +1,6 @@
 # Data Model
 
-Dovetail maps etcd's key-value semantics onto a set of PostgreSQL tables. The schema is designed around an append-only event log with supporting indexes for efficient point-in-time queries and watch delivery.
+Dovetail maps etcd's key-value semantics onto a set of PostgreSQL tables. The schema is designed around an append-only event log with supporting indexes for efficient point-in-time queries; live watches tail the event log directly.
 
 ```
   ┌─────────────┐       ┌─────────────┐
@@ -8,11 +8,9 @@ Dovetail maps etcd's key-value semantics onto a set of PostgreSQL tables. The sc
   │ (event log)  │──────►│ (latest ver) │
   └──────┬───────┘       └─────────────┘
          │
-         ├──► kv_watch_index (watch delivery)
-         │
          ├──► kv_leases / kv_key_leases
          │
-         ├──► kv_compaction
+         ├──► kv_compaction / watch_registry_ack
          │
          └──► revision_watermark / cluster_leader
 ```
@@ -27,13 +25,13 @@ Each event captures the key, value, event type, create revision, modification re
 
 The `kv_latest` table maintains one row per key with a denormalized copy of the key's current state — its latest event ID, revision, version, event type, and lease. This avoids joining back to the event log for the common case of reading the current value of a key. On each write, the corresponding row is upserted within the same transaction that inserts the event. The table uses a reduced fillfactor to encourage PostgreSQL HOT (Heap-Only Tuple) updates, minimizing index maintenance overhead for frequently updated keys.
 
-## Watch Index
+## Watch Delivery
 
-The `kv_watch_index` table is a denormalized materialized view of events organized by watch pattern. When events are committed, they are fan-out inserted into this table for each matching registered watch pattern. Each row contains the full event data — key, value, revision, event type, and version — so that watch delivery requires no joins.
+Live watch events are delivered by one tailer per instance that reads `kv_events` in (revision, event ID) order and fans each event out in memory to the matching watches. There is no per-pattern index; writers do not need to know which patterns are watched.
 
-Rows are ordered by pattern, revision, and a per-pattern sequence counter maintained in the `kv_watch_sequences` table. This ordering allows efficient cursor-based polling: a pattern worker simply reads forward from its last-seen sequence.
+## Compaction Acknowledgements
 
-The `kv_watch_registry` table tracks which instances have active watchers for which patterns, with heartbeat-based cleanup of stale registrations. A global `watch_registry_version` counter is incremented when patterns change, and each instance records its acknowledged version in `watch_registry_ack` so it knows when to reload.
+The `watch_registry_ack` table has one row per instance. Each instance heartbeats its row and records the compacted revision it has applied; a compaction waits until every instance with a fresh heartbeat has acknowledged it. Rows of instances that stop heartbeating are removed after a TTL. (The table name and its legacy `acked_version` column predate the removal of the watch index.)
 
 ## Revision Sequence
 

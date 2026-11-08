@@ -304,24 +304,16 @@ func (r *postgresReplayRun) seed(t *testing.T, key, value string, previous []pos
 	if len(previous) != 0 {
 		e.create = previous[0].create
 	}
-	var indexes int
-	// Identity is counted separately from payload validation. Index event_id can
-	// be zero; never join it to kv_events or to the current kv_latest event ID.
-	require.NoError(t, r.f.observer.QueryRow(r.ctx, `SELECT
-		(SELECT event_id FROM kv_events WHERE key=$1 AND revision=$2),
-		(SELECT count(*) FROM kv_watch_index WHERE pattern_type=0 AND pattern_key=$1 AND event_key=$1 AND revision=$2)`,
-		[]byte(key), e.revision).Scan(&e.eventID, &indexes))
-	require.Positive(t, e.eventID)
-	require.Equal(t, 1, indexes)
 	var actual postgresReplayEvent
 	var rawKey, rawValue []byte
 	var eventType int
 	var modRevision int64
-	require.NoError(t, r.f.observer.QueryRow(r.ctx, `SELECT event_key,event_value,revision,create_revision,mod_revision,version,event_type
-		FROM kv_watch_index WHERE pattern_type=0 AND pattern_key=$1 AND event_key=$1 AND revision=$2`,
-		[]byte(key), e.revision).Scan(&rawKey, &rawValue, &actual.revision, &actual.create, &modRevision, &actual.version, &eventType))
+	require.NoError(t, r.f.observer.QueryRow(r.ctx, `SELECT event_id,key,value,revision,create_revision,mod_revision,version,event_type
+		FROM kv_events WHERE key=$1 AND revision=$2`,
+		[]byte(key), e.revision).Scan(&e.eventID, &rawKey, &rawValue, &actual.revision, &actual.create, &modRevision, &actual.version, &eventType))
+	require.Positive(t, e.eventID)
 	actual.key, actual.value = string(rawKey), string(rawValue)
-	require.Equal(t, e.revision, modRevision, "index mod_revision")
+	require.Equal(t, e.revision, modRevision, "event mod_revision")
 	actual.eventID = e.eventID
 	require.Equal(t, e, actual)
 	require.Equal(t, int(clientv3.EventTypePut), eventType)
@@ -333,7 +325,7 @@ func (r *postgresReplayRun) finish(t *testing.T, keys []string, expected map[str
 	r.wait(t, r.ctx, "all replay finished and live attached before sentinels", func() bool {
 		r.f.broadcaster.watchers.Range(func(_, value any) bool {
 			wi := value.(*WatcherInfo)
-			if !wi.isReplaying() && wi.patternPoller.Load() != nil {
+			if !wi.isReplaying() && tailerHas(r.f.broadcaster, wi) {
 				if sender := wi.snd.Load(); sender != nil {
 					if aw := sender.watch(wi.watchID); aw != nil && aw.streamStarted.Load() {
 						r.f.watches[string(wi.key)] = aw
@@ -405,7 +397,7 @@ func (r *postgresReplayRun) finish(t *testing.T, keys []string, expected map[str
 	}
 }
 
-// TestWatchPostgresReplayAdmission assumes source/index completeness through
+// TestWatchPostgresReplayAdmission assumes source completeness through
 // pre-registration before writes. This tests local admission and retention, not
 // production capacity, reconnects, HTTP/2 backpressure or multi-instance safety.
 // Run each subtest separately with a fresh parent-created database, using the
@@ -423,11 +415,6 @@ func testWatchPostgresReplayLargePages(t *testing.T) {
 	r := newPostgresReplayRun(t, postgresWatchFixtureOptions{replayConcurrency: 2, pageSize: 5000, bufferSize: 2, compactionGap: 32},
 		map[string]*postgresReplayGate{keys[0]: a, keys[1]: b, keys[2]: c})
 	expected := make(map[string][]postgresReplayEvent)
-	for _, key := range keys {
-		version, err := r.f.store.RegisterExactWatch([]byte(key))
-		require.NoError(t, err)
-		require.Positive(t, version)
-	}
 	var last int64
 	for i := range 5 {
 		for _, key := range keys {
@@ -534,11 +521,6 @@ func testWatchPostgresReplayFIFO(t *testing.T) {
 	r := newPostgresReplayRun(t, postgresWatchFixtureOptions{replayConcurrency: 1, pageSize: 2, bufferSize: 8, compactionGap: 16},
 		map[string]*postgresReplayGate{keys[0]: a, keys[1]: b})
 	expected := make(map[string][]postgresReplayEvent)
-	for _, key := range keys {
-		version, err := r.f.store.RegisterExactWatch([]byte(key))
-		require.NoError(t, err)
-		require.Positive(t, version)
-	}
 	var last int64
 	for i := range 5 {
 		for _, key := range keys {
@@ -630,11 +612,6 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 	}
 	r := newPostgresReplayRun(t, postgresWatchFixtureOptions{replayConcurrency: 2, pageSize: 8, bufferSize: 32, compactionGap: 160}, gates)
 	control := "replay-pg-control"
-	for _, key := range append(append([]string{}, keys...), control) {
-		version, err := r.f.store.RegisterExactWatch([]byte(key))
-		require.NoError(t, err)
-		require.Positive(t, version)
-	}
 	value := func(key, phase string, i int) string {
 		identity := fmt.Sprintf("%s/%s/%03d/", key, phase, i)
 		return identity + strings.Repeat("x", 256-len(identity))
@@ -757,27 +734,24 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 		}
 	})
 	var marker int64
-	var controlIndex, controlEvent, controlLatest, watchIndex, watchEvent, watchLatest bool
+	var controlEvent, controlLatest, watchEvent, watchLatest bool
 	probe := func(ctx context.Context) {
 		t.Helper()
 		require.NoError(t, r.f.observer.QueryRow(ctx, `SELECT
 			(SELECT compacted_revision FROM kv_compaction WHERE id=1),
-			EXISTS(SELECT 1 FROM kv_watch_index WHERE pattern_type=0 AND pattern_key=$1 AND event_key=$1 AND revision=$2),
-			EXISTS(SELECT 1 FROM kv_events WHERE revision=$2 AND event_id=$3),
-			EXISTS(SELECT 1 FROM kv_latest WHERE event_id=$3 OR prev_event_id=$3),
-			EXISTS(SELECT 1 FROM kv_watch_index WHERE pattern_type=0 AND pattern_key=$4 AND event_key=$4 AND revision=$5),
-			EXISTS(SELECT 1 FROM kv_events WHERE revision=$5 AND event_id=$6),
-			EXISTS(SELECT 1 FROM kv_latest WHERE event_id=$6 OR prev_event_id=$6)`,
-			[]byte(control), oldControl.revision, oldControl.eventID, []byte(oldWatch.key), oldWatch.revision, oldWatch.eventID).
-			Scan(&marker, &controlIndex, &controlEvent, &controlLatest, &watchIndex, &watchEvent, &watchLatest))
+			EXISTS(SELECT 1 FROM kv_events WHERE revision=$1 AND event_id=$2),
+			EXISTS(SELECT 1 FROM kv_latest WHERE event_id=$2 OR prev_event_id=$2),
+			EXISTS(SELECT 1 FROM kv_events WHERE revision=$3 AND event_id=$4),
+			EXISTS(SELECT 1 FROM kv_latest WHERE event_id=$4 OR prev_event_id=$4)`,
+			oldControl.revision, oldControl.eventID, oldWatch.revision, oldWatch.eventID).
+			Scan(&marker, &controlEvent, &controlLatest, &watchEvent, &watchLatest))
 	}
-	r.wait(t, gate.ctx, "gated automatic compaction deletes old control but retains old watched source/index", func() bool {
+	r.wait(t, gate.ctx, "gated automatic compaction deletes old control but retains old watched source", func() bool {
 		probe(gate.ctx)
 		require.Less(t, marker, start)
-		require.True(t, watchIndex)
 		require.True(t, watchEvent)
 		return r.f.store.Revision()-r.f.store.compactionGap > start && marker > initialMarker && marker > oldControl.revision &&
-			marker <= controls[len(controls)-1].revision && !controlIndex && !controlEvent && !controlLatest && !watchLatest && reads.Load() > 0
+			marker <= controls[len(controls)-1].revision && !controlEvent && !controlLatest && !watchLatest && reads.Load() > 0
 	})
 	require.True(t, r.admission(2, 6))
 	require.NoError(t, gate.ctx.Err())
@@ -841,7 +815,7 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 			require.NoError(t, aw.session.ctx.Err())
 		}
 		probe(r.ctx)
-		return marker > oldWatch.revision && !watchIndex && !watchEvent && !watchLatest
+		return marker > oldWatch.revision && !watchEvent && !watchLatest
 	})
 	require.True(t, r.admission(0, 0))
 	require.Equal(t, int64(1), r.f.rpcCount.Load())
@@ -862,5 +836,5 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 		require.Zero(t, w.deliveryErrors.Load())
 		require.Zero(t, w.eventsDropped.Load())
 	}
-	t.Logf("registered-watch cleanup: marker=%d passed watched revision=%d; index and source deleted", marker, oldWatch.revision)
+	t.Logf("registered-watch cleanup: marker=%d passed watched revision=%d; source deleted", marker, oldWatch.revision)
 }
