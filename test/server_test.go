@@ -24,6 +24,7 @@ import (
 	"github.com/anishathalye/porcupine"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	etcdversion "go.etcd.io/etcd/api/v3/version"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 
@@ -909,7 +910,8 @@ func TestServer_Status(t *testing.T) {
 	backend := os.Getenv("BACKEND")
 	if instances != "2" && instances != "3" &&
 		(backend == "etcd" || ((backend == "" || backend == "postgres") && os.Getenv("ETCD") == "1")) {
-		expectedVersion = "3.7.1"
+		// Real etcd reports its own module version.
+		expectedVersion = etcdversion.Version
 	}
 
 	t.Run("Status", func(t *testing.T) {
