@@ -23,7 +23,7 @@ func testRuntimeCompactionPeerAcknowledgment(t *testing.T, parent context.Contex
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	for _, s := range []*Server{a, b} {
-		require.Equal(t, 10*time.Second, s.store.(*Store).watchRegistry.registryHeartbeatInterval)
+		require.Equal(t, 10*time.Second, s.store.(*Store).compactionAcker.heartbeatInterval)
 	}
 	put, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("compact-peer"), Value: []byte("value")})
 	require.NoError(t, err)
@@ -33,8 +33,6 @@ func testRuntimeCompactionPeerAcknowledgment(t *testing.T, parent context.Contex
 	require.NoError(t, err)
 	ch := storeB.revisionObserver.Subscribe()
 	defer storeB.revisionObserver.Unsubscribe(ch)
-	var versionBefore int64
-	require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT version FROM watch_registry_version WHERE id`).Scan(&versionBefore))
 	_, err = kv.Compact(ctx, &etcdserverpb.CompactionRequest{Revision: put.Header.Revision})
 	require.NoError(t, err)
 	select {
@@ -50,16 +48,12 @@ func testRuntimeCompactionPeerAcknowledgment(t *testing.T, parent context.Contex
 		store := s.store.(*Store)
 		require.GreaterOrEqual(t, store.CompactedRevision(), put.Header.Revision)
 		// Wait for the local ACK too: Compact's contract waits only for peers.
-		require.NoError(t, waitForPeerAckPredicate(ctx, nil, func(ctx context.Context) (bool, error) {
+		require.Eventually(t, func() bool {
 			var ack int64
 			err := be.GetPool().QueryRow(ctx, `SELECT compacted_revision FROM watch_registry_ack WHERE instance_id=$1`, store.instanceID).Scan(&ack)
-			return ack >= put.Header.Revision, err
-		}))
+			return err == nil && ack >= put.Header.Revision
+		}, 5*time.Second, 20*time.Millisecond)
 	}
-	var versionAfter, patterns int64
-	require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT version,(SELECT count(*) FROM kv_watch_registry) FROM watch_registry_version WHERE id`).Scan(&versionAfter, &patterns))
-	require.Equal(t, versionBefore, versionAfter)
-	require.Zero(t, patterns)
 }
 
 type compactionAckBackend struct {
@@ -99,9 +93,9 @@ func TestCompactionAckRetriesAndCapturedMarker(t *testing.T) {
 		defer cancel()
 		b := &compactionAckBackend{}
 		s := &Store{backend: b, revisionObserver: &RevisionObserver{}}
-		wr := NewWatchRegistry(s, nil, "instance")
-		s.watchRegistry = wr
-		wr.ctx = ctx
+		acker := newCompactionAcker(s, nil, "instance")
+		s.compactionAcker = acker
+		acker.ctx = ctx
 		calls := 0
 		b.commit = func() error {
 			calls++
@@ -111,33 +105,33 @@ func TestCompactionAckRetriesAndCapturedMarker(t *testing.T) {
 			return nil
 		}
 		s.applyCompactedRevision(5)
-		<-wr.compactionAckNotify // Simulate a lost hint before worker startup.
-		wr.startCompactionAckLoop()
+		<-acker.compactionAckNotify // Simulate a lost hint before worker startup.
+		acker.startCompactionAckLoop()
 		synctest.Wait()
-		require.Zero(t, wr.acknowledgedCompacted.Load())
+		require.Zero(t, acker.acknowledgedCompacted.Load())
 		// No new marker or notification: the fixed ticker retries pending work.
 		time.Sleep(100 * time.Millisecond)
 		synctest.Wait()
-		require.Equal(t, int64(5), wr.acknowledgedCompacted.Load())
+		require.Equal(t, int64(5), acker.acknowledgedCompacted.Load())
 		cancel()
-		wr.wg.Wait()
+		acker.wg.Wait()
 		require.Equal(t, []int64{5, 5}, b.markers)
 		require.Equal(t, []int64{0, 0}, b.versions)
 		// A marker arriving during COMMIT must not be marked acknowledged by it.
 		b.commit = func() error { s.applyCompactedRevision(7); return nil }
-		require.NoError(t, wr.ackRevisionState(t.Context(), 0, 6))
-		require.Equal(t, int64(6), wr.acknowledgedCompacted.Load())
+		require.NoError(t, acker.ackCompactedRevision(t.Context(), 6))
+		require.Equal(t, int64(6), acker.acknowledgedCompacted.Load())
 		require.Equal(t, int64(7), s.CompactedRevision())
 		b.commit = func() error { return nil }
-		require.NoError(t, wr.ackRevisionState(t.Context(), 0, 5))
-		require.Equal(t, int64(6), wr.acknowledgedCompacted.Load())
+		require.NoError(t, acker.ackCompactedRevision(t.Context(), 5))
+		require.Equal(t, int64(6), acker.acknowledgedCompacted.Load())
 	})
 }
 
 func TestApplyCompactedRevisionMonotonic(t *testing.T) {
 	t.Parallel()
 	s := &Store{}
-	s.watchRegistry = NewWatchRegistry(s, nil, "instance")
+	s.compactionAcker = newCompactionAcker(s, nil, "instance")
 	var wg sync.WaitGroup
 	for i := int64(1); i <= 100; i++ {
 		wg.Add(1)
@@ -146,7 +140,7 @@ func TestApplyCompactedRevisionMonotonic(t *testing.T) {
 	wg.Wait()
 	s.applyCompactedRevision(20)
 	require.Equal(t, int64(100), s.CompactedRevision())
-	require.Len(t, s.watchRegistry.compactionAckNotify, 1)
+	require.Len(t, s.compactionAcker.compactionAckNotify, 1)
 }
 
 func TestCompactionOnlyDiscoveryAndHints(t *testing.T) {
@@ -208,14 +202,14 @@ func TestCompactionAckShutdownCancelsCommit(t *testing.T) {
 	entered := make(chan struct{})
 	b := &compactionAckBackend{commitContext: func(ctx context.Context) error { close(entered); <-ctx.Done(); return ctx.Err() }}
 	s := &Store{backend: b, revisionObserver: &RevisionObserver{}}
-	wr := NewWatchRegistry(s, nil, "instance")
-	s.watchRegistry = wr
-	wr.ctx = ctx
-	wr.cancelFn = cancel
+	acker := newCompactionAcker(s, nil, "instance")
+	s.compactionAcker = acker
+	acker.ctx = ctx
+	acker.cancelFn = cancel
 	s.applyCompactedRevision(5)
-	wr.startCompactionAckLoop()
+	acker.startCompactionAckLoop()
 	<-entered
-	require.NoError(t, wr.Stop())
-	require.Zero(t, wr.acknowledgedCompacted.Load())
-	wr.requestCompactionAck() // Sending after Stop remains safe and nonblocking.
+	require.NoError(t, acker.Stop())
+	require.Zero(t, acker.acknowledgedCompacted.Load())
+	acker.requestCompactionAck() // Sending after Stop remains safe and nonblocking.
 }

@@ -69,20 +69,7 @@ func (m *mockMaintenanceStorer) WatchSnapshot(ctx context.Context) (*Snapshot, e
 func (m *mockMaintenanceStorer) CompactEvents(ctx context.Context, rev int64) error {
 	panic("not implemented")
 }
-func (m *mockMaintenanceStorer) RegisterExactWatch(key []byte) (int64, error)        { return 0, nil }
-func (m *mockMaintenanceStorer) RegisterPrefixWatch(prefix []byte) (int64, error)    { return 0, nil }
-func (m *mockMaintenanceStorer) RegisterRangeWatch(start, end []byte) (int64, error) { return 0, nil }
-func (m *mockMaintenanceStorer) UnregisterExactWatch(key []byte)                     {}
-func (m *mockMaintenanceStorer) UnregisterPrefixWatch(prefix []byte)                 {}
-func (m *mockMaintenanceStorer) UnregisterRangeWatch(start, end []byte)              {}
-func (m *mockMaintenanceStorer) WatchRegistryStats() WatchStats                      { return WatchStats{} }
-func (m *mockMaintenanceStorer) WatchRegistryPatternStats() []WatchPatternInfo {
-	return nil
-}
 func (m *mockMaintenanceStorer) DatabaseSize(_ context.Context) (int64, error) { return 0, nil }
-func (m *mockMaintenanceStorer) MatchWatchPatternKeys(_ []string) map[string]struct{} {
-	return nil
-}
 
 // mockSnapshotExporter implements snapshotExporter for testing.
 type mockSnapshotExporter struct {
@@ -161,10 +148,6 @@ func (m *mockSnapshotExporter) GetKeysForLease(ctx context.Context, leaseID int6
 }
 
 func (m *mockSnapshotExporter) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[int64][][]byte, error) {
-	return nil, nil
-}
-
-func (m *mockSnapshotExporter) ScanWatchIndex(ctx context.Context, patternType backend.WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (backend.WatchIndexIterator, error) {
 	return nil, nil
 }
 

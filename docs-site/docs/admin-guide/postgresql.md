@@ -35,10 +35,10 @@ Dovetail relies on the following SQL surface. Any wire-compatible backend that s
 | --- | --- |
 | `GENERATED ALWAYS AS IDENTITY` columns | Event log and watch-index primary keys |
 | `CREATE SEQUENCE` with monotonic `nextval` / `setval` | Revision allocation; **must be monotonic per-allocator** |
-| `INSERT ... ON CONFLICT DO UPDATE` / `DO NOTHING` | Upsert semantics for KV, leases, watch registry |
+| `INSERT ... ON CONFLICT DO UPDATE` / `DO NOTHING` | Upsert semantics for KV, leases, compaction acknowledgements |
 | `RETURNING` clause | Returning generated revisions and event IDs |
 | Extended-query protocol with server-side prepared statements | Connection pool runs in `QueryExecModeCacheStatement` mode |
-| `pgx.Batch` / pipelined commands | Write-batching and watch index flushes |
+| `pgx.Batch` / pipelined commands | Write batching |
 | `TIMESTAMPTZ` + interval arithmetic (`now() + interval '1 second' * X`) | Lease and heartbeat queries |
 | `GREATEST()` | Monotonic watermark updates |
 | `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` | Idempotent schema migrations |
@@ -52,12 +52,12 @@ Dovetail uses Postgres `LISTEN` / `NOTIFY` on four channels to propagate cross-i
 | --- | --- |
 | `leader_change` | Leader election transitions |
 | `watermark_advance` | Revision watermark advances |
-| `watch_pattern_changed` | Watch pattern registration changes (and ack signalling) |
+| `watch_pattern_changed` | Compaction acknowledgement wake-ups (`ack:` payloads; the channel name is kept for compatibility) |
 | `compaction_advance` | Compaction revision advances |
 
 In single-instance deployments these signals are propagated in-process and `LISTEN` / `NOTIFY` is not on the critical path. In multi-instance deployments they reduce cross-instance propagation latency by avoiding short polling intervals.
 
-When Dovetail starts it probes the backend with a `LISTEN` / `pg_notify` round-trip. If the probe fails (for example, on CockroachDB or YugabyteDB, which do not implement `LISTEN` / `NOTIFY`), Dovetail transparently falls back to a polling loop on the durable rows that back each channel: correctness is preserved, but follower watermark lag and watch ack latency increase to the configured poll interval.
+When Dovetail starts it probes the backend with a `LISTEN` / `pg_notify` round-trip. If the probe fails (for example, on CockroachDB or YugabyteDB, which do not implement `LISTEN` / `NOTIFY`), Dovetail transparently falls back to a polling loop on the durable rows that back each channel: correctness is preserved, but follower watermark lag and compaction acknowledgement latency increase to the configured poll interval.
 
 The probe and the resulting transport choice are controlled by `--notify-mode` (env `DOVETAIL_NOTIFY_MODE`):
 
@@ -363,7 +363,7 @@ WHERE state != 'idle' AND query_start < now() - interval '1 minute';
 | Vacuum tables | As needed | `VACUUM;` |
 | Reindex database | Weekly | `REINDEX DATABASE dovetail;` |
 
-Dovetail runs background row-level DELETE compaction on the `kv_events` table to remove superseded events. Autovacuum is tuned aggressively on `kv_events`, `kv_latest`, and `kv_watch_index` to reclaim space after compaction. You can monitor the compaction point with:
+Dovetail runs background row-level DELETE compaction on the `kv_events` table to remove superseded events. Autovacuum is tuned aggressively on `kv_events` and `kv_latest` to reclaim space after compaction. You can monitor the compaction point with:
 
 ```sql
 SELECT compacted_revision, compacted_event_id, updated_at

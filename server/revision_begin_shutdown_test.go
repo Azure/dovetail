@@ -93,16 +93,16 @@ func TestDrainingRejectsAdmissionAndQueuedReady(t *testing.T) {
 	s.wg.Wait()
 }
 
-func TestRegistryCanceledControllerReportsDeferredCleanup(t *testing.T) {
+func TestCompactionAckerCanceledControllerReportsDeferredCleanup(t *testing.T) {
 	t.Parallel()
 	m := newControllerTestManager()
 	c, err := NewRevisionController(m, controllerTestOptions())
 	require.NoError(t, err)
 	require.NoError(t, c.Close())
 	s := &Store{revisionController: c}
-	wr := NewWatchRegistry(s, &pgxpool.Pool{}, "stopped")
-	wr.ctx, wr.cancelFn = context.WithCancel(t.Context())
-	err = wr.Stop()
+	acker := newCompactionAcker(s, &pgxpool.Pool{}, "stopped")
+	acker.ctx, acker.cancelFn = context.WithCancel(t.Context())
+	err = acker.Stop()
 	require.ErrorContains(t, err, "deferred to TTL")
-	require.Same(t, err, wr.Stop())
+	require.Same(t, err, acker.Stop())
 }

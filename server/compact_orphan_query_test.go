@@ -25,7 +25,9 @@ func candidateOrphanQuery(t compactionTables) string {
 	return buildOrphanSweepQuery(t)
 }
 
-// Frozen pre-optimization SQL keeps before/after comparisons independent.
+// Frozen pre-optimization SQL keeps before/after comparisons independent. It
+// predates the removal of the watch index, so it still anti-joins the
+// fixture's kv_watch_index table (created only in these isolated test schemas).
 func legacyOrphanQuery(t compactionTables) string {
 	return fmt.Sprintf(`WITH candidates AS MATERIALIZED (
 		SELECT revision,event_id FROM %s WHERE revision<$1 AND (revision,event_id)>($2,$3)
@@ -38,7 +40,7 @@ func legacyOrphanQuery(t compactionTables) string {
 	) SELECT
 		(SELECT revision FROM candidates ORDER BY revision DESC,event_id DESC LIMIT 1),
 		(SELECT event_id FROM candidates ORDER BY revision DESC,event_id DESC LIMIT 1),
-		(SELECT count(*) FROM candidates),(SELECT count(*) FROM deleted)`, t.events, t.events, t.latest, t.watchIndex)
+		(SELECT count(*) FROM candidates),(SELECT count(*) FROM deleted)`, t.events, t.events, t.latest, "kv_watch_index")
 }
 
 func TestOrphanSweepQueryShape(t *testing.T) {

@@ -27,9 +27,9 @@ import (
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
-// recoverySource supplies complete, immutable history and its corresponding
-// exact-key index. Raising safe exposes another prefix of that history. Each
-// snapshot has private scan state; the real broadcaster owns replay and polling.
+// recoverySource supplies complete, immutable history. Raising safe exposes
+// another prefix of that history. Each snapshot has private scan state; the
+// real broadcaster owns replay and live tailing.
 type recoverySource struct {
 	mockWatchStorer
 	safe   atomic.Int64
@@ -43,24 +43,8 @@ func (s *recoverySource) CompactedRevision() int64 { return s.marker.CompactedRe
 func (s *recoverySource) Snapshot(context.Context) (*Snapshot, error) {
 	return NewSnapshot(&replayCursorSnapshot{&replayLegacySnapshot{events: s.events}}), nil
 }
-func (s *recoverySource) WatchSnapshot(context.Context) (*Snapshot, error) {
-	return NewSnapshot(&mockBackendSnapshot{scanWatchIndexFn: func(ctx context.Context, typ backend.WatchPatternType, key []byte, low, high, after int64, limit int) (backend.WatchIndexIterator, error) {
-		var entries []backend.WatchIndexEntry
-		for _, event := range s.events {
-			if string(event.Key) != string(key) || event.Revision < low || event.Revision > high || (event.Revision == low && event.EventID <= after) {
-				continue
-			}
-			entries = append(entries, backend.WatchIndexEntry{
-				Revision: event.Revision, Sequence: event.EventID, EventID: event.EventID,
-				EventKey: event.Key, EventType: event.EventType, EventValue: event.Value,
-				CreateRevision: event.CreateRevision, ModRevision: event.ModRevision, Version: event.Version,
-			})
-			if len(entries) == limit {
-				break
-			}
-		}
-		return newMockWatchIndexIterator(entries), ctx.Err()
-	}}), nil
+func (s *recoverySource) WatchSnapshot(ctx context.Context) (*Snapshot, error) {
+	return s.Snapshot(ctx)
 }
 
 // Only the marker transaction is modeled, not PostgreSQL deletion or durability.
@@ -161,10 +145,11 @@ func newRealWatchRecovery(t *testing.T, safe int64, events []*backend.Event) *re
 	h.gateAfter.Store(1 << 62)
 	h.b = NewBroadcaster(h.source).(*DefaultBroadcaster)
 	h.b.watcherEventBufSize = 2
-	// Only start the real registration/replay/poller lifecycle. The test owns
+	// Only start the real registration/replay/tailer lifecycle. The test owns
 	// draining, and explicitly invokes health/progress rather than wall-clock jobs.
 	h.b.ctx, h.b.cancelFn = context.WithCancel(ctx)
-	h.srv = &Server{store: h.source, broadcaster: h.b, opts: &Options{MaxWatchBatchSize: 1, WatchIndexPolling: true},
+	h.b.wg.Go(func() { h.b.tailer.run(h.b.ctx) })
+	h.srv = &Server{store: h.source, broadcaster: h.b, opts: &Options{MaxWatchBatchSize: 1},
 		watchSendShards: []*watchSendShard{{wake: make(chan struct{}, 1)}}}
 	h.source.marker.SetMinActiveCompactionBoundFn(h.b.MinActiveCompactionBound)
 	gs := grpc.NewServer(grpc.WaitForHandlers(true), grpc.StreamInterceptor(func(service any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
@@ -285,7 +270,7 @@ delivered:
 	require.Len(h.t, response.Events, 1)
 	require.Equal(h.t, clientv3.EventTypePut, response.Events[0].Type)
 	require.Equal(h.t, rev, response.Events[0].Kv.ModRevision)
-	require.Equal(h.t, string(aw.key), string(response.Events[0].Kv.Key))
+	require.Equal(h.t, string(aw.watcher.Key()), string(response.Events[0].Kv.Key))
 	require.Equal(h.t, fmt.Sprintf("value-%d", rev), string(response.Events[0].Kv.Value))
 }
 
@@ -344,7 +329,7 @@ func TestWatchRecoveryClientV3ResumeRevisions(t *testing.T) {
 			}
 			require.Equal(t, resolved, aw.watcher.startRev, "real zero-start resolution")
 			if tt.start > 0 {
-				require.Eventually(t, func() bool { return aw.watcher.patternPoller.Load() != nil }, 5*time.Second, time.Millisecond,
+				require.Eventually(t, func() bool { return tailerHas(h.b, aw.watcher) }, 5*time.Second, time.Millisecond,
 					"positive start must exhaust the real empty historical fixture")
 			}
 			switch tt.response {
@@ -352,7 +337,7 @@ func TestWatchRecoveryClientV3ResumeRevisions(t *testing.T) {
 				// Deliberately legal wire shape with header > last event revision.
 				// The actual sender/transport/client are used, not a cursor simulation.
 				require.NoError(t, h.srv.sendEventBatch(aw.session.sender, aw.id, 30,
-					[]*mvccpb.Event{{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: aw.key, ModRevision: 12}}}, nil, nil))
+					[]*mvccpb.Event{{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: aw.watcher.Key(), ModRevision: 12}}}, nil, nil))
 				response := h.receive(ch)
 				require.NoError(t, response.Err())
 				require.Equal(t, int64(30), response.Header.Revision)
@@ -460,7 +445,7 @@ func TestWatchRecoveryClientV3UnregisteredCompactionWindow(t *testing.T) {
 			h.event(channels["b"], original["b"], 1)
 			// Wait for real replay exhaustion/handoff before exposing live rows.
 			for _, aw := range []*activeWatch{original["a"], original["b"], s} {
-				require.Eventually(t, func() bool { return aw.watcher.patternPoller.Load() != nil }, 5*time.Second, time.Millisecond)
+				require.Eventually(t, func() bool { return tailerHas(h.b, aw.watcher) }, 5*time.Second, time.Millisecond)
 			}
 			h.source.safe.Store(8)
 			h.b.Notify()
@@ -556,7 +541,7 @@ func TestWatchRecoveryClientV3UnregisteredCompactionWindow(t *testing.T) {
 				// live-cursor compaction boundary. Both outstanding events arrive.
 				h.event(channels["b"], resumed["b"], 2)
 				h.event(channels["b"], resumed["b"], 3)
-				require.Eventually(t, func() bool { return resumed["b"].watcher.patternPoller.Load() != nil }, 5*time.Second, time.Millisecond)
+				require.Eventually(t, func() bool { return tailerHas(h.b, resumed["b"].watcher) }, 5*time.Second, time.Millisecond)
 				require.GreaterOrEqual(t, resumed["b"].watcher.LastDeliveredRevision(), marker)
 			}
 			// B's compaction rejection is watch-local; A remains on the retry RPC.
@@ -664,7 +649,7 @@ func testWatchRecoveryClientV3DeliveryStall(t *testing.T, compactQueued, deliver
 		broadcaster.channelCap = 3
 	}
 	srv := &Server{
-		store: store, broadcaster: broadcaster, opts: &Options{MaxWatchBatchSize: 1, WatchIndexPolling: true},
+		store: store, broadcaster: broadcaster, opts: &Options{MaxWatchBatchSize: 1},
 		// The test is the sole drain worker, so queued-but-unsent events are
 		// deterministic rather than dependent on HTTP/2 buffer sizes or sleeps.
 		watchSendShards: []*watchSendShard{{wake: make(chan struct{}, 1)}},
@@ -756,7 +741,7 @@ func testWatchRecoveryClientV3DeliveryStall(t *testing.T, compactQueued, deliver
 	queue := func(aw *activeWatch, rev int64) {
 		t.Helper()
 		require.True(t, aw.watcher.tryPublish(watchEvent{storageRevision: rev, event: &mvccpb.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{
-			Key: aw.key, Value: []byte(fmt.Sprintf("value-%d", rev)), CreateRevision: 1, ModRevision: rev, Version: rev,
+			Key: aw.watcher.Key(), Value: []byte(fmt.Sprintf("value-%d", rev)), CreateRevision: 1, ModRevision: rev, Version: rev,
 		}}}), "unexpectedly full event queue")
 		aw.watcher.advanceProducerComplete(rev)
 		if compactQueued {
@@ -930,10 +915,10 @@ func testWatchRecoveryClientV3DeliveryStall(t *testing.T, compactQueued, deliver
 		require.Nil(t, rejected.snd.Load())
 		require.Nil(t, resumed["key-a"].session.sender.watch(rejected.watchID))
 		require.Eventually(t, func() bool {
-			store.mu.Lock()
-			defer store.mu.Unlock()
-			return len(store.exactUnregistered) == 3
-		}, time.Second, time.Millisecond, "rejected B must also release its watch pattern")
+			broadcaster.mu.RLock()
+			defer broadcaster.mu.RUnlock()
+			return broadcaster.unregistered[rejected.watchID] == 1
+		}, time.Second, time.Millisecond, "rejected B must also be unregistered")
 	}
 
 	waitDone := func(done <-chan struct{}) {
@@ -958,15 +943,6 @@ func testWatchRecoveryClientV3DeliveryStall(t *testing.T, compactQueued, deliver
 	}
 	waitDone(original["key-a"].session.sender.done)
 	waitDone(original["key-a"].session.recvDone)
-	store.mu.Lock()
-	unregistered := append([]string(nil), store.exactUnregistered...)
-	store.mu.Unlock()
-	wantUnregistered := []string{"key-a", "key-b"}
-	if legacyCompacted {
-		wantUnregistered = append(wantUnregistered, "key-b")
-	}
-	require.ElementsMatch(t, wantUnregistered, unregistered)
-
 	// Replay includes every queued-but-unsent event, followed by new live events.
 	// Exactly one event per revision deliberately excludes fragmented revisions.
 	lastRev := int64(5)

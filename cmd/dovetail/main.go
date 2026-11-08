@@ -167,12 +167,10 @@ var (
 	watchPoolMaxConns            int
 	watchPoolMinConns            int
 	watchIndexScanLimit          int
-	watchIndexPolling            bool
-	// Watch registry tuning (C4)
+	// Compaction acknowledgement tuning (C4)
 	registryHeartbeatInterval string
 	registryCleanupInterval   string
 	registryTTL               string
-	watchSyncTimeout          string
 	// Revision sequencer tuning (C5)
 	sequenceBumpSize        int64
 	sequenceBumpThreshold   int64
@@ -342,13 +340,13 @@ var envVarBindings = []envVarBinding{
 	{flag: "watch-pool-max-conns", envVar: "DOVETAIL_WATCH_POOL_MAX_CONNS"},
 	{flag: "watch-pool-min-conns", envVar: "DOVETAIL_WATCH_POOL_MIN_CONNS"},
 	{flag: "watch-index-scan-limit", envVar: "DOVETAIL_WATCH_INDEX_SCAN_LIMIT"},
-	{flag: "watch-index-polling", envVar: "DOVETAIL_WATCH_INDEX_POLLING"},
+	{flag: "watch-index-polling", envVar: "DOVETAIL_WATCH_INDEX_POLLING"}, // deprecated no-op
 
-	// Watch registry tuning (C4)
+	// Compaction acknowledgement tuning (C4)
 	{flag: "registry-heartbeat-interval", envVar: "DOVETAIL_REGISTRY_HEARTBEAT_INTERVAL"},
 	{flag: "registry-cleanup-interval", envVar: "DOVETAIL_REGISTRY_CLEANUP_INTERVAL"},
 	{flag: "registry-ttl", envVar: "DOVETAIL_REGISTRY_TTL"},
-	{flag: "watch-sync-timeout", envVar: "DOVETAIL_WATCH_SYNC_TIMEOUT"},
+	{flag: "watch-sync-timeout", envVar: "DOVETAIL_WATCH_SYNC_TIMEOUT"}, // deprecated no-op
 
 	// Revision sequencer tuning (C5)
 	{flag: "sequence-bump-size", envVar: "DOVETAIL_SEQUENCE_BUMP_SIZE"},
@@ -450,6 +448,32 @@ func lookupFlag(cmd *cobra.Command, name string) *pflag.Flag {
 	return cmd.PersistentFlags().Lookup(name)
 }
 
+// ignoredFlagValue is a flag value that accepts and discards any input.
+type ignoredFlagValue struct{ value string }
+
+func (v *ignoredFlagValue) String() string     { return v.value }
+func (v *ignoredFlagValue) Set(s string) error { v.value = s; return nil }
+func (v *ignoredFlagValue) Type() string       { return "string" }
+
+// registerRemovedWatchFlags keeps the flags of the removed watch-index
+// polling path (--watch-index-polling, --watch-sync-timeout) registered as
+// hidden, deprecated no-ops, so existing command lines and environment
+// variables still start the server. Any value is accepted and ignored;
+// --watch-index-polling may be given without a value like the former bool.
+func registerRemovedWatchFlags(fs *pflag.FlagSet) {
+	removed := []struct{ name, noOptDefVal string }{
+		{name: "watch-index-polling", noOptDefVal: "true"},
+		{name: "watch-sync-timeout"},
+	}
+	for _, r := range removed {
+		f := fs.VarPF(&ignoredFlagValue{}, r.name, "", "Removed; accepted and ignored")
+		f.NoOptDefVal = r.noOptDefVal
+		// Errors are impossible here: the flag was just registered.
+		_ = fs.MarkDeprecated(r.name, "live watches always read kv_events; this flag is ignored")
+		_ = fs.MarkHidden(r.name)
+	}
+}
+
 // resolveEnvVars populates cobra flags from environment variables for any flag
 // that was not explicitly set on the command line.
 // Precedence: explicit CLI flag > environment variable > compiled default.
@@ -468,6 +492,9 @@ func resolveEnvVars(cmd *cobra.Command) error {
 		}
 		if err := f.Value.Set(v); err != nil {
 			return fmt.Errorf("invalid value %q for environment variable %s: %w", v, b.envVar, err)
+		}
+		if f.Deprecated != "" {
+			fmt.Fprintf(os.Stderr, "Environment variable %s (flag --%s) has been deprecated, %s\n", b.envVar, b.flag, f.Deprecated)
 		}
 	}
 	return nil
@@ -696,14 +723,13 @@ func main() {
 	rootCmd.Flags().IntVar(&maxReplayConcurrency, "max-replay-concurrency", 0, "Max concurrent replay goroutines holding read-pool connections (0 = auto-size from read pool)")
 	rootCmd.Flags().IntVar(&watchPoolMaxConns, "watch-pool-max-conns", 0, "Max connections in dedicated watch pool (0 = auto-size from read pool)")
 	rootCmd.Flags().IntVar(&watchPoolMinConns, "watch-pool-min-conns", 0, "Min connections kept warm in dedicated watch pool (0 = half the watch pool max)")
-	rootCmd.Flags().IntVar(&watchIndexScanLimit, "watch-index-scan-limit", 0, "Max entries per watch index scan and historical replay page (0 = default 5000)")
-	rootCmd.Flags().BoolVar(&watchIndexPolling, "watch-index-polling", false, "Deliver live watch events by polling the per-pattern watch index instead of tailing kv_events (legacy; every instance must use the same setting)")
+	rootCmd.Flags().IntVar(&watchIndexScanLimit, "watch-index-scan-limit", 0, "Max events per live watch tailer page and historical replay page (0 = default 5000)")
 
-	// Watch registry tuning flags (C4)
-	rootCmd.Flags().StringVar(&registryHeartbeatInterval, "registry-heartbeat-interval", "10s", "How often each instance heartbeats watch patterns (default: 10s)")
-	rootCmd.Flags().StringVar(&registryCleanupInterval, "registry-cleanup-interval", "30s", "How often the registry scans for stale patterns (default: 30s)")
-	rootCmd.Flags().StringVar(&registryTTL, "registry-ttl", "1h", "How long a pattern registration remains valid (default: 1h)")
-	rootCmd.Flags().StringVar(&watchSyncTimeout, "watch-sync-timeout", "2s", "Max time to wait for peers to ack a new watch pattern (default: 2s)")
+	// Compaction acknowledgement tuning flags (C4)
+	rootCmd.Flags().StringVar(&registryHeartbeatInterval, "registry-heartbeat-interval", "10s", "How often each instance refreshes its liveness heartbeat used for compaction acknowledgement (default: 10s)")
+	rootCmd.Flags().StringVar(&registryCleanupInterval, "registry-cleanup-interval", "30s", "How often stale compaction acknowledgement rows of stopped instances are removed (default: 30s)")
+	rootCmd.Flags().StringVar(&registryTTL, "registry-ttl", "1h", "How long an instance counts as a live peer for compaction acknowledgement after its last heartbeat (default: 1h)")
+	registerRemovedWatchFlags(rootCmd.Flags())
 
 	// Revision sequencer tuning flags (C5)
 	rootCmd.Flags().Int64Var(&sequenceBumpSize, "sequence-bump-size", 100000, "How much to increment the sequence when bumping (default: 100000)")
@@ -721,7 +747,7 @@ func main() {
 	rootCmd.Flags().StringVar(&notifyPollLeaderInterval, "notify-poll-leader-interval", "1s", "Poll cadence for leader changes when notify mode is poll.")
 	rootCmd.Flags().StringVar(&notifyPollWatermarkInterval, "notify-poll-watermark-interval", "250ms", "Poll cadence for watermark advances when notify mode is poll.")
 	rootCmd.Flags().StringVar(&notifyPollPatternInterval, "notify-poll-pattern-interval", "1s", "Poll cadence for watch pattern changes when notify mode is poll.")
-	rootCmd.Flags().StringVar(&notifyPollAckInterval, "notify-poll-ack-interval", "500ms", "Poll cadence for watch registry ack advances when notify mode is poll.")
+	rootCmd.Flags().StringVar(&notifyPollAckInterval, "notify-poll-ack-interval", "500ms", "Poll cadence for peer compaction acknowledgements when notify mode is poll.")
 	rootCmd.Flags().StringVar(&notifyPollCompactionInterval, "notify-poll-compaction-interval", "2s", "Poll cadence for compaction advances when notify mode is poll.")
 
 	// Lease management flags (C7)
@@ -784,7 +810,7 @@ func main() {
 	// Compaction tuning flags (C15)
 	rootCmd.Flags().Int64Var(&revisionBlockSize, "revision-block-size", 10000, "Number of revisions allocated per sequence block (default: 10000, minimum: 100)")
 	rootCmd.Flags().IntVar(&compactionBatchSize, "compaction-batch-size", 10000, "Rows deleted per batch during background compaction (default: 10000, minimum: 100)")
-	rootCmd.Flags().StringVar(&compactionWorkMem, "compaction-work-mem", "256MB", "SET LOCAL work_mem for Phase 3 compaction anti-join query (default: 256MB)")
+	rootCmd.Flags().StringVar(&compactionWorkMem, "compaction-work-mem", "256MB", "SET LOCAL work_mem for Phase 2 compaction anti-join query (default: 256MB)")
 	rootCmd.Flags().StringVar(&compactionStatementTimeout, "compaction-statement-timeout", "60s", "Max duration for a single compaction DELETE statement (0 = disabled)")
 	rootCmd.Flags().StringVar(&compactionLockTimeout, "compaction-lock-timeout", "5s", "Max time a compaction statement waits for a lock before aborting (0 = disabled)")
 
@@ -956,10 +982,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	regTTLDuration, err := parseDuration("registry-ttl", registryTTL)
-	if err != nil {
-		return err
-	}
-	watchSyncTimeoutDuration, err := parseDuration("watch-sync-timeout", watchSyncTimeout)
 	if err != nil {
 		return err
 	}
@@ -1275,13 +1297,11 @@ func runServer(cmd *cobra.Command, args []string) error {
 		MaxReplayConcurrency:                maxReplayConcurrency,
 		WatchPoolMaxConns:                   watchPoolMaxConns,
 		WatchIndexScanLimit:                 watchIndexScanLimit,
-		WatchIndexPolling:                   watchIndexPolling,
 		WatchFlushInterval:                  watchFlushDuration,
-		// Watch registry tuning (C4)
+		// Compaction acknowledgement tuning (C4)
 		RegistryHeartbeatInterval: regHeartbeatDuration,
 		RegistryCleanupInterval:   regCleanupDuration,
 		RegistryTTL:               regTTLDuration,
-		WatchSyncTimeout:          watchSyncTimeoutDuration,
 		// Revision sequencer tuning (C5)
 		SequenceBumpSize:        sequenceBumpSize,
 		SequenceBumpThreshold:   sequenceBumpThreshold,

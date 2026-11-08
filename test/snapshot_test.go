@@ -52,11 +52,10 @@ func TestSnapshotRoundTrip_DovetailToDovetail(t *testing.T) {
 	bootstrapTestRevisionFencing(t, backend)
 
 	s, err := server.NewServer(&server.Options{
-		ListenAddress:        "127.0.0.1:0",
-		Backend:              backend,
-		MaxWatchBatchSize:    1,
-		SkipInitialDiscovery: true,
-		MaxRequestBytes:      1572864,
+		ListenAddress:     "127.0.0.1:0",
+		Backend:           backend,
+		MaxWatchBatchSize: 1,
+		MaxRequestBytes:   1572864,
 		LeaderElection: &server.LeaderElectionConfig{
 			HeartbeatInterval: 5 * time.Second,
 			LeaseTimeout:      15 * time.Second,
@@ -158,11 +157,10 @@ func TestSnapshotRoundTrip_DovetailToDovetail(t *testing.T) {
 	bootstrapTestRevisionFencing(t, backend2)
 
 	s2, err := server.NewServer(&server.Options{
-		ListenAddress:        "127.0.0.1:0",
-		Backend:              backend2,
-		MaxWatchBatchSize:    1,
-		SkipInitialDiscovery: true,
-		MaxRequestBytes:      1572864,
+		ListenAddress:     "127.0.0.1:0",
+		Backend:           backend2,
+		MaxWatchBatchSize: 1,
+		MaxRequestBytes:   1572864,
 		LeaderElection: &server.LeaderElectionConfig{
 			HeartbeatInterval: 5 * time.Second,
 			LeaseTimeout:      15 * time.Second,
@@ -603,11 +601,10 @@ func TestSnapshotRestore_GRPC(t *testing.T) {
 	bootstrapTestRevisionFencing(t, backend)
 
 	s, err := server.NewServer(&server.Options{
-		ListenAddress:        "127.0.0.1:0",
-		Backend:              backend,
-		MaxWatchBatchSize:    1,
-		SkipInitialDiscovery: true,
-		MaxRequestBytes:      1572864,
+		ListenAddress:     "127.0.0.1:0",
+		Backend:           backend,
+		MaxWatchBatchSize: 1,
+		MaxRequestBytes:   1572864,
 		LeaderElection: &server.LeaderElectionConfig{
 			HeartbeatInterval: 5 * time.Second,
 			LeaseTimeout:      15 * time.Second,
@@ -708,11 +705,10 @@ func TestSnapshotRestore_GRPC_NonEmpty_Fails(t *testing.T) {
 	bootstrapTestRevisionFencing(t, backend)
 
 	s, err := server.NewServer(&server.Options{
-		ListenAddress:        "127.0.0.1:0",
-		Backend:              backend,
-		MaxWatchBatchSize:    1,
-		SkipInitialDiscovery: true,
-		MaxRequestBytes:      1572864,
+		ListenAddress:     "127.0.0.1:0",
+		Backend:           backend,
+		MaxWatchBatchSize: 1,
+		MaxRequestBytes:   1572864,
 		LeaderElection: &server.LeaderElectionConfig{
 			HeartbeatInterval: 5 * time.Second,
 			LeaseTimeout:      15 * time.Second,
@@ -780,11 +776,10 @@ func TestSnapshotRestore_Offline_WithTombstonesAndLeases(t *testing.T) {
 	bootstrapTestRevisionFencing(t, backend)
 
 	s, err := server.NewServer(&server.Options{
-		ListenAddress:        "127.0.0.1:0",
-		Backend:              backend,
-		MaxWatchBatchSize:    1,
-		SkipInitialDiscovery: true,
-		MaxRequestBytes:      1572864,
+		ListenAddress:     "127.0.0.1:0",
+		Backend:           backend,
+		MaxWatchBatchSize: 1,
+		MaxRequestBytes:   1572864,
 		LeaderElection: &server.LeaderElectionConfig{
 			HeartbeatInterval: 5 * time.Second,
 			LeaseTimeout:      15 * time.Second,
@@ -847,11 +842,10 @@ func TestSnapshotRestore_Offline_WithTombstonesAndLeases(t *testing.T) {
 	bootstrapTestRevisionFencing(t, backend2)
 
 	s2, err := server.NewServer(&server.Options{
-		ListenAddress:        "127.0.0.1:0",
-		Backend:              backend2,
-		MaxWatchBatchSize:    1,
-		SkipInitialDiscovery: true,
-		MaxRequestBytes:      1572864,
+		ListenAddress:     "127.0.0.1:0",
+		Backend:           backend2,
+		MaxWatchBatchSize: 1,
+		MaxRequestBytes:   1572864,
 		LeaderElection: &server.LeaderElectionConfig{
 			HeartbeatInterval: 5 * time.Second,
 			LeaseTimeout:      15 * time.Second,
@@ -934,11 +928,10 @@ func TestSnapshotRestore_GRPC_RequiresOffline(t *testing.T) {
 	bootstrapTestRevisionFencing(t, backend)
 
 	s, err := server.NewServer(&server.Options{
-		ListenAddress:        "127.0.0.1:0",
-		Backend:              backend,
-		MaxWatchBatchSize:    1,
-		SkipInitialDiscovery: true,
-		MaxRequestBytes:      1572864,
+		ListenAddress:     "127.0.0.1:0",
+		Backend:           backend,
+		MaxWatchBatchSize: 1,
+		MaxRequestBytes:   1572864,
 		LeaderElection: &server.LeaderElectionConfig{
 			HeartbeatInterval: 5 * time.Second,
 			LeaseTimeout:      15 * time.Second,

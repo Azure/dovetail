@@ -12,26 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestExtractResourceType(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name string
-		key  string
-		want string
-	}{
-		{name: "single key", key: "/registry/pods/default/nginx", want: "pods"},
-		{name: "range key", key: "/registry/pods/ → /registry/pods0", want: "pods"},
-		{name: "multiple range separators", key: "/registry/pods/ → /registry/services/ → /registry/secrets/", want: "pods"},
-		{name: "other key", key: "/other/pods/default/nginx", want: "(other)"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			assert.Equal(t, tt.want, extractResourceType(tt.key))
-		})
-	}
-}
-
 func TestCollectRevisionStats_EffectiveWatcherCap(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

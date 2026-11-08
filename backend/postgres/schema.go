@@ -50,11 +50,11 @@ const (
 
 	// expectedTableCount is the number of tables createSchema creates.
 	// Update this whenever a new CREATE TABLE is added to createSchema.
-	expectedTableCount = 13
+	expectedTableCount = 9
 
 	// expectedIndexCount is the number of indexes createSchema creates.
 	// IMPORTANT: update this when adding or removing indexes.
-	expectedIndexCount = 10
+	expectedIndexCount = 6
 
 	// expectedSequenceCount is the number of sequences createSchema creates.
 	// Update this whenever a new CREATE SEQUENCE is added to createSchema.
@@ -112,74 +112,94 @@ func kvEventsStorageReloptionStatements(partitioned bool) []string {
 	return statements
 }
 
-// missingNewTablesOnly checks whether the database has the original 11-table
-// schema and only the 2 new watch-registry tables are missing. This is a
-// one-time migration bridge: when upgrading from 11 tables to 13 tables, we
-// can skip the ~50+ DDL statements for existing objects and jump directly to
-// creating the new tables. This avoids cumulative lock contention on busy
-// production databases that caused the shared ddlTimeout to be exceeded.
-//
-// Returns (true, nil) when the database has exactly 11 tables, 9 indexes,
-// 1 sequence, and ≥15 migration columns — i.e. fully migrated except for
-// the 2 new tables.
-func missingNewTablesOnly(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
-	row := pool.QueryRow(ctx, `
-		SELECT
-			(SELECT COUNT(*)::int FROM pg_tables
-			 WHERE schemaname = 'public'
-			   AND tablename IN (
-			     'kv_events','kv_latest','kv_leases','kv_key_leases',
-			     'kv_watch_registry','kv_watch_index','kv_watch_sequences',
-			     'cluster_metadata','kv_compaction','revision_watermark','cluster_leader'
-			   )
-			) AS existing_tables,
-			(SELECT COUNT(*)::int FROM pg_tables
-			 WHERE schemaname = 'public'
-			   AND tablename IN ('watch_registry_version','watch_registry_ack')
-			) AS new_tables
-	`)
+// legacyWatchTables are the tables of the removed watch-index delivery path
+// (per-pattern watch index, its sequences, the pattern registry and its
+// version). createSchema drops them; their presence makes the schema
+// incomplete so that an upgraded database takes a DDL path that removes them.
+var legacyWatchTables = []string{"kv_watch_index", "kv_watch_sequences", "kv_watch_registry", "watch_registry_version"}
 
-	var existingTables, newTables int
-	if err := row.Scan(&existingTables, &newTables); err != nil {
-		return false, fmt.Errorf("failed to query migration state: %w", err)
-	}
-
-	// All 11 original tables exist but neither new table has been created yet.
-	return existingTables == 11 && newTables == 0, nil
+// coreSchemaTables are the tables createSchema creates, except
+// watch_registry_ack, which the targeted upgrade path may still have to add.
+var coreSchemaTables = []string{
+	"kv_events", "kv_latest", "kv_leases", "kv_key_leases",
+	"cluster_metadata", "kv_compaction", "revision_watermark", "cluster_leader",
 }
 
-// schemaIsComplete queries PostgreSQL system catalogs to determine whether all
-// schema objects created by createSchema already exist. Returns (true, nil) when
-// the schema is fully current so createSchema can skip all DDL.
+// dropLegacyWatchTables removes the legacy watch-index tables. Like the other
+// legacy drops it is best-effort and bounded by dropTimeout, so a lock held
+// elsewhere (for example by a still-running older instance) cannot block
+// startup; a failed drop leaves the schema incomplete, so the next start
+// retries it.
+func dropLegacyWatchTables(ctx context.Context, pool *pgxpool.Pool) {
+	dropCtx, dropCancel := context.WithTimeout(ctx, dropTimeout)
+	defer dropCancel()
+	for _, table := range legacyWatchTables {
+		if _, err := pool.Exec(dropCtx, "DROP TABLE IF EXISTS "+table); err != nil {
+			logger.Warn("Schema: failed to drop legacy watch table", "table", table, "error", err)
+		}
+	}
+}
+
+// onlyWatchTablesOutdated checks whether the database differs from the
+// current schema only in its watch tables: the legacy watch-index tables are
+// still present and/or watch_registry_ack is missing, while every other table
+// exists. This is a migration bridge for databases created by older versions
+// (with or without watch_registry_ack): it skips the ~50+ DDL statements for
+// existing objects and only drops the legacy tables and creates the ack table.
+// This avoids cumulative lock contention on busy production databases that
+// caused the shared ddlTimeout to be exceeded.
 //
-// Catalog queries only acquire ACCESS SHARE on pg_catalog tables — they never
-// touch user tables and therefore cannot block on or be blocked by concurrent
-// DML against kv_events, kv_latest, etc.
-//
-// IMPORTANT: This function must be updated whenever createSchema gains new
-// tables, indexes, sequences, or migration columns. The expected counts are
-// defined as constants above.
-func schemaIsComplete(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLayout) (bool, error) {
+// Indexes, the revision sequence and migration columns must already be
+// current; anything else takes the full DDL path.
+func onlyWatchTablesOutdated(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
+	state, err := querySchemaState(ctx, pool)
+	if err != nil {
+		return false, err
+	}
+	return state.coreTables == len(coreSchemaTables) &&
+		(state.ackTables == 0 || state.legacyTables > 0) &&
+		state.indexes == expectedIndexCount &&
+		state.sequences == expectedSequenceCount &&
+		state.columns >= expectedMigrationColumnCount, nil
+}
+
+// schemaState counts the schema objects createSchema manages.
+type schemaState struct {
+	coreTables   int // present coreSchemaTables
+	ackTables    int // 1 when watch_registry_ack exists
+	legacyTables int // present legacyWatchTables
+	indexes      int
+	sequences    int
+	columns      int
+}
+
+func (st schemaState) complete() bool {
+	return st.coreTables+st.ackTables == expectedTableCount &&
+		st.legacyTables == 0 &&
+		st.indexes == expectedIndexCount &&
+		st.sequences == expectedSequenceCount &&
+		st.columns >= expectedMigrationColumnCount
+}
+
+// querySchemaState reads the schema object counts from the system catalogs.
+func querySchemaState(ctx context.Context, pool *pgxpool.Pool) (schemaState, error) {
 	row := pool.QueryRow(ctx, `
 		SELECT
 			(SELECT COUNT(*)::int FROM pg_tables
-			 WHERE schemaname = 'public'
-			   AND tablename IN (
-			     'kv_events','kv_latest','kv_leases','kv_key_leases',
-			     'kv_watch_registry','kv_watch_index','kv_watch_sequences',
-			     'cluster_metadata','kv_compaction','revision_watermark','cluster_leader',
-			     'watch_registry_version','watch_registry_ack'
-			   )
-			) AS tables,
+			 WHERE schemaname = 'public' AND tablename = ANY($1::text[])
+			) AS core_tables,
+			(SELECT COUNT(*)::int FROM pg_tables
+			 WHERE schemaname = 'public' AND tablename = 'watch_registry_ack'
+			) AS ack_tables,
+			(SELECT COUNT(*)::int FROM pg_tables
+			 WHERE schemaname = 'public' AND tablename = ANY($2::text[])
+			) AS legacy_tables,
 			(SELECT COUNT(*)::int FROM pg_indexes
 			 WHERE schemaname = 'public'
 			   AND indexname IN (
 			     'kv_events_revision_idx','kv_events_key_idx','kv_events_event_id_idx',
 			     'kv_events_key_revision_idx',
-			     'kv_leases_expires_at_idx','kv_key_leases_key_idx',
-			     'kv_watch_registry_heartbeat_idx',
-			     'kv_watch_index_scan_idx','kv_watch_index_revision_idx',
-			     'kv_watch_index_prev_event_id_idx'
+			     'kv_leases_expires_at_idx','kv_key_leases_key_idx'
 			   )
 			) AS indexes,
 			(SELECT COUNT(*)::int FROM pg_sequences
@@ -200,17 +220,35 @@ func schemaIsComplete(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLa
 			   AND a.attnum > 0
 			   AND NOT a.attisdropped
 			) AS columns
-	`)
+	`, coreSchemaTables, legacyWatchTables)
 
-	var tables, indexes, sequences, columns int
-	if err := row.Scan(&tables, &indexes, &sequences, &columns); err != nil {
-		return false, fmt.Errorf("failed to query schema completeness: %w", err)
+	var st schemaState
+	if err := row.Scan(&st.coreTables, &st.ackTables, &st.legacyTables, &st.indexes, &st.sequences, &st.columns); err != nil {
+		return schemaState{}, fmt.Errorf("failed to query schema completeness: %w", err)
 	}
+	return st, nil
+}
 
-	complete := tables == expectedTableCount &&
-		indexes == expectedIndexCount &&
-		sequences == expectedSequenceCount &&
-		columns >= expectedMigrationColumnCount
+// schemaIsComplete queries PostgreSQL system catalogs to determine whether all
+// schema objects created by createSchema already exist. Returns (true, nil) when
+// the schema is fully current so createSchema can skip all DDL.
+//
+// Catalog queries only acquire ACCESS SHARE on pg_catalog tables — they never
+// touch user tables and therefore cannot block on or be blocked by concurrent
+// DML against kv_events, kv_latest, etc.
+//
+// A database that still has any of the legacy watch-index tables is not
+// complete, so that createSchema drops them.
+//
+// IMPORTANT: querySchemaState must be updated whenever createSchema gains new
+// tables, indexes, sequences, or migration columns. The expected counts are
+// defined as constants above.
+func schemaIsComplete(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLayout) (bool, error) {
+	state, err := querySchemaState(ctx, pool)
+	if err != nil {
+		return false, err
+	}
+	complete := state.complete()
 	if !complete || layout != kvEventsLayoutHashPartitioned {
 		return complete, nil
 	}
@@ -359,16 +397,18 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLa
 		return nil
 	}
 
-	// Targeted upgrade path: if the database has the original 11 tables and
-	// only the 2 new watch-registry tables are missing, skip all existing DDL
-	// and create just the new tables. This avoids ~50+ DDL statements that
-	// acquire locks on existing objects — which on busy production databases
-	// caused cumulative lock contention to exceed the ddlTimeout.
-	if onlyNew, err := missingNewTablesOnly(ctx, pool); err == nil && onlyNew {
-		logger.Info("Schema upgrade: adding watch registry version tables", "duration", time.Since(start))
+	// Targeted upgrade path: if only the watch tables are outdated (legacy
+	// watch-index tables present and/or watch_registry_ack missing), skip all
+	// existing DDL and only drop and create those tables. This avoids ~50+ DDL
+	// statements that acquire locks on existing objects — which on busy
+	// production databases caused cumulative lock contention to exceed the
+	// ddlTimeout.
+	if onlyWatch, err := onlyWatchTablesOutdated(ctx, pool); err == nil && onlyWatch {
+		logger.Info("Schema upgrade: updating watch tables", "duration", time.Since(start))
 		upgradeCtx, upgradeCancel := context.WithTimeout(ctx, ddlTimeout)
 		defer upgradeCancel()
-		if err := createWatchRegistryVersionTables(upgradeCtx, pool); err != nil {
+		dropLegacyWatchTables(upgradeCtx, pool)
+		if err := createWatchRegistryAckTable(upgradeCtx, pool); err != nil {
 			return err
 		}
 		if err := ensureKVEvents(upgradeCtx, pool, layout); err != nil {
@@ -399,6 +439,11 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLa
 	// Range tracking is now done in-memory by RevisionSequencer using a min-heap.
 	_, _ = pool.Exec(dropCtx, `DROP TABLE IF EXISTS revision_counter`)
 	_, _ = pool.Exec(dropCtx, `DROP TABLE IF EXISTS revision_ranges`)
+
+	// The legacy watch-index delivery path (kv_watch_index, kv_watch_sequences,
+	// kv_watch_registry, watch_registry_version) was removed; live watches
+	// read kv_events directly. Remove its tables.
+	dropLegacyWatchTables(ddlCtx, pool)
 
 	logger.Debug("Schema: dropped legacy tables", "duration", time.Since(start))
 
@@ -463,7 +508,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLa
 	// free slot exists on the same heap page (fillfactor=70 reserves that space).
 	//
 	// Query impact:
-	//   - kv_latest_event_id_idx / kv_latest_prev_event_id_idx: compaction Phase 3 anti-join
+	//   - kv_latest_event_id_idx / kv_latest_prev_event_id_idx: compaction Phase 2 anti-join
 	//     is rewritten to join on l.key = e.key (PK scan) — valid because prev_event_id in
 	//     kv_latest always references the same key's prior event.
 	//   - kv_latest_version_idx: was ORDER BY only (SortByVersion); K8s never uses this sort.
@@ -641,110 +686,6 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLa
 	}
 	logger.Debug("Schema: created lease tables", "duration", time.Since(start))
 
-	// Create kv_watch_registry table for cluster-wide watch pattern tracking
-	_, err = pool.Exec(ddlCtx, `
-		CREATE TABLE IF NOT EXISTS kv_watch_registry (
-			pattern_type SMALLINT NOT NULL,
-			pattern_key BYTEA NOT NULL,
-			instance_id TEXT NOT NULL,
-			heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-			PRIMARY KEY (pattern_type, pattern_key, instance_id)
-		)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_watch_registry table: %w", err)
-	}
-
-	// Create heartbeat index for efficient stale pattern cleanup
-	_, err = pool.Exec(ddlCtx, `
-		CREATE INDEX IF NOT EXISTS kv_watch_registry_heartbeat_idx
-			ON kv_watch_registry (heartbeat_at)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_watch_registry_heartbeat_idx: %w", err)
-	}
-	logger.Debug("Schema: created watch registry", "duration", time.Since(start))
-
-	// ============================================================
-	// Phase 1.5: Create watch index tables
-	// ============================================================
-	// kv_watch_index stores denormalized event data for efficient watch delivery.
-	// Events are indexed by pattern (type + key) and ordered by revision + sequence.
-	_, err = pool.Exec(ddlCtx, `
-		CREATE TABLE IF NOT EXISTS kv_watch_index (
-			id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-			pattern_type SMALLINT NOT NULL,
-			pattern_key BYTEA NOT NULL,
-			revision BIGINT NOT NULL,
-			sequence BIGINT NOT NULL,
-			event_key BYTEA NOT NULL,
-			event_type SMALLINT NOT NULL,
-			event_value BYTEA,
-			create_revision BIGINT NOT NULL,
-			mod_revision BIGINT NOT NULL,
-			version BIGINT NOT NULL,
-			lease_id BIGINT,
-			event_id BIGINT NOT NULL,
-			prev_event_id BIGINT
-		)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_watch_index table: %w", err)
-	}
-
-	// Primary scan index: pattern + revision + sequence ordering
-	_, err = pool.Exec(ddlCtx, `
-		CREATE INDEX IF NOT EXISTS kv_watch_index_scan_idx
-			ON kv_watch_index (pattern_type, pattern_key, revision, sequence)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_watch_index_scan_idx: %w", err)
-	}
-
-	// Compaction index: efficient cleanup by revision
-	_, err = pool.Exec(ddlCtx, `
-		CREATE INDEX IF NOT EXISTS kv_watch_index_revision_idx
-			ON kv_watch_index (revision)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_watch_index_revision_idx: %w", err)
-	}
-
-	// Compaction Phase 3: anti-join index for prev_event_id lookups.
-	// Without this index, Phase 3 seq-scans the entire kv_watch_index table
-	// and builds a hash to check NOT EXISTS (prev_event_id = e.event_id).
-	// With this index, Postgres uses an Index Only Scan per candidate row.
-	_, err = pool.Exec(ddlCtx, `
-		CREATE INDEX IF NOT EXISTS kv_watch_index_prev_event_id_idx
-			ON kv_watch_index (prev_event_id)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_watch_index_prev_event_id_idx: %w", err)
-	}
-
-	// Tune autovacuum for kv_watch_index: bulk DELETEs during compaction
-	_, _ = pool.Exec(ddlCtx, `
-		ALTER TABLE kv_watch_index SET (
-			autovacuum_vacuum_scale_factor = 0.02,
-			autovacuum_analyze_scale_factor = 0.02
-		)
-	`)
-
-	// kv_watch_sequences tracks the next sequence number per pattern.
-	// Sequence numbers ensure strict ordering within each pattern.
-	_, err = pool.Exec(ddlCtx, `
-		CREATE TABLE IF NOT EXISTS kv_watch_sequences (
-			pattern_type SMALLINT NOT NULL,
-			pattern_key BYTEA NOT NULL,
-			next_sequence BIGINT NOT NULL DEFAULT 1,
-			PRIMARY KEY (pattern_type, pattern_key)
-		)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_watch_sequences table: %w", err)
-	}
-	logger.Debug("Schema: created watch index", "duration", time.Since(start))
-
 	// ============================================================
 	// Phase 1.5: Create metadata tables
 	// ============================================================
@@ -845,46 +786,29 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLa
 	logger.Debug("Schema: created cluster_leader table", "duration", time.Since(start))
 
 	// ============================================================
-	// Phase 1.8: Create watch registry version tracking tables
+	// Phase 1.8: Create the compaction acknowledgement table
 	// ============================================================
-	if err := createWatchRegistryVersionTables(ddlCtx, pool); err != nil {
+	if err := createWatchRegistryAckTable(ddlCtx, pool); err != nil {
 		return err
 	}
-	logger.Debug("Schema: created watch registry version tables", "duration", time.Since(start))
+	logger.Debug("Schema: created watch_registry_ack table", "duration", time.Since(start))
 
 	logger.Info("Schema initialized", "duration", time.Since(start))
 	return nil
 }
 
-// createWatchRegistryVersionTables creates the watch_registry_version and
-// watch_registry_ack tables. Extracted as a standalone function so the targeted
-// upgrade path can call it directly without running the full DDL.
-func createWatchRegistryVersionTables(ctx context.Context, pool *pgxpool.Pool) error {
-	// Single-row table tracking the global watch registry version.
-	// Incremented each time a new watch pattern is registered.
+// createWatchRegistryAckTable creates the watch_registry_ack table. Extracted
+// as a standalone function so the targeted upgrade path can call it directly
+// without running the full DDL.
+func createWatchRegistryAckTable(ctx context.Context, pool *pgxpool.Pool) error {
+	// Per-instance ack table: each instance heartbeats its row (heartbeat_at,
+	// which defines peer liveness) and records the compacted revision it has
+	// applied. The compacted_revision column is used by SetCompactedRevision to
+	// wait for all live peers to acknowledge the new compaction before
+	// returning, ensuring no peer serves pre-compaction data after Compact
+	// returns. acked_version is a legacy column of the removed watch registry;
+	// it is kept so the table stays compatible.
 	_, err := pool.Exec(ctx, `
-		CREATE TABLE IF NOT EXISTS watch_registry_version (
-			id BOOLEAN PRIMARY KEY DEFAULT true CHECK (id = true),
-			version BIGINT NOT NULL DEFAULT 0
-		)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create watch_registry_version table: %w", err)
-	}
-
-	// Seed the version row so INCREMENT can always UPDATE.
-	_, err = pool.Exec(ctx, `
-		INSERT INTO watch_registry_version (id, version) VALUES (true, 0) ON CONFLICT DO NOTHING
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to seed watch_registry_version: %w", err)
-	}
-
-	// Per-instance ack table: each instance records the latest version it has loaded
-	// and the compacted revision it has applied. The compacted_revision column is used
-	// by SetCompactedRevision to wait for all peers to acknowledge the new compaction
-	// before returning, ensuring no peer serves pre-compaction data after Compact returns.
-	_, err = pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS watch_registry_ack (
 			instance_id TEXT PRIMARY KEY,
 			acked_version BIGINT NOT NULL DEFAULT 0,

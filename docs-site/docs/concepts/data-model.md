@@ -38,9 +38,9 @@ historical/revisioned reads and for materializing a watch event's `PrevKv`
 
 The `kv_events` table is a regular (non-partitioned) table. Dovetail uses background row-level DELETE compaction to remove superseded events and reclaim storage.
 
-A background worker runs every few seconds to advance the compaction point and delete old rows in three phases: (1) delete tombstones from `kv_latest`, (2) delete old watch index entries, and (3) delete old events from `kv_events`. Phase 3 keeps every event `kv_latest` references, and each key's last event below the compaction point when the key's first retained event names it as its previous value, so watches and replays that ask for previous values still find them. Rows are deleted in configurable batches to limit lock contention and WAL pressure.
+A background worker runs every few seconds to advance the compaction point and delete old rows in two phases: (1) delete tombstones from `kv_latest`, and (2) delete old events from `kv_events`. Phase 2 keeps every event `kv_latest` references, and each key's last event below the compaction point when the key's first retained event names it as its previous value, so watches and replays that ask for previous values still find them. Rows are deleted in configurable batches to limit lock contention and WAL pressure.
 
-Autovacuum is tuned aggressively on `kv_events`, `kv_latest`, and `kv_watch_index` to reclaim space promptly after compaction deletes. A `kv_compaction` table (single row) tracks the current compaction watermark.
+Autovacuum is tuned aggressively on `kv_events` and `kv_latest` to reclaim space promptly after compaction deletes. A `kv_compaction` table (single row) tracks the current compaction watermark.
 
 ## Leases
 
@@ -56,9 +56,9 @@ Each Dovetail instance delivers live watch events with a single tailer. The tail
 
 A watch that starts in the past first replays history from `kv_events`, filtered by its key range, and then joins the tailer. A watch whose client falls behind leaves the tailer and catches up from history on its own, so a slow client never holds back the others. Because delivery reads the event log itself, a write reaches every matching watch on every instance without any coordination between instances at write time.
 
-### Legacy watch index
+### Compaction acknowledgements
 
-With `--watch-index-polling`, Dovetail instead maintains a denormalized `kv_watch_index` table that pre-indexes events by watch pattern at write time. Each write checks which registered watch patterns match its key and inserts a copy of the event for each one in the same transaction, and each pattern polls the index from its last-delivered revision. Patterns are shared across instances through a `kv_watch_registry` table, and a new watch waits for every instance to acknowledge its pattern. Every instance in a cluster must use the same setting. Compaction deletes index entries below the compaction point.
+Each instance heartbeats a row in the `watch_registry_ack` table and records there the compacted revision it has applied. A compaction does not complete until every live instance has acknowledged it, so no instance keeps serving data that another has already compacted away.
 
 ## Revision Allocation
 
@@ -92,7 +92,7 @@ For higher throughput, Dovetail can use a range query multiplexer where each wor
 
 ### Pipelining
 
-Dovetail uses PostgreSQL's pipeline/batch protocol to combine multiple SQL statements into a single network round-trip. A write transaction that inserts events, updates the latest-value index, manages lease mappings, and writes watch index entries is built as a single pipelined batch — including the `BEGIN` and `COMMIT` — and sent to PostgreSQL in one call. This reduces what would otherwise be many sequential round-trips to a single exchange.
+Dovetail uses PostgreSQL's pipeline/batch protocol to combine multiple SQL statements into a single network round-trip. A write transaction that inserts events, updates the latest-value index, and manages lease mappings is built as a single pipelined batch — including the `BEGIN` and `COMMIT` — and sent to PostgreSQL in one call. This reduces what would otherwise be many sequential round-trips to a single exchange.
 
 The same technique applies to reads: multiple range queries from different clients are assembled into a single `pgx.Batch` and sent together.
 

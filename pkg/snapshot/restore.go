@@ -306,9 +306,6 @@ func (r *Restorer) clearData(ctx context.Context, tx pgx.Tx) error {
 	tables := []string{
 		"kv_key_leases",
 		"kv_latest",
-		"kv_watch_index",
-		"kv_watch_sequences",
-		"kv_watch_registry",
 		"watch_registry_ack",
 		"kv_events",
 		"kv_leases",

@@ -82,15 +82,15 @@ func PreparationReadBudgetForCommands(commands []Command) (int, error) {
 	return reads, nil
 }
 
-func (cq *CommandQueue) executeFencedBatchGroup(batch *BatchGroup) func() {
+func (cq *CommandQueue) executeFencedBatchGroup(batch *BatchGroup) {
 	if len(batch.commands) == 0 {
-		return nil
+		return
 	}
 	store := cq.server.store.(*Store)
 	ctx, release, admissionErr := store.acquireRevisionOperation(cq.ctx)
 	if admissionErr != nil {
 		broadcastError(batch, status.Error(codes.Unavailable, "revision store is draining"))
-		return nil
+		return
 	}
 	defer release()
 	ctx, cancel := context.WithTimeout(ctx, cq.batchTimeout)
@@ -98,7 +98,7 @@ func (cq *CommandQueue) executeFencedBatchGroup(batch *BatchGroup) func() {
 	h, err := store.captureRevisionRuntime(ctx)
 	if err != nil {
 		broadcastError(batch, status.Error(codes.Unavailable, "revision leader not ready"))
-		return nil
+		return
 	}
 	stop := context.AfterFunc(h.Context, cancel)
 	defer stop()
@@ -113,24 +113,17 @@ func (cq *CommandQueue) executeFencedBatchGroup(batch *BatchGroup) func() {
 		if start >= singlesUntil {
 			end = start + fencedSegmentLength(batch.commands[start:])
 		}
-		after, proceed, split := cq.executeFencedBatch(ctx, h, &BatchGroup{commands: batch.commands[start:end], keys: batch.keys})
+		proceed, split := cq.executeFencedBatch(ctx, h, &BatchGroup{commands: batch.commands[start:end], keys: batch.keys})
 		if split {
 			singlesUntil = end
 			continue
 		}
-		if proceed && end == len(batch.commands) {
-			return after
-		}
-		if after != nil {
-			after()
-		}
 		if !proceed {
 			broadcastError(&BatchGroup{commands: batch.commands[end:]}, status.Error(codes.Unavailable, "preceding revision segment did not become durably visible"))
-			return nil
+			return
 		}
 		start = end
 	}
-	return nil
 }
 
 // fencedSegmentLength returns how many leading commands share one revision
@@ -232,7 +225,7 @@ func fencedCommandFootprint(command Command) (keys []string, isTxn, shareable bo
 // aborted. split reports that a command's own non-retryable error aborted a
 // multi-command segment; nothing was answered, and the caller re-runs the
 // commands one at a time.
-func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntimeHandle, batch *BatchGroup) (after func(), proceed, split bool) {
+func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntimeHandle, batch *BatchGroup) (proceed, split bool) {
 	store := cq.server.store.(*Store)
 	commands := make([]Command, len(batch.commands))
 	for i, qc := range batch.commands {
@@ -241,7 +234,7 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 	reads, err := PreparationReadBudgetForCommands(commands)
 	if err != nil {
 		broadcastError(batch, err)
-		return nil, false, false
+		return false, false
 	}
 	var txn *Transaction
 	var revisions []int64
@@ -274,11 +267,11 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 		reservation, allocErr := h.Client.Allocate(ctx, int64(len(batch.commands)))
 		if allocErr != nil {
 			retireRevisionRuntime(h)
-			return nil, false, false
+			return false, false
 		}
 		if reservation.Token != h.Token || reservation.EndExclusive-reservation.Start != int64(len(batch.commands)) {
 			retireRevisionRuntime(h)
-			return nil, false, false
+			return false, false
 		}
 		revisions = make([]int64, len(batch.commands))
 		for i := range revisions {
@@ -296,21 +289,21 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 				revisions = nil
 				broadcastError(batch, attachApplicationCause(completionFailure(beginOutcome, err, "application_outcome", time.Now()), err))
 				responded = true
-				return nil, false, false
+				return false, false
 			}
 			completionErr := completeRevisionAttempt(h, nil, revisions)
 			revisions = nil
 			if completionErr != nil {
 				broadcastError(batch, attachApplicationCause(completionErr, err))
 				responded = true
-				return nil, false, false
+				return false, false
 			}
 			if backend.IsRevisionAbortRetryable(err) {
 				continue
 			}
 			broadcastError(batch, err)
 			responded = true
-			return nil, false, false
+			return false, false
 		}
 		prefetched, err = cq.prefetchBatchKeys(ctx, store, txn, batch)
 		if err == nil {
@@ -334,7 +327,7 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 			revisions = nil
 			broadcastError(batch, attachApplicationCause(completionErr, err))
 			responded = true
-			return nil, false, false
+			return false, false
 		}
 		maxRevision := revisions[len(revisions)-1]
 		revisions = nil
@@ -342,33 +335,24 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 			if err = store.WaitForRevision(ctx, maxRevision); err != nil {
 				broadcastError(batch, completionFailure(backend.RevisionOutcomeCommitted, err, "visibility", time.Now()))
 				responded = true
-				return nil, false, false
+				return false, false
 			}
-			keys := make([]string, 0, len(batch.keys))
-			for key := range batch.keys {
-				keys = append(keys, key)
-			}
-			patterns := store.MatchWatchPatternKeys(keys)
 			broadcastResults(batch, results)
 			responded = true
-			return func() {
-				if len(patterns) > 0 {
-					cq.server.broadcaster.NotifyKeys(patterns)
-				}
-			}, true, false
+			return true, false
 		}
 		if outcome != backend.RevisionOutcomeAborted {
-			return nil, false, false
+			return false, false
 		}
 		if !revisionApplicationRetryable(err) {
 			responded = true
 			if len(batch.commands) > 1 {
-				return nil, false, true
+				return false, true
 			}
 			// The command's own error, cleanly aborted and completed: the term is
 			// unaffected, so later segments may proceed.
 			broadcastError(batch, err)
-			return nil, true, false
+			return true, false
 		}
 		// Observations and revisions belong to one attempt, never a retry.
 		releaseTransaction(txn)
@@ -378,5 +362,5 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 		releaseCommandResults(resultsWrapper)
 		resultsWrapper = nil
 	}
-	return nil, false, false
+	return false, false
 }

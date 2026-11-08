@@ -21,11 +21,10 @@ import (
 type CommitBatchRequest struct {
 	// RevisionToken is frozen with the request, never inferred at commit time.
 	RevisionToken   RevisionToken
-	Events          []EventWrite       // Events to write (puts and deletes)
-	WatchIndexes    []*WatchIndexEntry // Watch index entries
-	LeaseGrants     []LeaseGrant       // New leases
-	LeaseKeepalives []int64            // Lease IDs to refresh
-	LeaseDeletes    []int64            // Lease IDs to delete (unconditional, e.g. explicit revoke)
+	Events          []EventWrite // Events to write (puts and deletes)
+	LeaseGrants     []LeaseGrant // New leases
+	LeaseKeepalives []int64      // Lease IDs to refresh
+	LeaseDeletes    []int64      // Lease IDs to delete (unconditional, e.g. explicit revoke)
 	// LeaseExpiryDeletes holds lease IDs the expiry reaper wants to delete.
 	// Unlike LeaseDeletes these are deleted conditionally (only if still past
 	// TTL at commit time) so a lease renewed concurrently by a keepalive is not
@@ -39,7 +38,6 @@ type CommitBatchRequest struct {
 // IsEmpty returns true if the request has no work to do.
 func (r *CommitBatchRequest) IsEmpty() bool {
 	return len(r.Events) == 0 &&
-		len(r.WatchIndexes) == 0 &&
 		len(r.LeaseGrants) == 0 &&
 		len(r.LeaseKeepalives) == 0 &&
 		len(r.LeaseDeletes) == 0 &&
@@ -159,27 +157,16 @@ type DeleteCandidate struct {
 	Value          []byte // Only populated if needPrevKv=true
 }
 
-// WatchPatternType identifies the type of watch pattern.
-type WatchPatternType int16
-
-const (
-	// WatchPatternExact matches a single exact key.
-	WatchPatternExact WatchPatternType = 0
-	// WatchPatternPrefix matches all keys with a given prefix.
-	WatchPatternPrefix WatchPatternType = 1
-	// WatchPatternRange matches all keys in a half-open [start, end) range.
-	WatchPatternRange WatchPatternType = 2
-)
-
-// DefaultWatchIndexScanLimit is the default maximum number of entries returned
-// per ScanWatchIndex call. This limits memory usage by paginating large result
-// sets across multiple poll cycles. Pass 0 to ScanWatchIndex for unlimited.
+// DefaultWatchIndexScanLimit is the default maximum number of events read per
+// live watch tailer page and per historical replay page (flag
+// --watch-index-scan-limit). This limits memory usage by paginating large
+// result sets across multiple reads.
 //
 // The 5000 limit was validated under large-scale Kubernetes cluster loads where
 // a single watcher (e.g., prefix watch on /registry/pods/) may accumulate
-// thousands of entries between polls. At 5000 entries per cycle the memory
+// thousands of events between reads. At 5000 entries per page the memory
 // footprint stays bounded (~5 MB with typical k8s objects) while still
-// delivering events in large batches to reduce poll frequency.
+// delivering events in large batches.
 //
 // See also DefaultEventScanLimit (500) which bounds historical replay queries.
 const DefaultWatchIndexScanLimit = 5000
@@ -192,52 +179,6 @@ const DefaultWatchIndexScanLimit = 5000
 //
 // See also DefaultWatchIndexScanLimit (5000) which bounds watch queries.
 const DefaultEventScanLimit = 500
-
-// WatchIndexEntry represents a single entry in the watch index table.
-// It contains denormalized event data for efficient watch delivery without joins.
-type WatchIndexEntry struct {
-	PatternType    WatchPatternType
-	PatternKey     []byte // Encoded pattern (key, prefix, or start+end)
-	Revision       int64
-	Sequence       int64
-	EventKey       []byte // The actual key that was modified
-	EventType      EventType
-	EventValue     []byte // NULL for DELETE events
-	CreateRevision int64
-	ModRevision    int64
-	Version        int64
-	LeaseID        int64
-	EventID        int64
-	PrevEventID    int64
-}
-
-// WatchRegistryAck represents a peer instance's acknowledgment of the watch registry version.
-type WatchRegistryAck struct {
-	InstanceID   string // Unique identifier for the instance
-	AckedVersion int64  // The watch registry version this instance has acknowledged
-	StartupEpoch int64  // Nanosecond timestamp from instance startup, forces re-ack on restart
-	HeartbeatAt  int64  // Unix nano timestamp of last heartbeat
-}
-
-// WatchPatternRegistration represents a watch pattern registered in the cluster.
-type WatchPatternRegistration struct {
-	PatternType WatchPatternType
-	PatternKey  []byte // Encoded pattern key
-	InstanceID  string
-	HeartbeatAt int64 // Unix nano timestamp
-}
-
-// WatchIndexIterator provides sequential access to watch index entries.
-type WatchIndexIterator interface {
-	// Valid returns true if the iterator is positioned at a valid entry.
-	Valid() bool
-	// Next advances to the next entry.
-	Next() error
-	// Entry returns the current WatchIndexEntry (only valid when Valid() returns true).
-	Entry() *WatchIndexEntry
-	// Close releases resources associated with the iterator.
-	Close()
-}
 
 // Backend defines the interface for storage backend implementations.
 //
@@ -396,39 +337,14 @@ type Txn interface {
 	ForEachDeleteCandidate(ctx context.Context, startKey, endKey []byte, needPrevKv bool, limit int64, fn func(c *DeleteCandidate) bool) (int64, error)
 
 	// ============================================================
-	// Watch Index Operations
+	// Compaction Acknowledgement Operations
 	// ============================================================
 
-	// GetNextWatchSequence returns the next sequence number for a pattern
-	// and atomically increments it. Used to ensure strict ordering of events
-	// within each watch pattern.
-	GetNextWatchSequence(ctx context.Context, patternType WatchPatternType, patternKey []byte) (int64, error)
-
-	// ============================================================
-	// Watch Registry Operations
-	// ============================================================
-
-	// RegisterWatchPattern registers a watch pattern for cluster visibility.
-	RegisterWatchPattern(ctx context.Context, patternType WatchPatternType, patternKey []byte, instanceID string) error
-
-	// UnregisterWatchPattern removes a watch pattern registration.
-	UnregisterWatchPattern(ctx context.Context, patternType WatchPatternType, patternKey []byte, instanceID string) error
-
-	// CleanupStaleWatchPatterns removes patterns with heartbeat older than the given time.
-	// Returns the number of patterns removed.
-	CleanupStaleWatchPatterns(ctx context.Context, olderThan time.Time) (int64, error)
-
-	// ============================================================
-	// Watch Registry Version Operations
-	// ============================================================
-
-	// IncrementWatchRegistryVersion atomically increments the watch registry version
-	// and returns the new version. Called within the same transaction as pattern registration.
-	IncrementWatchRegistryVersion(ctx context.Context) (int64, error)
-
-	// UpdateWatchRegistryAck records that this instance has acknowledged a watch registry version
-	// and its current compacted revision. The compacted_revision field is polled by
-	// SetCompactedRevision to ensure all peers have applied a new compaction before returning.
+	// UpdateWatchRegistryAck refreshes this instance's liveness heartbeat in
+	// watch_registry_ack and records its current compacted revision, which
+	// SetCompactedRevision polls to ensure all live peers have applied a new
+	// compaction before returning. version is written to the legacy
+	// acked_version column (kept monotonic); callers pass 0.
 	UpdateWatchRegistryAck(ctx context.Context, instanceID string, version int64, startupEpoch int64, compactedRevision int64) error
 
 	// CleanupStaleWatchRegistryAcks removes ack entries with heartbeat older than the given time.
@@ -479,7 +395,7 @@ type Txn interface {
 	// Batch Commit Operations
 	// ============================================================
 
-	// CommitBatch atomically commits a batch of events, watch indexes, and lease operations.
+	// CommitBatch atomically commits a batch of events and lease operations.
 	// This is the preferred method for batch commits as it allows the backend to optimize
 	// the execution (e.g., pipelining, single round-trip).
 	// Returns event IDs in the same order as the input events.
@@ -580,19 +496,6 @@ type Snapshot interface {
 	// GetKeysForLeases returns all keys attached to multiple leases in a single query.
 	// Returns a map of lease_id to the list of keys attached to that lease.
 	GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[int64][][]byte, error)
-
-	// ============================================================
-	// Watch Index Operations
-	// ============================================================
-
-	// ScanWatchIndex returns an iterator over watch index entries for a pattern.
-	// Entries are ordered by (revision, sequence) and filtered to the given revision range.
-	// The compound cursor (minRevision, minSequence) skips entries at or before that point:
-	//   - entries with revision < minRevision are excluded
-	//   - entries with revision == minRevision AND sequence <= minSequence are excluded
-	// If limit > 0, at most limit entries are returned. Pass 0 for unlimited.
-	// Caller must call Close() on the iterator when done.
-	ScanWatchIndex(ctx context.Context, patternType WatchPatternType, patternKey []byte, minRevision, maxRevision, minSequence int64, limit int) (WatchIndexIterator, error)
 
 	// ============================================================
 	// Compacted Revision Operations

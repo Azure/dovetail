@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Azure/dovetail/pkg/partmap"
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
@@ -26,9 +25,8 @@ import (
 // goroutines call Unregister(). With the race detector enabled (-race),
 // this should detect the data race.
 func TestBroadcasterCancelUnregisterRace(t *testing.T) {
-	b := &DefaultBroadcaster{
-		patternPollers: partmap.NewMap[*patternPoller](patternPollerPartitions),
-	}
+	b := &DefaultBroadcaster{}
+	b.tailer = newWatchTailer(b)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	b.ctx = ctx
@@ -167,59 +165,11 @@ func TestSetMaxCommittedRevisionCASContention(t *testing.T) {
 	t.Logf("Completed %d CAS operations in %v", totalOps, time.Since(start))
 }
 
-// TestWatchRegistryPatternLockMemoryLeak tests that pattern locks are
-// cleaned up when patterns are unregistered.
-//
-// The current implementation creates mutex entries in patternLocks map
-// on-demand but never removes them, causing a memory leak.
-func TestWatchRegistryPatternLockMemoryLeak(t *testing.T) {
-	registry := NewWatchRegistry(nil, nil, "test-instance")
-
-	const numPatterns = 1000
-
-	// Register patterns and acquire locks
-	for i := range numPatterns {
-		key := []byte{byte(i), byte(i >> 8)}
-		registry.RegisterExact(key)
-		// Access the pattern lock to ensure it's created
-		registry.getPatternLock(string(key))
-	}
-
-	// Check initial lock count
-	registry.patternLocksMu.Lock()
-	initialLockCount := len(registry.patternLocks)
-	registry.patternLocksMu.Unlock()
-
-	if initialLockCount != numPatterns {
-		t.Errorf("Expected %d pattern locks, got %d", numPatterns, initialLockCount)
-	}
-
-	// Unregister all patterns
-	for i := range numPatterns {
-		key := []byte{byte(i), byte(i >> 8)}
-		registry.UnregisterExact(key)
-	}
-
-	// Give background goroutines time to complete
-	time.Sleep(100 * time.Millisecond)
-
-	// Check final lock count - should be 0 after cleanup
-	registry.patternLocksMu.Lock()
-	finalLockCount := len(registry.patternLocks)
-	registry.patternLocksMu.Unlock()
-
-	// Current implementation does NOT clean up locks, so this will fail
-	if finalLockCount > 0 {
-		t.Errorf("Pattern locks not cleaned up: expected 0, got %d (memory leak)", finalLockCount)
-	}
-}
-
 // TestBroadcasterRegisterUnregisterRace tests for race conditions when
 // registering and unregistering watchers concurrently.
 func TestBroadcasterRegisterUnregisterRace(t *testing.T) {
-	b := &DefaultBroadcaster{
-		patternPollers: partmap.NewMap[*patternPoller](patternPollerPartitions),
-	}
+	b := &DefaultBroadcaster{}
+	b.tailer = newWatchTailer(b)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	b.ctx = ctx
@@ -270,53 +220,6 @@ func TestBroadcasterRegisterUnregisterRace(t *testing.T) {
 	wg.Wait()
 }
 
-// TestWatchRegistryConcurrentRegisterUnregister tests for race conditions
-// when registering and unregistering patterns concurrently.
-func TestWatchRegistryConcurrentRegisterUnregister(t *testing.T) {
-	registry := NewWatchRegistry(nil, nil, "test-instance")
-
-	const numGoroutines = 10
-	const numOperations = 500
-
-	var wg sync.WaitGroup
-
-	// Goroutines registering exact patterns
-	for i := range numGoroutines {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for j := range numOperations {
-				key := []byte{byte(j % 256)}
-				registry.RegisterExact(key)
-			}
-		}(i)
-	}
-
-	// Goroutines unregistering exact patterns
-	for i := range numGoroutines {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for j := range numOperations {
-				key := []byte{byte(j % 256)}
-				registry.UnregisterExact(key)
-			}
-		}(i)
-	}
-
-	// Goroutines checking matches
-	for range numGoroutines {
-		wg.Go(func() {
-			for j := range numOperations {
-				key := []byte{byte(j % 256)}
-				registry.Match(key)
-			}
-		})
-	}
-
-	wg.Wait()
-}
-
 // TestGoroutineLeakOnShutdown tests that no goroutines are leaked during shutdown.
 // This is a general test that can help detect issues like untracked goroutines.
 func TestGoroutineLeakOnShutdown(t *testing.T) {
@@ -325,9 +228,8 @@ func TestGoroutineLeakOnShutdown(t *testing.T) {
 
 	// Run multiple iterations to amplify any leaks
 	for range 5 {
-		b := &DefaultBroadcaster{
-			patternPollers: partmap.NewMap[*patternPoller](patternPollerPartitions),
-		}
+		b := &DefaultBroadcaster{}
+		b.tailer = newWatchTailer(b)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		b.ctx = ctx

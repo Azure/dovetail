@@ -5,26 +5,12 @@ package server
 
 import (
 	"context"
-	"errors"
-	"slices"
-	"sync"
 	"sync/atomic"
 
 	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
 
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
-)
-
-// Pools for reducing allocations during transaction commit.
-// These pools hold slices that are allocated on every commit and can be reused.
-var (
-	// watchIndexWritesPool holds []*backend.WatchIndexEntry slices for watch index operations
-	watchIndexWritesPool = sync.Pool{
-		New: func() any {
-			return new(make([]*backend.WatchIndexEntry, 0, 192)) // 64 * 3 typical multiplier
-		},
-	}
 )
 
 // queuedEntry represents an entry that will be converted to operations during commit
@@ -53,14 +39,10 @@ type Transaction struct {
 	// Queued entries to process at commit time (before generating operations)
 	queuedEntries []queuedEntry
 
-	// Watch registry for matching watch patterns and writing watch indexes
-	watchRegistry *WatchRegistry
-
 	// finalized indicates commit or rollback has been called
 	finalized atomic.Int64
 
 	transactionManager interface {
-		NextSequence(seqKey []byte) (uint64, error)
 		SetMaxCommittedRevision(revision int64)
 	}
 
@@ -95,11 +77,6 @@ type Transaction struct {
 	// delete. They are committed conditionally (only if still past TTL), unlike
 	// pendingLeaseDeletes which are unconditional (e.g. explicit revoke).
 	pendingLeaseExpiryDeletes []int64
-}
-
-// GetWatchRegistry returns the watch registry
-func (t *Transaction) GetWatchRegistry() *WatchRegistry {
-	return t.watchRegistry
 }
 
 // GetRevision returns the revision number assigned to this transaction
@@ -146,116 +123,6 @@ func (t *Transaction) SetEventDirect(key []byte, re *RevisionEntry, revision int
 	}
 
 	return nil
-}
-
-// parseWatchPattern extracts pattern type and data from a sequence key.
-// SeqKey format: /watch/seq/<pattern_type:1><pattern_data>
-// Namespace is handled by keyspaces, not included in keys.
-func (t *Transaction) parseWatchPattern(seqKey []byte) (WatchPatternType, []byte, error) {
-	// Expected prefix: "/watch/seq/" (11 bytes)
-	const seqPrefix = "/watch/seq/"
-	const prefixLen = 11
-
-	if len(seqKey) < prefixLen+1 {
-		return 0, nil, errors.New("invalid sequence key: too short")
-	}
-
-	// Verify the prefix
-	if string(seqKey[:prefixLen]) != seqPrefix {
-		return 0, nil, errors.New("invalid sequence key: wrong prefix")
-	}
-
-	patternType := WatchPatternType(seqKey[prefixLen])
-	patternData := seqKey[prefixLen+1:]
-
-	return patternType, patternData, nil
-}
-
-// collectWatchIndexWrites generates watch index entries for the kv_watch_index table.
-// This returns WatchIndexEntry structs that will be written to the relational table.
-func (t *Transaction) collectWatchIndexWrites(key []byte, entry *RevisionEntry) []*backend.WatchIndexEntry {
-	// Match watch patterns for this key
-	matches := t.watchRegistry.Match(key)
-	if len(matches) == 0 {
-		return nil
-	}
-
-	writes := make([]*backend.WatchIndexEntry, 0, len(matches))
-
-	// Generate watch index entries for each matching pattern
-	for _, match := range matches {
-		// Get the next sequence for this pattern
-		sequence, err := t.transactionManager.NextSequence(match.SeqKey)
-		if err != nil {
-			logger.Warn("Failed to get next sequence, skipping watch index",
-				"pattern", match.PatternKey,
-				"error", err)
-			continue
-		}
-
-		// Parse pattern type and data from the sequence key
-		patternType, patternData, err := t.parseWatchPattern(match.SeqKey)
-		if err != nil {
-			logger.Warn("Invalid pattern key, skipping watch index",
-				"pattern", match.PatternKey,
-				"error", err)
-			continue
-		}
-
-		// Convert internal pattern type to backend pattern type
-		var backendPatternType backend.WatchPatternType
-		switch patternType {
-		case WatchPatternExact:
-			backendPatternType = backend.WatchPatternExact
-		case WatchPatternPrefix:
-			backendPatternType = backend.WatchPatternPrefix
-		case WatchPatternRange:
-			backendPatternType = backend.WatchPatternRange
-		default:
-			logger.Warn("Unknown pattern type, skipping watch index",
-				"patternType", patternType,
-				"pattern", match.PatternKey)
-			continue
-		}
-
-		// Convert event type
-		var eventType backend.EventType
-		if entry.Type == mvccpb.DELETE {
-			eventType = backend.EventTypeDelete
-		} else {
-			eventType = backend.EventTypePut
-		}
-
-		// Build the watch index entry with typed fields
-		indexEntry := &backend.WatchIndexEntry{
-			PatternType:    backendPatternType,
-			PatternKey:     append([]byte{}, patternData...),
-			Revision:       entry.Revision,
-			Sequence:       int64(sequence),
-			EventKey:       append([]byte{}, key...),
-			EventType:      eventType,
-			EventValue:     entry.Value, // For DELETE events, contains the previous value for PrevKv fallback
-			CreateRevision: entry.CreateRevision,
-			ModRevision:    entry.ModRevision,
-			Version:        entry.Version,
-			LeaseID:        entry.Lease,
-			EventID:        entry.EventID,
-			PrevEventID:    entry.PrevEventID,
-		}
-
-		writes = append(writes, indexEntry)
-
-		if logger.IsDebug() {
-			logger.Debug("Queueing watch index write",
-				"key", string(entry.Key),
-				"revision", entry.Revision,
-				"eventType", entry.Type,
-				"patternKey", match.PatternKey,
-				"sequence", sequence)
-		}
-	}
-
-	return writes
 }
 
 func (t *Transaction) Commit(ctx context.Context) error {
@@ -318,20 +185,8 @@ func (t *Transaction) Commit(ctx context.Context) error {
 
 // buildCommitRequest converts queued entries into a CommitBatchRequest.
 func (t *Transaction) buildCommitRequest() *backend.CommitBatchRequest {
-	// Get watch index writes from pool
-	watchIndexWritesPtr := watchIndexWritesPool.Get().(*[]*backend.WatchIndexEntry)
-	watchIndexWrites := (*watchIndexWritesPtr)[:0]
-	defer func() {
-		clear(watchIndexWrites)
-		*watchIndexWritesPtr = watchIndexWrites[:0]
-		watchIndexWritesPool.Put(watchIndexWritesPtr)
-	}()
-
 	// Build events
 	events := make([]backend.EventWrite, 0, len(t.queuedEntries))
-	// Compute watch presence once: when there are no watchers, skip the per-entry
-	// trie Match + allocation entirely (the common case for write-heavy loads).
-	collectWatchIndex := t.watchRegistry != nil && t.watchRegistry.HasWatchers()
 	for _, qe := range t.queuedEntries {
 		ev := backend.EventWrite{
 			Key:            qe.key,
@@ -345,12 +200,6 @@ func (t *Transaction) buildCommitRequest() *backend.CommitBatchRequest {
 			IsDelete:       qe.entry.Type == mvccpb.DELETE,
 		}
 		events = append(events, ev)
-
-		// Collect watch index writes (only when watchers exist)
-		if collectWatchIndex {
-			writes := t.collectWatchIndexWrites(qe.key, qe.entry)
-			watchIndexWrites = append(watchIndexWrites, writes...)
-		}
 	}
 
 	// Convert lease grants
@@ -362,7 +211,7 @@ func (t *Transaction) buildCommitRequest() *backend.CommitBatchRequest {
 		})
 	}
 
-	request := &backend.CommitBatchRequest{
+	return &backend.CommitBatchRequest{
 		Events:               events,
 		LeaseGrants:          leaseGrants,
 		LeaseKeepalives:      t.pendingLeaseKeepalives,
@@ -370,10 +219,6 @@ func (t *Transaction) buildCommitRequest() *backend.CommitBatchRequest {
 		LeaseExpiryDeletes:   t.pendingLeaseExpiryDeletes,
 		TrackLiveTransitions: t.trackShadowTransitions,
 	}
-	if len(watchIndexWrites) > 0 {
-		request.WatchIndexes = slices.Clone(watchIndexWrites)
-	}
-	return request
 }
 
 // releaseConnection releases the backend connection if needed.

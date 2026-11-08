@@ -19,8 +19,8 @@ import (
 // watchTailer delivers live watch events from kv_events. One goroutine per
 // broadcaster reads every event after its position through the safe revision
 // once, in (revision, event_id) order, and fans each one out in memory to the
-// member watchers it matches. It does not depend on watch index rows, so a
-// write is delivered whether or not its writer knew about a pattern.
+// member watchers it matches. Writers record nothing per watch, so a write
+// is delivered whether or not its writer knew about the watch.
 //
 // Members are synced: each has every matching event at or below the tailer's
 // position. A watcher joins once it has caught up from history; a member

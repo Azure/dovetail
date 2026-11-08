@@ -30,7 +30,7 @@ The server is structured around three cooperating subsystems. The **command queu
 
 The **store** serves the dominant reads — single-key `Get` and latest `Range`/`List` — in a single index lookup on the `kv_latest` table, which holds each key's current value inline. There is no application-side cache; PostgreSQL's shared buffers keep the hot working set resident. Historical/revisioned reads and watch `PrevKv` lookups fall back to the append-only `kv_events` table.
 
-The **broadcaster** powers the watch API. It picks up committed revisions and fans them out to connected watchers. A watch registry coordinates across multiple Dovetail instances so that every watcher — regardless of which instance it connects to — sees a consistent, ordered stream of events.
+The **broadcaster** powers the watch API. It picks up committed revisions and fans them out to connected watchers. Each instance tails the shared event log, so every watcher — regardless of which instance it connects to — sees a consistent, ordered stream of events.
 
 ## Why PostgreSQL?
 

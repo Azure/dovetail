@@ -187,10 +187,9 @@ func TestReplayPageBackpressurePendingFIFO(t *testing.T) {
 		require.Equal(t, int64(9), complete, "full capacity-bounded page proves only last storage revision minus one")
 		require.Equal(t, int64(9), w.DeliveryCertificate(high))
 		require.True(t, w.isReplaying())
-		require.Nil(t, w.patternPoller.Load())
+		require.False(t, tailerHas(b, w))
 	}
-	assertReplaySubscriptions(t, store, 3, 2, 1)
-	store.notify(high, false)
+	assertReplaySubscriptions(t, store, 0, 0, 0)
 	close(cScan.release)
 	select {
 	case <-cDone:
@@ -198,7 +197,7 @@ func TestReplayPageBackpressurePendingFIFO(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	waitReplayAdmission(t, b.replayAdmission, 0, 0)
-	assertReplaySubscriptions(t, store, 3, 3, 0)
+	assertReplaySubscriptions(t, store, 0, 0, 0)
 
 	// Only now start consumers. Continue gating real scans and SendMsg calls;
 	// each owner must deliver all 5001 rows without gaps or duplicates.
@@ -217,7 +216,6 @@ func TestReplayPageBackpressurePendingFIFO(t *testing.T) {
 			require.LessOrEqual(t, scan.call.limit, buffer)
 			require.Equal(t, high, scan.call.max)
 			scans = append(scans, scan)
-			store.notify(high, false)
 			close(scan.release)
 		case send := <-streams[0].entered:
 			require.NotEmpty(t, send.response.Events)
@@ -262,7 +260,7 @@ func TestReplayPageBackpressurePendingFIFO(t *testing.T) {
 		require.LessOrEqual(t, scan.storage.calls[0].raw, scan.call.limit)
 	}
 	waitReplayAdmission(t, b.replayAdmission, 0, 0)
-	assertReplaySubscriptions(t, store, 3+len(scans), 3+len(scans), 0)
+	assertReplaySubscriptions(t, store, 0, 0, 0)
 	require.Equal(t, int64(3+len(scans)), closed.Load())
 	require.Equal(t, ReplayStats{}, b.ReplayStats())
 	for _, w := range watchers {

@@ -42,10 +42,11 @@ func (s *Store) Restore(ctx context.Context, snapshotPath string, force bool) (*
 	}
 
 	// Warn if active watch streams exist
-	watchStats := s.watchRegistry.Stats()
-	if watchStats.TotalWatches > 0 {
-		logger.WarnContext(ctx, "Active watch streams exist during restore; clients will need to reconnect",
-			"totalWatches", watchStats.TotalWatches)
+	if s.serverOwner != nil {
+		if streams := s.serverOwner.activeWatchStreams.Load(); streams > 0 {
+			logger.WarnContext(ctx, "Active watch streams exist during restore; clients will need to reconnect",
+				"activeWatchStreams", streams)
+		}
 	}
 
 	// Set restoring flag — new transactions will be rejected
@@ -130,12 +131,7 @@ func (s *Store) reinitializeAfterRestore(ctx context.Context, maxRevision int64)
 		s.compactedRevision.Store(compactedRev)
 	}
 
-	// 4. Reset watch registry (clear all in-memory patterns)
-	if s.watchRegistry != nil {
-		s.watchRegistry.Reset()
-	}
-
-	// 6. Reset sequence manager (clear cached sequencers)
+	// 4. Reset sequence manager (clear cached sequencers)
 	if s.sequenceManager != nil {
 		s.sequenceManager.Reset()
 	}

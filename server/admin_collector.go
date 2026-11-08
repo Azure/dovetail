@@ -39,7 +39,7 @@ const (
 )
 
 // AdminCollector runs a background goroutine that periodically gathers server
-// metrics (RPC latencies, command queue, pool stats, watch registry, cache,
+// metrics (RPC latencies, command queue, pool stats, watches, cache,
 // compaction, key space) and writes them to the adminstore for consumption by
 // the admin dashboard.
 type AdminCollector struct {
@@ -280,15 +280,11 @@ func (c *AdminCollector) collectPoolStats() {
 	}
 }
 
-// ---------- Watch registry stats ----------
+// ---------- Watch stats ----------
 
-// WatchSnapshot is the JSON-serializable watch registry metrics.
+// WatchSnapshot is the JSON-serializable watch metrics.
 type WatchSnapshot struct {
-	Timestamp     time.Time `json:"ts"`
-	ExactWatches  int       `json:"exact_watches"`
-	PrefixWatches int       `json:"prefix_watches"`
-	RangeWatches  int       `json:"range_watches"`
-	TotalWatches  int       `json:"total_watches"`
+	Timestamp time.Time `json:"ts"`
 	// ActiveStreams counts open gRPC Watch handlers, including streams with no watches.
 	ActiveStreams int `json:"active_streams"`
 	// ActiveWatchers is the total count of registered watchers across all streams.
@@ -325,49 +321,21 @@ type WatchSnapshot struct {
 	ReplayDeliveryTimeouts int64 `json:"replay_delivery_timeouts"`
 	// EventsDropped sums filtered events for currently registered watchers,
 	// not transport loss. It can decrease when watchers unregister.
-	EventsDropped int64              `json:"events_dropped"`
-	Patterns      []WatchPatternSnap `json:"patterns,omitempty"`
+	EventsDropped int64 `json:"events_dropped"`
 	// Watchers contains per-watcher health snapshots for all registered watchers.
 	// Empty on a cluster with no active watchers.
 	Watchers []WatcherHealthSnap `json:"watchers,omitempty"`
 }
 
-// WatchPatternSnap is a single watch pattern for the admin API.
-type WatchPatternSnap struct {
-	Type         string `json:"type"`
-	Key          string `json:"key"`
-	Count        int    `json:"count"`
-	ResourceType string `json:"resource_type"`
-}
-
 func (c *AdminCollector) collectWatchStats() {
-	stats := c.server.store.WatchRegistryStats()
 	streamFailures := c.server.watchStreamFailureStats()
 
 	snap := WatchSnapshot{
 		Timestamp:                  time.Now(),
-		ExactWatches:               stats.ExactWatches,
-		PrefixWatches:              stats.PrefixWatches,
-		RangeWatches:               stats.RangeWatches,
-		TotalWatches:               stats.TotalWatches,
 		ActiveStreams:              int(c.server.activeWatchStreams.Load()),
 		StreamFailureDeliveryStall: streamFailures.DeliveryStalls,
 		StreamFailureSendTimeout:   streamFailures.SendTimeouts,
 		StreamFailureSendError:     streamFailures.SendErrors,
-	}
-
-	// Collect per-pattern detail
-	patterns := c.server.store.WatchRegistryPatternStats()
-	if len(patterns) > 0 {
-		snap.Patterns = make([]WatchPatternSnap, len(patterns))
-		for i, p := range patterns {
-			snap.Patterns[i] = WatchPatternSnap{
-				Type:         watchPatternTypeName(p.Type),
-				Key:          p.Key,
-				Count:        p.Count,
-				ResourceType: extractResourceType(p.Key),
-			}
-		}
 	}
 
 	// Sum current watchers' counters; removed watchers no longer contribute.
@@ -408,39 +376,6 @@ func (c *AdminCollector) collectWatchStats() {
 	if err := c.store.WriteSnapshot(categoryWatch, data); err != nil {
 		logger.Debug("admin collector: failed to write watch stats", "error", err)
 	}
-}
-
-// watchPatternTypeName returns a human-readable name for the pattern type.
-func watchPatternTypeName(t WatchPatternType) string {
-	switch t {
-	case WatchPatternExact:
-		return "exact"
-	case WatchPatternPrefix:
-		return "prefix"
-	case WatchPatternRange:
-		return "range"
-	default:
-		return "unknown"
-	}
-}
-
-// extractResourceType extracts the Kubernetes resource type from an etcd key path.
-// For keys like "/registry/pods/default/nginx", it returns "pods".
-// For range keys like "/registry/pods/ → /registry/pods0", it uses the first segment.
-func extractResourceType(key string) string {
-	// Handle range display keys (contain " → ")
-	if start, _, found := strings.Cut(key, " → "); found {
-		key = start
-	}
-
-	if strings.HasPrefix(key, "/registry/") {
-		parts := strings.SplitN(key, "/", 4) // ["", "registry", "pods", ...]
-		if len(parts) >= 3 && parts[2] != "" {
-			return parts[2]
-		}
-	}
-
-	return "(other)"
 }
 
 // ---------- Read pipeline stats ----------

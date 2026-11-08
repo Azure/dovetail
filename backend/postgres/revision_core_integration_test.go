@@ -39,13 +39,7 @@ func newRevisionCoreUninitialized(t *testing.T) (*Backend, *RevisionCoordinator,
 		CREATE TABLE kv_compaction (id INTEGER PRIMARY KEY CHECK(id=1),compacted_revision BIGINT NOT NULL,updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
 		INSERT INTO kv_compaction VALUES(1,0,now());
 		CREATE TABLE kv_leases (lease_id BIGINT PRIMARY KEY,ttl_seconds INTEGER NOT NULL,expires_at TIMESTAMPTZ NOT NULL);
-		CREATE TABLE kv_key_leases (lease_id BIGINT NOT NULL,key BYTEA NOT NULL,PRIMARY KEY(lease_id,key));
-		CREATE TABLE kv_watch_index (
-			id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, pattern_type SMALLINT NOT NULL,
-			pattern_key BYTEA NOT NULL, revision BIGINT NOT NULL, sequence BIGINT NOT NULL,
-			event_key BYTEA NOT NULL, event_type SMALLINT NOT NULL, event_value BYTEA,
-			create_revision BIGINT NOT NULL, mod_revision BIGINT NOT NULL, version BIGINT NOT NULL,
-			lease_id BIGINT, event_id BIGINT NOT NULL, prev_event_id BIGINT);`)
+		CREATE TABLE kv_key_leases (lease_id BIGINT NOT NULL,key BYTEA NOT NULL,PRIMARY KEY(lease_id,key));`)
 	require.NoError(t, err)
 	config := pool.Config().Copy()
 	config.MaxConns = 2
@@ -319,7 +313,7 @@ func TestRevisionCoreSearchPath(t *testing.T) {
 	// table. A running process resolves the schema once fencing is active and
 	// a layout change requires a restart, so each case starts a fresh backend
 	// and coordinator, as a restarted process would.
-	for _, relation := range []string{"kv_latest", "kv_leases", "kv_watch_index", "revision_epoch", "revision_watermark"} {
+	for _, relation := range []string{"kv_latest", "kv_leases", "kv_key_leases", "revision_epoch", "revision_watermark"} {
 		t.Run(relation, func(t *testing.T) {
 			_, err := pool.Exec(ctx, `CREATE TABLE `+neighbor+`.`+pgx.Identifier{relation}.Sanitize()+` (shadow INTEGER)`)
 			require.NoError(t, err)

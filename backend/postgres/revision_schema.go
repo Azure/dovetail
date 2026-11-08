@@ -47,8 +47,7 @@ func resolveRevisionSchema(ctx context.Context, q interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }, expected string) (string, bool, error) {
 	names := []string{"kv_events", "kv_latest", "kv_leases", "kv_key_leases",
-		"kv_watch_index", "kv_watch_sequences", "kv_watch_registry",
-		"watch_registry_version", "watch_registry_ack", "kv_compaction",
+		"watch_registry_ack", "kv_compaction",
 		"cluster_metadata", "revision_seq", "revision_epoch", "revision_admission",
 		"revision_allocator", "revision_watermark", "cluster_leader"}
 	// Resolve each name in search-path order without repeated to_regclass catalog lookups.

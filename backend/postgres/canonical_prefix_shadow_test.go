@@ -164,7 +164,6 @@ func cleanupCanonicalShadowTestKey(t *testing.T, be *Backend, key []byte) {
 		defer cancel()
 		_, err := be.GetPool().Exec(ctx, `
 			DELETE FROM kv_key_leases WHERE key = $1;
-			DELETE FROM kv_watch_index WHERE event_id IN (SELECT event_id FROM kv_events WHERE key = $1);
 			DELETE FROM kv_latest WHERE key = $1;
 			DELETE FROM kv_events WHERE key = $1;
 		`, key)

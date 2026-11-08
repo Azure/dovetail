@@ -322,30 +322,31 @@
 # CLI flag: --max-live-poll-concurrency
 #DOVETAIL_MAX_LIVE_POLL_CONCURRENCY=0
 
-# Max rows scanned per watch index query. 0 = default (5000).
+# Max events read per live watch tailer page and historical replay page.
+# 0 = default (5000).
 # CLI flag: --watch-index-scan-limit
 #DOVETAIL_WATCH_INDEX_SCAN_LIMIT=0
 
 # =============================================================================
-# WATCH REGISTRY TUNING
+# COMPACTION ACKNOWLEDGEMENT TUNING
 # =============================================================================
 
-# How often each instance heartbeats watch patterns (Go duration syntax).
+# How often each instance refreshes its liveness heartbeat, used to wait for
+# live peers to acknowledge compactions (Go duration syntax).
 # CLI flag: --registry-heartbeat-interval
 #DOVETAIL_REGISTRY_HEARTBEAT_INTERVAL=10s
 
-# How often the registry scans for stale patterns (Go duration syntax).
+# How often acknowledgement rows of stopped instances are removed (Go duration syntax).
 # CLI flag: --registry-cleanup-interval
 #DOVETAIL_REGISTRY_CLEANUP_INTERVAL=30s
 
-# How long a pattern registration remains valid (Go duration syntax).
+# How long an instance counts as a live peer after its last heartbeat (Go duration syntax).
 # Must be greater than --registry-heartbeat-interval.
 # CLI flag: --registry-ttl
 #DOVETAIL_REGISTRY_TTL=1h
 
-# Timeout for watch sync operations (Go duration syntax).
-# CLI flag: --watch-sync-timeout
-#DOVETAIL_WATCH_SYNC_TIMEOUT=2s
+# DOVETAIL_WATCH_SYNC_TIMEOUT / --watch-sync-timeout and
+# DOVETAIL_WATCH_INDEX_POLLING / --watch-index-polling are deprecated and ignored.
 
 # =============================================================================
 # REVISION SEQUENCER TUNING

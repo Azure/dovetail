@@ -1194,17 +1194,8 @@ func (e *Executor) executeBatch() {
 			batchCommandsPool.Put(batchToExecute.commandsPtr)
 		}()
 
-		postCommit := e.queue.executeBatchGroup(batchToExecute)
-
-		// Release semaphore BEFORE post-commit work (NotifyKeys).
-		// These operations don't need the in-flight slot and would otherwise block
-		// new batches from starting (~1.5s for NotifyKeys).
+		e.queue.executeBatchGroup(batchToExecute)
 		<-e.inFlightSem
-
-		// Execute post-commit work outside the semaphore
-		if postCommit != nil {
-			postCommit()
-		}
 	}()
 }
 
@@ -1318,8 +1309,8 @@ func releaseAllocatedRange(client RevisionClient, start, end int64) {
 }
 
 // executeBatchGroup executes a group of non-conflicting commands in a single backend transaction
-func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) func() {
-	return cq.executeFencedBatchGroup(batch)
+func (cq *CommandQueue) executeBatchGroup(batch *BatchGroup) {
+	cq.executeFencedBatchGroup(batch)
 }
 
 // PrefetchedData holds pre-computed data for a key to avoid GetLatest() calls during execution

@@ -30,13 +30,8 @@ import (
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
-// mockWatchStorer extends mockStorer with tracking for unregister calls.
-type mockWatchStorer struct {
-	mu                 sync.Mutex
-	exactUnregistered  []string
-	prefixUnregistered []string
-	rangeUnregistered  [][2]string
-}
+// mockWatchStorer is a minimal Storer for watch session tests.
+type mockWatchStorer struct{}
 
 func (m *mockWatchStorer) Open(_ context.Context) error                  { return nil }
 func (m *mockWatchStorer) Close() error                                  { return nil }
@@ -56,121 +51,7 @@ func (m *mockWatchStorer) GetBackendSnapshot(_ context.Context) (backend.Snapsho
 	return nil, nil
 }
 func (m *mockWatchStorer) CompactEvents(_ context.Context, _ int64) error { return nil }
-func (m *mockWatchStorer) RegisterExactWatch(_ []byte) (int64, error)     { return 0, nil }
-func (m *mockWatchStorer) RegisterPrefixWatch(_ []byte) (int64, error)    { return 0, nil }
-func (m *mockWatchStorer) RegisterRangeWatch(_, _ []byte) (int64, error)  { return 0, nil }
-func (m *mockWatchStorer) UnregisterExactWatch(key []byte) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.exactUnregistered = append(m.exactUnregistered, string(key))
-}
-func (m *mockWatchStorer) UnregisterPrefixWatch(prefix []byte) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.prefixUnregistered = append(m.prefixUnregistered, string(prefix))
-}
-func (m *mockWatchStorer) UnregisterRangeWatch(start, end []byte) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.rangeUnregistered = append(m.rangeUnregistered, [2]string{string(start), string(end)})
-}
-func (m *mockWatchStorer) WatchRegistryStats() WatchStats                { return WatchStats{} }
-func (m *mockWatchStorer) WatchRegistryPatternStats() []WatchPatternInfo { return nil }
-func (m *mockWatchStorer) DatabaseSize(_ context.Context) (int64, error) { return 0, nil }
-func (m *mockWatchStorer) MatchWatchPatternKeys(_ []string) map[string]struct{} {
-	return nil
-}
-
-func TestUnregisterWatchPattern(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name       string
-		key        []byte
-		rangeEnd   []byte
-		wantExact  []string
-		wantPrefix []string
-		wantRange  [][2]string
-	}{
-		{
-			name:      "exact key watch",
-			key:       []byte("/registry/pods/default/nginx"),
-			rangeEnd:  nil,
-			wantExact: []string{"/registry/pods/default/nginx"},
-		},
-		{
-			name:       "prefix watch",
-			key:        []byte("/registry/pods/"),
-			rangeEnd:   []byte("/registry/pods0"),
-			wantPrefix: []string{"/registry/pods/"},
-		},
-		{
-			name:      "range watch",
-			key:       []byte("/registry/a"),
-			rangeEnd:  []byte("/registry/z"),
-			wantRange: [][2]string{{"/registry/a", "/registry/z"}},
-		},
-		{
-			name:      "empty rangeEnd treated as exact",
-			key:       []byte("key"),
-			rangeEnd:  []byte{},
-			wantExact: []string{"key"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			mock := &mockWatchStorer{}
-			s := &Server{store: mock, opts: &Options{WatchIndexPolling: true}}
-
-			s.unregisterWatchPattern(tt.key, tt.rangeEnd)
-
-			if len(tt.wantExact) > 0 {
-				if len(mock.exactUnregistered) != len(tt.wantExact) {
-					t.Errorf("exactUnregistered = %v, want %v", mock.exactUnregistered, tt.wantExact)
-				}
-				for i, want := range tt.wantExact {
-					if i < len(mock.exactUnregistered) && mock.exactUnregistered[i] != want {
-						t.Errorf("exactUnregistered[%d] = %q, want %q", i, mock.exactUnregistered[i], want)
-					}
-				}
-			}
-			if len(tt.wantPrefix) > 0 {
-				if len(mock.prefixUnregistered) != len(tt.wantPrefix) {
-					t.Errorf("prefixUnregistered = %v, want %v", mock.prefixUnregistered, tt.wantPrefix)
-				}
-				for i, want := range tt.wantPrefix {
-					if i < len(mock.prefixUnregistered) && mock.prefixUnregistered[i] != want {
-						t.Errorf("prefixUnregistered[%d] = %q, want %q", i, mock.prefixUnregistered[i], want)
-					}
-				}
-			}
-			if len(tt.wantRange) > 0 {
-				if len(mock.rangeUnregistered) != len(tt.wantRange) {
-					t.Errorf("rangeUnregistered = %v, want %v", mock.rangeUnregistered, tt.wantRange)
-				}
-				for i, want := range tt.wantRange {
-					if i < len(mock.rangeUnregistered) && mock.rangeUnregistered[i] != want {
-						t.Errorf("rangeUnregistered[%d] = %v, want %v", i, mock.rangeUnregistered[i], want)
-					}
-				}
-			}
-
-			// Verify no unexpected calls
-			if len(tt.wantExact) == 0 && len(mock.exactUnregistered) > 0 {
-				t.Errorf("unexpected exact unregister calls: %v", mock.exactUnregistered)
-			}
-			if len(tt.wantPrefix) == 0 && len(mock.prefixUnregistered) > 0 {
-				t.Errorf("unexpected prefix unregister calls: %v", mock.prefixUnregistered)
-			}
-			if len(tt.wantRange) == 0 && len(mock.rangeUnregistered) > 0 {
-				t.Errorf("unexpected range unregister calls: %v", mock.rangeUnregistered)
-			}
-		})
-	}
-}
+func (m *mockWatchStorer) DatabaseSize(_ context.Context) (int64, error)  { return 0, nil }
 
 func TestEventMatchesWatcher_RevisionFilter(t *testing.T) {
 	t.Parallel()
@@ -607,59 +488,6 @@ func testMatch(maxRev int64, t *struct{ Key, RangeEnd []byte }, msg *mvccpb.Even
 	return true
 }
 
-func TestIsPrefixWatch(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name     string
-		key      []byte
-		rangeEnd []byte
-		isPrefix bool
-	}{
-		{
-			name:     "prefix watch",
-			key:      []byte("prefix/"),
-			rangeEnd: []byte("prefix0"),
-			isPrefix: true,
-		},
-		{
-			name:     "not prefix - different length",
-			key:      []byte("a"),
-			rangeEnd: []byte("abc"),
-			isPrefix: false,
-		},
-		{
-			name:     "not prefix - different content",
-			key:      []byte("abc"),
-			rangeEnd: []byte("xyz"),
-			isPrefix: false,
-		},
-		{
-			name:     "not prefix - same last byte",
-			key:      []byte("abc"),
-			rangeEnd: []byte("abc"),
-			isPrefix: false,
-		},
-		{
-			name:     "empty key",
-			key:      []byte{},
-			rangeEnd: []byte{},
-			isPrefix: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			got := isPrefixWatch(tt.key, tt.rangeEnd)
-			if got != tt.isPrefix {
-				t.Errorf("isPrefixWatch() = %v, want %v", got, tt.isPrefix)
-			}
-		})
-	}
-}
-
 func BenchmarkEventMatchesWatcher_SingleKey(b *testing.B) {
 	s := &Server{}
 	watcher := &WatcherInfo{
@@ -877,7 +705,6 @@ func (b *mockStreamBroadcaster) Get(watchID int64) *WatcherInfo {
 	return b.watchers[watchID]
 }
 func (b *mockStreamBroadcaster) WatcherHealthStats() []WatcherHealthSnap { return nil }
-func (b *mockStreamBroadcaster) NotifyKeys(_ map[string]struct{})        {}
 
 // TestStreamBatchesPendingEvents verifies that stream() batches multiple ready
 // events into a single Send() call instead of sending each event individually.
@@ -2191,8 +2018,6 @@ func TestStreamCancelHandler_CompactedRevision(t *testing.T) {
 			// Direct-send sender (replaces the old sendCh+sendLoop)
 			snd := newTestStreamSender(mockStream, streamCancel)
 			aw := testActiveWatch(snd, watchID, watcherInfo)
-			aw.key = []byte("/test/")
-			aw.rangeEnd = []byte("/test0")
 			aw.session.server = srv
 			aw.session.sender = snd
 			aw.session.active = map[int64]*activeWatch{watchID: aw}
@@ -2464,13 +2289,13 @@ func TestWatchSessionCancelIsLocalAndFinalizesOnce(t *testing.T) {
 	broadcaster := &mockStreamBroadcaster{watchers: make(map[int64]*WatcherInfo)}
 	store := &mockWatchStorer{}
 	ws := &watchSession{
-		server: &Server{store: store, broadcaster: broadcaster, opts: &Options{WatchIndexPolling: true}}, w: mock, ctx: ctx,
+		server: &Server{store: store, broadcaster: broadcaster, opts: &Options{}}, w: mock, ctx: ctx,
 		sender: snd, closeWake: make(chan struct{}, 1), active: make(map[int64]*activeWatch),
 	}
 	for id := int64(1); id <= 2; id++ {
 		wi := NewWatcherInfo(id, 1, []byte(fmt.Sprintf("key-%d", id)), nil, false, false, nil)
 		broadcaster.watchers[id] = wi
-		aw := &activeWatch{id: id, key: wi.key, watcher: wi, session: ws}
+		aw := &activeWatch{id: id, watcher: wi, session: ws}
 		aw.created.Store(true)
 		aw.delivering.Store(true)
 		ws.active[id] = aw
@@ -2484,7 +2309,6 @@ func TestWatchSessionCancelIsLocalAndFinalizesOnce(t *testing.T) {
 	require.NoError(t, ws.processCloses())
 	require.Equal(t, 1, broadcaster.unregistered[1])
 	require.Zero(t, broadcaster.unregistered[2])
-	require.Equal(t, []string{"key-1"}, store.exactUnregistered)
 
 	mock.mu.Lock()
 	defer mock.mu.Unlock()
@@ -2506,7 +2330,7 @@ func TestWatchLocalFinalizeStopsStreamGoroutine(t *testing.T) {
 		w:      mock, ctx: ctx, sender: snd, closeWake: make(chan struct{}, 1), active: make(map[int64]*activeWatch),
 	}
 	aw := &activeWatch{
-		id: watchID, key: []byte("key"), watcher: wi, session: ws,
+		id: watchID, watcher: wi, session: ws,
 		streamDone: make(chan struct{}), cancelDone: make(chan struct{}),
 	}
 	aw.created.Store(true)
@@ -2667,7 +2491,7 @@ func TestCancelBarrierDoesNotDeadlockWhenPumpExits(t *testing.T) {
 			wi := NewWatcherInfo(1, 1, []byte("key"), nil, false, false, nil)
 			broadcaster.watchers[1] = wi
 			aw := &activeWatch{
-				id: 1, key: []byte("key"), watcher: wi, session: ws, cancelDone: make(chan struct{}),
+				id: 1, watcher: wi, session: ws, cancelDone: make(chan struct{}),
 				cancelBarrier: make(chan chan struct{}), streamDone: make(chan struct{}),
 			}
 			aw.created.Store(true)
@@ -2704,11 +2528,11 @@ func TestExternalWatcherCancelRequestsSessionCleanupWithoutResponse(t *testing.T
 	snd := newTestStreamSender(mock, nil)
 	defer snd.closeSender()
 	ws := &watchSession{
-		server: &Server{store: store, broadcaster: broadcaster, opts: &Options{WatchIndexPolling: true}},
+		server: &Server{store: store, broadcaster: broadcaster, opts: &Options{}},
 		w:      mock, ctx: ctx, sender: snd, closeWake: make(chan struct{}, 1), active: make(map[int64]*activeWatch),
 	}
 	aw := &activeWatch{
-		id: watchID, key: []byte("key"), watcher: wi, session: ws,
+		id: watchID, watcher: wi, session: ws,
 		streamDone: make(chan struct{}), cancelDone: make(chan struct{}),
 	}
 	aw.created.Store(true)
@@ -2732,9 +2556,6 @@ func TestExternalWatcherCancelRequestsSessionCleanupWithoutResponse(t *testing.T
 	}
 	require.Empty(t, ws.active)
 	require.Equal(t, 1, broadcaster.unregistered[watchID])
-	store.mu.Lock()
-	require.Equal(t, []string{"key"}, store.exactUnregistered)
-	store.mu.Unlock()
 	mock.mu.Lock()
 	require.Empty(t, mock.responses, "external unregister must not emit a duplicate cancel response")
 	mock.mu.Unlock()
@@ -2863,7 +2684,7 @@ func TestWatchDeliveryStallReturnsUnavailableAndCleansMultiplexer(t *testing.T) 
 	store := &mockWatchStorer{}
 	broadcaster := &mockStreamBroadcaster{watchers: make(map[int64]*WatcherInfo)}
 	srv := &Server{
-		store: store, broadcaster: broadcaster, opts: &Options{WatchIndexPolling: true},
+		store: store, broadcaster: broadcaster, opts: &Options{},
 		// An intentionally unserviced pool simulates delivery that never drains.
 		watchSendShards: []*watchSendShard{{wake: make(chan struct{}, 1)}},
 	}
@@ -2938,9 +2759,6 @@ func TestWatchDeliveryStallReturnsUnavailableAndCleansMultiplexer(t *testing.T) 
 	require.Empty(t, broadcaster.watchers)
 	require.Equal(t, map[int64]int{1: 1, 2: 1, 3: 1}, broadcaster.unregistered)
 	broadcaster.mu.RUnlock()
-	store.mu.Lock()
-	require.ElementsMatch(t, keys, store.exactUnregistered)
-	store.mu.Unlock()
 	require.Zero(t, srv.activeWatchStreams.Load())
 	require.Equal(t, watchStreamFailureStats{DeliveryStalls: 1}, srv.watchStreamFailureStats())
 }

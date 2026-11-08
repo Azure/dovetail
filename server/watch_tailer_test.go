@@ -73,7 +73,6 @@ func newTailerBroadcaster(t *testing.T, log *tailLog, bufSize, pageLimit int) *D
 	b.watcherEventBufSize = bufSize
 	b.watchIndexScanLimit = pageLimit
 	b.watcherPollDuration = 5 * time.Millisecond
-	b.useWatchTailer()
 	b.ctx, b.cancelFn = context.WithCancel(context.Background())
 	t.Cleanup(func() {
 		b.cancelFn()

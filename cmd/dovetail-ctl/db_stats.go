@@ -148,7 +148,7 @@ func runDBStats(flags dbFlags) error {
 	}
 
 	// Get table sizes
-	tables := []string{"kv_events", "kv_latest", "kv_leases", "kv_key_leases", "kv_watch_index", "kv_watch_registry"}
+	tables := []string{"kv_events", "kv_latest", "kv_leases", "kv_key_leases", "watch_registry_ack"}
 	for _, table := range tables {
 		var size int64
 		err = pool.QueryRow(ctx, fmt.Sprintf(`SELECT pg_total_relation_size('%s')`, table)).Scan(&size)
