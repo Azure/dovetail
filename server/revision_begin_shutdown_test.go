@@ -63,12 +63,12 @@ func TestPreparationBeginOutcomeControlsRetry(t *testing.T) {
 				m.mu.Lock()
 				publications := len(m.publications)
 				m.mu.Unlock()
-				require.Zero(t, publications, "unknown BEGIN must not complete its allocation")
+				require.Zero(t, publications, "unknown BEGIN allocates and publishes nothing")
 			} else {
 				state, err := h.Client.State(t.Context())
 				require.NoError(t, err)
 				require.Equal(t, 2, be.calls)
-				require.Equal(t, state.Floor+2, state.VisibleRevision)
+				require.Equal(t, state.Floor, state.VisibleRevision, "an aborted BEGIN allocates nothing")
 			}
 		})
 	}
@@ -105,4 +105,48 @@ func TestCompactionAckerCanceledControllerReportsDeferredCleanup(t *testing.T) {
 	err = acker.Stop()
 	require.ErrorContains(t, err, "deferred to TTL")
 	require.Same(t, err, acker.Stop())
+}
+
+// slowBeginBackend stands in for a BEGIN that waits for a new pooled
+// connection, whose dial waits on DNS, for longer than StuckWatermarkTimeout.
+type slowBeginBackend struct {
+	backend.Backend
+	backend.RevisionBackend
+	delay time.Duration
+}
+
+func (b *slowBeginBackend) BeginRevisionPreparation(ctx context.Context, _ backend.RevisionToken, _ backend.RevisionPreparationLimits) (backend.PreparedRevisionTxn, error) {
+	select {
+	case <-time.After(b.delay):
+	case <-ctx.Done():
+	}
+	return nil, &backend.RevisionOutcomeError{Outcome: backend.RevisionOutcomeAborted, Err: backend.ErrRevisionLimit}
+}
+
+// TestSlowPreparationBeginKeepsTerm: a write batch whose BEGIN outlasts the
+// stuck-allocation timeout must not hold a revision meanwhile, or the stuck
+// check retires the term and fails every in-flight write.
+func TestSlowPreparationBeginKeepsTerm(t *testing.T) {
+	t.Parallel()
+	m := newControllerTestManager()
+	ready := make(chan RevisionRuntimeHandle, 1)
+	opts := controllerTestOptions()
+	opts.ElectionInterval = time.Hour
+	opts.RecoveryDetection = 20 * time.Millisecond
+	opts.OnReady = func(h RevisionRuntimeHandle) { ready <- h }
+	c, err := NewRevisionController(m, opts)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.Start(t.Context()))
+	h := controllerTestReady(t, ready)
+	store := &Store{backend: &slowBeginBackend{delay: 300 * time.Millisecond}, revisionController: c, revisionObserver: c.Observer()}
+	q := &CommandQueue{server: &Server{store: store}, ctx: t.Context(), batchTimeout: 5 * time.Second, maxRetries: 1}
+	result := make(chan CommandResult, 1)
+	q.executeFencedBatchGroup(&BatchGroup{commands: []*QueuedCommand{{Command: &TxnCommand{request: &etcdserverpb.TxnRequest{}}, ResultCh: result}}})
+	require.ErrorIs(t, (<-result).Error, backend.ErrRevisionLimit, "the batch gets its own BEGIN failure")
+	require.NoError(t, h.Context.Err(), "a slow BEGIN must not retire the term")
+	state, err := h.Client.State(t.Context())
+	require.NoError(t, err)
+	require.True(t, state.Ready)
+	require.Equal(t, state.Floor, state.VisibleRevision, "nothing was allocated")
 }

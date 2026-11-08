@@ -242,17 +242,12 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 	var resultsWrapper *commandResultsWrapper
 	var results []CommandResult
 	responded := false
-	beginOutcome := backend.RevisionOutcomePending
 	defer func() {
 		if panicValue := recover(); panicValue != nil {
 			logger.Error("panic in fenced command batch", "panic", panicValue)
 		}
 		if len(revisions) > 0 {
-			if txn == nil && beginOutcome != backend.RevisionOutcomeAborted {
-				retireRevisionRuntime(h)
-			} else {
-				_ = completeRevisionAttempt(h, txn, revisions)
-			}
+			_ = completeRevisionAttempt(h, txn, revisions)
 		} else if txn != nil {
 			_ = txn.Rollback(ctx)
 		}
@@ -264,6 +259,33 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 		}
 	}()
 	for retry := 0; retry < cq.maxRetries; retry++ {
+		// Begin before allocating: BEGIN may wait for a pooled connection,
+		// and a new connection may wait on DNS and TLS. An allocated revision
+		// blocks visibility for every later write and retires the term once
+		// it is StuckWatermarkTimeout old, so it must not wait on either.
+		sharedGuard := cq.sharedGuardBatch(batch)
+		if sharedGuard && cq.metrics != nil {
+			cq.metrics.sharedGuardBatches.Add(1)
+		}
+		txn, err = store.beginRevisionPreparation(ctx, h, reads, false, sharedGuard)
+		if err != nil {
+			beginOutcome := backend.RevisionOutcomeUnknown
+			if receipt, ok := errors.AsType[*backend.RevisionOutcomeError](err); ok {
+				beginOutcome = receipt.Outcome
+			}
+			if beginOutcome != backend.RevisionOutcomeAborted {
+				retireRevisionRuntime(h)
+				broadcastError(batch, attachApplicationCause(completionFailure(beginOutcome, err, "application_outcome", time.Now()), err))
+				responded = true
+				return false, false
+			}
+			if backend.IsRevisionAbortRetryable(err) {
+				continue
+			}
+			broadcastError(batch, err)
+			responded = true
+			return false, false
+		}
 		reservation, allocErr := h.Client.Allocate(ctx, int64(len(batch.commands)))
 		if allocErr != nil {
 			retireRevisionRuntime(h)
@@ -276,38 +298,6 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 		revisions = make([]int64, len(batch.commands))
 		for i := range revisions {
 			revisions[i] = reservation.Start + int64(i)
-		}
-		beginOutcome = backend.RevisionOutcomePending
-		sharedGuard := cq.sharedGuardBatch(batch)
-		if sharedGuard && cq.metrics != nil {
-			cq.metrics.sharedGuardBatches.Add(1)
-		}
-		txn, err = store.beginRevisionPreparation(ctx, h, reads, false, sharedGuard)
-		if err != nil {
-			beginOutcome = backend.RevisionOutcomeUnknown
-			if receipt, ok := errors.AsType[*backend.RevisionOutcomeError](err); ok {
-				beginOutcome = receipt.Outcome
-			}
-			if beginOutcome != backend.RevisionOutcomeAborted {
-				retireRevisionRuntime(h)
-				revisions = nil
-				broadcastError(batch, attachApplicationCause(completionFailure(beginOutcome, err, "application_outcome", time.Now()), err))
-				responded = true
-				return false, false
-			}
-			completionErr := completeRevisionAttempt(h, nil, revisions)
-			revisions = nil
-			if completionErr != nil {
-				broadcastError(batch, attachApplicationCause(completionErr, err))
-				responded = true
-				return false, false
-			}
-			if backend.IsRevisionAbortRetryable(err) {
-				continue
-			}
-			broadcastError(batch, err)
-			responded = true
-			return false, false
 		}
 		prefetched, err = cq.prefetchBatchKeys(ctx, store, txn, batch)
 		if err == nil {

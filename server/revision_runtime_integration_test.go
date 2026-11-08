@@ -304,8 +304,8 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 	first, err := kvA.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("key"), Value: []byte("first")})
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, storeA.SafeRevision(), first.Header.Revision)
-	// Compose the real queue and backend with a gate immediately after the
-	// queue allocation. This is not a fault injected in the public Put handler.
+	// Compose the real queue and backend with a gate after the queue
+	// allocation and prefetch. This is not a fault injected in the public Put handler.
 	if group == "Basic" {
 		retryHandle, err := storeA.captureRevisionRuntime(ctx)
 		require.NoError(t, err)
@@ -1115,43 +1115,49 @@ func (t *revisionSegmentPreparation) CommitBatch(ctx context.Context, req *backe
 
 func (b *revisionRetryBackend) BeginRevisionPreparation(ctx context.Context, token backend.RevisionToken, limits backend.RevisionPreparationLimits) (backend.PreparedRevisionTxn, error) {
 	b.attempts++
-	if b.attempts == 1 {
-		// The outer queue owns an earlier unfinished revision: acknowledge the
-		// transferred child allocation, but visibility must wait for the outer retry.
-		_, ownership, err := runFixtureRevision(ctx, b.handle, true, nil, func(ctx context.Context) (fixtureRevisionTxn, error) {
-			return b.Backend.BeginRevisionPreparation(ctx, b.handle.Token, limits)
-		}, func(ctx context.Context, raw fixtureRevisionTxn, revision int64) (any, error) {
-			result, err := raw.(backend.PreparedRevisionTxn).CommitBatch(ctx, &backend.CommitBatchRequest{RevisionToken: b.handle.Token, Events: []backend.EventWrite{{Key: []byte("retry-key"), Value: []byte("interleaved"), Revision: revision, ModRevision: revision, CreateRevision: revision, Version: 1}}})
-			if err != nil && result != nil {
-				return nil, fmt.Errorf("failed fixture write returned a result: %v", err)
-			}
-			return result, err
-		})
-		if ownership != nil {
-			defer ownership.retire()
-		}
-		if err != nil {
-			return nil, err
-		}
-		if err := ownership.complete(); err != nil {
-			return nil, err
-		}
-	}
 	tx, err := b.Backend.BeginRevisionPreparation(ctx, token, limits)
 	if err != nil {
 		return nil, err
 	}
-	return &revisionRetryPreparation{PreparedRevisionTxn: tx, backend: b}, nil
+	return &revisionRetryPreparation{PreparedRevisionTxn: tx, backend: b, limits: limits}, nil
 }
 
 type revisionRetryPreparation struct {
 	backend.PreparedRevisionTxn
 	backend *revisionRetryBackend
+	limits  backend.RevisionPreparationLimits
 }
 
+// BatchGetLatestEvents interleaves a write to the prefetched key after the
+// first attempt has allocated and read, so that attempt must abort and retry.
 func (t *revisionRetryPreparation) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map[string]*backend.Event, error) {
 	t.backend.prefetches++
-	return t.PreparedRevisionTxn.BatchGetLatestEvents(ctx, keys)
+	events, err := t.PreparedRevisionTxn.BatchGetLatestEvents(ctx, keys)
+	if err != nil || t.backend.prefetches != 1 {
+		return events, err
+	}
+	b := t.backend
+	// The outer queue owns an earlier unfinished revision: acknowledge the
+	// transferred child allocation, but visibility must wait for the outer retry.
+	_, ownership, err := runFixtureRevision(ctx, b.handle, true, nil, func(ctx context.Context) (fixtureRevisionTxn, error) {
+		return b.Backend.BeginRevisionPreparation(ctx, b.handle.Token, t.limits)
+	}, func(ctx context.Context, raw fixtureRevisionTxn, revision int64) (any, error) {
+		result, err := raw.(backend.PreparedRevisionTxn).CommitBatch(ctx, &backend.CommitBatchRequest{RevisionToken: b.handle.Token, Events: []backend.EventWrite{{Key: []byte("retry-key"), Value: []byte("interleaved"), Revision: revision, ModRevision: revision, CreateRevision: revision, Version: 1}}})
+		if err != nil && result != nil {
+			return nil, fmt.Errorf("failed fixture write returned a result: %v", err)
+		}
+		return result, err
+	})
+	if ownership != nil {
+		defer ownership.retire()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := ownership.complete(); err != nil {
+		return nil, err
+	}
+	return events, nil
 }
 func (t *revisionRetryPreparation) CommitBatch(ctx context.Context, req *backend.CommitBatchRequest) (*backend.CommitBatchResult, error) {
 	t.backend.revisions = append(t.backend.revisions, req.Events[0].Revision)
