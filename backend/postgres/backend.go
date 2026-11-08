@@ -375,6 +375,11 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	}
 	writeConfig.ConnConfig.Tracer = cfg.queryTracer
 
+	// One resolver for every pool so a burst of new connections across all
+	// pools shares a single cached, coalesced host lookup (see hostResolver).
+	resolver := newHostResolver(writeConfig.ConnConfig.LookupFunc)
+	writeConfig.ConnConfig.LookupFunc = resolver.LookupHost
+
 	// Resolve pool lifetime/health settings with zero-value fallback to compiled defaults
 	maxConnLifetime := cfg.MaxConnLifetime
 	if maxConnLifetime == 0 {
@@ -457,6 +462,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		return nil, fmt.Errorf("failed to parse read config: %w", err)
 	}
 	readConfig.ConnConfig.Tracer = cfg.queryTracer
+	readConfig.ConnConfig.LookupFunc = resolver.LookupHost
 
 	readConfig.MaxConns = cfg.ReadMaxConns
 	readConfig.MinConns = cfg.ReadMinConns
@@ -507,6 +513,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 			return nil, fmt.Errorf("failed to parse watch config: %w", err)
 		}
 
+		watchPoolConfig.ConnConfig.LookupFunc = resolver.LookupHost
 		watchPoolConfig.MaxConns = cfg.WatchPoolMaxConns
 		watchPoolConfig.MinConns = cfg.WatchPoolMinConns
 		watchPoolConfig.MaxConnLifetime = maxConnLifetime
@@ -560,6 +567,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 			return nil, fmt.Errorf("failed to parse lease pool config: %w", err)
 		}
 
+		leasePoolConfig.ConnConfig.LookupFunc = resolver.LookupHost
 		leasePoolConfig.MaxConns = cfg.LeasePoolMaxConns
 		leasePoolConfig.MinConns = cfg.LeasePoolMinConns
 		leasePoolConfig.MaxConnLifetime = maxConnLifetime
@@ -710,6 +718,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		controlConfig.MaxConns = DefaultControlMaxConns
 	}
 	controlConfig.MinConns = 0
+	controlConfig.ConnConfig.LookupFunc = resolver.LookupHost
 	controlConfig.ConnConfig.RuntimeParams["application_name"] = "dovetail-control"
 	controlConfig.ConnConfig.RuntimeParams["synchronous_commit"] = "on"
 	if controlConfig.MaxConns != DefaultControlMaxConns {
