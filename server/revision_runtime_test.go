@@ -115,7 +115,7 @@ func (runtimeFailedPreparationBackend) BeginRevisionPreparation(context.Context,
 	return nil, &backend.RevisionOutcomeError{Outcome: backend.RevisionOutcomeAborted, Err: io.ErrUnexpectedEOF}
 }
 
-func TestRevisionRuntimeNeverBeganAllocationCanComplete(t *testing.T) {
+func TestRevisionRuntimeFailedBeginAllocatesNothing(t *testing.T) {
 	t.Parallel()
 	manager := newControllerTestManager()
 	ready := make(chan RevisionRuntimeHandle, 1)
@@ -146,5 +146,5 @@ func TestRevisionRuntimeNeverBeganAllocationCanComplete(t *testing.T) {
 	require.Equal(t, codes.Unavailable, status.Code((<-nextResult).Error))
 	state, err := h.Client.State(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, state.Floor+1, state.VisibleRevision, "failed segment prevents allocation for the next segment")
+	require.Equal(t, state.Floor, state.VisibleRevision, "a failed BEGIN allocates nothing, and the failed segment stops the next one")
 }
