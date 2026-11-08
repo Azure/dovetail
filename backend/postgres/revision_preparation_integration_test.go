@@ -370,3 +370,54 @@ func TestRevisionCoreReservationSharesGuard(t *testing.T) {
 	_, err = c.ReserveRevisions(ctx, a.Token, 10)
 	require.Error(t, err, "a superseded token cannot reserve")
 }
+
+// TestRevisionCoreMetadataGuardTimeoutAborts runs metadata operations whose
+// exclusive epoch guard waits behind a write batch holding the shared guard
+// until the operation deadline expires, as background compaction did under
+// deep write load. COMMIT was never sent, so the outcome must be aborted: an
+// unknown outcome retires the term.
+func TestRevisionCoreMetadataGuardTimeoutAborts(t *testing.T) {
+	b, c, _, _ := newRevisionCoreFixture(t)
+	b.revisionManager = c
+	_, a := coreTestActivate(t, c, "metadata-timeout")
+	ctx := coreTestContext(t)
+	limits := backend.RevisionPreparationLimits{MaxReadStatements: 1, StatementTimeout: 3 * time.Second, IdleTimeout: 5 * time.Second, SharedGuard: true}
+	holder, err := b.BeginRevisionPreparation(ctx, a.Token, limits)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = holder.Rollback() })
+	held := holder.(*Transaction).fenced
+	_, err = held.Tx.Exec(ctx, held.epochGuardSQL(), a.Token.Epoch, a.Token.Owner)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		run  func(context.Context, func()) error
+	}{
+		{"sql", func(ctx context.Context, called func()) error {
+			return b.RunRevisionMetadata(ctx, a.Token, coreTestLimits(), func(RevisionMetadataSQL) error { called(); return nil })
+		}},
+		{"txn", func(ctx context.Context, called func()) error {
+			return b.RunRevisionMetadataTxn(ctx, a.Token, coreTestLimits(), false, func(context.Context, backend.Txn) error { called(); return nil })
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+			defer cancel()
+			calls := 0
+			err := tc.run(opCtx, func() { calls++ })
+			require.Error(t, err)
+			require.Zero(t, calls, "the guard must still be waiting at the deadline")
+			var outcome *backend.RevisionOutcomeError
+			require.ErrorAs(t, err, &outcome)
+			require.Equal(t, backend.RevisionOutcomeAborted, outcome.Outcome, "a guard timeout before COMMIT is not an unknown outcome: %v", err)
+		})
+	}
+
+	require.NoError(t, holder.Rollback())
+	require.NoError(t, b.RunRevisionMetadata(ctx, a.Token, coreTestLimits(), func(RevisionMetadataSQL) error { return nil }))
+	state, err := c.LoadRevisionState(ctx)
+	require.NoError(t, err)
+	require.Equal(t, a.Token, state.Token)
+	require.True(t, state.Ready)
+}
