@@ -292,7 +292,15 @@ func sweep(ctx context.Context, mc MicroConfig, workload, metric string, worker 
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				worker(stepCtx, i, c, lat, &measuring)
+				// Each RPC derives a cancelable context from the one it
+				// is given, which adds and removes a child under that
+				// context's mutex. Sharing stepCtx across thousands of
+				// workers serializes every call on one lock, so each
+				// worker gets its own child; cancelling stepCtx still
+				// ends them all.
+				workerCtx, workerCancel := context.WithCancel(stepCtx)
+				defer workerCancel()
+				worker(workerCtx, i, c, lat, &measuring)
 			}()
 		}
 		select {
