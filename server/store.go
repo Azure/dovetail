@@ -239,10 +239,33 @@ type Store struct {
 	orphanSweepRevision int64
 	orphanSweepEventID  int64
 	orphanSweepBoundary int64
-	// fencedSelectionBatch is the fenced selection's current candidate batch,
-	// halved after a selection timeout and regrown on success (0: the
-	// compaction batch size). Guarded by orphanSweepMu.
-	fencedSelectionBatch int
+	// fencedStreams are fenced compaction's candidate streams, one per
+	// kv_events partition (or one for an unpartitioned kv_events), each with
+	// its own cursor and batch. Discovered on the first pass of a term;
+	// guarded by orphanSweepMu.
+	fencedStreams []*fencedStream
+	// fencedStreamNext rotates which streams a pass starts first.
+	fencedStreamNext int
+	// fencedLastPassDeleted is how many events the last pass deleted;
+	// fencedMap the last first-successor map, built at compacted revision
+	// fencedMapC; and fencedMapBackoff how many passes still reuse it (or
+	// probe keys) after building one failed.
+	fencedLastPassDeleted int64
+	fencedMap             map[string]int64
+	fencedMapC            int64
+	fencedMapAt           time.Time
+	fencedMapRevision     int64
+	fencedMapBackoff      int
+	// fencedRevisitEvery overrides fencedRevisitInterval (tests).
+	fencedRevisitEvery time.Duration
+	// fencedMapMaxKeys overrides fencedFirstSuccessorMapMaxKeys (tests).
+	fencedMapMaxKeys int
+	// fencedBatchHook, when set, runs as a stream starts a batch ("select")
+	// and before its guarded delete ("delete"), and can fail it (tests).
+	fencedBatchHook func(stream *fencedStream, phase string) error
+	// fencedMapDelay, when set, makes the map's transaction sleep that long
+	// under its timeout (tests).
+	fencedMapDelay time.Duration
 
 	// Compaction progress counters (atomic, memory-only). Reset each cycle.
 	compactionPhase        atomic.Int64 // 0=idle, 1=tombstones, 2=events
@@ -254,6 +277,9 @@ type Store struct {
 	// compaction.
 	compactionSelectionBatch    atomic.Int64
 	compactionSelectionTimeouts atomic.Int64
+	// compactionMapFallbacks counts passes whose first-successor map failed,
+	// so their batches probed keys one by one.
+	compactionMapFallbacks atomic.Int64
 
 	// Configurable revision sequencer parameters (set from Server.opts before Open)
 	sequenceBumpSize        int64         // Sequence bump increment (0 = use package default)

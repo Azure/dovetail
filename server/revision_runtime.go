@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -647,7 +650,9 @@ const fencedTombstoneDeleteQuery = `WITH candidates AS MATERIALIZED (
 //   - a new event's previous value is its key's current live event, which
 //     kv_latest references until a committed write replaces it, and that
 //     replacing event then references it from kv_events at or above the
-//     compacted revision. The selection reads both in one snapshot and the
+//     compacted revision. The selection either reads both in one snapshot
+//     or relies on a key's first event at or after the compacted revision
+//     never changing once committed (see selectUnprotectedEvents), and the
 //     delete re-checks kv_latest, so an event a write still needs is never
 //     deleted.
 //
@@ -675,45 +680,371 @@ func (s *Store) compactFencedRows(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
+	flavor := pgBackend.Features(ctx).Flavor
+	if s.fencedStreams == nil {
+		discoverCtx, cancel := context.WithTimeout(ctx, compactionSelectionTimeout)
+		streams, err := discoverFencedStreams(discoverCtx, pgBackend, flavor)
+		cancel()
+		if err != nil {
+			return err
+		}
+		s.fencedStreams = streams
+	}
+	gucs := s.fencedSelectionGUCs(flavor)
+	// Each stream deletes batches until the pass budget is spent or its
+	// selection reaches the compacted revision. Each statement is kept near
+	// fencedStatementTarget: the oldest snapshot any statement holds bounds
+	// how far PostgreSQL's xmin horizon lags, and with it how many versions
+	// of each hot kv_latest row page pruning must keep, so several short
+	// statements keep HOT updates working where one long one does not. Up to
+	// fencedCompactionWorkers streams run at once, so that compaction can
+	// keep up with ingest; the streams a pass starts first rotate.
+	var firsts map[string]int64
+	if len(gucs) > 0 { // PostgreSQL: the map statement runs under its own timeout
+		// A map for an earlier compacted revision stays valid (a key's first
+		// event at or after it never changes) and only deletes less, so the
+		// pass may run at that revision instead.
+		firsts, compacted = s.fencedFirstSuccessors(ctx, pgBackend, gucs, compacted)
+	}
+	// The budget starts after the map, so a map that succeeds slowly still
+	// leaves the pass its full time to delete: a pass takes at most the map's
+	// timeout plus the budget.
+	deadline := time.Now().Add(s.fencedPassBudget())
+	// A fencing, admission or unknown-outcome failure in one stream ends the
+	// pass for all: no stream starts another batch. In-flight guarded
+	// deletes are not cancelled, since a cancelled COMMIT has an unknown
+	// outcome, which retires the term.
+	var stopped atomic.Bool
+	running := func() bool { return !stopped.Load() && ctx.Err() == nil }
+	workers := min(fencedCompactionWorkers, len(s.fencedStreams))
+	order := make(chan *fencedStream, len(s.fencedStreams))
+	for i := range s.fencedStreams {
+		order <- s.fencedStreams[(s.fencedStreamNext+i)%len(s.fencedStreams)]
+	}
+	close(order)
+	s.fencedStreamNext = (s.fencedStreamNext + workers) % len(s.fencedStreams)
+	deletes := make(chan struct{}, fencedConcurrentDeletes)
+	errs := make([]error, workers)
+	var deleted atomic.Int64
+	var wg sync.WaitGroup
+	for w := range workers {
+		// Shutdown: every stream returns at the deadline, at the end of its
+		// candidates, on an error or on cancellation; Wait joins them.
+		wg.Go(func() {
+			for stream := range order {
+				if !time.Now().Before(deadline) || !running() {
+					return
+				}
+				for {
+					full, n, err := s.compactFencedBatch(ctx, pgBackend, gucs, stream, firsts, deletes, running, compacted, batchSize)
+					deleted.Add(n)
+					if err != nil {
+						errs[w] = errors.Join(errs[w], err)
+						if fencedPassFatal(err) {
+							stopped.Store(true)
+						}
+						break
+					}
+					if !full || !time.Now().Before(deadline) || !running() {
+						break
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	s.fencedLastPassDeleted = deleted.Load()
+	s.publishFencedStreamMetrics()
+	return errors.Join(errs...)
+}
+
+// fencedPassFatal reports whether err ends a fenced pass for every stream:
+// a superseded or closed term (token, admission or fencing errors) or an
+// unknown transaction outcome, after which the runtime retires the term. A
+// selection or a delete that failed on its own (a timeout, a pool wait, a
+// statement error) ends only its stream.
+func fencedPassFatal(err error) bool {
+	for _, target := range []error{backend.ErrRevisionAdmissionClosed, backend.ErrRevisionToken, backend.ErrRevisionFencingRequired, backend.ErrRevisionFencingInactive} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	outcome, ok := errors.AsType[*backend.RevisionOutcomeError](err)
+	return ok && outcome.Outcome == backend.RevisionOutcomeUnknown
+}
+
+// errFencedDelete marks a failed guarded delete of compacted events.
+var errFencedDelete = errors.New("fenced compaction delete failed")
+
+// fencedFirstSuccessors maps every key's first event at or after compacted
+// to its previous value, and returns the map with the compacted revision the
+// pass is to use. A map stays valid for the revision it was built at: a
+// key's first event at or after it never changes once committed, and keys
+// it lacks are probed. So the pass reuses the last map, at its revision,
+// while the compacted revision stands still or while the store is idle (no
+// write since the map, the previous pass deleted nothing, and the map is
+// younger than fencedRevisitInterval). Otherwise, as under load, it builds a
+// new map every pass; when
+// it cannot (backing off after a failure, more than
+// fencedFirstSuccessorMapMaxEvents revisions or fencedMapMaxKeys keys at or
+// after compacted, or a statement error or timeout), the pass runs without a
+// map at the current compacted revision and each batch probes its own keys,
+// so a map that keeps failing never holds compaction at an old revision.
+// Callers hold orphanSweepMu.
+func (s *Store) fencedFirstSuccessors(ctx context.Context, pgBackend *postgres.Backend, gucs []string, compacted int64) (map[string]int64, int64) {
+	if s.fencedMap != nil {
+		idle := s.fencedLastPassDeleted == 0 && s.Revision() == s.fencedMapRevision && time.Since(s.fencedMapAt) < s.fencedRevisitInterval()
+		if s.fencedMapC == compacted || idle {
+			return s.fencedMap, s.fencedMapC
+		}
+	}
+	if s.fencedMapBackoff > 0 {
+		s.fencedMapBackoff--
+		return nil, compacted
+	}
+	if s.Revision()-compacted > fencedFirstSuccessorMapMaxEvents {
+		return nil, compacted
+	}
+	// The map gets at most fencedFirstSuccessorMapTimeout, one compaction
+	// interval and the selection timeout; the pass's delete budget starts
+	// after it.
+	timeout := min(fencedFirstSuccessorMapTimeout, s.fencedPassInterval(), compactionSelectionTimeout)
+	if s.compactionStatementTimeout > 0 {
+		timeout = min(timeout, s.compactionStatementTimeout)
+	}
+	if timeout < time.Millisecond {
+		return nil, compacted
+	}
+	maxKeys := fencedFirstSuccessorMapMaxKeys
+	if s.fencedMapMaxKeys > 0 {
+		maxKeys = s.fencedMapMaxKeys
+	}
+	mapGUCs := append(slices.Clone(gucs), fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", durationMillisAtLeastOne(timeout)))
+	if s.fencedMapDelay > 0 { // tests: a map statement that runs this long
+		mapGUCs = append(mapGUCs, fmt.Sprintf("SELECT pg_sleep(%f)", s.fencedMapDelay.Seconds()))
+	}
+	firsts, err := firstSuccessorMap(ctx, pgBackend.GetPool(), mapGUCs, productionCompactionTables, compacted, maxKeys)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, compacted
+		}
+		s.fencedMap = nil
+		s.fencedMapBackoff = fencedFirstSuccessorMapBackoff
+		if failures := s.compactionMapFallbacks.Add(1); failures == 1 || failures%60 == 0 {
+			logger.WarnContext(ctx, "Compaction: first-successor map unavailable; probing keys per batch",
+				"fallbacks", failures, "backoff_passes", fencedFirstSuccessorMapBackoff, "error", err)
+		}
+		return nil, compacted
+	}
+	s.fencedMap, s.fencedMapC, s.fencedMapAt, s.fencedMapRevision = firsts, compacted, time.Now(), s.Revision()
+	return firsts, compacted
+}
+
+// fencedStream is one fenced compaction candidate stream: a relation to
+// page candidates from and delete them in, its cursor, and its batch.
+type fencedStream struct {
+	tables            compactionTables
+	revision, eventID int64
+	batch             int
+	timeouts          int64
+	// The current revisit cycle began, at cycleStart, when the stream last
+	// rewound below compacted revision cycleStartC; revisitDeleted counts
+	// events below cycleStartC that this cycle selected and deleted.
+	cycleStartC    int64
+	cycleStart     time.Time
+	revisitDeleted int64
+	// mapped is whether the stream's last batch used a first-successor map.
+	mapped bool
+}
+
+// discoverFencedStreams returns one stream per partition of the kv_events
+// the search_path resolves (as kv_latest is) on vanilla PostgreSQL, where a partition is a table the selection and delete
+// can name directly (the delete then probes one partition per row, not all
+// of them), and one stream over kv_events otherwise.
+func discoverFencedStreams(ctx context.Context, pgBackend *postgres.Backend, flavor postgres.PGFlavor) ([]*fencedStream, error) {
+	if flavor == postgres.PGFlavorVanilla {
+		partitions, err := pgBackend.KVEventsPartitions(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(partitions) > 0 {
+			streams := make([]*fencedStream, len(partitions))
+			for i, name := range partitions {
+				tables := productionCompactionTables
+				tables.candidates = name // schema-qualified, resolved like kv_latest
+				streams[i] = &fencedStream{tables: tables}
+			}
+			return streams, nil
+		}
+	}
+	return []*fencedStream{{tables: productionCompactionTables}}, nil
+}
+
+// publishFencedStreamMetrics exports the smallest stream batch and the most
+// consecutive selection timeouts of any stream. Callers hold orphanSweepMu.
+func (s *Store) publishFencedStreamMetrics() {
+	var batch, timeouts int64
+	for i, stream := range s.fencedStreams {
+		if i == 0 || int64(stream.batch) < batch {
+			batch = int64(stream.batch)
+		}
+		timeouts = max(timeouts, stream.timeouts)
+	}
+	s.compactionSelectionBatch.Store(batch)
+	s.compactionSelectionTimeouts.Store(timeouts)
+}
+
+// fencedRevisitInterval is how long a stream whose last revisit deleted
+// nothing waits before it rescans the events below the compacted revision.
+func (s *Store) fencedRevisitInterval() time.Duration {
+	if s.fencedRevisitEvery > 0 {
+		return s.fencedRevisitEvery
+	}
+	return fencedRevisitInterval
+}
+
+// fencedPassInterval is the compaction interval passes run at.
+func (s *Store) fencedPassInterval() time.Duration {
+	if s.compactionInterval > 0 {
+		return s.compactionInterval
+	}
+	return compactionTickerInterval
+}
+
+// fencedPassBudget is the wall time one fenced compaction pass may spend
+// deleting event batches: fencedPassDutyCycle of the compaction interval.
+func (s *Store) fencedPassBudget() time.Duration {
+	return time.Duration(float64(s.fencedPassInterval()) * fencedPassDutyCycle)
+}
+
+// compactFencedBatch selects one batch of stream's compacted events outside
+// the epoch guard and deletes the eligible ones under it, adapting the
+// stream's batch so each statement takes about fencedStatementTarget. It
+// reports whether the selection examined a full batch, that is, whether more
+// candidates may remain below the compacted revision. Only one goroutine
+// works on a stream at a time.
+func (s *Store) compactFencedBatch(ctx context.Context, pgBackend *postgres.Backend, gucs []string, stream *fencedStream, firsts map[string]int64, deletes chan struct{}, running func() bool, compacted int64, batchSize int) (full bool, deleted int64, err error) {
 	// Choose the batch outside the epoch guard: it probes every kv_events
 	// partition. For a fixed compacted revision the choice cannot be
-	// invalidated by a concurrent write (see above); the delete re-checks
-	// kv_latest anyway.
-	selectionBatch := s.fencedSelectionBatch
-	if selectionBatch <= 0 || selectionBatch > batchSize {
-		selectionBatch = batchSize
+	// invalidated by a concurrent write (see compactFencedRows); the delete
+	// re-checks kv_latest anyway.
+	if firsts == nil && stream.mapped {
+		// The batch grew on the cheap map path; probing every key costs far
+		// more per candidate, so a pass without a map starts over.
+		stream.batch = min(initialFencedSelectionBatch, batchSize)
 	}
-	gucs := s.fencedSelectionGUCs(pgBackend.Features(ctx).Flavor)
-	lastRevision, lastEventID, candidates, revisions, eventIDs, err := s.selectCompactedEvents(ctx, pgBackend.GetPool(), gucs, compacted, selectionBatch)
+	if s.fencedBatchHook != nil {
+		if err := s.fencedBatchHook(stream, "select"); err != nil {
+			return false, 0, err
+		}
+	}
+	selectionBatch := stream.batch
+	if selectionBatch <= 0 || selectionBatch > batchSize {
+		selectionBatch = min(initialFencedSelectionBatch, batchSize)
+	}
+	var lastRevision, lastEventID *int64
+	var candidates int64
+	var revisions, eventIDs []int64
+	var slowest time.Duration
+	if firsts != nil {
+		lastRevision, lastEventID, candidates, revisions, eventIDs, slowest, err = selectUnprotectedEvents(ctx, pgBackend.GetPool(), gucs, stream.tables, firsts, compacted, stream.revision, stream.eventID, selectionBatch)
+	} else {
+		started := time.Now()
+		lastRevision, lastEventID, candidates, revisions, eventIDs, err = selectCompactedEvents(ctx, pgBackend.GetPool(), gucs, stream.tables, compacted, stream.revision, stream.eventID, selectionBatch)
+		slowest = time.Since(started)
+	}
 	if err != nil {
 		if isStatementTimeoutErr(err) {
-			// A selection that hit its statement timeout is retried next
-			// pass with half the candidates, down to minFencedSelectionBatch.
-			// A lock timeout says nothing about the batch and keeps it.
-			s.setFencedSelectionBatch(max(selectionBatch/2, min(minFencedSelectionBatch, batchSize)))
-			s.compactionSelectionTimeouts.Add(1)
+			// A selection that hit its statement timeout is retried with half
+			// the candidates, down to minFencedSelectionBatch. A lock timeout
+			// says nothing about the batch and keeps it.
+			stream.batch = max(selectionBatch/2, min(minFencedSelectionBatch, batchSize))
+			stream.timeouts++
 		}
-		return err
+		return false, 0, err
 	}
-	s.compactionSelectionTimeouts.Store(0)
-	s.setFencedSelectionBatch(min(selectionBatch*2, batchSize))
+	stream.timeouts = 0
+	stream.mapped = firsts != nil
+	revisits := 0
+	for _, revision := range revisions {
+		if revision < stream.cycleStartC {
+			revisits++
+		}
+	}
 	if len(revisions) > 0 {
-		var deleted int64
-		if err := s.withSharedRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
-			tag, err := tx.Exec(ctx, buildEventSweepDeleteQuery(productionCompactionTables), revisions, eventIDs)
-			deleted = tag.RowsAffected()
-			return err
-		}); err != nil {
-			return err
+		if !running() {
+			// Another stream failed fatally while this one selected; delete
+			// nothing more this pass and keep the cursor.
+			return false, 0, nil
 		}
+		// Bound how many deletes hold the shared epoch guard at once,
+		// independently of how many selections run.
+		select {
+		case deletes <- struct{}{}:
+		case <-ctx.Done():
+			return false, 0, ctx.Err()
+		}
+		deleteStarted := time.Now()
+		var err error
+		if s.fencedBatchHook != nil {
+			err = s.fencedBatchHook(stream, "delete")
+		}
+		if err == nil {
+			err = s.withSharedRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
+				tag, err := tx.Exec(ctx, buildEventSweepDeleteQuery(stream.tables), revisions, eventIDs)
+				deleted = tag.RowsAffected()
+				return err
+			})
+		}
+		<-deletes
+		if err != nil {
+			stream.batch = selectionBatch
+			return false, 0, fmt.Errorf("%w: %w", errFencedDelete, err)
+		}
+		slowest = max(slowest, time.Since(deleteStarted))
 		s.compactionDeletedTotal.Add(deleted)
+		if revisits > 0 && deleted > 0 {
+			stream.revisitDeleted += int64(revisits)
+		}
 	}
-	if candidates == 0 {
-		s.orphanSweepRevision, s.orphanSweepEventID = 0, 0
-	} else {
-		s.orphanSweepRevision, s.orphanSweepEventID = *lastRevision, *lastEventID
+	stream.batch = nextFencedSelectionBatch(selectionBatch, slowest, batchSize, candidates == int64(selectionBatch))
+	full = candidates == int64(selectionBatch)
+	switch {
+	case full:
+		stream.revision, stream.eventID = *lastRevision, *lastEventID
+	case stream.revisitDeleted > 0 || time.Since(stream.cycleStart) >= s.fencedRevisitInterval():
+		// The selection reached the compacted revision. Rewind to the
+		// oldest event, so events that were protected when examined are
+		// revisited once their references are gone; the compacted revision
+		// advances every tick, so a stream that only resumed after its
+		// cursor would never come back to them. Rewind at once while the
+		// last revisit still deleted something, and otherwise only every
+		// fencedRevisitInterval, so that an idle store, whose events below
+		// the compacted revision are all still referenced, is not rescanned
+		// continuously.
+		stream.revision, stream.eventID = 0, 0
+		stream.cycleStartC, stream.cycleStart, stream.revisitDeleted = compacted, time.Now(), 0
+	case lastRevision != nil:
+		// Resume after the newest examined event: only events the
+		// compacted revision passes from now on are new.
+		stream.revision, stream.eventID = *lastRevision, *lastEventID
 	}
-	return nil
+	return full, deleted, nil
+}
+
+// nextFencedSelectionBatch sizes the next selection from the slower of this
+// batch's selection and delete: proportionally smaller when it overran
+// fencedStatementTarget, twice as large when it took under half of it and
+// the batch was full (a short partial batch says nothing about the cost of a
+// full one). The result stays within [minFencedSelectionBatch, batchSize].
+func nextFencedSelectionBatch(batch int, slowest time.Duration, batchSize int, full bool) int {
+	switch {
+	case slowest > fencedStatementTarget:
+		batch = int(float64(batch) * float64(fencedStatementTarget) / float64(slowest))
+	case full && slowest < fencedStatementTarget/2:
+		batch *= 2
+	}
+	return max(min(batch, batchSize), min(minFencedSelectionBatch, batchSize))
 }
 
 const (
@@ -725,8 +1056,51 @@ const (
 	compactionSelectionTimeout = 5 * time.Second
 
 	// minFencedSelectionBatch is the smallest candidate batch the selection
-	// shrinks to after timeouts.
+	// shrinks to.
 	minFencedSelectionBatch = 100
+
+	// initialFencedSelectionBatch is the first selection batch of a term;
+	// later batches adapt toward fencedStatementTarget.
+	initialFencedSelectionBatch = 1000
+
+	// fencedStatementTarget is the duration each fenced selection and delete
+	// statement is sized for. A statement holds a snapshot, and PostgreSQL's
+	// xmin horizon, for as long as it runs; hot kv_latest rows are updated
+	// many times a second, and page pruning can only remove versions older
+	// than the horizon.
+	fencedStatementTarget = 100 * time.Millisecond
+
+	// fencedPassDutyCycle is the fraction of the compaction interval one pass
+	// may spend deleting event batches.
+	fencedPassDutyCycle = 0.5
+
+	// fencedCompactionWorkers is how many candidate streams one pass works
+	// on at once.
+	fencedCompactionWorkers = 4
+
+	// fencedFirstSuccessorMapMaxEvents bounds the revisions at or after the
+	// compacted revision that one pass reads to map first successors; past
+	// it, batches probe their keys instead. A revision can hold many events,
+	// so fencedFirstSuccessorMapMaxKeys and fencedFirstSuccessorMapTimeout
+	// bound the map itself.
+	fencedFirstSuccessorMapMaxEvents = 500_000
+
+	// fencedFirstSuccessorMapMaxKeys bounds the keys one map holds.
+	fencedFirstSuccessorMapMaxKeys = 250_000
+
+	// fencedFirstSuccessorMapTimeout bounds the map statement.
+	fencedFirstSuccessorMapTimeout = time.Second
+
+	// fencedFirstSuccessorMapBackoff is how many passes skip the map after
+	// it failed.
+	fencedFirstSuccessorMapBackoff = 2
+
+	// fencedConcurrentDeletes bounds the guarded deletes in flight at once.
+	fencedConcurrentDeletes = 2
+
+	// fencedRevisitInterval is how often a stream whose last revisit
+	// deleted nothing rescans the events below the compacted revision.
+	fencedRevisitInterval = 30 * time.Second
 
 	// compactionStallTimeouts is the number of consecutive selection
 	// timeouts at the minimum batch after which the stall is logged as an
@@ -766,18 +1140,10 @@ func (s *Store) fencedSelectionGUCs(flavor postgres.PGFlavor) []string {
 	return append(gucs, fencedSelectionPlannerGUCs...)
 }
 
-// setFencedSelectionBatch records the selection batch; callers hold
-// orphanSweepMu. The atomic copy is for metrics.
-func (s *Store) setFencedSelectionBatch(batch int) {
-	s.fencedSelectionBatch = batch
-	s.compactionSelectionBatch.Store(int64(batch))
-}
-
 // selectCompactedEvents runs the fenced event selection in its own
 // transaction with gucs (see fencedSelectionGUCs), so that a slow selection
-// cannot hold back PostgreSQL's xmin horizon for long. Callers hold
-// orphanSweepMu.
-func (s *Store) selectCompactedEvents(ctx context.Context, pool compactionPool, gucs []string, compacted int64, batchSize int) (lastRevision, lastEventID *int64, candidates int64, revisions, eventIDs []int64, err error) {
+// cannot hold back PostgreSQL's xmin horizon for long.
+func selectCompactedEvents(ctx context.Context, pool compactionPool, gucs []string, tables compactionTables, compacted, cursorRevision, cursorEventID int64, batchSize int) (lastRevision, lastEventID *int64, candidates int64, revisions, eventIDs []int64, err error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return nil, nil, 0, nil, nil, fmt.Errorf("failed to begin compacted event selection: %w", err)
@@ -788,7 +1154,7 @@ func (s *Store) selectCompactedEvents(ctx context.Context, pool compactionPool, 
 			return nil, nil, 0, nil, nil, fmt.Errorf("failed to configure compacted event selection: %w", err)
 		}
 	}
-	if err := tx.QueryRow(ctx, buildEventSweepSelectionQuery(productionCompactionTables), compacted, s.orphanSweepRevision, s.orphanSweepEventID, batchSize).
+	if err := tx.QueryRow(ctx, buildEventSweepSelectionQuery(tables), compacted, cursorRevision, cursorEventID, batchSize).
 		Scan(&lastRevision, &lastEventID, &candidates, &revisions, &eventIDs); err != nil {
 		return nil, nil, 0, nil, nil, fmt.Errorf("failed to select compacted events: %w", err)
 	}
@@ -796,4 +1162,125 @@ func (s *Store) selectCompactedEvents(ctx context.Context, pool compactionPool, 
 		return nil, nil, 0, nil, nil, fmt.Errorf("failed to commit compacted event selection: %w", err)
 	}
 	return lastRevision, lastEventID, candidates, revisions, eventIDs, nil
+}
+
+// inSelectionTx runs fn in a read-only transaction with gucs (see
+// fencedSelectionGUCs).
+func inSelectionTx(ctx context.Context, pool compactionPool, gucs []string, fn func(pgx.Tx) error) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to begin compaction selection: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // rollback is a safety net after commit
+	for _, guc := range gucs {
+		if _, err := tx.Exec(ctx, guc); err != nil {
+			return fmt.Errorf("failed to configure compaction selection: %w", err)
+		}
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit compaction selection: %w", err)
+	}
+	return nil
+}
+
+// firstSuccessorMap returns, for every key with an event at or after
+// compacted, the previous value named by its first such event (see
+// buildFirstSuccessorMapQuery). It fails when there are more than maxKeys
+// such keys, so the map's memory is bounded by keys, not by revisions.
+func firstSuccessorMap(ctx context.Context, pool compactionPool, gucs []string, tables compactionTables, compacted int64, maxKeys int) (map[string]int64, error) {
+	firsts := make(map[string]int64)
+	err := inSelectionTx(ctx, pool, gucs, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, buildFirstSuccessorMapQuery(tables), compacted, maxKeys+1)
+		if err != nil {
+			return err
+		}
+		var key []byte
+		var prev int64
+		_, err = pgx.ForEachRow(rows, []any{&key, &prev}, func() error {
+			firsts[string(key)] = prev
+			return nil
+		})
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to map first successors: %w", err)
+	}
+	if len(firsts) > maxKeys {
+		return nil, fmt.Errorf("failed to map first successors: more than %d keys", maxKeys)
+	}
+	return firsts, nil
+}
+
+// selectUnprotectedEvents examines one batch of the stream's candidates and
+// returns those neither kv_latest nor a retained event's previous value
+// references. firsts (from firstSuccessorMap for the same compacted revision)
+// decides the previous values of the keys it holds; the remaining keys are
+// probed with buildFirstSuccessorsQuery.
+//
+// The statements may read different snapshots. A key's first event at or
+// after a fixed compacted revision does not change once committed: later
+// writes to the key have later revisions. A key without such an event when
+// firsts was built either has one by the probe, which then finds it, or
+// still has none: the candidate was not kv_latest's event when the
+// candidates were read, so the key had a later event, and with none at or
+// after the compacted revision that event is below it, so the candidate is
+// no retained event's previous value. New writes name only their key's
+// current event, which kv_latest protects, and the delete re-checks it.
+func selectUnprotectedEvents(ctx context.Context, pool compactionPool, gucs []string, tables compactionTables, firsts map[string]int64, compacted, cursorRevision, cursorEventID int64, batchSize int) (lastRevision, lastEventID *int64, candidates int64, revisions, eventIDs []int64, slowest time.Duration, err error) {
+	var keys [][]byte
+	started := time.Now()
+	if err := inSelectionTx(ctx, pool, gucs, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, buildUnreferencedCandidatesQuery(tables), compacted, cursorRevision, cursorEventID, batchSize).
+			Scan(&lastRevision, &lastEventID, &candidates, &revisions, &eventIDs, &keys)
+	}); err != nil {
+		return nil, nil, 0, nil, nil, 0, fmt.Errorf("failed to select compacted events: %w", err)
+	}
+	slowest = time.Since(started)
+	var unknown [][]byte
+	seen := make(map[string]struct{})
+	for _, key := range keys {
+		if _, ok := firsts[string(key)]; ok {
+			continue
+		}
+		if _, ok := seen[string(key)]; !ok {
+			seen[string(key)] = struct{}{}
+			unknown = append(unknown, key)
+		}
+	}
+	probed := make(map[string]int64, len(unknown))
+	if len(unknown) > 0 {
+		started := time.Now()
+		if err := inSelectionTx(ctx, pool, gucs, func(tx pgx.Tx) error {
+			rows, err := tx.Query(ctx, buildFirstSuccessorsQuery(tables), compacted, unknown)
+			if err != nil {
+				return err
+			}
+			var key []byte
+			var prev int64
+			_, err = pgx.ForEachRow(rows, []any{&key, &prev}, func() error {
+				probed[string(key)] = prev
+				return nil
+			})
+			return err
+		}); err != nil {
+			return nil, nil, 0, nil, nil, 0, fmt.Errorf("failed to probe first successors: %w", err)
+		}
+		slowest = max(slowest, time.Since(started))
+	}
+	kept := 0
+	for i, key := range keys {
+		prev, ok := firsts[string(key)]
+		if !ok {
+			prev, ok = probed[string(key)]
+		}
+		if ok && prev == eventIDs[i] {
+			continue // the previous value of a retained event
+		}
+		revisions[kept], eventIDs[kept] = revisions[i], eventIDs[i]
+		kept++
+	}
+	return lastRevision, lastEventID, candidates, revisions[:kept], eventIDs[:kept], slowest, nil
 }

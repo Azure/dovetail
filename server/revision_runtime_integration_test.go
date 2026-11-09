@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,7 +41,7 @@ func TestRevisionRuntimeProduction(t *testing.T) {
 			t.Run(group, func(t *testing.T) { testRevisionRuntimeProduction(t, group) })
 		}
 	})
-	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "FollowerWatch", "ShutdownDrain", "Recovery", "Offline", "RangeOrdering", "CASStress", "SharedCompactionGuard", "SelectionBackoff"} {
+	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "FollowerWatch", "ShutdownDrain", "Recovery", "Offline", "RangeOrdering", "CASStress", "SharedCompactionGuard", "SelectionBackoff", "PassBudget", "Revisit", "MapStress", "StaleMap", "MapBackoff", "IdleReuse", "FailedDelete", "FatalDelete", "MapBudget", "MaplessBatch", "SlowMap"} {
 		t.Run(group, func(t *testing.T) {
 			if group == "Recovery" {
 				for _, child := range []string{"TakeoverAndUnknown", "VisibilityAndRelinquish"} {
@@ -176,6 +177,50 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 	if group == "CASStress" {
 		testRuntimeConcurrentCAS(t, ctx, kvA)
 		requireSharedGuardUse(t, a)
+		return
+	}
+	if group == "StaleMap" {
+		testRuntimeStaleMap(t, ctx, storeA, kvA, be)
+		return
+	}
+	if group == "MapBackoff" {
+		testRuntimeMapBackoff(t, ctx, storeA, kvA, be)
+		return
+	}
+	if group == "IdleReuse" {
+		testRuntimeIdleMapReuse(t, ctx, storeA, kvA, be)
+		return
+	}
+	if group == "SlowMap" {
+		testRuntimeSlowMap(t, ctx, storeA, kvA, be)
+		return
+	}
+	if group == "MaplessBatch" {
+		testRuntimeMaplessBatch(t, ctx, storeA, kvA, be)
+		return
+	}
+	if group == "MapBudget" {
+		testRuntimeMapBudget(t, ctx, storeA, kvA, be)
+		return
+	}
+	if group == "FatalDelete" {
+		testRuntimeFencedFatalDelete(t, ctx, storeA, kvA, be)
+		return
+	}
+	if group == "FailedDelete" {
+		testRuntimeFencedFailedDelete(t, ctx, storeA, kvA, be)
+		return
+	}
+	if group == "Revisit" {
+		testRuntimeFencedRevisit(t, ctx, storeA, kvA, be)
+		return
+	}
+	if group == "MapStress" {
+		testRuntimeMapStress(t, ctx, storeA, kvA, be)
+		return
+	}
+	if group == "PassBudget" {
+		testRuntimeFencedPassBudget(t, ctx, storeA, kvA, be)
 		return
 	}
 	if group == "SelectionBackoff" {
@@ -1434,6 +1479,9 @@ func testRuntimeSelectionBackoff(t *testing.T, ctx context.Context, store *Store
 	require.NoError(t, err)
 	require.NoError(t, store.SetCompactedRevision(ctx, after.Header.Revision))
 	store.compactionStatementTimeout = 50 * time.Millisecond
+	// Discover the streams before kv_events is locked.
+	require.NoError(t, store.compactFencedRows(ctx))
+	requireStreamBatches(t, store, 1000)
 
 	blocker, err := be.GetPool().Begin(ctx)
 	require.NoError(t, err)
@@ -1444,7 +1492,7 @@ func testRuntimeSelectionBackoff(t *testing.T, ctx context.Context, store *Store
 		err := store.compactFencedRows(ctx)
 		require.Error(t, err)
 		require.True(t, isStatementTimeoutErr(err), "%v", err)
-		require.Equal(t, want, store.fencedSelectionBatch)
+		requireStreamBatches(t, store, want)
 		require.Equal(t, int64(want), store.compactionSelectionBatch.Load(), "exported batch")
 		require.Equal(t, int64(i+1), store.compactionSelectionTimeouts.Load(), "exported consecutive timeouts")
 	}
@@ -1455,22 +1503,27 @@ func testRuntimeSelectionBackoff(t *testing.T, ctx context.Context, store *Store
 	var pgErr *pgconn.PgError
 	require.ErrorAs(t, err, &pgErr)
 	require.Equal(t, "55P03", pgErr.Code)
-	require.Equal(t, 100, store.fencedSelectionBatch)
+	requireStreamBatches(t, store, 100)
 	require.Equal(t, int64(5), store.compactionSelectionTimeouts.Load())
 	store.compactionLockTimeout, store.compactionStatementTimeout = 0, 50*time.Millisecond
 	require.NoError(t, blocker.Rollback(ctx))
-	for _, want := range []int{200, 400, 800, 1000, 1000} {
+	// The fixture holds fewer events than one batch: a fast partial batch
+	// says nothing about the cost of a full one and keeps the size (growth
+	// is covered by TestNextFencedSelectionBatch).
+	for range 3 {
 		require.NoError(t, store.compactFencedRows(ctx))
-		require.Equal(t, want, store.fencedSelectionBatch)
+		requireStreamBatches(t, store, 100)
 		require.Zero(t, store.compactionSelectionTimeouts.Load())
 	}
 	// Any other failure keeps the batch as it is.
-	store.setFencedSelectionBatch(400)
+	for _, stream := range store.fencedStreams {
+		stream.batch = 400
+	}
 	store.compactionWorkMem = "not-a-size"
 	err = store.compactFencedRows(ctx)
 	require.Error(t, err)
 	require.False(t, isCompactionTimeoutErr(err), "%v", err)
-	require.Equal(t, 400, store.fencedSelectionBatch)
+	requireStreamBatches(t, store, 400)
 	require.Zero(t, store.compactionSelectionTimeouts.Load())
 	store.compactionWorkMem = ""
 	// No SET LOCAL survives on a pooled connection.
@@ -1489,10 +1542,150 @@ func testRuntimeSelectionBackoff(t *testing.T, ctx context.Context, store *Store
 		require.Equal(t, "on", sort)
 		require.NotEqual(t, "50ms", timeout)
 	}
-	store.setFencedSelectionBatch(100)
 	store.compactionSelectionTimeouts.Store(3)
 	store.resetOrphanSweep()
-	require.Zero(t, store.fencedSelectionBatch)
+	require.Nil(t, store.fencedStreams)
 	require.Zero(t, store.compactionSelectionBatch.Load())
 	require.Zero(t, store.compactionSelectionTimeouts.Load())
+}
+
+// testRuntimeFencedPassBudget checks that one fenced compaction pass deletes
+// batch after batch within its budget, so compaction can keep up with
+// ingest, instead of one batch per tick.
+func testRuntimeFencedPassBudget(t *testing.T, ctx context.Context, store *Store, kv etcdserverpb.KVClient, be *postgres.Backend) {
+	const keys, puts = 20, 600
+	for i := range puts {
+		_, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: fmt.Appendf(nil, "budget-%02d", i%keys), Value: []byte{byte(i)}})
+		require.NoError(t, err)
+	}
+	after, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("budget-after"), Value: []byte("v")})
+	require.NoError(t, err)
+	require.NoError(t, store.SetCompactedRevision(ctx, after.Header.Revision))
+	left := func() int {
+		t.Helper()
+		var n int
+		require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT count(*) FROM kv_events WHERE key >= $1 AND key < $2 AND revision < $3`, []byte("budget-"), []byte("budget."), after.Header.Revision).Scan(&n))
+		return n
+	}
+	// Ten-event batches: several per partition, so one batch per stream per
+	// pass cannot finish.
+	store.compactionBatchSize = 10
+
+	// A pass stops at its budget, also within a stream: with each batch
+	// slowed to 20 ms and a 50 ms budget, a worker gets through a few
+	// batches, not its whole stream (several batches of ten).
+	store.compactionInterval = 100 * time.Millisecond
+	store.fencedBatchHook = func(_ *fencedStream, phase string) error {
+		if phase == "select" {
+			time.Sleep(20 * time.Millisecond)
+		}
+		return nil
+	}
+	begin := time.Now()
+	require.NoError(t, store.compactFencedRows(ctx))
+	store.fencedBatchHook = nil
+	require.Less(t, time.Since(begin), time.Second, "the pass must end near its budget")
+	require.Greater(t, left(), puts-200, "a pass must stop at its budget, also within a stream")
+
+	if flavor := be.Features(ctx).Flavor; flavor == postgres.PGFlavorVanilla {
+		var partitions int
+		require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT count(*) FROM pg_inherits WHERE inhparent = 'public.kv_events'::regclass`).Scan(&partitions))
+		require.Positive(t, partitions)
+		require.Len(t, store.fencedStreams, partitions, "one stream per kv_events partition")
+		for _, stream := range store.fencedStreams {
+			require.True(t, strings.HasPrefix(stream.tables.candidateRelation(), `"public"."kv_events_p`), stream.tables.candidateRelation())
+		}
+	} else {
+		require.Len(t, store.fencedStreams, 1)
+	}
+
+	// With a budget to spare, one pass deletes batch after batch.
+	store.compactionInterval = 10 * time.Second
+	begin = time.Now()
+	require.NoError(t, store.compactFencedRows(ctx))
+	t.Logf("one pass took %s", time.Since(begin))
+	// Each key keeps only what kv_latest references: its latest event and
+	// that event's previous value.
+	require.LessOrEqual(t, left(), 2*keys, "one pass must delete beyond a single batch per stream")
+}
+
+// testRuntimeFencedRevisit checks that a stream revisits events that were
+// protected when it first examined them, once the compacted revision has
+// passed their successors, and that it does not rescan an idle store's
+// events below the compacted revision on every pass.
+func testRuntimeFencedRevisit(t *testing.T, ctx context.Context, store *Store, kv etcdserverpb.KVClient, be *postgres.Backend) {
+	put := func(key string) int64 {
+		t.Helper()
+		resp, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte(key), Value: []byte("v")})
+		require.NoError(t, err)
+		return resp.Header.Revision
+	}
+	exists := func(revision int64) bool {
+		t.Helper()
+		var n int
+		require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT count(*) FROM kv_events WHERE revision = $1`, revision).Scan(&n))
+		return n > 0
+	}
+	store.compactionInterval = 10 * time.Second
+	first := put("revisit")
+	c1 := put("revisit-other")
+	require.NoError(t, store.SetCompactedRevision(ctx, c1))
+	require.NoError(t, store.compactFencedRows(ctx))
+	require.True(t, exists(first), "kv_latest still references the key's only event")
+
+	// The key moves on and the compacted revision passes its next event:
+	// first is now no event's needed previous value, but it lies below
+	// where every stream has already looked.
+	put("revisit")
+	put("revisit")
+	c2 := put("revisit-other")
+	require.NoError(t, store.SetCompactedRevision(ctx, c2))
+	for range 3 {
+		require.NoError(t, store.compactFencedRows(ctx))
+	}
+	// Passes may reuse the map at c1, and a revisit that deleted nothing
+	// waits for the revisit interval; past it the stream rewinds and finds
+	// first deletable.
+	store.fencedRevisitEvery = time.Nanosecond
+	for range 2 {
+		require.NoError(t, store.compactFencedRows(ctx))
+	}
+	store.fencedRevisitEvery = 0
+	require.False(t, exists(first), "an event protected when first examined must be revisited")
+	// The revisit just rewound every stream; let them settle on the tail.
+	for range 2 {
+		require.NoError(t, store.compactFencedRows(ctx))
+	}
+
+	// Idle passes: nothing more to delete, so streams resume where they
+	// stopped instead of rescanning from the oldest event every pass.
+	for range 3 {
+		require.NoError(t, store.compactFencedRows(ctx))
+	}
+	rewound := 0
+	for _, stream := range store.fencedStreams {
+		var below int
+		require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT count(*) FROM `+stream.tables.candidateRelation()+` WHERE revision < $1`, c2).Scan(&below))
+		if below > 0 && stream.revision == 0 {
+			rewound++
+		}
+	}
+	require.Zero(t, rewound, "an idle stream must not rewind every pass")
+	// Past the revisit interval, it does rewind.
+	store.fencedRevisitEvery = time.Nanosecond
+	require.NoError(t, store.compactFencedRows(ctx))
+	for _, stream := range store.fencedStreams {
+		require.Zero(t, stream.revision, "a stream rewinds once the revisit interval has passed")
+	}
+	store.fencedRevisitEvery = 0
+}
+
+// requireStreamBatches checks that every fenced compaction stream's batch is
+// want.
+func requireStreamBatches(t *testing.T, store *Store, want int) {
+	t.Helper()
+	require.NotEmpty(t, store.fencedStreams)
+	for _, stream := range store.fencedStreams {
+		require.Equal(t, want, stream.batch, "stream %s", stream.tables.candidateRelation())
+	}
 }
