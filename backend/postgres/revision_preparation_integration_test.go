@@ -5,12 +5,16 @@ package postgres
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Azure/dovetail/backend"
@@ -525,4 +529,65 @@ func TestRevisionCoreCompactedRevisionMonotonic(t *testing.T) {
 	require.Equal(t, int64(200), get(), "a lower compacted revision must not replace a higher one")
 	set(300)
 	require.Equal(t, int64(300), get())
+}
+
+// PipelinedTxn sets the compacted revision with the same monotonic upsert.
+func TestPipelinedCompactedRevisionMonotonic(t *testing.T) {
+	if testing.Short() || os.Getenv("TEST_POSTGRES_DSN") == "" {
+		t.Skip("requires TEST_POSTGRES_DSN")
+	}
+	ctx := coreTestContext(t)
+	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_POSTGRES_DSN"))
+	require.NoError(t, err)
+	schema := "pipelined_compacted_" + strings.ToLower(rand.Text())
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	cfg.MaxConns = 2
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	_, err = pool.Exec(ctx, "CREATE SCHEMA "+schema+"; CREATE TABLE kv_compaction (id INT PRIMARY KEY, compacted_revision BIGINT NOT NULL, updated_at TIMESTAMPTZ)")
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE") })
+	conn, err := pool.Acquire(ctx)
+	require.NoError(t, err)
+	defer conn.Release()
+	txn := &PipelinedTxn{conn: conn, ctx: ctx}
+	for _, step := range []struct{ set, want int64 }{{200, 200}, {100, 200}, {300, 300}} {
+		require.NoError(t, txn.SetCompactedRevision(ctx, step.set))
+		got, err := txn.GetCompactedRevision(ctx)
+		require.NoError(t, err)
+		require.Equal(t, step.want, got, "after setting %d", step.set)
+	}
+}
+
+// Stream discovery lists the partitions of the kv_events the search_path
+// resolves, qualified with their own schema, not those of public.kv_events.
+func TestKVEventsPartitionsFollowSearchPath(t *testing.T) {
+	if testing.Short() || os.Getenv("TEST_POSTGRES_DSN") == "" {
+		t.Skip("requires TEST_POSTGRES_DSN")
+	}
+	ctx := coreTestContext(t)
+	suffix := strings.ToLower(rand.Text())
+	other, tenant := "parts_other_"+suffix, "parts_tenant_"+suffix
+	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_POSTGRES_DSN"))
+	require.NoError(t, err)
+	cfg.ConnConfig.RuntimeParams["search_path"] = tenant + "," + other
+	cfg.MaxConns = 2
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	for _, schema := range []string{other, tenant} {
+		_, err = pool.Exec(ctx, "CREATE SCHEMA "+schema+"; CREATE TABLE "+schema+".kv_events (revision BIGINT, event_id BIGINT, PRIMARY KEY (revision, event_id)) PARTITION BY HASH (event_id)")
+		require.NoError(t, err)
+		t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE") })
+	}
+	for i := range 3 {
+		_, err = pool.Exec(ctx, fmt.Sprintf("CREATE TABLE %[1]s.kv_events_p%02[2]d PARTITION OF %[1]s.kv_events FOR VALUES WITH (MODULUS 3, REMAINDER %[2]d)", tenant, i))
+		require.NoError(t, err)
+	}
+	_, err = pool.Exec(ctx, "CREATE TABLE "+other+".kv_events_p00 PARTITION OF "+other+".kv_events FOR VALUES WITH (MODULUS 1, REMAINDER 0)")
+	require.NoError(t, err)
+	names, err := listKVEventsPartitions(ctx, pool)
+	require.NoError(t, err)
+	require.Equal(t, []string{`"` + tenant + `"."kv_events_p00"`, `"` + tenant + `"."kv_events_p01"`, `"` + tenant + `"."kv_events_p02"`}, names)
 }

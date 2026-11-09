@@ -496,6 +496,16 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 type compactionTables struct {
 	events string
 	latest string
+	// candidates is the relation fenced compaction pages candidates from and
+	// deletes them in: one kv_events partition, or events when empty.
+	candidates string
+}
+
+func (t compactionTables) candidateRelation() string {
+	if t.candidates == "" {
+		return t.events
+	}
+	return t.candidates
 }
 
 var productionCompactionTables = compactionTables{
@@ -513,7 +523,8 @@ func (s *Store) resetOrphanSweep() {
 	s.orphanSweepRevision = 0
 	s.orphanSweepEventID = 0
 	s.orphanSweepBoundary = 0
-	s.fencedSelectionBatch = 0
+	s.fencedStreams = nil
+	s.fencedLastPassDeleted, s.fencedMap, s.fencedMapC, s.fencedMapBackoff = 0, nil, 0, 0
 	s.compactionSelectionBatch.Store(0)
 	s.compactionSelectionTimeouts.Store(0)
 }
@@ -592,7 +603,7 @@ func buildEventSweepSelectionQuery(tables compactionTables) string {
 	return fmt.Sprintf(`
 		WITH candidates AS MATERIALIZED (
 			SELECT e.revision, e.event_id, e.key
-			FROM %[1]s e
+			FROM %[4]s e
 			WHERE e.revision < $1
 			  AND (e.revision, e.event_id) > ($2, $3)
 			ORDER BY e.revision, e.event_id
@@ -612,7 +623,7 @@ func buildEventSweepSelectionQuery(tables compactionTables) string {
 			(SELECT COUNT(*) FROM candidates),
 			COALESCE((SELECT array_agg(revision ORDER BY revision, event_id) FROM eligible), '{}'::bigint[]),
 			COALESCE((SELECT array_agg(event_id ORDER BY revision, event_id) FROM eligible), '{}'::bigint[])
-	`, tables.events, tables.latest, firstSuccessorsCTE(tables))
+	`, tables.events, tables.latest, firstSuccessorsCTE(tables), tables.candidateRelation())
 }
 
 // firstSuccessorsCTE is the firsts CTE shared by the compaction selections:
@@ -656,9 +667,16 @@ func buildEventSweepSelectionQuery(tables compactionTables) string {
 // The event at that exact (key, revision) is then read with any index; every
 // candidate plan for an exact revision is a handful of rows.
 func firstSuccessorsCTE(tables compactionTables) string {
-	return fmt.Sprintf(`firsts AS MATERIALIZED (
+	return "firsts AS MATERIALIZED (" + firstSuccessorsOf("(SELECT DISTINCT key FROM candidates) k", tables) + ")"
+}
+
+// firstSuccessorsOf selects (key, prev_event_id) of the first event at or
+// after $1 of each key the from clause yields as k.key; see
+// firstSuccessorsCTE for why the probe takes this form.
+func firstSuccessorsOf(from string, tables compactionTables) string {
+	return fmt.Sprintf(`
 			SELECT k.key, f.prev_event_id
-			FROM (SELECT DISTINCT key FROM candidates) k
+			FROM %[2]s
 			JOIN LATERAL (
 			      SELECT n.key, n.revision FROM %[1]s n
 			      WHERE (n.key, n.revision) >= (k.key, $1)
@@ -670,8 +688,58 @@ func firstSuccessorsCTE(tables compactionTables) string {
 			      WHERE m.key = k.key AND m.revision = r.revision
 			      ORDER BY m.event_id
 			      LIMIT 1
-			) f
-		)`, tables.events)
+			) f`, tables.events, from)
+}
+
+// buildFirstSuccessorsQuery returns, for each key in $2, the previous value
+// named by the key's first event at or after $1, for keys that have one.
+func buildFirstSuccessorsQuery(tables compactionTables) string {
+	return firstSuccessorsOf("unnest($2::bytea[]) AS k(key)", tables)
+}
+
+// buildFirstSuccessorMapQuery returns, for up to $2 keys with an event at or
+// after $1, the previous value named by each key's first such event. It reads each
+// event at or after $1 once, so one pass resolves every key's protection with
+// one statement instead of index probes per candidate key in every batch.
+func buildFirstSuccessorMapQuery(tables compactionTables) string {
+	return fmt.Sprintf(`
+		SELECT DISTINCT ON (n.key) n.key, n.prev_event_id
+		FROM %[1]s n
+		WHERE n.revision >= $1
+		ORDER BY n.key, n.revision, n.event_id
+		LIMIT $2`, tables.events)
+}
+
+// buildUnreferencedCandidatesQuery examines up to $4 events of the candidate
+// relation below $1 after the cursor ($2, $3). It returns the last examined
+// event (NULL when none), how many it examined, and the revision, event_id
+// and key of those kv_latest does not reference. Whether one is the previous
+// value of its key's first event at or after $1 is decided by the caller.
+func buildUnreferencedCandidatesQuery(tables compactionTables) string {
+	return fmt.Sprintf(`
+		WITH candidates AS MATERIALIZED (
+			SELECT e.revision, e.event_id, e.key
+			FROM %[1]s e
+			WHERE e.revision < $1
+			  AND (e.revision, e.event_id) > ($2, $3)
+			ORDER BY e.revision, e.event_id
+			LIMIT $4
+		), unreferenced AS MATERIALIZED (
+			SELECT c.* FROM candidates c
+			WHERE NOT EXISTS (
+			      SELECT 1 FROM %[2]s l
+			      WHERE l.key = c.key
+			        AND (l.event_id = c.event_id OR l.prev_event_id = c.event_id)
+			  )
+		)
+		SELECT
+			(SELECT revision FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1),
+			(SELECT event_id FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1),
+			(SELECT COUNT(*) FROM candidates),
+			COALESCE((SELECT array_agg(revision ORDER BY revision, event_id) FROM unreferenced), '{}'::bigint[]),
+			COALESCE((SELECT array_agg(event_id ORDER BY revision, event_id) FROM unreferenced), '{}'::bigint[]),
+			COALESCE((SELECT array_agg(key ORDER BY revision, event_id) FROM unreferenced), '{}'::bytea[])
+	`, tables.candidateRelation(), tables.latest)
 }
 
 // buildEventSweepDeleteQuery deletes the events selected by
@@ -687,7 +755,7 @@ func buildEventSweepDeleteQuery(tables compactionTables) string {
 		      WHERE l.key = e.key
 		        AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id)
 		  )
-	`, tables.events, tables.latest)
+	`, tables.candidateRelation(), tables.latest)
 }
 
 // buildOrphanSweepQuery examines up to $4 events below $1 after the cursor

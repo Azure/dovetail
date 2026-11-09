@@ -325,6 +325,37 @@ func kvEventsPartitionBounds(ctx context.Context, pool *pgxpool.Pool) (map[strin
 	return bounds, nil
 }
 
+// KVEventsPartitions returns the partitions of the kv_events table that
+// the search_path resolves, as identifiers qualified with each partition's
+// own schema, in name order; nil when kv_events is not partitioned.
+func (b *Backend) KVEventsPartitions(ctx context.Context) ([]string, error) {
+	return listKVEventsPartitions(ctx, b.pool)
+}
+
+func listKVEventsPartitions(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}) ([]string, error) {
+	rows, err := q.Query(ctx, `
+		SELECT n.nspname, c.relname
+		FROM pg_inherits i
+		JOIN pg_class c ON c.oid = i.inhrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE i.inhparent = to_regclass('kv_events')
+		ORDER BY c.relname`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list kv_events partitions: %w", err)
+	}
+	names, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (string, error) {
+		var schema, name string
+		err := row.Scan(&schema, &name)
+		return pgx.Identifier{schema, name}.Sanitize(), err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to list kv_events partitions: %w", err)
+	}
+	return names, nil
+}
+
 // kvEventsPartitionCount returns the hash modulus shared by the existing
 // partitions in bounds: 0 when there are none, -1 when a bound is not a hash
 // bound or the partitions disagree.

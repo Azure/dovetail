@@ -14,11 +14,13 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/backend/postgres"
 )
 
@@ -449,7 +451,7 @@ func TestEventSweepSelectionHotKeyPlan(t *testing.T) {
 		}
 		begin := time.Now()
 		s := &Store{compactionWorkMem: "4MB"}
-		last, lastID, candidates, _, eventIDs, err := s.selectCompactedEvents(ctx, pool, s.fencedSelectionGUCs(postgres.PGFlavorVanilla), compacted, batch)
+		last, lastID, candidates, _, eventIDs, err := selectCompactedEvents(ctx, pool, s.fencedSelectionGUCs(postgres.PGFlavorVanilla), productionCompactionTables, compacted, 0, 0, batch)
 		require.NoError(t, err)
 		require.Less(t, time.Since(begin), 5*time.Second, state)
 		require.Equal(t, int64(batch), candidates, state)
@@ -464,8 +466,7 @@ func TestEventSweepSelectionHotKeyPlan(t *testing.T) {
 			SELECT DISTINCT ON (key) prev_event_id FROM kv_events WHERE revision >= $1 ORDER BY key, revision, event_id) f
 			WHERE f.prev_event_id > $1 - 1000`, compacted).Scan(&kept))
 		require.NotEmpty(t, kept, state)
-		s.orphanSweepRevision, s.orphanSweepEventID = compacted-1000, compacted-1000
-		_, _, candidates, _, eventIDs, err = s.selectCompactedEvents(ctx, pool, s.fencedSelectionGUCs(postgres.PGFlavorVanilla), compacted, 2*batch)
+		_, _, candidates, _, eventIDs, err = selectCompactedEvents(ctx, pool, s.fencedSelectionGUCs(postgres.PGFlavorVanilla), productionCompactionTables, compacted, compacted-1000, compacted-1000, 2*batch)
 		require.NoError(t, err)
 		_, _ = last, lastID
 		require.Equal(t, int64(999), candidates, state)
@@ -473,6 +474,29 @@ func TestEventSweepSelectionHotKeyPlan(t *testing.T) {
 			require.NotContains(t, eventIDs, id, "%s: retained previous value %d selected", state, id)
 		}
 		require.Len(t, eventIDs, 999-len(kept), state)
+
+		// The per-pass map path selects exactly what the single statement does,
+		// with every key mapped, with none mapped (all probed), and with half.
+		gucs := s.fencedSelectionGUCs(postgres.PGFlavorVanilla)
+		firsts, err := firstSuccessorMap(ctx, pool, gucs, productionCompactionTables, compacted, fencedFirstSuccessorMapMaxKeys)
+		require.NoError(t, err)
+		half := make(map[string]int64)
+		for key, prev := range firsts {
+			if len(half) < len(firsts)/2 {
+				half[key] = prev
+			}
+		}
+		for _, cursor := range []int64{0, compacted - 1000} {
+			_, _, wantCandidates, wantRevisions, wantIDs, err := selectCompactedEvents(ctx, pool, gucs, productionCompactionTables, compacted, cursor, cursor, 2*batch)
+			require.NoError(t, err)
+			for name, m := range map[string]map[string]int64{"mapped": firsts, "probed": {}, "half": half} {
+				_, _, gotCandidates, gotRevisions, gotIDs, _, err := selectUnprotectedEvents(ctx, pool, gucs, productionCompactionTables, m, compacted, cursor, cursor, 2*batch)
+				require.NoError(t, err)
+				require.Equal(t, wantCandidates, gotCandidates, "%s/%s", state, name)
+				require.Equal(t, wantIDs, gotIDs, "%s/%s", state, name)
+				require.Equal(t, wantRevisions, gotRevisions, "%s/%s", state, name)
+			}
+		}
 	}
 
 	check(t, "no statistics", 15000)
@@ -533,11 +557,29 @@ func TestEventSweepSelectionStaleStatistics(t *testing.T) {
 
 	s := &Store{compactionWorkMem: "64MB"}
 	begin := time.Now()
-	_, _, candidates, _, eventIDs, err := s.selectCompactedEvents(ctx, pool, s.fencedSelectionGUCs(postgres.PGFlavorVanilla), 326421, 10000)
+	_, _, candidates, _, eventIDs, err := selectCompactedEvents(ctx, pool, s.fencedSelectionGUCs(postgres.PGFlavorVanilla), productionCompactionTables, 326421, 0, 0, 10000)
 	require.NoError(t, err, "the selection must finish within its timeout")
 	t.Logf("selection took %s", time.Since(begin))
 	require.Equal(t, int64(10000), candidates)
 	require.Len(t, eventIDs, 10000, "revisions 1..10000 each have a later event below the boundary")
+
+	// The per-pass first-successor map reads every event at or after the
+	// boundary once; it too must finish within the selection timeout on stale
+	// statistics, and the map path must select what the single statement
+	// does, here at the boundary where the protected events are.
+	gucs := s.fencedSelectionGUCs(postgres.PGFlavorVanilla)
+	begin = time.Now()
+	firsts, err := firstSuccessorMap(ctx, pool, gucs, productionCompactionTables, 326421, fencedFirstSuccessorMapMaxKeys)
+	require.NoError(t, err)
+	t.Logf("first-successor map took %s", time.Since(begin))
+	require.Len(t, firsts, keys)
+	_, _, want, _, wantIDs, err := selectCompactedEvents(ctx, pool, gucs, productionCompactionTables, 326421, 316421, 316421, 20000)
+	require.NoError(t, err)
+	_, _, got, _, gotIDs, _, err := selectUnprotectedEvents(ctx, pool, gucs, productionCompactionTables, firsts, 326421, 316421, 316421, 20000)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Equal(t, wantIDs, gotIDs)
+	require.Len(t, gotIDs, 0, "the last event of each key below the boundary is protected")
 }
 
 // Fenced compaction must run on every supported flavour: PostgreSQL settings
@@ -571,5 +613,87 @@ func TestFencedSelectionPortability(t *testing.T) {
 	}
 	for _, query := range []string{fencedTombstoneDeleteQuery, buildEventSweepSelectionQuery(productionCompactionTables), buildEventSweepDeleteQuery(productionCompactionTables)} {
 		require.NotContains(t, strings.ToLower(query), "ctid")
+	}
+}
+
+func TestNextFencedSelectionBatch(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		batch     int
+		slowest   time.Duration
+		batchSize int
+		full      bool
+		want      int
+	}{
+		{"overrun shrinks proportionally", 1000, 4 * fencedStatementTarget, 10000, true, 250},
+		{"overrun stops at the minimum", 150, 10 * fencedStatementTarget, 10000, true, minFencedSelectionBatch},
+		{"fast full batch doubles", 1000, fencedStatementTarget / 4, 10000, true, 2000},
+		{"doubling stops at the batch size", 8000, fencedStatementTarget / 4, 10000, true, 10000},
+		{"fast partial batch keeps its size", 1000, fencedStatementTarget / 4, 10000, false, 1000},
+		{"on target keeps its size", 1000, fencedStatementTarget * 3 / 4, 10000, true, 1000},
+		{"batch size below the minimum wins", 1000, 10 * fencedStatementTarget, 50, true, 50},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, nextFencedSelectionBatch(tc.batch, tc.slowest, tc.batchSize, tc.full))
+		})
+	}
+}
+
+// A key whose first event at or after the compacted revision is exactly at
+// it, with an earlier event below it and a later one above: the earlier event
+// is that first event's previous value, which only the first-successor map
+// (not kv_latest) protects. A strict > in the map would lose it.
+func TestFirstSuccessorMapBoundary(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool := orphanQueryFixture(t, ctx, true)
+	_, err := pool.Exec(ctx, `INSERT INTO kv_events(revision,event_id,key,value,prev_event_id) VALUES
+			(3,3,'K','x',0),(5,5,'K','x',3),(10,10,'K','x',5),(12,12,'K','x',10),
+			(4,4,'M','x',0),(6,6,'M','x',4),(11,11,'M','x',6),
+			(1,1,'L','x',0),(2,2,'L','x',1);
+		INSERT INTO kv_latest VALUES ('K',12,10),('M',11,6),('L',2,1)`)
+	require.NoError(t, err)
+	s := &Store{compactionWorkMem: "4MB"}
+	gucs := s.fencedSelectionGUCs(postgres.PGFlavorVanilla)
+	firsts, err := firstSuccessorMap(ctx, pool, gucs, productionCompactionTables, 10, fencedFirstSuccessorMapMaxKeys)
+	require.NoError(t, err)
+	require.Equal(t, map[string]int64{"K": 5, "M": 6}, firsts)
+	_, _, candidates, _, ids, _, err := selectUnprotectedEvents(ctx, pool, gucs, productionCompactionTables, firsts, 10, 0, 0, 100)
+	require.NoError(t, err)
+	require.Equal(t, int64(6), candidates)
+	require.Equal(t, []int64{3, 4}, ids, "5 is the previous value of K's first event at the boundary; 6 and 1 are kv_latest's previous values, 2 its current event")
+	_, _, _, _, want, err := selectCompactedEvents(ctx, pool, gucs, productionCompactionTables, 10, 0, 0, 100)
+	require.NoError(t, err)
+	require.Equal(t, want, ids)
+
+	// The map's memory is bounded by keys.
+	_, err = firstSuccessorMap(ctx, pool, gucs, productionCompactionTables, 10, 1)
+	require.ErrorContains(t, err, "more than 1 keys")
+}
+
+func TestFencedPassFatal(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		err   error
+		fatal bool
+	}{
+		{"admission closed", fmt.Errorf("delete: %w", backend.ErrRevisionAdmissionClosed), true},
+		{"superseded token", backend.ErrRevisionToken, true},
+		{"fencing inactive", backend.ErrRevisionFencingInactive, true},
+		{"unknown outcome", fmt.Errorf("%w: %w", errFencedDelete, &backend.RevisionOutcomeError{Outcome: backend.RevisionOutcomeUnknown, Err: errors.New("commit")}), true},
+		{"aborted delete", fmt.Errorf("%w: %w", errFencedDelete, &backend.RevisionOutcomeError{Outcome: backend.RevisionOutcomeAborted, Err: errors.New("statement")}), false},
+		{"selection timeout", &pgconn.PgError{Code: "57014"}, false},
+		{"cancelled", context.Canceled, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.fatal, fencedPassFatal(tc.err))
+		})
 	}
 }
