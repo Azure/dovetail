@@ -18,6 +18,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Azure/dovetail/backend/postgres"
 )
 
 // All candidate qualification exercises the production query, not a SQL copy.
@@ -348,5 +350,226 @@ func TestOrphanCandidatePreparedQualification(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The PrevKv successor lookup must stay one (key, revision) index probe per
+// distinct candidate key, with eligibility probed as a hashed set, without
+// statistics, with fresh statistics and with statistics from before the
+// newest revisions, as custom and generic plans, with and without the
+// selection's planner settings, and with a hot key in the batch. It catches
+// per-candidate lookups (hot-key candidates x hot-key events) and bitmap or
+// revision-index probes; it does not reproduce the primary-key plan that an
+// equality on the key received on a loaded database without statistics
+// (see firstSuccessorsCTE), which this fixture plans well.
+func TestEventSweepSelectionHotKeyPlan(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	pool := orphanQueryFixture(t, ctx, true)
+	// Four in five events are on one hot key; prev_event_id chains each key.
+	insert := func(from, to int) {
+		t.Helper()
+		// Each key's latest existing event is computed once; a correlated
+		// max() per inserted row timed out under -race with parallel tests.
+		_, err := pool.Exec(ctx, `WITH prior AS (SELECT key, max(event_id) AS event_id FROM kv_events GROUP BY key)
+			INSERT INTO kv_events(revision,event_id,key,value,prev_event_id)
+			SELECT i, i, k, 'v', COALESCE(lag(i) OVER (PARTITION BY k ORDER BY i), p.event_id, 0)
+			FROM (SELECT i, CASE WHEN i%5=0 THEN convert_to('k'||((i/5)%500),'UTF8') ELSE 'hot'::bytea END AS k
+			      FROM generate_series($1::int,$2::int) i) s
+			LEFT JOIN prior p ON p.key = s.k`, from, to)
+		require.NoError(t, err)
+		_, err = pool.Exec(ctx, `TRUNCATE kv_latest;
+			INSERT INTO kv_latest SELECT DISTINCT ON (key) key, event_id, prev_event_id FROM kv_events ORDER BY key, revision DESC`)
+		require.NoError(t, err)
+	}
+	insert(1, 20000)
+	query := buildEventSweepSelectionQuery(productionCompactionTables)
+	const batch = 1000
+
+	requirePlan := func(t *testing.T, state string, production bool, explain func() []string) {
+		t.Helper()
+		text := strings.Join(explain(), "\n")
+		start, end := strings.Index(text, "CTE firsts"), strings.Index(text, "CTE eligible")
+		require.True(t, start >= 0 && end > start, "%s: plan must resolve successors in the firsts CTE:\n%s", state, text)
+		firsts := text[start:end]
+		require.Contains(t, firsts, "Limit", "%s:\n%s", state, firsts)
+		require.NotContains(t, firsts, "Bitmap", "%s:\n%s", state, firsts)
+		require.Contains(t, text, "hashed SubPlan", "%s: eligibility must probe the firsts as a hashed set:\n%s", state, text)
+		for _, line := range strings.Split(firsts, "\n") {
+			// n finds the first revision; m then reads the event at an exact
+			// (key, revision), which any of the indexes serves.
+			if production && strings.Contains(line, " on events_p") && strings.Contains(line, " n_") {
+				require.Contains(t, line, "key_revision_idx", "%s: the first-revision probe must be a (key, revision) index scan:\n%s", state, firsts)
+			}
+			if strings.Contains(line, " n_") && strings.Contains(line, "_revision_idx") && !strings.Contains(line, "key_revision_idx") {
+				require.Fail(t, "the successor lookup must not use the revision index", "%s:\n%s", state, firsts)
+			}
+		}
+	}
+	explainRows := func(conn interface {
+		Query(context.Context, string, ...any) (pgx.Rows, error)
+	}, sql string, args ...any) []string {
+		rows, err := conn.Query(ctx, sql, args...)
+		require.NoError(t, err)
+		lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		require.NoError(t, err)
+		return lines
+	}
+	// explainIn runs EXPLAIN in a transaction with the selection's planner
+	// settings (production) or the defaults, as a custom or a generic plan.
+	explainIn := func(production, generic bool, compacted int64) []string {
+		tx, err := pool.Begin(ctx)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback(ctx) }()
+		if production {
+			for _, guc := range fencedSelectionPlannerGUCs {
+				_, err := tx.Exec(ctx, guc)
+				require.NoError(t, err)
+			}
+		}
+		if !generic {
+			return explainRows(tx, "EXPLAIN (COSTS off) "+query, compacted, int64(0), int64(0), batch)
+		}
+		_, err = tx.Exec(ctx, "SET LOCAL plan_cache_mode = force_generic_plan")
+		require.NoError(t, err)
+		_, err = tx.Exec(ctx, "PREPARE sweep_generic(bigint,bigint,bigint,int) AS "+query)
+		require.NoError(t, err)
+		defer func() { _, _ = tx.Exec(ctx, "DEALLOCATE sweep_generic") }()
+		return explainRows(tx, fmt.Sprintf("EXPLAIN (COSTS off) EXECUTE sweep_generic(%d,0,0,%d)", compacted, batch))
+	}
+	check := func(t *testing.T, state string, compacted int64) {
+		t.Helper()
+		for _, production := range []bool{true, false} {
+			for _, generic := range []bool{false, true} {
+				requirePlan(t, fmt.Sprintf("%s/production=%t/generic=%t", state, production, generic), production, func() []string {
+					return explainIn(production, generic, compacted)
+				})
+			}
+		}
+		begin := time.Now()
+		s := &Store{compactionWorkMem: "4MB"}
+		last, lastID, candidates, _, eventIDs, err := s.selectCompactedEvents(ctx, pool, s.fencedSelectionGUCs(postgres.PGFlavorVanilla), compacted, batch)
+		require.NoError(t, err)
+		require.Less(t, time.Since(begin), 5*time.Second, state)
+		require.Equal(t, int64(batch), candidates, state)
+		// Revisions 1..1000 each have a later event of their key below the
+		// boundary, so none is a retained event's previous value.
+		require.Len(t, eventIDs, batch, state)
+
+		// Just below the boundary: the predecessor of each key's first event at
+		// or after it is kept, and nothing else.
+		var kept []int64
+		require.NoError(t, pool.QueryRow(ctx, `SELECT array_agg(f.prev_event_id ORDER BY f.prev_event_id) FROM (
+			SELECT DISTINCT ON (key) prev_event_id FROM kv_events WHERE revision >= $1 ORDER BY key, revision, event_id) f
+			WHERE f.prev_event_id > $1 - 1000`, compacted).Scan(&kept))
+		require.NotEmpty(t, kept, state)
+		s.orphanSweepRevision, s.orphanSweepEventID = compacted-1000, compacted-1000
+		_, _, candidates, _, eventIDs, err = s.selectCompactedEvents(ctx, pool, s.fencedSelectionGUCs(postgres.PGFlavorVanilla), compacted, 2*batch)
+		require.NoError(t, err)
+		_, _ = last, lastID
+		require.Equal(t, int64(999), candidates, state)
+		for _, id := range kept {
+			require.NotContains(t, eventIDs, id, "%s: retained previous value %d selected", state, id)
+		}
+		require.Len(t, eventIDs, 999-len(kept), state)
+	}
+
+	check(t, "no statistics", 15000)
+	_, err := pool.Exec(ctx, "ANALYZE kv_events; ANALYZE kv_latest")
+	require.NoError(t, err)
+	check(t, "analyzed", 15000)
+	// Statistics from before the newest revisions: the histogram ends at
+	// 20000 while the boundary moves past it.
+	insert(20001, 60000)
+	check(t, "stale statistics", 50000)
+}
+
+// Reproduces the mid-load plan flip seen under sustained uniform CAS load:
+// autovacuum analyzes each kv_events partition (never the partitioned
+// parent) early, revisions keep growing past the histogram, and the boundary
+// then lies where the statistics predict almost no rows. A revision-bounded
+// successor lookup was then planned on the revision index and read every
+// event at or after the boundary for each key, for longer than a test step.
+func TestEventSweepSelectionStaleStatistics(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	pool := orphanQueryFixture(t, ctx, false)
+	// Production's layout: eight hash partitions of kv_events.
+	_, err := pool.Exec(ctx, `DROP TABLE kv_events;
+		CREATE TABLE kv_events(revision bigint,event_id bigint,key bytea,value bytea,prev_event_id bigint NOT NULL DEFAULT 0,PRIMARY KEY(revision,event_id)) PARTITION BY HASH(event_id)`)
+	require.NoError(t, err)
+	for i := range 8 {
+		_, err := pool.Exec(ctx, fmt.Sprintf("CREATE TABLE kv_events_p%02d PARTITION OF kv_events FOR VALUES WITH (MODULUS 8, REMAINDER %d) WITH (autovacuum_enabled=false)", i, i))
+		require.NoError(t, err)
+	}
+	_, err = pool.Exec(ctx, `CREATE INDEX ON kv_events(revision); CREATE INDEX ON kv_events(key);
+		CREATE INDEX ON kv_events(key,revision); CREATE INDEX ON kv_events(event_id)`)
+	require.NoError(t, err)
+	const keys = 10000
+	insert := func(from, to int) {
+		t.Helper()
+		_, err := pool.Exec(ctx, `INSERT INTO kv_events(revision,event_id,key,value,prev_event_id)
+			SELECT i, i, convert_to('/micro/cas/'||lpad((i%$3::int)::text,6,'0'),'UTF8'), repeat('x',100)::bytea,
+			       CASE WHEN i > $3::int THEN i-$3::int ELSE 0 END
+			FROM generate_series($1::int,$2::int) i`, from, to, keys)
+		require.NoError(t, err)
+	}
+	insert(1, 150000)
+	rows, err := pool.Query(ctx, `SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid
+		WHERE i.inhparent = 'kv_events'::regclass`)
+	require.NoError(t, err)
+	partitions, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.Len(t, partitions, 8)
+	for _, partition := range partitions {
+		_, err := pool.Exec(ctx, "ANALYZE "+pgx.Identifier{partition}.Sanitize())
+		require.NoError(t, err)
+	}
+	insert(150001, 373000)
+	_, err = pool.Exec(ctx, `INSERT INTO kv_latest SELECT DISTINCT ON (key) key, event_id, prev_event_id FROM kv_events ORDER BY key, revision DESC`)
+	require.NoError(t, err)
+
+	s := &Store{compactionWorkMem: "64MB"}
+	begin := time.Now()
+	_, _, candidates, _, eventIDs, err := s.selectCompactedEvents(ctx, pool, s.fencedSelectionGUCs(postgres.PGFlavorVanilla), 326421, 10000)
+	require.NoError(t, err, "the selection must finish within its timeout")
+	t.Logf("selection took %s", time.Since(begin))
+	require.Equal(t, int64(10000), candidates)
+	require.Len(t, eventIDs, 10000, "revisions 1..10000 each have a later event below the boundary")
+}
+
+// Fenced compaction must run on every supported flavour: PostgreSQL settings
+// go only to vanilla PostgreSQL and Citus (CockroachDB rejects work_mem and
+// enable_incremental_sort), and no fenced compaction SQL may use ctid, which
+// CockroachDB and YugabyteDB do not expose.
+func TestFencedSelectionPortability(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		flavor  postgres.PGFlavor
+		timeout time.Duration
+		want    []string
+	}{
+		{"vanilla default", postgres.PGFlavorVanilla, 0, []string{
+			"SET LOCAL work_mem = '256MB'", "SET LOCAL statement_timeout = '5000ms'", "SET LOCAL enable_incremental_sort = off"}},
+		{"citus capped", postgres.PGFlavorCitus, time.Minute, []string{
+			"SET LOCAL work_mem = '256MB'", "SET LOCAL statement_timeout = '60000ms'", "SET LOCAL statement_timeout = '5000ms'", "SET LOCAL enable_incremental_sort = off"}},
+		{"vanilla lower", postgres.PGFlavorVanilla, 2 * time.Second, []string{
+			"SET LOCAL work_mem = '256MB'", "SET LOCAL statement_timeout = '2000ms'", "SET LOCAL statement_timeout = '2000ms'", "SET LOCAL enable_incremental_sort = off"}},
+		{"cockroach", postgres.PGFlavorCockroach, time.Minute, nil},
+		{"yugabyte", postgres.PGFlavorYugabyte, time.Minute, nil},
+		{"unknown", postgres.PGFlavorUnknown, time.Minute, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := &Store{compactionStatementTimeout: tc.timeout}
+			require.Equal(t, tc.want, s.fencedSelectionGUCs(tc.flavor))
+		})
+	}
+	for _, query := range []string{fencedTombstoneDeleteQuery, buildEventSweepSelectionQuery(productionCompactionTables), buildEventSweepDeleteQuery(productionCompactionTables)} {
+		require.NotContains(t, strings.ToLower(query), "ctid")
 	}
 }

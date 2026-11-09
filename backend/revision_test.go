@@ -20,11 +20,11 @@ func TestRevisionExecutionLimits(t *testing.T) {
 		valid  bool
 	}{
 		{"zero", RevisionExecutionLimits{}, false},
-		{"valid", RevisionExecutionLimits{3, time.Second, time.Second}, true},
-		{"no budget", RevisionExecutionLimits{0, time.Second, time.Second}, false},
-		{"no idle bound", RevisionExecutionLimits{3, time.Second, 0}, false},
-		{"sub millisecond", RevisionExecutionLimits{3, time.Microsecond, time.Second}, false},
-		{"overflow", RevisionExecutionLimits{3, time.Duration(2147483648) * time.Millisecond, time.Second}, false},
+		{"valid", RevisionExecutionLimits{MaxStatements: 3, StatementTimeout: time.Second, IdleTimeout: time.Second}, true},
+		{"no budget", RevisionExecutionLimits{MaxStatements: 0, StatementTimeout: time.Second, IdleTimeout: time.Second}, false},
+		{"no idle bound", RevisionExecutionLimits{MaxStatements: 3, StatementTimeout: time.Second, IdleTimeout: 0}, false},
+		{"sub millisecond", RevisionExecutionLimits{MaxStatements: 3, StatementTimeout: time.Microsecond, IdleTimeout: time.Second}, false},
+		{"overflow", RevisionExecutionLimits{MaxStatements: 3, StatementTimeout: time.Duration(2147483648) * time.Millisecond, IdleTimeout: time.Second}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

@@ -155,7 +155,7 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 func (s *Store) compactEventRows(ctx context.Context) {
 	if s.revisionController != nil {
 		if err := s.compactFencedRows(ctx); err != nil && ctx.Err() == nil {
-			logger.WarnContext(ctx, "fenced compaction batch failed", "error", err)
+			s.logFencedCompactionFailure(ctx, err)
 		}
 		return
 	}
@@ -190,6 +190,28 @@ func (s *Store) compactEventRows(ctx context.Context) {
 				"error", err, "compacted_revision", compactedRev)
 		}
 	}
+}
+
+// logFencedCompactionFailure logs a failed fenced pass. Consecutive selection
+// timeouts are logged on the first and every 60th, and as an error once they
+// persist at the minimum batch, where event compaction has stopped.
+func (s *Store) logFencedCompactionFailure(ctx context.Context, err error) {
+	timeouts := s.compactionSelectionTimeouts.Load()
+	if !isStatementTimeoutErr(err) || timeouts == 0 {
+		logger.WarnContext(ctx, "fenced compaction batch failed", "error", err)
+		return
+	}
+	batch := s.compactionSelectionBatch.Load()
+	if timeouts != 1 && timeouts%60 != 0 {
+		return
+	}
+	if batch <= minFencedSelectionBatch && timeouts >= compactionStallTimeouts {
+		logger.ErrorContext(ctx, "fenced compaction stalled: event selection keeps timing out at the minimum batch",
+			"consecutive_timeouts", timeouts, "selection_batch", batch, "error", err)
+		return
+	}
+	logger.WarnContext(ctx, "fenced compaction selection timed out; retrying with a smaller batch",
+		"consecutive_timeouts", timeouts, "selection_batch", batch, "error", err)
 }
 
 // compactionTimeoutGUCs returns the SET LOCAL statements that bound a single
@@ -262,6 +284,13 @@ func isCompactionTimeoutErr(err error) bool {
 		return pgErr.Code == "57014" || pgErr.Code == "55P03"
 	}
 	return false
+}
+
+// isStatementTimeoutErr reports whether err is a PostgreSQL statement_timeout
+// cancellation (57014).
+func isStatementTimeoutErr(err error) bool {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && pgErr.Code == "57014"
 }
 
 // recordCompactionBatch records the wall-clock duration of a single compaction
@@ -386,8 +415,9 @@ func (s *Store) compactIncrementalEventRows(ctx context.Context, pool *pgxpool.P
 	//
 	// A retained event's previous value is below compactedRev only when it is
 	// its key's first event at or after compactedRev, so keeping that event's
-	// predecessor keeps every PrevKv watch delivery and replay can read. The
-	// (key, revision) index finds it; this covers every key, watched or not.
+	// predecessor keeps every PrevKv watch delivery and replay can read; this
+	// covers every key, watched or not. firstSuccessorsCTE finds it once per
+	// distinct candidate key with a (key, revision) index scan.
 	//
 	// Batches page through [lastCleaned, compactedRev) by (revision, event_id)
 	// cursor with the orphan sweep's query, so a kept event is examined once
@@ -483,6 +513,9 @@ func (s *Store) resetOrphanSweep() {
 	s.orphanSweepRevision = 0
 	s.orphanSweepEventID = 0
 	s.orphanSweepBoundary = 0
+	s.fencedSelectionBatch = 0
+	s.compactionSelectionBatch.Store(0)
+	s.compactionSelectionTimeouts.Store(0)
 }
 
 // sweepOrphanEventRows scans one bounded candidate page per invocation. Candidate
@@ -564,18 +597,14 @@ func buildEventSweepSelectionQuery(tables compactionTables) string {
 			  AND (e.revision, e.event_id) > ($2, $3)
 			ORDER BY e.revision, e.event_id
 			LIMIT $4
-		), eligible AS MATERIALIZED (
+		), %[3]s, eligible AS MATERIALIZED (
 			SELECT c.revision, c.event_id FROM candidates c
 			WHERE NOT EXISTS (
 			      SELECT 1 FROM %[2]s l
 			      WHERE l.key = c.key
 			        AND (l.event_id = c.event_id OR l.prev_event_id = c.event_id)
 			  )
-			  AND c.event_id IS DISTINCT FROM (
-			      SELECT n.prev_event_id FROM %[1]s n
-			      WHERE n.key = c.key AND n.revision >= $1
-			      ORDER BY n.revision, n.event_id LIMIT 1
-			  )
+			  AND c.event_id NOT IN (SELECT f.prev_event_id FROM firsts f)
 		)
 		SELECT
 			(SELECT revision FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1),
@@ -583,7 +612,66 @@ func buildEventSweepSelectionQuery(tables compactionTables) string {
 			(SELECT COUNT(*) FROM candidates),
 			COALESCE((SELECT array_agg(revision ORDER BY revision, event_id) FROM eligible), '{}'::bigint[]),
 			COALESCE((SELECT array_agg(event_id ORDER BY revision, event_id) FROM eligible), '{}'::bigint[])
-	`, tables.events, tables.latest)
+	`, tables.events, tables.latest, firstSuccessorsCTE(tables))
+}
+
+// firstSuccessorsCTE is the firsts CTE shared by the compaction selections:
+// for each distinct candidate key, the previous value named by the key's
+// first event at or after $1. Only that event can name a candidate below $1
+// as its previous value, so keeping those candidates keeps every PrevKv a
+// retained event needs.
+//
+// It is resolved once per distinct key, not once per candidate: an unordered
+// "EXISTS (... prev_event_id = c.event_id)" per candidate visits every event
+// of the key at or after $1 for each candidate, seconds per batch for a hot
+// key.
+//
+// The first revision is the first (key, revision) index entry at or after
+// (k.key, $1), found by the row comparison alone, ordered by (key, revision),
+// LIMIT 1; it belongs to the key only if its key is k.key (otherwise the key
+// has no event at or after $1). The only condition is a row comparison
+// leading with key and with no upper bound, so no plan can use the revision,
+// (revision, event_id) or event_id indexes for it: other access paths must
+// read and sort every event from k.key to the end of the key space, or the
+// whole table, except the key-only index with an incremental sort of one
+// key's events, which fencedSelectionPlannerGUCs disables where PostgreSQL
+// supports it. Forms that let the revision bound reach an index flipped into
+// a scan of every event at or after $1 for each key:
+//   - "key BETWEEN k.key AND k.key AND revision >= $1" was planned on the
+//     revision index once autovacuum had analyzed the partitions mid-load:
+//     revision only grows, so a histogram taken earlier estimated a few
+//     hundred rows at or after $1 where there were tens of thousands
+//     (reproduced by TestEventSweepSelectionStaleStatistics);
+//   - "key = k.key AND revision >= $1 ORDER BY revision LIMIT 1" was served
+//     from the (revision, event_id) primary key, filtering on the key, on a
+//     loaded database whose kv_events statistics had been removed (not
+//     reproduced in the small test fixtures).
+//
+// Eligible candidates are then filtered with NOT IN against the firsts'
+// previous values (event IDs are unique, so the key need not match too),
+// which PostgreSQL evaluates as one hashed subplan; an anti-join against the
+// firsts CTE could be planned as a nested loop over both batches when the
+// CTE's row estimate was low, 10000 x 10000 comparisons per batch.
+//
+// The event at that exact (key, revision) is then read with any index; every
+// candidate plan for an exact revision is a handful of rows.
+func firstSuccessorsCTE(tables compactionTables) string {
+	return fmt.Sprintf(`firsts AS MATERIALIZED (
+			SELECT k.key, f.prev_event_id
+			FROM (SELECT DISTINCT key FROM candidates) k
+			JOIN LATERAL (
+			      SELECT n.key, n.revision FROM %[1]s n
+			      WHERE (n.key, n.revision) >= (k.key, $1)
+			      ORDER BY n.key, n.revision
+			      LIMIT 1
+			) r ON r.key = k.key
+			CROSS JOIN LATERAL (
+			      SELECT m.prev_event_id FROM %[1]s m
+			      WHERE m.key = k.key AND m.revision = r.revision
+			      ORDER BY m.event_id
+			      LIMIT 1
+			) f
+		)`, tables.events)
 }
 
 // buildEventSweepDeleteQuery deletes the events selected by
@@ -614,25 +702,21 @@ func buildOrphanSweepQuery(tables compactionTables) string {
 	return fmt.Sprintf(`
 		WITH candidates AS MATERIALIZED (
 			SELECT e.revision, e.event_id, e.key
-			FROM %s e
+			FROM %[1]s e
 			WHERE e.revision < $1
 			  AND (e.revision, e.event_id) > ($2, $3)
 			ORDER BY e.revision, e.event_id
 			LIMIT $4
-		), eligible AS MATERIALIZED (
+		), %[3]s, eligible AS MATERIALIZED (
 			SELECT c.* FROM candidates c
 			WHERE NOT EXISTS (
-			      SELECT 1 FROM %s l
+			      SELECT 1 FROM %[2]s l
 			      WHERE l.key = c.key
 			        AND (l.event_id = c.event_id OR l.prev_event_id = c.event_id)
 			  )
-			  AND c.event_id IS DISTINCT FROM (
-			      SELECT n.prev_event_id FROM %s n
-			      WHERE n.key = c.key AND n.revision >= $1
-			      ORDER BY n.revision, n.event_id LIMIT 1
-			  )
+			  AND c.event_id NOT IN (SELECT f.prev_event_id FROM firsts f)
 		), deleted AS (
-			DELETE FROM %s e
+			DELETE FROM %[1]s e
 			USING eligible c
 			WHERE e.revision = c.revision
 			  AND e.event_id = c.event_id
@@ -643,5 +727,5 @@ func buildOrphanSweepQuery(tables compactionTables) string {
 			(SELECT event_id FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1),
 			(SELECT COUNT(*) FROM candidates),
 			(SELECT COUNT(*) FROM deleted)
-	`, tables.events, tables.latest, tables.events, tables.events)
+	`, tables.events, tables.latest, firstSuccessorsCTE(tables))
 }

@@ -166,7 +166,7 @@ func beginRevisionTx(ctx context.Context, conn *pgxpool.Conn, token backend.Revi
 	if err := setRevisionTimeouts(ctx, tx, limits, durability); err != nil {
 		return nil, revisionAttemptError(err, rollbackRevisionAttempt(ctx, tx))
 	}
-	return &revisionTx{Tx: tx, conn: revisionPoolConnection{conn}, token: token, limits: limits, used: 7, epochTable: table("revision_epoch"), allocatorTable: table("revision_allocator")}, nil
+	return &revisionTx{Tx: tx, conn: revisionPoolConnection{conn}, token: token, limits: limits, used: 7, epochTable: table("revision_epoch"), allocatorTable: table("revision_allocator"), sharedGuard: limits.SharedGuard}, nil
 }
 
 func executeRevisionAdmission(ctx context.Context, conn interface {

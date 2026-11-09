@@ -421,3 +421,108 @@ func TestRevisionCoreMetadataGuardTimeoutAborts(t *testing.T) {
 	require.Equal(t, a.Token, state.Token)
 	require.True(t, state.Ready)
 }
+
+// TestRevisionCoreSharedMetadataGuard runs metadata under the shared epoch
+// guard while a write batch holds it, as fenced compaction does: it must not
+// wait for the batch, a takeover must still wait for a shared metadata holder,
+// and a superseded token must be rejected before its statements run.
+func TestRevisionCoreSharedMetadataGuard(t *testing.T) {
+	b, c, pool, _ := newRevisionCoreFixture(t)
+	b.revisionManager = c
+	claimA, a := coreTestActivate(t, c, "shared-metadata-A")
+	ctx := coreTestContext(t)
+	shared := coreTestLimits()
+	shared.SharedGuard = true
+	holder, err := b.BeginRevisionPreparation(ctx, a.Token, backend.RevisionPreparationLimits{MaxReadStatements: 1, StatementTimeout: 3 * time.Second, IdleTimeout: 5 * time.Second, SharedGuard: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = holder.Rollback() })
+	held := holder.(*Transaction).fenced
+	_, err = held.Tx.Exec(ctx, held.epochGuardSQL(), a.Token.Epoch, a.Token.Owner)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		run  func(context.Context, backend.RevisionToken, func()) error
+	}{
+		{"sql", func(ctx context.Context, token backend.RevisionToken, called func()) error {
+			return b.RunRevisionMetadata(ctx, token, shared, func(RevisionMetadataSQL) error { called(); return nil })
+		}},
+		{"txn", func(ctx context.Context, token backend.RevisionToken, called func()) error {
+			return b.RunRevisionMetadataTxn(ctx, token, shared, false, func(context.Context, backend.Txn) error { called(); return nil })
+		}},
+	}
+	for _, tc := range tests {
+		opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		calls := 0
+		err := tc.run(opCtx, a.Token, func() { calls++ })
+		cancel()
+		require.NoError(t, err, "%s: shared metadata must not wait for a write batch", tc.name)
+		require.Equal(t, 1, calls, tc.name)
+	}
+	require.NoError(t, holder.Rollback())
+
+	// Hold the shared guard in a metadata transaction across a takeover attempt.
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() { // Shutdown: release is closed below before the test returns.
+		done <- b.RunRevisionMetadata(ctx, a.Token, shared, func(RevisionMetadataSQL) error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	_, err = pool.Exec(ctx, `UPDATE cluster_leader SET heartbeat_at=now()-interval '1 hour' WHERE id`)
+	require.NoError(t, err)
+	claimB, err := c.ClaimRevisionLeadership(ctx, "shared-metadata-B", "address", time.Second)
+	require.NoError(t, err)
+	require.NoError(t, c.CloseRevisionAdmission(ctx, claimB))
+	require.ErrorIs(t, c.HeartbeatRevisionLeadership(ctx, claimA), backend.ErrRevisionClaimLost)
+	waitCtx, waitCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	_, err = c.ActivateRevisionEpoch(waitCtx, claimB, 100)
+	waitCancel()
+	require.ErrorIs(t, err, context.DeadlineExceeded, "activation must wait for the shared metadata holder")
+	close(release)
+	require.NoError(t, <-done)
+	next, err := c.ActivateRevisionEpoch(ctx, claimB, 100)
+	require.NoError(t, err)
+	require.NoError(t, c.PublishReady(ctx, claimB, next.Token))
+
+	for _, tc := range tests {
+		calls := 0
+		require.Error(t, tc.run(ctx, a.Token, func() { calls++ }), "%s: a superseded token must be rejected", tc.name)
+		require.Zero(t, calls, tc.name)
+	}
+}
+
+// Compaction metadata runs under the shared guard, so concurrent setters are
+// no longer serialized: the compacted revision marker must never move back.
+func TestRevisionCoreCompactedRevisionMonotonic(t *testing.T) {
+	b, c, _, _ := newRevisionCoreFixture(t)
+	b.revisionManager = c
+	_, a := coreTestActivate(t, c, "compacted-monotonic")
+	ctx := coreTestContext(t)
+	shared := coreTestLimits()
+	shared.SharedGuard = true
+	set := func(revision int64) {
+		t.Helper()
+		require.NoError(t, b.RunRevisionMetadataTxn(ctx, a.Token, shared, false, func(ctx context.Context, txn backend.Txn) error {
+			return txn.SetCompactedRevision(ctx, revision)
+		}))
+	}
+	get := func() int64 {
+		t.Helper()
+		var revision int64
+		require.NoError(t, b.RunRevisionMetadataTxn(ctx, a.Token, shared, false, func(ctx context.Context, txn backend.Txn) error {
+			var err error
+			revision, err = txn.GetCompactedRevision(ctx)
+			return err
+		}))
+		return revision
+	}
+	set(200)
+	require.Equal(t, int64(200), get())
+	set(100)
+	require.Equal(t, int64(200), get(), "a lower compacted revision must not replace a higher one")
+	set(300)
+	require.Equal(t, int64(300), get())
+}

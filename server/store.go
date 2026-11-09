@@ -239,11 +239,21 @@ type Store struct {
 	orphanSweepRevision int64
 	orphanSweepEventID  int64
 	orphanSweepBoundary int64
+	// fencedSelectionBatch is the fenced selection's current candidate batch,
+	// halved after a selection timeout and regrown on success (0: the
+	// compaction batch size). Guarded by orphanSweepMu.
+	fencedSelectionBatch int
 
 	// Compaction progress counters (atomic, memory-only). Reset each cycle.
 	compactionPhase        atomic.Int64 // 0=idle, 1=tombstones, 2=events
 	compactionDeletedTotal atomic.Int64 // cumulative rows deleted across all phases since startup
 	compactionLastBatchMs  atomic.Int64 // wall-clock duration (ms) of the most recent compaction batch
+	// Fenced event selection: its current candidate batch (0 until the first
+	// pass) and the number of consecutive selections that hit their statement
+	// timeout. A page that keeps timing out at the minimum batch stops event
+	// compaction.
+	compactionSelectionBatch    atomic.Int64
+	compactionSelectionTimeouts atomic.Int64
 
 	// Configurable revision sequencer parameters (set from Server.opts before Open)
 	sequenceBumpSize        int64         // Sequence bump increment (0 = use package default)
@@ -678,7 +688,10 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 	}
 
 	var currentRevision int64
-	err := s.withGuardedMetadata(ctx, 12, false, func(ctx context.Context, txn backend.Txn) error {
+	// The shared guard fences the marker without stalling writers; the
+	// marker only moves forward (SetCompactedRevision keeps the greater value),
+	// so concurrent setters cannot lower it.
+	err := s.withSharedGuardedMetadata(ctx, 12, func(ctx context.Context, txn backend.Txn) error {
 		var err error
 		currentRevision, err = txn.GetCompactedRevision(ctx)
 		if err != nil {

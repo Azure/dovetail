@@ -482,7 +482,7 @@ func (t *PipelinedTxn) SetCompactedRevision(ctx context.Context, revision int64)
 	_, err := t.conn.Exec(ctx, `
 		INSERT INTO kv_compaction (id, compacted_revision, updated_at)
 		VALUES (1, $1, now())
-		ON CONFLICT (id) DO UPDATE SET compacted_revision = $1, updated_at = now()
+		ON CONFLICT (id) DO UPDATE SET compacted_revision = GREATEST(kv_compaction.compacted_revision, EXCLUDED.compacted_revision), updated_at = now()
 	`, revision)
 	if err != nil {
 		return fmt.Errorf("failed to set compacted revision: %w", err)
