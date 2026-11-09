@@ -22,6 +22,8 @@ const (
 	commitExec commitResultKind = iota
 	commitTransition
 	commitRequireOne
+	// commitRequireRows requires exactly commitStatement.rows affected rows.
+	commitRequireRows
 )
 
 type commitStatement struct {
@@ -31,6 +33,102 @@ type commitStatement struct {
 	errorContext string
 	revision     int64
 	key          []byte
+	rows         int64
+}
+
+// fencedPrerequisitesQuery checks, in one statement, that no key in $1 has a
+// kv_latest row at or above its paired minimum revision in $2. It is the
+// conjunction of the single-key prerequisite over every pair, read from one
+// statement snapshot instead of one per key.
+const fencedPrerequisitesQuery = `SELECT NOT EXISTS (
+	SELECT 1 FROM unnest($1::bytea[], $2::bigint[]) AS c(key, revision)
+	JOIN kv_latest l ON l.key = c.key
+	WHERE l.mod_revision >= c.revision)`
+
+// fencedEventsQuery writes a batch of events on distinct keys in one
+// statement: each row of the unnested arrays is inserted into kv_events and
+// upserted into kv_latest exactly as the single-event statement would. Keys
+// must be distinct, since one INSERT ... ON CONFLICT cannot update a row
+// twice. Events are inserted in input order, so event_ids follow it as the
+// single-event statements' do: events of one revision (a Txn's operations)
+// are read back in (revision, event_id) order, which must be operation
+// order. kv_latest rows are written in key order.
+const fencedEventsQuery = `
+	WITH input AS (
+		SELECT * FROM unnest($1::bigint[], $2::bytea[], $3::bytea[], $4::smallint[], $5::bigint[],
+		                     $6::bigint[], $7::bigint[], $8::bigint[], $9::bigint[]) WITH ORDINALITY
+			AS t(revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id, ordinality)
+	), inserted AS (
+		INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)
+		SELECT revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id
+		FROM input ORDER BY ordinality
+		RETURNING event_id, revision, key, event_type, lease_id, create_revision, mod_revision, version, prev_event_id
+	)
+	INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id)
+	SELECT key, event_id, revision, mod_revision, create_revision, lease_id, version, event_type, prev_event_id
+	FROM inserted ORDER BY key
+	ON CONFLICT (key) DO UPDATE SET event_id = EXCLUDED.event_id, revision = EXCLUDED.revision,
+	                                mod_revision = EXCLUDED.mod_revision, create_revision = EXCLUDED.create_revision,
+	                                lease_id = EXCLUDED.lease_id, version = EXCLUDED.version, event_type = EXCLUDED.event_type,
+	                                prev_event_id = EXCLUDED.prev_event_id`
+
+// fencedSetMinimum is the fewest distinct keys a fenced plan writes or checks
+// with set-based statements. Below it the array statements cost PostgreSQL
+// more than per-key statements do; at 64 keys they took about 0.75x the time
+// and at 160 keys about 0.65x, measured on one backend with 1 KiB values.
+const fencedSetMinimum = 32
+
+// fencedSetMaxBytes bounds the key and value bytes (logicalBytes) of a plan
+// that uses set-based statements. They send every key, or every value, in
+// one array parameter, and PostgreSQL caps a single value and a single
+// protocol message at 1 GiB; larger plans keep per-key statements.
+const fencedSetMaxBytes = 64 << 20
+
+// fencedSetStatements enables the set-based fenced statements. Only a
+// non-parallel test clears it, to write through the per-key statements.
+var fencedSetStatements = true
+
+// setBasedFencedEvents reports whether a fenced plan writes events with one
+// set-based statement: at least fencedSetMinimum events, no live-transition tracking
+// (which needs per-key prior state and locks), and every key distinct.
+func setBasedFencedEvents(req *backend.CommitBatchRequest) bool {
+	if !fencedSetStatements || req.TrackLiveTransitions || len(req.Events) < fencedSetMinimum {
+		return false
+	}
+	seen := make(map[string]struct{}, len(req.Events))
+	for _, ev := range req.Events {
+		if _, dup := seen[string(ev.Key)]; dup {
+			return false
+		}
+		seen[string(ev.Key)] = struct{}{}
+	}
+	return true
+}
+
+// fencedEventsStatement builds the set-based statement for events on
+// distinct keys. Its arguments are column arrays in event order, which is
+// the order the events are inserted in.
+func fencedEventsStatement(events []backend.EventWrite) commitStatement {
+	n := len(events)
+	revisions, keys, values := make([]int64, n), make([][]byte, n), make([][]byte, n)
+	types, leases, creates := make([]int16, n), make([]int64, n), make([]int64, n)
+	mods, versions, prevs := make([]int64, n), make([]int64, n), make([]int64, n)
+	for i, ev := range events {
+		eventType := backend.EventTypePut
+		if ev.IsDelete {
+			eventType = backend.EventTypeDelete
+		}
+		revisions[i], keys[i], values[i] = ev.Revision, ev.Key, ev.Value
+		types[i], leases[i], creates[i] = int16(eventType), ev.LeaseID, ev.CreateRevision
+		mods[i], versions[i], prevs[i] = ev.ModRevision, ev.Version, ev.PrevEventID
+	}
+	return commitStatement{
+		query:        fencedEventsQuery,
+		args:         []any{revisions, keys, values, types, leases, creates, mods, versions, prevs},
+		resultKind:   commitRequireRows,
+		rows:         int64(n),
+		errorContext: "failed to execute batched events",
+	}
 }
 
 // commitPlan owns its arguments. Its statement count is len(statements), excluding
@@ -122,10 +220,26 @@ func buildCommitPlanWithKeyLocks(req *backend.CommitBatchRequest, fenced, keyLoc
 			}
 		}
 		slices.Sort(keys)
-		for _, key := range keys {
+		switch {
+		case len(keys) == 0:
+		case len(keys) < fencedSetMinimum || !fencedSetStatements || p.logicalBytes > fencedSetMaxBytes:
+			for _, key := range keys {
+				p.prerequisites = append(p.prerequisites, commitStatement{
+					query: `SELECT NOT EXISTS (SELECT 1 FROM kv_latest WHERE key=$1 AND mod_revision >= $2)`,
+					args:  []any{[]byte(key), minimum[key]},
+				})
+			}
+		default:
+			// One statement for every key: a pipelined statement per key costs
+			// PostgreSQL a bind and execute each, serially on the batch's
+			// backend, while every later revision waits on this batch.
+			keyArgs, revisionArgs := make([][]byte, len(keys)), make([]int64, len(keys))
+			for i, key := range keys {
+				keyArgs[i], revisionArgs[i] = []byte(key), minimum[key]
+			}
 			p.prerequisites = append(p.prerequisites, commitStatement{
-				query: `SELECT NOT EXISTS (SELECT 1 FROM kv_latest WHERE key=$1 AND mod_revision >= $2)`,
-				args:  []any{[]byte(key), minimum[key]},
+				query: fencedPrerequisitesQuery,
+				args:  []any{keyArgs, revisionArgs},
 			})
 		}
 		seen := make(map[int64]struct{}, len(frozen.LeaseExpiryDeletes))
@@ -140,9 +254,28 @@ func buildCommitPlanWithKeyLocks(req *backend.CommitBatchRequest, fenced, keyLoc
 		}
 	}
 
+	// A fenced batch on distinct keys writes its events in one statement
+	// instead of one per event; lease mappings stay per event.
+	setBased := fenced && p.logicalBytes <= fencedSetMaxBytes && setBasedFencedEvents(&frozen)
+	if setBased {
+		if err := p.appendStatement(fencedEventsStatement(frozen.Events)); err != nil {
+			return nil, err
+		}
+	}
 	for _, ev := range frozen.Events {
 		p.revisions = append(p.revisions, ev.Revision)
 		p.maxRevision = max(p.maxRevision, ev.Revision)
+		if setBased {
+			if ev.LeaseID != 0 {
+				if err := p.appendStatement(commitStatement{
+					query: `INSERT INTO kv_key_leases (lease_id, key) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+					args:  []any{ev.LeaseID, ev.Key}, errorContext: "failed to insert lease mapping",
+				}); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
 		eventType := backend.EventTypePut
 		if ev.IsDelete {
 			eventType = backend.EventTypeDelete
@@ -269,6 +402,9 @@ func (p *commitPlan) consume(results pgx.BatchResults) (*backend.CommitBatchResu
 			err = execErr
 			if err == nil && s.resultKind == commitRequireOne && tag.RowsAffected() != 1 {
 				err = backend.ErrRevisionPreparationChanged
+			}
+			if err == nil && s.resultKind == commitRequireRows && tag.RowsAffected() != s.rows {
+				err = fmt.Errorf("wrote %d of %d events", tag.RowsAffected(), s.rows)
 			}
 		}
 		if err != nil {
