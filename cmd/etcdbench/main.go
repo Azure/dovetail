@@ -154,6 +154,10 @@ func main() {
 	flag.DurationVar(&gap.DrainWithin, "watchgap-drain", 2*time.Second, "watchgap: time allowed for delivery after writes stop")
 
 	flag.Parse()
+	if err := startPprof(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	if err := validateWatchConfig(cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid watch configuration: %v\n", err)
 		os.Exit(2)
