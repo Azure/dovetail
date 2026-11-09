@@ -16,6 +16,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -38,7 +40,7 @@ func TestRevisionRuntimeProduction(t *testing.T) {
 			t.Run(group, func(t *testing.T) { testRevisionRuntimeProduction(t, group) })
 		}
 	})
-	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "FollowerWatch", "ShutdownDrain", "Recovery", "Offline", "RangeOrdering", "CASStress"} {
+	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "FollowerWatch", "ShutdownDrain", "Recovery", "Offline", "RangeOrdering", "CASStress", "SharedCompactionGuard", "SelectionBackoff"} {
 		t.Run(group, func(t *testing.T) {
 			if group == "Recovery" {
 				for _, child := range []string{"TakeoverAndUnknown", "VisibilityAndRelinquish"} {
@@ -174,6 +176,14 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 	if group == "CASStress" {
 		testRuntimeConcurrentCAS(t, ctx, kvA)
 		requireSharedGuardUse(t, a)
+		return
+	}
+	if group == "SelectionBackoff" {
+		testRuntimeSelectionBackoff(t, ctx, storeA, kvA, be)
+		return
+	}
+	if group == "SharedCompactionGuard" {
+		testRuntimeSharedCompactionGuard(t, ctx, storeA, kvA, be)
 		return
 	}
 	if group == "ShutdownDrain" {
@@ -1307,4 +1317,182 @@ func testRuntimeConcurrentCAS(t *testing.T, ctx context.Context, kv etcdserverpb
 func requireSharedGuardUse(t *testing.T, s *Server) {
 	t.Helper()
 	require.Positive(t, s.commandQueue.metrics.sharedGuardBatches.Load(), "the shared guard was never taken")
+}
+
+// testRuntimeSharedCompactionGuard holds the epoch row FOR SHARE, as an open
+// write batch does, and runs every compaction metadata operation: none may
+// wait for it. A takeover's epoch UPDATE must still wait for each shared
+// metadata operation.
+func testRuntimeSharedCompactionGuard(t *testing.T, ctx context.Context, store *Store, kv etcdserverpb.KVClient, be *postgres.Backend) {
+	for i := range 5 {
+		_, err := kv.DeleteRange(ctx, &etcdserverpb.DeleteRangeRequest{Key: []byte("shared-compaction")})
+		require.NoError(t, err)
+		_, err = kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("shared-compaction"), Value: []byte{byte(i)}})
+		require.NoError(t, err)
+	}
+	_, err := kv.DeleteRange(ctx, &etcdserverpb.DeleteRangeRequest{Key: []byte("shared-compaction")})
+	require.NoError(t, err)
+	after, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("shared-compaction-after"), Value: []byte("v")})
+	require.NoError(t, err)
+	revision := after.Header.Revision // the tombstone is below it
+
+	batch, err := be.GetPool().Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = batch.Rollback(context.Background()) }()
+	_, err = batch.Exec(ctx, `SELECT 1 FROM revision_epoch WHERE id FOR SHARE`)
+	require.NoError(t, err)
+
+	for _, op := range []struct {
+		name string
+		run  func(context.Context) error
+	}{
+		{"SetCompactedRevision", func(ctx context.Context) error { return store.SetCompactedRevision(ctx, revision) }},
+		{"ackCompactedRevision", func(ctx context.Context) error { return store.compactionAcker.ackCompactedRevision(ctx, revision) }},
+		{"compactFencedRows", store.compactFencedRows},
+		{"cleanupStaleAcks", func(context.Context) error {
+			// It logs rather than returns its error; an exclusive guard would
+			// wait out the 5 s operation deadline behind the batch.
+			begin := time.Now()
+			store.compactionAcker.cleanupStaleAcks()
+			if elapsed := time.Since(begin); elapsed > 2*time.Second {
+				return fmt.Errorf("stale ack cleanup took %s", elapsed)
+			}
+			return nil
+		}},
+	} {
+		opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := op.run(opCtx)
+		cancel()
+		require.NoError(t, err, "%s must not wait for a write batch holding the shared guard", op.name)
+	}
+	var tombstones, events int
+	require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT (SELECT count(*) FROM kv_latest WHERE key=$1), (SELECT count(*) FROM kv_events WHERE key=$1 AND revision<$2)`,
+		[]byte("shared-compaction"), revision).Scan(&tombstones, &events))
+	require.Zero(t, tombstones, "the tombstone below the compacted revision is deleted")
+	require.Zero(t, events, "the deleted key's events are no one's previous value and are deleted")
+	require.NoError(t, batch.Rollback(ctx))
+	if flavor := be.Features(ctx).Flavor; flavor != postgres.PGFlavorVanilla && flavor != postgres.PGFlavorCitus {
+		// The takeover probe relies on PostgreSQL's lock_timeout and row-lock
+		// queueing; YugabyteDB resolves the conflict by aborting a holder.
+		return
+	}
+
+	for _, op := range []struct {
+		name string
+		run  func(context.Context, func()) error
+	}{
+		{"withSharedRevisionMetadata", func(ctx context.Context, hold func()) error {
+			return store.withSharedRevisionMetadata(ctx, 1, func(postgres.RevisionMetadataSQL) error { hold(); return nil })
+		}},
+		{"withSharedGuardedMetadata", func(ctx context.Context, hold func()) error {
+			return store.withSharedGuardedMetadata(ctx, 11, func(context.Context, backend.Txn) error { hold(); return nil })
+		}},
+	} {
+		entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+		go func() { // Shutdown: release is closed below on every path.
+			done <- op.run(ctx, func() { close(entered); <-release })
+		}()
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			close(release)
+			t.Fatal(ctx.Err())
+		}
+		takeover, err := be.GetPool().Begin(ctx)
+		require.NoError(t, err)
+		_, err = takeover.Exec(ctx, `SET LOCAL lock_timeout = '200ms'`)
+		require.NoError(t, err)
+		_, err = takeover.Exec(ctx, `UPDATE revision_epoch SET counter=counter WHERE id`)
+		_ = takeover.Rollback(ctx)
+		close(release)
+		require.NoError(t, <-done)
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr, "%s: a takeover's epoch UPDATE must wait for it", op.name)
+		require.Equal(t, "55P03", pgErr.Code, op.name)
+	}
+}
+
+// testRuntimeSelectionBackoff makes every fenced selection time out, by holding
+// a lock that the selection's AccessShare lock waits for past its statement
+// timeout, and checks that the selection batch halves to the minimum, that the
+// timeout leaves pooled connections clean, and that success regrows the batch
+// to the compaction batch size and leadership gain resets it.
+func testRuntimeSelectionBackoff(t *testing.T, ctx context.Context, store *Store, kv etcdserverpb.KVClient, be *postgres.Backend) {
+	if flavor := be.Features(ctx).Flavor; flavor != postgres.PGFlavorVanilla && flavor != postgres.PGFlavorCitus {
+		// Other flavours run the selection without PostgreSQL settings, so it
+		// has no statement timeout to back off from.
+		require.Empty(t, store.fencedSelectionGUCs(flavor))
+		require.NoError(t, store.compactFencedRows(ctx))
+		require.Zero(t, store.compactionSelectionTimeouts.Load())
+		return
+	}
+	for i := range 5 {
+		_, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("backoff"), Value: []byte{byte(i)}})
+		require.NoError(t, err)
+	}
+	after, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("backoff-after"), Value: []byte("v")})
+	require.NoError(t, err)
+	require.NoError(t, store.SetCompactedRevision(ctx, after.Header.Revision))
+	store.compactionStatementTimeout = 50 * time.Millisecond
+
+	blocker, err := be.GetPool().Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = blocker.Rollback(context.Background()) }()
+	_, err = blocker.Exec(ctx, `LOCK TABLE kv_events IN ACCESS EXCLUSIVE MODE`)
+	require.NoError(t, err)
+	for i, want := range []int{500, 250, 125, 100, 100} {
+		err := store.compactFencedRows(ctx)
+		require.Error(t, err)
+		require.True(t, isStatementTimeoutErr(err), "%v", err)
+		require.Equal(t, want, store.fencedSelectionBatch)
+		require.Equal(t, int64(want), store.compactionSelectionBatch.Load(), "exported batch")
+		require.Equal(t, int64(i+1), store.compactionSelectionTimeouts.Load(), "exported consecutive timeouts")
+	}
+	// A lock timeout says nothing about the batch size and keeps it.
+	store.compactionLockTimeout, store.compactionStatementTimeout = 20*time.Millisecond, 0
+	err = store.compactFencedRows(ctx)
+	require.Error(t, err)
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	require.Equal(t, "55P03", pgErr.Code)
+	require.Equal(t, 100, store.fencedSelectionBatch)
+	require.Equal(t, int64(5), store.compactionSelectionTimeouts.Load())
+	store.compactionLockTimeout, store.compactionStatementTimeout = 0, 50*time.Millisecond
+	require.NoError(t, blocker.Rollback(ctx))
+	for _, want := range []int{200, 400, 800, 1000, 1000} {
+		require.NoError(t, store.compactFencedRows(ctx))
+		require.Equal(t, want, store.fencedSelectionBatch)
+		require.Zero(t, store.compactionSelectionTimeouts.Load())
+	}
+	// Any other failure keeps the batch as it is.
+	store.setFencedSelectionBatch(400)
+	store.compactionWorkMem = "not-a-size"
+	err = store.compactFencedRows(ctx)
+	require.Error(t, err)
+	require.False(t, isCompactionTimeoutErr(err), "%v", err)
+	require.Equal(t, 400, store.fencedSelectionBatch)
+	require.Zero(t, store.compactionSelectionTimeouts.Load())
+	store.compactionWorkMem = ""
+	// No SET LOCAL survives on a pooled connection.
+	var conns []*pgxpool.Conn
+	defer func() {
+		for _, c := range conns {
+			c.Release()
+		}
+	}()
+	for range 6 {
+		c, err := be.GetPool().Acquire(ctx)
+		require.NoError(t, err)
+		conns = append(conns, c)
+		var sort, timeout string
+		require.NoError(t, c.QueryRow(ctx, `SELECT current_setting('enable_incremental_sort'), current_setting('statement_timeout')`).Scan(&sort, &timeout))
+		require.Equal(t, "on", sort)
+		require.NotEqual(t, "50ms", timeout)
+	}
+	store.setFencedSelectionBatch(100)
+	store.compactionSelectionTimeouts.Store(3)
+	store.resetOrphanSweep()
+	require.Zero(t, store.fencedSelectionBatch)
+	require.Zero(t, store.compactionSelectionBatch.Load())
+	require.Zero(t, store.compactionSelectionTimeouts.Load())
 }

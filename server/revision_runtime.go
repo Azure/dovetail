@@ -506,14 +506,39 @@ func completeRevisionAttempt(h RevisionRuntimeHandle, txn *Transaction, revision
 }
 
 func (s *Store) withRevisionMetadata(ctx context.Context, statements int, fn func(postgres.RevisionMetadataSQL) error) error {
+	return s.runRevisionMetadata(ctx, statements, false, fn)
+}
+
+// withSharedRevisionMetadata is withRevisionMetadata under the shared epoch
+// guard: it fences takeover like a write batch, but neither waits for nor
+// stalls the write batches holding the guard. PostgreSQL lets new FOR SHARE
+// lockers pass a waiting exclusive locker, so under deep write load the
+// exclusive guard waits until every in-flight batch drains, and then holds
+// every writer for its whole transaction. fn's statements must be correct
+// against concurrent writers without that serialization.
+func (s *Store) withSharedRevisionMetadata(ctx context.Context, statements int, fn func(postgres.RevisionMetadataSQL) error) error {
+	return s.runRevisionMetadata(ctx, statements, true, fn)
+}
+
+func (s *Store) runRevisionMetadata(ctx context.Context, statements int, shared bool, fn func(postgres.RevisionMetadataSQL) error) error {
 	return s.withRevisionMetadataOperation(ctx, func(ctx context.Context, token backend.RevisionToken) error {
 		return s.backend.(*postgres.Backend).RunRevisionMetadata(ctx, token, backend.RevisionExecutionLimits{
-			MaxStatements: 10 + statements, StatementTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second,
+			MaxStatements: 10 + statements, StatementTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, SharedGuard: shared,
 		}, fn)
 	})
 }
 
 func (s *Store) withGuardedMetadata(ctx context.Context, statements int, lease bool, fn func(context.Context, backend.Txn) error) error {
+	return s.runGuardedMetadata(ctx, statements, lease, false, fn)
+}
+
+// withSharedGuardedMetadata is withGuardedMetadata under the shared epoch
+// guard; see withSharedRevisionMetadata.
+func (s *Store) withSharedGuardedMetadata(ctx context.Context, statements int, fn func(context.Context, backend.Txn) error) error {
+	return s.runGuardedMetadata(ctx, statements, false, true, fn)
+}
+
+func (s *Store) runGuardedMetadata(ctx context.Context, statements int, lease, shared bool, fn func(context.Context, backend.Txn) error) error {
 	if s.revisionController == nil {
 		if _, production := s.backend.(backend.RevisionBackend); production {
 			return backend.ErrRevisionFencingRequired
@@ -530,7 +555,7 @@ func (s *Store) withGuardedMetadata(ctx context.Context, statements int, lease b
 	}
 	return s.withRevisionMetadataOperation(ctx, func(ctx context.Context, token backend.RevisionToken) error {
 		return s.backend.(*postgres.Backend).RunRevisionMetadataTxn(ctx, token, backend.RevisionExecutionLimits{
-			MaxStatements: statements, StatementTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second,
+			MaxStatements: statements, StatementTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, SharedGuard: shared,
 		}, lease, fn)
 	})
 }
@@ -582,6 +607,52 @@ func (s *Store) withRevisionMetadataOperation(ctx context.Context, run func(cont
 	return err
 }
 
+// fencedTombstoneDeleteQuery deletes up to $2 kv_latest tombstones below
+// compacted revision $1. It runs under the shared epoch guard, so writers may
+// hold or update these rows concurrently:
+//   - SKIP LOCKED never waits for a row a writer holds, so the delete cannot
+//     deadlock with a batch that updates several keys; skipped tombstones are
+//     retried by a later pass.
+//   - A row a writer updated and committed after the statement's snapshot is
+//     not deleted: FOR UPDATE locks the current version of each candidate
+//     and re-checks the tombstone predicate on it, and the DELETE re-checks
+//     the same predicate on the row it deletes.
+//
+// Candidates are matched by key, not ctid, which CockroachDB and YugabyteDB
+// do not expose. The plain key IN (subquery) delete used under the exclusive
+// guard did neither of the above: it waited for the writer and then
+// re-checked only the key, deleting the writer's new live row.
+const fencedTombstoneDeleteQuery = `WITH candidates AS MATERIALIZED (
+		SELECT key FROM kv_latest
+		WHERE event_type = 1 AND revision < $1
+		ORDER BY key LIMIT $2
+		FOR UPDATE SKIP LOCKED
+	)
+	DELETE FROM kv_latest AS l USING candidates AS c
+	WHERE l.key = c.key AND l.event_type = 1 AND l.revision < $1`
+
+// compactFencedRows deletes one bounded batch of kv_latest tombstones and of
+// kv_events rows below the compacted revision.
+//
+// Both deletes take the epoch guard in shared mode, as write batches do. It
+// still fences them: a superseded term's guard matches no epoch row, and a
+// takeover's epoch UPDATE waits for the holder to commit. They are safe
+// against concurrent writers without the exclusive guard because every row
+// they remove is below a compacted revision that is already durable and was
+// below the published watermark when chosen, so no in-flight write can add
+// such a row, and:
+//   - the tombstone delete skips rows writers hold and re-checks its
+//     predicate on rows they changed (see fencedTombstoneDeleteQuery), and a
+//     writer whose upsert finds the tombstone gone inserts the same row;
+//   - a new event's previous value is its key's current live event, which
+//     kv_latest references until a committed write replaces it, and that
+//     replacing event then references it from kv_events at or above the
+//     compacted revision. The selection reads both in one snapshot and the
+//     delete re-checks kv_latest, so an event a write still needs is never
+//     deleted.
+//
+// The exclusive guard used before had to wait for every in-flight batch to
+// drain and then stalled all writers for the whole delete.
 func (s *Store) compactFencedRows(ctx context.Context) error {
 	compacted := s.CompactedRevision()
 	if compacted <= 0 {
@@ -591,16 +662,11 @@ func (s *Store) compactFencedRows(ctx context.Context) error {
 	if batchSize <= 0 {
 		batchSize = defaultCompactionBatchSize
 	}
-	queries := []string{
-		`DELETE FROM kv_latest WHERE key IN (SELECT key FROM kv_latest WHERE event_type=1 AND revision<$1 ORDER BY key LIMIT $2)`,
-	}
-	for _, query := range queries {
-		if err := s.withRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
-			_, err := tx.Exec(ctx, query, compacted, batchSize)
-			return err
-		}); err != nil {
-			return err
-		}
+	if err := s.withSharedRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
+		_, err := tx.Exec(ctx, fencedTombstoneDeleteQuery, compacted, batchSize)
+		return err
+	}); err != nil {
+		return err
 	}
 	// Candidate pagination revisits protected events after references disappear.
 	s.orphanSweepMu.Lock()
@@ -609,26 +675,38 @@ func (s *Store) compactFencedRows(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
-	// Choose the batch outside the epoch guard: its successor lookup probes
-	// every kv_events partition, and the guard would hold every writer for
-	// it. For a fixed compacted revision the choice cannot be invalidated by
-	// a concurrent write: new events are above it, and a new event's previous
-	// value is its key's latest event, which kv_latest protects. The guarded
-	// delete re-checks kv_latest anyway.
-	var lastRevision, lastEventID *int64
-	var candidates int64
-	var revisions, eventIDs []int64
-	if err := pgBackend.GetPool().QueryRow(ctx, buildEventSweepSelectionQuery(productionCompactionTables), compacted, s.orphanSweepRevision, s.orphanSweepEventID, batchSize).
-		Scan(&lastRevision, &lastEventID, &candidates, &revisions, &eventIDs); err != nil {
-		return fmt.Errorf("failed to select compacted events: %w", err)
+	// Choose the batch outside the epoch guard: it probes every kv_events
+	// partition. For a fixed compacted revision the choice cannot be
+	// invalidated by a concurrent write (see above); the delete re-checks
+	// kv_latest anyway.
+	selectionBatch := s.fencedSelectionBatch
+	if selectionBatch <= 0 || selectionBatch > batchSize {
+		selectionBatch = batchSize
 	}
+	gucs := s.fencedSelectionGUCs(pgBackend.Features(ctx).Flavor)
+	lastRevision, lastEventID, candidates, revisions, eventIDs, err := s.selectCompactedEvents(ctx, pgBackend.GetPool(), gucs, compacted, selectionBatch)
+	if err != nil {
+		if isStatementTimeoutErr(err) {
+			// A selection that hit its statement timeout is retried next
+			// pass with half the candidates, down to minFencedSelectionBatch.
+			// A lock timeout says nothing about the batch and keeps it.
+			s.setFencedSelectionBatch(max(selectionBatch/2, min(minFencedSelectionBatch, batchSize)))
+			s.compactionSelectionTimeouts.Add(1)
+		}
+		return err
+	}
+	s.compactionSelectionTimeouts.Store(0)
+	s.setFencedSelectionBatch(min(selectionBatch*2, batchSize))
 	if len(revisions) > 0 {
-		if err := s.withRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
-			_, err := tx.Exec(ctx, buildEventSweepDeleteQuery(productionCompactionTables), revisions, eventIDs)
+		var deleted int64
+		if err := s.withSharedRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
+			tag, err := tx.Exec(ctx, buildEventSweepDeleteQuery(productionCompactionTables), revisions, eventIDs)
+			deleted = tag.RowsAffected()
 			return err
 		}); err != nil {
 			return err
 		}
+		s.compactionDeletedTotal.Add(deleted)
 	}
 	if candidates == 0 {
 		s.orphanSweepRevision, s.orphanSweepEventID = 0, 0
@@ -636,4 +714,86 @@ func (s *Store) compactFencedRows(ctx context.Context) error {
 		s.orphanSweepRevision, s.orphanSweepEventID = *lastRevision, *lastEventID
 	}
 	return nil
+}
+
+const (
+	// compactionSelectionTimeout caps the fenced event selection's
+	// statement_timeout; a larger configured compaction statement timeout
+	// does not raise it. The selection holds a snapshot, and with it
+	// PostgreSQL's xmin horizon and HOT pruning of kv_latest, for as long as
+	// it runs; a healthy batch takes well under a second.
+	compactionSelectionTimeout = 5 * time.Second
+
+	// minFencedSelectionBatch is the smallest candidate batch the selection
+	// shrinks to after timeouts.
+	minFencedSelectionBatch = 100
+
+	// compactionStallTimeouts is the number of consecutive selection
+	// timeouts at the minimum batch after which the stall is logged as an
+	// error: event compaction makes no progress while it lasts.
+	compactionStallTimeouts = 10
+)
+
+// fencedSelectionPlannerGUCs leave the (key, revision) index as the only
+// cheap way to find a key's first event at or after the compacted revision
+// (see firstSuccessorsCTE): with incremental sort, the key-only index could
+// serve the (key, revision) order by sorting one key's events, all of a hot
+// key's history. Candidate paging then reads the (revision, event_id)
+// primary key in order.
+var fencedSelectionPlannerGUCs = []string{"SET LOCAL enable_incremental_sort = off"}
+
+// fencedSelectionGUCs returns the selection transaction's settings: the
+// compaction work_mem and lock timeout, a statement timeout of at most
+// compactionSelectionTimeout, and fencedSelectionPlannerGUCs. They are
+// PostgreSQL settings, applied only on vanilla PostgreSQL and Citus:
+// CockroachDB rejects work_mem and enable_incremental_sort, and the
+// selection ran without settings before.
+func (s *Store) fencedSelectionGUCs(flavor postgres.PGFlavor) []string {
+	if flavor != postgres.PGFlavorVanilla && flavor != postgres.PGFlavorCitus {
+		return nil
+	}
+	workMem := s.compactionWorkMem
+	if workMem == "" {
+		workMem = defaultCompactionWorkMem
+	}
+	timeout := compactionSelectionTimeout
+	if s.compactionStatementTimeout > 0 {
+		timeout = min(timeout, s.compactionStatementTimeout)
+	}
+	// The later statement_timeout overrides the compaction one.
+	gucs := append([]string{"SET LOCAL work_mem = '" + workMem + "'"}, s.compactionTimeoutGUCs()...)
+	gucs = append(gucs, fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", durationMillisAtLeastOne(timeout)))
+	return append(gucs, fencedSelectionPlannerGUCs...)
+}
+
+// setFencedSelectionBatch records the selection batch; callers hold
+// orphanSweepMu. The atomic copy is for metrics.
+func (s *Store) setFencedSelectionBatch(batch int) {
+	s.fencedSelectionBatch = batch
+	s.compactionSelectionBatch.Store(int64(batch))
+}
+
+// selectCompactedEvents runs the fenced event selection in its own
+// transaction with gucs (see fencedSelectionGUCs), so that a slow selection
+// cannot hold back PostgreSQL's xmin horizon for long. Callers hold
+// orphanSweepMu.
+func (s *Store) selectCompactedEvents(ctx context.Context, pool compactionPool, gucs []string, compacted int64, batchSize int) (lastRevision, lastEventID *int64, candidates int64, revisions, eventIDs []int64, err error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, 0, nil, nil, fmt.Errorf("failed to begin compacted event selection: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // rollback is a safety net after commit
+	for _, guc := range gucs {
+		if _, err := tx.Exec(ctx, guc); err != nil {
+			return nil, nil, 0, nil, nil, fmt.Errorf("failed to configure compacted event selection: %w", err)
+		}
+	}
+	if err := tx.QueryRow(ctx, buildEventSweepSelectionQuery(productionCompactionTables), compacted, s.orphanSweepRevision, s.orphanSweepEventID, batchSize).
+		Scan(&lastRevision, &lastEventID, &candidates, &revisions, &eventIDs); err != nil {
+		return nil, nil, 0, nil, nil, fmt.Errorf("failed to select compacted events: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, 0, nil, nil, fmt.Errorf("failed to commit compacted event selection: %w", err)
+	}
+	return lastRevision, lastEventID, candidates, revisions, eventIDs, nil
 }

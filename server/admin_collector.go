@@ -556,6 +556,8 @@ type RevisionSnapshot struct {
 	CompactionPhase                int64 `json:"compaction_phase"`
 	CompactionDeleted              int64 `json:"compaction_deleted"`
 	CompactionLastBatchMs          int64 `json:"compaction_last_batch_ms"`
+	CompactionSelectionBatch       int64 `json:"compaction_selection_batch"`
+	CompactionSelectionTimeouts    int64 `json:"compaction_selection_timeouts"`
 }
 
 func (c *AdminCollector) collectRevisionStats(_ context.Context) {
@@ -599,6 +601,8 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 		snap.CompactionPhase = concreteStore.compactionPhase.Load()
 		snap.CompactionDeleted = concreteStore.compactionDeletedTotal.Load()
 		snap.CompactionLastBatchMs = concreteStore.compactionLastBatchMs.Load()
+		snap.CompactionSelectionBatch = concreteStore.compactionSelectionBatch.Load()
+		snap.CompactionSelectionTimeouts = concreteStore.compactionSelectionTimeouts.Load()
 		if bound, present := concreteStore.activeCompactionBound(); present {
 			snap.WatcherCapRevision = bound
 		}

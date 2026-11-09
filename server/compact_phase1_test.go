@@ -361,3 +361,120 @@ func TestCompactionSweepSelectThenDelete(t *testing.T) {
 	require.Nil(t, lastRevision)
 	require.Empty(t, none)
 }
+
+// Fenced compaction deletes tombstones under the shared epoch guard, so a
+// writer may hold a tombstoned key, or make it live, while the delete runs.
+// The delete must neither wait for the writer (a multi-key batch could
+// deadlock with it) nor delete the writer's live row; the earlier
+// key IN (subquery) form did both.
+func TestFencedTombstoneDeleteSkipsRevivedKey(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		query    string
+		blocks   bool
+		wantLive int
+	}{
+		{"production", fencedTombstoneDeleteQuery, false, 1},
+		{"key IN subquery", `DELETE FROM kv_latest WHERE key IN (SELECT key FROM kv_latest WHERE event_type=1 AND revision<$1 ORDER BY key LIMIT $2)`, true, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, pool := phase1Pool(t)
+			_, err := pool.Exec(ctx, "INSERT INTO kv_latest VALUES ('A',5,1,5,0),('B',4,1,4,0)")
+			require.NoError(t, err)
+			writer, err := pool.Begin(ctx)
+			require.NoError(t, err)
+			phase1Rollback(t, writer)
+			_, err = writer.Exec(ctx, `INSERT INTO kv_latest VALUES ('A',20,0,20,0)
+				ON CONFLICT(key) DO UPDATE SET revision=EXCLUDED.revision,event_type=0,event_id=20`)
+			require.NoError(t, err)
+			compactor, err := pool.Acquire(ctx)
+			require.NoError(t, err)
+			defer compactor.Release()
+			deleted := make(chan error, 1)
+			var rows int64
+			go func() { // Shutdown: the writer commits below, unblocking a waiting delete.
+				tag, err := compactor.Exec(ctx, tc.query, int64(10), 10)
+				rows = tag.RowsAffected()
+				deleted <- err
+			}()
+			if tc.blocks {
+				phase1WaitEdge(t, ctx, pool, compactor.Conn().PgConn().PID(), writer.Conn().PgConn().PID())
+			} else {
+				select {
+				case err := <-deleted:
+					require.NoError(t, err)
+					deleted <- nil
+				case <-time.After(3 * time.Second):
+					t.Fatal("the delete must not wait for the writer")
+				}
+			}
+			require.NoError(t, writer.Commit(ctx))
+			require.NoError(t, <-deleted)
+			var live int
+			require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM kv_latest WHERE key='A' AND revision=20 AND event_type=0").Scan(&live))
+			require.Equal(t, tc.wantLive, live)
+			require.Equal(t, int64(2-tc.wantLive), rows, "B is deleted either way")
+		})
+	}
+}
+
+// A writer that commits after the delete's snapshot but before the delete
+// reaches the row: the delete must re-check the row it deletes, not the
+// snapshot's tombstone. The production query does, through its ctid join
+// and FOR UPDATE; the earlier key IN (subquery) form deleted the revived row.
+func TestFencedTombstoneDeleteRechecksCommittedRevival(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, query, pauseAt string
+		wantLive             int
+	}{
+		{"production", fencedTombstoneDeleteQuery, "WHERE event_type = 1", 1},
+		{"key IN subquery", `DELETE FROM kv_latest WHERE key IN (SELECT key FROM kv_latest WHERE event_type=1 AND revision<$1 ORDER BY key LIMIT $2)`, "WHERE event_type=1", 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, pool := phase1Pool(t)
+			_, err := pool.Exec(ctx, "INSERT INTO kv_latest VALUES ('A',5,1,5,0),('B',4,1,4,0)")
+			require.NoError(t, err)
+			var barrierKey int64
+			require.NoError(t, pool.QueryRow(ctx, "SELECT oid::bigint FROM pg_namespace WHERE nspname=current_schema()").Scan(&barrierKey))
+			// Pause the delete's candidate scan after it has taken its snapshot,
+			// before it locks or deletes any row.
+			_, err = pool.Exec(ctx, fmt.Sprintf(`CREATE FUNCTION pause_scan() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+				BEGIN PERFORM pg_advisory_lock_shared(%d::bigint); PERFORM pg_advisory_unlock_shared(%d::bigint); RETURN true; END $$`, barrierKey, barrierKey))
+			require.NoError(t, err)
+			barrier, err := pool.Acquire(ctx)
+			require.NoError(t, err)
+			defer barrier.Release()
+			_, err = barrier.Exec(ctx, "SELECT pg_advisory_lock($1)", barrierKey)
+			require.NoError(t, err)
+			defer func() { _, _ = barrier.Exec(context.Background(), "SELECT pg_advisory_unlock_all()") }()
+			paused := strings.Replace(tc.query, tc.pauseAt, "WHERE pause_scan() AND "+strings.TrimPrefix(tc.pauseAt, "WHERE "), 1)
+			require.NotEqual(t, tc.query, paused)
+			compactor, err := pool.Acquire(ctx)
+			require.NoError(t, err)
+			defer compactor.Release()
+			deleted := make(chan error, 1)
+			var rows int64
+			go func() { // Shutdown: the barrier is released below.
+				tag, err := compactor.Exec(ctx, paused, int64(10), 10)
+				rows = tag.RowsAffected()
+				deleted <- err
+			}()
+			phase1WaitEdge(t, ctx, pool, compactor.Conn().PgConn().PID(), barrier.Conn().PgConn().PID())
+			_, err = pool.Exec(ctx, `UPDATE kv_latest SET revision=20,event_type=0,event_id=20 WHERE key='A'`)
+			require.NoError(t, err)
+			_, err = barrier.Exec(ctx, "SELECT pg_advisory_unlock($1)", barrierKey)
+			require.NoError(t, err)
+			require.NoError(t, <-deleted)
+			var live int
+			require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM kv_latest WHERE key='A' AND revision=20 AND event_type=0").Scan(&live))
+			require.Equal(t, tc.wantLive, live)
+			require.Equal(t, int64(2-tc.wantLive), rows, "B is deleted either way")
+		})
+	}
+}

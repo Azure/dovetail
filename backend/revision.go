@@ -76,6 +76,11 @@ type RevisionDiscoveryProvider interface {
 type RevisionExecutionLimits struct {
 	MaxStatements                 int
 	StatementTimeout, IdleTimeout time.Duration
+	// SharedGuard takes the epoch guard in shared mode, as write batches do:
+	// it still fences takeover, but neither waits for nor blocks the write
+	// batches holding it. Only for metadata statements that are safe against
+	// concurrent writers on their own.
+	SharedGuard bool
 }
 
 // RevisionPreparationLimits bounds actual SQL reads, not method calls or rows.
