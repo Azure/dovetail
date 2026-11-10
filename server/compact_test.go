@@ -311,7 +311,9 @@ func TestCompaction_Phase2_PreservesRetainedEventPrev(t *testing.T) {
 	`, r15, r11)
 	require.NoError(t, err)
 	// A deleted key: put at 2, tombstone at 4, kv_latest row already removed
-	// by Phase 1. Nothing retained follows it, so both rows go.
+	// by Phase 1. Nothing retained follows it, so both rows go, the put
+	// first: the tombstone is kept while an older put of its key remains,
+	// so it goes on the next sweep.
 	var put, tomb int64
 	require.NoError(t, pool.QueryRow(ctx, `INSERT INTO kv_events_comptest (revision, key, value, event_type) VALUES (2, 'gone', 'v', 0) RETURNING event_id`).Scan(&put))
 	require.NoError(t, pool.QueryRow(ctx, `INSERT INTO kv_events_comptest (revision, key, value, event_type, prev_event_id) VALUES (4, 'gone', 'v', 1, $1) RETURNING event_id`, put).Scan(&tomb))
@@ -329,11 +331,15 @@ func TestCompaction_Phase2_PreservesRetainedEventPrev(t *testing.T) {
 		{"retained", r11, true},
 		{"current", r15, true},
 		{"deleted key put", put, false},
-		{"deleted key tombstone", tomb, false},
+		{"deleted key tombstone kept until its put is gone", tomb, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) { requireCompactionEvent(t, pool, tt.id, tt.want) })
 	}
+
+	require.NoError(t, runEventSweep(ctx, pool, compactionTestTables, 10, 1000))
+	t.Run("deleted key tombstone on the next sweep", func(t *testing.T) { requireCompactionEvent(t, pool, tomb, false) })
+	t.Run("previous value still retained", func(t *testing.T) { requireCompactionEvent(t, pool, r3, true) })
 }
 
 // TestCompactionAutoAdvance_CappedByMinWatcherRevision verifies that the
