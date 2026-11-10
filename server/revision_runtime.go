@@ -435,6 +435,11 @@ func completeRevisionAttempt(h RevisionRuntimeHandle, txn *Transaction, revision
 			return completionFailure(outcome, backend.ErrRevisionAdmissionClosed, "application_outcome", started)
 		}
 	}
+	if len(revisions) == 0 {
+		// An attempt that allocated nothing, such as revoking a lease
+		// without keys, has nothing to publish; its COMMIT guarded the token.
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), revisionOperationTimeout)
 	defer cancel()
 	if err := h.Client.Complete(ctx, revisions); err != nil {
