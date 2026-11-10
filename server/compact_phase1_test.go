@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -56,7 +57,7 @@ func phase1PoolTraced(t *testing.T, tracer pgx.QueryTracer) (context.Context, *p
 	_, err = pool.Exec(ctx, `CREATE TABLE kv_latest (
 		key BYTEA PRIMARY KEY, revision BIGINT NOT NULL, event_type SMALLINT NOT NULL,
 		event_id BIGINT NOT NULL, prev_event_id BIGINT NOT NULL DEFAULT 0);
-		CREATE TABLE kv_events (key BYTEA, revision BIGINT, event_id BIGINT, prev_event_id BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(revision,event_id))`)
+		CREATE TABLE kv_events (key BYTEA, revision BIGINT, event_id BIGINT, prev_event_id BIGINT NOT NULL DEFAULT 0, event_type SMALLINT NOT NULL DEFAULT 0, PRIMARY KEY(revision,event_id))`)
 	require.NoError(t, err)
 	return ctx, pool
 }
@@ -360,6 +361,81 @@ func TestCompactionSweepSelectThenDelete(t *testing.T) {
 	require.Zero(t, candidates)
 	require.Nil(t, lastRevision)
 	require.Empty(t, none)
+}
+
+// A tombstone stays until the event before it is gone or is a tombstone,
+// in every compaction query: a read at or after the compacted revision
+// takes a key's last event at or before it, and must not find a put the
+// tombstone covered. The delete re-checks, whatever it was asked to delete.
+func TestCompactionKeepsTombstoneAfterPut(t *testing.T) {
+	t.Parallel()
+	ctx, pool := phase1Pool(t)
+	// Z: put 1, tombstone 2. W: put 3, tombstone 4, put 5, tombstone 6.
+	// V: tombstone 7 (its puts already compacted). No kv_latest rows.
+	_, err := pool.Exec(ctx, `INSERT INTO kv_events (key, revision, event_id, prev_event_id, event_type) VALUES
+		('Z',1,1,0,0),('Z',2,2,1,1),
+		('W',3,3,0,0),('W',4,4,3,1),('W',5,5,0,0),('W',6,6,5,1),
+		('V',7,7,0,1)`)
+	require.NoError(t, err)
+	left := func() []int64 {
+		t.Helper()
+		var ids []int64
+		require.NoError(t, pool.QueryRow(ctx, "SELECT COALESCE(array_agg(event_id ORDER BY event_id), '{}') FROM kv_events").Scan(&ids))
+		return ids
+	}
+
+	// The delete keeps tombstones whose previous event is a put, even when
+	// asked to delete them in the same statement as that put.
+	all := []int64{1, 2, 3, 4, 5, 6, 7}
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	phase1Rollback(t, tx)
+	_, err = tx.Exec(ctx, buildEventSweepDeleteQuery(productionCompactionTables), all, all)
+	require.NoError(t, err)
+	var afterDelete []int64
+	require.NoError(t, tx.QueryRow(ctx, "SELECT array_agg(event_id ORDER BY event_id) FROM kv_events").Scan(&afterDelete))
+	require.Equal(t, []int64{2, 4, 6}, afterDelete)
+	require.NoError(t, tx.Rollback(ctx))
+
+	// The selections leave them out.
+	var lastRevision, lastEventID *int64
+	var candidates int64
+	var revisions, eventIDs []int64
+	require.NoError(t, pool.QueryRow(ctx, buildEventSweepSelectionQuery(productionCompactionTables), int64(10), int64(0), int64(0), 100).
+		Scan(&lastRevision, &lastEventID, &candidates, &revisions, &eventIDs))
+	require.Equal(t, int64(7), candidates)
+	require.Equal(t, []int64{1, 3, 5, 7}, eventIDs)
+	var keys [][]byte
+	require.NoError(t, pool.QueryRow(ctx, buildUnreferencedCandidatesQuery(productionCompactionTables), int64(10), int64(0), int64(0), 100).
+		Scan(&lastRevision, &lastEventID, &candidates, &revisions, &eventIDs, &keys))
+	require.Equal(t, []int64{1, 3, 5, 7}, eventIDs)
+
+	// The probe used where the statements leave tombstone order out keeps
+	// the same tombstones back.
+	probed := compactionTables{events: "kv_events", latest: "kv_latest", probeTombstoneOrder: true}
+	gotRevisions, gotIDs, err := probeTombstoneOrder(ctx, pool, probed, slices.Clone(all), slices.Clone(all))
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 3, 5, 7}, gotIDs)
+	require.Equal(t, []int64{1, 3, 5, 7}, gotRevisions)
+	gotRevisions, gotIDs, err = probeTombstoneOrder(ctx, pool, probed, []int64{2, 7}, []int64{2, 7})
+	require.NoError(t, err)
+	require.Equal(t, []int64{7}, gotIDs, "only the tombstone right after a put is kept back")
+	require.Equal(t, []int64{7}, gotRevisions)
+	_, gotIDs, err = probeTombstoneOrder(ctx, pool, probed, nil, nil)
+	require.NoError(t, err)
+	require.Empty(t, gotIDs)
+
+	// The orphan sweep (also the unfenced incremental path) deletes the
+	// puts and V's lone tombstone, then the remaining tombstones.
+	var deleted int64
+	require.NoError(t, pool.QueryRow(ctx, buildOrphanSweepQuery(productionCompactionTables), int64(10), int64(0), int64(0), 100).
+		Scan(&lastRevision, &lastEventID, &candidates, &deleted))
+	require.Equal(t, int64(4), deleted)
+	require.Equal(t, []int64{2, 4, 6}, left())
+	require.NoError(t, pool.QueryRow(ctx, buildOrphanSweepQuery(productionCompactionTables), int64(10), int64(0), int64(0), 100).
+		Scan(&lastRevision, &lastEventID, &candidates, &deleted))
+	require.Equal(t, int64(3), deleted, "a tombstone after another tombstone, or after nothing, goes")
+	require.Empty(t, left())
 }
 
 // Fenced compaction deletes tombstones under the shared epoch guard, so a

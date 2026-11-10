@@ -860,7 +860,8 @@ type fencedStream struct {
 // discoverFencedStreams returns one stream per partition of the kv_events
 // the search_path resolves (as kv_latest is) on vanilla PostgreSQL, where a partition is a table the selection and delete
 // can name directly (the delete then probes one partition per row, not all
-// of them), and one stream over kv_events otherwise.
+// of them), and one stream over kv_events otherwise, which on CockroachDB
+// and YugabyteDB checks tombstone order with probeTombstoneOrder.
 func discoverFencedStreams(ctx context.Context, pgBackend *postgres.Backend, flavor postgres.PGFlavor) ([]*fencedStream, error) {
 	if flavor == postgres.PGFlavorVanilla {
 		partitions, err := pgBackend.KVEventsPartitions(ctx)
@@ -877,7 +878,9 @@ func discoverFencedStreams(ctx context.Context, pgBackend *postgres.Backend, fla
 			return streams, nil
 		}
 	}
-	return []*fencedStream{{tables: productionCompactionTables}}, nil
+	tables := productionCompactionTables
+	tables.probeTombstoneOrder = flavor != postgres.PGFlavorVanilla && flavor != postgres.PGFlavorCitus
+	return []*fencedStream{{tables: tables}}, nil
 }
 
 // publishFencedStreamMetrics exports the smallest stream batch and the most
@@ -952,6 +955,13 @@ func (s *Store) compactFencedBatch(ctx context.Context, pgBackend *postgres.Back
 		started := time.Now()
 		lastRevision, lastEventID, candidates, revisions, eventIDs, err = selectCompactedEvents(ctx, pgBackend.GetPool(), gucs, stream.tables, compacted, stream.revision, stream.eventID, selectionBatch)
 		slowest = time.Since(started)
+	}
+	// Either selection leaves tombstone order to the probe when the stream's
+	// statements do not check it (see compactionTables.probeTombstoneOrder).
+	if err == nil && stream.tables.probeTombstoneOrder {
+		started := time.Now()
+		revisions, eventIDs, err = probeTombstoneOrder(ctx, pgBackend.GetPool(), stream.tables, revisions, eventIDs)
+		slowest = max(slowest, time.Since(started))
 	}
 	if err != nil {
 		if isStatementTimeoutErr(err) {

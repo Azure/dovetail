@@ -128,7 +128,7 @@ func orphanQueryFixture(t *testing.T, ctx context.Context, partitions bool) *pgx
 	if partitions {
 		suffix = " PARTITION BY HASH(event_id)"
 	}
-	_, err = pool.Exec(ctx, `CREATE TABLE kv_events(revision bigint,event_id bigint,key bytea,value bytea,prev_event_id bigint NOT NULL DEFAULT 0,PRIMARY KEY(revision,event_id))`+suffix)
+	_, err = pool.Exec(ctx, `CREATE TABLE kv_events(revision bigint,event_id bigint,key bytea,value bytea,prev_event_id bigint NOT NULL DEFAULT 0,event_type smallint NOT NULL DEFAULT 0,PRIMARY KEY(revision,event_id))`+suffix)
 	require.NoError(t, err)
 	if partitions {
 		for i := range 32 {
@@ -392,12 +392,23 @@ func TestEventSweepSelectionHotKeyPlan(t *testing.T) {
 	requirePlan := func(t *testing.T, state string, production bool, explain func() []string) {
 		t.Helper()
 		text := strings.Join(explain(), "\n")
-		start, end := strings.Index(text, "CTE firsts"), strings.Index(text, "CTE eligible")
-		require.True(t, start >= 0 && end > start, "%s: plan must resolve successors in the firsts CTE:\n%s", state, text)
+		start, end, last := strings.Index(text, "CTE firsts"), strings.Index(text, "CTE ordered"), strings.Index(text, "CTE eligible")
+		require.True(t, start >= 0 && end > start && last > end, "%s: plan must resolve successors in the firsts CTE, then tombstone order:\n%s", state, text)
 		firsts := text[start:end]
 		require.Contains(t, firsts, "Limit", "%s:\n%s", state, firsts)
 		require.NotContains(t, firsts, "Bitmap", "%s:\n%s", state, firsts)
 		require.Contains(t, text, "hashed SubPlan", "%s: eligibility must probe the firsts as a hashed set:\n%s", state, text)
+		// A tombstone's previous event is found per candidate by a row
+		// comparison on the (key, revision) index too (see
+		// tombstoneOrderedCTE).
+		ordered := text[end:last]
+		require.Contains(t, ordered, "Nested Loop Left Join", "%s: the tombstone guard must probe per candidate:\n%s", state, ordered)
+		require.Contains(t, ordered, "ROW(key, revision) < ROW(c.key, c.revision)", "%s: the tombstone guard must probe by row comparison:\n%s", state, ordered)
+		for _, line := range strings.Split(ordered, "\n") {
+			if production && strings.Contains(line, " on events_p") && strings.Contains(line, " o_") {
+				require.Contains(t, line, "key_revision_idx", "%s: the tombstone guard must be a (key, revision) index scan:\n%s", state, ordered)
+			}
+		}
 		for _, line := range strings.Split(firsts, "\n") {
 			// n finds the first revision; m then reads the event at an exact
 			// (key, revision), which any of the indexes serves.
@@ -522,7 +533,7 @@ func TestEventSweepSelectionStaleStatistics(t *testing.T) {
 	pool := orphanQueryFixture(t, ctx, false)
 	// Production's layout: eight hash partitions of kv_events.
 	_, err := pool.Exec(ctx, `DROP TABLE kv_events;
-		CREATE TABLE kv_events(revision bigint,event_id bigint,key bytea,value bytea,prev_event_id bigint NOT NULL DEFAULT 0,PRIMARY KEY(revision,event_id)) PARTITION BY HASH(event_id)`)
+		CREATE TABLE kv_events(revision bigint,event_id bigint,key bytea,value bytea,prev_event_id bigint NOT NULL DEFAULT 0,event_type smallint NOT NULL DEFAULT 0,PRIMARY KEY(revision,event_id)) PARTITION BY HASH(event_id)`)
 	require.NoError(t, err)
 	for i := range 8 {
 		_, err := pool.Exec(ctx, fmt.Sprintf("CREATE TABLE kv_events_p%02d PARTITION OF kv_events FOR VALUES WITH (MODULUS 8, REMAINDER %d) WITH (autovacuum_enabled=false)", i, i))
