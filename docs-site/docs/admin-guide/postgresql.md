@@ -165,6 +165,7 @@ work_mem = 64MB                   # Per-operation memory
 maintenance_work_mem = 2GB        # For vacuum and index creation
 
 # Write-ahead log
+wal_compression = lz4             # Compress full-page images (see Performance Tuning)
 wal_buffers = 64MB
 max_wal_size = 8GB
 min_wal_size = 2GB
@@ -275,6 +276,25 @@ Indexes typically add another 50% overhead to this total.
 | Very Large (\>10M keys) | 500+ GB |
 
 ## Performance Tuning
+
+### Write-Ahead Log with a Synchronous Standby
+
+Background compaction deletes old `kv_events` rows at roughly the write rate. After every checkpoint,
+the first change to each page writes a full-page image to the WAL; with data checksums on (the
+default from PostgreSQL 18), so do hint-bit updates made by reads. A synchronous standby must
+receive all of it before each commit returns. With the default `max_wal_size = 1GB`, checkpoints come often, and that WAL
+volume costs write throughput.
+
+```ini
+wal_compression = lz4
+max_wal_size = 8GB      # or more; larger values mean fewer checkpoints and longer crash recovery
+```
+
+Measured on a 64-core Dovetail host with PostgreSQL 18 and a synchronous standby: with the default
+WAL settings, compacting every second cost 2–10% of write throughput against compacting hourly.
+With `wal_compression = lz4` and `max_wal_size = 8GB`, compaction kept up with writes up to 32,768
+clients, and throughput with compaction every second was 7–13% above compacting hourly on the
+default settings. Both settings take effect on reload.
 
 ### Autovacuum
 
