@@ -163,11 +163,25 @@ RETRY:
 	// revoke without keys wrote nothing, so the current revision stands.
 	revision := res.revision
 	if revision == 0 {
-		revision = effectiveRevision(s.store)
+		revision = s.currentHeaderRevision(ctx)
 	}
 	return &etcdserverpb.LeaseRevokeResponse{
 		Header: newResponseHeaderRevision(s.clusterInfo, revision),
 	}, nil
+}
+
+// currentHeaderRevision returns the current revision for a write response
+// that wrote nothing. The local watermark can trail on a follower, so read
+// the durable visible revision, as a linearizable Range does; fall back to
+// the local view only if that read fails, since the write has committed.
+func (s *Server) currentHeaderRevision(ctx context.Context) int64 {
+	revision := effectiveRevision(s.store)
+	if acquirer, ok := s.store.(ReadRevisionAcquirer); ok {
+		if durable, err := acquirer.AcquireReadRevision(ctx, false); err == nil && durable > revision {
+			revision = durable
+		}
+	}
+	return revision
 }
 
 // LeaseKeepAlive is a streaming RPC that renews leases.
