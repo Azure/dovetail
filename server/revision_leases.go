@@ -180,11 +180,7 @@ func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expir
 				return err
 			}
 			if expired {
-				revision, err = allocate(1)
-				if err == nil {
-					txn.SetRevision(revision)
-					err = s.expireLeaseKeysBatch(ctx, txn, nil, leaseIDs)
-				}
+				err = s.expireLeaseKeysBatch(ctx, txn, leaseIDs, allocate)
 			} else {
 				revision, err = s.revokeFencedLease(ctx, txn, leaseIDs[0], allocate)
 			}

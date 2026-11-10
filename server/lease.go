@@ -454,7 +454,13 @@ func (s *Server) revokeLeaseKeys(ctx context.Context, txn *Transaction, snapshot
 //   - In-memory: filter keys, build DELETE events, queue lease deletes
 //
 // This reduces ~350-550 SQL round-trips per sub-batch of 50 leases to ~4-6.
-func (s *Server) expireLeaseKeysBatch(ctx context.Context, txn *Transaction, snapshot *Snapshot, leaseIDs []int64) error {
+//
+// etcd revokes each expired lease as a write of its own, so each lease's keys
+// are deleted at a revision of their own, in key order. The sub-batch still
+// commits as one transaction: allocate is called once, for as many
+// consecutive revisions as there are leases with keys to delete, and returns
+// the first. Leases without keys write no event and consume no revision.
+func (s *Server) expireLeaseKeysBatch(ctx context.Context, txn *Transaction, leaseIDs []int64, allocate func(count int) (int64, error)) error {
 	// Step 1: Batch fetch all keys for all leases (1 query)
 	keysPerLease, err := txn.GetKeysForLeases(ctx, leaseIDs)
 	if err != nil {
@@ -489,7 +495,13 @@ func (s *Server) expireLeaseKeysBatch(ctx context.Context, txn *Transaction, sna
 	}
 
 	// Step 3: For each lease, filter keys and build delete events (in-memory)
-	hasDeletes := false
+	type expiredLease struct {
+		leaseID  int64
+		kvs      []*mvccpb.KeyValue
+		eventIDs []int64
+	}
+	var expired []expiredLease
+	withKeys := 0
 	nowUnix := time.Now().Unix()
 	for _, leaseID := range leaseIDs {
 		// Re-validate that the lease is still past its TTL before acting on it.
@@ -508,6 +520,7 @@ func (s *Server) expireLeaseKeysBatch(ctx context.Context, txn *Transaction, sna
 		}
 
 		keys := keysPerLease[leaseID]
+		lease := expiredLease{leaseID: leaseID}
 
 		for _, key := range keys {
 			// Check for context cancellation
@@ -533,32 +546,48 @@ func (s *Server) expireLeaseKeysBatch(ctx context.Context, txn *Transaction, sna
 				continue
 			}
 
-			if !hasDeletes {
-				hasDeletes = true
-			}
-
-			// Build KeyValue from packed entry and create DELETE event
-			kv := &mvccpb.KeyValue{
+			// Build KeyValue from packed entry for its DELETE event
+			lease.kvs = append(lease.kvs, &mvccpb.KeyValue{
 				Key:            packed.Key(),
 				Value:          packed.Value(),
 				CreateRevision: packed.CreateRevision(),
 				ModRevision:    packed.ModRevision(),
 				Version:        packed.Version(),
 				Lease:          packed.Lease(),
-			}
+			})
+			lease.eventIDs = append(lease.eventIDs, packed.EventID())
+		}
+		if len(lease.kvs) > 0 {
+			withKeys++
+		}
+		expired = append(expired, lease)
+	}
 
-			revision := txn.Revision()
-			if _, err := s.deleteKey(ctx, kv, packed.EventID(), revision, txn); err != nil {
-				return fmt.Errorf("failed to delete key for lease %d: %w", leaseID, err)
+	// Step 4: Allocate one revision per lease with keys, then queue the
+	// deletes: each lease's keys at its own revision, then the lease.
+	var revision int64
+	if withKeys > 0 {
+		if revision, err = allocate(withKeys); err != nil {
+			return fmt.Errorf("failed to allocate revisions for expired leases: %w", err)
+		}
+	}
+	for _, lease := range expired {
+		if len(lease.kvs) > 0 {
+			txn.SetRevision(revision)
+			for i, kv := range lease.kvs {
+				if _, err := s.deleteKey(ctx, kv, lease.eventIDs[i], revision, txn); err != nil {
+					return fmt.Errorf("failed to delete key for lease %d: %w", lease.leaseID, err)
+				}
 			}
+			revision++
 		}
 
 		// Delete the lease itself. Use the compare-and-delete variant so that if
 		// the lease was renewed between the re-validation above and this commit,
 		// the guarded DELETE (... AND expires_at <= now()) affects zero rows and
 		// the still-live lease is preserved.
-		if err := txn.DeleteLeaseIfExpired(leaseID); err != nil {
-			return fmt.Errorf("failed to queue lease delete for %d: %w", leaseID, err)
+		if err := txn.DeleteLeaseIfExpired(lease.leaseID); err != nil {
+			return fmt.Errorf("failed to queue lease delete for %d: %w", lease.leaseID, err)
 		}
 	}
 
@@ -646,41 +675,33 @@ func (s *Server) expireLeases(ctx context.Context) (bool, error) {
 }
 
 // expireLeaseSubBatch commits a sub-batch of expired leases in a single
-// transaction. Each sub-batch allocates its own revision, processes the
-// leases, and commits — bounding write-pool hold time to ~subBatchSize
-// lease deletions instead of the full cycle's worth.
+// transaction. Each sub-batch allocates a revision per lease with keys,
+// processes the leases, and commits — bounding write-pool hold time to
+// ~subBatchSize lease deletions instead of the full cycle's worth.
 func (s *Server) expireLeaseSubBatch(ctx context.Context, snapshot *Snapshot, leaseIDs []int64) error {
 	if store, ok := s.store.(*Store); ok && store.revisionController != nil {
 		_, err := s.mutateFencedLeases(ctx, leaseIDs, true)
 		return err
 	}
-	// Track allocated revision so we can mark it complete on all exit paths.
+	var revClient RevisionClient
+	if store, ok := s.store.(*Store); ok {
+		revClient = store.GetRevisionClient()
+	}
+	// Track allocated revisions so we can mark them complete on all exit paths.
 	// Lease expiry bypasses the CommandQueue which normally handles this.
 	// Without MarkComplete, the watermark gets permanently stuck.
-	var leaseRevision int64
+	var leaseRevisions []int64
 	defer func() {
-		if leaseRevision > 0 {
-			if store, ok := s.store.(*Store); ok {
-				if rc := store.GetRevisionClient(); rc != nil {
-					markRevisionsComplete(rc, []int64{leaseRevision})
-				}
-			}
-		}
+		markRevisionsComplete(revClient, leaseRevisions)
 	}()
 
 	// Retry loop to handle write conflicts
 	retryCount := 0
 
 RETRY:
-	// Mark previous retry's revision complete before allocating a new one
-	if leaseRevision > 0 {
-		if store, ok := s.store.(*Store); ok {
-			if rc := store.GetRevisionClient(); rc != nil {
-				markRevisionsComplete(rc, []int64{leaseRevision})
-				leaseRevision = 0
-			}
-		}
-	}
+	// Mark previous retry's revisions complete before allocating new ones
+	markRevisionsComplete(revClient, leaseRevisions)
+	leaseRevisions = nil
 	retryCount++
 	if retryCount > maxLeaseRetries {
 		logger.WarnContext(ctx, "expireLeaseSubBatch: exceeded max retries due to write conflicts",
@@ -699,24 +720,30 @@ RETRY:
 		}
 	}(txn)
 
-	// Allocate a revision for the delete operations.
-	// This is needed because expireLeases bypasses the command queue which normally
-	// allocates revisions.
-	if store, ok := s.store.(*Store); ok {
-		if revClient := store.GetRevisionClient(); revClient != nil {
-			revision, _, err := revClient.AllocateRevisions(ctx, 1)
-			if err != nil {
-				return fmt.Errorf("failed to allocate revision: %w", err)
-			}
-			leaseRevision = revision
-			txn.SetRevision(revision)
+	// Allocate revisions for the delete operations, one per lease with keys.
+	// This is needed because expireLeases bypasses the command queue which
+	// normally allocates revisions.
+	allocate := func(count int) (int64, error) {
+		if revClient == nil {
+			return txn.Revision(), nil
 		}
+		start, end, err := revClient.AllocateRevisions(ctx, count)
+		if err != nil {
+			return 0, fmt.Errorf("failed to allocate revisions: %w", err)
+		}
+		for revision := start; revision < end; revision++ {
+			leaseRevisions = append(leaseRevisions, revision)
+		}
+		if end-start != int64(count) {
+			return 0, fmt.Errorf("allocated %d revisions, want %d", end-start, count)
+		}
+		return start, nil
 	}
 
 	// Expire all leases in the sub-batch using bulk SQL queries.
 	// This replaces the per-lease ExpireLeaseKeys loop with a batch approach
 	// that uses ~4-6 SQL round-trips instead of ~350-550.
-	if err := s.expireLeaseKeysBatch(ctx, txn, snapshot, leaseIDs); err != nil {
+	if err := s.expireLeaseKeysBatch(ctx, txn, leaseIDs, allocate); err != nil {
 		logger.ErrorContext(ctx, "expireLeaseKeysBatch", "error", err, "leaseCount", len(leaseIDs))
 		// Even on error, attempt to commit whatever was queued — partial progress
 		// is better than losing all work, and remaining leases will be picked up
