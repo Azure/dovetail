@@ -452,8 +452,9 @@ func (s *Snapshot) GetLeaseNew(ctx context.Context, leaseID int64) (*LeaseEntry,
 	return &lease, nil
 }
 
-// GetExpiredLeases returns all leases that have expired, limited to at most
-// limit results (ordered by lease_id). A limit of 0 returns all.
+// GetExpiredLeases returns all leases that have expired, earliest expiry
+// first as etcd revokes them, limited to at most limit results. A limit of 0
+// returns all.
 func (s *Snapshot) GetExpiredLeases(ctx context.Context, limit int) ([]*LeaseEntry, error) {
 	if s.closed {
 		return nil, errors.New("snapshot is closed")
@@ -463,6 +464,7 @@ func (s *Snapshot) GetExpiredLeases(ctx context.Context, limit int) ([]*LeaseEnt
 		SELECT lease_id, ttl_seconds, expires_at
 		FROM kv_leases
 		WHERE expires_at <= now()
+		ORDER BY expires_at, lease_id
 	`
 	var args []any
 	if limit > 0 {
