@@ -671,7 +671,7 @@ func (t *Transaction) GrantLease(ctx context.Context, leaseID int64, ttlSeconds 
 
 // GetKeysForLease returns all keys attached to a lease.
 func (t *Transaction) GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte, error) {
-	rows, err := t.tx.Query(ctx, `SELECT key FROM kv_key_leases WHERE lease_id = $1`, leaseID)
+	rows, err := t.tx.Query(ctx, `SELECT key FROM kv_key_leases WHERE lease_id = $1 ORDER BY key`, leaseID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query keys for lease: %w", err)
 	}
@@ -700,7 +700,7 @@ func (t *Transaction) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (m
 		return make(map[int64][][]byte), nil
 	}
 
-	rows, err := t.tx.Query(ctx, `SELECT lease_id, key FROM kv_key_leases WHERE lease_id = ANY($1::bigint[])`, leaseIDs)
+	rows, err := t.tx.Query(ctx, `SELECT lease_id, key FROM kv_key_leases WHERE lease_id = ANY($1::bigint[]) ORDER BY lease_id, key`, leaseIDs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query keys for leases: %w", err)
 	}

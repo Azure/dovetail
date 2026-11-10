@@ -498,7 +498,7 @@ func (s *Snapshot) GetKeysForLease(ctx context.Context, leaseID int64) ([][]byte
 		return nil, errors.New("snapshot is closed")
 	}
 
-	rows, err := s.tx.Query(ctx, `SELECT key FROM kv_key_leases WHERE lease_id = $1`, leaseID)
+	rows, err := s.tx.Query(ctx, `SELECT key FROM kv_key_leases WHERE lease_id = $1 ORDER BY key`, leaseID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query keys for lease: %w", err)
 	}
@@ -531,7 +531,7 @@ func (s *Snapshot) GetKeysForLeases(ctx context.Context, leaseIDs []int64) (map[
 		return make(map[int64][][]byte), nil
 	}
 
-	rows, err := s.tx.Query(ctx, `SELECT lease_id, key FROM kv_key_leases WHERE lease_id = ANY($1::bigint[])`, leaseIDs)
+	rows, err := s.tx.Query(ctx, `SELECT lease_id, key FROM kv_key_leases WHERE lease_id = ANY($1::bigint[]) ORDER BY lease_id, key`, leaseIDs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query keys for leases: %w", err)
 	}
