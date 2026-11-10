@@ -156,6 +156,11 @@ RETRY:
 		if s.revisionController == nil && backend.IsRetriableError(res.err) {
 			goto RETRY
 		}
+		// The fenced revoke retries changed preparations itself; one that
+		// still changed, such as keys attached on every attempt, ran out.
+		if errors.Is(res.err, backend.ErrRevisionPreparationChanged) {
+			return nil, status.Errorf(codes.ResourceExhausted, "too many retries due to write conflicts")
+		}
 		return nil, res.err
 	}
 
@@ -474,7 +479,10 @@ func (s *Server) revokeLeaseKeys(ctx context.Context, txn *Transaction, snapshot
 // commits as one transaction: allocate is called once, for as many
 // consecutive revisions as there are leases with keys to delete, and returns
 // the first. Leases without keys write no event and consume no revision.
-func (s *Server) expireLeaseKeysBatch(ctx context.Context, txn *Transaction, leaseIDs []int64, allocate func(count int) (int64, error)) error {
+//
+// With owned set, every key it deletes must be owned (see keyOwnership);
+// otherwise it returns errLeaseKeysChanged before allocating.
+func (s *Server) expireLeaseKeysBatch(ctx context.Context, txn *Transaction, leaseIDs []int64, allocate func(count int) (int64, error), owned *keyOwnership) error {
 	// Step 1: Batch fetch all keys for all leases (1 query)
 	keysPerLease, err := txn.GetKeysForLeases(ctx, leaseIDs)
 	if err != nil {
@@ -558,6 +566,10 @@ func (s *Server) expireLeaseKeysBatch(ctx context.Context, txn *Transaction, lea
 			// and we shouldn't delete it
 			if packed.Lease() != leaseID {
 				continue
+			}
+
+			if owned != nil && !owned.owns(key) {
+				return errLeaseKeysChanged
 			}
 
 			// Build KeyValue from packed entry for its DELETE event
@@ -757,7 +769,7 @@ RETRY:
 	// Expire all leases in the sub-batch using bulk SQL queries.
 	// This replaces the per-lease ExpireLeaseKeys loop with a batch approach
 	// that uses ~4-6 SQL round-trips instead of ~350-550.
-	if err := s.expireLeaseKeysBatch(ctx, txn, leaseIDs, allocate); err != nil {
+	if err := s.expireLeaseKeysBatch(ctx, txn, leaseIDs, allocate, nil); err != nil {
 		logger.ErrorContext(ctx, "expireLeaseKeysBatch", "error", err, "leaseCount", len(leaseIDs))
 		// Even on error, attempt to commit whatever was queued — partial progress
 		// is better than losing all work, and remaining leases will be picked up

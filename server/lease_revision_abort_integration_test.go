@@ -205,6 +205,12 @@ func TestFencedLeaseMutationAbortAfterAllocate(t *testing.T) {
 		return client, conflict.revision
 	}
 
+	// The conflicting Put stands for a write from another instance: the
+	// mutation runs on a server without this one's command queue, so the
+	// Put does not wait for the mutation's key ownership (see keyOwnership)
+	// and commits after the mutation allocated.
+	other := &Server{store: s.store, opts: s.opts, clusterInfo: s.clusterInfo, broadcaster: s.broadcaster}
+
 	t.Run("Revoke", func(t *testing.T) {
 		lease := grant()
 		mustPut("revoke/a", lease)
@@ -212,7 +218,7 @@ func TestFencedLeaseMutationAbortAfterAllocate(t *testing.T) {
 		var revision int64
 		client, conflictRevision := run(t, "revoke/b", lease, func(ctx context.Context) error {
 			var err error
-			revision, err = s.mutateFencedLeases(ctx, []int64{lease}, false)
+			revision, err = other.mutateFencedLeases(ctx, []int64{lease}, false)
 			return err
 		})
 		reservations := client.reservations()
@@ -241,7 +247,7 @@ func TestFencedLeaseMutationAbortAfterAllocate(t *testing.T) {
 			// Detach one key of the third lease: an expired lease cannot
 			// take new keys, so the conflicting Put carries no lease.
 			client, _ := run(t, prefix+"c0", 0, func(ctx context.Context) error {
-				_, err := s.mutateFencedLeases(ctx, ids, true)
+				_, err := other.mutateFencedLeases(ctx, ids, true)
 				return err
 			})
 			reservations := client.reservations()
