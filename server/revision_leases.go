@@ -167,6 +167,17 @@ func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expir
 				}
 				releaseTransaction(txn)
 			}()
+			// Own the keys this attempt may delete before beginning and
+			// allocating, as a write batch does (see keyOwnership).
+			keys, keysErr := s.leaseMutationKeys(ctx, leaseIDs)
+			if keysErr != nil {
+				return keysErr
+			}
+			owned, ownErr := s.commandQueue.acquireKeys(ctx, keys)
+			if ownErr != nil {
+				return ownErr
+			}
+			defer owned.release()
 			txn, err = store.beginRevisionPreparation(ctx, h, len(leaseIDs)+2, true)
 			if err != nil {
 				beginOutcome := backend.RevisionOutcomeUnknown
@@ -180,9 +191,9 @@ func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expir
 				return err
 			}
 			if expired {
-				err = s.expireLeaseKeysBatch(ctx, txn, leaseIDs, allocate)
+				err = s.expireLeaseKeysBatch(ctx, txn, leaseIDs, allocate, owned)
 			} else {
-				revision, err = s.revokeFencedLease(ctx, txn, leaseIDs[0], allocate)
+				revision, err = s.revokeFencedLease(ctx, txn, leaseIDs[0], allocate, owned)
 			}
 			if err == nil {
 				err = txn.Commit(ctx)
@@ -216,7 +227,7 @@ func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expir
 // revokeFencedLease queues the deletes of a revoked lease's keys, in key
 // order as etcd deletes them, and of the lease itself. Only if there is a
 // key to delete does it allocate a revision, for all of them, and return it.
-func (s *Server) revokeFencedLease(ctx context.Context, txn *Transaction, leaseID int64, allocate func(int) (int64, error)) (int64, error) {
+func (s *Server) revokeFencedLease(ctx context.Context, txn *Transaction, leaseID int64, allocate func(int) (int64, error), owned *keyOwnership) (int64, error) {
 	lease, err := txn.prepared.GetLeaseNew(ctx, leaseID)
 	if err != nil {
 		return 0, err
@@ -231,6 +242,13 @@ func (s *Server) revokeFencedLease(ctx context.Context, txn *Transaction, leaseI
 	events, err := txn.prepared.BatchGetLatestEvents(ctx, keys)
 	if err != nil {
 		return 0, err
+	}
+	// Check ownership of every key to delete before allocating, so an
+	// attempt that must retry consumes no revision.
+	for _, key := range keys {
+		if event := events[string(key)]; event != nil && event.LeaseID == leaseID && !owned.owns(event.Key) {
+			return 0, errLeaseKeysChanged
+		}
 	}
 	var revision int64
 	// events is a map; keys is in key order.
