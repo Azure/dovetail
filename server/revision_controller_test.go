@@ -6,11 +6,13 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Azure/dovetail/backend"
@@ -671,4 +673,121 @@ func TestRevisionControllerCloseOrdersAnnouncementCallback(t *testing.T) {
 	}
 	require.ErrorIs(t, h.Context.Err(), context.Canceled)
 	require.Error(t, c.announce(t.Context(), s.Claim, s.Token, 0))
+}
+
+// The per-request leadership check and the batch path's capture must not
+// wait for the sequencer's mutex, which every allocation and completion
+// takes: under load, thousands of requests queued on it ahead of each
+// allocation. Holding the mutex, both still answer from the admission
+// snapshot.
+func TestRevisionControllerLeaderCheckSkipsSequencerLock(t *testing.T) {
+	t.Parallel()
+	m := newControllerTestManager()
+	ready := make(chan RevisionRuntimeHandle, 2)
+	opts := controllerTestOptions()
+	opts.OnReady = func(h RevisionRuntimeHandle) { ready <- h }
+	c, err := NewRevisionController(m, opts)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.Start(t.Context()))
+	h := controllerTestReady(t, ready)
+
+	c.sequencer.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		if !c.IsLeader() {
+			done <- errors.New("IsLeader returned false for the ready term")
+			return
+		}
+		captured, err := c.Capture()
+		if err == nil && captured.Token != h.Token {
+			err = fmt.Errorf("captured token %v, want %v", captured.Token, h.Token)
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		c.sequencer.mu.Unlock()
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		c.sequencer.mu.Unlock()
+		t.Fatal("leadership check waited for the sequencer mutex")
+	}
+
+	// Retirement is seen at once, before any new snapshot: the captured
+	// term's context is cancelled.
+	require.NoError(t, h.Client.Retire(t.Context()))
+	require.Eventually(t, func() bool {
+		captured, err := c.Capture()
+		return err != nil || captured.Token != h.Token
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// Discovery naming a different term than the local ready one, even a newer
+// term of this owner, is not leadership: IsLeader and Capture share one
+// predicate and both refuse while the local snapshot still holds the older
+// ready term.
+func TestRevisionControllerLeaderRequiresDiscoveredTerm(t *testing.T) {
+	t.Parallel()
+	m := newControllerTestManager()
+	ready := make(chan RevisionRuntimeHandle, 2)
+	opts := controllerTestOptions()
+	opts.ElectionInterval = time.Hour
+	opts.ObservationInterval = time.Hour
+	opts.OnReady = func(h RevisionRuntimeHandle) { ready <- h }
+	c, err := NewRevisionController(m, opts)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.Start(t.Context()))
+	h := controllerTestReady(t, ready)
+	require.True(t, c.IsLeader())
+
+	m.mu.Lock()
+	local := m.state.Token
+	// A newer term, still owned by this node, as a takeover would publish:
+	// its floor starts past the old reservation.
+	m.state.Token.Epoch++
+	m.state.Floor = m.state.ReservedThrough
+	m.state.VisibleRevision = max(m.state.VisibleRevision, m.state.Floor)
+	m.mu.Unlock()
+	require.NoError(t, c.Observer().Refresh(t.Context()))
+	d, err := c.Observer().Discovery(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, local.Owner, d.State.Token.Owner)
+	require.NotEqual(t, local, d.State.Token)
+	require.NoError(t, h.Context.Err(), "the local term is still ready")
+	require.False(t, c.IsLeader(), "IsLeader for a term discovery has superseded")
+	_, err = c.Capture()
+	require.ErrorIs(t, err, backend.ErrRevisionAdmissionClosed)
+}
+
+// After Relinquish the controller is never leader, through the flag that
+// IsLeader and Capture read without the controller's mutex. Holding the
+// sequencer's mutex stops Relinquish inside the sequencer's Close, after it
+// sets the flag but while the admission snapshot is still ready, so only
+// the flag can answer there.
+func TestRevisionControllerRelinquishedIsNotLeader(t *testing.T) {
+	t.Parallel()
+	m := newControllerTestManager()
+	ready := make(chan RevisionRuntimeHandle, 2)
+	opts := controllerTestOptions()
+	opts.OnReady = func(h RevisionRuntimeHandle) { ready <- h }
+	c, err := NewRevisionController(m, opts)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.Start(t.Context()))
+	controllerTestReady(t, ready)
+	require.True(t, c.IsLeader())
+
+	c.sequencer.mu.Lock()
+	relinquished := make(chan error, 1)
+	go func() { relinquished <- c.Relinquish(t.Context()) }()
+	notLeader := assert.Eventually(t, func() bool { return !c.IsLeader() }, 5*time.Second, time.Millisecond,
+		"IsLeader stayed true after Relinquish began")
+	_, captureErr := c.Capture()
+	c.sequencer.mu.Unlock()
+	require.True(t, notLeader)
+	require.ErrorIs(t, captureErr, backend.ErrRevisionAdmissionClosed)
+	require.NoError(t, <-relinquished)
+	require.False(t, c.IsLeader())
 }

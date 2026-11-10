@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Azure/dovetail/backend"
@@ -57,6 +58,9 @@ type RevisionController struct {
 	healthGeneration uint64
 	started, closed  bool
 	relinquished     bool
+	// relinquishedFlag mirrors relinquished for Capture, which runs on every
+	// request and must not take mu.
+	relinquishedFlag atomic.Bool
 	reconcileGate    chan struct{}
 	startCtx         context.Context // original Start context, protected by mu
 	// Lock order: announceMu -> mu -> sequencer.mu. No callbacks hold mu or
@@ -438,36 +442,65 @@ func (c *RevisionController) reconcile() error {
 	return nil
 }
 
+// capture reads the sequencer's admission snapshot without taking its mutex:
+// it runs for every request (IsLeader) and every write batch, and
+// sequencer.mu also serializes allocation and completion. A snapshot can be
+// stale by the time it is used, as the locked read could be once unlocked;
+// Allocate and MarkComplete re-check the term under sequencer.mu, and the
+// database fences every write by token.
 func (c *RevisionController) capture(ready bool) (RevisionRuntimeHandle, error) {
-	c.sequencer.mu.Lock()
-	defer c.sequencer.mu.Unlock()
-	t := c.sequencer.term
-	if c.ctx.Err() != nil || t == nil || t.ctx.Err() != nil || (ready && (!t.state.Ready || !t.state.Open)) {
+	token, ctx, ok := c.admittedTerm(ready)
+	if !ok {
 		return RevisionRuntimeHandle{}, backend.ErrRevisionAdmissionClosed
 	}
-	client, err := NewLocalFencedRevisionClient(c.sequencer, t.state.Token)
+	return c.handle(token, ctx)
+}
+
+func (c *RevisionController) handle(token backend.RevisionToken, ctx context.Context) (RevisionRuntimeHandle, error) {
+	client, err := NewLocalFencedRevisionClient(c.sequencer, token)
 	if err != nil {
 		return RevisionRuntimeHandle{}, err
 	}
-	return RevisionRuntimeHandle{Token: t.state.Token, Client: client, Context: t.ctx}, nil
+	return RevisionRuntimeHandle{Token: token, Client: client, Context: ctx}, nil
 }
 
-func (c *RevisionController) Capture() (RevisionRuntimeHandle, error) {
-	c.mu.Lock()
-	disabled := c.relinquished
-	c.mu.Unlock()
-	if disabled {
-		return RevisionRuntimeHandle{}, backend.ErrRevisionAdmissionClosed
+func (c *RevisionController) admittedTerm(ready bool) (backend.RevisionToken, context.Context, bool) {
+	if c.ctx.Err() != nil {
+		return backend.RevisionToken{}, nil, false
+	}
+	a, ok := c.sequencer.admitted(ready)
+	if !ok {
+		return backend.RevisionToken{}, nil, false
+	}
+	return a.token, a.ctx, true
+}
+
+// leaderTerm is the one leadership predicate of Capture and IsLeader: this
+// controller has not relinquished, durable discovery shows a ready, open
+// term owned by it, and the local ready term is that same term. A local
+// term that discovery has superseded, even by a newer term of this owner,
+// is not leader.
+func (c *RevisionController) leaderTerm() (backend.RevisionToken, context.Context, bool) {
+	if c.relinquishedFlag.Load() {
+		return backend.RevisionToken{}, nil, false
 	}
 	d, err := c.observer.Discovery(c.ctx)
 	if err != nil || !d.State.Ready || !d.State.Open || d.State.Token.Owner != c.options.Owner {
+		return backend.RevisionToken{}, nil, false
+	}
+	token, ctx, ok := c.admittedTerm(true)
+	if !ok || token != d.State.Token {
+		return backend.RevisionToken{}, nil, false
+	}
+	return token, ctx, true
+}
+
+func (c *RevisionController) Capture() (RevisionRuntimeHandle, error) {
+	token, ctx, ok := c.leaderTerm()
+	if !ok {
 		return RevisionRuntimeHandle{}, backend.ErrRevisionAdmissionClosed
 	}
-	h, err := c.capture(true)
-	if err == nil && h.Token != d.State.Token {
-		return RevisionRuntimeHandle{}, backend.ErrRevisionAdmissionClosed
-	}
-	return h, err
+	return c.handle(token, ctx)
 }
 
 // Relinquish permanently disables candidacy but retains discovery for follower
@@ -477,6 +510,7 @@ func (c *RevisionController) Relinquish(ctx context.Context) error {
 	c.announceMu.Lock()
 	c.mu.Lock()
 	c.relinquished = true
+	c.relinquishedFlag.Store(true)
 	c.healthGeneration++
 	c.mu.Unlock()
 	c.announceMu.Unlock()
@@ -507,7 +541,11 @@ func (c *RevisionController) Relinquish(ctx context.Context) error {
 	return nil
 }
 
-func (c *RevisionController) IsLeader() bool { _, err := c.Capture(); return err == nil }
+// IsLeader is Capture without building a client; it runs for every request.
+func (c *RevisionController) IsLeader() bool {
+	_, _, ok := c.leaderTerm()
+	return ok
+}
 
 // RoutingInfo suppresses stale local readiness immediately on retirement, even
 // before the observer sees durable closure. Followers retain the discovered

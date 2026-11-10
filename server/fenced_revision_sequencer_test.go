@@ -958,3 +958,82 @@ func TestFencedRevisionSequencerAdaptiveBlock(t *testing.T) {
 		require.Equal(t, m.reservedThrough(), current.ReservedThrough)
 	})
 }
+
+// The lock-free admission snapshot read by per-request leadership checks
+// must follow every term transition that the locked state goes through.
+func TestFencedRevisionSequencerAdmissionSnapshot(t *testing.T) {
+	t.Parallel()
+	admitted := func(s *FencedRevisionSequencer, ready bool) (backend.RevisionToken, bool) {
+		a, ok := s.admitted(ready)
+		if !ok {
+			return backend.RevisionToken{}, false
+		}
+		return a.token, true
+	}
+	tests := []struct {
+		name string
+		end  func(t *testing.T, s *FencedRevisionSequencer, m *fencedTestManager, token backend.RevisionToken)
+		// replaced reports that a newer term is admitted after end.
+		replaced bool
+	}{
+		{name: "retired", end: func(t *testing.T, s *FencedRevisionSequencer, _ *fencedTestManager, token backend.RevisionToken) {
+			require.NoError(t, s.RequestRecovery(t.Context(), token, FencedRevisionUnknownOutcome))
+		}},
+		{name: "closed", end: func(t *testing.T, s *FencedRevisionSequencer, _ *fencedTestManager, _ backend.RevisionToken) {
+			require.NoError(t, s.Close())
+		}},
+		{name: "replaced", replaced: true, end: func(t *testing.T, s *FencedRevisionSequencer, m *fencedTestManager, _ backend.RevisionToken) {
+			fencedTestReplace(t, s, m)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			state, r := fencedTestActivation(1, 100, 10)
+			m := &fencedTestManager{state: state}
+			s, err := NewFencedRevisionSequencer(m, FencedRevisionSequencerOptions{StuckWatermarkTimeout: time.Hour,
+				OnRecoveryRequest: func(FencedRevisionRecoveryRequest) {}})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, s.Close()) })
+
+			_, ok := admitted(s, false)
+			require.False(t, ok, "no term installed")
+
+			require.NoError(t, s.InstallTerm(t.Context(), state, r))
+			got, ok := admitted(s, false)
+			require.True(t, ok)
+			require.Equal(t, state.Token, got)
+			_, ok = admitted(s, true)
+			require.False(t, ok, "installed but not ready")
+
+			require.NoError(t, s.MarkReady(t.Context(), state.Claim, state.Token))
+			got, ok = admitted(s, true)
+			require.True(t, ok)
+			require.Equal(t, state.Token, got)
+
+			before := s.admission.Load()
+			require.NoError(t, before.ctx.Err())
+			tc.end(t, s, m, state.Token)
+			// The old term's snapshot reads closed through its context
+			// whatever replaces it.
+			require.Error(t, before.ctx.Err(), "the old term's context must be cancelled")
+			got, ok = admitted(s, true)
+			if tc.replaced {
+				require.True(t, ok)
+				require.NotEqual(t, state.Token, got)
+				require.Equal(t, m.state.Token, got)
+				return
+			}
+			require.False(t, ok)
+			_, ok = admitted(s, false)
+			require.False(t, ok)
+			// The stored snapshot itself is republished closed, not only
+			// read closed through the cancelled context.
+			after := s.admission.Load()
+			require.NotNil(t, after)
+			require.Equal(t, state.Token, after.token)
+			require.False(t, after.ready, "snapshot still ready after the term ended")
+			require.False(t, after.open, "snapshot still open after the term ended")
+		})
+	}
+}
