@@ -159,8 +159,14 @@ RETRY:
 		return nil, res.err
 	}
 
+	// Like etcd, answer with the revision the revoke deleted its keys at; a
+	// revoke without keys wrote nothing, so the current revision stands.
+	revision := res.revision
+	if revision == 0 {
+		revision = effectiveRevision(s.store)
+	}
 	return &etcdserverpb.LeaseRevokeResponse{
-		Header: newResponseHeaderRevision(s.clusterInfo, effectiveRevision(s.store)),
+		Header: newResponseHeaderRevision(s.clusterInfo, revision),
 	}, nil
 }
 
@@ -359,10 +365,18 @@ func (s *Server) getKeysForLease(ctx context.Context, snapshot *Snapshot, leaseI
 // Deprecated: Use expireLeaseKeysBatch for sub-batch processing which uses bulk
 // SQL queries instead of per-lease round-trips.
 func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, snapshot *Snapshot, leaseID int64) error {
+	_, err := s.revokeLeaseKeys(ctx, txn, snapshot, leaseID, func() (int64, error) { return txn.Revision(), nil })
+	return err
+}
+
+// revokeLeaseKeys queues the deletes of a lease's keys, in key order, and of
+// the lease itself. Only if there is a key to delete does it call allocate
+// for the revision to delete them at, which it returns; otherwise it returns 0.
+func (s *Server) revokeLeaseKeys(ctx context.Context, txn *Transaction, snapshot *Snapshot, leaseID int64, allocate func() (int64, error)) (int64, error) {
 	// Get all keys attached to this lease from kv_key_leases
 	keys, err := txn.GetKeysForLease(ctx, leaseID)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	var keysToDelete [][]byte
@@ -374,13 +388,13 @@ func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, snapshot
 		// Check for context cancellation
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return 0, ctx.Err()
 		default:
 		}
 
 		packed, err := snapshot.GetLatest(ctx, key)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if packed == nil {
 			continue
@@ -410,25 +424,27 @@ func (s *Server) ExpireLeaseKeys(ctx context.Context, txn *Transaction, snapshot
 		entriesToDelete = append(entriesToDelete, packed)
 	}
 
-	revision := effectiveRevision(s.store)
+	var revision int64
 	if len(keysToDelete) > 0 {
-		revision = txn.Revision()
+		if revision, err = allocate(); err != nil {
+			return 0, err
+		}
 	}
 
 	// Delete all the keys using the pre-fetched KeyValues
 	for i, kv := range kvsToDelete {
 		_, err = s.deleteKey(ctx, kv, entriesToDelete[i].EventID(), revision, txn)
 		if err != nil {
-			return err
+			return 0, err
 		}
 	}
 
 	// Delete the lease itself
 	if err := txn.DeleteLease(leaseID); err != nil {
-		return err
+		return 0, err
 	}
 
-	return nil
+	return revision, nil
 }
 
 // expireLeaseKeysBatch processes all leases in a sub-batch using bulk SQL queries.

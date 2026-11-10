@@ -354,7 +354,7 @@ func (w *leaseBatchWorker) processRevoke(req *leaseRequest) {
 		}
 	}()
 
-	// Verify the lease exists before allocating a revision.
+	// Verify the lease exists.
 	expires, ttl, gerr := txn.GetLease(w.ctx, req.leaseID)
 	if gerr != nil {
 		req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: revoke get lease: %w", gerr)}
@@ -365,14 +365,18 @@ func (w *leaseBatchWorker) processRevoke(req *leaseRequest) {
 		return
 	}
 
-	if revClient != nil {
-		rev, _, aerr := revClient.AllocateRevisions(w.ctx, 1)
-		if aerr != nil {
-			req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: allocate revision: %w", aerr)}
-			return
+	// Allocate a revision only if there is a key to delete: as in etcd, a
+	// revoke without keys writes no event and leaves the revision unchanged.
+	allocate := func() (int64, error) {
+		if revClient != nil {
+			rev, _, aerr := revClient.AllocateRevisions(w.ctx, 1)
+			if aerr != nil {
+				return 0, fmt.Errorf("lease batch: allocate revision: %w", aerr)
+			}
+			allocated = rev
+			txn.SetRevision(rev)
 		}
-		allocated = rev
-		txn.SetRevision(rev)
+		return txn.Revision(), nil
 	}
 
 	snapshot, serr := s.store.Snapshot(w.ctx)
@@ -380,17 +384,17 @@ func (w *leaseBatchWorker) processRevoke(req *leaseRequest) {
 		req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: revoke snapshot: %w", serr)}
 		return
 	}
-	if eerr := s.ExpireLeaseKeys(w.ctx, txn, snapshot, req.leaseID); eerr != nil {
-		snapshot.Close()
+	revision, eerr := s.revokeLeaseKeys(w.ctx, txn, snapshot, req.leaseID, allocate)
+	snapshot.Close()
+	if eerr != nil {
 		req.resultCh <- leaseResult{err: fmt.Errorf("lease batch: expire lease keys: %w", eerr)}
 		return
 	}
-	snapshot.Close()
 
 	if cerr := txn.Commit(w.ctx); cerr != nil {
 		req.resultCh <- leaseResult{err: cerr}
 		return
 	}
 
-	req.resultCh <- leaseResult{leaseID: req.leaseID, revision: txn.Revision()}
+	req.resultCh <- leaseResult{leaseID: req.leaseID, revision: revision}
 }

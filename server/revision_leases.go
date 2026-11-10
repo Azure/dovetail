@@ -117,6 +117,11 @@ func (w *leaseBatchWorker) executeFencedLeaseBatch(batch []*leaseRequest) {
 	}
 }
 
+// mutateFencedLeases revokes one lease (expired=false) or expires a batch of
+// leases in one fenced transaction. A revision is allocated only once the
+// transaction has found keys to delete: as in etcd, a revoke that deletes no
+// key writes no event and leaves the store revision unchanged. It returns the
+// revision a revoke's deletes were written at, or 0 if it deleted no key.
 func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expired bool) (revision int64, err error) {
 	store := s.store.(*Store)
 	ctx, release, err := store.acquireRevisionOperation(ctx)
@@ -134,77 +139,54 @@ func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expir
 	defer stop()
 	for retry := 0; retry < maxLeaseRetries; retry++ {
 		err = func() error {
-			r, err := h.Client.Allocate(ctx, 1)
-			if err != nil {
-				retireRevisionRuntime(h)
-				return err
+			revision = 0
+			var revisions []int64
+			// allocate reserves count consecutive revisions for this attempt
+			// and returns the first. Every allocated revision is completed
+			// with the attempt, whatever its outcome.
+			allocate := func(count int) (int64, error) {
+				r, err := h.Client.Allocate(ctx, int64(count))
+				if err != nil {
+					retireRevisionRuntime(h)
+					return 0, err
+				}
+				if r.Token != h.Token || r.EndExclusive-r.Start != int64(count) {
+					retireRevisionRuntime(h)
+					return 0, backend.ErrRevisionToken
+				}
+				for i := range int64(count) {
+					revisions = append(revisions, r.Start+i)
+				}
+				return r.Start, nil
 			}
-			revision = r.Start
 			var txn *Transaction
 			completed := false
-			beginOutcome := backend.RevisionOutcomePending
 			defer func() {
-				if !completed {
-					if txn == nil && beginOutcome != backend.RevisionOutcomeAborted {
-						retireRevisionRuntime(h)
-					} else {
-						_ = completeRevisionAttempt(h, txn, []int64{revision})
-					}
+				if !completed && txn != nil {
+					_ = completeRevisionAttempt(h, txn, revisions)
 				}
 				releaseTransaction(txn)
 			}()
 			txn, err = store.beginRevisionPreparation(ctx, h, len(leaseIDs)+2, true)
 			if err != nil {
-				beginOutcome = backend.RevisionOutcomeUnknown
+				beginOutcome := backend.RevisionOutcomeUnknown
 				if receipt, ok := errors.AsType[*backend.RevisionOutcomeError](err); ok {
 					beginOutcome = receipt.Outcome
 				}
 				if beginOutcome != backend.RevisionOutcomeAborted {
 					retireRevisionRuntime(h)
-					completed = true
 					return attachApplicationCause(completionFailure(beginOutcome, err, "application_outcome", time.Now()), err)
-				}
-				completionErr := completeRevisionAttempt(h, nil, []int64{revision})
-				completed = true
-				if completionErr != nil {
-					return attachApplicationCause(completionErr, err)
 				}
 				return err
 			}
-			txn.SetRevision(revision)
 			if expired {
-				err = s.expireLeaseKeysBatch(ctx, txn, nil, leaseIDs)
-			} else {
-				lease, loadErr := txn.prepared.GetLeaseNew(ctx, leaseIDs[0])
-				err = loadErr
-				if err == nil && lease == nil {
-					err = errLeaseNotFound
-				}
+				revision, err = allocate(1)
 				if err == nil {
-					keys, loadErr := txn.GetKeysForLease(ctx, leaseIDs[0])
-					err = loadErr
-					if err == nil {
-						events, loadErr := txn.prepared.BatchGetLatestEvents(ctx, keys)
-						err = loadErr
-						if err == nil {
-							// In key order, as etcd deletes a revoked lease's
-							// keys; events is a map.
-							for _, key := range keys {
-								event := events[string(key)]
-								if event == nil || event.LeaseID != leaseIDs[0] {
-									continue
-								}
-								kv := &mvccpb.KeyValue{Key: event.Key, Value: event.Value, CreateRevision: event.CreateRevision, ModRevision: event.ModRevision, Version: event.Version, Lease: event.LeaseID}
-								if _, err = s.deleteKey(ctx, kv, event.EventID, revision, txn); err != nil {
-									break
-								}
-							}
-						}
-					}
-					if err == nil {
-						err = txn.DeleteLease(leaseIDs[0])
-					}
+					txn.SetRevision(revision)
+					err = s.expireLeaseKeysBatch(ctx, txn, nil, leaseIDs)
 				}
+			} else {
+				revision, err = s.revokeFencedLease(ctx, txn, leaseIDs[0], allocate)
 			}
 			if err == nil {
 				err = txn.Commit(ctx)
@@ -212,7 +194,7 @@ func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expir
 				_ = txn.Rollback(ctx)
 			}
 			outcome := txn.TransactionOutcome()
-			completionErr := completeRevisionAttempt(h, txn, []int64{revision})
+			completionErr := completeRevisionAttempt(h, txn, revisions)
 			completed = true
 			if completionErr != nil {
 				return attachApplicationCause(completionErr, err)
@@ -220,8 +202,8 @@ func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expir
 			if err != nil && outcome != backend.RevisionOutcomeAborted {
 				return status.Error(codes.Unavailable, "lease mutation outcome unknown")
 			}
-			if err == nil {
-				err = store.WaitForRevision(ctx, revision)
+			if err == nil && len(revisions) > 0 {
+				err = store.WaitForRevision(ctx, revisions[len(revisions)-1])
 				if err != nil {
 					return completionFailure(backend.RevisionOutcomeCommitted, err, "visibility", time.Now())
 				}
@@ -233,4 +215,44 @@ func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expir
 		}
 	}
 	return revision, err
+}
+
+// revokeFencedLease queues the deletes of a revoked lease's keys, in key
+// order as etcd deletes them, and of the lease itself. Only if there is a
+// key to delete does it allocate a revision, for all of them, and return it.
+func (s *Server) revokeFencedLease(ctx context.Context, txn *Transaction, leaseID int64, allocate func(int) (int64, error)) (int64, error) {
+	lease, err := txn.prepared.GetLeaseNew(ctx, leaseID)
+	if err != nil {
+		return 0, err
+	}
+	if lease == nil {
+		return 0, errLeaseNotFound
+	}
+	keys, err := txn.GetKeysForLease(ctx, leaseID)
+	if err != nil {
+		return 0, err
+	}
+	events, err := txn.prepared.BatchGetLatestEvents(ctx, keys)
+	if err != nil {
+		return 0, err
+	}
+	var revision int64
+	// events is a map; keys is in key order.
+	for _, key := range keys {
+		event := events[string(key)]
+		if event == nil || event.LeaseID != leaseID {
+			continue
+		}
+		if revision == 0 {
+			if revision, err = allocate(1); err != nil {
+				return 0, err
+			}
+			txn.SetRevision(revision)
+		}
+		kv := &mvccpb.KeyValue{Key: event.Key, Value: event.Value, CreateRevision: event.CreateRevision, ModRevision: event.ModRevision, Version: event.Version, Lease: event.LeaseID}
+		if _, err := s.deleteKey(ctx, kv, event.EventID, revision, txn); err != nil {
+			return 0, err
+		}
+	}
+	return revision, txn.DeleteLease(leaseID)
 }
