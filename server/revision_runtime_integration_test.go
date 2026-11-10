@@ -41,7 +41,7 @@ func TestRevisionRuntimeProduction(t *testing.T) {
 			t.Run(group, func(t *testing.T) { testRevisionRuntimeProduction(t, group) })
 		}
 	})
-	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "FollowerWatch", "ShutdownDrain", "Recovery", "Offline", "RangeOrdering", "CASStress", "SharedCompactionGuard", "SelectionBackoff", "PassBudget", "Revisit", "MapStress", "StaleMap", "MapBackoff", "IdleReuse", "FailedDelete", "FatalDelete", "MapBudget", "MaplessBatch", "SlowMap"} {
+	for _, group := range []string{"InitialRevision", "ReadFreshness", "Compaction", "FollowerWatch", "ShutdownDrain", "Recovery", "Offline", "RangeOrdering", "CASStress", "SharedCompactionGuard", "SelectionBackoff", "PassBudget", "Revisit", "MapStress", "StaleMap", "MapBackoff", "IdleReuse", "FailedDelete", "FatalDelete", "MapBudget", "MaplessBatch", "SlowMap", "Resurrect", "ResurrectNatural", "ResurrectProbed"} {
 		t.Run(group, func(t *testing.T) {
 			if group == "Recovery" {
 				for _, child := range []string{"TakeoverAndUnknown", "VisibilityAndRelinquish"} {
@@ -189,6 +189,18 @@ func testRevisionRuntimeProduction(t *testing.T, group string) {
 	}
 	if group == "IdleReuse" {
 		testRuntimeIdleMapReuse(t, ctx, storeA, kvA, be)
+		return
+	}
+	if group == "Resurrect" {
+		testRuntimeTombstoneOrder(t, ctx, storeA, kvA, be, true, false)
+		return
+	}
+	if group == "ResurrectNatural" {
+		testRuntimeTombstoneOrder(t, ctx, storeA, kvA, be, false, false)
+		return
+	}
+	if group == "ResurrectProbed" {
+		testRuntimeTombstoneOrder(t, ctx, storeA, kvA, be, false, true)
 		return
 	}
 	if group == "SlowMap" {
@@ -1410,11 +1422,25 @@ func testRuntimeSharedCompactionGuard(t *testing.T, ctx context.Context, store *
 		cancel()
 		require.NoError(t, err, "%s must not wait for a write batch holding the shared guard", op.name)
 	}
-	var tombstones, events int
-	require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT (SELECT count(*) FROM kv_latest WHERE key=$1), (SELECT count(*) FROM kv_events WHERE key=$1 AND revision<$2)`,
-		[]byte("shared-compaction"), revision).Scan(&tombstones, &events))
+	var tombstones, puts, deletes int
+	count := func() {
+		t.Helper()
+		require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT (SELECT count(*) FROM kv_latest WHERE key=$1),
+			(SELECT count(*) FROM kv_events WHERE key=$1 AND revision<$2 AND event_type=0),
+			(SELECT count(*) FROM kv_events WHERE key=$1 AND revision<$2 AND event_type=1)`,
+			[]byte("shared-compaction"), revision).Scan(&tombstones, &puts, &deletes))
+	}
+	count()
 	require.Zero(t, tombstones, "the tombstone below the compacted revision is deleted")
-	require.Zero(t, events, "the deleted key's events are no one's previous value and are deleted")
+	require.Zero(t, puts, "the deleted key's puts are no one's previous value and are deleted")
+	require.Positive(t, deletes, "its tombstone events stay until a pass finds its older puts gone")
+	// The next pass, revisiting at once, deletes the tombstone events too
+	// (also while the batch still holds the shared guard).
+	store.fencedRevisitEvery = time.Nanosecond
+	require.NoError(t, store.compactFencedRows(ctx))
+	store.fencedRevisitEvery = 0
+	count()
+	require.Zero(t, deletes, "the deleted key's tombstone events follow its puts")
 	require.NoError(t, batch.Rollback(ctx))
 	if flavor := be.Features(ctx).Flavor; flavor != postgres.PGFlavorVanilla && flavor != postgres.PGFlavorCitus {
 		// The takeover probe relies on PostgreSQL's lock_timeout and row-lock

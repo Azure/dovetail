@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
 )
@@ -499,6 +500,11 @@ type compactionTables struct {
 	// candidates is the relation fenced compaction pages candidates from and
 	// deletes them in: one kv_events partition, or events when empty.
 	candidates string
+	// probeTombstoneOrder leaves tombstone order (see tombstoneOrderedCTE)
+	// out of the fenced selection and delete statements, for the caller to
+	// check with probeTombstoneOrder instead: CockroachDB and YugabyteDB
+	// cannot run the statements' per-row lookup as an index probe.
+	probeTombstoneOrder bool
 }
 
 func (t compactionTables) candidateRelation() string {
@@ -602,14 +608,14 @@ func (s *Store) sweepOrphanEventRows(ctx context.Context, pool compactionPool, t
 func buildEventSweepSelectionQuery(tables compactionTables) string {
 	return fmt.Sprintf(`
 		WITH candidates AS MATERIALIZED (
-			SELECT e.revision, e.event_id, e.key
+			SELECT e.revision, e.event_id, e.key, e.event_type
 			FROM %[4]s e
 			WHERE e.revision < $1
 			  AND (e.revision, e.event_id) > ($2, $3)
 			ORDER BY e.revision, e.event_id
 			LIMIT $4
-		), %[3]s, eligible AS MATERIALIZED (
-			SELECT c.revision, c.event_id FROM candidates c
+		), %[3]s, %[5]s, eligible AS MATERIALIZED (
+			SELECT c.revision, c.event_id FROM ordered c
 			WHERE NOT EXISTS (
 			      SELECT 1 FROM %[2]s l
 			      WHERE l.key = c.key
@@ -623,7 +629,7 @@ func buildEventSweepSelectionQuery(tables compactionTables) string {
 			(SELECT COUNT(*) FROM candidates),
 			COALESCE((SELECT array_agg(revision ORDER BY revision, event_id) FROM eligible), '{}'::bigint[]),
 			COALESCE((SELECT array_agg(event_id ORDER BY revision, event_id) FROM eligible), '{}'::bigint[])
-	`, tables.events, tables.latest, firstSuccessorsCTE(tables), tables.candidateRelation())
+	`, tables.events, tables.latest, firstSuccessorsCTE(tables), tables.candidateRelation(), tombstoneOrderedCTE(tables))
 }
 
 // firstSuccessorsCTE is the firsts CTE shared by the compaction selections:
@@ -718,14 +724,14 @@ func buildFirstSuccessorMapQuery(tables compactionTables) string {
 func buildUnreferencedCandidatesQuery(tables compactionTables) string {
 	return fmt.Sprintf(`
 		WITH candidates AS MATERIALIZED (
-			SELECT e.revision, e.event_id, e.key
+			SELECT e.revision, e.event_id, e.key, e.event_type
 			FROM %[1]s e
 			WHERE e.revision < $1
 			  AND (e.revision, e.event_id) > ($2, $3)
 			ORDER BY e.revision, e.event_id
 			LIMIT $4
-		), unreferenced AS MATERIALIZED (
-			SELECT c.* FROM candidates c
+		), %[3]s, unreferenced AS MATERIALIZED (
+			SELECT c.* FROM ordered c
 			WHERE NOT EXISTS (
 			      SELECT 1 FROM %[2]s l
 			      WHERE l.key = c.key
@@ -739,23 +745,153 @@ func buildUnreferencedCandidatesQuery(tables compactionTables) string {
 			COALESCE((SELECT array_agg(revision ORDER BY revision, event_id) FROM unreferenced), '{}'::bigint[]),
 			COALESCE((SELECT array_agg(event_id ORDER BY revision, event_id) FROM unreferenced), '{}'::bigint[]),
 			COALESCE((SELECT array_agg(key ORDER BY revision, event_id) FROM unreferenced), '{}'::bytea[])
-	`, tables.candidateRelation(), tables.latest)
+	`, tables.candidateRelation(), tables.latest, tombstoneOrderedCTE(tables))
 }
 
 // buildEventSweepDeleteQuery deletes the events selected by
 // buildEventSweepSelectionQuery ($1 revisions, $2 event IDs) that kv_latest
-// still does not reference.
+// still does not reference and that are no tombstone right after a put of
+// their key (see tombstoneOrderedCTE). It re-checks both itself, whatever
+// the selection, which read an earlier snapshot, chose.
 func buildEventSweepDeleteQuery(tables compactionTables) string {
 	return fmt.Sprintf(`
+		WITH candidates AS (
+			SELECT t.revision, t.event_id, t.key, t.event_type
+			FROM unnest($1::bigint[], $2::bigint[]) AS d(revision, event_id)
+			JOIN %[1]s t ON t.revision = d.revision AND t.event_id = d.event_id
+		), %[3]s
 		DELETE FROM %[1]s e
-		USING unnest($1::bigint[], $2::bigint[]) AS d(revision, event_id)
-		WHERE e.revision = d.revision AND e.event_id = d.event_id
+		USING ordered c
+		WHERE e.revision = c.revision AND e.event_id = c.event_id
 		  AND NOT EXISTS (
 		      SELECT 1 FROM %[2]s l
 		      WHERE l.key = e.key
 		        AND (l.event_id = e.event_id OR l.prev_event_id = e.event_id)
 		  )
-	`, tables.candidateRelation(), tables.latest)
+	`, tables.candidateRelation(), tables.latest, tombstoneOrderedCTE(tables))
+}
+
+// tombstoneOrderedCTE is the ordered CTE of the compaction queries: the
+// rows of their candidates CTE (revision, event_id, key, event_type) that
+// may be deleted as far as tombstone order goes, those that are no
+// tombstone or whose key's previous remaining event is not a put.
+//
+// Reads at a revision at or after the compacted one take a key's last
+// event at or before that revision from kv_events (the historical range and
+// count queries, and kv_latest rows ahead of the revision read). Once
+// compaction has removed a deleted key's kv_latest tombstone, nothing else
+// keeps the key's tombstone event or the put before it, and deleting the
+// tombstone first, for example in another partition's stream or ahead of a
+// cursor that already passed the put, let those reads find the put and show
+// the deleted key again. A tombstone therefore goes only once the event
+// before it is gone or is a tombstone itself, so every such read still finds
+// "deleted" or no event; a key deleted many times needs one extra pass, not
+// one per tombstone.
+//
+// The previous event is found like the first successor (see
+// firstSuccessorsCTE): the last (key, revision) index entry before the
+// tombstone's, by the row comparison alone, which only that index can
+// serve; it is the key's own only if its key matches. Events of the key at
+// the tombstone's own revision are skipped: txn validation
+// (collectTxnWriteIntervals in txn_handlers.go) rejects a put overlapping
+// another write of the same key in one revision, so none of them is a put. On PostgreSQL the lookup is a LATERAL join,
+// planned as a backward index probe per tombstone. CockroachDB decorrelates
+// every such form into a join that reads all of a key's older events, or
+// the whole of kv_events, per batch, and YugabyteDB cannot serve the row
+// comparison from the index, so there tables.probeTombstoneOrder moves the
+// check to probeTombstoneOrder.
+func tombstoneOrderedCTE(tables compactionTables) string {
+	if tables.probeTombstoneOrder {
+		return "ordered AS MATERIALIZED (SELECT c.* FROM candidates c)"
+	}
+	return fmt.Sprintf(`ordered AS MATERIALIZED (
+			SELECT c.* FROM candidates c
+			LEFT JOIN LATERAL (
+			      SELECT o.key, o.event_type FROM %[1]s o
+			      WHERE c.event_type = %[2]d
+			        AND (o.key, o.revision) < (c.key, c.revision)
+			      ORDER BY o.key DESC, o.revision DESC
+			      LIMIT 1
+			) p ON true
+			WHERE NOT COALESCE(c.event_type = %[2]d AND p.key = c.key AND p.event_type = %[3]d, false)
+		)`, tables.events, backend.EventTypeDelete, backend.EventTypePut)
+}
+
+// tombstoneProbePool is what probeTombstoneOrder needs of a pool.
+type tombstoneProbePool interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	SendBatch(context.Context, *pgx.Batch) pgx.BatchResults
+}
+
+// probeTombstoneOrder drops from the selected events ($1 revisions, $2 event
+// IDs, as selected for buildEventSweepDeleteQuery) every tombstone whose
+// key's previous remaining event is a put (see tombstoneOrderedCTE), with one
+// statement listing the selected tombstones and one single-row index probe
+// per tombstone, sent as one batch. Any snapshot will do: events below the
+// compacted revision only ever go, and none goes in an order that would put
+// a put right before a tombstone, so a tombstone found deletable stays so.
+func probeTombstoneOrder(ctx context.Context, pool tombstoneProbePool, tables compactionTables, revisions, eventIDs []int64) ([]int64, []int64, error) {
+	if len(revisions) == 0 {
+		return revisions, eventIDs, nil
+	}
+	rows, err := pool.Query(ctx, fmt.Sprintf(`
+		SELECT t.revision, t.event_id, t.key
+		FROM unnest($1::bigint[], $2::bigint[]) AS d(revision, event_id)
+		JOIN %[1]s t ON t.revision = d.revision AND t.event_id = d.event_id
+		WHERE t.event_type = %[2]d`, tables.candidateRelation(), backend.EventTypeDelete), revisions, eventIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to list selected tombstones: %w", err)
+	}
+	type tombstone struct {
+		revision, eventID int64
+		key               []byte
+	}
+	tombstones, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (tombstone, error) {
+		var t tombstone
+		return t, row.Scan(&t.revision, &t.eventID, &t.key)
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to list selected tombstones: %w", err)
+	}
+	if len(tombstones) == 0 {
+		return revisions, eventIDs, nil
+	}
+	// A key and a revision bound: every engine serves it from the (key,
+	// revision) index, backwards, one entry. Events of the key at the
+	// tombstone's own revision are skipped: txn validation
+	// (collectTxnWriteIntervals in txn_handlers.go) rejects a put and a
+	// delete of the same key in one revision, so none is a put.
+	probe := fmt.Sprintf(`SELECT event_type FROM %s WHERE key = $1 AND revision < $2 ORDER BY revision DESC LIMIT 1`, tables.events)
+	batch := &pgx.Batch{}
+	for _, t := range tombstones {
+		batch.Queue(probe, t.key, t.revision)
+	}
+	results := pool.SendBatch(ctx, batch)
+	keep := make(map[int64]bool, len(tombstones)) // event ID -> kept back
+	for _, t := range tombstones {
+		var previous int16
+		err := results.QueryRow().Scan(&previous)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+		case err != nil:
+			_ = results.Close()
+			return nil, nil, fmt.Errorf("failed to probe a tombstone's previous event: %w", err)
+		case previous == int16(backend.EventTypePut):
+			keep[t.eventID] = true
+		}
+	}
+	if err := results.Close(); err != nil {
+		return nil, nil, fmt.Errorf("failed to probe tombstones' previous events: %w", err)
+	}
+	kept := 0
+	for i := range revisions {
+		if keep[eventIDs[i]] {
+			continue
+		}
+		revisions[kept], eventIDs[kept] = revisions[i], eventIDs[i]
+		kept++
+	}
+	return revisions[:kept], eventIDs[:kept], nil
 }
 
 // buildOrphanSweepQuery examines up to $4 events below $1 after the cursor
@@ -769,14 +905,14 @@ func buildOrphanSweepQuery(tables compactionTables) string {
 	// progress must include protected candidates, not just eligible/deleted rows.
 	return fmt.Sprintf(`
 		WITH candidates AS MATERIALIZED (
-			SELECT e.revision, e.event_id, e.key
+			SELECT e.revision, e.event_id, e.key, e.event_type
 			FROM %[1]s e
 			WHERE e.revision < $1
 			  AND (e.revision, e.event_id) > ($2, $3)
 			ORDER BY e.revision, e.event_id
 			LIMIT $4
-		), %[3]s, eligible AS MATERIALIZED (
-			SELECT c.* FROM candidates c
+		), %[3]s, %[4]s, eligible AS MATERIALIZED (
+			SELECT c.* FROM ordered c
 			WHERE NOT EXISTS (
 			      SELECT 1 FROM %[2]s l
 			      WHERE l.key = c.key
@@ -795,5 +931,5 @@ func buildOrphanSweepQuery(tables compactionTables) string {
 			(SELECT event_id FROM candidates ORDER BY revision DESC, event_id DESC LIMIT 1),
 			(SELECT COUNT(*) FROM candidates),
 			(SELECT COUNT(*) FROM deleted)
-	`, tables.events, tables.latest, firstSuccessorsCTE(tables))
+	`, tables.events, tables.latest, firstSuccessorsCTE(tables), tombstoneOrderedCTE(tables))
 }
