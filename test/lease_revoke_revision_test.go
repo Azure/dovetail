@@ -6,6 +6,7 @@ package test
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -50,7 +51,7 @@ func TestLeaseRevokeHeaderRevision(t *testing.T) {
 			for w := range 4 {
 				wg.Go(func() {
 					for i := 0; writeCtx.Err() == nil; i++ {
-						_, _ = cli.Put(writeCtx, fmt.Sprintf("%snoise/%d/%d", prefix, keyCount, w), fmt.Sprint(i))
+						_, _ = cli.Put(writeCtx, fmt.Sprintf("%snoise/%d/%d", prefix, keyCount, w), strconv.Itoa(i))
 					}
 				})
 			}
