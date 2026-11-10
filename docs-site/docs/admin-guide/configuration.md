@@ -272,6 +272,29 @@ backstop and compatibility limitations.
 | `--gc-percent` | `DOVETAIL_GC_PERCENT` | `100` | Target GC percentage (`GOGC`). Higher values reduce GC frequency at the cost of more memory. Precedence: `--gc-percent` / `DOVETAIL_GC_PERCENT` > the native `GOGC` env var > the `100` default. `GOGC=off` disables GC. |
 | `--mem-limit` | `DOVETAIL_MEM_LIMIT` | `-1` (auto) | Soft memory limit in bytes (`GOMEMLIMIT`). `-1` = auto-derive a tiered fraction of `min(host RAM, cgroup limit)` — 70% ≤ 8 GiB, 75% ≤ 32 GiB, 80% above — floored at 6 GiB and **capped at 64 GiB**; `0` = disabled; `>0` = explicit bytes. Precedence: `--mem-limit` / `DOVETAIL_MEM_LIMIT` > the native `GOMEMLIMIT` env var (accepts `1GiB`, `512MiB`, `off`, or plain bytes) > auto-derivation. Set explicitly to ~80–90% of the container memory limit if you want to override auto-sizing. |
 
+:::tip Raise `--gc-percent` for write-heavy, high-concurrency deployments
+At tens of thousands of concurrent writers, garbage collection becomes the largest limit on write
+throughput: tracing the stacks of hundreds of thousands of request goroutines and mark assists in
+the write path take most of the CPU the server spends. Raising `--gc-percent` trades memory for
+throughput, and `--mem-limit` (auto-derived by default) keeps the heap bounded by forcing collection
+as it approaches the limit.
+
+Measured on a 64-core Dovetail host (CAS writes, PostgreSQL 18 with a synchronous standby):
+
+| `--gc-percent` | Writes at 32,768 clients | Writes at 262,144 clients | Dovetail memory at 262,144 clients |
+|:---|:---|:---|:---|
+| `100` (default) | 184k ops/s | 142k ops/s | about 7 GiB |
+| `200` | 213k ops/s | 186k ops/s | about 12 GiB |
+| `400` | 225k ops/s | 201k ops/s | about 19 GiB |
+| `800` | 235k ops/s | 212k ops/s | about 36 GiB |
+
+`400` is a good starting point when the host has memory to spare. It also cut the server's CPU from
+about 34–44 cores to 23–27 at the same load. Memory grows roughly in proportion to the setting and
+to the number of concurrent requests, so size the container for it, or set `--mem-limit` explicitly
+below the container limit. Small deployments and clusters with few concurrent clients see little
+benefit and should keep the default.
+:::
+
 ### Connection Pool Lifetime & Health Flags
 
 | Flag | Environment Variable | Default | Description |
