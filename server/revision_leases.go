@@ -187,8 +187,11 @@ func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expir
 						events, loadErr := txn.prepared.BatchGetLatestEvents(ctx, keys)
 						err = loadErr
 						if err == nil {
-							for _, event := range events {
-								if event.LeaseID != leaseIDs[0] {
+							// In key order, as etcd deletes a revoked lease's
+							// keys; events is a map.
+							for _, key := range keys {
+								event := events[string(key)]
+								if event == nil || event.LeaseID != leaseIDs[0] {
 									continue
 								}
 								kv := &mvccpb.KeyValue{Key: event.Key, Value: event.Value, CreateRevision: event.CreateRevision, ModRevision: event.ModRevision, Version: event.Version, Lease: event.LeaseID}
