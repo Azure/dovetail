@@ -10,6 +10,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Azure/dovetail/backend"
@@ -68,6 +69,38 @@ type FencedRevisionSequencerOptions struct {
 	// foreground, which costs a durable round trip per allocation once the
 	// activation reservation is spent.
 	ReservationBlock int64
+}
+
+// fencedRevisionAdmission is a snapshot of a term's token and readiness.
+// ctx is the term's context, so a retired, replaced or closed term reads as
+// closed even before the next snapshot is stored.
+type fencedRevisionAdmission struct {
+	token       backend.RevisionToken
+	ctx         context.Context
+	ready, open bool
+}
+
+// publishAdmissionLocked stores the current term's admission state. Requires
+// mu; call it after every change to the term or its Ready/Open state.
+func (s *FencedRevisionSequencer) publishAdmissionLocked() {
+	t := s.term
+	if t == nil {
+		s.admission.Store(nil)
+		return
+	}
+	s.admission.Store(&fencedRevisionAdmission{token: t.state.Token, ctx: t.ctx, ready: t.state.Ready, open: t.state.Open})
+}
+
+// admitted returns the current term's admission snapshot if the term is live
+// and, with ready, ready and open. It does not take mu. Allocation and
+// completion still check the term under mu, and the database fences every
+// write by token.
+func (s *FencedRevisionSequencer) admitted(ready bool) (*fencedRevisionAdmission, bool) {
+	a := s.admission.Load()
+	if a == nil || s.ctx.Err() != nil || a.ctx.Err() != nil || (ready && (!a.ready || !a.open)) {
+		return nil, false
+	}
+	return a, true
 }
 
 type fencedRevisionInterval struct{ start, end int64 } // end is exclusive
@@ -129,6 +162,11 @@ func (s *FencedRevisionSequencer) finishPublicationLocked(t *fencedRevisionTerm)
 // durably publish readiness before any allocation. Only acknowledged watermark
 // publications are exposed by State. A retired term can never be reinstalled.
 type FencedRevisionSequencer struct {
+	// admission is an immutable copy of the current term's admission state,
+	// replaced under mu whenever that state changes. Per-request leadership
+	// checks read it without taking mu, which every allocation and
+	// completion needs.
+	admission                  atomic.Pointer[fencedRevisionAdmission]
 	manager                    backend.RevisionManager
 	options                    FencedRevisionSequencerOptions
 	ctx                        context.Context
@@ -188,6 +226,7 @@ func (s *FencedRevisionSequencer) Close() error {
 		s.term.state.Ready = false
 		s.term.state.Open = false
 		s.term.cancel()
+		s.publishAdmissionLocked()
 	}
 	s.mu.Unlock()
 	s.wg.Wait()
@@ -234,6 +273,7 @@ func (s *FencedRevisionSequencer) InstallTerm(ctx context.Context, state backend
 	termCtx, termCancel := context.WithCancel(s.ctx)
 	s.term = &fencedRevisionTerm{state: state, ctx: termCtx, cancel: termCancel,
 		next: reservation.Start, end: reservation.EndExclusive, wake: make(chan struct{})}
+	s.publishAdmissionLocked()
 	return nil
 }
 
@@ -254,6 +294,7 @@ func (s *FencedRevisionSequencer) retireLocked(t *fencedRevisionTerm, reason Fen
 	}
 	t.state.Ready, t.state.Open = false, false
 	t.cancel()
+	s.publishAdmissionLocked()
 	logger.Warn("revision term retired", "epoch", t.state.Token.Epoch, "claim", t.state.Claim.ID, "reason", reason, "visible_revision", t.state.VisibleRevision, "publication_target", t.publicationTarget, "publication_busy", t.publicationBusy)
 	s.finishPublicationLocked(t)
 	s.recovery <- FencedRevisionRecoveryRequest{Claim: t.state.Claim, Token: t.state.Token, Reason: reason}
@@ -373,6 +414,7 @@ func (s *FencedRevisionSequencer) MarkReady(ctx context.Context, claim backend.R
 		return backend.ErrRevisionAdmissionClosed
 	}
 	t.state.Ready = true
+	s.publishAdmissionLocked()
 	return nil
 }
 
