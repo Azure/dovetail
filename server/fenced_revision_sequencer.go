@@ -69,6 +69,12 @@ type FencedRevisionSequencerOptions struct {
 	// foreground, which costs a durable round trip per allocation once the
 	// activation reservation is spent.
 	ReservationBlock int64
+	// OnHorizonStall, when set, is called whenever a reservation extension
+	// is refused because it would reach past the kv_events partition
+	// horizon, with the horizon it needs (the extension's exclusive end). It
+	// must be a nonblocking notification: the extension retries with backoff
+	// until the horizon has advanced or the term ends.
+	OnHorizonStall func(need int64)
 }
 
 // fencedRevisionAdmission is a snapshot of a term's token and readiness.
@@ -103,6 +109,13 @@ func (s *FencedRevisionSequencer) admitted(ready bool) (*fencedRevisionAdmission
 	return a, true
 }
 
+const (
+	// fencedRevisionHorizonBackoff and fencedRevisionHorizonMaxBackoff bound
+	// the wait between extension attempts refused by the horizon.
+	fencedRevisionHorizonBackoff    = 10 * time.Millisecond
+	fencedRevisionHorizonMaxBackoff = 250 * time.Millisecond
+)
+
 type fencedRevisionInterval struct{ start, end int64 } // end is exclusive
 type fencedRevisionAllocation struct {
 	fencedRevisionInterval
@@ -130,6 +143,10 @@ type fencedRevisionTerm struct {
 	extending      chan struct{}
 	lastExtendAt   time.Time
 	lastExtendNext int64
+	// horizonStalled is whether the in-flight extension is waiting for the
+	// kv_events partition horizon; stalled is closed when it starts to.
+	horizonStalled bool
+	stalled        chan struct{}
 }
 
 type fencedRevisionPublication struct {
@@ -272,7 +289,7 @@ func (s *FencedRevisionSequencer) InstallTerm(ctx context.Context, state backend
 	}
 	termCtx, termCancel := context.WithCancel(s.ctx)
 	s.term = &fencedRevisionTerm{state: state, ctx: termCtx, cancel: termCancel,
-		next: reservation.Start, end: reservation.EndExclusive, wake: make(chan struct{})}
+		next: reservation.Start, end: reservation.EndExclusive, wake: make(chan struct{}), stalled: make(chan struct{})}
 	s.publishAdmissionLocked()
 	return nil
 }
@@ -494,13 +511,23 @@ func (s *FencedRevisionSequencer) Allocate(ctx context.Context, token backend.Re
 			s.mu.Unlock()
 			return backend.RevisionReservation{Token: token, Start: start, EndExclusive: end}, nil
 		}
+		// While an extension waits for the partition horizon, refuse at
+		// once rather than wait: a caller may hold a transaction open, and a
+		// stall can outlast its idle timeout. Nothing is allocated, so the
+		// caller can abort and retry; see ErrRevisionHorizon.
+		if t.horizonStalled {
+			s.mu.Unlock()
+			return result, backend.ErrRevisionHorizon
+		}
 		done := t.extending
 		if done == nil {
 			done = s.startExtensionLocked(t, end)
 		}
+		stalled := t.stalled
 		s.mu.Unlock()
 		select {
 		case <-done:
+		case <-stalled:
 		case <-dbCtx.Done():
 			return result, dbCtx.Err()
 		}
@@ -579,7 +606,7 @@ func (s *FencedRevisionSequencer) extend(t *fencedRevisionTerm, from, to int64, 
 	var extension backend.RevisionReservation
 	err := t.ctx.Err()
 	if err == nil && to > from {
-		extension, err = s.manager.ReserveRevisions(t.ctx, token, to-from)
+		extension, err = s.reserveWithinHorizon(t, token, from, to)
 		if err == nil && (extension.Token != token || extension.Start != from || extension.EndExclusive != to) {
 			err = backend.ErrRevisionToken
 		}
@@ -601,6 +628,51 @@ func (s *FencedRevisionSequencer) extend(t *fencedRevisionTerm, from, to int64, 
 	// The reservation grew; start the next extension now if allocations
 	// already used this one down to the low-water mark.
 	s.maybeExtendLocked(t)
+}
+
+// reserveWithinHorizon reserves [from, to). While the reservation would
+// reach past the kv_events partition horizon it reports the stall and
+// retries with backoff: nothing was reserved, so no insert ever targets a
+// revision without a partition. Meanwhile Allocate refuses what the current
+// reservation cannot cover with ErrRevisionHorizon, so no caller waits with
+// a transaction open. It returns when the reservation succeeds, fails
+// otherwise, or the term ends.
+func (s *FencedRevisionSequencer) reserveWithinHorizon(t *fencedRevisionTerm, token backend.RevisionToken, from, to int64) (backend.RevisionReservation, error) {
+	backoff := fencedRevisionHorizonBackoff
+	var stalled time.Time
+	for {
+		extension, err := s.manager.ReserveRevisions(t.ctx, token, to-from)
+		if !errors.Is(err, backend.ErrRevisionHorizon) {
+			if !stalled.IsZero() {
+				s.mu.Lock()
+				t.horizonStalled, t.stalled = false, make(chan struct{})
+				s.mu.Unlock()
+				if err == nil {
+					logger.Info("revision reservation resumed above the kv_events partition horizon", "epoch", token.Epoch, "through", to-1, "waited", time.Since(stalled))
+				}
+			}
+			return extension, err
+		}
+		if stalled.IsZero() {
+			stalled = time.Now()
+			logger.Warn("revision reservation waiting for the kv_events partition horizon", "epoch", token.Epoch, "from", from, "to", to)
+			s.mu.Lock()
+			t.horizonStalled = true
+			close(t.stalled)
+			s.mu.Unlock()
+		}
+		if s.options.OnHorizonStall != nil {
+			s.options.OnHorizonStall(to)
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-t.ctx.Done():
+			timer.Stop()
+			return backend.RevisionReservation{}, t.ctx.Err()
+		case <-timer.C:
+		}
+		backoff = min(2*backoff, fencedRevisionHorizonMaxBackoff)
+	}
 }
 
 // MarkComplete atomically accepts a bounded batch. Out-of-order completion may

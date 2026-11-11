@@ -121,6 +121,7 @@ func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expir
 	defer cancel()
 	stop := context.AfterFunc(h.Context, cancel)
 	defer stop()
+	var horizonBackoff time.Duration
 	for retry := 0; retry < maxLeaseRetries; retry++ {
 		err = func() error {
 			revision = 0
@@ -130,6 +131,11 @@ func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expir
 			// with the attempt, whatever its outcome.
 			allocate := func(count int) (int64, error) {
 				r, err := h.Client.Allocate(ctx, int64(count))
+				if errors.Is(err, backend.ErrRevisionHorizon) {
+					// Nothing was allocated: the attempt rolls back, and the
+					// caller waits for the horizon with no transaction open.
+					return 0, err
+				}
 				if err != nil {
 					retireRevisionRuntime(h)
 					return 0, err
@@ -201,6 +207,13 @@ func (s *Server) mutateFencedLeases(ctx context.Context, leaseIDs []int64, expir
 			}
 			return err
 		}()
+		if errors.Is(err, backend.ErrRevisionHorizon) {
+			if waitErr := waitForRevisionHorizon(ctx, &horizonBackoff); waitErr != nil {
+				return 0, status.Error(codes.Unavailable, "waiting for kv_events partitions")
+			}
+			retry-- // waiting for partitions is not a retry
+			continue
+		}
 		if err == nil || !revisionApplicationRetryable(err) {
 			return revision, err
 		}

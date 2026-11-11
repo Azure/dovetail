@@ -165,8 +165,8 @@ func testRuntimeIdleMapReuse(t *testing.T, ctx context.Context, store *Store, kv
 // A guarded delete that fails on its own (here a trigger) ends only its
 // stream: the others finish their work, and no worker outlives the pass.
 func testRuntimeFencedFailedDelete(t *testing.T, ctx context.Context, store *Store, kv etcdserverpb.KVClient, be *postgres.Backend) {
-	if be.Features(ctx).Flavor != postgres.PGFlavorVanilla {
-		t.Skip("per-partition streams are vanilla only")
+	if be.Features(ctx).Flavor != postgres.PGFlavorVanilla || be.KVEventsRangePartitioned() {
+		t.Skip("per-partition streams are on the vanilla hash layout only")
 	}
 	const keys, puts = 20, 800
 	for i := range puts {
@@ -202,8 +202,8 @@ func testRuntimeFencedFailedDelete(t *testing.T, ctx context.Context, store *Sto
 // pass for all streams: no other stream starts another batch after it, and a
 // batch selected before it deletes nothing.
 func testRuntimeFencedFatalDelete(t *testing.T, ctx context.Context, store *Store, kv etcdserverpb.KVClient, be *postgres.Backend) {
-	if be.Features(ctx).Flavor != postgres.PGFlavorVanilla {
-		t.Skip("per-partition streams are vanilla only")
+	if be.Features(ctx).Flavor != postgres.PGFlavorVanilla || be.KVEventsRangePartitioned() {
+		t.Skip("per-partition streams are on the vanilla hash layout only")
 	}
 	const keys, puts = 20, 800
 	for i := range puts {

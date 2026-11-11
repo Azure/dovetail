@@ -559,6 +559,13 @@ type RevisionSnapshot struct {
 	CompactionSelectionBatch       int64 `json:"compaction_selection_batch"`
 	CompactionSelectionTimeouts    int64 `json:"compaction_selection_timeouts"`
 	CompactionMapFallbacks         int64 `json:"compaction_map_fallbacks"`
+	// kv_events partition maintainer (range-partitioned layout only)
+	KVEventsLivePartitions  int64 `json:"kv_events_live_partitions"`
+	KVEventsHorizonHeadroom int64 `json:"kv_events_horizon_headroom"`
+	KVEventsHorizonStalls   int64 `json:"kv_events_horizon_stalls"`
+	KVEventsPartitionsMade  int64 `json:"kv_events_partitions_created"`
+	KVEventsPartitionErrors int64 `json:"kv_events_partition_failures"`
+	KVEventsPartitionStreak int64 `json:"kv_events_partition_consecutive_failures"`
 }
 
 func (c *AdminCollector) collectRevisionStats(_ context.Context) {
@@ -605,6 +612,12 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 		snap.CompactionSelectionBatch = concreteStore.compactionSelectionBatch.Load()
 		snap.CompactionSelectionTimeouts = concreteStore.compactionSelectionTimeouts.Load()
 		snap.CompactionMapFallbacks = concreteStore.compactionMapFallbacks.Load()
+		snap.KVEventsLivePartitions = concreteStore.partitions.live.Load()
+		snap.KVEventsHorizonHeadroom = concreteStore.partitions.headroom.Load()
+		snap.KVEventsHorizonStalls = concreteStore.partitions.stalls.Load()
+		snap.KVEventsPartitionsMade = concreteStore.partitions.created.Load()
+		snap.KVEventsPartitionErrors = concreteStore.partitions.failures.Load()
+		snap.KVEventsPartitionStreak = concreteStore.partitions.consecutiveFailures.Load()
 		if bound, present := concreteStore.activeCompactionBound(); present {
 			snap.WatcherCapRevision = bound
 		}

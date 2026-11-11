@@ -58,6 +58,7 @@ func (s *Server) configureRevisionRuntime() error {
 		OperationTimeout: revisionOperationTimeout, ObservationInterval: s.opts.WatermarkSyncInterval,
 		InitialReservation: s.opts.SequenceBumpSize, RecoveryDetection: s.opts.StuckWatermarkTimeout,
 		OnReady: func(RevisionRuntimeHandle) { signal() }, OnRetired: func(backend.RevisionToken) { signal() },
+		OnHorizonStall: store.onHorizonStall,
 	})
 	if err != nil {
 		return err
@@ -204,6 +205,17 @@ func (s *Server) revisionLeaderWorkers(ctx context.Context) {
 				defer store.wg.Done()
 				store.backgroundCompactionWorker(workerCtx)
 			}()
+			// On a range-partitioned kv_events, keep the partition horizon
+			// ahead of reservations. Joined by workers, stopped on workerCtx.
+			if pg, ok := store.backend.(*postgres.Backend); ok && pg.KVEventsRangePartitioned() {
+				workers.Add(1)
+				store.wg.Add(1)
+				go func() {
+					defer workers.Done()
+					defer store.wg.Done()
+					store.partitionMaintainerWorker(workerCtx, pg)
+				}()
+			}
 			go func() {
 				defer workers.Done()
 				defer s.wg.Done()
@@ -464,6 +476,13 @@ func (s *Server) allocateRevisionFence() (int64, error) {
 	defer client.Close()
 	h := RevisionRuntimeHandle{Token: token, Client: client, Context: ctx}
 	reservation, err := client.Allocate(ctx, 1)
+	// A horizon refusal allocated nothing: wait for partitions, holding no
+	// transaction, within the deadline.
+	for backoff := time.Duration(0); errors.Is(err, backend.ErrRevisionHorizon); reservation, err = client.Allocate(ctx, 1) {
+		if waitErr := waitForRevisionHorizon(ctx, &backoff); waitErr != nil {
+			return 0, err
+		}
+	}
 	if err != nil {
 		retireRevisionRuntime(h)
 		return 0, err
@@ -862,8 +881,14 @@ type fencedStream struct {
 // can name directly (the delete then probes one partition per row, not all
 // of them), and one stream over kv_events otherwise, which on CockroachDB
 // and YugabyteDB checks tombstone order with probeTombstoneOrder.
+//
+// A range-partitioned kv_events gets one stream over kv_events: its
+// partitions are created while the term runs, so a fixed list would miss
+// them. One stream does not by itself order a key's deletes (a put kept by
+// an earlier pass is revisited later than its tombstone), which the
+// tombstone-order fix addresses separately.
 func discoverFencedStreams(ctx context.Context, pgBackend *postgres.Backend, flavor postgres.PGFlavor) ([]*fencedStream, error) {
-	if flavor == postgres.PGFlavorVanilla {
+	if flavor == postgres.PGFlavorVanilla && !pgBackend.KVEventsRangePartitioned() {
 		partitions, err := pgBackend.KVEventsPartitions(ctx)
 		if err != nil {
 			return nil, err

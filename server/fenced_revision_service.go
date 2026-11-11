@@ -61,6 +61,8 @@ func fencedRevisionStatus(err error) error {
 		code = codes.Unavailable
 	case errors.Is(err, backend.ErrRevisionLimit), errors.Is(err, backend.ErrRevisionToken), errors.Is(err, backend.ErrRevisionOverflow), errors.Is(err, backend.ErrRevisionFencingRequired):
 		code = codes.InvalidArgument
+	case errors.Is(err, backend.ErrRevisionHorizon):
+		code = codes.ResourceExhausted
 	}
 	// SQL details stay below the service boundary; no duplicate logging here.
 	if code == codes.Internal {

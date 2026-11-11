@@ -29,18 +29,16 @@ func TestNewKVEventsLayout(t *testing.T) {
 		want     kvEventsLayout
 		wantErr  bool
 	}{
-		{name: "vanilla 16 default hash", flavor: PGFlavorVanilla, version: 160000, want: kvEventsLayoutHashPartitioned},
-		{name: "vanilla 16 range", flavor: PGFlavorVanilla, version: 160000, override: "range", want: kvEventsLayoutRangePartitioned},
-		{name: "vanilla 18 range", flavor: PGFlavorVanilla, version: 180001, override: "range", want: kvEventsLayoutRangePartitioned},
-		{name: "vanilla 18 auto", flavor: PGFlavorVanilla, version: 180001, override: "auto", want: kvEventsLayoutHashPartitioned},
-		{name: "vanilla 18 hash", flavor: PGFlavorVanilla, version: 180001, override: "hash", want: kvEventsLayoutHashPartitioned},
-		{name: "vanilla 15 range rejected", flavor: PGFlavorVanilla, version: 150013, override: "range", wantErr: true},
+		{name: "vanilla 16", flavor: PGFlavorVanilla, version: 160000, want: kvEventsLayoutRangePartitioned},
+		{name: "vanilla 18", flavor: PGFlavorVanilla, version: 180001, want: kvEventsLayoutRangePartitioned},
+		{name: "vanilla 18 auto", flavor: PGFlavorVanilla, version: 180001, override: "auto", want: kvEventsLayoutRangePartitioned},
+		{name: "vanilla 15 falls back to hash", flavor: PGFlavorVanilla, version: 150013, want: kvEventsLayoutHashPartitioned},
+		{name: "vanilla 18 forced hash", flavor: PGFlavorVanilla, version: 180001, override: "hash", want: kvEventsLayoutHashPartitioned},
 		{name: "citus keeps hash", flavor: PGFlavorCitus, version: 170000, want: kvEventsLayoutHashPartitioned},
-		{name: "citus range rejected", flavor: PGFlavorCitus, version: 170000, override: "range", wantErr: true},
 		{name: "cockroach unpartitioned", flavor: PGFlavorCockroach, version: 130000, want: kvEventsLayoutUnpartitioned},
 		{name: "yugabyte unpartitioned", flavor: PGFlavorYugabyte, version: 150000, want: kvEventsLayoutUnpartitioned},
 		{name: "unknown unpartitioned", flavor: PGFlavorUnknown, want: kvEventsLayoutUnpartitioned},
-		{name: "invalid override", flavor: PGFlavorVanilla, version: 170000, override: "list", wantErr: true},
+		{name: "invalid override", flavor: PGFlavorVanilla, version: 170000, override: "range", wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -265,8 +263,7 @@ func TestRangeLayoutKeepsExistingLayouts(t *testing.T) {
 }
 
 // TestNewDatabaseLayoutFollowsServerVersion checks the layout a new database
-// gets on this server, and that the range layout is refused before
-// PostgreSQL 16.
+// gets on this server: range on PostgreSQL 16 or later, hash before.
 func TestNewDatabaseLayoutFollowsServerVersion(t *testing.T) {
 	t.Parallel()
 	pool := schemaTestDatabase(t)
@@ -277,11 +274,10 @@ func TestNewDatabaseLayoutFollowsServerVersion(t *testing.T) {
 	want, _, err := newKVEventsLayout(PGFlavorVanilla, version, envKVEventsLayout())
 	require.NoError(t, err)
 	require.Equal(t, want, chosen)
-	_, _, err = newKVEventsLayout(PGFlavorVanilla, version, "range")
 	if version < kvEventsRangeMinServerVersion {
-		require.ErrorContains(t, err, "requires PostgreSQL 16 or later")
-	} else {
-		require.NoError(t, err)
+		require.Equal(t, kvEventsLayoutHashPartitioned, chosen)
+	} else if envKVEventsLayout() == "" {
+		require.Equal(t, kvEventsLayoutRangePartitioned, chosen)
 	}
 }
 

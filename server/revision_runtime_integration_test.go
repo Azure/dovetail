@@ -1613,7 +1613,7 @@ func testRuntimeFencedPassBudget(t *testing.T, ctx context.Context, store *Store
 	require.Less(t, time.Since(begin), time.Second, "the pass must end near its budget")
 	require.Greater(t, left(), puts-200, "a pass must stop at its budget, also within a stream")
 
-	if flavor := be.Features(ctx).Flavor; flavor == postgres.PGFlavorVanilla {
+	if flavor := be.Features(ctx).Flavor; flavor == postgres.PGFlavorVanilla && !be.KVEventsRangePartitioned() {
 		var partitions int
 		require.NoError(t, be.GetPool().QueryRow(ctx, `SELECT count(*) FROM pg_inherits WHERE inhparent = 'public.kv_events'::regclass`).Scan(&partitions))
 		require.Positive(t, partitions)
@@ -1622,7 +1622,10 @@ func testRuntimeFencedPassBudget(t *testing.T, ctx context.Context, store *Store
 			require.True(t, strings.HasPrefix(stream.tables.candidateRelation(), `"public"."kv_events_p`), stream.tables.candidateRelation())
 		}
 	} else {
+		// One stream over kv_events, including the range layout's, whose
+		// partitions change while the term runs.
 		require.Len(t, store.fencedStreams, 1)
+		require.Equal(t, productionCompactionTables.candidateRelation(), store.fencedStreams[0].tables.candidateRelation())
 	}
 
 	// With a budget to spare, one pass deletes batch after batch.

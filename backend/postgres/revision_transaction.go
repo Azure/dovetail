@@ -502,7 +502,7 @@ func (b *Backend) RefreshRevisionFencingConnections(offlineConfirmed bool) error
 		return backend.ErrRevisionOfflineRequired
 	}
 	pools := make([]*pgxpool.Pool, 0, 4)
-	for _, pool := range []*pgxpool.Pool{b.pool, b.readPool, b.watchPool, b.leasePool} {
+	for _, pool := range []*pgxpool.Pool{b.pool, b.readPool, b.watchPool, b.leasePool, b.partitionPool} {
 		if pool == nil {
 			continue
 		}

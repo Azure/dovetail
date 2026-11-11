@@ -258,6 +258,7 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 			broadcastError(batch, status.Error(codes.Unavailable, "revision write did not become durably visible"))
 		}
 	}()
+	var horizonBackoff time.Duration
 	for retry := 0; retry < cq.maxRetries; retry++ {
 		// Begin before allocating: BEGIN may wait for a pooled connection,
 		// and a new connection may wait on DNS and TLS. An allocated revision
@@ -287,6 +288,25 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 			return false, false
 		}
 		reservation, allocErr := h.Client.Allocate(ctx, int64(len(batch.commands)))
+		if errors.Is(allocErr, backend.ErrRevisionHorizon) {
+			// Nothing was allocated: abort the prepared transaction, which
+			// committed nothing, and wait for partitions with no transaction
+			// open, so a long stall cannot reach its idle timeout. This does
+			// not count as a retry. The batch keeps waiting while its context
+			// lasts, which can outlive a client that timed out: such a write
+			// is still applied once the stall ends, the same ambiguity an
+			// etcd client faces when a request times out.
+			_ = txn.Rollback(ctx)
+			releaseTransaction(txn)
+			txn = nil
+			if err := waitForRevisionHorizon(ctx, &horizonBackoff); err != nil {
+				broadcastError(batch, status.Error(codes.Unavailable, "waiting for kv_events partitions"))
+				responded = true
+				return false, false
+			}
+			retry--
+			continue
+		}
 		if allocErr != nil {
 			retireRevisionRuntime(h)
 			return false, false
@@ -357,4 +377,19 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 		resultsWrapper = nil
 	}
 	return false, false
+}
+
+// waitForRevisionHorizon waits before the next attempt of an allocation the
+// partition horizon refused: from 10ms, doubling to 500ms. It returns the
+// context's error if the caller gives up first.
+func waitForRevisionHorizon(ctx context.Context, backoff *time.Duration) error {
+	*backoff = min(max(2**backoff, 10*time.Millisecond), 500*time.Millisecond)
+	timer := time.NewTimer(*backoff)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

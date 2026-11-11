@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"slices"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/pkg/logger"
 )
 
@@ -63,8 +65,9 @@ import (
 const (
 	kvEventsLayoutRangePartitioned kvEventsLayout = "range-partitioned"
 
-	// kvEventsRangeMinServerVersion is the oldest server_version_num the
-	// range layout is created on.
+	// kvEventsRangeMinServerVersion is the oldest server_version_num a new
+	// database gets the range layout on; older vanilla servers get the hash
+	// layout.
 	kvEventsRangeMinServerVersion = 160000
 
 	// kvEventsRangeMinWidth is the narrowest tier-0 partition, in revisions,
@@ -82,9 +85,9 @@ const (
 	// with ATTACH, delays it instead of queueing it indefinitely.
 	kvEventsPartitionLockTimeout = 2 * time.Second
 
-	// kvEventsLayoutEnv selects the layout of a new database, for tests; it
-	// is not a user option: "range" asks for the range layout. An existing
-	// kv_events keeps its layout.
+	// kvEventsLayoutEnv selects the layout of a new database. It is a test
+	// escape hatch, not a user option: "hash" keeps the hash layout on
+	// PostgreSQL 16 and later. An existing kv_events keeps its layout.
 	kvEventsLayoutEnv = "DOVETAIL_KV_EVENTS_LAYOUT"
 
 	kvEventsLivePartition     = "kv_events_live"
@@ -147,29 +150,25 @@ func existingKVEventsLayout(ctx context.Context, q interface {
 
 // newKVEventsLayout returns the layout for a new database on flavor at
 // server_version_num version, and why it was chosen. override is
-// kvEventsLayoutEnv's value. Only vanilla PostgreSQL 16 or later can get the
-// range layout, and until the partition maintainer exists only when override
-// asks for it.
+// kvEventsLayoutEnv's value. Vanilla PostgreSQL 16 or later gets the range
+// layout; older vanilla servers fall back to the hash layout.
 func newKVEventsLayout(flavor PGFlavor, version int, override string) (kvEventsLayout, string, error) {
 	switch override {
-	case "", "auto", "hash", "range":
+	case "", "auto", "hash":
 	default:
-		return "", "", fmt.Errorf("invalid %s %q: want hash, range or auto", kvEventsLayoutEnv, override)
+		return "", "", fmt.Errorf("invalid %s %q: want hash or auto", kvEventsLayoutEnv, override)
 	}
 	layout := kvEventsLayoutForFlavor(flavor)
 	if layout != kvEventsLayoutHashPartitioned || flavor != PGFlavorVanilla {
-		if override == "range" {
-			return "", "", fmt.Errorf("%s=range requires vanilla PostgreSQL, not %s", kvEventsLayoutEnv, flavor)
-		}
 		return layout, "flavor " + string(flavor), nil
 	}
-	if override != "range" {
-		return kvEventsLayoutHashPartitioned, "the default for vanilla PostgreSQL", nil
+	if override == "hash" {
+		return kvEventsLayoutHashPartitioned, kvEventsLayoutEnv + "=hash", nil
 	}
 	if version < kvEventsRangeMinServerVersion {
-		return "", "", fmt.Errorf("%s=range requires PostgreSQL 16 or later (server_version_num %d)", kvEventsLayoutEnv, version)
+		return kvEventsLayoutHashPartitioned, fmt.Sprintf("the range layout requires PostgreSQL 16 or later (server_version_num %d)", version), nil
 	}
-	return kvEventsLayoutRangePartitioned, kvEventsLayoutEnv + "=range", nil
+	return kvEventsLayoutRangePartitioned, "vanilla PostgreSQL 16 or later", nil
 }
 
 // chooseKVEventsLayout returns the layout createSchema must ensure: that of
@@ -532,6 +531,154 @@ func repairKVEventsRangeTopology(ctx context.Context, pool *pgxpool.Pool) error 
 		}
 	}
 	return checkKVEventsRangeTopology(ctx, pool)
+}
+
+// coverKVEventsRange creates partitions in tx until the horizon exceeds
+// through, for revisions from `from` on. When from is more than a minimum
+// width above the horizon, the revisions below it are covered by one empty
+// partition [horizon, from): nothing is ever written there (every
+// reservation is at or above from), and it retires as soon as compaction
+// passes it. The rest is covered by partitions of about an eighth of the
+// range each, within [kvEventsRangeMinWidth, kvEventsRangeMaxWidth]. tx's
+// lock_timeout is restored afterwards.
+func coverKVEventsRange(ctx context.Context, tx pgx.Tx, rel relationNamer, from, through int64) error {
+	horizon, err := readKVEventsHorizon(ctx, tx, rel)
+	if err != nil || horizon > through {
+		return err
+	}
+	if from > horizon+kvEventsRangeMinWidth {
+		if err := createKVEventsRangePartition(ctx, tx, rel, horizon, from); err != nil {
+			return err
+		}
+		horizon = from
+	}
+	width := min(max((through+1-horizon+7)/8, kvEventsRangeMinWidth), kvEventsRangeMaxWidth)
+	for horizon <= through {
+		hi := horizon + min(width, math.MaxInt64-horizon)
+		if err := createKVEventsRangePartition(ctx, tx, rel, horizon, hi); err != nil {
+			return err
+		}
+		horizon = hi
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout TO DEFAULT`); err != nil {
+		return fmt.Errorf("failed to restore lock_timeout: %w", err)
+	}
+	return nil
+}
+
+// EnsureKVEventsCoverage makes sure a range-partitioned kv_events has a
+// partition for every revision in [from, through], creating them in tx (see
+// coverKVEventsRange); it does nothing on other layouts. Offline imports call
+// it before they insert events at revisions of their own, since the
+// partition maintainer only runs in a revision term.
+func EnsureKVEventsCoverage(ctx context.Context, tx pgx.Tx, from, through int64) error {
+	layout, err := existingKVEventsLayout(ctx, tx)
+	if err != nil || layout != kvEventsLayoutRangePartitioned {
+		return err
+	}
+	return coverKVEventsRange(ctx, tx, unqualifiedRelation, from, through)
+}
+
+// KVEventsPartitionStatus is the state of the range layout's partitions.
+type KVEventsPartitionStatus struct {
+	// Horizon is the exclusive upper bound of the tier-0 partitions.
+	Horizon int64
+	// ReservedThrough is the highest revision any term has reserved.
+	ReservedThrough int64
+	// LivePartitions counts the tier-0 partitions.
+	LivePartitions int
+	// FilledPartitions counts the tier-0 partitions that start at or below
+	// ReservedThrough: those writes have reached.
+	FilledPartitions int
+}
+
+// KVEventsPartitionStatus reads the horizon, the highest reserved revision
+// and the number of tier-0 partitions of a range-partitioned kv_events.
+func (b *Backend) KVEventsPartitionStatus(ctx context.Context) (KVEventsPartitionStatus, error) {
+	var st KVEventsPartitionStatus
+	err := b.pool.QueryRow(ctx, `SELECT
+		(SELECT horizon FROM `+kvEventsPartitionState+` WHERE id),
+		COALESCE((SELECT max(reserved_through) FROM revision_allocator), 0),
+		(SELECT count(*)::int FROM pg_inherits WHERE inhparent = to_regclass($1))`, kvEventsLivePartition).
+		Scan(&st.Horizon, &st.ReservedThrough, &st.LivePartitions)
+	if err == nil {
+		err = b.pool.QueryRow(ctx, `SELECT count(*)::int FROM `+kvEventsPartitionLog+` l
+			JOIN pg_inherits i ON i.inhrelid = to_regclass(l.name) AND i.inhparent = to_regclass($2)
+			WHERE l.lo <= $1`, st.ReservedThrough, kvEventsLivePartition).Scan(&st.FilledPartitions)
+	}
+	if err != nil {
+		return st, fmt.Errorf("failed to read kv_events partition status: %w", err)
+	}
+	return st, nil
+}
+
+// kvEventsExtendLimits bounds a horizon extension: setup, guard, horizon
+// read, the partition's four statements and lock_timeout, and COMMIT.
+var kvEventsExtendLimits = backend.RevisionExecutionLimits{
+	MaxStatements: 20, StatementTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, SharedGuard: true,
+}
+
+// ExtendKVEventsHorizon creates the next tier-0 partition, [horizon,
+// horizon+width), and returns the new horizon. It runs under token's shared
+// epoch guard, like a write batch: a superseded term's guard matches no
+// epoch row, so a stale term never attaches a partition, and a takeover
+// waits for it to commit. A failure, including an unknown COMMIT outcome,
+// leaves the horizon to be re-read by the next call: a partition is created
+// only at the horizon it reads, so retrying is safe and needs no recovery.
+func (b *Backend) ExtendKVEventsHorizon(ctx context.Context, token backend.RevisionToken, width int64) (int64, error) {
+	if b.kvEventsLayout != kvEventsLayoutRangePartitioned {
+		return 0, errors.New("kv_events is not range-partitioned")
+	}
+	if width <= 0 {
+		return 0, fmt.Errorf("invalid kv_events partition width %d", width)
+	}
+	pool := b.partitionPool
+	if pool == nil {
+		pool = b.pool
+	}
+	txn, err := b.beginFenced(ctx, pool, token, kvEventsExtendLimits, revisionCommitSynchronous)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = txn.fenced.rollbackAttempt(ctx) }()
+	if b.partitionHook != nil {
+		b.partitionHook("begun")
+	}
+	if err := txn.GuardRevision(ctx); err != nil {
+		return 0, err
+	}
+	horizon, err := readKVEventsHorizon(ctx, txn.fenced, unqualifiedRelation)
+	if err != nil {
+		return 0, err
+	}
+	if width > math.MaxInt64-horizon {
+		return 0, backend.ErrRevisionOverflow
+	}
+	if err := createKVEventsRangePartition(ctx, txn.fenced, unqualifiedRelation, horizon, horizon+width); err != nil {
+		return 0, err
+	}
+	if err := txn.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("failed to commit kv_events partition at %d: %w", horizon, err)
+	}
+	return horizon + width, nil
+}
+
+// KVEventsDDLBlockers describes the sessions holding a lock on kv_events
+// that conflicts with ATTACH PARTITION (SHARE UPDATE EXCLUSIVE or stronger):
+// VACUUM, ANALYZE, CREATE INDEX CONCURRENTLY, REINDEX CONCURRENTLY or other
+// DDL of the parent. pg_maintenance's VACUUM, ANALYZE and REINDEX
+// CONCURRENTLY of kv_events are such sessions: partition creation waits
+// kvEventsPartitionLockTimeout for them and is retried, and the horizon's
+// lead covers the delay.
+func (b *Backend) KVEventsDDLBlockers(ctx context.Context) ([]string, error) {
+	rows, err := b.pool.Query(ctx, `SELECT a.pid || ' ' || l.mode || ' ' || COALESCE(a.state, '') || ' ' || left(COALESCE(a.query, ''), 120)
+		FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+		WHERE l.granted AND l.relation IN ('kv_events'::regclass, to_regclass('kv_events_live')) AND a.pid <> pg_backend_pid()
+		  AND l.mode IN ('ShareUpdateExclusiveLock', 'ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock')`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list kv_events lock holders: %w", err)
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 // rangeLookupRewriter adds the event's revision to the lookups by event_id
