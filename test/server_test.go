@@ -2755,6 +2755,13 @@ func envInt(name string, def int) int {
 
 func mustSetupPostgres(t *testing.T) *clientv3.Client {
 	t.Helper()
+	return mustSetupPostgresWithOptions(t, nil)
+}
+
+// mustSetupPostgresWithOptions is mustSetupPostgres with the server options
+// changed by mutate, when it is not nil, before the server is created.
+func mustSetupPostgresWithOptions(t *testing.T, mutate func(*server.Options)) *clientv3.Client {
+	t.Helper()
 
 	// Acquire the test lock to prevent parallel execution
 	testMutex.Lock()
@@ -2776,7 +2783,7 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 	t.Cleanup(func() { require.NoError(t, backend.Close()) })
 	bootstrapTestRevisionFencing(t, backend)
 
-	s, err := server.NewServer(&server.Options{
+	opts := &server.Options{
 		ListenAddress:                       "127.0.0.1:0",
 		Backend:                             backend,
 		MaxWatchBatchSize:                   1,
@@ -2794,7 +2801,11 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 			LeaseTimeout:      15 * time.Second,
 			GRPCAddress:       "127.0.0.1:0",
 		},
-	})
+	}
+	if mutate != nil {
+		mutate(opts)
+	}
+	s, err := server.NewServer(opts)
 	require.NoError(t, err)
 
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
@@ -2836,6 +2847,13 @@ func mustSetupMultiPostgres(t *testing.T) *clientv3.Client {
 // returns the individual server instances, so integration tests can inspect
 // per-server state.
 func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*server.Server) {
+	t.Helper()
+	return mustSetupMultiPostgresWithOptions(t, nil)
+}
+
+// mustSetupMultiPostgresWithOptions is mustSetupMultiPostgresWithServers with
+// each instance's server options changed by mutate, when it is not nil.
+func mustSetupMultiPostgresWithOptions(t *testing.T, mutate func(*server.Options)) (*clientv3.Client, []*server.Server) {
 	t.Helper()
 
 	// Acquire the test lock to prevent parallel execution
@@ -2914,6 +2932,9 @@ func mustSetupMultiPostgresWithServers(t *testing.T) (*clientv3.Client, []*serve
 			opts.ClientCertAuth = true
 			opts.TrustedCAFile = tlsMat.caCertPath
 			opts.TrustedCAKeyFile = tlsMat.caKeyPath
+		}
+		if mutate != nil {
+			mutate(opts)
 		}
 		s, err := server.NewServer(opts)
 		require.NoError(t, err)

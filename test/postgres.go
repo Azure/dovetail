@@ -61,9 +61,10 @@ func MustStartPostgres(ctx context.Context) *postgres {
 
 // StartPostgres starts a PostgreSQL container
 func StartPostgres(ctx context.Context) (*postgres, error) {
+	name := testPostgresContainer()
 	// Ensure any existing container is fully stopped and removed
-	_ = exec.Command("docker", "stop", "postgres-test").Run()
-	_ = exec.Command("docker", "rm", "-f", "postgres-test").Run()
+	_ = exec.Command("docker", "stop", name).Run()
+	_ = exec.Command("docker", "rm", "-f", name).Run()
 
 	// Small delay to ensure port is released
 	time.Sleep(100 * time.Millisecond)
@@ -71,12 +72,12 @@ func StartPostgres(ctx context.Context) (*postgres, error) {
 	// Use port mapping for CI compatibility (--network host is not portable)
 	// Configure max_connections=500 to handle stress tests and test suite connection pooling
 	cmd := exec.CommandContext(ctx, "docker", "run",
-		"--name", "postgres-test",
+		"--name", name,
 		"-p", testPostgresPort()+":5432",
 		"--rm",
 		"-e", "POSTGRES_PASSWORD=postgres",
 		"-e", "POSTGRES_DB=dovetail",
-		"-d", "postgres:15",
+		"-d", testPostgresImage(),
 		"-c", "max_connections=500")
 
 	if os.Getenv("DEBUG") != "" {
@@ -119,14 +120,14 @@ func StartPostgres(ctx context.Context) (*postgres, error) {
 
 	if err != nil {
 		// Cleanup on failure
-		_ = exec.Command("docker", "stop", "postgres-test").Run()
+		_ = exec.Command("docker", "stop", name).Run()
 		return nil, fmt.Errorf("postgres did not become ready: %w", err)
 	}
 
 	// Create a dummy container struct for cleanup
 	c := &container{
 		cmd:  nil, // We don't have a cmd since we used -d
-		name: "postgres-test",
+		name: name,
 		URI:  "127.0.0.1:" + testPostgresPort(),
 	}
 
@@ -142,8 +143,8 @@ func (p *postgres) Close() {
 	if p.pool != nil {
 		p.pool.Close()
 	}
-	_ = exec.Command("docker", "stop", "postgres-test").Run()
-	_ = exec.Command("docker", "rm", "-f", "postgres-test").Run()
+	_ = exec.Command("docker", "stop", p.container.name).Run()
+	_ = exec.Command("docker", "rm", "-f", p.container.name).Run()
 }
 
 // DSN returns the PostgreSQL connection string
@@ -271,4 +272,22 @@ func testPostgresPort() string {
 		return port
 	}
 	return "5432"
+}
+
+// testPostgresImage is the Docker image of the test PostgreSQL container:
+// DOVETAIL_TEST_PG_IMAGE, or postgres:16.
+func testPostgresImage() string {
+	if image := os.Getenv("DOVETAIL_TEST_PG_IMAGE"); image != "" {
+		return image
+	}
+	return "postgres:16"
+}
+
+// testPostgresContainer is the name of the test PostgreSQL container:
+// DOVETAIL_TEST_PG_CONTAINER, or postgres-test.
+func testPostgresContainer() string {
+	if name := os.Getenv("DOVETAIL_TEST_PG_CONTAINER"); name != "" {
+		return name
+	}
+	return "postgres-test"
 }
