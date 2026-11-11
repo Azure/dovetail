@@ -433,6 +433,70 @@ func TestPartitionRetirementSplitsTimedOutChunks(t *testing.T) {
 	require.Zero(t, r.failures.Load(), "splitting kept the retirement going")
 }
 
+// TestPartitionRetirementSplitsChunksAtStatementTimeout holds a lock on the
+// lowest leaf while its survivor move chunks are large, so that each waits
+// past its statement timeout, and checks that PostgreSQL cuts each one short
+// (well before the client's deadline) and that the move splits it, then
+// retires the leaf with every read unchanged.
+func TestPartitionRetirementSplitsChunksAtStatementTimeout(t *testing.T) {
+	c := newRetirementCluster(t)
+	lowest := c.lowest()
+	locker, err := pgx.Connect(t.Context(), c.dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = locker.Close(context.Background()) })
+	var mu sync.Mutex
+	var limits []int
+	var calls []time.Time
+	var lock pgx.Tx
+	released := false
+	s, kv := c.start(func(store *Store) {
+		store.partitions.retirement.moveTimeout = 200 * time.Millisecond
+		store.partitions.retirement.chunk = moveChunkSizer{keys: 64, minKeys: 1, maxKeys: 64}
+		store.partitions.retirement.chunkHook = func(leaf string, _ []byte, limit int) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if leaf != lowest.Name || released {
+				return nil
+			}
+			limits = append(limits, limit)
+			calls = append(calls, time.Now())
+			if limit <= 1 {
+				released = true
+				return lock.Rollback(context.Background())
+			}
+			if lock == nil {
+				var err error
+				if lock, err = locker.Begin(context.Background()); err != nil {
+					return err
+				}
+				_, err = lock.Exec(context.Background(), `LOCK TABLE `+pgx.Identifier{leaf}.Sanitize()+` IN ACCESS EXCLUSIVE MODE`)
+				return err
+			}
+			return nil
+		}
+	})
+	store := s.store.(*Store)
+	c.cold(kv, 12)
+	c.load(kv, 300, 12, "a")
+	compacted := c.load(kv, 50, 12, "b") - 3
+	atC := c.snapshot(kv, compacted)
+	c.compact(kv, compacted)
+
+	c.requireRetired(lowest.Name, lowest.Lo, lowest.Hi)
+	require.Equal(t, atC, c.snapshot(kv, compacted))
+	require.Equal(t, c.current(), c.snapshot(kv, 0))
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []int{64, 16, 4, 1}, limits, "each chunk the statement timeout cut short is split")
+	for i := 1; i < len(calls); i++ {
+		require.Less(t, calls[i].Sub(calls[i-1]), 2*time.Second,
+			"PostgreSQL cut the chunk short at its statement timeout, not at the client's deadline")
+	}
+	r := &store.partitions.retirement
+	require.GreaterOrEqual(t, r.chunkTimeouts.Load(), int64(3))
+	require.Zero(t, r.failures.Load(), "splitting kept the retirement going")
+}
+
 // TestPartitionRetirementResumesAfterFloorTimeouts makes survivor move
 // chunks time out even at the smallest size after the first chunk, so that
 // retirement fails, then lets them through, and checks that the next

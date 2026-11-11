@@ -290,6 +290,11 @@ type Backend struct {
 	// retireHook, set by tests, runs after steps of RetireKVEventsPartition;
 	// an error stops the retirement there.
 	retireHook func(step string) error
+	// moveCheckTimeout, set by tests, replaces KVEventsMoveStatementTimeout
+	// for the move check's statements, and moveCheckHook runs before each of
+	// them with its chunk size.
+	moveCheckTimeout time.Duration
+	moveCheckHook    func(limit int)
 
 	pool               *pgxpool.Pool // Write pool - for transactions and writes
 	readPool           *pgxpool.Pool // Read pool - dedicated for snapshots/reads (higher concurrency)
