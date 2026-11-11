@@ -11,8 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
+	"github.com/Azure/dovetail/backend"
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/logger"
 )
@@ -41,11 +40,19 @@ const (
 	// compaction retires whatever its survivor fraction: partitionMaxLive
 	// filled leaves, the one being filled and two ahead.
 	partitionMaxLeaves = partitionMaxLive + 3
-	// partitionMoveChunkKeys is about how many kv_latest keys one survivor
-	// move statement covers, to keep each guarded statement short.
-	partitionMoveChunkKeys = 10000
-	// partitionMovePasses bounds the passes over a leaf's chunks: a pass
-	// after the survivors moved moves nothing.
+	// partitionMoveChunkKeys is how many of a leaf's keys the first survivor
+	// move statement covers. Later chunks adapt (moveChunkSizer) between
+	// partitionMoveMinChunkKeys and partitionMoveMaxChunkKeys, aiming at
+	// partitionMoveChunkTarget per statement: a move runs under the shared
+	// epoch guard within backend.RevisionOperationTimeout (5 s), and a COMMIT
+	// cut short by that deadline has an unknown outcome, which retires the
+	// term, so a chunk must finish well inside it.
+	partitionMoveChunkKeys    = 10000
+	partitionMoveMinChunkKeys = 16
+	partitionMoveMaxChunkKeys = 100000
+	partitionMoveChunkTarget  = time.Second
+	// partitionMovePasses bounds the passes over a leaf's keys: a pass after
+	// which the move check still finds a survivor in the leaf runs again.
 	partitionMovePasses = 10
 	// partitionRetirePerPass bounds the leaves one retirement pass retires
 	// before it rereads the compacted revision.
@@ -66,12 +73,24 @@ type partitionRetirementState struct {
 	// the last retirement and its detach.
 	survivorPermille, moveMillis, retireMillis, detachMillis atomic.Int64
 
+	// chunk sizes the survivor move's chunks; it carries over between
+	// retirement passes, so a chunk size that timed out is not tried again
+	// (tests preset it).
+	// progress is where a move cut short stopped, for the next attempt at
+	// the same leaf to resume from. Only the retirement worker uses them.
+	chunk    moveChunkSizer
+	progress moveProgress
+	// chunkKeys is the current chunk size and chunkTimeouts counts chunks
+	// split after a timeout, for metrics.
+	chunkKeys, chunkTimeouts atomic.Int64
+
 	// Tests: fraction overrides partitionRetireSurvivorFraction (1 retires
-	// whenever allowed), chunkKeys partitionMoveChunkKeys, and hook runs at
-	// retirement steps ("moved-chunk", "checked"); an error stops there.
+	// whenever allowed), hook runs at retirement steps ("moved-chunk",
+	// "checked"; an error stops there), and chunkHook before each survivor
+	// move chunk (an error fails the chunk).
 	fraction  float64
-	chunkKeys int
 	hook      func(ctx context.Context, step string, p postgres.KVEventsPartition) error
+	chunkHook func(leaf string, after []byte, limit int) error
 	// detach bounds the detaches (tests shorten them).
 	detach postgres.KVEventsDetachOptions
 
@@ -179,7 +198,7 @@ func (s *Store) retireLowestPartition(ctx context.Context, pg *postgres.Backend,
 	if p.State == postgres.KVEventsPartitionMoved || p.State == postgres.KVEventsPartitionDetaching {
 		// Its survivors moved before (detaching: a detach that never
 		// started its first phase): check again and detach.
-		return s.detachPartition(ctx, pg, p, compacted, started)
+		return s.detachPartition(ctx, pg, p, compacted, started, false)
 	}
 	forced := len(partitions) > partitionMaxLeaves
 	fraction, err := s.survivorFraction(ctx, pg, p)
@@ -199,13 +218,6 @@ func (s *Store) retireLowestPartition(ctx context.Context, pg *postgres.Backend,
 	if err != nil {
 		return false, err
 	}
-	var refs int64
-	if err := pg.GetPool().QueryRow(ctx, postgres.KVEventsMoveCheckSQL, pgx.QueryExecModeSimpleProtocol, p.Lo, p.Hi, compacted).Scan(&refs); err != nil {
-		return false, fmt.Errorf("failed to check the survivor move of %s: %w", p.Name, err)
-	}
-	if refs != 0 {
-		return false, fmt.Errorf("%w: %d survivors remain in %s", errMoveIncomplete, refs, p.Name)
-	}
 	if err := pg.SetKVEventsPartitionState(ctx, p.Name, postgres.KVEventsPartitionMoved); err != nil {
 		return false, err
 	}
@@ -217,21 +229,24 @@ func (s *Store) retireLowestPartition(ctx context.Context, pg *postgres.Backend,
 	if err := s.retirementHook(ctx, "checked", p); err != nil {
 		return false, err
 	}
-	return s.detachPartition(ctx, pg, p, compacted, started)
+	return s.detachPartition(ctx, pg, p, compacted, started, true)
 }
 
 // detachPartition checks that no survivor below compacted is left in moved
-// leaf p, then detaches and drops it. Detach and drop run outside the epoch guard:
-// they depend only on the durable compacted revision, the order of
-// retirement and the move check, which a later term cannot undo.
-func (s *Store) detachPartition(ctx context.Context, pg *postgres.Backend, p postgres.KVEventsPartition, compacted int64, started time.Time) (bool, error) {
+// leaf p, unless the move just checked it, then detaches and drops it.
+// Detach and drop run outside the epoch guard: they depend only on the
+// durable compacted revision, the order of retirement and the move check,
+// which a later term cannot undo.
+func (s *Store) detachPartition(ctx context.Context, pg *postgres.Backend, p postgres.KVEventsPartition, compacted int64, started time.Time, checked bool) (bool, error) {
 	r := &s.partitions.retirement
-	var refs int64
-	if err := pg.GetPool().QueryRow(ctx, postgres.KVEventsMoveCheckSQL, pgx.QueryExecModeSimpleProtocol, p.Lo, p.Hi, compacted).Scan(&refs); err != nil {
-		return false, fmt.Errorf("failed to check the survivor move of %s: %w", p.Name, err)
-	}
-	if refs != 0 {
-		return false, fmt.Errorf("%w: %d survivors remain in %s", errMoveIncomplete, refs, p.Name)
+	if !checked {
+		refs, err := pg.KVEventsMoveCheck(ctx, p, compacted)
+		if err != nil {
+			return false, err
+		}
+		if refs != 0 {
+			return false, fmt.Errorf("%w: %d survivors remain in %s", errMoveIncomplete, refs, p.Name)
+		}
 	}
 	waited, err := pg.RetireKVEventsPartition(ctx, p, r.detach)
 	if err != nil {
@@ -268,70 +283,205 @@ func (s *Store) survivorFraction(ctx context.Context, pg *postgres.Backend, p po
 }
 
 // moveSurvivors moves p's survivors below compacted to the retained
-// partition, one key-range chunk per statement under the shared epoch
-// guard, until a full pass moves nothing. A chunk that loses a race with
-// another move of the same rows (SQLSTATE 40001) is retried, as are aborted
-// attempts in general; the move is idempotent (it moves tier-0 rows only).
+// partition, one chunk of the leaf's keys per statement under the shared
+// epoch guard, then checks the move (postgres.KVEventsMoveCheck), and runs
+// another pass while the check finds a survivor left. The move is
+// idempotent (it moves tier-0 rows only), so chunks can be retried. A move
+// cut short resumes, at the next attempt at the same leaf, after the last
+// chunk that committed.
 func (s *Store) moveSurvivors(ctx context.Context, pg *postgres.Backend, p postgres.KVEventsPartition, compacted int64) (int64, error) {
 	r := &s.partitions.retirement
 	if err := pg.SetKVEventsPartitionState(ctx, p.Name, postgres.KVEventsPartitionMoving); err != nil {
 		return 0, err
 	}
-	chunkKeys := partitionMoveChunkKeys
-	if r.chunkKeys > 0 {
-		chunkKeys = r.chunkKeys
+	var after []byte
+	if r.progress.leaf == p.Name {
+		after = r.progress.after
 	}
 	var total int64
 	for range partitionMovePasses {
-		bounds, err := pg.KVEventsChunkBounds(ctx, chunkKeys)
+		moved, err := s.movePass(ctx, p, compacted, after)
+		total += moved
 		if err != nil {
 			return total, err
 		}
-		var passMoved int64
-		for i := 0; i <= len(bounds); i++ {
-			var k0, k1 []byte
-			if i > 0 {
-				k0 = bounds[i-1]
-			}
-			if i < len(bounds) {
-				k1 = bounds[i]
-			}
-			n, err := s.moveChunk(ctx, p, compacted, k0, k1)
-			if err != nil {
-				return total, err
-			}
-			passMoved += n
-			if err := s.retirementHook(ctx, "moved-chunk", p); err != nil {
-				return total, err
-			}
+		after = nil
+		refs, err := pg.KVEventsMoveCheck(ctx, p, compacted)
+		if err != nil {
+			return total, err
 		}
-		total += passMoved
-		r.rows.Add(passMoved)
-		if passMoved == 0 {
+		if refs == 0 {
 			return total, nil
 		}
+		logger.WarnContext(ctx, "kv_events survivor move left survivors; moving again", "partition", p.Name, "survivors", refs)
 	}
-	return total, fmt.Errorf("%w: %s still moved rows after %d passes", errMoveIncomplete, p.Name, partitionMovePasses)
+	return total, fmt.Errorf("%w: survivors still in %s after %d passes", errMoveIncomplete, p.Name, partitionMovePasses)
 }
 
-// moveChunk runs the survivor move for one key range and returns how many
-// rows it moved. In-flight guarded statements are not cancelled: a cancelled
-// COMMIT has an unknown outcome, which retires the term.
-func (s *Store) moveChunk(ctx context.Context, p postgres.KVEventsPartition, compacted int64, k0, k1 []byte) (int64, error) {
+// movePass moves the survivors of p's keys after key after (nil: all of
+// them), one chunk per statement. A chunk cut short by its deadline is split
+// (moveChunkSizer.split) and run again from the same key; one that times out
+// at the smallest size fails the pass. Each chunk that commits records the
+// progress, so a failed pass resumes after it.
+func (s *Store) movePass(ctx context.Context, p postgres.KVEventsPartition, compacted int64, after []byte) (int64, error) {
+	r := &s.partitions.retirement
+	sizer := &r.chunk
+	var moved int64
+	for {
+		limit := sizer.size()
+		started := time.Now()
+		res, err := s.moveChunk(ctx, p, compacted, after, limit)
+		elapsed := time.Since(started)
+		if err != nil {
+			r.progress = moveProgress{leaf: p.Name, after: after}
+			if ctx.Err() != nil || !postgres.IsKVEventsMoveTimeout(err) || revisionOutcomeUnknown(err) {
+				// An unknown outcome (a COMMIT the deadline cut short) has
+				// retired the term: nothing to split, stop here.
+				return moved, err
+			}
+			r.chunkTimeouts.Add(1)
+			if !sizer.split() {
+				return moved, fmt.Errorf("survivor move of %s timed out at the smallest chunk, %d keys after key %s, after %s: %w",
+					p.Name, limit, logKey(after), elapsed.Round(time.Millisecond), err)
+			}
+			r.chunkKeys.Store(int64(sizer.size()))
+			logger.WarnContext(ctx, "kv_events survivor move chunk timed out; splitting it", "partition", p.Name,
+				"after_key", logKey(after), "chunk_keys", limit, "next_chunk_keys", sizer.size(), "elapsed", elapsed, "error", err)
+			continue
+		}
+		sizer.observe(res.Keys, elapsed)
+		r.chunkKeys.Store(int64(sizer.size()))
+		moved += res.Rows
+		r.rows.Add(res.Rows)
+		if res.Done(limit) {
+			r.progress = moveProgress{}
+			return moved, nil
+		}
+		after = res.Last
+		r.progress = moveProgress{leaf: p.Name, after: after}
+		if err := s.retirementHook(ctx, "moved-chunk", p); err != nil {
+			return moved, err
+		}
+	}
+}
+
+// moveChunk runs the survivor move for the next limit keys of p after key
+// after. A chunk that loses a race with another move of the same rows
+// (SQLSTATE 40001) is retried; aborted attempts in general are retried
+// within the operation's deadline by the revision runtime. That deadline
+// (backend.RevisionOperationTimeout) cancels a statement that outlives it,
+// which aborts the chunk (IsKVEventsMoveTimeout) and makes movePass split
+// it; a COMMIT it cuts short has an unknown outcome and retires the term,
+// which is why chunks aim well inside it.
+func (s *Store) moveChunk(ctx context.Context, p postgres.KVEventsPartition, compacted int64, after []byte, limit int) (postgres.KVEventsMoveChunkResult, error) {
+	if hook := s.partitions.retirement.chunkHook; hook != nil {
+		if err := hook(p.Name, after, limit); err != nil {
+			return postgres.KVEventsMoveChunkResult{}, fmt.Errorf("failed to move survivors of %s: %w", p.Name, err)
+		}
+	}
 	for attempt := 0; ; attempt++ {
-		var moved int64
+		var res postgres.KVEventsMoveChunkResult
 		err := s.withSharedRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
-			tag, err := tx.Exec(ctx, postgres.KVEventsSurvivorMoveSQL, pgx.QueryExecModeSimpleProtocol, p.Lo, p.Hi, compacted, k0, k1)
-			moved = tag.RowsAffected()
+			var err error
+			res, err = postgres.KVEventsMoveChunk(ctx, tx, postgres.KVEventsSurvivorMoveSQL, p, compacted, after, limit)
 			return err
 		})
 		if err == nil {
-			return moved, nil
+			return res, nil
 		}
 		if !postgres.IsKVEventsMoveConflict(err) || attempt >= 5 {
-			return 0, fmt.Errorf("failed to move survivors of %s: %w", p.Name, err)
+			return res, fmt.Errorf("failed to move survivors of %s: %w", p.Name, err)
 		}
 	}
+}
+
+// revisionOutcomeUnknown reports whether err is a revision operation whose
+// COMMIT may or may not have taken effect.
+func revisionOutcomeUnknown(err error) bool {
+	outcome, ok := errors.AsType[*backend.RevisionOutcomeError](err)
+	return ok && outcome.Outcome == backend.RevisionOutcomeUnknown
+}
+
+// moveProgress is where a survivor move cut short stopped: the last key of
+// leaf whose chunk committed.
+type moveProgress struct {
+	leaf  string
+	after []byte
+}
+
+// moveChunkSizer adapts the survivor move's chunk size, in keys, to how
+// long chunks take: a chunk's cost follows its keys (a few index probes
+// each), so the size scales towards partitionMoveChunkTarget per chunk. A
+// chunk cut short by its deadline is split: the next try covers a quarter of
+// its keys, down to the minimum. The zero value starts at
+// partitionMoveChunkKeys within [partitionMoveMinChunkKeys,
+// partitionMoveMaxChunkKeys].
+type moveChunkSizer struct {
+	keys, minKeys, maxKeys int
+	target                 time.Duration
+}
+
+func (c *moveChunkSizer) init() {
+	if c.minKeys <= 0 {
+		c.minKeys = partitionMoveMinChunkKeys
+	}
+	if c.maxKeys < c.minKeys {
+		c.maxKeys = max(c.minKeys, partitionMoveMaxChunkKeys)
+	}
+	if c.target <= 0 {
+		c.target = partitionMoveChunkTarget
+	}
+	if c.keys <= 0 {
+		c.keys = partitionMoveChunkKeys
+	}
+	c.keys = min(max(c.keys, c.minKeys), c.maxKeys)
+}
+
+// size returns the next chunk's size.
+func (c *moveChunkSizer) size() int {
+	c.init()
+	return c.keys
+}
+
+// observe adjusts the size after a chunk that covered keys keys in elapsed:
+// towards the target duration, by at most a factor of two either way. A
+// short last chunk only lowers the size.
+func (c *moveChunkSizer) observe(keys int, elapsed time.Duration) {
+	c.init()
+	if keys <= 0 {
+		return
+	}
+	want := 2 * keys
+	if elapsed > 0 {
+		want = int(float64(keys) * float64(c.target) / float64(elapsed))
+	}
+	if keys < c.keys {
+		want = min(want, c.keys) // a short chunk says little about a full one
+	}
+	c.keys = min(max(want, c.keys/2, c.minKeys), 2*c.keys, c.maxKeys)
+}
+
+// split shrinks the size after a chunk timed out, and reports false when
+// it was already the smallest.
+func (c *moveChunkSizer) split() bool {
+	c.init()
+	if c.keys <= c.minKeys {
+		return false
+	}
+	c.keys = max(c.keys/4, c.minKeys)
+	return true
+}
+
+// logKey renders a key for a log line: quoted, truncated to 64 bytes.
+func logKey(key []byte) string {
+	if key == nil {
+		return "(start)"
+	}
+	const limit = 64
+	if len(key) > limit {
+		return fmt.Sprintf("%q...", key[:limit])
+	}
+	return fmt.Sprintf("%q", key)
 }
 
 func (s *Store) retirementHook(ctx context.Context, step string, p postgres.KVEventsPartition) error {

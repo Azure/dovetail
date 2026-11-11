@@ -49,7 +49,54 @@ const (
 	// that up to about 11 leaves, measured on PostgreSQL 18: 47 locks at 8,
 	// 79 (15 of them in the shared lock table) at 16. Six filled partitions,
 	// the current one and two ahead stay within it.
+	//
+	// Filled leaves are of two kinds. Those above the compacted revision C
+	// are held by compaction's lag; their count is the lag over the width,
+	// and widening new leaves is what keeps it down. Those wholly below C are
+	// retirement's backlog: retirement can take them now and drains them at
+	// up to partitionRetirePerPass a pass once it works, and a wider new leaf
+	// does not shrink that backlog. It only holds its own rows longer once
+	// retirement recovers, since a leaf retires only when C passes its upper
+	// bound: with unbounded doubling, an hour's stall left leaves 64 times
+	// the base width, hours of writes each, filling and kept long after the
+	// stall. So the backlog doubles widths at most
+	// partitionMaxBacklogDoublings times: while retirement fails, the leaf
+	// count first grows linearly, at an eighth of the base rate (a leaf per
+	// 20 minutes of writes), and each leaf created then holds at most 20
+	// minutes of writes past recovery.
+	//
+	// That growth must stop before the shared lock table runs out: it holds
+	// max_locks_per_transaction x (max_connections + max_prepared_transactions)
+	// locks, 6,400 by default, and a full table fails every session, writers
+	// included ("out of shared memory"). At 7 + 4 per leaf, 80 leaves would
+	// cost a point read about 330 locks, and some 20 concurrent reads would
+	// exhaust the defaults, a day or two into a stalled retirement (a long
+	// transaction blocking DETACH CONCURRENTLY is enough). So beyond
+	// partitionLockBudget filled leaves every further filled leaf doubles
+	// the width, whatever holds it, up to partitionBudgetMaxWidth: the leaf
+	// count then grows only logarithmically in the stall's length (about 25
+	// leaves after a week at 200k/s), at the price of disk, since the leaves
+	// created then are hours to days of writes wide and stay until C passes
+	// them after recovery. Running out of disk is slower and more visible
+	// than running out of lock slots; the maintainer warns when the budget
+	// is reached (kv_events_filled_partitions and
+	// kv_events_backlog_partitions show it), and retirement failure is
+	// logged as an error.
 	partitionMaxLive = 6
+	// partitionMaxBacklogDoublings caps the doublings the retirement backlog
+	// (filled leaves below the compacted revision) causes within the lock
+	// budget; see partitionMaxLive.
+	partitionMaxBacklogDoublings = 3
+	// partitionLockBudget is the number of filled leaves beyond which every
+	// further filled leaf doubles the width: with the current leaf and two
+	// ahead, 19 leaves and about 83 locks per point read, so that some 75
+	// concurrent unpruned reads fit the default shared lock table. See
+	// partitionMaxLive.
+	partitionLockBudget = 16
+	// partitionBudgetMaxWidth caps widths beyond the lock budget: 2^44
+	// revisions, about 2.8 years at 200k/s, so the doubling, not the cap,
+	// bounds the leaf count.
+	partitionBudgetMaxWidth int64 = 1 << 44
 	// partitionRateHalfLife is the half-life of the write-rate estimate.
 	partitionRateHalfLife = 30 * time.Second
 )
@@ -83,16 +130,28 @@ func (r *partitionRate) observe(now time.Time, revision int64) float64 {
 }
 
 // partitionWidth returns the width of the next partition at rate revisions
-// per second with filled tier-0 partitions: about partitionWidthWindow of
-// writes, doubled for each filled partition beyond two below
-// partitionMaxLive, so that while partitions are not retired their count
-// grows only logarithmically once near the cap.
-func partitionWidth(rate float64, filled int, minWidth int64) int64 {
+// per second with filled tier-0 partitions, backlog of them wholly below the
+// compacted revision: about partitionWidthWindow of writes, doubled for each
+// filled partition beyond two below partitionMaxLive, so that while
+// compaction holds partitions their count grows only logarithmically once
+// near the cap. Within the lock budget the backlog's share of the doublings
+// is capped at partitionMaxBacklogDoublings; beyond partitionLockBudget
+// filled partitions each one more doubles the width again, up to
+// partitionBudgetMaxWidth (see partitionMaxLive).
+func partitionWidth(rate float64, filled, backlog int, minWidth int64) int64 {
 	width := max(minWidth, int64(rate*partitionWidthWindow.Seconds()))
-	for over := filled - (partitionMaxLive - 2); over > 0 && width < partitionMaxWidth; over-- {
+	over := max(0, filled-(partitionMaxLive-2))
+	held := max(0, filled-backlog-(partitionMaxLive-2)) // beyond the cap without the backlog
+	doublings := held + min(over-held, partitionMaxBacklogDoublings)
+	maxWidth := partitionMaxWidth
+	if filled > partitionLockBudget {
+		doublings += filled - partitionLockBudget
+		maxWidth = partitionBudgetMaxWidth
+	}
+	for ; doublings > 0 && width < maxWidth; doublings-- {
 		width *= 2
 	}
-	return min(max(width, minWidth), partitionMaxWidth)
+	return min(max(width, minWidth), maxWidth)
 }
 
 // partitionLead returns how far the horizon should be ahead of the highest
@@ -123,6 +182,7 @@ type partitionPlan struct {
 	rate                      float64 // revisions per second
 	reserved, horizon, demand int64
 	filled                    int // partitions starting at or below reserved
+	backlog                   int // filled partitions wholly below the compacted revision
 	minWidth, leadOverride    int64
 	fixedWidth                int64 // tests and benchmarks: every width
 	// block is the largest reservation extension the sequencer can ask
@@ -146,7 +206,7 @@ func (p partitionPlan) next() int64 {
 	if p.fixedWidth > 0 {
 		return p.fixedWidth
 	}
-	return partitionWidth(p.rate, p.filled, p.minWidth)
+	return partitionWidth(p.rate, p.filled, p.backlog, p.minWidth)
 }
 
 // partitionMaintainerState is the Store's maintainer state and metrics.
@@ -158,8 +218,12 @@ type partitionMaintainerState struct {
 	// stalls counts reservation attempts the horizon refused.
 	stalls atomic.Int64
 	// live is the number of tier-0 partitions, headroom the horizon's lead
-	// over the highest reserved revision (horizon-1-reserved), as last seen.
-	live, headroom atomic.Int64
+	// over the highest reserved revision (horizon-1-reserved), and filled
+	// and backlog the filled partitions and those of them wholly below the
+	// compacted revision, as last seen. overBudget is whether filled was
+	// last above partitionLockBudget.
+	live, headroom, filled, backlog atomic.Int64
+	overBudget                      atomic.Bool
 	// created and failures count partitions created and failed attempts;
 	// consecutiveFailures the failed attempts since the last success.
 	created, failures, consecutiveFailures atomic.Int64
@@ -230,13 +294,14 @@ func (s *Store) maintainPartitions(ctx context.Context, pg *postgres.Backend, ra
 	}
 	perSec := rate.observe(time.Now(), status.ReservedThrough)
 	plan := partitionPlan{rate: perSec, reserved: status.ReservedThrough, horizon: status.Horizon, demand: p.demand.Load(),
-		filled: status.FilledPartitions, minWidth: minWidth, leadOverride: p.lead, block: partitionExtensionBound(s.sequenceBumpSize)}
+		filled: status.FilledPartitions, backlog: status.BacklogPartitions, minWidth: minWidth, leadOverride: p.lead, block: partitionExtensionBound(s.sequenceBumpSize)}
 	if fixed := max(postgres.KVEventsFixedPartitionWidth(), p.fixedWidth); fixed > 0 {
 		// Tests and benchmarks: every leaf this wide, two of them ahead.
 		plan.fixedWidth, plan.leadOverride = fixed, max(p.lead, 2*fixed)
 	}
 	p.live.Store(int64(status.LivePartitions))
 	p.headroom.Store(status.Horizon - 1 - status.ReservedThrough)
+	s.observeLockBudget(ctx, status)
 	for width := plan.next(); width > 0 && ctx.Err() == nil; width = plan.next() {
 		if hold := p.hold.Load(); hold != nil {
 			select {
@@ -265,6 +330,28 @@ func (s *Store) maintainPartitions(ctx context.Context, pg *postgres.Backend, ra
 		p.live.Store(int64(status.LivePartitions))
 		p.headroom.Store(status.Horizon - 1 - status.ReservedThrough)
 	}
+}
+
+// observeLockBudget records the filled and backlog partition counts and
+// warns when the filled ones exceed partitionLockBudget, from where on each
+// new partition is twice as wide as the last (see partitionMaxLive), and
+// again once they are back within it.
+func (s *Store) observeLockBudget(ctx context.Context, status postgres.KVEventsPartitionStatus) {
+	p := &s.partitions
+	p.filled.Store(int64(status.FilledPartitions))
+	p.backlog.Store(int64(status.BacklogPartitions))
+	over := status.FilledPartitions > partitionLockBudget
+	if over == p.overBudget.Swap(over) {
+		return
+	}
+	if over {
+		logger.WarnContext(ctx, "kv_events filled partitions exceed the lock budget; new partitions double in width until retirement catches up",
+			"filled", status.FilledPartitions, "backlog", status.BacklogPartitions, "budget", partitionLockBudget,
+			"compacted", status.CompactedRevision, "reserved_through", status.ReservedThrough)
+		return
+	}
+	logger.InfoContext(ctx, "kv_events filled partitions back within the lock budget",
+		"filled", status.FilledPartitions, "backlog", status.BacklogPartitions, "budget", partitionLockBudget)
 }
 
 // partitionEscalation is how many consecutive failed passes make the
