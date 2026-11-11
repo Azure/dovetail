@@ -80,7 +80,7 @@ func (tx *rangeTimeoutTx) sendRange(ctx context.Context, sql string, args []any)
 	batch := &pgx.Batch{}
 	batch.Queue(rangeTimeoutSQL, budget, admin)
 	batch.Queue(sql, args...)
-	results := tx.Tx.SendBatch(ctx, batch)
+	results := tx.SendBatch(ctx, batch)
 	var loaded int64
 	if err := results.QueryRow().Scan(&loaded, nil, nil); err != nil {
 		_ = results.Close()

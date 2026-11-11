@@ -644,11 +644,8 @@ func TestDrainFlush_SingleCommand(t *testing.T) {
 	require.Equal(t, 1, batchLen)
 
 	// Simulate Phase 2: non-blocking drain — channel is empty.
-	if _, ok := e.inbox.pop(); ok {
-		t.Fatal("channel should be empty")
-	} else {
-		// Good — channel empty, drain would complete immediately.
-	}
+	_, ok := e.inbox.pop()
+	require.False(t, ok, "channel should be empty")
 
 	// Verify the batch has the command and is ready to flush.
 	e.batchMu.Lock()

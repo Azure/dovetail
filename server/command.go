@@ -1537,26 +1537,6 @@ func (cq *CommandQueue) prefetchMetadataOnly(ctx context.Context, txn transactio
 	return prefetched, nil
 }
 
-// backendEventPool provides reusable backend.Event structs to reduce allocations.
-// The Key and Value slices are allocated fresh each time, but the struct shell is reused.
-var backendEventPool = sync.Pool{
-	New: func() any {
-		return &backend.Event{}
-	},
-}
-
-// returnBackendEvent returns a backend.Event to the pool for reuse.
-// The caller MUST NOT use the event after calling this function.
-func returnBackendEvent(e *backend.Event) {
-	if e == nil {
-		return
-	}
-	// Clear references to allow Key/Value to be GC'd
-	e.Key = nil
-	e.Value = nil
-	backendEventPool.Put(e)
-}
-
 // metricsLogger periodically logs command queue metrics
 func (cq *CommandQueue) metricsLogger() {
 	ticker := time.NewTicker(commandQueueMetricsIntervalSec * time.Second)
