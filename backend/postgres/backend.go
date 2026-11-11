@@ -1193,14 +1193,26 @@ func (b *Backend) GetLatestEventDirect(ctx context.Context, key []byte) (*backen
 // Returns (event, error). Returns (nil, nil) if no event found at or before the revision.
 func (b *Backend) GetEventAtRevisionDirect(ctx context.Context, key []byte, revision int64) (*backend.Event, error) {
 	var event backend.Event
-	err := b.queryRangeRow(ctx, `
+	query := `
 		SELECT event_id, revision, key, value, event_type,
 		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
 		FROM kv_events
 		WHERE key = $1 AND revision <= $2
 		ORDER BY revision DESC, event_id DESC
 		LIMIT 1
-	`, key, revision).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
+	`
+	if b.KVEventsRangePartitioned() {
+		// Split by tier (see rangeLatestAtSQL).
+		query = rangeLatestAtSQL(`
+		SELECT l.event_id, l.revision, l.key, l.value, l.event_type,
+		       COALESCE(l.lease_id, 0), l.create_revision, l.mod_revision, l.version, COALESCE(l.prev_event_id, 0)
+		FROM (SELECT e.event_id, e.revision, e.key, e.value, e.event_type, e.lease_id, e.create_revision, e.mod_revision, e.version, e.prev_event_id
+			FROM kv_events e
+			WHERE e.key = $1 AND e.revision <= $2
+			ORDER BY e.revision DESC, e.event_id DESC
+			LIMIT 1) l`)
+	}
+	err := b.queryRangeRow(ctx, query, key, revision).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
 		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
 
 	if errors.Is(err, pgx.ErrNoRows) {

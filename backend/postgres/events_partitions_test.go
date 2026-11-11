@@ -480,3 +480,73 @@ func TestCommitPlanPrevRevisionValues(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx, `SELECT prev_revision FROM kv_events WHERE key = 'x' AND revision = 302`).Scan(&fallback))
 	require.Equal(t, int64(100), fallback)
 }
+
+// TestRangeLatestAtSQL checks that the range layout splits the safe-latest
+// CTE's latest-at probe by tier in both of its forms and in the count query,
+// and that other layouts keep their statements.
+func TestRangeLatestAtSQL(t *testing.T) {
+	t.Parallel()
+	opts := &backend.RangeQueryOptions{StartKey: []byte("a"), EndKey: []byte("b"), CountOnly: true}
+	count, _ := buildCountQuery(opts, 42)
+	paged, _ := buildDirectLatestQuery(&backend.RangeQueryOptions{StartKey: []byte("a"), EndKey: []byte("b"), Limit: 10}, 42)
+	tests := []struct {
+		name string
+		sql  string
+	}{
+		{"count", count},
+		{"unordered CTE", buildSafeLatestCTE(3, true, false)},
+		{"ordered CTE", buildSafeLatestCTE(3, true, true)},
+		{"paged", paged},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Contains(t, tt.sql, "ORDER BY e.revision DESC, e.event_id DESC")
+			assert.Equal(t, tt.sql, rangeLookupSQL(false, tt.sql), "other layouts are unchanged")
+			got := rangeLookupSQL(true, tt.sql)
+			assert.Equal(t, 1, strings.Count(got, "e.tier = 0 AND e.key = current.key"), got)
+			assert.Equal(t, 1, strings.Count(got, "e.tier = 1 AND e.key = current.key"), got)
+			assert.Contains(t, got, "ORDER BY u.revision DESC, u.event_id DESC LIMIT 1")
+		})
+	}
+	// GetEventAtRevisionDirect's probe, on a parameter key, is split too.
+	getAt := `SELECT e.event_id, e.revision, e.value FROM kv_events e WHERE e.key = $1 AND e.revision <= $2 ORDER BY e.revision DESC, e.event_id DESC LIMIT 1`
+	assert.Contains(t, rangeLatestAtSQL(getAt), "e.tier = 1 AND e.key = $1 AND e.revision <= $2")
+	// A probe without the ordering columns is left alone.
+	probe := `SELECT e.value FROM kv_events e WHERE e.key = l.key AND e.revision <= $2 ORDER BY e.revision DESC, e.event_id DESC LIMIT 1`
+	assert.Equal(t, probe, rangeLatestAtSQL(probe))
+}
+
+// TestRangeLatestAtReadsRetainedTier runs latest-at reads whose answer lies
+// in kv_events_retained: a key whose newest event at or before r was moved
+// there, and which was written again after r in a tier-0 leaf. Both the
+// count at a safe revision and GetEventAtRevisionDirect must find it.
+func TestRangeLatestAtReadsRetainedTier(t *testing.T) {
+	t.Parallel()
+	f := newRetirementFixture(t)
+	ctx := t.Context()
+	b := &Backend{pool: f.pool, readPool: f.pool, kvEventsLayout: kvEventsLayoutRangePartitioned}
+	f.write("k/retained", 5, false)
+	f.write("k/live", 6, false)
+	// Survivors of the first leaf move to the retained tier.
+	_, err := f.pool.Exec(ctx, `UPDATE kv_events SET tier = 1 WHERE tier = 0 AND revision < 10`)
+	require.NoError(t, err)
+	f.write("k/live", w+5, false)
+	r := w + 10
+	f.write("k/retained", r+1, false) // kv_latest is now ahead of r
+	f.write("k/live", r+2, false)
+
+	count, err := b.queryRangeCount(ctx, &backend.RangeQueryOptions{StartKey: []byte("k/"), EndKey: []byte("k0"), CountOnly: true}, r)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), count, "both keys existed at r")
+
+	ev, err := b.GetEventAtRevisionDirect(ctx, []byte("k/retained"), r)
+	require.NoError(t, err)
+	require.NotNil(t, ev, "the event at r is in the retained tier")
+	require.Equal(t, int64(5), ev.Revision)
+	require.Equal(t, "k/retained@5", string(ev.Value))
+	ev, err = b.GetEventAtRevisionDirect(ctx, []byte("k/live"), r)
+	require.NoError(t, err)
+	require.NotNil(t, ev)
+	require.Equal(t, w+5, ev.Revision, "the newer tier-0 event wins over the retained one")
+}
