@@ -16,8 +16,8 @@ import (
 // The kv_events partition maintainer keeps the range layout's horizon (the
 // exclusive upper bound of its tier-0 partitions) ahead of reservations.
 // One runs per revision term on the leader, next to the background
-// compaction worker. It creates partitions only: compaction still deletes
-// rows inside them until partition retirement exists.
+// compaction worker. It creates partitions only; partition retirement
+// (partition_retirement.go) removes them once compaction has passed them.
 //
 // Reservations never reach past the horizon (ReserveRevisions refuses with
 // ErrRevisionHorizon and the sequencer waits), so a maintainer that falls
@@ -103,12 +103,32 @@ func partitionLead(rate float64, minWidth int64) int64 {
 	return max(2*minWidth, int64(rate*partitionLeadWindow.Seconds()))
 }
 
+// partitionMaxExtensionBlock caps the block partitionExtensionBound
+// considers, so the lead cannot overflow.
+const partitionMaxExtensionBlock int64 = 1 << 36
+
+// partitionExtensionBound is the largest reservation extension a sequencer
+// with reservation block bump (Options.SequenceBumpSize; 0 means the
+// controller's default) asks for: an adaptive extension grows to
+// fencedRevisionMaxBlockFactor blocks.
+func partitionExtensionBound(bump int64) int64 {
+	if bump <= 0 {
+		bump = defaultRevisionReservationBlock
+	}
+	return min(bump, partitionMaxExtensionBlock) * fencedRevisionMaxBlockFactor
+}
+
 // partitionPlan is the maintainer's view of the partitions.
 type partitionPlan struct {
 	rate                      float64 // revisions per second
 	reserved, horizon, demand int64
 	filled                    int // partitions starting at or below reserved
 	minWidth, leadOverride    int64
+	fixedWidth                int64 // tests and benchmarks: every width
+	// block is the largest reservation extension the sequencer can ask
+	// for (fencedRevisionMaxBlockFactor reservation blocks): the lead never
+	// falls below it, so an extension never waits for a new leaf.
+	block int64
 }
 
 // next returns the width of the next partition to create, or 0 when the
@@ -119,8 +139,12 @@ func (p partitionPlan) next() int64 {
 	if p.leadOverride > 0 {
 		lead = p.leadOverride
 	}
+	lead = max(lead, p.block)
 	if p.horizon >= max(p.reserved+1+lead, p.demand) {
 		return 0
+	}
+	if p.fixedWidth > 0 {
+		return p.fixedWidth
 	}
 	return partitionWidth(p.rate, p.filled, p.minWidth)
 }
@@ -140,10 +164,11 @@ type partitionMaintainerState struct {
 	// consecutiveFailures the failed attempts since the last success.
 	created, failures, consecutiveFailures atomic.Int64
 
-	// Tests: minWidth overrides partitionMinWidth, lead the lead, and while
-	// hold is non-nil the maintainer creates nothing until it is closed.
-	minWidth, lead int64
-	hold           atomic.Pointer[chan struct{}]
+	// Tests: minWidth overrides partitionMinWidth, lead the lead, fixedWidth
+	// fixes every width, and while hold is non-nil the maintainer creates
+	// nothing until it is closed.
+	minWidth, lead, fixedWidth int64
+	hold                       atomic.Pointer[chan struct{}]
 
 	retirement partitionRetirementState
 }
@@ -205,7 +230,11 @@ func (s *Store) maintainPartitions(ctx context.Context, pg *postgres.Backend, ra
 	}
 	perSec := rate.observe(time.Now(), status.ReservedThrough)
 	plan := partitionPlan{rate: perSec, reserved: status.ReservedThrough, horizon: status.Horizon, demand: p.demand.Load(),
-		filled: status.FilledPartitions, minWidth: minWidth, leadOverride: p.lead}
+		filled: status.FilledPartitions, minWidth: minWidth, leadOverride: p.lead, block: partitionExtensionBound(s.sequenceBumpSize)}
+	if fixed := max(postgres.KVEventsFixedPartitionWidth(), p.fixedWidth); fixed > 0 {
+		// Tests and benchmarks: every leaf this wide, two of them ahead.
+		plan.fixedWidth, plan.leadOverride = fixed, max(p.lead, 2*fixed)
+	}
 	p.live.Store(int64(status.LivePartitions))
 	p.headroom.Store(status.Horizon - 1 - status.ReservedThrough)
 	for width := plan.next(); width > 0 && ctx.Err() == nil; width = plan.next() {

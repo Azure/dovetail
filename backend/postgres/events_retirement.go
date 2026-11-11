@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -25,7 +26,9 @@ import (
 //     and each statement sees a row either in P or in the retained partition,
 //     never both or neither.
 //  2. The move check (KVEventsMoveCheckSQL): no survivor is still in P.
-//  3. P is detached and dropped.
+//  3. DETACH PARTITION ... CONCURRENTLY, outside any transaction and the
+//     guard, then DROP TABLE, on a dedicated connection holding the
+//     partition advisory lock (RetireKVEventsPartition).
 //
 // Leaves retire strictly lowest first, so the retained partition only holds
 // revisions below the lowest tier-0 leaf. Retirement is correct whichever
@@ -33,14 +36,28 @@ import (
 // order and the move check, and each stays true once true.
 //
 // kv_events_partition_log records each leaf's state: attached, moving,
-// moved, and then those of its detach.
+// moved, detaching, detached, dropped. ReconcileKVEventsPartitions, run when
+// a maintainer starts, finalizes a detach left pending and drops leaves
+// detached but not dropped.
 
 // Partition log states.
 const (
-	KVEventsPartitionAttached = "attached"
-	KVEventsPartitionMoving   = "moving"
-	KVEventsPartitionMoved    = "moved"
+	KVEventsPartitionAttached  = "attached"
+	KVEventsPartitionMoving    = "moving"
+	KVEventsPartitionMoved     = "moved"
+	KVEventsPartitionDetaching = "detaching"
+	KVEventsPartitionDetached  = "detached"
+	KVEventsPartitionDropped   = "dropped"
 )
+
+// kvEventsPartitionLockKey is the session advisory lock that serializes
+// partition DDL outside the epoch guard (detach, finalize, drop) across
+// processes.
+const kvEventsPartitionLockKey = `SELECT pg_try_advisory_lock(hashtextextended('dovetail:kv_events_partitions', 0))`
+
+// ErrKVEventsPartitionBusy reports that another process holds the partition
+// advisory lock.
+var ErrKVEventsPartitionBusy = errors.New("kv_events partition DDL is running elsewhere")
 
 // KVEventsPartition is one tier-0 leaf.
 type KVEventsPartition struct {
@@ -204,6 +221,169 @@ func (b *Backend) SetKVEventsPartitionState(ctx context.Context, name, state str
 		return fmt.Errorf("failed to record kv_events partition %s as %s: %w", name, state, err)
 	}
 	return nil
+}
+
+// kvEventsPartitionConn opens a dedicated connection that holds the
+// partition advisory lock, for DDL that cannot run in a transaction block.
+// The lock is a session lock: it is released with the connection, also on a
+// crash.
+func (b *Backend) kvEventsPartitionConn(ctx context.Context) (*pgx.Conn, error) {
+	conn, err := pgx.ConnectConfig(ctx, b.pool.Config().ConnConfig.Copy())
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect for kv_events partition DDL: %w", err)
+	}
+	var locked bool
+	if err := conn.QueryRow(ctx, kvEventsPartitionLockKey).Scan(&locked); err != nil || !locked {
+		_ = conn.Close(context.Background())
+		if err != nil {
+			return nil, fmt.Errorf("failed to take the kv_events partition lock: %w", err)
+		}
+		return nil, ErrKVEventsPartitionBusy
+	}
+	return conn, nil
+}
+
+// KVEventsDetachOptions bounds a detach. Zero values take defaults.
+//
+// There is no lock_timeout: it would also cut short the second phase, which
+// waits for every transaction that holds a lock on kv_events, and leave the
+// detach pending behind any long reader. The first phase's SHARE UPDATE
+// EXCLUSIVE request on kv_events conflicts only with DDL, VACUUM and ANALYZE,
+// so while it waits it blocks no read or write.
+type KVEventsDetachOptions struct {
+	// Timeout bounds the whole detach (default 5 minutes). A detach cut
+	// short in its second phase is left pending, for
+	// ReconcileKVEventsPartitions.
+	Timeout time.Duration
+	// hook, set by tests, runs after the named step.
+	hook func(step string) error
+}
+
+// RetireKVEventsPartition detaches the moved tier-0 partition p with DETACH
+// PARTITION CONCURRENTLY and drops it, on a dedicated connection holding the
+// partition advisory lock, and returns how long the detach took. The caller
+// has moved p's survivors and passed the move check; p must be the lowest
+// tier-0 partition.
+func (b *Backend) RetireKVEventsPartition(ctx context.Context, p KVEventsPartition, opts KVEventsDetachOptions) (time.Duration, error) {
+	if opts.Timeout <= 0 {
+		opts.Timeout = 5 * time.Minute
+	}
+	hook := func(step string) error {
+		if opts.hook != nil {
+			return opts.hook(step)
+		}
+		if b.retireHook != nil {
+			return b.retireHook(step)
+		}
+		return nil
+	}
+	conn, err := b.kvEventsPartitionConn(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	if err := b.SetKVEventsPartitionState(ctx, p.Name, KVEventsPartitionDetaching); err != nil {
+		return 0, err
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf(`SET statement_timeout = '%dms'`, opts.Timeout.Milliseconds())); err != nil {
+		return 0, fmt.Errorf("failed to bound the detach: %w", err)
+	}
+	if err := hook("detach"); err != nil {
+		return 0, err
+	}
+	started := time.Now()
+	if _, err := conn.Exec(ctx, `ALTER TABLE `+kvEventsLivePartition+` DETACH PARTITION `+pgx.Identifier{p.Name}.Sanitize()+` CONCURRENTLY`); err != nil {
+		return time.Since(started), fmt.Errorf("failed to detach kv_events partition %s: %w", p.Name, err)
+	}
+	waited := time.Since(started)
+	if err := b.SetKVEventsPartitionState(ctx, p.Name, KVEventsPartitionDetached); err != nil {
+		return waited, err
+	}
+	if err := hook("detached"); err != nil {
+		return waited, err
+	}
+	if err := dropDetachedKVEventsPartition(ctx, conn, p.Name); err != nil {
+		return waited, err
+	}
+	return waited, b.SetKVEventsPartitionState(ctx, p.Name, KVEventsPartitionDropped)
+}
+
+// dropDetachedKVEventsPartition drops a detached partition. It refuses a
+// table that is still a partition of kv_events.
+func dropDetachedKVEventsPartition(ctx context.Context, conn *pgx.Conn, name string) error {
+	var attached bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = to_regclass($1) AND inhparent = to_regclass($2))`, name, kvEventsLivePartition).Scan(&attached); err != nil {
+		return fmt.Errorf("failed to inspect kv_events partition %s: %w", name, err)
+	}
+	if attached {
+		return fmt.Errorf("kv_events partition %s is still attached", name)
+	}
+	if _, err := conn.Exec(ctx, `DROP TABLE IF EXISTS `+pgx.Identifier{name}.Sanitize()); err != nil {
+		return fmt.Errorf("failed to drop detached kv_events partition %s: %w", name, err)
+	}
+	return nil
+}
+
+// KVEventsReconciliation reports what ReconcileKVEventsPartitions did.
+type KVEventsReconciliation struct {
+	Finalized, Dropped []string
+}
+
+// ReconcileKVEventsPartitions finishes retirements a crash or cancellation
+// interrupted: it finalizes a detach left pending (ALTER TABLE ... DETACH
+// PARTITION ... FINALIZE) and drops every partition the log records as
+// detaching or detached that is no longer attached. A partition whose detach
+// never started stays attached, and retirement simply runs again.
+func (b *Backend) ReconcileKVEventsPartitions(ctx context.Context) (KVEventsReconciliation, error) {
+	var done KVEventsReconciliation
+	conn, err := b.kvEventsPartitionConn(ctx)
+	if err != nil {
+		return done, err
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	// FINALIZE waits like a detach's second phase.
+	if _, err := conn.Exec(ctx, `SET statement_timeout = '300000ms'`); err != nil {
+		return done, fmt.Errorf("failed to bound the reconciliation: %w", err)
+	}
+	rows, err := conn.Query(ctx, `SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+		WHERE i.inhparent = to_regclass($1) AND i.inhdetachpending`, kvEventsLivePartition)
+	if err != nil {
+		return done, fmt.Errorf("failed to list pending kv_events detaches: %w", err)
+	}
+	pending, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return done, fmt.Errorf("failed to list pending kv_events detaches: %w", err)
+	}
+	for _, name := range pending {
+		if _, err := conn.Exec(ctx, `ALTER TABLE `+kvEventsLivePartition+` DETACH PARTITION `+pgx.Identifier{name}.Sanitize()+` FINALIZE`); err != nil {
+			return done, fmt.Errorf("failed to finalize the detach of kv_events partition %s: %w", name, err)
+		}
+		if err := b.SetKVEventsPartitionState(ctx, name, KVEventsPartitionDetached); err != nil {
+			return done, err
+		}
+		done.Finalized = append(done.Finalized, name)
+	}
+	rows, err = conn.Query(ctx, `SELECT l.name FROM `+kvEventsPartitionLog+` l
+		WHERE l.state IN ($1, $2)
+		  AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = to_regclass(l.name) AND i.inhparent = to_regclass($3))
+		ORDER BY l.lo`, KVEventsPartitionDetaching, KVEventsPartitionDetached, kvEventsLivePartition)
+	if err != nil {
+		return done, fmt.Errorf("failed to list detached kv_events partitions: %w", err)
+	}
+	detached, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return done, fmt.Errorf("failed to list detached kv_events partitions: %w", err)
+	}
+	for _, name := range detached {
+		if err := dropDetachedKVEventsPartition(ctx, conn, name); err != nil {
+			return done, err
+		}
+		if err := b.SetKVEventsPartitionState(ctx, name, KVEventsPartitionDropped); err != nil {
+			return done, err
+		}
+		done.Dropped = append(done.Dropped, name)
+	}
+	return done, nil
 }
 
 // IsKVEventsMoveConflict reports whether err is the serialization failure a

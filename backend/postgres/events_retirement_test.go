@@ -353,3 +353,124 @@ func TestKVEventsMoveUnderRepeatableRead(t *testing.T) {
 	require.Equal(t, before, f.history(f.pool, c, c+4), "new statements read the same history")
 	require.NoError(t, reader.Commit(ctx))
 }
+
+// TestKVEventsCrashBetweenDetachAndDrop stops a retirement after the detach
+// (as a crash would) and checks that reconciliation drops the detached
+// partition.
+func TestKVEventsCrashBetweenDetachAndDrop(t *testing.T) {
+	t.Parallel()
+	f := newRetirementFixture(t)
+	ctx := t.Context()
+	p := f.lowest()
+	_, err := f.b.RetireKVEventsPartition(ctx, p, KVEventsDetachOptions{hook: func(step string) error {
+		if step == "detached" {
+			return errors.New("crashed")
+		}
+		return nil
+	}})
+	require.ErrorContains(t, err, "crashed")
+	var exists, attached bool
+	var state string
+	require.NoError(t, f.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL, EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = to_regclass($1)),
+		(SELECT state FROM kv_events_partition_log WHERE name = $1)`, p.Name).Scan(&exists, &attached, &state))
+	require.True(t, exists)
+	require.False(t, attached)
+	require.Equal(t, KVEventsPartitionDetached, state)
+
+	done, err := f.b.ReconcileKVEventsPartitions(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []string{p.Name}, done.Dropped)
+	require.NoError(t, f.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL, (SELECT state FROM kv_events_partition_log WHERE name = $1)`, p.Name).Scan(&exists, &state))
+	require.False(t, exists)
+	require.Equal(t, KVEventsPartitionDropped, state)
+	done, err = f.b.ReconcileKVEventsPartitions(ctx)
+	require.NoError(t, err)
+	require.Empty(t, done.Dropped, "reconciliation is idempotent")
+}
+
+// TestKVEventsCancelledDetachIsFinalized cancels a detach while its second
+// phase waits for an older transaction, leaving the partition pending, and
+// checks that reconciliation finalizes and drops it.
+func TestKVEventsCancelledDetachIsFinalized(t *testing.T) {
+	t.Parallel()
+	f := newRetirementFixture(t)
+	ctx := t.Context()
+	p := f.lowest()
+	holder, err := f.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = holder.Rollback(context.Background()) }()
+	_, err = holder.Exec(ctx, `SELECT count(*) FROM kv_events`)
+	require.NoError(t, err)
+
+	detachCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	detached := make(chan error, 1)
+	go func() {
+		_, err := f.b.RetireKVEventsPartition(detachCtx, p, KVEventsDetachOptions{})
+		detached <- err
+	}()
+	// Wait for the detach to reach its second phase: the partition is pending.
+	require.Eventually(t, func() bool {
+		var pending bool
+		_ = f.pool.QueryRow(ctx, `SELECT inhdetachpending FROM pg_inherits WHERE inhrelid = to_regclass($1)`, p.Name).Scan(&pending)
+		return pending
+	}, 10*time.Second, 20*time.Millisecond)
+	// Cancel it, as pg_cancel_backend or a statement timeout would.
+	var cancelled bool
+	require.NoError(t, f.pool.QueryRow(ctx, `SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE query LIKE '%DETACH PARTITION%CONCURRENTLY%' AND pid <> pg_backend_pid()`).Scan(&cancelled))
+	require.True(t, cancelled)
+	require.Error(t, <-detached)
+	partitions, err := f.b.KVEventsTierZeroPartitions(ctx)
+	require.NoError(t, err)
+	require.True(t, partitions[0].Pending, "the cancelled detach is left pending")
+	require.NoError(t, holder.Commit(ctx))
+
+	// What a restarted maintainer runs first.
+	done, err := f.b.ReconcileKVEventsPartitions(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []string{p.Name}, done.Finalized)
+	require.Equal(t, []string{p.Name}, done.Dropped)
+	var exists bool
+	require.NoError(t, f.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, p.Name).Scan(&exists))
+	require.False(t, exists)
+}
+
+// TestKVEventsPartitionLockSerializesDDL checks that partition DDL outside
+// the guard runs in one session at a time.
+func TestKVEventsPartitionLockSerializesDDL(t *testing.T) {
+	t.Parallel()
+	f := newRetirementFixture(t)
+	ctx := t.Context()
+	conn, err := f.b.kvEventsPartitionConn(ctx)
+	require.NoError(t, err)
+	_, err = f.b.ReconcileKVEventsPartitions(ctx)
+	require.ErrorIs(t, err, ErrKVEventsPartitionBusy)
+	_, err = f.b.RetireKVEventsPartition(ctx, f.lowest(), KVEventsDetachOptions{})
+	require.ErrorIs(t, err, ErrKVEventsPartitionBusy)
+	require.NoError(t, conn.Close(ctx))
+	_, err = f.b.ReconcileKVEventsPartitions(ctx)
+	require.NoError(t, err)
+}
+
+// TestKVEventsRetirePartition retires the lowest leaf through the real
+// detach and drop, and checks the reads at or after c and the log.
+func TestKVEventsRetirePartition(t *testing.T) {
+	t.Parallel()
+	f := newRetirementFixture(t)
+	ctx := t.Context()
+	c := survivorFixture(f)
+	head := c + 4
+	before := f.history(f.pool, c, head)
+	p := f.lowest()
+	require.Positive(t, f.move(p, c))
+	_, err := f.b.RetireKVEventsPartition(ctx, p, KVEventsDetachOptions{})
+	require.NoError(t, err)
+	require.Equal(t, before, f.history(f.pool, c, head))
+	var state string
+	require.NoError(t, f.pool.QueryRow(ctx, `SELECT state FROM kv_events_partition_log WHERE name = $1`, p.Name).Scan(&state))
+	require.Equal(t, KVEventsPartitionDropped, state)
+	var exists bool
+	require.NoError(t, f.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, p.Name).Scan(&exists))
+	require.False(t, exists)
+	require.NoError(t, checkKVEventsRangeTopology(ctx, f.pool))
+}

@@ -287,6 +287,9 @@ type Backend struct {
 	partitionPool *pgxpool.Pool
 	// partitionHook, set by tests, runs at stages of ExtendKVEventsHorizon.
 	partitionHook func(stage string)
+	// retireHook, set by tests, runs after steps of RetireKVEventsPartition;
+	// an error stops the retirement there.
+	retireHook func(step string) error
 
 	pool               *pgxpool.Pool // Write pool - for transactions and writes
 	readPool           *pgxpool.Pool // Read pool - dedicated for snapshots/reads (higher concurrency)

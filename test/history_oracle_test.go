@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -174,6 +175,14 @@ type historyDriver struct {
 	// inFlightChecks also checks the history while compaction is still
 	// deleting, not only once it has settled.
 	inFlightChecks bool
+	// concurrent is whether other writers take revisions meanwhile.
+	concurrent bool
+	// rangeLayout is whether kv_events is range-partitioned.
+	rangeLayout bool
+	// turn alternates the driver's operations with the concurrent writer's,
+	// so a response revision is its own operation's: Dovetail may answer a
+	// write batched with a concurrent one with a later revision.
+	turn sync.Mutex
 	// expiries counts the short leases left to expire so far.
 	expiries int
 }
@@ -196,6 +205,11 @@ func newHistoryDriver(t *testing.T, cli *clientv3.Client, pool *pgxpool.Pool, se
 	// ORACLE_STRICT=1 also checks it while compaction runs, which on the
 	// hash layout's parallel per-partition streams takes minutes longer.
 	d.inFlightChecks = os.Getenv("ORACLE_STRICT") == "1"
+	if pool != nil {
+		var strategy string
+		require.NoError(t, pool.QueryRow(ctx, `SELECT COALESCE((SELECT partstrat::text FROM pg_partitioned_table WHERE partrelid = 'kv_events'::regclass), '')`).Scan(&strategy))
+		d.rangeLayout = strategy == "l"
+	}
 	return d
 }
 
@@ -226,6 +240,11 @@ func (d *historyDriver) value() string { return strconv.FormatUint(d.rng.Uint64(
 func (d *historyDriver) requireRevision(op string, got int64, changes []modelChange) {
 	d.t.Helper()
 	before := d.m.rev
+	if d.concurrent && got > before+1 {
+		// Revisions other writers took: no key under the prefix changed.
+		d.m.skip(got - 1)
+		before = d.m.rev
+	}
 	want := d.m.apply(changes)
 	if want == before {
 		// etcd keeps the revision for an operation that changes nothing, such
@@ -241,6 +260,8 @@ func (d *historyDriver) requireRevision(op string, got int64, changes []modelCha
 // step applies one random operation.
 func (d *historyDriver) step(ctx context.Context) {
 	d.t.Helper()
+	d.turn.Lock()
+	defer d.turn.Unlock()
 	switch n := d.rng.IntN(100); {
 	case n < 35: // put
 		k, v := d.key(), d.value()
@@ -444,6 +465,11 @@ func (d *historyDriver) compact(ctx context.Context, c int64) {
 	// the compaction's revisit interval (30s).
 	deadline := time.Now().Add(150 * time.Second)
 	minimum := d.minimumRetained(c)
+	if d.rangeLayout {
+		// Rows in tier-0 partitions are only removed with their partition,
+		// once it is entirely below c: expect them all until then.
+		minimum = d.rangeRetained(ctx, c, minimum)
+	}
 	var previous map[string]map[int64]bool
 	changed := time.Now()
 	for {
@@ -451,10 +477,17 @@ func (d *historyDriver) compact(ctx context.Context, c int64) {
 		if !maps.EqualFunc(retained, previous, maps.Equal) {
 			previous, changed = retained, time.Now()
 		}
-		settled := maps.EqualFunc(retained, minimum, maps.Equal) || time.Since(changed) > 35*time.Second
+		retiring := false
+		if d.rangeLayout {
+			minimum = d.rangeRetained(ctx, c, d.minimumRetained(c))
+			// Retirement is done once no tier-0 leaf is entirely below c.
+			require.NoError(d.t, d.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kv_events_partition_log l
+				WHERE l.hi <= $1 AND EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = to_regclass(l.name) AND i.inhparent = 'kv_events_live'::regclass))`, c).Scan(&retiring))
+		}
+		settled := (!retiring && maps.EqualFunc(retained, minimum, maps.Equal)) || time.Since(changed) > 35*time.Second
 		if settled || d.inFlightChecks {
 			problems := d.check(ctx, c)
-			problems = append(problems, d.checkRetainedSuffix(retained, c)...)
+			problems = append(problems, d.checkRetainedSuffix(retained, c, settled)...)
 			for key, revs := range minimum {
 				for rev := range revs {
 					if !retained[key][rev] {
@@ -486,9 +519,43 @@ func (d *historyDriver) compact(ctx context.Context, c int64) {
 		least += len(revs)
 	}
 	d.t.Logf("compaction at %d settled: %d of %d events below it retained (minimum %d)", c, kept, below, least)
-	if least < below {
+	if least < below && !d.rangeLayout {
 		require.Less(d.t, kept, below, "compaction at %d deleted nothing", c)
 	}
+}
+
+// rangeRetained returns what compaction keeps below c on the range layout:
+// minimum below the lowest tier-0 partition still attached, and every event
+// from there to c. A leaf whose DETACH CONCURRENTLY is pending counts as
+// gone: reads through kv_events (retainedBelow) no longer see it, though
+// pg_inherits still lists it. Call it after retainedBelow: a detach that
+// goes pending in between only makes the expectation smaller.
+func (d *historyDriver) rangeRetained(ctx context.Context, c int64, minimum map[string]map[int64]bool) map[string]map[int64]bool {
+	d.t.Helper()
+	var lowest int64
+	require.NoError(d.t, d.pool.QueryRow(ctx, `SELECT COALESCE(min(lo), 0) FROM kv_events_partition_log l
+		WHERE EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = to_regclass(l.name) AND i.inhparent = 'kv_events_live'::regclass
+			AND NOT i.inhdetachpending)`).Scan(&lowest))
+	keep := map[string]map[int64]bool{}
+	add := func(key string, rev int64) {
+		if keep[key] == nil {
+			keep[key] = map[int64]bool{}
+		}
+		keep[key][rev] = true
+	}
+	for key, revs := range minimum {
+		for rev := range revs {
+			if rev < lowest {
+				add(key, rev)
+			}
+		}
+	}
+	for _, e := range d.m.events {
+		if e.Rev >= lowest && e.Rev < c {
+			add(e.Key, e.Rev)
+		}
+	}
+	return keep
 }
 
 // minimumRetained returns, per key, the revisions below c of the events that
@@ -808,11 +875,16 @@ func (d *historyDriver) retainedBelow(ctx context.Context, c int64) map[string]m
 	return retained
 }
 
-// checkRetainedSuffix checks that, for every key, the kv_events rows below c
-// are the newest of that key's events below c: compaction must never delete
-// an event, a tombstone in particular, while an older event of the same key
-// remains, or a historical read would return that older event.
-func (d *historyDriver) checkRetainedSuffix(retained map[string]map[int64]bool, c int64) []string {
+// checkRetainedSuffix checks the kv_events rows compaction keeps below c,
+// per key. At all times, a historical read at or after c that finds a
+// key's newest kept event below c must see what the key's newest event
+// below c says: that event itself if it is a put, and if it is a
+// tombstone, a tombstone (an older one may remain while compaction runs,
+// since a tombstone goes once the event before it is no put). Otherwise
+// the read returns an older value or shows the deleted key again. Once
+// compaction has settled, the kept events must also be a suffix of the
+// key's events below c: no event is gone while an older one remains.
+func (d *historyDriver) checkRetainedSuffix(retained map[string]map[int64]bool, c int64, settled bool) []string {
 	var problems []string
 	perKey := map[string][]modelEvent{}
 	for _, e := range d.m.events {
@@ -820,16 +892,38 @@ func (d *historyDriver) checkRetainedSuffix(retained map[string]map[int64]bool, 
 			perKey[e.Key] = append(perKey[e.Key], e)
 		}
 	}
+	kind := func(e modelEvent) string {
+		if e.Delete {
+			return "tombstone"
+		}
+		return "put"
+	}
 	for key, events := range perKey {
 		kept := retained[key]
+		if len(kept) == 0 {
+			continue
+		}
+		if last := events[len(events)-1]; !kept[last.Rev] {
+			var newest modelEvent
+			for _, e := range events {
+				if kept[e.Rev] {
+					newest = e
+				}
+			}
+			if !settled && last.Delete && newest.Delete {
+				continue
+			}
+			problems = append(problems, fmt.Sprintf("compaction at %d deleted %s's newest event below it, a %s at %d, but kept older events %v",
+				c, key, kind(last), last.Rev, slices.Sorted(maps.Keys(kept))))
+			continue
+		}
+		if !settled {
+			continue
+		}
 		for i := 0; i+1 < len(events); i++ {
 			if kept[events[i].Rev] && !kept[events[i+1].Rev] {
-				kind := "put"
-				if events[i+1].Delete {
-					kind = "tombstone"
-				}
-				problems = append(problems, fmt.Sprintf("compaction at %d deleted %s's %s at %d but kept its older event at %d",
-					c, key, kind, events[i+1].Rev, events[i].Rev))
+				problems = append(problems, fmt.Sprintf("compaction at %d settled with %s's %s at %d deleted but its older event at %d kept",
+					c, key, kind(events[i+1]), events[i+1].Rev, events[i].Rev))
 				break
 			}
 		}
@@ -863,6 +957,9 @@ func mustSetupHistoryOracle(t *testing.T) (*clientv3.Client, *pgxpool.Pool) {
 	fastCompaction := func(opts *server.Options) {
 		opts.CompactionInterval = 100 * time.Millisecond
 		opts.CompactionBatchSize = 20
+		// Small reservations, so that activation never needs a partition far
+		// wider than DOVETAIL_KV_EVENTS_PARTITION_WIDTH.
+		opts.SequenceBumpSize = 50
 	}
 	var cli *clientv3.Client
 	if isMultiInstance() {
@@ -875,11 +972,16 @@ func mustSetupHistoryOracle(t *testing.T) (*clientv3.Client, *pgxpool.Pool) {
 
 // runHistoryOracle drives ops random operations, compacting after each
 // third of them, and checks the history after every compaction.
-func runHistoryOracle(t *testing.T, cli *clientv3.Client, pool *pgxpool.Pool, seed uint64, ops int) {
+func runHistoryOracle(t *testing.T, cli *clientv3.Client, pool *pgxpool.Pool, seed uint64, ops int, concurrent bool) {
 	t.Helper()
 	t.Logf("history oracle seed %d (rerun with ORACLE_SEED=%d)", seed, seed)
 	ctx := t.Context()
 	d := newHistoryDriver(t, cli, pool, seed)
+	if concurrent {
+		d.concurrent = true
+		stop := startNoiseWriter(t, cli, fmt.Sprintf("oracle-noise-%d/", seed), &d.turn)
+		defer stop()
+	}
 	for i, kind := range []string{"tombstone", "multi", "any"} {
 		for range ops / 3 {
 			d.step(ctx)
@@ -892,9 +994,56 @@ func runHistoryOracle(t *testing.T, cli *clientv3.Client, pool *pgxpool.Pool, se
 		}
 		d.compact(ctx, c)
 	}
+	if d.rangeLayout {
+		var retired int
+		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM kv_events_partition_log WHERE state = 'dropped'`).Scan(&retired))
+		t.Logf("range layout: %d partitions retired", retired)
+	}
 }
 
 func TestHistoryOracle(t *testing.T) {
 	cli, pool := mustSetupHistoryOracle(t)
-	runHistoryOracle(t, cli, pool, historyOracleSeed(t), 360)
+	runHistoryOracle(t, cli, pool, historyOracleSeed(t), 360, false)
+}
+
+// TestHistoryOracleConcurrentWriters runs the oracle while another client
+// writes and deletes keys under another prefix, so compaction, partition
+// creation and retirement run against concurrent writes.
+func TestHistoryOracleConcurrentWriters(t *testing.T) {
+	cli, pool := mustSetupHistoryOracle(t)
+	runHistoryOracle(t, cli, pool, historyOracleSeed(t), 360, true)
+}
+
+// startNoiseWriter writes and deletes keys under prefix until the returned
+// function is called, which waits for it to stop.
+func startNoiseWriter(t *testing.T, cli *clientv3.Client, prefix string, turn *sync.Mutex) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	var writes, failures int
+	go func() {
+		defer close(done)
+		for i := 0; ctx.Err() == nil; i++ {
+			key := fmt.Sprintf("%s%02d", prefix, i%16)
+			var err error
+			turn.Lock()
+			if i%5 == 4 {
+				_, err = cli.Delete(ctx, key)
+			} else {
+				_, err = cli.Put(ctx, key, strconv.Itoa(i))
+			}
+			turn.Unlock()
+			if err != nil && ctx.Err() == nil {
+				failures++
+			}
+			writes++
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+		t.Logf("noise writer: %d writes, %d failures", writes, failures)
+		require.Zero(t, failures, "concurrent writes must not fail")
+	}
 }

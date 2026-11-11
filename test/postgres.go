@@ -230,7 +230,39 @@ func (p *postgres) ClearData() error {
 		return fmt.Errorf("failed to truncate watch_registry_ack: %w", err)
 	}
 
-	return nil
+	return p.resetRangeLayout(ctx)
+}
+
+// resetRangeLayout recreates a range-partitioned kv_events from scratch.
+// Revisions restart at 1 after ClearData, which production never does, and
+// the partitions for low revisions may have been retired, so the layout is
+// dropped (with any detached leftovers) and schema setup makes it anew.
+func (p *postgres) resetRangeLayout(ctx context.Context) error {
+	var strategy string
+	if err := p.pool.QueryRow(ctx, `SELECT COALESCE((SELECT partstrat::text FROM pg_partitioned_table WHERE partrelid = 'kv_events'::regclass), '')`).Scan(&strategy); err != nil {
+		return fmt.Errorf("failed to inspect kv_events: %w", err)
+	}
+	if strategy != "l" {
+		return nil
+	}
+	if _, err := p.pool.Exec(ctx, `
+		DO $$
+		DECLARE
+			t TEXT;
+		BEGIN
+			DROP TABLE kv_events, kv_events_partition_state, kv_events_partition_log;
+			FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'kv\_events\_r%' LOOP
+				EXECUTE 'DROP TABLE ' || quote_ident(t);
+			END LOOP;
+		END $$
+	`); err != nil {
+		return fmt.Errorf("failed to drop the kv_events range layout: %w", err)
+	}
+	be, err := postgresbackend.NewBackend(p.dsn, postgresbackend.DefaultPoolConfig())
+	if err != nil {
+		return fmt.Errorf("failed to recreate the kv_events range layout: %w", err)
+	}
+	return be.Close()
 }
 
 // GetSharedPostgres returns the shared postgres instance, starting it if necessary.

@@ -890,13 +890,13 @@ type fencedStream struct {
 // of them), and one stream over kv_events otherwise, which on CockroachDB
 // and YugabyteDB checks tombstone order with probeTombstoneOrder.
 //
-// A range-partitioned kv_events gets one stream over kv_events: its
-// partitions are created while the term runs, so a fixed list would miss
-// them. One stream does not by itself order a key's deletes (a put kept by
-// an earlier pass is revisited later than its tombstone), which the
-// tombstone-order fix addresses separately.
+// A range-partitioned kv_events gets one stream over kv_events_retained
+// alone (see retainedCompactionTables): tier-0 leaves retire whole.
 func discoverFencedStreams(ctx context.Context, pgBackend *postgres.Backend, flavor postgres.PGFlavor) ([]*fencedStream, error) {
-	if flavor == postgres.PGFlavorVanilla && !pgBackend.KVEventsRangePartitioned() {
+	if pgBackend.KVEventsRangePartitioned() {
+		return []*fencedStream{{tables: retainedCompactionTables}}, nil
+	}
+	if flavor == postgres.PGFlavorVanilla {
 		partitions, err := pgBackend.KVEventsPartitions(ctx)
 		if err != nil {
 			return nil, err
