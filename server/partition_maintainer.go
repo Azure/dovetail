@@ -144,6 +144,8 @@ type partitionMaintainerState struct {
 	// hold is non-nil the maintainer creates nothing until it is closed.
 	minWidth, lead int64
 	hold           atomic.Pointer[chan struct{}]
+
+	retirement partitionRetirementState
 }
 
 // onHorizonStall records a reservation refused by the horizon and wakes the

@@ -566,6 +566,11 @@ type RevisionSnapshot struct {
 	KVEventsPartitionsMade  int64 `json:"kv_events_partitions_created"`
 	KVEventsPartitionErrors int64 `json:"kv_events_partition_failures"`
 	KVEventsPartitionStreak int64 `json:"kv_events_partition_consecutive_failures"`
+	KVEventsMoved           int64 `json:"kv_events_partitions_moved"`
+	KVEventsRowsMoved       int64 `json:"kv_events_survivors_moved"`
+	KVEventsSurvivorPermill int64 `json:"kv_events_survivor_fraction_permille"`
+	KVEventsMoveMs          int64 `json:"kv_events_survivor_move_ms"`
+	KVEventsRetireErrors    int64 `json:"kv_events_retirement_failures"`
 }
 
 func (c *AdminCollector) collectRevisionStats(_ context.Context) {
@@ -618,6 +623,12 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 		snap.KVEventsPartitionsMade = concreteStore.partitions.created.Load()
 		snap.KVEventsPartitionErrors = concreteStore.partitions.failures.Load()
 		snap.KVEventsPartitionStreak = concreteStore.partitions.consecutiveFailures.Load()
+		retirement := &concreteStore.partitions.retirement
+		snap.KVEventsMoved = retirement.moved.Load()
+		snap.KVEventsRowsMoved = retirement.rows.Load()
+		snap.KVEventsSurvivorPermill = retirement.survivorPermille.Load()
+		snap.KVEventsMoveMs = retirement.moveMillis.Load()
+		snap.KVEventsRetireErrors = retirement.failures.Load()
 		if bound, present := concreteStore.activeCompactionBound(); present {
 			snap.WatcherCapRevision = bound
 		}

@@ -206,7 +206,8 @@ func (s *Server) revisionLeaderWorkers(ctx context.Context) {
 				store.backgroundCompactionWorker(workerCtx)
 			}()
 			// On a range-partitioned kv_events, keep the partition horizon
-			// ahead of reservations. Joined by workers, stopped on workerCtx.
+			// ahead of reservations and retire leaves below compaction, on
+			// separate workers. Joined by workers, stopped on workerCtx.
 			if pg, ok := store.backend.(*postgres.Backend); ok && pg.KVEventsRangePartitioned() {
 				workers.Add(1)
 				store.wg.Add(1)
@@ -214,6 +215,13 @@ func (s *Server) revisionLeaderWorkers(ctx context.Context) {
 					defer workers.Done()
 					defer store.wg.Done()
 					store.partitionMaintainerWorker(workerCtx, pg)
+				}()
+				workers.Add(1)
+				store.wg.Add(1)
+				go func() {
+					defer workers.Done()
+					defer store.wg.Done()
+					store.partitionRetirementWorker(workerCtx, pg)
 				}()
 			}
 			go func() {

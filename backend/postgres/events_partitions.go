@@ -590,6 +590,8 @@ type KVEventsPartitionStatus struct {
 	// FilledPartitions counts the tier-0 partitions that start at or below
 	// ReservedThrough: those writes have reached.
 	FilledPartitions int
+	// CompactedRevision is the durable compacted revision.
+	CompactedRevision int64
 }
 
 // KVEventsPartitionStatus reads the horizon, the highest reserved revision
@@ -599,8 +601,9 @@ func (b *Backend) KVEventsPartitionStatus(ctx context.Context) (KVEventsPartitio
 	err := b.pool.QueryRow(ctx, `SELECT
 		(SELECT horizon FROM `+kvEventsPartitionState+` WHERE id),
 		COALESCE((SELECT max(reserved_through) FROM revision_allocator), 0),
-		(SELECT count(*)::int FROM pg_inherits WHERE inhparent = to_regclass($1))`, kvEventsLivePartition).
-		Scan(&st.Horizon, &st.ReservedThrough, &st.LivePartitions)
+		(SELECT count(*)::int FROM pg_inherits WHERE inhparent = to_regclass($1)),
+		COALESCE((SELECT compacted_revision FROM kv_compaction WHERE id = 1), 0)`, kvEventsLivePartition).
+		Scan(&st.Horizon, &st.ReservedThrough, &st.LivePartitions, &st.CompactedRevision)
 	if err == nil {
 		err = b.pool.QueryRow(ctx, `SELECT count(*)::int FROM `+kvEventsPartitionLog+` l
 			JOIN pg_inherits i ON i.inhrelid = to_regclass(l.name) AND i.inhparent = to_regclass($2)
