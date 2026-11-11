@@ -97,6 +97,14 @@ func DefaultPGMaintenanceConfig() PGMaintenanceConfig {
 }
 
 // maintenanceTables is the list of tables the maintenance worker manages.
+//
+// On the range-partitioned kv_events layout, VACUUM, ANALYZE and REINDEX
+// CONCURRENTLY of kv_events take SHARE UPDATE EXCLUSIVE locks that conflict
+// with the partition maintainer's ATTACH PARTITION. The maintainer waits
+// at most kvEventsPartitionLockTimeout per attempt and retries, the
+// horizon's lead covers several minutes of such delays, and persistent
+// failure is logged as an error naming the blocking sessions
+// (postgres.Backend.KVEventsDDLBlockers).
 var maintenanceTables = []string{
 	"kv_events",
 	"kv_latest",

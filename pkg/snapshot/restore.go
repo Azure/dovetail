@@ -105,6 +105,20 @@ func (r *Restorer) restoreTransaction(ctx context.Context, tx pgx.Tx, reader *Re
 	}
 	var err error
 
+	// A range-partitioned kv_events needs partitions for the snapshot's
+	// revisions before they are inserted.
+	snapshotMin, err := reader.GetMinRevision()
+	if err != nil {
+		return 0, fmt.Errorf("failed to read snapshot revision range: %w", err)
+	}
+	snapshotMax, err := reader.GetMaxRevision()
+	if err != nil {
+		return 0, fmt.Errorf("failed to read snapshot revision range: %w", err)
+	}
+	if err := postgres.EnsureKVEventsCoverage(ctx, tx, snapshotMin, snapshotMax); err != nil {
+		return 0, err
+	}
+
 	// Track statistics
 	var eventCount, leaseCount int64
 	var maxRevision, maxEventID int64

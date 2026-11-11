@@ -29,6 +29,9 @@ type RevisionCoordinator struct {
 	limits    backend.RevisionExecutionLimits
 	epochGate chan struct{}
 	claimGate chan struct{}
+	// rangeLayout is whether kv_events is range-partitioned: reservations
+	// then stay below the horizon, and activation extends it when needed.
+	rangeLayout bool
 }
 
 var _ backend.RevisionManager = (*RevisionCoordinator)(nil)
@@ -47,7 +50,26 @@ func NewRevisionCoordinator(ctx context.Context, controlPool *pgxpool.Pool, limi
 		return nil, err
 	}
 	c.schemas.expected = c.schema
+	if err := controlPool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_partitioned_table WHERE partrelid = to_regclass($1) AND partstrat = 'l') AND to_regclass($2) IS NOT NULL`,
+		c.table("kv_events"), c.table(kvEventsPartitionState)).Scan(&c.rangeLayout); err != nil {
+		return nil, fmt.Errorf("detect kv_events layout: %w", err)
+	}
 	return c, nil
+}
+
+// relation names a relation of the coordinator's schema.
+func (c *RevisionCoordinator) relation(name string) string { return c.table(name) }
+
+// ensureHorizon makes kv_events' horizon cover the reservation [from,
+// need) (see coverKVEventsRange). It runs in transactions that hold the
+// exclusive epoch guard (activation and offline maintenance), so it uses tx
+// directly: the statements are bounded and must not consume the operation's
+// statement budget.
+func (c *RevisionCoordinator) ensureHorizon(ctx context.Context, tx pgx.Tx, from, need int64) error {
+	if !c.rangeLayout {
+		return nil
+	}
+	return coverKVEventsRange(ctx, tx, c.relation, from, need-1)
 }
 
 func (c *RevisionCoordinator) begin(ctx context.Context, statements int) (*revisionTx, error) {
@@ -327,6 +349,13 @@ func (c *RevisionCoordinator) ActivateRevisionEpoch(ctx context.Context, claim b
 		return reservation, backend.ErrRevisionOverflow
 	}
 	reservation = backend.RevisionReservation{Token: backend.RevisionToken{Epoch: previous + 1, Owner: claim.Owner}, Start: floor + 1, EndExclusive: floor + blockSize + 1}
+	// The new term's first reservation needs partitions. The partition
+	// maintainer only runs in a term, so activation extends the horizon itself
+	// when the predecessor left too little room (as a term that stalled on
+	// the horizon does).
+	if err := c.ensureHorizon(ctx, tx.Tx, reservation.Start, reservation.EndExclusive); err != nil {
+		return backend.RevisionReservation{}, err
+	}
 	if err := revisionSingleton(tx.Exec(ctx, `UPDATE `+c.table("revision_epoch")+` SET epoch=$1,owner=$2 WHERE id`, reservation.Token.Epoch, claim.Owner)); err != nil {
 		return backend.RevisionReservation{}, err
 	}
@@ -459,8 +488,19 @@ func (c *RevisionCoordinator) ReserveRevisions(ctx context.Context, token backen
 			return err
 		}
 		defer func() { attemptErr = revisionAttemptError(attemptErr, tx.(*revisionTx).rollbackAttempt(ctx)) }()
-		err = tx.QueryRow(ctx, `UPDATE `+c.table("revision_allocator")+` SET reserved_through=reserved_through+$3 WHERE epoch=$1 AND owner=$2 AND reserved_through <= $4 RETURNING reserved_through`, token.Epoch, token.Owner, count, math.MaxInt64-1-count).Scan(&high)
+		reserve := `UPDATE ` + c.table("revision_allocator") + ` SET reserved_through=reserved_through+$3 WHERE epoch=$1 AND owner=$2 AND reserved_through <= $4`
+		if c.rangeLayout {
+			// Every reserved revision needs a partition: the reservation must
+			// end below the horizon, the exclusive bound of the partitions.
+			reserve += ` AND reserved_through + $3 < (SELECT horizon FROM ` + c.table(kvEventsPartitionState) + ` WHERE id)`
+		}
+		err = tx.QueryRow(ctx, reserve+` RETURNING reserved_through`, token.Epoch, token.Owner, count, math.MaxInt64-1-count).Scan(&high)
 		if errors.Is(err, pgx.ErrNoRows) {
+			// The guard read reserved_through under the shared epoch lock,
+			// and only this term's reservations change it.
+			if c.rangeLayout && tx.(*revisionTx).reservedThrough <= math.MaxInt64-1-count {
+				return backend.ErrRevisionHorizon
+			}
 			return backend.ErrRevisionOverflow
 		}
 		if err != nil {

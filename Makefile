@@ -25,7 +25,7 @@ export GOLANG_PROTOBUF_REGISTRATION_CONFLICT := warn
 # Platforms for cross-compilation
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-race test-int test-etcd test-multi test-js lint-js test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s e2e-kubeadm-yugabyte e2e-kubeadm-cockroach e2e-kubeadm-citus e2e-k3s-yugabyte e2e-k3s-cockroach e2e-k3s-citus e2e-kubeadm-watch-rotation docs-site proto
+.PHONY: all build dovetail dovetail-ctl etcdbench clean test test-race test-int test-int-hash test-etcd test-multi test-js lint-js test-all cover fuzz fmt vet help cross-compile linux darwin packages e2e-kubeadm e2e-k3s e2e-kubeadm-yugabyte e2e-kubeadm-cockroach e2e-kubeadm-citus e2e-k3s-yugabyte e2e-k3s-cockroach e2e-k3s-citus e2e-kubeadm-watch-rotation docs-site proto
 
 # Default target
 all: build
@@ -99,6 +99,12 @@ test-etcd-client-compat:
 
 test-int:
 	ETCD=0 go test ./test -v -count=1
+
+# test-int runs on PostgreSQL 16, where a new database gets the
+# range-partitioned kv_events layout; test-int-hash keeps the hash layout
+# there. Add DOVETAIL_INSTANCES=2 for multi-instance mode.
+test-int-hash:
+	ETCD=0 DOVETAIL_KV_EVENTS_LAYOUT=hash go test ./test -v -count=1
 
 # Run integration tests with real etcd
 test-etcd:
@@ -607,6 +613,7 @@ help:
 	@echo "Test:"
 	@echo "  test           Run unit tests (short mode)"
 	@echo "  test-int       Run integration tests (no etcd)"
+	@echo "  test-int-hash  Run integration tests on the hash kv_events layout"
 	@echo "  test-etcd      Run integration tests with real etcd"
 	@echo "  test-multi     Run integration tests with 2 dovetail instances"
 	@echo "  test-all       Run all tests (unit + integration)"

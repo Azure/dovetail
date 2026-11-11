@@ -23,6 +23,11 @@ var (
 	ErrRevisionConnectionsBusy    = errors.New("revision connection refresh requires idle backend pools")
 	ErrRevisionPlanRequired       = errors.New("revision preparation requires a sealed commit plan")
 	ErrRevisionPreparationChanged = errors.New("revision preparation observations changed")
+	// ErrRevisionHorizon reports that a reservation would reach past the
+	// highest revision kv_events has a partition for. Nothing was reserved
+	// and the term is unaffected: the caller retries once the partition
+	// maintainer has advanced the horizon.
+	ErrRevisionHorizon = errors.New("revision reservation exceeds the kv_events partition horizon")
 )
 
 // RevisionToken identifies one durable term, never an instance name alone.

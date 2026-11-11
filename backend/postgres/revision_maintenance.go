@@ -91,6 +91,11 @@ func (c *RevisionCoordinator) RunOfflineRevisionMaintenance(ctx context.Context,
 	if err := tx.QueryRow(ctx, `UPDATE `+c.table("revision_allocator")+` SET floor=GREATEST(reserved_through,$3),reserved_through=GREATEST(reserved_through,$3) WHERE epoch=$1 AND owner=$2 RETURNING floor`, r.Token.Epoch, r.Token.Owner, floor).Scan(&floor); err != nil {
 		return err
 	}
+	// Keep every reserved revision below the horizon; imported events above
+	// it need EnsureKVEventsCoverage before they are inserted.
+	if err := c.ensureHorizon(ctx, tx, floor, floor+1); err != nil {
+		return err
+	}
 	if err := revisionSingleton(tx.Exec(ctx, `UPDATE `+c.table("revision_watermark")+` SET visible_revision=$3,updated_at=now() WHERE id AND epoch=$1 AND owner=$2`, r.Token.Epoch, r.Token.Owner, floor)); err != nil {
 		return err
 	}

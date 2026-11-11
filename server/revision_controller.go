@@ -38,6 +38,9 @@ type RevisionControllerOptions struct {
 	// an already-canceled handle after retirement; delivery never renews authority.
 	OnReady   func(RevisionRuntimeHandle)
 	OnRetired func(backend.RevisionToken)
+	// OnHorizonStall is passed to the sequencer; see
+	// FencedRevisionSequencerOptions.OnHorizonStall.
+	OnHorizonStall func(need int64)
 }
 
 // RevisionController owns activation, recovery and heartbeat, but neither schema
@@ -118,6 +121,7 @@ func NewRevisionController(manager backend.RevisionManager, options RevisionCont
 	c.sequencer, err = NewFencedRevisionSequencer(manager, FencedRevisionSequencerOptions{
 		StuckWatermarkTimeout: options.RecoveryDetection,
 		ReservationBlock:      options.InitialReservation,
+		OnHorizonStall:        options.OnHorizonStall,
 		OnRecoveryRequest: func(event FencedRevisionRecoveryRequest) {
 			select {
 			case c.recovery <- event:

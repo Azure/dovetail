@@ -283,6 +283,10 @@ func prewarmPool(ctx context.Context, pool *pgxpool.Pool, count int32) error {
 type Backend struct {
 	rangeStatementTimeouts bool // Vanilla PostgreSQL and Citus support SET LOCAL statement_timeout.
 	kvEventsLayout         kvEventsLayout
+	// partitionPool serves ExtendKVEventsHorizon (range layout only).
+	partitionPool *pgxpool.Pool
+	// partitionHook, set by tests, runs at stages of ExtendKVEventsHorizon.
+	partitionHook func(stage string)
 
 	pool               *pgxpool.Pool // Write pool - for transactions and writes
 	readPool           *pgxpool.Pool // Read pool - dedicated for snapshots/reads (higher concurrency)
@@ -726,6 +730,19 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		revisionBlockSize:  resolvedRevisionBlockSize,
 		sequencerBatchSize: cfg.SequencerBatchSize,
 		acquireTimeout:     acquireTimeout,
+	}
+
+	if kvEventsLayout == kvEventsLayoutRangePartitioned {
+		// The partition maintainer extends the horizon on its own small pool:
+		// writers waiting for partitions must not starve the session that
+		// creates them.
+		partitionConfig := writeConfig.Copy()
+		partitionConfig.MaxConns, partitionConfig.MinConns = 2, 0
+		partitionConfig.ConnConfig.RuntimeParams["application_name"] = "dovetail-partitions"
+		if b.partitionPool, err = pgxpool.NewWithConfig(context.Background(), partitionConfig); err != nil {
+			_ = b.Close()
+			return nil, fmt.Errorf("create kv_events partition pool: %w", err)
+		}
 	}
 
 	controlConfig := writeConfig.Copy()
@@ -1215,6 +1232,9 @@ func (b *Backend) Close() error {
 	go func() {
 		if b.controlPool != nil {
 			b.controlPool.Close()
+		}
+		if b.partitionPool != nil {
+			b.partitionPool.Close()
 		}
 		b.pool.Close()     // Close write pool
 		b.readPool.Close() // Close read pool

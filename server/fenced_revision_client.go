@@ -9,6 +9,8 @@ import (
 	"math"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/Azure/dovetail/backend"
 	pb "github.com/Azure/dovetail/proto"
@@ -92,6 +94,14 @@ func (c *RemoteFencedRevisionClient) Allocate(ctx context.Context, count int64) 
 	response, err := c.client.Allocate(ctx, &pb.FencedRevisionAllocateRequest{ProtocolVersion: FencedRevisionProtocolVersion,
 		ExpectedToken: fencedRevisionWireToken(c.token), Count: uint64(count)})
 	if err != nil {
+		if status.Code(err) == codes.ResourceExhausted {
+			// The leader refused for want of partitions; see Allocate. The
+			// fenced revision service maps only ErrRevisionHorizon to
+			// ResourceExhausted, so any ResourceExhausted from the leader,
+			// a gRPC message-size limit included, is taken as a horizon
+			// stall: the caller retries without retiring the term.
+			return r, fmt.Errorf("allocate fenced revisions: %w: %w", backend.ErrRevisionHorizon, err)
+		}
 		return r, fmt.Errorf("allocate fenced revisions: %w", err)
 	}
 	if response.GetProtocolVersion() != FencedRevisionProtocolVersion {

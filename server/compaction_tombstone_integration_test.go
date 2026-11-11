@@ -33,6 +33,11 @@ import (
 // order to probeTombstoneOrder, as on CockroachDB and YugabyteDB, so that
 // PostgreSQL covers that path too (with the first-successor map).
 func testRuntimeTombstoneOrder(t *testing.T, ctx context.Context, store *Store, kv etcdserverpb.KVClient, be *postgres.Backend, held, probed bool) {
+	if be.KVEventsRangePartitioned() {
+		// A range leaf spans at least 2^20 revisions, so a key's put and
+		// tombstone written together never land in different partitions.
+		t.Skip("needs a key's put and tombstone in different hash partitions")
+	}
 	vanilla := be.Features(ctx).Flavor == postgres.PGFlavorVanilla
 	if held && !vanilla {
 		t.Skip("per-partition streams are vanilla only")

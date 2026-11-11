@@ -275,9 +275,9 @@ func testPostgresPort() string {
 }
 
 // testPostgresImage is the Docker image of the test PostgreSQL container:
-// DOVETAIL_TEST_PG_IMAGE, or postgres:16. With DOVETAIL_KV_EVENTS_LAYOUT=range
-// on PostgreSQL 16 or later the shared database gets the range-partitioned
-// kv_events layout.
+// DOVETAIL_TEST_PG_IMAGE, or postgres:16. On PostgreSQL 16 or later the
+// shared database gets the range-partitioned kv_events layout, unless
+// DOVETAIL_KV_EVENTS_LAYOUT=hash keeps the hash layout.
 func testPostgresImage() string {
 	if image := os.Getenv("DOVETAIL_TEST_PG_IMAGE"); image != "" {
 		return image

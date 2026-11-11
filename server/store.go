@@ -258,6 +258,9 @@ type Store struct {
 	fencedMapBackoff      int
 	// fencedRevisitEvery overrides fencedRevisitInterval (tests).
 	fencedRevisitEvery time.Duration
+
+	// partitions is the kv_events partition maintainer's state.
+	partitions partitionMaintainerState
 	// fencedMapMaxKeys overrides fencedFirstSuccessorMapMaxKeys (tests).
 	fencedMapMaxKeys int
 	// fencedBatchHook, when set, runs as a stream starts a batch ("select")
@@ -318,6 +321,7 @@ func NewStore(be backend.Backend) Storer {
 		instanceID:      instanceID,
 		sequenceManager: sequenceManager,
 	}
+	store.partitions.wake = make(chan struct{}, 1)
 
 	// The compaction acker uses the pool for peer ack reads and pg_notify
 	// wake-ups when using postgres.
