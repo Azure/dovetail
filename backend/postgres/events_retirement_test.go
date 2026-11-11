@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
@@ -99,7 +101,7 @@ func (f *retirementFixture) moveChunked(p KVEventsPartition, c int64, limit int)
 	var moved int64
 	var after []byte
 	for {
-		res, err := KVEventsMoveChunk(f.t.Context(), f.pool, KVEventsSurvivorMoveSQL, p, c, after, limit)
+		res, err := KVEventsMoveChunk(f.t.Context(), f.pool, KVEventsSurvivorMoveSQL, p, c, after, limit, 0)
 		require.NoError(f.t, err)
 		moved += res.Rows
 		if res.Done(limit) {
@@ -328,12 +330,12 @@ func TestKVEventsConcurrentMovesConflict(t *testing.T) {
 	first, err := f.pool.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = first.Rollback(context.Background()) }()
-	res, err := KVEventsMoveChunk(ctx, first, KVEventsSurvivorMoveSQL, p, c, nil, 1000)
+	res, err := KVEventsMoveChunk(ctx, first, KVEventsSurvivorMoveSQL, p, c, nil, 1000, 0)
 	require.NoError(t, err)
 	require.Positive(t, res.Rows)
 	second := make(chan error, 1)
 	go func() {
-		_, err := KVEventsMoveChunk(ctx, f.pool, KVEventsSurvivorMoveSQL, p, c, nil, 1000)
+		_, err := KVEventsMoveChunk(ctx, f.pool, KVEventsSurvivorMoveSQL, p, c, nil, 1000, 0)
 		second <- err
 	}()
 	time.Sleep(200 * time.Millisecond) // the second waits for the first's row locks
@@ -597,14 +599,28 @@ func writeDeepLeaf(t *testing.T, f *retirementFixture) int64 {
 // filtered out), with the statement's duration.
 func leafRowsRead(t *testing.T, pool *pgxpool.Pool, relation, sql string) (float64, time.Duration) {
 	t.Helper()
+	read, elapsed, err := leafRowsReadWithin(t, pool, relation, sql, time.Minute)
+	require.NoError(t, err)
+	return read, elapsed
+}
+
+// leafRowsReadWithin is leafRowsRead under a statement timeout, and returns
+// the statement's error.
+func leafRowsReadWithin(t *testing.T, pool *pgxpool.Pool, relation, sql string, timeout time.Duration) (float64, time.Duration, error) {
+	t.Helper()
 	ctx := t.Context()
 	tx, err := pool.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback(context.Background()) }()
+	_, err = tx.Exec(ctx, fmt.Sprintf(`SET LOCAL statement_timeout = '%dms'`, timeout.Milliseconds()))
+	require.NoError(t, err)
 	var plan []map[string]any
 	started := time.Now()
-	require.NoError(t, tx.QueryRow(ctx, `EXPLAIN (ANALYZE, FORMAT JSON) `+sql, pgx.QueryExecModeSimpleProtocol).Scan(&plan))
+	err = tx.QueryRow(ctx, `EXPLAIN (ANALYZE, FORMAT JSON) `+sql, pgx.QueryExecModeSimpleProtocol).Scan(&plan)
 	elapsed := time.Since(started)
+	if err != nil {
+		return 0, elapsed, err
+	}
 	var read float64
 	var walk func(node map[string]any)
 	walk = func(node map[string]any) {
@@ -622,7 +638,7 @@ func leafRowsRead(t *testing.T, pool *pgxpool.Pool, relation, sql string) (float
 	}
 	require.Len(t, plan, 1)
 	walk(plan[0]["Plan"].(map[string]any))
-	return read, elapsed
+	return read, elapsed, nil
 }
 
 // legacyLastInLeafSQL is the first step of the survivor move this one
@@ -650,7 +666,8 @@ func TestKVEventsSurvivorMoveCostFollowsKeys(t *testing.T) {
 
 	render := func(sql string) string {
 		// What pgx.QueryExecModeSimpleProtocol sends: the bounds as literals.
-		r := strings.NewReplacer("$1", strconv.FormatInt(p.Lo, 10), "$2", strconv.FormatInt(p.Hi, 10), "$3", strconv.FormatInt(c, 10), "$4", "NULL", "$5", "100000")
+		r := strings.NewReplacer("$1", strconv.FormatInt(p.Lo, 10), "$2", strconv.FormatInt(p.Hi, 10), "$3", strconv.FormatInt(c, 10), "$4", "NULL", "$5", "100000",
+			kvEventsLeaf, pgx.Identifier{p.Name}.Sanitize())
 		return r.Replace(sql)
 	}
 	legacyRead, legacyTook := leafRowsRead(t, f.pool, p.Name, fmt.Sprintf(legacyLastInLeafSQL, p.Lo, p.Hi))
@@ -685,4 +702,212 @@ func TestKVEventsSurvivorMoveCostFollowsKeys(t *testing.T) {
 	got, err := pgx.CollectRows(rows, pgx.RowTo[int64])
 	require.NoError(t, err)
 	require.Equal(t, want, got, "exactly the survivors outlive the leaf")
+}
+
+// renderMoveSQL renders a move statement as KVEventsMoveChunk sends it with
+// pgx.QueryExecModeSimpleProtocol: the bounds as literals, the leaf's name in
+// place of kvEventsLeaf.
+func renderMoveSQL(sql string, p KVEventsPartition, c int64, limit int) string {
+	return strings.NewReplacer("$1", strconv.FormatInt(p.Lo, 10), "$2", strconv.FormatInt(p.Hi, 10), "$3", strconv.FormatInt(c, 10),
+		"$4", "NULL", "$5", strconv.Itoa(limit), kvEventsLeaf, pgx.Identifier{p.Name}.Sanitize()).Replace(sql)
+}
+
+const (
+	freshLeafKeys     = 10000
+	freshLeafVersions = 30
+)
+
+// writeFreshLeaf fills leaf [MINVALUE, w) with freshLeafVersions puts of
+// each of freshLeafKeys keys and never analyzes it, as a leaf that filled
+// faster than autovacuum got to it: autovacuum is off for it, so its
+// reltuples stays -1 and its columns have no statistics. The next leaf,
+// also never analyzed, holds as many rows of other keys below c, and every
+// other key of the first is rewritten after c, so kv_latest's previous
+// value of those lies in the leaf. kv_latest is analyzed, as a busy table
+// is. It returns the leaf and c.
+func writeFreshLeaf(t *testing.T, f *retirementFixture) (KVEventsPartition, int64) {
+	t.Helper()
+	ctx := t.Context()
+	partitions, err := f.b.KVEventsTierZeroPartitions(ctx)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(partitions), 2)
+	p, next := partitions[0], partitions[1]
+	require.Equal(t, int64(0), p.Lo)
+	c := w + freshLeafKeys*freshLeafVersions + 1000
+	for _, sql := range []string{
+		`ALTER TABLE ` + pgx.Identifier{p.Name}.Sanitize() + ` SET (autovacuum_enabled = false)`,
+		`ALTER TABLE ` + pgx.Identifier{next.Name}.Sanitize() + ` SET (autovacuum_enabled = false)`,
+		fmt.Sprintf(`INSERT INTO kv_events (revision, key, value, event_type, create_revision, mod_revision)
+			SELECT r, convert_to('fresh/' || lpad((r %% %d)::text, 6, '0'), 'UTF8'), 'v'::bytea, 0, 1, r
+			FROM generate_series(1, %d) r ORDER BY r`, freshLeafKeys, freshLeafKeys*freshLeafVersions),
+		fmt.Sprintf(`INSERT INTO kv_events (revision, key, value, event_type, create_revision, mod_revision)
+			SELECT %d + r, convert_to('other/' || lpad((r %% %d)::text, 6, '0'), 'UTF8'), 'v'::bytea, 0, 1, %d + r
+			FROM generate_series(0, %d) r ORDER BY r`, w, freshLeafKeys, w, freshLeafKeys*freshLeafVersions-1),
+		fmt.Sprintf(`INSERT INTO kv_events (revision, key, value, event_type, create_revision, mod_revision)
+			SELECT %d + k, convert_to('fresh/' || lpad(k::text, 6, '0'), 'UTF8'), 'after'::bytea, 0, 1, %d + k
+			FROM generate_series(0, %d, 2) k`, c, c, freshLeafKeys-1),
+		`INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, version, event_type, prev_event_id)
+			SELECT key, event_id, revision, revision, 1, 1, 0, prev FROM (
+				SELECT key, event_id, revision, lag(event_id, 1, 0::bigint) OVER (PARTITION BY key ORDER BY revision, event_id) AS prev,
+					row_number() OVER (PARTITION BY key ORDER BY revision DESC, event_id DESC) AS rn
+				FROM kv_events) s
+			WHERE rn = 1`,
+		`ANALYZE kv_latest`,
+	} {
+		_, err := f.pool.Exec(ctx, sql)
+		require.NoError(t, err, sql)
+	}
+	partitions, err = f.b.KVEventsTierZeroPartitions(ctx)
+	require.NoError(t, err)
+	p = partitions[0]
+	require.Negative(t, p.Rows, "the leaf has never been analyzed")
+	var stats int
+	require.NoError(t, f.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stats WHERE tablename = $1`, p.Name).Scan(&stats))
+	require.Zero(t, stats, "the leaf has no column statistics")
+	return p, c
+}
+
+// TestKVEventsMoveWithoutLeafStatistics runs the survivor move and the move
+// check over a never-analyzed leaf of 300,000 rows and 10,000 keys, one
+// chunk of all its keys each, and checks that each reads a few of the
+// leaf's rows per key and finishes in seconds. Through kv_events, with the
+// leaf's revision range and tier = 0 estimated at a few rows, the planner
+// found each next key by reading and sorting the whole leaf, and joined
+// kv_latest to the whole leaf: either statement then ran for minutes. Then
+// ANALYZE gives the leaf a row estimate.
+func TestKVEventsMoveWithoutLeafStatistics(t *testing.T) {
+	t.Parallel()
+	f := newRetirementFixture(t)
+	ctx := t.Context()
+	p, c := writeFreshLeaf(t, f)
+	const leafRows = freshLeafKeys * freshLeafVersions
+	const budget = 10 * time.Second // the fixed statements take well under a second
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"check", KVEventsMoveCheckSQL},
+		{"move", KVEventsSurvivorMoveSQL},
+	} {
+		read, took, err := leafRowsReadWithin(t, f.pool, p.Name, renderMoveSQL(tc.sql, p, c, freshLeafKeys), budget)
+		require.NoError(t, err, "the %s over one chunk of every key of an unanalyzed leaf finishes within %s", tc.name, budget)
+		t.Logf("%s: read %.0f of the leaf's %d rows for %d keys in %s", tc.name, read, leafRows, freshLeafKeys, took)
+		require.LessOrEqual(t, read, float64(10*freshLeafKeys), "the %s reads a few rows of the leaf per key", tc.name)
+	}
+
+	// Survivors: each key's last put, and kv_latest's previous value: that
+	// same put for the keys rewritten after c, the put before it for the
+	// others.
+	const survivors = freshLeafKeys + freshLeafKeys/2
+	require.Equal(t, int64(survivors), f.check(p, c))
+	require.Equal(t, int64(survivors), f.moveChunked(p, c, freshLeafKeys))
+	require.Zero(t, f.check(p, c))
+
+	rows, err := f.b.AnalyzeKVEventsPartition(ctx, p)
+	require.NoError(t, err)
+	require.InDelta(t, float64(leafRows-survivors), rows, float64(leafRows)/10, "ANALYZE estimates the leaf's rows")
+	partitions, err := f.b.KVEventsTierZeroPartitions(ctx)
+	require.NoError(t, err)
+	require.Equal(t, rows, partitions[0].Rows)
+}
+
+// lockLeaf holds an ACCESS EXCLUSIVE lock on leaf p from another session
+// until the returned function releases it, so that every statement on the
+// leaf waits for it (within its statement timeout).
+func lockLeaf(t *testing.T, pool *pgxpool.Pool, p KVEventsPartition) (release func()) {
+	t.Helper()
+	tx, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = tx.Exec(t.Context(), `LOCK TABLE `+pgx.Identifier{p.Name}.Sanitize()+` IN ACCESS EXCLUSIVE MODE`)
+	require.NoError(t, err)
+	var once sync.Once
+	release = func() { once.Do(func() { _ = tx.Rollback(context.Background()) }) }
+	t.Cleanup(release)
+	return release
+}
+
+// TestKVEventsMoveChunkStatementTimeout runs a move chunk that waits past
+// its statement timeout and checks that the server cuts it short with
+// SQLSTATE 57014, which IsKVEventsMoveTimeout reports (so the caller splits
+// the chunk), and that a chunk that completes restores the transaction's
+// own statement timeout.
+func TestKVEventsMoveChunkStatementTimeout(t *testing.T) {
+	t.Parallel()
+	f := newRetirementFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	c := survivorFixture(f)
+	p := f.lowest()
+
+	release := lockLeaf(t, f.pool, p)
+	tx, err := f.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	started := time.Now()
+	_, err = KVEventsMoveChunk(ctx, tx, KVEventsSurvivorMoveSQL, p, c, nil, 1000, 200*time.Millisecond)
+	require.Error(t, err)
+	require.Less(t, time.Since(started), 5*time.Second)
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	require.True(t, ok, "the server cut the statement short: %v", err)
+	require.Equal(t, "57014", pgErr.Code)
+	require.True(t, IsKVEventsMoveTimeout(err))
+	require.NoError(t, tx.Rollback(ctx))
+	release()
+
+	tx, err = f.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	_, err = tx.Exec(ctx, `SET LOCAL statement_timeout = '30s'`)
+	require.NoError(t, err)
+	res, err := KVEventsMoveChunk(ctx, tx, KVEventsSurvivorMoveSQL, p, c, nil, 1000, 200*time.Millisecond)
+	require.NoError(t, err)
+	require.Equal(t, int64(10), res.Rows)
+	var timeout string
+	require.NoError(t, tx.QueryRow(ctx, `SHOW statement_timeout`).Scan(&timeout))
+	require.Equal(t, "30s", timeout, "the chunk restores the transaction's statement timeout")
+	require.NoError(t, tx.Commit(ctx))
+	require.Zero(t, f.check(p, c))
+}
+
+// TestKVEventsMoveCheckSplitsTimedOutChunks makes the move check's
+// statements wait past their statement timeout until the chunk is small,
+// and checks that each one cut short runs again over a quarter of its keys,
+// that the check then counts what it would have counted, and that one cut
+// short at the smallest size fails the check as a move timeout.
+func TestKVEventsMoveCheckSplitsTimedOutChunks(t *testing.T) {
+	t.Parallel()
+	f := newRetirementFixture(t)
+	ctx := t.Context()
+	c := survivorFixture(f)
+	p := f.lowest()
+	want := f.check(p, c)
+	require.Positive(t, want)
+
+	f.b.moveCheckTimeout = 100 * time.Millisecond
+	var limits []int
+	release := lockLeaf(t, f.pool, p)
+	f.b.moveCheckHook = func(limit int) {
+		limits = append(limits, limit)
+		if limit <= kvEventsMoveCheckMinChunkKeys {
+			release()
+		}
+	}
+	got, err := f.b.KVEventsMoveCheck(ctx, p, c)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Equal(t, []int{10000, 2500, 625, 156, 39, 16}, limits, "each timed-out chunk is split, not retried whole")
+
+	limits = nil
+	lockLeaf(t, f.pool, p)
+	f.b.moveCheckHook = func(limit int) { limits = append(limits, limit) }
+	started := time.Now()
+	_, err = f.b.KVEventsMoveCheck(ctx, p, c)
+	require.Error(t, err)
+	require.True(t, IsKVEventsMoveTimeout(err), "a check that times out at the smallest chunk fails as a move timeout: %v", err)
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	require.True(t, ok, "the server cut the statement short: %v", err)
+	require.Equal(t, "57014", pgErr.Code)
+	require.Equal(t, []int{10000, 2500, 625, 156, 39, 16}, limits)
+	require.Less(t, time.Since(started), 5*time.Second)
 }

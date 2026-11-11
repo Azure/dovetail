@@ -93,6 +93,9 @@ type partitionRetirementState struct {
 	chunkHook func(leaf string, after []byte, limit int) error
 	// detach bounds the detaches (tests shorten them).
 	detach postgres.KVEventsDetachOptions
+	// moveTimeout, set by tests, replaces
+	// postgres.KVEventsMoveStatementTimeout for the move's statements.
+	moveTimeout time.Duration
 
 	// failures counts failed retirement passes, consecutiveFailures those
 	// since the last pass that succeeded.
@@ -193,6 +196,16 @@ func (s *Store) retireLowestPartition(ctx context.Context, pg *postgres.Backend,
 	}
 	if p.Hi > compacted {
 		return false, nil
+	}
+	if p.Rows < 0 {
+		// Never analyzed or vacuumed: without a row estimate, the survivor
+		// fraction would count every row of the leaf, so take a sample.
+		// The move and its check do not depend on the leaf's statistics.
+		if rows, err := pg.AnalyzeKVEventsPartition(ctx, p); err != nil {
+			logger.WarnContext(ctx, "kv_events partition analyze failed; counting its rows instead", "partition", p.Name, "error", err)
+		} else {
+			p.Rows = rows
+		}
 	}
 	started := time.Now()
 	if p.State == postgres.KVEventsPartitionMoved || p.State == postgres.KVEventsPartitionDetaching {
@@ -368,22 +381,31 @@ func (s *Store) movePass(ctx context.Context, p postgres.KVEventsPartition, comp
 // moveChunk runs the survivor move for the next limit keys of p after key
 // after. A chunk that loses a race with another move of the same rows
 // (SQLSTATE 40001) is retried; aborted attempts in general are retried
-// within the operation's deadline by the revision runtime. That deadline
-// (backend.RevisionOperationTimeout) cancels a statement that outlives it,
-// which aborts the chunk (IsKVEventsMoveTimeout) and makes movePass split
-// it; a COMMIT it cuts short has an unknown outcome and retires the term,
-// which is why chunks aim well inside it.
+// within the operation's deadline by the revision runtime. The move
+// statement runs under postgres.KVEventsMoveStatementTimeout on the server,
+// inside that deadline (backend.RevisionOperationTimeout) on the client:
+// whichever cuts it short aborts the chunk (IsKVEventsMoveTimeout) and makes
+// movePass split it, and the server-side bound also stops the statement on
+// the server, which a client that gave up does not. A COMMIT the deadline
+// cuts short has an unknown outcome and retires the term, which is why
+// chunks aim well inside it.
 func (s *Store) moveChunk(ctx context.Context, p postgres.KVEventsPartition, compacted int64, after []byte, limit int) (postgres.KVEventsMoveChunkResult, error) {
 	if hook := s.partitions.retirement.chunkHook; hook != nil {
 		if err := hook(p.Name, after, limit); err != nil {
 			return postgres.KVEventsMoveChunkResult{}, fmt.Errorf("failed to move survivors of %s: %w", p.Name, err)
 		}
 	}
+	timeout := postgres.KVEventsMoveStatementTimeout
+	if t := s.partitions.retirement.moveTimeout; t > 0 {
+		timeout = t
+	}
 	for attempt := 0; ; attempt++ {
 		var res postgres.KVEventsMoveChunkResult
-		err := s.withSharedRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
+		// Four statements: the move, and reading, lowering and restoring
+		// statement_timeout around it.
+		err := s.withSharedRevisionMetadata(ctx, 4, func(tx postgres.RevisionMetadataSQL) error {
 			var err error
-			res, err = postgres.KVEventsMoveChunk(ctx, tx, postgres.KVEventsSurvivorMoveSQL, p, compacted, after, limit)
+			res, err = postgres.KVEventsMoveChunk(ctx, tx, postgres.KVEventsSurvivorMoveSQL, p, compacted, after, limit, timeout)
 			return err
 		})
 		if err == nil {
