@@ -153,11 +153,6 @@ func TestPrefetchedDataToPackedEntry_NilValue(t *testing.T) {
 	assert.Empty(t, packed.Value()) // nil becomes empty after packing
 }
 
-// mockTransactionManager implements the transactionManager interface for testing.
-type mockTransactionManager struct{}
-
-func (m *mockTransactionManager) SetMaxCommittedRevision(_ int64) {}
-
 // TestGetLatest_UsesPrefetchedData verifies that GetLatest() checks prefetchedData
 // before falling through to the database query.
 func TestGetLatest_UsesPrefetchedData(t *testing.T) {

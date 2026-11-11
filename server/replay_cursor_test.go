@@ -535,25 +535,6 @@ func (s *replayPageStore) SafeRevision() int64 {
 	return s.safe.Load()
 }
 
-func (s *replayPageStore) notify(payload int64, closeChannels bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for ch, closed := range s.subs {
-		if closed {
-			continue
-		}
-		if closeChannels {
-			close(ch)
-			s.subs[ch] = true
-		} else {
-			select {
-			case ch <- payload:
-			default:
-			}
-		}
-	}
-}
-
 func assertReplaySubscriptions(t *testing.T, s *replayPageStore, subscribed, unsubscribed, active int) {
 	t.Helper()
 	s.mu.Lock()

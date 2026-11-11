@@ -3505,11 +3505,6 @@ func TestWatchDeliveryStatsDrainCancelRace(t *testing.T) {
 	}
 }
 
-type nopWatermarkSubscriber struct{}
-
-func (nopWatermarkSubscriber) SubscribeWatermark() chan int64  { return make(chan int64) }
-func (nopWatermarkSubscriber) UnsubscribeWatermark(chan int64) {}
-
 // ============================================================
 // Poll Semaphore Tests
 // ============================================================
