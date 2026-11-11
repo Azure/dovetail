@@ -262,13 +262,11 @@ func TestReplayPendingFallback(t *testing.T) {
 
 func TestReplayPendingCreated(t *testing.T) {
 	t.Parallel()
-	h := newRealWatchRecovery(t, 5, nil)
 	s := &pendingReplayStore{replayPageStore: &replayPageStore{mockBroadcasterStorer: &mockBroadcasterStorer{
 		revisionFn: func() int64 { return 6 },
 	}}}
 	s.safe.Store(5)
-	// No watches exist yet, so both real owners can safely use the gated source.
-	h.b.store, h.srv.store = s, s
+	h := newRealWatchRecoveryOn(t, 5, nil, s)
 	ch := h.cli.Watch(h.ctx, "/pending", clientv3.WithRev(6), clientv3.WithCreatedNotify())
 	response := h.receive(ch)
 	require.True(t, response.Created)

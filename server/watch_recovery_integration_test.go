@@ -138,18 +138,29 @@ type realWatchRecovery struct {
 
 func newRealWatchRecovery(t *testing.T, safe int64, events []*backend.Event) *realWatchRecovery {
 	t.Helper()
+	return newRealWatchRecoveryOn(t, safe, events, nil)
+}
+
+// newRealWatchRecoveryOn is newRealWatchRecovery with store, when not nil,
+// serving the broadcaster and the server in place of the recovery source.
+// The store is set before the tailer starts, which reads it.
+func newRealWatchRecoveryOn(t *testing.T, safe int64, events []*backend.Event, store Storer) *realWatchRecovery {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	h := &realWatchRecovery{t: t, ctx: ctx, source: &recoverySource{events: events},
 		creates: make(chan recoveryGatedCreate, 32), results: make(chan recoveryRPCResult, 32)}
 	h.source.safe.Store(safe)
 	h.gateAfter.Store(1 << 62)
-	h.b = NewBroadcaster(h.source).(*DefaultBroadcaster)
+	if store == nil {
+		store = h.source
+	}
+	h.b = NewBroadcaster(store).(*DefaultBroadcaster)
 	h.b.watcherEventBufSize = 2
 	// Only start the real registration/replay/tailer lifecycle. The test owns
 	// draining, and explicitly invokes health/progress rather than wall-clock jobs.
 	h.b.ctx, h.b.cancelFn = context.WithCancel(ctx)
 	h.b.wg.Go(func() { h.b.tailer.run(h.b.ctx) })
-	h.srv = &Server{store: h.source, broadcaster: h.b, opts: &Options{MaxWatchBatchSize: 1},
+	h.srv = &Server{store: store, broadcaster: h.b, opts: &Options{MaxWatchBatchSize: 1},
 		watchSendShards: []*watchSendShard{{wake: make(chan struct{}, 1)}}}
 	h.source.marker.SetMinActiveCompactionBoundFn(h.b.MinActiveCompactionBound)
 	gs := grpc.NewServer(grpc.WaitForHandlers(true), grpc.StreamInterceptor(func(service any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
