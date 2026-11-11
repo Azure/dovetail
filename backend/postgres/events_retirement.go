@@ -21,11 +21,11 @@ import (
 //
 //  1. Its survivors move to kv_events_retained with a cross-partition
 //     UPDATE ... SET tier = 1 (KVEventsSurvivorMoveSQL), under the shared
-//     epoch guard, in key-range chunks, until a full pass moves nothing.
+//     epoch guard, in chunks of the leaf's keys.
 //     The update keeps event_id and revision, so every reference stays valid,
 //     and each statement sees a row either in P or in the retained partition,
 //     never both or neither.
-//  2. The move check (KVEventsMoveCheckSQL): no survivor is still in P.
+//  2. The move check (KVEventsMoveCheck): no survivor is still in P.
 //  3. DETACH PARTITION ... CONCURRENTLY, outside any transaction and the
 //     guard, then DROP TABLE, on a dedicated connection holding the
 //     partition advisory lock (RetireKVEventsPartition).
@@ -102,11 +102,46 @@ func (b *Backend) KVEventsTierZeroPartitions(ctx context.Context) ([]KVEventsPar
 	return partitions, nil
 }
 
+// kvEventsLeafKeysCTE enumerates the keys of tier-0 leaf [$1, $2) after key
+// $4 (NULL: from the first), at most $5 of them, in key order, and finds each
+// one's last event in [$1, $2) over both tiers (last_in_p). keys is a loose
+// index scan: one descent of the leaf's (key, revision) index per key, so its
+// cost follows the leaf's keys, not its rows; last_in_p is one backward probe
+// of that index per key in the leaf and in the retained partition. Every
+// bound is a literal under pgx.QueryExecModeSimpleProtocol, so the planner
+// prunes each scan to the leaf (and the retained partition).
+//
+// The keys come from the leaf itself, not from kv_latest, so they include
+// keys kv_latest no longer has: a key deleted in the leaf whose kv_latest
+// tombstone compaction removed still has its tombstone there. A key with no
+// tier-0 row left in the leaf is not enumerated: nothing of it is left to
+// move, and the statement that moved its last event in the leaf also deleted
+// its superseded retained rows. One that kv_latest named then and has
+// stopped naming since is only an older put below a kept newer event of the
+// key, which row compaction of the retained partition deletes.
+const kvEventsLeafKeysCTE = `RECURSIVE keys(key, n) AS (
+		(SELECT e.key, 1 FROM kv_events e WHERE e.tier = 0 AND e.revision >= $1 AND e.revision < $2
+		   AND ($4::bytea IS NULL OR e.key > $4::bytea) ORDER BY e.key LIMIT 1)
+		UNION ALL
+		SELECT (SELECT e.key FROM kv_events e WHERE e.tier = 0 AND e.revision >= $1 AND e.revision < $2
+		   AND e.key > k.key ORDER BY e.key LIMIT 1), k.n + 1
+		FROM keys k WHERE k.key IS NOT NULL AND k.n < $5
+	), last_in_p AS MATERIALIZED (
+		SELECT k.key, x.revision, x.event_id, x.tier FROM keys k CROSS JOIN LATERAL (
+			SELECT e.revision, e.event_id, e.tier FROM kv_events e
+			WHERE e.key = k.key AND e.revision >= $1 AND e.revision < $2
+			ORDER BY e.revision DESC, e.event_id DESC LIMIT 1) x
+	)`
+
 // KVEventsSurvivorMoveSQL moves to kv_events_retained the survivors of
-// tier-0 leaf [$1, $2) below compacted revision $3 among keys in [$4, $5)
-// (NULL: unbounded), and returns how many it moved. Run it with
-// pgx.QueryExecModeSimpleProtocol, so every bound is a literal and the
-// planner prunes to P, the leaves in [hi, C) and the retained partition.
+// tier-0 leaf [$1, $2) below compacted revision $3 among the next $5 keys of
+// the leaf after key $4 (see kvEventsLeafKeysCTE), and returns how many rows
+// it moved, how many keys it covered and the last of them: the next chunk
+// starts after it, and a chunk covering fewer than $5 keys was the last. Run
+// it with pgx.QueryExecModeSimpleProtocol (KVEventsMoveChunk does), so every
+// bound is a literal and the planner prunes to P, the leaves in [hi, C) and
+// the retained partition. Its cost follows the chunk's keys: a few index
+// probes per key, however many versions of it the leaf holds.
 //
 // The survivors are a key's last event below C when it lies in P (no event
 // of the key in [hi, C)), and any event in P that kv_latest.prev_event_id
@@ -116,9 +151,11 @@ func (b *Backend) KVEventsTierZeroPartitions(ctx context.Context) ([]KVEventsPar
 // event below C, so a key's tombstone is never dropped while an older put of
 // it is kept. The set does not depend on a snapshot: events below C never
 // change, and once kv_latest stops naming an event it never names it again.
-// A key's last event in P is taken over both tiers, so that a row an earlier
-// attempt already moved still counts and a repeated move finds nothing more
-// to move.
+// So chunks can run in any order and be retried. A key's last event in P is
+// taken over both tiers, so that a row an earlier attempt already moved still
+// counts and a repeated move finds nothing more to move. kv_latest's previous
+// value is the same key's event, so a key that has one in P is among the
+// leaf's keys.
 //
 // The same statement deletes the retained rows (survivors of earlier
 // retirements, all below P) of every key with an event in P, unless kv_latest
@@ -128,47 +165,102 @@ func (b *Backend) KVEventsTierZeroPartitions(ctx context.Context) ([]KVEventsPar
 // event right before the key's latest, so it is kept only when nothing in P
 // lies between them. The delete touches tier-1 rows below P, the update
 // tier-0 rows in P, so they never touch the same row.
-const KVEventsSurvivorMoveSQL = `WITH last_in_p AS MATERIALIZED (
-		SELECT DISTINCT ON (e.key) e.key, e.revision, e.event_id FROM kv_events e
-		WHERE e.revision >= $1 AND e.revision < $2
-		  AND ($4::bytea IS NULL OR e.key >= $4::bytea) AND ($5::bytea IS NULL OR e.key < $5::bytea)
-		ORDER BY e.key, e.revision DESC, e.event_id DESC
-	), keep AS MATERIALIZED (
+const KVEventsSurvivorMoveSQL = `WITH ` + kvEventsLeafKeysCTE + `, keep AS MATERIALIZED (
 		SELECT p.revision, p.event_id FROM last_in_p p
-		WHERE NOT EXISTS (SELECT 1 FROM kv_events n WHERE n.tier = 0 AND n.key = p.key
+		WHERE p.tier = 0 AND NOT EXISTS (SELECT 1 FROM kv_events n WHERE n.tier = 0 AND n.key = p.key
 			AND n.revision >= $2 AND n.revision < $3)
 		UNION
-		SELECT e.revision, e.event_id FROM kv_latest l
+		SELECT e.revision, e.event_id FROM keys k JOIN kv_latest l ON l.key = k.key
 		JOIN kv_events e ON e.tier = 0 AND e.event_id = l.prev_event_id AND e.revision >= $1 AND e.revision < $2
-		WHERE ($4::bytea IS NULL OR l.key >= $4::bytea) AND ($5::bytea IS NULL OR l.key < $5::bytea)
 	), superseded AS (
 		DELETE FROM kv_events r USING last_in_p p
 		WHERE r.tier = 1 AND r.key = p.key AND r.revision < $1
 		  AND NOT EXISTS (SELECT 1 FROM kv_latest l WHERE l.key = r.key AND (l.event_id = r.event_id OR l.prev_event_id = r.event_id))
 		RETURNING 1
+	), moved AS (
+		UPDATE kv_events e SET tier = 1 FROM keep k
+		WHERE e.tier = 0 AND e.revision >= $1 AND e.revision < $2 AND e.revision = k.revision AND e.event_id = k.event_id
+		RETURNING 1
 	)
-	UPDATE kv_events e SET tier = 1 FROM keep k
-	WHERE e.tier = 0 AND e.revision >= $1 AND e.revision < $2 AND e.revision = k.revision AND e.event_id = k.event_id`
+	SELECT (SELECT count(*) FROM moved), (SELECT count(key) FROM keys), (SELECT max(key) FROM keys)`
 
 // KVEventsMoveCheckSQL counts the survivors of tier-0 leaf [$1, $2) below
-// compacted revision $3 still in the leaf; retirement requires zero. It is
-// the survivor rule of KVEventsSurvivorMoveSQL itself: a key's last event
-// below C when it lies in the leaf (no event of the key in [hi, C), and no
-// newer one of the leaf in either tier), and any event of the leaf that
-// kv_latest names. Checking only kv_latest would miss a key's last event
-// below C that two later writes have pushed out of kv_latest. The rule only
-// grows with C, so a leaf moved below an earlier C passes the check at a
-// later one. Run it with pgx.QueryExecModeSimpleProtocol.
-const KVEventsMoveCheckSQL = `SELECT count(*) FROM (
-		SELECT e.revision, e.event_id FROM kv_events e
-		WHERE e.tier = 0 AND e.revision >= $1 AND e.revision < $2
-		  AND NOT EXISTS (SELECT 1 FROM kv_events m WHERE m.key = e.key AND m.revision >= $1 AND m.revision < $2
-			AND (m.revision, m.event_id) > (e.revision, e.event_id))
-		  AND NOT EXISTS (SELECT 1 FROM kv_events n WHERE n.tier = 0 AND n.key = e.key AND n.revision >= $2 AND n.revision < $3)
+// compacted revision $3 still in the leaf, among the next $5 keys of the
+// leaf after key $4, and returns that count, the keys covered and the last
+// of them, as KVEventsSurvivorMoveSQL does; retirement requires zero over
+// every chunk (KVEventsMoveCheck). It is the survivor rule of
+// KVEventsSurvivorMoveSQL itself: a key's last event below C when it lies in
+// the leaf (no event of the key in [hi, C), and no newer one of the leaf in
+// either tier), and any event of the leaf that kv_latest names. Checking
+// only kv_latest would miss a key's last event below C that two later writes
+// have pushed out of kv_latest. The rule only grows with C, so a leaf moved
+// below an earlier C passes the check at a later one. A key with no tier-0
+// row left has nothing left to count. Run it with
+// pgx.QueryExecModeSimpleProtocol.
+const KVEventsMoveCheckSQL = `WITH ` + kvEventsLeafKeysCTE + `
+	SELECT (SELECT count(*) FROM (
+		SELECT p.revision, p.event_id FROM last_in_p p
+		WHERE p.tier = 0 AND NOT EXISTS (SELECT 1 FROM kv_events n WHERE n.tier = 0 AND n.key = p.key
+			AND n.revision >= $2 AND n.revision < $3)
 		UNION
-		SELECT e.revision, e.event_id FROM kv_latest l JOIN kv_events e
-		ON e.tier = 0 AND (e.event_id = l.event_id OR e.event_id = l.prev_event_id) AND e.revision >= $1 AND e.revision < $2
-	) s`
+		SELECT e.revision, e.event_id FROM keys k JOIN kv_latest l ON l.key = k.key
+		JOIN kv_events e ON e.tier = 0 AND e.event_id IN (l.event_id, l.prev_event_id) AND e.revision >= $1 AND e.revision < $2
+	) s), (SELECT count(key) FROM keys), (SELECT max(key) FROM keys)`
+
+// KVEventsMoveChunkResult is what one chunk of KVEventsSurvivorMoveSQL or
+// KVEventsMoveCheckSQL reports.
+type KVEventsMoveChunkResult struct {
+	// Rows is the rows moved, or the survivors counted.
+	Rows int64
+	// Keys is the leaf's keys the chunk covered, Last the last of them.
+	Keys int
+	Last []byte
+}
+
+// Done reports whether the chunk, asked for limit keys, was the leaf's last.
+func (r KVEventsMoveChunkResult) Done(limit int) bool { return r.Keys < limit }
+
+// KVEventsMoveChunk runs sql, KVEventsSurvivorMoveSQL or
+// KVEventsMoveCheckSQL, over the next limit keys of p after key after (nil:
+// from the first) below compacted revision c.
+func KVEventsMoveChunk(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, sql string, p KVEventsPartition, c int64, after []byte, limit int) (KVEventsMoveChunkResult, error) {
+	var res KVEventsMoveChunkResult
+	if limit <= 0 {
+		return res, fmt.Errorf("invalid chunk size %d", limit)
+	}
+	var keys int64
+	if err := q.QueryRow(ctx, sql, pgx.QueryExecModeSimpleProtocol, p.Lo, p.Hi, c, after, limit).Scan(&res.Rows, &keys, &res.Last); err != nil {
+		return res, err
+	}
+	res.Keys = int(keys)
+	return res, nil
+}
+
+// kvEventsMoveCheckChunkKeys is how many of a leaf's keys one statement of
+// KVEventsMoveCheck covers: a read-only statement, a few index probes per
+// key, kept short so it does not hold back the xmin horizon.
+const kvEventsMoveCheckChunkKeys = 10000
+
+// KVEventsMoveCheck counts the survivors of tier-0 leaf p below compacted
+// revision c still in it (KVEventsMoveCheckSQL), one chunk of its keys per
+// statement; retirement requires zero.
+func (b *Backend) KVEventsMoveCheck(ctx context.Context, p KVEventsPartition, c int64) (int64, error) {
+	var total int64
+	var after []byte
+	for {
+		res, err := KVEventsMoveChunk(ctx, b.pool, KVEventsMoveCheckSQL, p, c, after, kvEventsMoveCheckChunkKeys)
+		if err != nil {
+			return total, fmt.Errorf("failed to check the survivor move of %s: %w", p.Name, err)
+		}
+		total += res.Rows
+		if res.Done(kvEventsMoveCheckChunkKeys) {
+			return total, nil
+		}
+		after = res.Last
+	}
+}
 
 // KVEventsSurvivorEstimate counts the kv_latest rows whose revision lies in
 // p: a lower bound of its survivors, from one scan of kv_latest.
@@ -190,29 +282,6 @@ func (b *Backend) KVEventsPartitionRows(ctx context.Context, p KVEventsPartition
 		return 0, fmt.Errorf("failed to count kv_events partition %s: %w", p.Name, err)
 	}
 	return n, nil
-}
-
-// KVEventsChunkBounds returns key boundaries that split kv_latest into chunks
-// of about keys keys each: chunk i is [bounds[i-1], bounds[i]), the first
-// and last unbounded. Keys without a kv_latest row fall into the chunk that
-// spans them, so the chunks cover every key. It reads all of kv_latest's
-// keys (an index-only scan, when the visibility map allows) and runs once
-// per move pass: a leaf's retirement costs a few such scans, against the
-// leaf's rows moved or dropped.
-func (b *Backend) KVEventsChunkBounds(ctx context.Context, keys int) ([][]byte, error) {
-	if keys <= 0 {
-		return nil, fmt.Errorf("invalid chunk size %d", keys)
-	}
-	rows, err := b.pool.Query(ctx, `SELECT key FROM (SELECT key, row_number() OVER (ORDER BY key) AS n FROM kv_latest) k
-		WHERE n % $1 = 0 ORDER BY key`, keys)
-	if err != nil {
-		return nil, fmt.Errorf("failed to split kv_latest into chunks: %w", err)
-	}
-	bounds, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
-	if err != nil {
-		return nil, fmt.Errorf("failed to split kv_latest into chunks: %w", err)
-	}
-	return bounds, nil
 }
 
 // SetKVEventsPartitionState records a leaf's state in the log.
@@ -384,6 +453,16 @@ func (b *Backend) ReconcileKVEventsPartitions(ctx context.Context) (KVEventsReco
 		done.Dropped = append(done.Dropped, name)
 	}
 	return done, nil
+}
+
+// IsKVEventsMoveTimeout reports whether err is a move statement cut short by
+// its deadline or statement timeout, rather than failing on its own.
+func IsKVEventsMoveTimeout(err error) bool {
+	if pgconn.Timeout(err) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && pgErr.Code == "57014"
 }
 
 // IsKVEventsMoveConflict reports whether err is the serialization failure a

@@ -562,6 +562,8 @@ type RevisionSnapshot struct {
 	// kv_events partition maintainer (range-partitioned layout only)
 	KVEventsLivePartitions  int64 `json:"kv_events_live_partitions"`
 	KVEventsHorizonHeadroom int64 `json:"kv_events_horizon_headroom"`
+	KVEventsFilledParts     int64 `json:"kv_events_filled_partitions"`
+	KVEventsBacklogParts    int64 `json:"kv_events_backlog_partitions"`
 	KVEventsHorizonStalls   int64 `json:"kv_events_horizon_stalls"`
 	KVEventsPartitionsMade  int64 `json:"kv_events_partitions_created"`
 	KVEventsPartitionErrors int64 `json:"kv_events_partition_failures"`
@@ -574,6 +576,8 @@ type RevisionSnapshot struct {
 	KVEventsRetireMs        int64 `json:"kv_events_retirement_ms"`
 	KVEventsDetachWaitMs    int64 `json:"kv_events_detach_wait_ms"`
 	KVEventsRetireErrors    int64 `json:"kv_events_retirement_failures"`
+	KVEventsMoveChunkKeys   int64 `json:"kv_events_survivor_move_chunk_keys"`
+	KVEventsMoveTimeouts    int64 `json:"kv_events_survivor_move_chunk_timeouts"`
 }
 
 func (c *AdminCollector) collectRevisionStats(_ context.Context) {
@@ -622,6 +626,8 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 		snap.CompactionMapFallbacks = concreteStore.compactionMapFallbacks.Load()
 		snap.KVEventsLivePartitions = concreteStore.partitions.live.Load()
 		snap.KVEventsHorizonHeadroom = concreteStore.partitions.headroom.Load()
+		snap.KVEventsFilledParts = concreteStore.partitions.filled.Load()
+		snap.KVEventsBacklogParts = concreteStore.partitions.backlog.Load()
 		snap.KVEventsHorizonStalls = concreteStore.partitions.stalls.Load()
 		snap.KVEventsPartitionsMade = concreteStore.partitions.created.Load()
 		snap.KVEventsPartitionErrors = concreteStore.partitions.failures.Load()
@@ -635,6 +641,8 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 		snap.KVEventsRetireMs = retirement.retireMillis.Load()
 		snap.KVEventsDetachWaitMs = retirement.detachMillis.Load()
 		snap.KVEventsRetireErrors = retirement.failures.Load()
+		snap.KVEventsMoveChunkKeys = retirement.chunkKeys.Load()
+		snap.KVEventsMoveTimeouts = retirement.chunkTimeouts.Load()
 		if bound, present := concreteStore.activeCompactionBound(); present {
 			snap.WatcherCapRevision = bound
 		}

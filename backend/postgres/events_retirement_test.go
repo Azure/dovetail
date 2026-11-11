@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,12 +86,35 @@ func (f *retirementFixture) history(q interface {
 	return out
 }
 
-// move runs the survivor move of p below c over the whole key space.
+// move runs the survivor move of p below c over the whole leaf.
 func (f *retirementFixture) move(p KVEventsPartition, c int64) int64 {
 	f.t.Helper()
-	tag, err := f.pool.Exec(f.t.Context(), KVEventsSurvivorMoveSQL, pgx.QueryExecModeSimpleProtocol, p.Lo, p.Hi, c, nil, nil)
+	return f.moveChunked(p, c, 1000)
+}
+
+// moveChunked runs the survivor move of p below c over the whole leaf, limit
+// keys per statement.
+func (f *retirementFixture) moveChunked(p KVEventsPartition, c int64, limit int) int64 {
+	f.t.Helper()
+	var moved int64
+	var after []byte
+	for {
+		res, err := KVEventsMoveChunk(f.t.Context(), f.pool, KVEventsSurvivorMoveSQL, p, c, after, limit)
+		require.NoError(f.t, err)
+		moved += res.Rows
+		if res.Done(limit) {
+			return moved
+		}
+		after = res.Last
+	}
+}
+
+// check runs the move check of p below c.
+func (f *retirementFixture) check(p KVEventsPartition, c int64) int64 {
+	f.t.Helper()
+	n, err := f.b.KVEventsMoveCheck(f.t.Context(), p, c)
 	require.NoError(f.t, err)
-	return tag.RowsAffected()
+	return n
 }
 
 // drop detaches and drops leaf p, as retirement will once its survivors
@@ -164,9 +189,7 @@ func TestKVEventsSurvivorMoveKeepsHistory(t *testing.T) {
 	// f-deleted-later@11.
 	require.Equal(t, int64(10), moved)
 	require.Zero(t, f.move(p, c), "a second move finds nothing")
-	var refs int64
-	require.NoError(t, f.pool.QueryRow(ctx, KVEventsMoveCheckSQL, pgx.QueryExecModeSimpleProtocol, p.Lo, p.Hi, c).Scan(&refs))
-	require.Zero(t, refs)
+	require.Zero(t, f.check(p, c))
 	require.Equal(t, before, f.history(f.pool, c, head), "the move changes no read")
 
 	f.drop(p)
@@ -190,11 +213,7 @@ func TestKVEventsMoveCheckIsTheSurvivorRule(t *testing.T) {
 	ctx := t.Context()
 	c := survivorFixture(f)
 	p := f.lowest()
-	check := func() int64 {
-		var n int64
-		require.NoError(t, f.pool.QueryRow(ctx, KVEventsMoveCheckSQL, pgx.QueryExecModeSimpleProtocol, p.Lo, p.Hi, c).Scan(&n))
-		return n
-	}
+	check := func() int64 { return f.check(p, c) }
 	require.Equal(t, int64(10), check(), "before the move, every survivor counts")
 
 	// A move that only kept what kv_latest names would leave two survivors.
@@ -216,11 +235,7 @@ func TestKVEventsMoveCheckIsTheSurvivorRule(t *testing.T) {
 	f.move(p, c)
 	require.Zero(t, check(), "after the move, nothing is left")
 	// The rule only grows with c: a later compacted revision still passes.
-	require.Zero(t, func() int64 {
-		var n int64
-		require.NoError(t, f.pool.QueryRow(ctx, KVEventsMoveCheckSQL, pgx.QueryExecModeSimpleProtocol, p.Lo, p.Hi, c+100).Scan(&n))
-		return n
-	}())
+	require.Zero(t, f.check(p, c+100))
 }
 
 // checkKVEventsRangeTopologyAfterRetirement checks that the remaining
@@ -313,12 +328,12 @@ func TestKVEventsConcurrentMovesConflict(t *testing.T) {
 	first, err := f.pool.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = first.Rollback(context.Background()) }()
-	tag, err := first.Exec(ctx, KVEventsSurvivorMoveSQL, pgx.QueryExecModeSimpleProtocol, p.Lo, p.Hi, c, nil, nil)
+	res, err := KVEventsMoveChunk(ctx, first, KVEventsSurvivorMoveSQL, p, c, nil, 1000)
 	require.NoError(t, err)
-	require.Positive(t, tag.RowsAffected())
+	require.Positive(t, res.Rows)
 	second := make(chan error, 1)
 	go func() {
-		_, err := f.pool.Exec(ctx, KVEventsSurvivorMoveSQL, pgx.QueryExecModeSimpleProtocol, p.Lo, p.Hi, c, nil, nil)
+		_, err := KVEventsMoveChunk(ctx, f.pool, KVEventsSurvivorMoveSQL, p, c, nil, 1000)
 		second <- err
 	}()
 	time.Sleep(200 * time.Millisecond) // the second waits for the first's row locks
@@ -473,4 +488,201 @@ func TestKVEventsRetirePartition(t *testing.T) {
 	require.NoError(t, f.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, p.Name).Scan(&exists))
 	require.False(t, exists)
 	require.NoError(t, checkKVEventsRangeTopology(ctx, f.pool))
+}
+
+// TestKVEventsSurvivorMoveChunksAgree moves the survivors a few keys per
+// statement and checks the result is that of a single statement. Chunks of
+// two and three keys run the key enumeration's recursive step.
+func TestKVEventsSurvivorMoveChunksAgree(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("%d keys", limit), func(t *testing.T) {
+			t.Parallel()
+			f := newRetirementFixture(t)
+			c := survivorFixture(f)
+			head := c + 4
+			before := f.history(f.pool, c, head)
+			p := f.lowest()
+			require.Equal(t, int64(10), f.check(p, c))
+			require.Equal(t, int64(10), f.moveChunked(p, c, limit), "the survivors of TestKVEventsSurvivorMoveKeepsHistory")
+			require.Zero(t, f.moveChunked(p, c, limit))
+			require.Zero(t, f.check(p, c))
+			require.Equal(t, before, f.history(f.pool, c, head))
+		})
+	}
+}
+
+// TestKVEventsSurvivorMoveCoversKeysWithoutLatest retires a leaf holding
+// the tombstone of a key that kv_latest no longer has (compaction deleted
+// its kv_latest tombstone): the move must still find the key, keep the
+// tombstone and delete the key's older retained put, or dropping the leaf
+// would bring the deleted key back in reads at or after c.
+func TestKVEventsSurvivorMoveCoversKeysWithoutLatest(t *testing.T) {
+	t.Parallel()
+	f := newRetirementFixture(t)
+	ctx := t.Context()
+	f.write("k", 1, false)   // P0: survives the first retirement
+	f.write("k", w+1, true)  // P1: tombstone
+	f.write("z", w+2, false) // P1: a key after it, so k is not the last
+	f.write("z", 3*w-1, false)
+	p0 := f.lowest()
+	require.Equal(t, int64(1), f.move(p0, w+1)) // k@1; z has nothing in P0
+	f.drop(p0)
+	// Compaction past the tombstone deletes k's kv_latest row.
+	_, err := f.pool.Exec(ctx, `DELETE FROM kv_latest WHERE key = 'k'`)
+	require.NoError(t, err)
+	c := 2*w + 5
+	before := f.history(f.pool, c, c)
+	require.Equal(t, "-", before[c]["k"], "k reads as deleted")
+
+	p1 := f.lowest()
+	require.Equal(t, w, p1.Lo)
+	require.Equal(t, int64(2), f.check(p1, c), "the tombstone and z's previous value are survivors")
+	f.move(p1, c)
+	require.Zero(t, f.check(p1, c))
+	f.drop(p1)
+	rows, err := f.pool.Query(ctx, `SELECT convert_from(key, 'UTF8') || '@' || revision || ':' || event_type FROM kv_events WHERE key = 'k' ORDER BY revision`)
+	require.NoError(t, err)
+	got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.Equal(t, []string{fmt.Sprintf("k@%d:1", w+1)}, got, "the tombstone is kept and the older put deleted")
+	require.Equal(t, before, f.history(f.pool, c, c), "the deleted key stays deleted")
+}
+
+// deepLeafKeys and deepLeafVersions shape the deep leaf of
+// TestKVEventsSurvivorMoveCostFollowsKeys: every key rewritten many times
+// within one leaf, as under a constant-rewrite workload.
+const (
+	deepLeafKeys     = 200
+	deepLeafVersions = 500
+	deepLeafDeleted  = 20
+)
+
+// writeDeepLeaf fills leaf [MINVALUE, w) with deepLeafVersions puts of each
+// of deepLeafKeys keys, plus deepLeafDeleted keys put and deleted in it whose
+// kv_latest rows compaction removed, rewrites every other key once in the
+// next leaf below c, and builds kv_latest as the write path would. It
+// returns c.
+func writeDeepLeaf(t *testing.T, f *retirementFixture) int64 {
+	t.Helper()
+	ctx := t.Context()
+	c := w + 1000
+	for _, sql := range []string{
+		fmt.Sprintf(`INSERT INTO kv_events (revision, key, value, event_type, create_revision, mod_revision)
+			SELECT r, convert_to('deep/' || lpad((r %% %d)::text, 4, '0'), 'UTF8'), convert_to(repeat('v', 64), 'UTF8'), 0, 1, r
+			FROM generate_series(1, %d) r ORDER BY r`, deepLeafKeys, deepLeafKeys*deepLeafVersions),
+		fmt.Sprintf(`INSERT INTO kv_events (revision, key, value, event_type, create_revision, mod_revision)
+			SELECT %d + d*2 + s, convert_to('dead/' || lpad(d::text, 4, '0'), 'UTF8'), CASE WHEN s = 0 THEN 'v'::bytea END, s, 1, %d + d*2 + s
+			FROM generate_series(0, %d) d, generate_series(0, 1) s ORDER BY 1`, deepLeafKeys*deepLeafVersions+1, deepLeafKeys*deepLeafVersions+1, deepLeafDeleted-1),
+		fmt.Sprintf(`INSERT INTO kv_events (revision, key, value, event_type, create_revision, mod_revision)
+			SELECT %d + k, convert_to('deep/' || lpad(k::text, 4, '0'), 'UTF8'), 'after'::bytea, 0, 1, %d + k
+			FROM generate_series(0, %d, 2) k`, w, w, deepLeafKeys-1),
+		`INSERT INTO kv_latest (key, event_id, revision, mod_revision, create_revision, version, event_type, prev_event_id)
+			SELECT key, event_id, revision, revision, 1, 1, 0, prev FROM (
+				SELECT key, event_id, revision, lag(event_id, 1, 0::bigint) OVER (PARTITION BY key ORDER BY revision, event_id) AS prev,
+					row_number() OVER (PARTITION BY key ORDER BY revision DESC, event_id DESC) AS rn
+				FROM kv_events WHERE key >= 'deep/' AND key < 'deep0') s
+			WHERE rn = 1`,
+		`ANALYZE kv_events`,
+		`ANALYZE kv_latest`,
+	} {
+		_, err := f.pool.Exec(ctx, sql)
+		require.NoError(t, err, sql)
+	}
+	return c
+}
+
+// leafRowsRead runs sql under EXPLAIN ANALYZE in a transaction it rolls
+// back and returns how many rows its scans of relation read (returned or
+// filtered out), with the statement's duration.
+func leafRowsRead(t *testing.T, pool *pgxpool.Pool, relation, sql string) (float64, time.Duration) {
+	t.Helper()
+	ctx := t.Context()
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	var plan []map[string]any
+	started := time.Now()
+	require.NoError(t, tx.QueryRow(ctx, `EXPLAIN (ANALYZE, FORMAT JSON) `+sql, pgx.QueryExecModeSimpleProtocol).Scan(&plan))
+	elapsed := time.Since(started)
+	var read float64
+	var walk func(node map[string]any)
+	walk = func(node map[string]any) {
+		if node["Relation Name"] == relation {
+			loops, _ := node["Actual Loops"].(float64)
+			for _, field := range []string{"Actual Rows", "Rows Removed by Filter", "Rows Removed by Index Recheck"} {
+				n, _ := node[field].(float64)
+				read += n * loops
+			}
+		}
+		children, _ := node["Plans"].([]any)
+		for _, child := range children {
+			walk(child.(map[string]any))
+		}
+	}
+	require.Len(t, plan, 1)
+	walk(plan[0]["Plan"].(map[string]any))
+	return read, elapsed
+}
+
+// legacyLastInLeafSQL is the first step of the survivor move this one
+// replaced: the last event of every key of a leaf, by DISTINCT ON over all
+// of the leaf's rows. Kept here to measure against.
+const legacyLastInLeafSQL = `SELECT DISTINCT ON (e.key) e.key, e.revision, e.event_id FROM kv_events e
+	WHERE e.revision >= %d AND e.revision < %d ORDER BY e.key, e.revision DESC, e.event_id DESC`
+
+// TestKVEventsSurvivorMoveCostFollowsKeys builds a deep leaf (500 versions
+// of each key) and checks that the survivor move and the move check read a
+// few rows of the leaf per key, where finding each key's last event by
+// DISTINCT ON reads every row, and that the leaf then retires with the
+// survivors the rule names.
+func TestKVEventsSurvivorMoveCostFollowsKeys(t *testing.T) {
+	t.Parallel()
+	f := newRetirementFixture(t)
+	ctx := t.Context()
+	c := writeDeepLeaf(t, f)
+	p := f.lowest()
+	require.Equal(t, int64(0), p.Lo)
+	var leafRows int64
+	require.NoError(t, f.pool.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{p.Name}.Sanitize()).Scan(&leafRows))
+	keys := float64(deepLeafKeys + deepLeafDeleted)
+	require.Equal(t, int64(deepLeafKeys*deepLeafVersions+2*deepLeafDeleted), leafRows)
+
+	render := func(sql string) string {
+		// What pgx.QueryExecModeSimpleProtocol sends: the bounds as literals.
+		r := strings.NewReplacer("$1", strconv.FormatInt(p.Lo, 10), "$2", strconv.FormatInt(p.Hi, 10), "$3", strconv.FormatInt(c, 10), "$4", "NULL", "$5", "100000")
+		return r.Replace(sql)
+	}
+	legacyRead, legacyTook := leafRowsRead(t, f.pool, p.Name, fmt.Sprintf(legacyLastInLeafSQL, p.Lo, p.Hi))
+	moveRead, moveTook := leafRowsRead(t, f.pool, p.Name, render(KVEventsSurvivorMoveSQL))
+	checkRead, checkTook := leafRowsRead(t, f.pool, p.Name, render(KVEventsMoveCheckSQL))
+	t.Logf("leaf of %d rows, %.0f keys: DISTINCT ON read %.0f rows in %s; the move read %.0f in %s, the check %.0f in %s",
+		leafRows, keys, legacyRead, legacyTook, moveRead, moveTook, checkRead, checkTook)
+	require.GreaterOrEqual(t, legacyRead, float64(leafRows), "DISTINCT ON reads the whole leaf")
+	require.LessOrEqual(t, moveRead, 10*keys, "the move reads a few rows per key")
+	require.LessOrEqual(t, checkRead, 10*keys, "the check reads a few rows per key")
+
+	// The survivors by their definition: each key's last event below c in
+	// the leaf, and whatever kv_latest names in it.
+	rows, err := f.pool.Query(ctx, `SELECT e.event_id FROM kv_events e WHERE e.revision < $1 AND (
+			NOT EXISTS (SELECT 1 FROM kv_events n WHERE n.key = e.key AND n.revision > e.revision AND n.revision < $2)
+			OR e.event_id IN (SELECT event_id FROM kv_latest UNION SELECT prev_event_id FROM kv_latest))
+		ORDER BY e.event_id`, p.Hi, c)
+	require.NoError(t, err)
+	want, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	require.NoError(t, err)
+	// Odd keys: their last put and kv_latest's previous value; even keys:
+	// the previous value of their rewrite; deleted keys: their tombstone.
+	require.Len(t, want, deepLeafKeys/2*2+deepLeafKeys/2+deepLeafDeleted)
+	require.Equal(t, int64(len(want)), f.check(p, c))
+
+	require.Equal(t, int64(len(want)), f.moveChunked(p, c, 7))
+	require.Zero(t, f.check(p, c))
+	_, err = f.b.RetireKVEventsPartition(ctx, p, KVEventsDetachOptions{})
+	require.NoError(t, err)
+	rows, err = f.pool.Query(ctx, `SELECT event_id FROM kv_events WHERE revision < $1 ORDER BY event_id`, p.Hi)
+	require.NoError(t, err)
+	got, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	require.NoError(t, err)
+	require.Equal(t, want, got, "exactly the survivors outlive the leaf")
 }

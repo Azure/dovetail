@@ -257,7 +257,8 @@ func TestEnsureKVEventsCoverage(t *testing.T) {
 
 // TestKVEventsPartitionStatusCountsFilled checks the partition status the
 // maintainer plans from: empty partitions ahead of the reservations count as
-// live but not as filled, so they never make new partitions wider.
+// live but not as filled, so they never make new partitions wider, and filled
+// partitions wholly below the compacted revision count as backlog.
 func TestKVEventsPartitionStatusCountsFilled(t *testing.T) {
 	t.Parallel()
 	b, pool := rangeTestBackend(t, nil)
@@ -283,4 +284,16 @@ func TestKVEventsPartitionStatusCountsFilled(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3, st.FilledPartitions)
 	require.Equal(t, kvEventsRangeInitialPartitions+3, st.LivePartitions)
+	require.Zero(t, st.BacklogPartitions, "nothing is compacted")
+
+	// Compaction past the first two partitions makes them retirement's
+	// backlog; the one holding the compacted revision is not.
+	_, err = pool.Exec(ctx, `INSERT INTO kv_compaction (id, compacted_revision) VALUES (1, $1)
+		ON CONFLICT (id) DO UPDATE SET compacted_revision = EXCLUDED.compacted_revision`, 2*kvEventsRangeMinWidth+1)
+	require.NoError(t, err)
+	st, err = b.KVEventsPartitionStatus(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(2*kvEventsRangeMinWidth+1), st.CompactedRevision)
+	require.Equal(t, 3, st.FilledPartitions)
+	require.Equal(t, 2, st.BacklogPartitions)
 }

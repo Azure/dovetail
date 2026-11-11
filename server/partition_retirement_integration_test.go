@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -79,7 +80,7 @@ func (c *retirementCluster) start(configure func(*Store)) (*Server, etcdserverpb
 	store := s.store.(*Store)
 	store.partitions.minWidth, store.partitions.lead = 50, 100
 	store.partitions.retirement.fraction = 1
-	store.partitions.retirement.chunkKeys = 4
+	store.partitions.retirement.chunk = moveChunkSizer{keys: 4, minKeys: 1, maxKeys: 4}
 	if configure != nil {
 		configure(store)
 	}
@@ -389,4 +390,141 @@ func TestPartitionCreationDuringRetirement(t *testing.T) {
 	close(release)
 	c.requireRetired(lowest.Name, lowest.Lo, lowest.Hi)
 	require.Equal(t, c.current(), c.snapshot(kv, 0))
+}
+
+// TestPartitionRetirementSplitsTimedOutChunks makes every survivor move
+// chunk of more than two keys time out and checks that the move splits them
+// instead of retrying the same chunk, and that the leaf retires with every
+// read unchanged.
+func TestPartitionRetirementSplitsTimedOutChunks(t *testing.T) {
+	c := newRetirementCluster(t)
+	var mu sync.Mutex
+	var limits, moved []int
+	s, kv := c.start(func(store *Store) {
+		store.partitions.retirement.chunk = moveChunkSizer{keys: 64, minKeys: 1, maxKeys: 64}
+		store.partitions.retirement.chunkHook = func(_ string, _ []byte, limit int) error {
+			mu.Lock()
+			defer mu.Unlock()
+			limits = append(limits, limit)
+			if limit > 2 {
+				return fmt.Errorf("simulated statement deadline: %w", context.DeadlineExceeded)
+			}
+			moved = append(moved, limit)
+			return nil
+		}
+	})
+	store := s.store.(*Store)
+	lowest := c.lowest()
+	c.cold(kv, 12)
+	c.load(kv, 300, 12, "a")
+	compacted := c.load(kv, 50, 12, "b") - 3
+	atC := c.snapshot(kv, compacted)
+	c.compact(kv, compacted)
+
+	c.requireRetired(lowest.Name, lowest.Lo, lowest.Hi)
+	require.Equal(t, atC, c.snapshot(kv, compacted))
+	require.Equal(t, c.current(), c.snapshot(kv, 0))
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []int{64, 16, 4, 1}, limits[:4], "each timed-out chunk is split, not retried whole")
+	require.NotEmpty(t, moved)
+	r := &store.partitions.retirement
+	require.GreaterOrEqual(t, r.chunkTimeouts.Load(), int64(3))
+	require.Zero(t, r.failures.Load(), "splitting kept the retirement going")
+}
+
+// TestPartitionRetirementResumesAfterFloorTimeouts makes survivor move
+// chunks time out even at the smallest size after the first chunk, so that
+// retirement fails, then lets them through, and checks that the next
+// attempt resumes after the last chunk that committed.
+func TestPartitionRetirementResumesAfterFloorTimeouts(t *testing.T) {
+	c := newRetirementCluster(t)
+	var stuck atomic.Bool
+	stuck.Store(true)
+	var mu sync.Mutex
+	var stuckAt, resumedAt []byte
+	fromStart := 0
+	lowest := c.lowest()
+	s, kv := c.start(func(store *Store) {
+		store.partitions.retirement.chunk = moveChunkSizer{keys: 2, minKeys: 1, maxKeys: 2}
+		store.partitions.retirement.chunkHook = func(leaf string, after []byte, _ int) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if leaf != lowest.Name {
+				return nil // later leaves retire as usual
+			}
+			if after == nil {
+				fromStart++
+				return nil // the first chunk commits
+			}
+			if stuck.Load() {
+				stuckAt = after
+				return fmt.Errorf("simulated statement deadline: %w", context.DeadlineExceeded)
+			}
+			if resumedAt == nil {
+				resumedAt = after
+			}
+			return nil
+		}
+	})
+	store := s.store.(*Store)
+	r := &store.partitions.retirement
+	c.cold(kv, 12)
+	c.load(kv, 300, 12, "a")
+	compacted := c.load(kv, 50, 12, "b") - 3
+	atC := c.snapshot(kv, compacted)
+	c.compact(kv, compacted)
+
+	require.Eventually(t, func() bool { return r.failures.Load() >= 2 }, 30*time.Second, 20*time.Millisecond,
+		"a chunk that times out at the smallest size fails the retirement")
+	require.Equal(t, lowest.Name, c.lowest().Name, "the leaf is not retired while its move fails")
+	require.Equal(t, postgres.KVEventsPartitionMoving, c.lowest().State)
+	mu.Lock()
+	at := stuckAt
+	require.NotNil(t, at)
+	stuck.Store(false)
+	mu.Unlock()
+
+	c.requireRetired(lowest.Name, lowest.Lo, lowest.Hi)
+	mu.Lock()
+	require.Equal(t, at, resumedAt, "the next attempt resumes after the last committed chunk")
+	require.Equal(t, 1, fromStart, "no attempt after the first starts the leaf over")
+	mu.Unlock()
+	require.Equal(t, atC, c.snapshot(kv, compacted))
+	require.Equal(t, c.current(), c.snapshot(kv, 0))
+}
+
+// TestSurvivorMoveDeadlineKeepsTheTerm runs a guarded statement past the
+// revision operation deadline, as a survivor move chunk too large for it
+// would, and checks that the failure is classified as a move timeout (so
+// movePass splits the chunk) with a known, aborted outcome, and that the
+// term survives it.
+func TestSurvivorMoveDeadlineKeepsTheTerm(t *testing.T) {
+	c := newRetirementCluster(t)
+	s, kv := c.start(nil)
+	store := s.store.(*Store)
+	ctx := t.Context()
+	before, err := store.captureRevisionRuntime(ctx)
+	require.NoError(t, err)
+
+	started := time.Now()
+	err = store.withSharedRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
+		_, err := tx.Exec(ctx, `SELECT pg_sleep(30)`)
+		return err
+	})
+	elapsed := time.Since(started)
+	require.Error(t, err)
+	require.Less(t, elapsed, 15*time.Second, "the operation deadline cuts the statement short")
+	require.True(t, postgres.IsKVEventsMoveTimeout(err), "a deadline is a move timeout: %v", err)
+	require.False(t, revisionOutcomeUnknown(err), "no COMMIT was sent, so the outcome is known: %v", err)
+
+	after, err := store.captureRevisionRuntime(ctx)
+	require.NoError(t, err)
+	require.Equal(t, before.Token, after.Token, "the term survives")
+	_, err = kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("ret/after-deadline"), Value: []byte("v")})
+	require.NoError(t, err)
+	require.NoError(t, store.withSharedRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
+		_, err := tx.Exec(ctx, `SELECT 1`)
+		return err
+	}), "the next guarded operation succeeds")
 }
