@@ -53,13 +53,10 @@ const (
 	// lock contention on CREATE TABLE/INDEX IF NOT EXISTS can be significant.
 	ddlTimeout = 5 * time.Minute
 
-	// expectedTableCount is the number of tables createSchema creates.
+	// expectedTableCount is the number of tables createSchema creates, not
+	// counting the range layout's rangeSchemaTables.
 	// Update this whenever a new CREATE TABLE is added to createSchema.
 	expectedTableCount = 9
-
-	// expectedIndexCount is the number of indexes createSchema creates.
-	// IMPORTANT: update this when adding or removing indexes.
-	expectedIndexCount = 6
 
 	// expectedSequenceCount is the number of sequences createSchema creates.
 	// Update this whenever a new CREATE SEQUENCE is added to createSchema.
@@ -119,6 +116,20 @@ func kvEventsStorageReloptionStatements(partitions int) []string {
 	return statements
 }
 
+// schemaIndexes returns the indexes createSchema creates for layout.
+// IMPORTANT: update this when adding or removing indexes.
+func schemaIndexes(layout kvEventsLayout) []string {
+	if layout == kvEventsLayoutRangePartitioned {
+		// The primary key (revision, event_id, tier) covers lookups by
+		// revision, and (key, revision) covers lookups by key.
+		return []string{"kv_events_key_revision_idx", "kv_events_event_id_idx", "kv_leases_expires_at_idx", "kv_key_leases_key_idx"}
+	}
+	return []string{
+		"kv_events_revision_idx", "kv_events_key_idx", "kv_events_event_id_idx",
+		"kv_events_key_revision_idx", "kv_leases_expires_at_idx", "kv_key_leases_key_idx",
+	}
+}
+
 // legacyWatchTables are the tables of the removed watch-index delivery path
 // (per-pattern watch index, its sequences, the pattern registry and its
 // version). createSchema drops them; their presence makes the schema
@@ -158,14 +169,15 @@ func dropLegacyWatchTables(ctx context.Context, pool *pgxpool.Pool) {
 //
 // Indexes, the revision sequence and migration columns must already be
 // current; anything else takes the full DDL path.
-func onlyWatchTablesOutdated(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
-	state, err := querySchemaState(ctx, pool)
+func onlyWatchTablesOutdated(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLayout) (bool, error) {
+	state, err := querySchemaState(ctx, pool, layout)
 	if err != nil {
 		return false, err
 	}
 	return state.coreTables == len(coreSchemaTables) &&
+		state.rangeTables == state.wantRangeTables &&
 		(state.ackTables == 0 || state.legacyTables > 0) &&
-		state.indexes == expectedIndexCount &&
+		state.indexes == state.wantIndexes &&
 		state.sequences == expectedSequenceCount &&
 		state.columns >= expectedMigrationColumnCount, nil
 }
@@ -175,21 +187,32 @@ type schemaState struct {
 	coreTables   int // present coreSchemaTables
 	ackTables    int // 1 when watch_registry_ack exists
 	legacyTables int // present legacyWatchTables
-	indexes      int
+	rangeTables  int // present rangeSchemaTables
+	indexes      int // present schemaIndexes of the layout
 	sequences    int
 	columns      int
+
+	wantRangeTables int // rangeSchemaTables the layout needs
+	wantIndexes     int // schemaIndexes of the layout
 }
 
 func (st schemaState) complete() bool {
 	return st.coreTables+st.ackTables == expectedTableCount &&
 		st.legacyTables == 0 &&
-		st.indexes == expectedIndexCount &&
+		st.rangeTables == st.wantRangeTables &&
+		st.indexes == st.wantIndexes &&
 		st.sequences == expectedSequenceCount &&
 		st.columns >= expectedMigrationColumnCount
 }
 
-// querySchemaState reads the schema object counts from the system catalogs.
-func querySchemaState(ctx context.Context, pool *pgxpool.Pool) (schemaState, error) {
+// querySchemaState reads the schema object counts of layout from the system
+// catalogs.
+func querySchemaState(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLayout) (schemaState, error) {
+	var rangeTables []string
+	if layout == kvEventsLayoutRangePartitioned {
+		rangeTables = rangeSchemaTables
+	}
+	indexes := schemaIndexes(layout)
 	row := pool.QueryRow(ctx, `
 		SELECT
 			(SELECT COUNT(*)::int FROM pg_tables
@@ -201,13 +224,11 @@ func querySchemaState(ctx context.Context, pool *pgxpool.Pool) (schemaState, err
 			(SELECT COUNT(*)::int FROM pg_tables
 			 WHERE schemaname = 'public' AND tablename = ANY($2::text[])
 			) AS legacy_tables,
+			(SELECT COUNT(*)::int FROM pg_tables
+			 WHERE schemaname = 'public' AND tablename = ANY($3::text[])
+			) AS range_tables,
 			(SELECT COUNT(*)::int FROM pg_indexes
-			 WHERE schemaname = 'public'
-			   AND indexname IN (
-			     'kv_events_revision_idx','kv_events_key_idx','kv_events_event_id_idx',
-			     'kv_events_key_revision_idx',
-			     'kv_leases_expires_at_idx','kv_key_leases_key_idx'
-			   )
+			 WHERE schemaname = 'public' AND indexname = ANY($4::text[])
 			) AS indexes,
 			(SELECT COUNT(*)::int FROM pg_sequences
 			 WHERE schemaname = 'public'
@@ -227,10 +248,10 @@ func querySchemaState(ctx context.Context, pool *pgxpool.Pool) (schemaState, err
 			   AND a.attnum > 0
 			   AND NOT a.attisdropped
 			) AS columns
-	`, coreSchemaTables, legacyWatchTables)
+	`, coreSchemaTables, legacyWatchTables, rangeTables, indexes)
 
-	var st schemaState
-	if err := row.Scan(&st.coreTables, &st.ackTables, &st.legacyTables, &st.indexes, &st.sequences, &st.columns); err != nil {
+	st := schemaState{wantRangeTables: len(rangeTables), wantIndexes: len(indexes)}
+	if err := row.Scan(&st.coreTables, &st.ackTables, &st.legacyTables, &st.rangeTables, &st.indexes, &st.sequences, &st.columns); err != nil {
 		return schemaState{}, fmt.Errorf("failed to query schema completeness: %w", err)
 	}
 	return st, nil
@@ -251,11 +272,20 @@ func querySchemaState(ctx context.Context, pool *pgxpool.Pool) (schemaState, err
 // tables, indexes, sequences, or migration columns. The expected counts are
 // defined as constants above.
 func schemaIsComplete(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLayout) (bool, error) {
-	state, err := querySchemaState(ctx, pool)
+	state, err := querySchemaState(ctx, pool, layout)
 	if err != nil {
 		return false, err
 	}
 	complete := state.complete()
+	if complete && layout == kvEventsLayoutRangePartitioned {
+		// Require the retained partition and contiguous tier-0 partitions up
+		// to the horizon, so an incomplete layout takes the slow path.
+		if err := checkKVEventsRangeTopology(ctx, pool); err != nil {
+			logger.Info("Schema: kv_events range layout incomplete", "reason", err)
+			return false, nil
+		}
+		return true, nil
+	}
 	if !complete || layout != kvEventsLayoutHashPartitioned {
 		return complete, nil
 	}
@@ -403,9 +433,15 @@ func ensureKVEvents(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLayo
 	}
 
 	if kind == "" {
-		partitionClause := ""
-		if layout == kvEventsLayoutHashPartitioned {
+		partitionClause, tierColumn, primaryKey := "", "", "revision, event_id"
+		switch layout {
+		case kvEventsLayoutHashPartitioned:
 			partitionClause = " PARTITION BY HASH (event_id)"
+		case kvEventsLayoutRangePartitioned:
+			// The primary key must contain both levels' partition keys.
+			partitionClause = " PARTITION BY LIST (tier)"
+			tierColumn = "\n\t\t\t\ttier SMALLINT NOT NULL DEFAULT 0,"
+			primaryKey = "revision, event_id, tier"
 		}
 		_, err = pool.Exec(ctx, fmt.Sprintf(`
 			CREATE TABLE IF NOT EXISTS kv_events (
@@ -419,10 +455,10 @@ func ensureKVEvents(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLayo
 				mod_revision BIGINT NOT NULL DEFAULT 0,
 				version BIGINT NOT NULL DEFAULT 1,
 				prev_event_id BIGINT NOT NULL DEFAULT 0,
-				created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-				PRIMARY KEY (revision, event_id)
+				created_at TIMESTAMPTZ NOT NULL DEFAULT now(),%s
+				PRIMARY KEY (%s)
 			)%s
-		`, partitionClause))
+		`, tierColumn, primaryKey, partitionClause))
 		if err != nil {
 			return fmt.Errorf("failed to create kv_events table (%s): %w", layout, err)
 		}
@@ -433,10 +469,13 @@ func ensureKVEvents(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLayo
 	}
 
 	if kind != "p" {
-		if layout == kvEventsLayoutHashPartitioned {
+		if layout != kvEventsLayoutUnpartitioned {
 			logger.Info("Schema: preserving existing unpartitioned kv_events table")
 		}
 		return nil
+	}
+	if layout == kvEventsLayoutRangePartitioned {
+		return ensureKVEventsRange(ctx, pool)
 	}
 
 	bounds, err := kvEventsPartitionBounds(ctx, pool)
@@ -485,7 +524,7 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLa
 	// statements that acquire locks on existing objects — which on busy
 	// production databases caused cumulative lock contention to exceed the
 	// ddlTimeout.
-	if onlyWatch, err := onlyWatchTablesOutdated(ctx, pool); err == nil && onlyWatch {
+	if onlyWatch, err := onlyWatchTablesOutdated(ctx, pool, layout); err == nil && onlyWatch {
 		logger.Info("Schema upgrade: updating watch tables", "duration", time.Since(start))
 		upgradeCtx, upgradeCancel := context.WithTimeout(ctx, ddlTimeout)
 		defer upgradeCancel()
@@ -536,20 +575,23 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLa
 		return err
 	}
 
-	// Create revision index for watchers/replay
-	_, err := pool.Exec(ddlCtx, `
-		CREATE INDEX IF NOT EXISTS kv_events_revision_idx ON kv_events (revision)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_events_revision_idx: %w", err)
-	}
+	var err error
+	if layout != kvEventsLayoutRangePartitioned {
+		// Create revision index for watchers/replay
+		_, err = pool.Exec(ddlCtx, `
+			CREATE INDEX IF NOT EXISTS kv_events_revision_idx ON kv_events (revision)
+		`)
+		if err != nil {
+			return fmt.Errorf("failed to create kv_events_revision_idx: %w", err)
+		}
 
-	// Create key index for efficient key lookups
-	_, err = pool.Exec(ddlCtx, `
-		CREATE INDEX IF NOT EXISTS kv_events_key_idx ON kv_events (key)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_events_key_idx: %w", err)
+		// Create key index for efficient key lookups
+		_, err = pool.Exec(ddlCtx, `
+			CREATE INDEX IF NOT EXISTS kv_events_key_idx ON kv_events (key)
+		`)
+		if err != nil {
+			return fmt.Errorf("failed to create kv_events_key_idx: %w", err)
+		}
 	}
 
 	// Create composite key+revision index for efficient key-filtered revision range scans.
