@@ -10,6 +10,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -725,11 +726,41 @@ var rangeLookupRewriter = strings.NewReplacer(
 )
 
 // rangeLookupSQL returns sql with its lookups by event_id carrying the
-// revision when rangeLayout is set, and sql unchanged otherwise, so that
-// other layouts keep their statements.
+// revision, and its latest-at probes split by tier (rangeLatestAtSQL), when
+// rangeLayout is set, and sql unchanged otherwise, so that other layouts keep
+// their statements.
 func rangeLookupSQL(rangeLayout bool, sql string) string {
 	if !rangeLayout {
 		return sql
 	}
-	return rangeLookupRewriter.Replace(sql)
+	return rangeLatestAtSQL(rangeLookupRewriter.Replace(sql))
+}
+
+// rangeLatestAtProbe matches the read paths' probe for a key's latest event
+// at or before a revision: SELECT e.<columns> FROM kv_events e WHERE e.key =
+// <key> AND e.revision <= $n ORDER BY e.revision DESC, e.event_id DESC
+// LIMIT 1, where <key> is a column (current.key) or a parameter ($1).
+var rangeLatestAtProbe = regexp.MustCompile(`SELECT ((?:e\.\w+,\s*)*e\.\w+)\s+FROM kv_events e\s+WHERE e\.key = ([\w.]+|\$\d+) AND e\.revision <= (\$\d+)\s+ORDER BY e\.revision DESC, e\.event_id DESC\s+LIMIT 1`)
+
+// rangeLatestAtSQL splits each latest-at probe in sql by tier. Over kv_events
+// as a whole, the probe is a Merge Append over every leaf, which reads each
+// leaf's index for every key. Per tier, the tier-0 branch is an ordered
+// Append over kv_events_live's leaves (partitioned by revision), which stops
+// at the first leaf with a match, and the tier-1 branch probes the retained
+// partition once; the newer of the two answers. A probe that does not
+// project e.revision and e.event_id is left as it is.
+func rangeLatestAtSQL(sql string) string {
+	return rangeLatestAtProbe.ReplaceAllStringFunc(sql, func(probe string) string {
+		m := rangeLatestAtProbe.FindStringSubmatch(probe)
+		columns := strings.Fields(strings.ReplaceAll(m[1], ",", " "))
+		if !slices.Contains(columns, "e.revision") || !slices.Contains(columns, "e.event_id") {
+			return probe
+		}
+		branch := func(tier int) string {
+			return fmt.Sprintf(`(SELECT %s FROM kv_events e WHERE e.tier = %d AND e.key = %s AND e.revision <= %s
+				ORDER BY e.revision DESC, e.event_id DESC LIMIT 1)`, m[1], tier, m[2], m[3])
+		}
+		return `SELECT * FROM (` + branch(0) + ` UNION ALL ` + branch(1) + `) u
+				ORDER BY u.revision DESC, u.event_id DESC LIMIT 1`
+	})
 }
