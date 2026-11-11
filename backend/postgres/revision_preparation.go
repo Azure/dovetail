@@ -110,7 +110,7 @@ func (t *Transaction) RangeRevisionEvents(ctx context.Context, key, end []byte, 
 			FROM kv_events WHERE %s AND revision <= $%d ORDER BY key,revision DESC,event_id DESC`, predicate, len(args))
 	} else {
 		query = `SELECT l.event_id,l.revision,l.key,e.value,l.event_type,COALESCE(l.lease_id,0),l.create_revision,l.mod_revision,l.version,COALESCE(l.prev_event_id,0)
-			FROM (SELECT * FROM kv_latest WHERE ` + predicate + `) l JOIN kv_events e ON e.event_id=l.event_id ORDER BY l.key`
+			FROM (SELECT * FROM kv_latest WHERE ` + predicate + rangeLookupSQL(t.rangeLayout, `) l JOIN kv_events e ON e.event_id=l.event_id ORDER BY l.key`)
 	}
 	rows, err := t.tx.Query(ctx, query, args...)
 	if err != nil {
@@ -475,6 +475,9 @@ func (t *Transaction) commitPreparation(ctx context.Context, req *backend.Commit
 	// Under a shared guard writers are not serialized, so keep the per-key
 	// advisory lock the fenced plan otherwise omits.
 	plan, err := buildCommitPlanWithKeyLocks(req, true, t.fenced.sharedGuard)
+	if err == nil && t.rangeLayout {
+		err = plan.writePrevRevision()
+	}
 	if err != nil {
 		return nil, err
 	}

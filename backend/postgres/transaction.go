@@ -22,12 +22,15 @@ var _ backend.Txn = (*Transaction)(nil)
 
 // Transaction implements the backend.Txn interface
 type Transaction struct {
-	ownedConn *pgxpool.Conn
-	fenced    *revisionTx
-	tx        pgx.Tx
-	ctx       context.Context // Context for cancellation
-	mu        sync.RWMutex
-	committed bool
+	// rangeLayout is whether kv_events is range-partitioned: lookups by
+	// event_id then carry the revision (see rangeLookupSQL).
+	rangeLayout bool
+	ownedConn   *pgxpool.Conn
+	fenced      *revisionTx
+	tx          pgx.Tx
+	ctx         context.Context // Context for cancellation
+	mu          sync.RWMutex
+	committed   bool
 }
 
 // TransactionOutcome reports durable knowledge, not merely cleanup success.
@@ -83,13 +86,13 @@ func (t *Transaction) Rollback() error {
 // This is a postgres-native operation that bypasses the legacy kv table.
 func (t *Transaction) GetLatestEvent(ctx context.Context, key []byte) (*Event, error) {
 	var event Event
-	err := t.tx.QueryRow(ctx, `
+	err := t.tx.QueryRow(ctx, rangeLookupSQL(t.rangeLayout, `
 		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
 		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
 		FROM kv_latest l
 		JOIN kv_events e ON l.event_id = e.event_id
 		WHERE l.key = $1
-	`, key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
+	`), key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
 		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
 
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -118,13 +121,13 @@ func (t *Transaction) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (
 
 	// Single-hop metadata read from kv_latest, joined to kv_events for the value
 	// (the source of truth). kv_latest no longer stores the value inline.
-	query := `
+	query := rangeLookupSQL(t.rangeLayout, `
 		SELECT l.event_id, l.revision, l.key, e.value, l.event_type,
 		       COALESCE(l.lease_id, 0), l.create_revision, l.mod_revision, l.version, COALESCE(l.prev_event_id, 0)
 		FROM kv_latest l
 		JOIN kv_events e ON l.event_id = e.event_id
 		WHERE l.key = ANY($1::bytea[]) AND l.event_type = 0
-	`
+	`)
 	if t.fenced != nil && t.fenced.preparation != nil {
 		query = strings.Replace(query, " AND l.event_type = 0", "", 1)
 	}
@@ -238,7 +241,7 @@ func (t *Transaction) ForEachDeleteCandidate(ctx context.Context, startKey, endK
 
 	if needPrevKv {
 		// With PrevKv: join kv_events to get value
-		query = `
+		query = rangeLookupSQL(t.rangeLayout, `
 			SELECT l.key, l.event_id, l.create_revision, l.mod_revision, l.version, l.lease_id, e.value
 			FROM kv_latest l
 			JOIN kv_events e ON l.event_id = e.event_id
@@ -247,7 +250,7 @@ func (t *Transaction) ForEachDeleteCandidate(ctx context.Context, startKey, endK
 			  AND l.event_type = 0
 			  AND (l.lease_id = 0 OR le.expires_at > NOW())
 			ORDER BY l.key
-		`
+		`)
 		args = []any{startKey, endKey}
 	} else {
 		// Without PrevKv: metadata only from kv_latest (no value needed)
@@ -511,6 +514,9 @@ func (t *Transaction) CommitBatch(ctx context.Context, req *backend.CommitBatchR
 	}
 
 	plan, err := buildCommitPlan(req, t.fenced != nil)
+	if err == nil && t.rangeLayout {
+		err = plan.writePrevRevision()
+	}
 	if err != nil {
 		return nil, err
 	}

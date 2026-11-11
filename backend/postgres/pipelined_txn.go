@@ -20,10 +20,11 @@ import (
 // Unlike Transaction, it does not start a transaction - the caller must
 // include BEGIN/COMMIT in the batch for atomicity.
 type PipelinedTxn struct {
-	conn      *pgxpool.Conn
-	ctx       context.Context
-	mu        sync.RWMutex
-	committed bool
+	rangeLayout bool // see Transaction.rangeLayout
+	conn        *pgxpool.Conn
+	ctx         context.Context
+	mu          sync.RWMutex
+	committed   bool
 }
 
 // Ensure PipelinedTxn implements backend.PipelinedTxn
@@ -59,13 +60,13 @@ func (t *PipelinedTxn) Release() {
 // GetLatestEvent retrieves the latest event for a key.
 func (t *PipelinedTxn) GetLatestEvent(ctx context.Context, key []byte) (*Event, error) {
 	var event Event
-	err := t.conn.QueryRow(ctx, `
+	err := t.conn.QueryRow(ctx, rangeLookupSQL(t.rangeLayout, `
 		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
 		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
 		FROM kv_latest l
 		JOIN kv_events e ON l.event_id = e.event_id
 		WHERE l.key = $1
-	`, key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
+	`), key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
 		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
 
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -88,13 +89,13 @@ func (t *PipelinedTxn) BatchGetLatestEvents(ctx context.Context, keys [][]byte) 
 		return make(map[string]*Event), nil
 	}
 
-	rows, err := t.conn.Query(ctx, `
+	rows, err := t.conn.Query(ctx, rangeLookupSQL(t.rangeLayout, `
 		SELECT l.event_id, l.revision, l.key, e.value, l.event_type,
 		       COALESCE(l.lease_id, 0), l.create_revision, l.mod_revision, l.version, COALESCE(l.prev_event_id, 0)
 		FROM kv_latest l
 		JOIN kv_events e ON l.event_id = e.event_id
 		WHERE l.key = ANY($1::bytea[]) AND l.event_type = 0
-	`, byteaArray(keys))
+	`), byteaArray(keys))
 	if err != nil {
 		return nil, fmt.Errorf("failed to batch get latest events: %w", err)
 	}
@@ -501,7 +502,7 @@ func (t *PipelinedTxn) ForEachDeleteCandidate(ctx context.Context, startKey, end
 
 	if needPrevKv {
 		// With PrevKv: join kv_events to get value
-		query = `
+		query = rangeLookupSQL(t.rangeLayout, `
 			SELECT l.key, l.event_id, l.create_revision, l.mod_revision, l.version, l.lease_id, e.value
 			FROM kv_latest l
 			JOIN kv_events e ON l.event_id = e.event_id
@@ -510,7 +511,7 @@ func (t *PipelinedTxn) ForEachDeleteCandidate(ctx context.Context, startKey, end
 			  AND l.event_type = 0
 			  AND (l.lease_id = 0 OR le.expires_at > NOW())
 			ORDER BY l.key
-		`
+		`)
 		args = []any{startKey, endKey}
 	} else {
 		// Without PrevKv: metadata only from kv_latest (no value needed)
@@ -581,6 +582,9 @@ func (t *PipelinedTxn) CommitBatch(ctx context.Context, req *backend.CommitBatch
 	}
 
 	plan, err := buildCommitPlan(req, false)
+	if err == nil && t.rangeLayout {
+		err = plan.writePrevRevision()
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -23,6 +23,7 @@ var _ backend.EventCursorSnapshot = (*Snapshot)(nil)
 // consistent reads across multiple operations.
 type Snapshot struct {
 	syncCleanup bool          // Marked Range calls release synchronously, including cancellation.
+	rangeLayout bool          // see Transaction.rangeLayout
 	backend     *Backend      // Reference to parent backend for async cleanup
 	conn        *pgxpool.Conn // Dedicated connection from the pool
 	tx          pgx.Tx        // REPEATABLE READ read-only transaction
@@ -111,13 +112,13 @@ func (s *Snapshot) GetLatestEvent(ctx context.Context, key []byte) (*Event, erro
 	}
 
 	var event Event
-	err := s.tx.QueryRow(ctx, `
+	err := s.tx.QueryRow(ctx, rangeLookupSQL(s.rangeLayout, `
 		SELECT l.event_id, l.revision, l.key, e.value, l.event_type,
 		       COALESCE(l.lease_id, 0), l.create_revision, l.mod_revision, l.version, COALESCE(l.prev_event_id, 0)
 		FROM kv_latest l
 		JOIN kv_events e ON l.event_id = e.event_id
 		WHERE l.key = $1
-	`, key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
+	`), key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
 		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
 
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -148,13 +149,13 @@ func (s *Snapshot) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map
 		return make(map[string]*Event), nil
 	}
 
-	rows, err := s.tx.Query(ctx, `
+	rows, err := s.tx.Query(ctx, rangeLookupSQL(s.rangeLayout, `
 		SELECT l.event_id, l.revision, l.key, e.value, l.event_type,
 		       COALESCE(l.lease_id, 0), l.create_revision, l.mod_revision, l.version, COALESCE(l.prev_event_id, 0)
 		FROM kv_latest l
 		JOIN kv_events e ON l.event_id = e.event_id
 		WHERE l.key = ANY($1::bytea[])
-	`, byteaArray(keys))
+	`), byteaArray(keys))
 	if err != nil {
 		return nil, fmt.Errorf("failed to batch get latest events: %w", err)
 	}
@@ -261,7 +262,7 @@ func (s *Snapshot) ForEachEventInRevisionRange(ctx context.Context, minRevision,
 
 	// Use a LEFT JOIN to include previous event data, avoiding the need for
 	// separate GetEventByID calls which would fail with "conn busy" during streaming.
-	query := `
+	query := rangeLookupSQL(s.rangeLayout, `
 		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
 		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0),
 		       p.value, COALESCE(p.create_revision, 0), COALESCE(p.mod_revision, 0), COALESCE(p.version, 0), COALESCE(p.lease_id, 0)
@@ -269,7 +270,7 @@ func (s *Snapshot) ForEachEventInRevisionRange(ctx context.Context, minRevision,
 		LEFT JOIN kv_events p ON e.prev_event_id = p.event_id
 		WHERE e.revision >= $1 AND e.revision <= $2
 		ORDER BY e.revision, e.event_id
-	`
+	`)
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", limit)
 	}
@@ -323,7 +324,7 @@ func (s *Snapshot) ForEachEventInRevisionRangeFiltered(ctx context.Context, minR
 	var args []any
 	if rangeEnd == nil {
 		// Exact key match.
-		query = `
+		query = rangeLookupSQL(s.rangeLayout, `
 			SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
 			       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0),
 			       p.value, COALESCE(p.create_revision, 0), COALESCE(p.mod_revision, 0), COALESCE(p.version, 0), COALESCE(p.lease_id, 0)
@@ -331,11 +332,11 @@ func (s *Snapshot) ForEachEventInRevisionRangeFiltered(ctx context.Context, minR
 			LEFT JOIN kv_events p ON e.prev_event_id = p.event_id
 			WHERE e.revision >= $1 AND e.revision <= $2 AND e.key = $3
 			ORDER BY e.revision, e.event_id
-		`
+		`)
 		args = []any{minRevision, maxRevision, key}
 	} else {
 		// Range/prefix match: [key, rangeEnd).
-		query = `
+		query = rangeLookupSQL(s.rangeLayout, `
 			SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
 			       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0),
 			       p.value, COALESCE(p.create_revision, 0), COALESCE(p.mod_revision, 0), COALESCE(p.version, 0), COALESCE(p.lease_id, 0)
@@ -343,7 +344,7 @@ func (s *Snapshot) ForEachEventInRevisionRangeFiltered(ctx context.Context, minR
 			LEFT JOIN kv_events p ON e.prev_event_id = p.event_id
 			WHERE e.revision >= $1 AND e.revision <= $2 AND e.key >= $3 AND e.key < $4
 			ORDER BY e.revision, e.event_id
-		`
+		`)
 		args = []any{minRevision, maxRevision, key, rangeEnd}
 	}
 	if limit > 0 {
@@ -381,13 +382,13 @@ func (s *Snapshot) ForEachEventInRevisionRangeFilteredAfter(ctx context.Context,
 		return errors.New("snapshot is closed")
 	}
 
-	query := `
+	query := rangeLookupSQL(s.rangeLayout, `
 		SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
 		       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0),
 		       p.value, COALESCE(p.create_revision, 0), COALESCE(p.mod_revision, 0), COALESCE(p.version, 0), COALESCE(p.lease_id, 0)
 		FROM kv_events e
 		LEFT JOIN kv_events p ON e.prev_event_id = p.event_id
-		WHERE (e.revision, e.event_id) > ($1, $3) AND e.revision <= $2`
+		WHERE (e.revision, e.event_id) > ($1, $3) AND e.revision <= $2`)
 	args := []any{minRevision, maxRevision, afterEventID}
 	if key != nil {
 		args = append(args, key)
@@ -948,7 +949,7 @@ func (s *Snapshot) ForEachDeleteCandidate(ctx context.Context, startKey, endKey 
 
 	if needPrevKv {
 		// With PrevKv: join kv_events to get value
-		query = `
+		query = rangeLookupSQL(s.rangeLayout, `
 			SELECT l.key, l.event_id, l.create_revision, l.mod_revision, l.version, l.lease_id, e.value
 			FROM kv_latest l
 			JOIN kv_events e ON l.event_id = e.event_id
@@ -957,7 +958,7 @@ func (s *Snapshot) ForEachDeleteCandidate(ctx context.Context, startKey, endKey 
 			  AND l.event_type = 0
 			  AND (l.lease_id = 0 OR le.expires_at > NOW())
 			ORDER BY l.key
-		`
+		`)
 		args = []any{startKey, endKey}
 	} else {
 		// Without PrevKv: metadata only from kv_latest (no value needed)
