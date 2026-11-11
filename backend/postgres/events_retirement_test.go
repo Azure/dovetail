@@ -236,8 +236,52 @@ func TestKVEventsMoveCheckIsTheSurvivorRule(t *testing.T) {
 
 	f.move(p, c)
 	require.Zero(t, check(), "after the move, nothing is left")
-	// The rule only grows with c: a later compacted revision still passes.
+	// The survivors only shrink as c grows: a later compacted revision still
+	// passes.
 	require.Zero(t, f.check(p, c+100))
+}
+
+// TestKVEventsMoveCheckAtCompactionsRevision moves a leaf's survivors at c,
+// then lets compaction advance to c2 past two newer writes of a key and
+// delete that key's moved survivor from the retained partition, as row
+// compaction at c2 does. Checked at c, the key's last event in the leaf is
+// then its next older tier-0 row, which counts: a move and check pinned to
+// c would move it, lose it to compaction and find the next one, forever.
+// The check reads the durable compacted revision in its own snapshot, so
+// at c it finds nothing left.
+func TestKVEventsMoveCheckAtCompactionsRevision(t *testing.T) {
+	t.Parallel()
+	f := newRetirementFixture(t)
+	ctx := t.Context()
+	for rev := int64(1); rev <= 5; rev++ {
+		f.write("k", rev, false)
+	}
+	p := f.lowest()
+	c := w + 50
+	_, err := f.pool.Exec(ctx, `UPDATE kv_compaction SET compacted_revision = $1 WHERE id = 1`, c)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), f.move(p, c), "k@5, k's last event below c, and k@4, kv_latest's previous value")
+	require.Zero(t, f.check(p, c))
+
+	f.write("k", c+1, false)
+	f.write("k", c+2, false)
+	c2 := c + 10
+	_, err = f.pool.Exec(ctx, `UPDATE kv_compaction SET compacted_revision = $1 WHERE id = 1`, c2)
+	require.NoError(t, err)
+	// Row compaction of the retained partition at c2: kv_latest names k@c+2
+	// and k@c+1, and k has no event at or after c2, so k@5 and k@4 go.
+	tag, err := f.pool.Exec(ctx, `DELETE FROM kv_events_retained r WHERE r.key = 'k' AND r.revision < $1
+		AND NOT EXISTS (SELECT 1 FROM kv_latest l WHERE l.key = r.key AND (l.event_id = r.event_id OR l.prev_event_id = r.event_id))
+		AND NOT EXISTS (SELECT 1 FROM kv_events n WHERE n.key = r.key AND n.revision >= $1)`, c2)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), tag.RowsAffected())
+
+	stale, err := KVEventsMoveChunk(ctx, f.pool, KVEventsMoveCheckSQL, p, c, nil, 1000, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), stale.Rows, "at c, k@3 has no event of k in [hi, c) and counts")
+	require.Zero(t, f.check(p, c), "the check runs at the durable compacted revision, c2")
+	require.Zero(t, f.check(p, c2+5), "and at the caller's revision when that is newer")
+	require.Zero(t, f.move(p, c2), "at c2 nothing is left to move")
 }
 
 // checkKVEventsRangeTopologyAfterRetirement checks that the remaining

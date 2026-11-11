@@ -234,9 +234,20 @@ const KVEventsSurvivorMoveSQL = `WITH ` + kvEventsLeafKeysCTE + `, keep AS MATER
 // the leaf (no event of the key in [hi, C), and no newer one of the leaf in
 // either tier), and any event of the leaf that kv_latest names. Checking
 // only kv_latest would miss a key's last event below C that two later writes
-// have pushed out of kv_latest. The rule only grows with C, so a leaf moved
-// below an earlier C passes the check at a later one. A key with no tier-0
-// row left has nothing left to count. Run it with KVEventsMoveChunk.
+// have pushed out of kv_latest. A key with no tier-0 row left has nothing
+// left to count. Run it with KVEventsMoveChunk.
+//
+// The survivors only shrink as C grows: a key's last event below a later C
+// is the same one or lies at or after the earlier C, outside the leaf. So a
+// leaf moved below an earlier C passes the check at a later one, but not
+// the other way round once row compaction of the retained partition has run
+// at a later C than the check's: it deletes a moved survivor that a newer
+// event of its key, below its C, made unnecessary, and the key's last event
+// in the leaf over both tiers is then an older tier-0 row with no event of
+// the key in [hi, the check's C), which counts. A move check at that older C
+// finds the row, the move moves it, compaction deletes it, and so on: the
+// move never converges. So check at a C at least as new as any compaction
+// whose deletes the check's snapshot sees (KVEventsMoveCheck).
 const KVEventsMoveCheckSQL = `WITH ` + kvEventsLeafKeysCTE + `
 	SELECT (SELECT count(*) FROM (
 		` + kvEventsLastBelowC + `
@@ -327,10 +338,11 @@ const (
 	kvEventsMoveCheckMinChunkKeys = 16
 )
 
-// KVEventsMoveCheck counts the survivors of tier-0 leaf p below compacted
-// revision c still in it (KVEventsMoveCheckSQL), one chunk of its keys per
-// statement; retirement requires zero. Each statement is bounded like a
-// move chunk (kvEventsMoveCheckChunk).
+// KVEventsMoveCheck counts the survivors of tier-0 leaf p still in it
+// (KVEventsMoveCheckSQL), one chunk of its keys per statement; retirement
+// requires zero. Each chunk checks below the durable compacted revision as
+// its own snapshot sees it, or c if that is higher (kvEventsMoveCheckChunk).
+// Each statement is bounded like a move chunk.
 func (b *Backend) KVEventsMoveCheck(ctx context.Context, p KVEventsPartition, c int64) (int64, error) {
 	var total int64
 	var after []byte
@@ -356,6 +368,16 @@ func (b *Backend) KVEventsMoveCheck(ctx context.Context, p KVEventsPartition, c 
 // kvEventsMoveCheckChunk runs one chunk of the move check in a read-only
 // transaction, under KVEventsMoveStatementTimeout on the server and
 // backend.RevisionOperationTimeout on the client, the move's bounds.
+//
+// The transaction is REPEATABLE READ and first reads the durable compacted
+// revision, so that the check runs on the same snapshot as that read, below
+// it (or below c, if higher). Row compaction deletes only at a compacted
+// revision already committed, so every delete of a moved survivor the check
+// sees was made at a revision no newer than the one it checks at (see
+// KVEventsMoveCheckSQL). A revision read before the transaction could be
+// overtaken by a compaction that commits in between. Checking at a newer
+// revision than the caller's is safe: the compacted revision only grows,
+// reads below it are refused, and the leaf lies below the caller's.
 func (b *Backend) kvEventsMoveCheckChunk(ctx context.Context, p KVEventsPartition, c int64, after []byte, limit int) (KVEventsMoveChunkResult, error) {
 	if b.moveCheckHook != nil {
 		b.moveCheckHook(limit)
@@ -366,12 +388,16 @@ func (b *Backend) kvEventsMoveCheckChunk(ctx context.Context, p KVEventsPartitio
 	}
 	ctx, cancel := context.WithTimeout(ctx, backend.RevisionOperationTimeout)
 	defer cancel()
-	tx, err := b.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	tx, err := b.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return KVEventsMoveChunkResult{}, err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	return KVEventsMoveChunk(ctx, tx, KVEventsMoveCheckSQL, p, c, after, limit, timeout)
+	var compacted int64
+	if err := tx.QueryRow(ctx, `SELECT COALESCE((SELECT compacted_revision FROM kv_compaction WHERE id = 1), 0)`).Scan(&compacted); err != nil {
+		return KVEventsMoveChunkResult{}, fmt.Errorf("failed to read the compacted revision: %w", err)
+	}
+	return KVEventsMoveChunk(ctx, tx, KVEventsMoveCheckSQL, p, max(c, compacted), after, limit, timeout)
 }
 
 // kvEventsAnalyzeTimeout bounds AnalyzeKVEventsPartition. ANALYZE reads a

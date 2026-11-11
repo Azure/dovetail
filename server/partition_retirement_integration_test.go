@@ -592,3 +592,107 @@ func TestSurvivorMoveDeadlineKeepsTheTerm(t *testing.T) {
 		return err
 	}), "the next guarded operation succeeds")
 }
+
+// TestPartitionRetirementMovesAtCompactionsRevision advances compaction in
+// the middle of a survivor move, past two newer writes of a key whose last
+// event below the first compacted revision is in the leaf, and waits for
+// row compaction of the retained partition to delete that moved survivor,
+// in every pass. A move and check pinned to the compacted revision of the
+// attempt's start then find the key's next older row of the leaf, move it
+// and lose it again, until the attempt gives up after partitionMovePasses.
+// At the durable compacted revision, the check passes and the leaf retires
+// in one attempt.
+func TestPartitionRetirementMovesAtCompactionsRevision(t *testing.T) {
+	c := newRetirementCluster(t)
+	lowest := c.lowest()
+	const hot = "ret/00"
+	var mu sync.Mutex
+	var kv etcdserverpb.KVClient
+	var c2 int64
+	advanced, waits := false, 0
+	s, client := c.start(func(store *Store) {
+		store.partitions.retirement.hook = func(ctx context.Context, step string, p postgres.KVEventsPartition) error {
+			if step != "moved-chunk" || p.Name != lowest.Name {
+				return nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !advanced {
+				advanced = true
+				if _, err := kv.Compact(ctx, &etcdserverpb.CompactionRequest{Revision: c2}); err != nil {
+					return err
+				}
+			}
+			pool := c.be[0].GetPool()
+			for deadline := time.Now().Add(90 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+				var n int
+				if err := pool.QueryRow(ctx, `SELECT count(*) FROM kv_events_retained WHERE key = $1 AND revision >= $2 AND revision < $3`,
+					[]byte(hot), p.Lo, p.Hi).Scan(&n); err != nil {
+					return err
+				}
+				if n == 0 {
+					return nil
+				}
+				if time.Now().After(deadline) {
+					return fmt.Errorf("row compaction kept %d moved rows of %s", n, hot)
+				}
+				waits++
+				// Compaction of an idle store keeps its first-successor map
+				// of the earlier compacted revision; a write makes it move on.
+				if _, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("other/tick"), Value: []byte("t")}); err != nil {
+					return err
+				}
+			}
+		}
+	})
+	store := s.store.(*Store)
+	ctx := t.Context()
+	put := func(key, value string) int64 {
+		resp, err := client.Put(ctx, &etcdserverpb.PutRequest{Key: []byte(key), Value: []byte(value)})
+		require.NoError(t, err)
+		return resp.Header.Revision
+	}
+	// More versions of the hot key in the leaf than the move has passes,
+	// then keys enough for more than one chunk, then the leaf's end.
+	for i := range 30 {
+		put(hot, fmt.Sprintf("v%d", i))
+	}
+	for i := range 8 {
+		put(fmt.Sprintf("ret/k%02d", i), "k")
+	}
+	var compacted int64
+	for i := range 260 {
+		compacted = put(fmt.Sprintf("ret/z%02d", i%12), "z")
+	}
+	require.Greater(t, compacted, lowest.Hi)
+	var inLeaf int
+	require.NoError(t, c.be[0].GetPool().QueryRow(ctx, `SELECT count(*) FROM kv_events WHERE key = $1 AND revision >= $2 AND revision < $3`,
+		[]byte(hot), lowest.Lo, lowest.Hi).Scan(&inLeaf))
+	require.Equal(t, 30, inLeaf)
+	// Two newer writes of the hot key, between the two compacted revisions:
+	// at the second, kv_latest names both and nothing of the key follows,
+	// so row compaction deletes the key's moved survivor.
+	put(hot, "w1")
+	put(hot, "w2")
+	mu.Lock()
+	kv = client
+	c2 = put("ret/z00", "after")
+	mu.Unlock()
+	c.compact(client, compacted)
+
+	c.requireRetired(lowest.Name, lowest.Lo, lowest.Hi)
+	r := &store.partitions.retirement
+	require.Zero(t, r.failures.Load(), "the leaf retires in its first attempt")
+	mu.Lock()
+	require.True(t, advanced)
+	require.Positive(t, waits, "row compaction deleted a moved survivor during the move")
+	mu.Unlock()
+	resp, err := client.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte(hot)})
+	require.NoError(t, err)
+	require.Len(t, resp.Kvs, 1)
+	require.Equal(t, "w2", string(resp.Kvs[0].Value))
+	resp, err = client.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte(hot), Revision: c2})
+	require.NoError(t, err)
+	require.Len(t, resp.Kvs, 1)
+	require.Equal(t, "w2", string(resp.Kvs[0].Value))
+}

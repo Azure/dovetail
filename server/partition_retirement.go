@@ -245,8 +245,9 @@ func (s *Store) retireLowestPartition(ctx context.Context, pg *postgres.Backend,
 	return s.detachPartition(ctx, pg, p, compacted, started, true)
 }
 
-// detachPartition checks that no survivor below compacted is left in moved
-// leaf p, unless the move just checked it, then detaches and drops it.
+// detachPartition checks that no survivor is left in moved leaf p, below
+// the durable compacted revision the check reads (at least compacted),
+// unless the move just checked it, then detaches and drops it.
 // Detach and drop run outside the epoch guard: they depend only on the
 // durable compacted revision, the order of retirement and the move check,
 // which a later term cannot undo.
@@ -295,13 +296,22 @@ func (s *Store) survivorFraction(ctx context.Context, pg *postgres.Backend, p po
 	return min(1, float64(survivors)/rows), nil
 }
 
-// moveSurvivors moves p's survivors below compacted to the retained
-// partition, one chunk of the leaf's keys per statement under the shared
-// epoch guard, then checks the move (postgres.KVEventsMoveCheck), and runs
-// another pass while the check finds a survivor left. The move is
-// idempotent (it moves tier-0 rows only), so chunks can be retried. A move
-// cut short resumes, at the next attempt at the same leaf, after the last
-// chunk that committed.
+// moveSurvivors moves p's survivors to the retained partition, one chunk of
+// the leaf's keys per statement under the shared epoch guard, then checks
+// the move (postgres.KVEventsMoveCheck), and runs another pass while the
+// check finds a survivor left. The move is idempotent (it moves tier-0 rows
+// only), so chunks can be retried. A move cut short resumes, at the next
+// attempt at the same leaf, after the last chunk that committed.
+//
+// Each pass moves below the durable compacted revision read as it starts
+// (at least compacted, which p lies below), and the check reads it again in
+// its own snapshot. Compaction keeps advancing meanwhile, and row
+// compaction of the retained partition deletes moved survivors a newer
+// event below its revision made unnecessary; a move and check pinned to the
+// revision of the attempt's start would then find, move and lose the
+// key's next older row of the leaf on every pass, and never converge (see
+// postgres.KVEventsMoveCheckSQL). A newer revision is safe: it only grows,
+// and reads below it are refused.
 func (s *Store) moveSurvivors(ctx context.Context, pg *postgres.Backend, p postgres.KVEventsPartition, compacted int64) (int64, error) {
 	r := &s.partitions.retirement
 	if err := pg.SetKVEventsPartitionState(ctx, p.Name, postgres.KVEventsPartitionMoving); err != nil {
@@ -313,6 +323,11 @@ func (s *Store) moveSurvivors(ctx context.Context, pg *postgres.Backend, p postg
 	}
 	var total int64
 	for range partitionMovePasses {
+		durable, err := pg.GetCompactedRevision(ctx)
+		if err != nil {
+			return total, err
+		}
+		compacted = max(compacted, durable)
 		moved, err := s.movePass(ctx, p, compacted, after)
 		total += moved
 		if err != nil {
