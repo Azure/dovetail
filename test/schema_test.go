@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -32,8 +33,11 @@ func TestPostgresKVEventsPartitionTopology(t *testing.T) {
 	ctx := context.Background()
 	pg := GetSharedPostgres(ctx)
 	require.NoError(t, pg.ClearData())
+	if strategy := kvEventsPartitionStrategy(t, pg.Pool()); strategy != "h" {
+		t.Skipf("kv_events partition strategy %q: the hash layout is tested with %s=hash", strategy, "DOVETAIL_KV_EVENTS_LAYOUT")
+	}
 
-	// New databases get 8 hash partitions.
+	// New hash-layout databases get 8 hash partitions.
 	const partitions = 8
 	assertKVEventsPartitionTopology(t, ctx, pg.Pool(), partitions)
 	assertKVEventsStorageReloptions(t, ctx, pg.Pool(), partitions)
@@ -123,6 +127,106 @@ func TestPostgresKVEventsKeepsExistingPartitionCount(t *testing.T) {
 	require.NoError(t, err)
 	backend.Close()
 	assertKVEventsPartitionTopology(t, ctx, pool, 32)
+}
+
+// kvEventsPartitionStrategy returns pg_partitioned_table.partstrat of
+// kv_events: "h" for the hash layout, "l" for the range layout (by tier,
+// then by revision), "" when it is not partitioned.
+func kvEventsPartitionStrategy(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	var strategy string
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT COALESCE((SELECT partstrat::text FROM pg_partitioned_table WHERE partrelid = 'kv_events'::regclass), '')
+	`).Scan(&strategy))
+	return strategy
+}
+
+// TestPostgresKVEventsRangeTopology checks the range layout of a new
+// database: the retained partition and contiguous tier-0 partitions from
+// MINVALUE to the horizon, each with the storage parameters, and that a
+// restart changes nothing.
+func TestPostgresKVEventsRangeTopology(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+	if os.Getenv("ETCD") == "1" || os.Getenv("BACKEND") == "etcd" {
+		t.Skip("PostgreSQL schema test")
+	}
+	checkDockerRunning(t)
+
+	testMutex.Lock()
+	defer testMutex.Unlock()
+
+	ctx := context.Background()
+	pg := GetSharedPostgres(ctx)
+	require.NoError(t, pg.ClearData())
+	if strategy := kvEventsPartitionStrategy(t, pg.Pool()); strategy != "l" {
+		t.Skipf("kv_events partition strategy %q: the range layout needs a new database on PostgreSQL 16 or later", strategy)
+	}
+	before := assertKVEventsRangeTopology(t, ctx, pg.Pool())
+
+	backend, err := postgresbackend.NewBackend(pg.DSN(), postgresbackend.DefaultPoolConfig())
+	require.NoError(t, err)
+	backend.Close()
+	require.Equal(t, before, assertKVEventsRangeTopology(t, ctx, pg.Pool()), "a restart must not change the partitions")
+}
+
+// assertKVEventsRangeTopology checks the range layout's partitions:
+// kv_events_live and kv_events_retained by tier, and tier-0 leaves of
+// kv_events_live contiguous from the lowest one to the horizon, each with
+// the storage parameters. It returns the leaves' bounds by name.
+func assertKVEventsRangeTopology(t *testing.T, ctx context.Context, pool *pgxpool.Pool) map[string]string {
+	t.Helper()
+	children := func(parent string) map[string]string {
+		rows, err := pool.Query(ctx, `
+			SELECT c.relname, pg_get_expr(c.relpartbound, c.oid), COALESCE(c.reloptions, '{}'::text[])
+			FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+			WHERE i.inhparent = $1::regclass`, parent)
+		require.NoError(t, err)
+		bounds := map[string]string{}
+		for rows.Next() {
+			var name, bound string
+			var options []string
+			require.NoError(t, rows.Scan(&name, &bound, &options))
+			bounds[name] = bound
+			if name != "kv_events_live" {
+				require.Contains(t, options, "autovacuum_vacuum_scale_factor=0.01", name)
+				require.Contains(t, options, "toast_tuple_target=8160", name)
+			}
+		}
+		require.NoError(t, rows.Err())
+		return bounds
+	}
+	require.Equal(t, map[string]string{
+		"kv_events_live":     "FOR VALUES IN ('0')",
+		"kv_events_retained": "FOR VALUES IN ('1')",
+	}, children("kv_events"))
+	leaves := children("kv_events_live")
+	his := map[string]string{}
+	lowest := ""
+	for name, bound := range leaves {
+		var from, to string
+		_, err := fmt.Sscanf(strings.NewReplacer("(", " ", ")", " ", "'", "").Replace(bound), "FOR VALUES FROM %s TO %s", &from, &to)
+		require.NoError(t, err, "partition %s bound %q", name, bound)
+		if from == "MINVALUE" {
+			from = "0"
+		}
+		require.Equal(t, fmt.Sprintf("kv_events_r%020s", from), name)
+		his[from] = to
+		if lowest == "" || len(from) < len(lowest) || (len(from) == len(lowest) && from < lowest) {
+			lowest = from
+		}
+	}
+	var horizon int64
+	require.NoError(t, pool.QueryRow(ctx, `SELECT horizon FROM kv_events_partition_state WHERE id`).Scan(&horizon))
+	at := lowest
+	for range his {
+		next, ok := his[at]
+		require.True(t, ok, "no partition starts at %s: %v", at, leaves)
+		at = next
+	}
+	require.Equal(t, strconv.FormatInt(horizon, 10), at, "the partitions must end at the horizon")
+	return leaves
 }
 
 func assertKVEventsStorageReloptions(t *testing.T, ctx context.Context, pool *pgxpool.Pool, partitions int) {

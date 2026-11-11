@@ -282,6 +282,7 @@ func prewarmPool(ctx context.Context, pool *pgxpool.Pool, count int32) error {
 // Backend implements the backend.Backend interface for PostgreSQL
 type Backend struct {
 	rangeStatementTimeouts bool // Vanilla PostgreSQL and Citus support SET LOCAL statement_timeout.
+	kvEventsLayout         kvEventsLayout
 
 	pool               *pgxpool.Pool // Write pool - for transactions and writes
 	readPool           *pgxpool.Pool // Read pool - dedicated for snapshots/reads (higher concurrency)
@@ -655,7 +656,21 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	if !rangeStatementTimeouts {
 		logger.Info("Range database statement timeouts unavailable; using context-only cancellation", "flavor", flavor)
 	}
-	kvEventsLayout := kvEventsLayoutForFlavor(flavor)
+	layoutCtx, layoutCancel := context.WithTimeout(context.Background(), pgHealthFastQueryTimeout)
+	kvEventsLayout, err := chooseKVEventsLayout(layoutCtx, writePool, flavor)
+	layoutCancel()
+	if err != nil {
+		writePool.Close()
+		readPool.Close()
+		if watchPool != nil {
+			watchPool.Close()
+		}
+		if leasePool != nil {
+			leasePool.Close()
+		}
+		cancel()
+		return nil, fmt.Errorf("failed to choose kv_events layout: %w", err)
+	}
 	logger.Info("PostgreSQL backend detected",
 		"flavor", flavor,
 		"version", serverVersion,
@@ -698,6 +713,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 
 	b := &Backend{
 		rangeStatementTimeouts: rangeStatementTimeouts,
+		kvEventsLayout:         kvEventsLayout,
 
 		pool:               writePool,
 		readPool:           readPool,
@@ -749,7 +765,13 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 }
 
 func (b *Backend) RevisionManager() backend.RevisionManager { return b.revisionManager }
-func (b *Backend) GetControlPool() *pgxpool.Pool            { return b.controlPool }
+
+// KVEventsRangePartitioned reports whether kv_events uses the range-partitioned
+// layout.
+func (b *Backend) KVEventsRangePartitioned() bool {
+	return b.kvEventsLayout == kvEventsLayoutRangePartitioned
+}
+func (b *Backend) GetControlPool() *pgxpool.Pool { return b.controlPool }
 
 // cleanupWorker processes snapshot cleanup items asynchronously.
 // This removes the blocking Rollback() call from the critical path.

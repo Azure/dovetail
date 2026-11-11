@@ -1,0 +1,363 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package postgres
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNewKVEventsLayout(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		flavor   PGFlavor
+		version  int
+		override string
+		want     kvEventsLayout
+		wantErr  bool
+	}{
+		{name: "vanilla 16 default hash", flavor: PGFlavorVanilla, version: 160000, want: kvEventsLayoutHashPartitioned},
+		{name: "vanilla 16 range", flavor: PGFlavorVanilla, version: 160000, override: "range", want: kvEventsLayoutRangePartitioned},
+		{name: "vanilla 18 range", flavor: PGFlavorVanilla, version: 180001, override: "range", want: kvEventsLayoutRangePartitioned},
+		{name: "vanilla 18 auto", flavor: PGFlavorVanilla, version: 180001, override: "auto", want: kvEventsLayoutHashPartitioned},
+		{name: "vanilla 18 hash", flavor: PGFlavorVanilla, version: 180001, override: "hash", want: kvEventsLayoutHashPartitioned},
+		{name: "vanilla 15 range rejected", flavor: PGFlavorVanilla, version: 150013, override: "range", wantErr: true},
+		{name: "citus keeps hash", flavor: PGFlavorCitus, version: 170000, want: kvEventsLayoutHashPartitioned},
+		{name: "citus range rejected", flavor: PGFlavorCitus, version: 170000, override: "range", wantErr: true},
+		{name: "cockroach unpartitioned", flavor: PGFlavorCockroach, version: 130000, want: kvEventsLayoutUnpartitioned},
+		{name: "yugabyte unpartitioned", flavor: PGFlavorYugabyte, version: 150000, want: kvEventsLayoutUnpartitioned},
+		{name: "unknown unpartitioned", flavor: PGFlavorUnknown, want: kvEventsLayoutUnpartitioned},
+		{name: "invalid override", flavor: PGFlavorVanilla, version: 170000, override: "list", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, reason, err := newKVEventsLayout(tt.flavor, tt.version, tt.override)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+			assert.NotEmpty(t, reason)
+		})
+	}
+}
+
+func TestKVEventsRangeBounds(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		bound  string
+		lo, hi int64
+		ok     bool
+	}{
+		{bound: "forvaluesfrom(minvalue)to(1048576)", lo: 0, hi: 1048576, ok: true},
+		{bound: "forvaluesfrom(1048576)to(2097152)", lo: 1048576, hi: 2097152, ok: true},
+		{bound: "forvaluesfrom(0,minvalue)to(0,10)"},
+		{bound: "forvaluesin(1)"},
+		{bound: "forvaluesfrom(5)to(5)"},
+		{bound: "forvaluesfrom(0)to(5)"},
+		{bound: "forvalueswith(modulus8,remainder0)"},
+	}
+	for _, tt := range tests {
+		lo, hi, ok := kvEventsRangeBounds(tt.bound)
+		assert.Equal(t, tt.ok, ok, tt.bound)
+		if tt.ok {
+			assert.Equal(t, tt.lo, lo, tt.bound)
+			assert.Equal(t, tt.hi, hi, tt.bound)
+		}
+	}
+	assert.Equal(t, "kv_events_r00000000000001048576", kvEventsRangePartitionName(1048576))
+}
+
+// serverVersionNum returns the server's server_version_num.
+func serverVersionNum(t *testing.T, pool *pgxpool.Pool) int {
+	t.Helper()
+	var version int
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT current_setting('server_version_num')::int`).Scan(&version))
+	return version
+}
+
+// TestRangeLayoutSchema creates the range layout in a new database and
+// checks its tables, partitions, indexes, identity and routing, and that a
+// restart is a no-op.
+func TestRangeLayoutSchema(t *testing.T) {
+	t.Parallel()
+	pool := schemaTestDatabase(t)
+	ctx := t.Context()
+	version := serverVersionNum(t, pool)
+	layout := kvEventsLayoutRangePartitioned
+	require.NoError(t, createSchema(pool, 1000, layout))
+
+	got, err := existingKVEventsLayout(ctx, pool)
+	require.NoError(t, err)
+	require.Equal(t, layout, got)
+	require.NoError(t, checkKVEventsRangeTopology(ctx, pool))
+	complete, err := schemaIsComplete(ctx, pool, layout)
+	require.NoError(t, err)
+	require.True(t, complete)
+
+	// Partitions: kv_events_live and kv_events_retained by tier, and three
+	// tier-0 leaves up to the horizon.
+	top, err := kvEventsChildBounds(ctx, pool, "kv_events")
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{kvEventsLivePartition: "forvaluesin(0)", kvEventsRetainedPartition: "forvaluesin(1)"}, top)
+	leaves, err := kvEventsChildBounds(ctx, pool, kvEventsLivePartition)
+	require.NoError(t, err)
+	want := map[string]string{}
+	for i := range int64(kvEventsRangeInitialPartitions) {
+		lo, hi := i*kvEventsRangeMinWidth, (i+1)*kvEventsRangeMinWidth
+		from := strconv.FormatInt(lo, 10)
+		if lo == 0 {
+			from = "minvalue"
+		}
+		want[kvEventsRangePartitionName(lo)] = fmt.Sprintf("forvaluesfrom(%s)to(%d)", from, hi)
+	}
+	require.Equal(t, want, leaves)
+	want[kvEventsRetainedPartition] = top[kvEventsRetainedPartition]
+	horizon, err := readKVEventsHorizon(ctx, pool, unqualifiedRelation)
+	require.NoError(t, err)
+	require.Equal(t, kvEventsRangeInitialPartitions*kvEventsRangeMinWidth, horizon)
+	var logged int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM kv_events_partition_log WHERE state = 'attached'`).Scan(&logged))
+	require.Equal(t, kvEventsRangeInitialPartitions, logged)
+
+	// Indexes: the reduced set, on the parent and every partition.
+	var indexes []string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT array_agg(indexname ORDER BY indexname) FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'kv_events'`).Scan(&indexes))
+	require.Equal(t, []string{"kv_events_event_id_idx", "kv_events_key_revision_idx", "kv_events_pkey"}, indexes)
+	var primaryKey string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'kv_events'::regclass AND contype = 'p'`).Scan(&primaryKey))
+	require.Equal(t, "PRIMARY KEY (revision, event_id, tier)", primaryKey)
+	for name := range want {
+		var n int
+		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM pg_index WHERE indrelid = $1::regclass`, name).Scan(&n))
+		require.Equal(t, 3, n, "indexes of %s", name)
+	}
+
+	// Identity: the parent's event_id is an identity. PostgreSQL 17 and later
+	// also give each attached partition the parent's identity; 16 does not.
+	identity := func(relation string) string {
+		var attidentity string
+		require.NoError(t, pool.QueryRow(ctx, `SELECT attidentity::text FROM pg_attribute WHERE attrelid = $1::regclass AND attname = 'event_id'`, relation).Scan(&attidentity))
+		return attidentity
+	}
+	require.Equal(t, "a", identity("kv_events"))
+	wantPartitionIdentity := ""
+	if version >= 170000 {
+		wantPartitionIdentity = "a"
+	}
+	for name := range want {
+		require.Equal(t, wantPartitionIdentity, identity(name), "identity of %s on %d", name, version)
+	}
+	var storage string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT string_agg(attstorage::text, '' ORDER BY attname) FROM pg_attribute WHERE attrelid = $1::regclass AND attname IN ('key', 'value')`, kvEventsRangePartitionName(kvEventsRangeMinWidth)).Scan(&storage))
+	require.Equal(t, "mm", storage, "key and value are stored inline")
+
+	// Routing through the parent: event_id from the parent's sequence, tier 0
+	// by default, tier 1 to the retained partition, and no partition at or
+	// above the horizon.
+	insert := `INSERT INTO kv_events (revision, key, value, event_type) VALUES ($1, 'k', 'v', 0) RETURNING event_id, tableoid::regclass::text`
+	var id1, id2 int64
+	var table string
+	require.NoError(t, pool.QueryRow(ctx, insert, 5).Scan(&id1, &table))
+	require.Equal(t, kvEventsRangePartitionName(0), table)
+	require.NoError(t, pool.QueryRow(ctx, insert, kvEventsRangeMinWidth+5).Scan(&id2, &table))
+	require.Equal(t, kvEventsRangePartitionName(kvEventsRangeMinWidth), table)
+	require.Greater(t, id2, id1)
+	require.NoError(t, pool.QueryRow(ctx, `INSERT INTO kv_events (revision, key, value, event_type, tier) VALUES (7, 'k', 'v', 0, 1) RETURNING tableoid::regclass::text`).Scan(&table))
+	require.Equal(t, kvEventsRetainedPartition, table)
+	_, err = pool.Exec(ctx, insert, horizon)
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	require.Equal(t, "23514", pgErr.Code, "no partition at the horizon: %v", err)
+
+	// A restart takes the fast path: nothing is recreated or re-logged.
+	oids := map[string]uint32{}
+	for name := range want {
+		var oid uint32
+		require.NoError(t, pool.QueryRow(ctx, `SELECT $1::regclass::oid`, name).Scan(&oid))
+		oids[name] = oid
+	}
+	require.NoError(t, createSchema(pool, 1000, layout))
+	for name, oid := range oids {
+		var now uint32
+		require.NoError(t, pool.QueryRow(ctx, `SELECT $1::regclass::oid`, name).Scan(&now))
+		require.Equal(t, oid, now, "%s was recreated", name)
+	}
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM kv_events_partition_log`).Scan(&logged))
+	require.Equal(t, kvEventsRangeInitialPartitions, logged)
+}
+
+// TestRangeLayoutAttachIdentity documents why partitions are created with
+// LIKE, which does not copy the identity: PostgreSQL 17 and later refuse to
+// attach a table with its own identity column.
+func TestRangeLayoutAttachIdentity(t *testing.T) {
+	t.Parallel()
+	pool := schemaTestDatabase(t)
+	ctx := t.Context()
+	require.NoError(t, createSchema(pool, 1000, kvEventsLayoutRangePartitioned))
+	horizon, err := readKVEventsHorizon(ctx, pool, unqualifiedRelation)
+	require.NoError(t, err)
+
+	_, err = pool.Exec(ctx, `CREATE TABLE with_identity (LIKE kv_events INCLUDING DEFAULTS INCLUDING IDENTITY)`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE kv_events_live ATTACH PARTITION with_identity FOR VALUES FROM (%d) TO (%d)`, horizon, horizon+10))
+	if serverVersionNum(t, pool) >= 170000 {
+		require.Error(t, err, "PostgreSQL 17 and later reject a partition with its own identity")
+	} else {
+		t.Logf("PostgreSQL 16 attach of a table with its own identity: %v", err)
+	}
+}
+
+// TestRangeLayoutKeepsExistingLayouts checks that a database created with
+// the hash layout, or with an ordinary kv_events table, keeps its layout on
+// a server where a new database gets the range layout.
+func TestRangeLayoutKeepsExistingLayouts(t *testing.T) {
+	t.Parallel()
+	for _, layout := range []kvEventsLayout{kvEventsLayoutHashPartitioned, kvEventsLayoutUnpartitioned} {
+		t.Run(string(layout), func(t *testing.T) {
+			t.Parallel()
+			pool := schemaTestDatabase(t)
+			ctx := t.Context()
+			require.NoError(t, createSchema(pool, 1000, layout))
+
+			chosen, err := chooseKVEventsLayout(ctx, pool, PGFlavorVanilla)
+			require.NoError(t, err)
+			existing, err := existingKVEventsLayout(ctx, pool)
+			require.NoError(t, err)
+			require.Equal(t, layout, existing)
+			if layout == kvEventsLayoutUnpartitioned {
+				// The flavor's layout is passed on and ensureKVEvents keeps
+				// the ordinary table, as before.
+				require.Equal(t, kvEventsLayoutHashPartitioned, chosen)
+			} else {
+				require.Equal(t, layout, chosen)
+			}
+			complete, err := schemaIsComplete(ctx, pool, chosen)
+			require.NoError(t, err)
+			require.True(t, complete)
+			require.NoError(t, createSchema(pool, 1000, chosen))
+			existing, err = existingKVEventsLayout(ctx, pool)
+			require.NoError(t, err)
+			require.Equal(t, layout, existing)
+			var rangeTables int
+			require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM pg_tables WHERE tablename = ANY($1::text[])`, rangeSchemaTables).Scan(&rangeTables))
+			require.Zero(t, rangeTables)
+		})
+	}
+}
+
+// TestNewDatabaseLayoutFollowsServerVersion checks the layout a new database
+// gets on this server, and that the range layout is refused before
+// PostgreSQL 16.
+func TestNewDatabaseLayoutFollowsServerVersion(t *testing.T) {
+	t.Parallel()
+	pool := schemaTestDatabase(t)
+	ctx := t.Context()
+	chosen, err := chooseKVEventsLayout(ctx, pool, PGFlavorVanilla)
+	require.NoError(t, err)
+	version := serverVersionNum(t, pool)
+	want, _, err := newKVEventsLayout(PGFlavorVanilla, version, envKVEventsLayout())
+	require.NoError(t, err)
+	require.Equal(t, want, chosen)
+	_, _, err = newKVEventsLayout(PGFlavorVanilla, version, "range")
+	if version < kvEventsRangeMinServerVersion {
+		require.ErrorContains(t, err, "requires PostgreSQL 16 or later")
+	} else {
+		require.NoError(t, err)
+	}
+}
+
+// TestRangeLayoutRepairsMissingPieces checks that schema setup completes a
+// range layout whose retained partition was never created, fills a gap
+// between tier-0 partitions (refusing while a table holds the gap's name),
+// and reconciles a horizon apart from the partitions' end.
+func TestRangeLayoutRepairsMissingPieces(t *testing.T) {
+	t.Parallel()
+	pool := schemaTestDatabase(t)
+	ctx := t.Context()
+	layout := kvEventsLayoutRangePartitioned
+	require.NoError(t, createSchema(pool, 1000, layout))
+	_, err := pool.Exec(ctx, `DROP TABLE kv_events_retained`)
+	require.NoError(t, err)
+	complete, err := schemaIsComplete(ctx, pool, layout)
+	require.NoError(t, err)
+	require.False(t, complete)
+	require.NoError(t, createSchema(pool, 1000, layout))
+	require.NoError(t, checkKVEventsRangeTopology(ctx, pool))
+
+	// A gap: refused while the detached table keeps the name, or while
+	// kv_latest references the lost range; filled once neither holds.
+	middle := kvEventsRangePartitionName(kvEventsRangeMinWidth)
+	_, err = pool.Exec(ctx, `INSERT INTO kv_latest (key, event_id, revision) VALUES ('lost', 1, $1)`, kvEventsRangeMinWidth+5)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `ALTER TABLE kv_events_live DETACH PARTITION `+middle)
+	require.NoError(t, err)
+	require.Error(t, createSchema(pool, 1000, layout), "a table holding the gap's name is not overwritten")
+	_, err = pool.Exec(ctx, `DROP TABLE `+middle)
+	require.NoError(t, err)
+	err = createSchema(pool, 1000, layout)
+	require.ErrorContains(t, err, "which kv_latest references", "a gap holding live data is not replaced by an empty partition")
+	var exists bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, middle).Scan(&exists))
+	require.False(t, exists, "nothing was filled in")
+	_, err = pool.Exec(ctx, `DELETE FROM kv_latest WHERE key = 'lost'`)
+	require.NoError(t, err)
+	require.NoError(t, createSchema(pool, 1000, layout))
+	require.NoError(t, checkKVEventsRangeTopology(ctx, pool))
+
+	// A horizon past the partitions' end, then one short of it.
+	horizon, err := readKVEventsHorizon(ctx, pool, unqualifiedRelation)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `UPDATE kv_events_partition_state SET horizon = $1`, horizon+100)
+	require.NoError(t, err)
+	require.NoError(t, createSchema(pool, 1000, layout))
+	require.NoError(t, checkKVEventsRangeTopology(ctx, pool))
+	_, err = pool.Exec(ctx, `UPDATE kv_events_partition_state SET horizon = $1`, horizon)
+	require.NoError(t, err)
+	require.NoError(t, createSchema(pool, 1000, layout))
+	require.NoError(t, checkKVEventsRangeTopology(ctx, pool))
+	got, err := readKVEventsHorizon(ctx, pool, unqualifiedRelation)
+	require.NoError(t, err)
+	require.Equal(t, horizon+100, got)
+
+	// After retirements the chain starts above MINVALUE.
+	_, err = pool.Exec(ctx, `ALTER TABLE kv_events_live DETACH PARTITION `+kvEventsRangePartitionName(0)+`; DROP TABLE `+kvEventsRangePartitionName(0))
+	require.NoError(t, err)
+	require.NoError(t, checkKVEventsRangeTopology(ctx, pool))
+	complete, err = schemaIsComplete(ctx, pool, layout)
+	require.NoError(t, err)
+	require.True(t, complete)
+}
+
+// TestCreateKVEventsRangePartitionRequiresHorizon checks that a partition is
+// created only at the current horizon, and that a creation that loses the
+// race leaves nothing behind.
+func TestCreateKVEventsRangePartitionRequiresHorizon(t *testing.T) {
+	t.Parallel()
+	pool := schemaTestDatabase(t)
+	ctx := t.Context()
+	require.NoError(t, createSchema(pool, 1000, kvEventsLayoutRangePartitioned))
+	horizon, err := readKVEventsHorizon(ctx, pool, unqualifiedRelation)
+	require.NoError(t, err)
+	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		// A stale view of the horizon: the range below it is taken.
+		return createKVEventsRangePartition(ctx, tx, unqualifiedRelation, horizon+kvEventsRangeMinWidth, horizon+2*kvEventsRangeMinWidth)
+	})
+	require.True(t, errors.Is(err, errKVEventsHorizonMoved), "%v", err)
+	var exists bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, kvEventsRangePartitionName(horizon+kvEventsRangeMinWidth)).Scan(&exists))
+	require.False(t, exists)
+	require.NoError(t, checkKVEventsRangeTopology(ctx, pool))
+}

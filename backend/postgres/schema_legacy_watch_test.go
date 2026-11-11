@@ -63,7 +63,9 @@ func schemaTestDatabase(t *testing.T) *pgxpool.Pool {
 	_, err = admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize())
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// Many parallel tests create and drop databases; each drop waits for
+		// a checkpoint, so allow for a queue of them.
+		cleanup, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		_, err := admin.Exec(cleanup, "DROP DATABASE "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)")
 		require.NoError(t, err)
@@ -97,8 +99,16 @@ func requireSchemaTables(t *testing.T, pool *pgxpool.Pool, wantLegacy, wantAck i
 // that every database ends in the same complete state as a fresh one.
 func TestCreateSchemaDropsLegacyWatchTables(t *testing.T) {
 	t.Parallel()
+	for _, layout := range []kvEventsLayout{kvEventsLayoutHashPartitioned, kvEventsLayoutRangePartitioned} {
+		t.Run(string(layout), func(t *testing.T) {
+			t.Parallel()
+			testCreateSchemaDropsLegacyWatchTables(t, layout)
+		})
+	}
+}
+
+func testCreateSchemaDropsLegacyWatchTables(t *testing.T, layout kvEventsLayout) {
 	const blockSize = 1000
-	layout := kvEventsLayoutHashPartitioned
 	tests := []struct {
 		name string
 		// prepare turns a freshly created current schema into an older one.
@@ -136,7 +146,7 @@ func TestCreateSchemaDropsLegacyWatchTables(t *testing.T) {
 			complete, err = schemaIsComplete(ctx, pool, layout)
 			require.NoError(t, err)
 			require.Equal(t, !tt.wantIncomplete, complete)
-			targeted, err := onlyWatchTablesOutdated(ctx, pool)
+			targeted, err := onlyWatchTablesOutdated(ctx, pool, layout)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantTargeted, targeted)
 
@@ -145,11 +155,17 @@ func TestCreateSchemaDropsLegacyWatchTables(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, complete, "schema setup must end complete")
 			requireSchemaTables(t, pool, 0, 1)
-			state, err := querySchemaState(ctx, pool)
+			state, err := querySchemaState(ctx, pool, layout)
 			require.NoError(t, err)
+			rangeTables := 0
+			if layout == kvEventsLayoutRangePartitioned {
+				rangeTables = len(rangeSchemaTables)
+			}
+			indexes := len(schemaIndexes(layout))
 			require.Equal(t, schemaState{
-				coreTables: len(coreSchemaTables), ackTables: 1, indexes: expectedIndexCount,
+				coreTables: len(coreSchemaTables), ackTables: 1, rangeTables: rangeTables, indexes: indexes,
 				sequences: expectedSequenceCount, columns: state.columns,
+				wantRangeTables: rangeTables, wantIndexes: indexes,
 			}, state)
 			require.GreaterOrEqual(t, state.columns, expectedMigrationColumnCount)
 
