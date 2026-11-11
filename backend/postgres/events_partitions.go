@@ -209,6 +209,35 @@ func chooseKVEventsLayout(ctx context.Context, pool *pgxpool.Pool, flavor PGFlav
 	return layout, nil
 }
 
+// kvEventsWidthEnv fixes the width of every tier-0 leaf, in revisions, for
+// tests and benchmarks that need leaves to fill and retire quickly. It is
+// not a user option. The maintainer's lead never falls below a fully grown
+// reservation extension (16 reservation blocks), so a width well below that
+// keeps about extension/width empty leaves ahead: with a 1,024-revision
+// block (the default when SequenceBumpSize is unset) and a width of 20,
+// about 820 of them; with the server's 100k default, 80,000. Choose a width
+// near the extension, or a small SequenceBumpSize.
+const kvEventsWidthEnv = "DOVETAIL_KV_EVENTS_PARTITION_WIDTH"
+
+// KVEventsFixedPartitionWidth returns the width kvEventsWidthEnv fixes, or
+// 0 when it is not set.
+func KVEventsFixedPartitionWidth() int64 {
+	width, err := strconv.ParseInt(os.Getenv(kvEventsWidthEnv), 10, 64)
+	if err != nil || width <= 0 {
+		return 0
+	}
+	return width
+}
+
+// kvEventsRangeWidth is the width of the leaves created outside the
+// maintainer: at schema creation, activation and offline imports.
+func kvEventsRangeWidth() int64 {
+	if width := KVEventsFixedPartitionWidth(); width > 0 {
+		return width
+	}
+	return kvEventsRangeMinWidth
+}
+
 // envKVEventsLayout returns kvEventsLayoutEnv's value.
 func envKVEventsLayout() string { return os.Getenv(kvEventsLayoutEnv) }
 
@@ -327,7 +356,7 @@ func ensureKVEventsRange(ctx context.Context, pool *pgxpool.Pool) error {
 			return fmt.Errorf("failed to create kv_events range layout: %w", err)
 		}
 	}
-	target := kvEventsRangeInitialPartitions * kvEventsRangeMinWidth
+	target := kvEventsRangeInitialPartitions * kvEventsRangeWidth()
 	for failures := 0; ; {
 		horizon, err := readKVEventsHorizon(ctx, pool, unqualifiedRelation)
 		if err != nil {
@@ -337,7 +366,7 @@ func ensureKVEventsRange(ctx context.Context, pool *pgxpool.Pool) error {
 			break
 		}
 		err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-			return createKVEventsRangePartition(ctx, tx, unqualifiedRelation, horizon, horizon+kvEventsRangeMinWidth)
+			return createKVEventsRangePartition(ctx, tx, unqualifiedRelation, horizon, horizon+kvEventsRangeWidth())
 		})
 		if err == nil {
 			failures = 0
@@ -546,13 +575,13 @@ func coverKVEventsRange(ctx context.Context, tx pgx.Tx, rel relationNamer, from,
 	if err != nil || horizon > through {
 		return err
 	}
-	if from > horizon+kvEventsRangeMinWidth {
+	if from > horizon+kvEventsRangeWidth() {
 		if err := createKVEventsRangePartition(ctx, tx, rel, horizon, from); err != nil {
 			return err
 		}
 		horizon = from
 	}
-	width := min(max((through+1-horizon+7)/8, kvEventsRangeMinWidth), kvEventsRangeMaxWidth)
+	width := min(max((through+1-horizon+7)/8, kvEventsRangeWidth()), kvEventsRangeMaxWidth)
 	for horizon <= through {
 		hi := horizon + min(width, math.MaxInt64-horizon)
 		if err := createKVEventsRangePartition(ctx, tx, rel, horizon, hi); err != nil {

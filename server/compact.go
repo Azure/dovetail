@@ -507,6 +507,16 @@ type compactionTables struct {
 	probeTombstoneOrder bool
 }
 
+// retainedCompactionTables is the range layout's only compaction stream:
+// row deletes run in kv_events_retained alone, since a tier-0 leaf retires
+// whole, and its rows must not be deleted under a survivor move. The
+// retained partition gathers the survivors of successive retirements, so a
+// key's older put and its later tombstone can both be there; the delete
+// keeps tombstone order as every stream does (see tombstoneOrderedCTE).
+var retainedCompactionTables = compactionTables{
+	events: "kv_events", latest: "kv_latest", candidates: "kv_events_retained",
+}
+
 func (t compactionTables) candidateRelation() string {
 	if t.candidates == "" {
 		return t.events

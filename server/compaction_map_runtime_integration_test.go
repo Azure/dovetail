@@ -58,6 +58,7 @@ func testRuntimeStaleMap(t *testing.T, ctx context.Context, store *Store, kv etc
 	}
 	c1 := put(50)
 	require.NoError(t, store.SetCompactedRevision(ctx, c1))
+	retainAllForTest(t, ctx, be, c1)
 	store.compactionInterval = 10 * time.Second
 	require.NoError(t, store.compactFencedRows(ctx))
 	if be.Features(ctx).Flavor == postgres.PGFlavorVanilla || be.Features(ctx).Flavor == postgres.PGFlavorCitus {
@@ -69,6 +70,7 @@ func testRuntimeStaleMap(t *testing.T, ctx context.Context, store *Store, kv etc
 	}
 	c2 := put(200)
 	require.NoError(t, store.SetCompactedRevision(ctx, c2))
+	retainAllForTest(t, ctx, be, c2)
 	for range 3 {
 		store.fencedMapBackoff = 10 // as if every rebuild failed
 		require.NoError(t, store.compactFencedRows(ctx))
@@ -95,6 +97,7 @@ func testRuntimeMapBackoff(t *testing.T, ctx context.Context, store *Store, kv e
 		}
 	}
 	require.NoError(t, store.SetCompactedRevision(ctx, mid))
+	retainAllForTest(t, ctx, be, mid)
 	store.compactionInterval = 10 * time.Second
 	store.fencedMapMaxKeys = 1 // more keys than that: the map fails
 	before := store.compactionMapFallbacks.Load()
@@ -107,6 +110,7 @@ func testRuntimeMapBackoff(t *testing.T, ctx context.Context, store *Store, kv e
 		resp, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("backoff-00"), Value: []byte("again")})
 		require.NoError(t, err)
 		require.NoError(t, store.SetCompactedRevision(ctx, resp.Header.Revision))
+		retainAllForTest(t, ctx, be, resp.Header.Revision)
 		require.NoError(t, store.compactFencedRows(ctx))
 		require.Equal(t, before+1, store.compactionMapFallbacks.Load(), "no rebuild while backing off")
 		require.Equal(t, fencedFirstSuccessorMapBackoff-1-i, store.fencedMapBackoff)
@@ -115,6 +119,7 @@ func testRuntimeMapBackoff(t *testing.T, ctx context.Context, store *Store, kv e
 	resp, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("backoff-00"), Value: []byte("after")})
 	require.NoError(t, err)
 	require.NoError(t, store.SetCompactedRevision(ctx, resp.Header.Revision))
+	retainAllForTest(t, ctx, be, resp.Header.Revision)
 	require.NoError(t, store.compactFencedRows(ctx))
 	require.NotNil(t, store.fencedMap, "after the backoff the map is rebuilt")
 	requirePrevValuesKept(t, ctx, be, resp.Header.Revision)
@@ -141,6 +146,7 @@ func testRuntimeIdleMapReuse(t *testing.T, ctx context.Context, store *Store, kv
 	last := put(40)
 	store.compactionInterval = 10 * time.Second
 	require.NoError(t, store.SetCompactedRevision(ctx, c1))
+	retainAllForTest(t, ctx, be, c1)
 	for range 3 { // a map at c1, then passes that delete nothing
 		require.NoError(t, store.compactFencedRows(ctx))
 	}
@@ -150,6 +156,7 @@ func testRuntimeIdleMapReuse(t *testing.T, ctx context.Context, store *Store, kv
 	// older one.
 	c2 := last - 2*keys
 	require.NoError(t, store.SetCompactedRevision(ctx, c2))
+	retainAllForTest(t, ctx, be, c2)
 	for range 3 {
 		require.NoError(t, store.compactFencedRows(ctx))
 		requirePrevValuesKept(t, ctx, be, c2)
@@ -176,6 +183,7 @@ func testRuntimeFencedFailedDelete(t *testing.T, ctx context.Context, store *Sto
 	after, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("fail-after"), Value: []byte("v")})
 	require.NoError(t, err)
 	require.NoError(t, store.SetCompactedRevision(ctx, after.Header.Revision))
+	retainAllForTest(t, ctx, be, after.Header.Revision)
 	_, err = be.GetPool().Exec(ctx, `CREATE FUNCTION fail_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected delete failure'; END $$;
 		CREATE TRIGGER fail_delete BEFORE DELETE ON kv_events_p00 FOR EACH ROW EXECUTE FUNCTION fail_delete()`)
 	require.NoError(t, err)
@@ -213,6 +221,7 @@ func testRuntimeFencedFatalDelete(t *testing.T, ctx context.Context, store *Stor
 	after, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("fatal-after"), Value: []byte("v")})
 	require.NoError(t, err)
 	require.NoError(t, store.SetCompactedRevision(ctx, after.Header.Revision))
+	retainAllForTest(t, ctx, be, after.Header.Revision)
 	store.compactionBatchSize = 10
 	store.compactionInterval = 20 * time.Second
 	fatal := make(chan struct{})
@@ -271,6 +280,7 @@ func testRuntimeMapBudget(t *testing.T, ctx context.Context, store *Store, kv et
 		}
 	}
 	require.NoError(t, store.SetCompactedRevision(ctx, mid))
+	retainAllForTest(t, ctx, be, mid)
 	store.compactionInterval = 200 * time.Millisecond // a 100 ms pass budget
 	store.fencedMapDelay = 2 * time.Second
 	defer func() { store.fencedMapDelay = 0 }()
@@ -299,7 +309,9 @@ func testRuntimeMaplessBatch(t *testing.T, ctx context.Context, store *Store, kv
 	}
 	store.compactionBatchSize = 10000
 	store.compactionInterval = 10 * time.Second
-	require.NoError(t, store.SetCompactedRevision(ctx, put(200)))
+	c := put(200)
+	require.NoError(t, store.SetCompactedRevision(ctx, c))
+	retainAllForTest(t, ctx, be, c)
 	require.NoError(t, store.compactFencedRows(ctx))
 	require.NotNil(t, store.fencedMap)
 	for _, stream := range store.fencedStreams {
@@ -309,7 +321,9 @@ func testRuntimeMaplessBatch(t *testing.T, ctx context.Context, store *Store, kv
 	for i := range 200 {
 		put(i)
 	}
-	require.NoError(t, store.SetCompactedRevision(ctx, put(200)))
+	c = put(200)
+	require.NoError(t, store.SetCompactedRevision(ctx, c))
+	retainAllForTest(t, ctx, be, c)
 	store.fencedMapBackoff = 1 // this pass runs without a map
 	var mu sync.Mutex
 	var seen []int
@@ -356,6 +370,7 @@ func testRuntimeSlowMap(t *testing.T, ctx context.Context, store *Store, kv etcd
 			c = put(pass*40 + i)
 		}
 		require.NoError(t, store.SetCompactedRevision(ctx, c))
+		retainAllForTest(t, ctx, be, c)
 		require.NoError(t, store.compactFencedRows(ctx))
 		require.Equal(t, c, store.fencedMapC, "the slow map succeeded")
 	}

@@ -168,38 +168,37 @@ func (c *retirementCluster) lowest() postgres.KVEventsPartition {
 	return partitions[0]
 }
 
-// requireMoved waits until the survivors of leaf name have moved, and checks
-// that it is still the lowest leaf, still attached, and that kv_latest names
-// no event left in it.
-func (c *retirementCluster) requireMoved(name string) postgres.KVEventsPartition {
+// requireRetired waits until leaf name has been detached and dropped, and
+// checks that its survivors are in the retained partition and that kv_latest
+// names no event of it that is gone.
+func (c *retirementCluster) requireRetired(name string, lo, hi int64) {
 	c.t.Helper()
-	require.Eventually(c.t, func() bool { return c.lowest().State == postgres.KVEventsPartitionMoved }, 60*time.Second, 50*time.Millisecond,
-		"the lowest leaf's survivors move")
-	p := c.lowest()
-	require.Equal(c.t, name, p.Name, "leaves move strictly in order")
-	var refs, retained int64
 	pool := c.be[len(c.be)-1].GetPool()
-	require.NoError(c.t, pool.QueryRow(c.t.Context(), postgres.KVEventsMoveCheckSQL, pgx.QueryExecModeSimpleProtocol, p.Lo, p.Hi).Scan(&refs))
-	require.Zero(c.t, refs)
-	require.NoError(c.t, pool.QueryRow(c.t.Context(), `SELECT count(*) FROM kv_events_retained WHERE revision >= $1 AND revision < $2`, p.Lo, p.Hi).Scan(&retained))
+	require.Eventually(c.t, func() bool {
+		var state string
+		_ = pool.QueryRow(c.t.Context(), `SELECT state FROM kv_events_partition_log WHERE name = $1`, name).Scan(&state)
+		return state == postgres.KVEventsPartitionDropped
+	}, 60*time.Second, 50*time.Millisecond, "leaf %s retires", name)
+	var exists bool
+	var retained, dangling int64
+	require.NoError(c.t, pool.QueryRow(c.t.Context(), `SELECT to_regclass($1) IS NOT NULL`, name).Scan(&exists))
+	require.False(c.t, exists, "the retired leaf is dropped")
+	require.NoError(c.t, pool.QueryRow(c.t.Context(), `SELECT count(*) FROM kv_events_retained WHERE revision >= $1 AND revision < $2`, lo, hi).Scan(&retained))
 	require.Positive(c.t, retained, "survivors were moved")
-	return p
+	require.NoError(c.t, pool.QueryRow(c.t.Context(), `SELECT count(*) FROM kv_latest l WHERE NOT EXISTS (SELECT 1 FROM kv_events e WHERE e.event_id = l.event_id)
+		OR (l.prev_event_id <> 0 AND NOT EXISTS (SELECT 1 FROM kv_events e WHERE e.event_id = l.prev_event_id))`).Scan(&dangling))
+	require.Zero(c.t, dangling, "kv_latest names no dropped event")
 }
 
-// dropByHand detaches and drops leaf p, as retirement will once it can.
-func (c *retirementCluster) dropByHand(p postgres.KVEventsPartition) {
-	c.t.Helper()
-	_, err := c.be[len(c.be)-1].GetPool().Exec(c.t.Context(), `ALTER TABLE kv_events_live DETACH PARTITION `+pgx.Identifier{p.Name}.Sanitize()+`; DROP TABLE `+pgx.Identifier{p.Name}.Sanitize())
-	require.NoError(c.t, err)
-}
-
-// TestPartitionSurvivorMove compacts past the lowest leaf while a writer
-// keeps writing and a REPEATABLE READ transaction holds an older snapshot,
-// and checks that its survivors move, that no read changes (also once the
-// leaf is dropped) and that the old snapshot sees each row once, unmoved.
-func TestPartitionSurvivorMove(t *testing.T) {
+// TestPartitionRetirement compacts past the lowest leaf while a writer keeps
+// writing and a REPEATABLE READ transaction holds an older snapshot. The
+// survivors move, the detach waits for the old snapshot (which still sees
+// each row once, unmoved) without blocking writers, and once it ends the leaf
+// is dropped with every read unchanged.
+func TestPartitionRetirement(t *testing.T) {
 	c := newRetirementCluster(t)
-	_, kv := c.start(nil)
+	s, kv := c.start(nil)
+	store := s.store.(*Store)
 	ctx := t.Context()
 	lowest := c.lowest()
 	c.cold(kv, 12)
@@ -213,47 +212,57 @@ func TestPartitionSurvivorMove(t *testing.T) {
 	var before, beforeMoved int
 	require.NoError(t, reader.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE tier = 1) FROM kv_events WHERE key >= 'ret/' AND key < 'ret0'`).Scan(&before, &beforeMoved))
 
-	// A concurrent writer, on other keys, while the survivors move.
+	// A concurrent writer, on other keys, while the survivors move and the
+	// leaf detaches; each write must finish promptly.
 	stop := make(chan struct{})
 	writerDone := make(chan error, 1)
 	go func() {
-		var err error
-		for i := 0; err == nil; i++ {
+		for i := 0; ; i++ {
 			select {
 			case <-stop:
 				writerDone <- nil
 				return
 			default:
 			}
-			_, err = kv.Put(ctx, &etcdserverpb.PutRequest{Key: fmt.Appendf(nil, "other/%02d", i%10), Value: []byte("v")})
+			putCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_, err := kv.Put(putCtx, &etcdserverpb.PutRequest{Key: fmt.Appendf(nil, "other/%02d", i%10), Value: []byte("v")})
+			cancel()
+			if err != nil {
+				writerDone <- err
+				return
+			}
 		}
-		writerDone <- err
 	}()
 	c.compact(kv, compacted)
-	moved := c.requireMoved(lowest.Name)
-	close(stop)
-	require.NoError(t, <-writerDone, "writes continue during the move")
-
+	// The detach waits for the reader's snapshot.
+	require.Eventually(t, func() bool { return c.lowest().State == postgres.KVEventsPartitionDetaching }, 60*time.Second, 50*time.Millisecond)
+	time.Sleep(time.Second)
+	require.Equal(t, lowest.Name, c.lowest().Name, "the detach waits for the older snapshot")
+	var blocked int
+	require.NoError(t, c.be[0].GetPool().QueryRow(ctx, `SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+		WHERE NOT l.granted AND a.query NOT LIKE '%DETACH PARTITION%'`).Scan(&blocked))
+	require.Zero(t, blocked, "only the detach waits")
 	require.Equal(t, atC, c.snapshot(kv, compacted), "the read at the compacted revision is unchanged")
-	require.Equal(t, c.current(), c.snapshot(kv, 0))
 	var after, afterMoved int
 	require.NoError(t, reader.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE tier = 1) FROM kv_events WHERE key >= 'ret/' AND key < 'ret0'`).Scan(&after, &afterMoved))
 	require.Equal(t, before, after, "the old snapshot sees each row once")
 	require.Equal(t, beforeMoved, afterMoved, "the old snapshot sees no moved row")
 	require.NoError(t, reader.Commit(ctx))
 
-	// Nothing above the moved leaf moves until it is dropped.
-	time.Sleep(2 * partitionMaintainerInterval)
-	require.Equal(t, lowest.Name, c.lowest().Name)
-	c.dropByHand(moved)
-	require.Equal(t, atC, c.snapshot(kv, compacted), "dropping the moved leaf changes no read at the compacted revision")
+	c.requireRetired(lowest.Name, lowest.Lo, lowest.Hi)
+	close(stop)
+	require.NoError(t, <-writerDone, "writes continue during the move and the detach")
+	require.Equal(t, atC, c.snapshot(kv, compacted), "dropping the leaf changes no read at the compacted revision")
 	require.Equal(t, c.current(), c.snapshot(kv, 0))
+	r := &store.partitions.retirement
+	require.Positive(t, r.retired.Load())
+	require.Positive(t, r.detachMillis.Load(), "the detach waited")
 }
 
-// TestPartitionSurvivorMoveTakeover ends the term in the middle of a
-// survivor move and checks that the next leader completes it with every
+// TestPartitionRetirementTakeover ends the term in the middle of a survivor
+// move and checks that the next leader completes the retirement with every
 // read unchanged.
-func TestPartitionSurvivorMoveTakeover(t *testing.T) {
+func TestPartitionRetirementTakeover(t *testing.T) {
 	c := newRetirementCluster(t)
 	reached := make(chan struct{})
 	var once sync.Once
@@ -283,11 +292,101 @@ func TestPartitionSurvivorMoveTakeover(t *testing.T) {
 	require.NoError(t, a.Close())
 	c.servers = c.servers[1:]
 
-	moved := c.requireMoved(lowest.Name)
+	c.requireRetired(lowest.Name, lowest.Lo, lowest.Hi)
 	require.Equal(t, atC, c.snapshot(kvB, compacted))
 	require.Equal(t, c.current(), c.snapshot(kvB, 0))
-	c.dropByHand(moved)
-	require.Equal(t, atC, c.snapshot(kvB, compacted))
 	c.load(kvB, 20, 12, "c")
 	require.Equal(t, c.current(), c.snapshot(kvB, 0))
+}
+
+// TestPartitionRetirementBounded runs load with compaction close behind the
+// head and checks that the number of leaves and the rows kept stay bounded.
+// Leaves are 200 revisions wide, comfortably wider than the 320-revision
+// reservation extensions of a 20-revision block, as production leaves (at
+// least 1Mi) are.
+func TestPartitionRetirementBounded(t *testing.T) {
+	c := newRetirementCluster(t)
+	_, kv := c.start(func(store *Store) { store.partitions.fixedWidth = 200 })
+	ctx := t.Context()
+	var peakLeaves int
+	var rows []int64
+	for round := range 10 {
+		head := c.load(kv, 100, 12, fmt.Sprintf("r%d", round))
+		c.compact(kv, head-10)
+		require.Eventually(t, func() bool {
+			partitions, err := c.be[0].KVEventsTierZeroPartitions(ctx)
+			return err == nil && partitions[0].Hi > head-10
+		}, 60*time.Second, 50*time.Millisecond, "every leaf below the compacted revision retires")
+		partitions, err := c.be[0].KVEventsTierZeroPartitions(ctx)
+		require.NoError(t, err)
+		peakLeaves = max(peakLeaves, len(partitions))
+		var n int64
+		require.NoError(t, c.be[0].GetPool().QueryRow(ctx, `SELECT count(*) FROM kv_events`).Scan(&n))
+		rows = append(rows, n)
+	}
+	t.Logf("rows per round %v, peak leaves %d", rows, peakLeaves)
+	require.LessOrEqual(t, peakLeaves, partitionMaxLeaves, "leaves stay bounded")
+	require.Less(t, rows[len(rows)-1], int64(400), "rows stay bounded: 1000 written, about one window kept")
+	require.Equal(t, c.current(), c.snapshot(kv, 0))
+}
+
+// TestPartitionCreationDuringRetirement holds a retirement between its move
+// check and its detach and checks that partition creation, and with it
+// writes, carries on meanwhile: retirement runs on its own worker.
+func TestPartitionCreationDuringRetirement(t *testing.T) {
+	c := newRetirementCluster(t)
+	held := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	_, kv := c.start(func(store *Store) {
+		store.partitions.fixedWidth = 50
+		store.partitions.retirement.hook = func(ctx context.Context, step string, p postgres.KVEventsPartition) error {
+			if step != "checked" {
+				return nil
+			}
+			once.Do(func() { close(held) })
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	})
+	ctx := t.Context()
+	lowest := c.lowest()
+	c.cold(kv, 12)
+	compacted := c.load(kv, 250, 12, "a") - 3
+	c.compact(kv, compacted)
+	select {
+	case <-held:
+	case <-time.After(30 * time.Second):
+		t.Fatal("retirement never reached its move check")
+	}
+	status, err := c.be[0].KVEventsPartitionStatus(ctx)
+	require.NoError(t, err)
+	// Write until reservations pass the horizon of when the retirement was
+	// held (the lead covers a 320-revision extension), and some more.
+	var after postgres.KVEventsPartitionStatus
+	for i := 0; ; i++ {
+		require.Less(t, i, 3000, "reservations never passed the held horizon")
+		putCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, err := kv.Put(putCtx, &etcdserverpb.PutRequest{Key: fmt.Appendf(nil, "ret/%02d", i%12), Value: []byte("b")})
+		cancel()
+		require.NoError(t, err, "writes continue while a retirement is held")
+		c.values[fmt.Sprintf("ret/%02d", i%12)] = "b"
+		if i%50 == 49 {
+			after, err = c.be[0].KVEventsPartitionStatus(ctx)
+			require.NoError(t, err)
+			if after.ReservedThrough >= status.Horizon+100 {
+				break
+			}
+		}
+	}
+	require.Greater(t, after.LivePartitions, status.LivePartitions, "partitions were created while the retirement was held")
+	require.Equal(t, lowest.Name, c.lowest().Name)
+	require.Equal(t, postgres.KVEventsPartitionMoved, c.lowest().State)
+	close(release)
+	c.requireRetired(lowest.Name, lowest.Lo, lowest.Hi)
+	require.Equal(t, c.current(), c.snapshot(kv, 0))
 }

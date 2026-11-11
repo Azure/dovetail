@@ -84,6 +84,7 @@ func testRuntimeMapStress(t *testing.T, ctx context.Context, store *Store, kv et
 			zero++
 		}
 		passC := store.CompactedRevision()
+		retainAllForTest(t, ctx, be, passC)
 		if err := store.compactFencedRows(ctx); err != nil {
 			t.Logf("pass error: %v", err)
 		}

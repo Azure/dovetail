@@ -570,6 +570,9 @@ type RevisionSnapshot struct {
 	KVEventsRowsMoved       int64 `json:"kv_events_survivors_moved"`
 	KVEventsSurvivorPermill int64 `json:"kv_events_survivor_fraction_permille"`
 	KVEventsMoveMs          int64 `json:"kv_events_survivor_move_ms"`
+	KVEventsRetired         int64 `json:"kv_events_partitions_retired"`
+	KVEventsRetireMs        int64 `json:"kv_events_retirement_ms"`
+	KVEventsDetachWaitMs    int64 `json:"kv_events_detach_wait_ms"`
 	KVEventsRetireErrors    int64 `json:"kv_events_retirement_failures"`
 }
 
@@ -628,6 +631,9 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 		snap.KVEventsRowsMoved = retirement.rows.Load()
 		snap.KVEventsSurvivorPermill = retirement.survivorPermille.Load()
 		snap.KVEventsMoveMs = retirement.moveMillis.Load()
+		snap.KVEventsRetired = retirement.retired.Load()
+		snap.KVEventsRetireMs = retirement.retireMillis.Load()
+		snap.KVEventsDetachWaitMs = retirement.detachMillis.Load()
 		snap.KVEventsRetireErrors = retirement.failures.Load()
 		if bound, present := concreteStore.activeCompactionBound(); present {
 			snap.WatcherCapRevision = bound

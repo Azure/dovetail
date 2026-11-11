@@ -48,6 +48,22 @@ func TestPartitionLead(t *testing.T) {
 	assert.Equal(t, int64(200), partitionLead(0, 100), "a test minimum width")
 }
 
+// TestPartitionLeadCoversExtensions checks that the lead never falls below
+// a fully grown reservation extension, fixed widths included.
+func TestPartitionLeadCoversExtensions(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, int64(defaultRevisionReservationBlock*fencedRevisionMaxBlockFactor), partitionExtensionBound(0))
+	assert.Equal(t, int64(DefaultBumpSize*fencedRevisionMaxBlockFactor), partitionExtensionBound(DefaultBumpSize))
+	assert.Equal(t, int64(320), partitionExtensionBound(20))
+	assert.Equal(t, partitionMaxExtensionBlock*fencedRevisionMaxBlockFactor, partitionExtensionBound(1<<62), "capped")
+	plan := partitionPlan{reserved: 1000, horizon: 1000 + 1 + 100, fixedWidth: 50, leadOverride: 100, block: partitionExtensionBound(20)}
+	assert.Equal(t, int64(50), plan.next(), "a 100 lead is below a 320-revision extension")
+	plan.horizon = 1000 + 1 + 320
+	assert.Zero(t, plan.next())
+	big := partitionPlan{reserved: 1, horizon: 2 + 2*partitionMinWidth, minWidth: partitionMinWidth, block: partitionExtensionBound(1 << 20)}
+	assert.Positive(t, big.next(), "a 16Mi extension needs more than two minimum widths")
+}
+
 // partitionSimulation is the outcome of simulatePartitions.
 type partitionSimulation struct {
 	maxAhead, maxLeaves, leavesAtEnd, created int

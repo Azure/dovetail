@@ -1392,6 +1392,7 @@ func testRuntimeSharedCompactionGuard(t *testing.T, ctx context.Context, store *
 	after, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("shared-compaction-after"), Value: []byte("v")})
 	require.NoError(t, err)
 	revision := after.Header.Revision // the tombstone is below it
+	retainForTest(t, ctx, be, []byte("shared-compaction"), []byte("shared-compaction\x00"), revision)
 
 	batch, err := be.GetPool().Begin(ctx)
 	require.NoError(t, err)
@@ -1587,6 +1588,7 @@ func testRuntimeFencedPassBudget(t *testing.T, ctx context.Context, store *Store
 	after, err := kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("budget-after"), Value: []byte("v")})
 	require.NoError(t, err)
 	require.NoError(t, store.SetCompactedRevision(ctx, after.Header.Revision))
+	retainForTest(t, ctx, be, []byte("budget-"), []byte("budget."), after.Header.Revision)
 	left := func() int {
 		t.Helper()
 		var n int
@@ -1621,11 +1623,12 @@ func testRuntimeFencedPassBudget(t *testing.T, ctx context.Context, store *Store
 		for _, stream := range store.fencedStreams {
 			require.True(t, strings.HasPrefix(stream.tables.candidateRelation(), `"public"."kv_events_p`), stream.tables.candidateRelation())
 		}
-	} else {
-		// One stream over kv_events, including the range layout's, whose
-		// partitions change while the term runs.
+	} else if be.KVEventsRangePartitioned() {
+		// One stream over the retained partition: tier-0 leaves retire whole.
 		require.Len(t, store.fencedStreams, 1)
-		require.Equal(t, productionCompactionTables.candidateRelation(), store.fencedStreams[0].tables.candidateRelation())
+		require.Equal(t, retainedCompactionTables, store.fencedStreams[0].tables)
+	} else {
+		require.Len(t, store.fencedStreams, 1)
 	}
 
 	// With a budget to spare, one pass deletes batch after batch.
@@ -1659,6 +1662,7 @@ func testRuntimeFencedRevisit(t *testing.T, ctx context.Context, store *Store, k
 	first := put("revisit")
 	c1 := put("revisit-other")
 	require.NoError(t, store.SetCompactedRevision(ctx, c1))
+	retainForTest(t, ctx, be, []byte("revisit"), []byte("revisit\x00"), c1)
 	require.NoError(t, store.compactFencedRows(ctx))
 	require.True(t, exists(first), "kv_latest still references the key's only event")
 
@@ -1669,6 +1673,7 @@ func testRuntimeFencedRevisit(t *testing.T, ctx context.Context, store *Store, k
 	put("revisit")
 	c2 := put("revisit-other")
 	require.NoError(t, store.SetCompactedRevision(ctx, c2))
+	retainForTest(t, ctx, be, []byte("revisit"), []byte("revisit\x00"), c2)
 	for range 3 {
 		require.NoError(t, store.compactFencedRows(ctx))
 	}
@@ -1717,4 +1722,28 @@ func requireStreamBatches(t *testing.T, store *Store, want int) {
 	for _, stream := range store.fencedStreams {
 		require.Equal(t, want, stream.batch, "stream %s", stream.tables.candidateRelation())
 	}
+}
+
+// retainForTest moves the tier-0 rows with keys in [start, end) and
+// revisions below below into kv_events_retained, as retirement would, on a
+// range-partitioned kv_events: row compaction runs there only, and the
+// tests of its mechanics need rows to compact. It does nothing on other
+// layouts.
+func retainForTest(t *testing.T, ctx context.Context, be *postgres.Backend, start, end []byte, below int64) {
+	t.Helper()
+	if !be.KVEventsRangePartitioned() {
+		return
+	}
+	_, err := be.GetPool().Exec(ctx, `UPDATE kv_events SET tier = 1 WHERE tier = 0 AND key >= $1 AND key < $2 AND revision < $3`, start, end, below)
+	require.NoError(t, err)
+}
+
+// retainAllForTest is retainForTest for every key.
+func retainAllForTest(t *testing.T, ctx context.Context, be *postgres.Backend, below int64) {
+	t.Helper()
+	if !be.KVEventsRangePartitioned() {
+		return
+	}
+	_, err := be.GetPool().Exec(ctx, `UPDATE kv_events SET tier = 1 WHERE tier = 0 AND revision < $1`, below)
+	require.NoError(t, err)
 }

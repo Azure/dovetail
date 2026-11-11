@@ -77,6 +77,10 @@ type RevisionController struct {
 	closeErr       error
 }
 
+// defaultRevisionReservationBlock is the reservation block when
+// RevisionControllerOptions.InitialReservation is 0.
+const defaultRevisionReservationBlock = 1024
+
 func NewRevisionController(manager backend.RevisionManager, options RevisionControllerOptions) (*RevisionController, error) {
 	provider, ok := manager.(backend.RevisionDiscoveryProvider)
 	if manager == nil || !ok || options.Owner == "" || options.Address == "" || options.InitialReservation < 0 ||
@@ -100,7 +104,7 @@ func NewRevisionController(manager backend.RevisionManager, options RevisionCont
 		options.RecoveryDetection = 5 * time.Second
 	}
 	if options.InitialReservation == 0 {
-		options.InitialReservation = 1024
+		options.InitialReservation = defaultRevisionReservationBlock
 	}
 	if options.LeaseTimeout < time.Millisecond || options.HeartbeatInterval >= options.LeaseTimeout ||
 		options.OperationTimeout >= options.LeaseTimeout-options.HeartbeatInterval {

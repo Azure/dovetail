@@ -25,13 +25,16 @@ import (
 // than partitionMaxLeaves leaves (forced: every leaf costs locks, see
 // partitionMaxLive).
 //
-// Retirement moves the leaf's survivors, checks the move, and records the
-// leaf as moved. A moved leaf stays attached until it is detached and
-// dropped, and leaves retire strictly in order, so nothing above it moves
-// meanwhile.
+// Retirement moves the leaf's survivors, checks the move, records the leaf
+// as moved, then detaches and drops it (postgres.RetireKVEventsPartition).
+// Leaves retire strictly in order, so a leaf found moved (by an earlier
+// pass or term) is detached before anything above it moves.
 //
 // Retirement runs on its own worker, apart from the maintainer: a move takes
-// seconds, and it must not delay partition creation, which writes wait on.
+// seconds and a detach waits for every older transaction (up to its 5-minute
+// timeout), and neither may delay partition creation, which writes wait on.
+// DETACH ... CONCURRENTLY holds no lock on kv_events_live while it waits, so
+// an ATTACH proceeds meanwhile.
 const (
 	partitionRetireSurvivorFraction = 0.25
 	// partitionMaxLeaves is the leaf count above which the lowest leaf below
@@ -55,11 +58,13 @@ var errMoveIncomplete = errors.New("kv_events survivor move incomplete")
 
 // partitionRetirementState is the retirement part of the maintainer's state.
 type partitionRetirementState struct {
-	// moved counts leaves whose survivors moved, rows the rows moved.
-	moved, rows atomic.Int64
-	// survivorPermille is the last move's estimated survivor fraction and
-	// moveMillis its duration.
-	survivorPermille, moveMillis atomic.Int64
+	// moved counts leaves whose survivors moved, rows the rows moved, and
+	// retired the leaves detached and dropped.
+	moved, rows, retired atomic.Int64
+	// survivorPermille is the last move's estimated survivor fraction,
+	// moveMillis its duration, and retireMillis and detachMillis those of
+	// the last retirement and its detach.
+	survivorPermille, moveMillis, retireMillis, detachMillis atomic.Int64
 
 	// Tests: fraction overrides partitionRetireSurvivorFraction (1 retires
 	// whenever allowed), chunkKeys partitionMoveChunkKeys, and hook runs at
@@ -67,6 +72,8 @@ type partitionRetirementState struct {
 	fraction  float64
 	chunkKeys int
 	hook      func(ctx context.Context, step string, p postgres.KVEventsPartition) error
+	// detach bounds the detaches (tests shorten them).
+	detach postgres.KVEventsDetachOptions
 
 	// failures counts failed retirement passes, consecutiveFailures those
 	// since the last pass that succeeded.
@@ -75,10 +82,11 @@ type partitionRetirementState struct {
 
 // partitionRetirementWorker retires leaves below the compacted revision
 // until ctx, the term's worker context, ends. It runs only on a
-// range-partitioned kv_events.
+// range-partitioned kv_events. It first finishes what an earlier term left.
 func (s *Store) partitionRetirementWorker(ctx context.Context, pg *postgres.Backend) {
 	ticker := time.NewTicker(partitionMaintainerInterval)
 	defer ticker.Stop()
+	s.reconcilePartitions(ctx, pg)
 	for {
 		if status, err := pg.KVEventsPartitionStatus(ctx); err != nil {
 			if ctx.Err() == nil {
@@ -114,6 +122,21 @@ func (s *Store) retirementFailure(ctx context.Context, pg *postgres.Backend, pha
 	}
 }
 
+// reconcilePartitions finishes retirements a crash or a cancelled detach
+// left behind. It runs when a term's retirement worker starts.
+func (s *Store) reconcilePartitions(ctx context.Context, pg *postgres.Backend) {
+	done, err := pg.ReconcileKVEventsPartitions(ctx)
+	if err != nil {
+		if ctx.Err() == nil && !errors.Is(err, postgres.ErrKVEventsPartitionBusy) {
+			s.retirementFailure(ctx, pg, "reconcile", err)
+		}
+		return
+	}
+	if len(done.Finalized)+len(done.Dropped) > 0 {
+		logger.InfoContext(ctx, "kv_events partitions reconciled", "finalized", done.Finalized, "dropped", done.Dropped)
+	}
+}
+
 // retirePartitions retires the lowest tier-0 leaves the policy allows,
 // strictly in order, at most partitionRetirePerPass of them.
 func (s *Store) retirePartitions(ctx context.Context, pg *postgres.Backend, compacted int64) {
@@ -144,8 +167,19 @@ func (s *Store) retireLowestPartition(ctx context.Context, pg *postgres.Backend,
 		return false, nil
 	}
 	p := partitions[0]
-	if p.Hi > compacted || p.State == postgres.KVEventsPartitionMoved {
-		return false, nil // not yet below compaction, or waiting for its detach
+	if p.Pending {
+		// A detach was cut short: finish it first.
+		s.reconcilePartitions(ctx, pg)
+		return false, nil
+	}
+	if p.Hi > compacted {
+		return false, nil
+	}
+	started := time.Now()
+	if p.State == postgres.KVEventsPartitionMoved || p.State == postgres.KVEventsPartitionDetaching {
+		// Its survivors moved before (detaching: a detach that never
+		// started its first phase): check again and detach.
+		return s.detachPartition(ctx, pg, p, compacted, started)
 	}
 	forced := len(partitions) > partitionMaxLeaves
 	fraction, err := s.survivorFraction(ctx, pg, p)
@@ -155,11 +189,12 @@ func (s *Store) retireLowestPartition(ctx context.Context, pg *postgres.Backend,
 	threshold := partitionRetireSurvivorFraction
 	if r.fraction > 0 {
 		threshold = r.fraction
+	} else if postgres.KVEventsFixedPartitionWidth() > 0 {
+		threshold = 1 // tests and benchmarks: retire as soon as allowed
 	}
 	if !forced && fraction > threshold {
 		return false, nil
 	}
-	started := time.Now()
 	moved, err := s.moveSurvivors(ctx, pg, p, compacted)
 	if err != nil {
 		return false, err
@@ -174,15 +209,40 @@ func (s *Store) retireLowestPartition(ctx context.Context, pg *postgres.Backend,
 	if err := pg.SetKVEventsPartitionState(ctx, p.Name, postgres.KVEventsPartitionMoved); err != nil {
 		return false, err
 	}
+	r.moved.Add(1)
+	r.survivorPermille.Store(int64(math.Round(fraction * 1000)))
+	r.moveMillis.Store(time.Since(started).Milliseconds())
+	logger.InfoContext(ctx, "kv_events partition survivors moved", "partition", p.Name, "from", p.Lo, "to", p.Hi,
+		"compacted", compacted, "survivors_moved", moved, "survivor_fraction", fraction, "forced", forced, "duration", time.Since(started))
 	if err := s.retirementHook(ctx, "checked", p); err != nil {
 		return false, err
 	}
+	return s.detachPartition(ctx, pg, p, compacted, started)
+}
+
+// detachPartition checks that no survivor below compacted is left in moved
+// leaf p, then detaches and drops it. Detach and drop run outside the epoch guard:
+// they depend only on the durable compacted revision, the order of
+// retirement and the move check, which a later term cannot undo.
+func (s *Store) detachPartition(ctx context.Context, pg *postgres.Backend, p postgres.KVEventsPartition, compacted int64, started time.Time) (bool, error) {
+	r := &s.partitions.retirement
+	var refs int64
+	if err := pg.GetPool().QueryRow(ctx, postgres.KVEventsMoveCheckSQL, pgx.QueryExecModeSimpleProtocol, p.Lo, p.Hi, compacted).Scan(&refs); err != nil {
+		return false, fmt.Errorf("failed to check the survivor move of %s: %w", p.Name, err)
+	}
+	if refs != 0 {
+		return false, fmt.Errorf("%w: %d survivors remain in %s", errMoveIncomplete, refs, p.Name)
+	}
+	waited, err := pg.RetireKVEventsPartition(ctx, p, r.detach)
+	if err != nil {
+		return false, err
+	}
 	elapsed := time.Since(started)
-	r.moved.Add(1)
-	r.survivorPermille.Store(int64(math.Round(fraction * 1000)))
-	r.moveMillis.Store(elapsed.Milliseconds())
-	logger.InfoContext(ctx, "kv_events partition survivors moved", "partition", p.Name, "from", p.Lo, "to", p.Hi,
-		"compacted", compacted, "survivors_moved", moved, "survivor_fraction", fraction, "forced", forced, "duration", elapsed)
+	r.retired.Add(1)
+	r.retireMillis.Store(elapsed.Milliseconds())
+	r.detachMillis.Store(waited.Milliseconds())
+	logger.InfoContext(ctx, "kv_events partition retired", "partition", p.Name, "from", p.Lo, "to", p.Hi,
+		"duration", elapsed, "detach_wait", waited)
 	return true, nil
 }
 
