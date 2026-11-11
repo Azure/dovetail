@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -14,6 +15,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Azure/dovetail/backend"
 )
 
 func TestNewKVEventsLayout(t *testing.T) {
@@ -153,6 +156,9 @@ func TestRangeLayoutSchema(t *testing.T) {
 		return attidentity
 	}
 	require.Equal(t, "a", identity("kv_events"))
+	var prevRevision int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM pg_attribute WHERE attrelid = 'kv_events'::regclass AND attname = 'prev_revision'`).Scan(&prevRevision))
+	require.Equal(t, 1, prevRevision, "lookups of a previous value carry its revision")
 	wantPartitionIdentity := ""
 	if version >= 170000 {
 		wantPartitionIdentity = "a"
@@ -298,7 +304,8 @@ func TestRangeLayoutRepairsMissingPieces(t *testing.T) {
 	require.NoError(t, checkKVEventsRangeTopology(ctx, pool))
 
 	// A gap: refused while the detached table keeps the name, or while
-	// kv_latest references the lost range; filled once neither holds.
+	// kv_latest or an event's prev_revision references the lost range;
+	// filled once none holds.
 	middle := kvEventsRangePartitionName(kvEventsRangeMinWidth)
 	_, err = pool.Exec(ctx, `INSERT INTO kv_latest (key, event_id, revision) VALUES ('lost', 1, $1)`, kvEventsRangeMinWidth+5)
 	require.NoError(t, err)
@@ -313,6 +320,14 @@ func TestRangeLayoutRepairsMissingPieces(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, middle).Scan(&exists))
 	require.False(t, exists, "nothing was filled in")
 	_, err = pool.Exec(ctx, `DELETE FROM kv_latest WHERE key = 'lost'`)
+	require.NoError(t, err)
+	// An event above the gap whose previous value was in it.
+	_, err = pool.Exec(ctx, `INSERT INTO kv_events (revision, key, value, event_type, mod_revision, create_revision, prev_revision)
+		VALUES ($1, 'lost', 'v', 0, $1, $1, $2)`, 2*kvEventsRangeMinWidth+1, kvEventsRangeMinWidth+5)
+	require.NoError(t, err)
+	err = createSchema(pool, 1000, layout)
+	require.ErrorContains(t, err, "which kv_events.prev_revision references", "a gap holding a previous value is not filled")
+	_, err = pool.Exec(ctx, `DELETE FROM kv_events WHERE key = 'lost'`)
 	require.NoError(t, err)
 	require.NoError(t, createSchema(pool, 1000, layout))
 	require.NoError(t, checkKVEventsRangeTopology(ctx, pool))
@@ -360,4 +375,112 @@ func TestCreateKVEventsRangePartitionRequiresHorizon(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, kvEventsRangePartitionName(horizon+kvEventsRangeMinWidth)).Scan(&exists))
 	require.False(t, exists)
 	require.NoError(t, checkKVEventsRangeTopology(ctx, pool))
+}
+
+// TestCommitPlanWritesPrevRevision checks that every kv_events insert of a
+// commit plan writes prev_revision once rewritten for the range layout: the
+// set-based statement and the per-event ones with and without tracking.
+func TestCommitPlanWritesPrevRevision(t *testing.T) {
+	t.Parallel()
+	events := func(n int, sameKey bool) []backend.EventWrite {
+		out := make([]backend.EventWrite, n)
+		for i := range out {
+			key := fmt.Appendf(nil, "k%03d", i)
+			if sameKey {
+				key = []byte("k")
+			}
+			out[i] = backend.EventWrite{Key: key, Value: []byte("v"), Revision: int64(10 + i), ModRevision: int64(10 + i), Version: 1, PrevEventID: int64(i)}
+		}
+		return out
+	}
+	tests := []struct {
+		name   string
+		req    backend.CommitBatchRequest
+		fenced bool
+	}{
+		{name: "per event", req: backend.CommitBatchRequest{Events: events(3, false)}},
+		{name: "per event tracked", req: backend.CommitBatchRequest{Events: events(3, false), TrackLiveTransitions: true}},
+		{name: "per event fenced tracked", req: backend.CommitBatchRequest{Events: events(3, false), TrackLiveTransitions: true}, fenced: true},
+		{name: "set-based", req: backend.CommitBatchRequest{Events: events(fencedSetMinimum+8, false)}, fenced: true},
+		{name: "same key", req: backend.CommitBatchRequest{Events: events(2, true)}, fenced: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			plan, err := buildCommitPlan(&tt.req, tt.fenced)
+			require.NoError(t, err)
+			require.NoError(t, plan.writePrevRevision())
+			inserts := 0
+			for _, s := range plan.statements {
+				if strings.Contains(s.query, "INSERT INTO kv_events") {
+					inserts++
+					require.Contains(t, s.query, "prev_event_id, prev_revision)")
+				}
+			}
+			require.Positive(t, inserts)
+		})
+	}
+}
+
+// TestCommitPlanPrevRevisionValues runs rewritten commit plans on the range
+// layout and checks the prev_revision they write: the revision of the event
+// prev_event_id names, from kv_latest or, for an older event, by lookup.
+func TestCommitPlanPrevRevisionValues(t *testing.T) {
+	t.Parallel()
+	pool := schemaTestDatabase(t)
+	ctx := t.Context()
+	require.NoError(t, createSchema(pool, 1000, kvEventsLayoutRangePartitioned))
+	run := func(events []backend.EventWrite, fenced bool) {
+		t.Helper()
+		plan, err := buildCommitPlan(&backend.CommitBatchRequest{Events: events}, fenced)
+		require.NoError(t, err)
+		require.NoError(t, plan.writePrevRevision())
+		require.NoError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			results := tx.SendBatch(ctx, plan.queue())
+			if _, err := plan.consume(results); err != nil {
+				_ = results.Close()
+				return err
+			}
+			return results.Close()
+		}))
+	}
+	latest := func(key []byte) int64 {
+		t.Helper()
+		var id int64
+		require.NoError(t, pool.QueryRow(ctx, `SELECT event_id FROM kv_latest WHERE key = $1`, key).Scan(&id))
+		return id
+	}
+	keys := make([][]byte, fencedSetMinimum+8)
+	for i := range keys {
+		keys[i] = fmt.Appendf(nil, "k%03d", i)
+	}
+	put := func(key []byte, rev, prev int64) backend.EventWrite {
+		return backend.EventWrite{Key: key, Value: []byte("v"), Revision: rev, ModRevision: rev, CreateRevision: 10, Version: 1, PrevEventID: prev}
+	}
+	// First versions: set-based for many keys, per event for three.
+	var first []backend.EventWrite
+	for i, key := range keys {
+		first = append(first, put(key, int64(10+i), 0))
+	}
+	run(first, true)
+	run([]backend.EventWrite{put([]byte("x"), 100, 0), put([]byte("y"), 101, 0), put([]byte("z"), 102, 0)}, false)
+	// Second versions name their previous event.
+	var second []backend.EventWrite
+	for i, key := range keys {
+		second = append(second, put(key, int64(200+i), latest(key)))
+	}
+	run(second, true)
+	older := latest([]byte("x"))
+	run([]backend.EventWrite{put([]byte("x"), 300, older), put([]byte("y"), 301, latest([]byte("y")))}, false)
+	// An event naming an older event than kv_latest's takes the lookup.
+	run([]backend.EventWrite{put([]byte("x"), 302, older)}, false)
+
+	var named, wrong int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE p.revision IS DISTINCT FROM e.prev_revision)
+		FROM kv_events e LEFT JOIN kv_events p ON p.event_id = e.prev_event_id WHERE e.prev_event_id <> 0`).Scan(&named, &wrong))
+	require.Equal(t, len(keys)+3, named)
+	require.Zero(t, wrong, "prev_revision is the revision of the event prev_event_id names")
+	var fallback int64
+	require.NoError(t, pool.QueryRow(ctx, `SELECT prev_revision FROM kv_events WHERE key = 'x' AND revision = 302`).Scan(&fallback))
+	require.Equal(t, int64(100), fallback)
 }

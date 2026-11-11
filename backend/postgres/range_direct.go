@@ -85,6 +85,7 @@ func snapshotRangeCountMetrics(m *rangeCountMetrics) RangeCountMetricsSnapshot {
 
 func (b *Backend) queryRangeCount(ctx context.Context, opts *backend.RangeQueryOptions, safeRevision int64) (int64, error) {
 	query, args := buildCountQuery(opts, safeRevision)
+	query = rangeLookupSQL(b.KVEventsRangePartitioned(), query)
 	bucket := rangeCountOther
 	if opts.CanonicalKubernetesPrefix {
 		bucket = rangeCountCanonicalKubernetesPrefix
@@ -124,6 +125,7 @@ func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQuer
 	}
 
 	query, args := buildDirectLatestQuery(opts, safeRevision)
+	query = rangeLookupSQL(b.KVEventsRangePartitioned(), query)
 
 	// Pre-size the scan arenas from a running (approximate, lock-free) estimate of
 	// recent page sizes to avoid growth reallocations on large pages.
@@ -171,6 +173,7 @@ func (b *Backend) RangeLatestDirect(ctx context.Context, opts *backend.RangeQuer
 // buffers are valid, avoiding a second in-memory copy of large Range values.
 func (b *Backend) RangeLatestDirectEncoded(ctx context.Context, opts *backend.RangeQueryOptions, safeRevision int64, dst backend.DirectRangeEncoder) (int64, bool, error) {
 	query, args := buildDirectLatestQuery(opts, safeRevision)
+	query = rangeLookupSQL(b.KVEventsRangePartitioned(), query)
 	rows, err := b.queryRange(ctx, query, args...)
 	if err != nil {
 		return 0, false, fmt.Errorf("range query failed: %w", err)

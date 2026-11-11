@@ -853,10 +853,11 @@ func (b *Backend) Begin(ctx context.Context) (backend.Txn, error) {
 	}
 
 	return &Transaction{
-		ownedConn: conn,
-		tx:        tx,
-		ctx:       ctx, // Use caller's context for timeout propagation
-		committed: false,
+		ownedConn:   conn,
+		tx:          tx,
+		ctx:         ctx, // Use caller's context for timeout propagation
+		committed:   false,
+		rangeLayout: b.KVEventsRangePartitioned(),
 	}, nil
 }
 
@@ -894,8 +895,9 @@ func (b *Backend) BeginPipelined(ctx context.Context) (backend.PipelinedTxn, err
 	}
 
 	return &PipelinedTxn{
-		conn: conn,
-		ctx:  ctx, // Use caller's context for timeout propagation
+		conn:        conn,
+		ctx:         ctx, // Use caller's context for timeout propagation
+		rangeLayout: b.KVEventsRangePartitioned(),
 	}, nil
 }
 
@@ -952,8 +954,9 @@ func (b *Backend) BeginLease(ctx context.Context) (backend.PipelinedTxn, error) 
 	}
 
 	return &PipelinedTxn{
-		conn: conn,
-		ctx:  ctx, // Use caller's context for timeout propagation
+		conn:        conn,
+		ctx:         ctx, // Use caller's context for timeout propagation
+		rangeLayout: b.KVEventsRangePartitioned(),
 	}, nil
 }
 
@@ -1025,6 +1028,7 @@ func (b *Backend) getSnapshotFromPool(ctx context.Context, pool *pgxpool.Pool, l
 	}
 	return &Snapshot{
 		syncCleanup: backend.IsRangeRequest(ctx),
+		rangeLayout: b.KVEventsRangePartitioned(),
 		backend:     b,
 		conn:        conn,
 		tx:          tx,
@@ -1142,13 +1146,13 @@ func (b *Backend) GetLatestEventDirect(ctx context.Context, key []byte) (*backen
 	// kv_events event_id index and is safe because compaction never deletes a
 	// kv_events row referenced by a live kv_latest.event_id.
 	var event backend.Event
-	err := b.queryRangeRow(ctx, `
+	err := b.queryRangeRow(ctx, rangeLookupSQL(b.KVEventsRangePartitioned(), `
 		SELECT l.event_id, l.revision, l.key, e.value, l.event_type,
 		       COALESCE(l.lease_id, 0), l.create_revision, l.mod_revision, l.version, COALESCE(l.prev_event_id, 0)
 		FROM kv_latest l
 		JOIN kv_events e ON l.event_id = e.event_id
 		WHERE l.key = $1
-	`, key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
+	`), key).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
 		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
 
 	if errors.Is(err, pgx.ErrNoRows) {

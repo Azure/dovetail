@@ -557,7 +557,7 @@ func (b *Backend) beginFenced(ctx context.Context, pool *pgxpool.Pool, token bac
 		conn.Release()
 		return nil, err
 	}
-	return &Transaction{tx: tx, ctx: ctx, fenced: tx}, nil
+	return &Transaction{tx: tx, ctx: ctx, fenced: tx, rangeLayout: b.KVEventsRangePartitioned()}, nil
 }
 func (b *Backend) BeginFenced(ctx context.Context, token backend.RevisionToken, limits backend.RevisionExecutionLimits) (backend.Txn, error) {
 	tx, err := b.beginFenced(ctx, b.pool, token, limits, revisionCommitSynchronous)

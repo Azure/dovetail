@@ -39,8 +39,10 @@ import (
 // tier, and no predicate on revision alone prunes. Here the list level
 // always keeps both of its partitions, and a predicate on revision prunes
 // the tier-0 leaves, so a revision-bounded query reads its leaves and the
-// retained partition. A lookup by event_id alone still reads every leaf;
-// lookups that carry the event's revision read one leaf and the retained
+// retained partition. Lookups by event_id carry the event's revision for
+// that reason: kv_latest.revision for a key's latest event, and
+// kv_events.prev_revision, written with prev_event_id, for an event's
+// previous value. A lookup then reads one tier-0 leaf and the retained
 // partition, whatever the number of leaves.
 //
 // There is no DEFAULT partition: it would forbid DETACH CONCURRENTLY and make
@@ -501,12 +503,20 @@ func repairKVEventsRangeTopology(ctx context.Context, pool *pgxpool.Pool) error 
 		gaps = append(gaps, [2]int64{end, horizon})
 	}
 	for _, gap := range gaps {
-		var referenced bool
-		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kv_latest WHERE revision >= $1 AND revision < $2)`, gap[0], gap[1]).Scan(&referenced); err != nil {
-			return fmt.Errorf("failed to inspect kv_latest for kv_events partition gap [%d, %d): %w", gap[0], gap[1], err)
+		// A gap that anything references lost events: kv_latest's (a key's
+		// latest event) or an event's previous value (prev_revision, which
+		// also names a key's last event below a later write). A lost
+		// tombstone that a later put does not name is not detectable here.
+		var latest, previous bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kv_latest WHERE revision >= $1 AND revision < $2),
+			EXISTS (SELECT 1 FROM kv_events WHERE prev_revision >= $1 AND prev_revision < $2)`, gap[0], gap[1]).Scan(&latest, &previous); err != nil {
+			return fmt.Errorf("failed to inspect references to kv_events partition gap [%d, %d): %w", gap[0], gap[1], err)
 		}
-		if referenced {
+		if latest {
 			return fmt.Errorf("kv_events range layout: no partition covers revisions [%d, %d), which kv_latest references; restore the partition before starting", gap[0], gap[1])
+		}
+		if previous {
+			return fmt.Errorf("kv_events range layout: no partition covers revisions [%d, %d), which kv_events.prev_revision references; restore the partition before starting", gap[0], gap[1])
 		}
 	}
 	logger.Error("Schema: kv_events tier-0 partitions are not contiguous; filling with empty partitions",
@@ -522,4 +532,25 @@ func repairKVEventsRangeTopology(ctx context.Context, pool *pgxpool.Pool) error 
 		}
 	}
 	return checkKVEventsRangeTopology(ctx, pool)
+}
+
+// rangeLookupRewriter adds the event's revision to the lookups by event_id
+// of the read paths' SQL, for the range layout (see the layout comment):
+// kv_latest's latest event is at kv_latest.revision, and an event's previous
+// value at its prev_revision.
+var rangeLookupRewriter = strings.NewReplacer(
+	"ON l.event_id = e.event_id", "ON e.revision = l.revision AND e.event_id = l.event_id",
+	"e.event_id=l.event_id", "e.revision=l.revision AND e.event_id=l.event_id",
+	"WHERE e.event_id = l.event_id)", "WHERE e.revision = l.revision AND e.event_id = l.event_id)",
+	"ON e.prev_event_id = p.event_id", "ON p.revision = e.prev_revision AND p.event_id = e.prev_event_id",
+)
+
+// rangeLookupSQL returns sql with its lookups by event_id carrying the
+// revision when rangeLayout is set, and sql unchanged otherwise, so that
+// other layouts keep their statements.
+func rangeLookupSQL(rangeLayout bool, sql string) string {
+	if !rangeLayout {
+		return sql
+	}
+	return rangeLookupRewriter.Replace(sql)
 }

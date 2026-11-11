@@ -440,7 +440,7 @@ func ensureKVEvents(ctx context.Context, pool *pgxpool.Pool, layout kvEventsLayo
 		case kvEventsLayoutRangePartitioned:
 			// The primary key must contain both levels' partition keys.
 			partitionClause = " PARTITION BY LIST (tier)"
-			tierColumn = "\n\t\t\t\ttier SMALLINT NOT NULL DEFAULT 0,"
+			tierColumn = "\n\t\t\t\tprev_revision BIGINT NOT NULL DEFAULT 0,\n\t\t\t\ttier SMALLINT NOT NULL DEFAULT 0,"
 			primaryKey = "revision, event_id, tier"
 		}
 		_, err = pool.Exec(ctx, fmt.Sprintf(`

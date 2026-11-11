@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -429,6 +430,48 @@ func (t *revisionTx) validateCommitPrerequisites(ctx context.Context, plan *comm
 			t.failure = backend.ErrRevisionPreparationChanged
 			return t.failure
 		}
+	}
+	return nil
+}
+
+// kvEventsPrevRevision is the revision of the event prev names, for the
+// event of key being written: the key's kv_latest row as the statement
+// started, which a write's previous value is, or else (an older event, which
+// no write path names today) a lookup of the event; 0 for no previous value.
+func kvEventsPrevRevision(key, prev string) string {
+	return fmt.Sprintf(`CASE WHEN %[2]s = 0 THEN 0 ELSE COALESCE(
+		(SELECT pl.revision FROM kv_latest pl WHERE pl.key = %[1]s AND pl.event_id = %[2]s),
+		(SELECT pe.revision FROM kv_events pe WHERE pe.event_id = %[2]s LIMIT 1), 0) END`, key, prev)
+}
+
+// prevRevisionRewriter makes the plan's kv_events inserts also write
+// prev_revision (range layout): the set-based statement, and the per-event
+// statements with and without live-transition tracking.
+var prevRevisionRewriter = strings.NewReplacer(
+	"INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id)",
+	"INSERT INTO kv_events (revision, key, value, event_type, lease_id, create_revision, mod_revision, version, prev_event_id, prev_revision)",
+	"prev_event_id\n\t\tFROM input ORDER BY ordinality",
+	"prev_event_id, "+kvEventsPrevRevision("input.key", "input.prev_event_id")+"\n\t\tFROM input ORDER BY ordinality",
+	"VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+	"VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, "+kvEventsPrevRevision("$2::bytea", "$9::bigint")+")",
+	"SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9\n",
+	"SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, "+kvEventsPrevRevision("$2::bytea", "$9::bigint")+"\n",
+)
+
+// writePrevRevision rewrites the plan's kv_events inserts to write
+// prev_revision, for the range layout, where lookups of an event's previous
+// value carry its revision. It fails if an insert escaped the rewrite.
+func (p *commitPlan) writePrevRevision() error {
+	for i := range p.statements {
+		q := p.statements[i].query
+		if !strings.Contains(q, "INSERT INTO kv_events") {
+			continue
+		}
+		q = prevRevisionRewriter.Replace(q)
+		if !strings.Contains(q, "prev_event_id, prev_revision)") || !strings.Contains(q, "pl.revision") {
+			return fmt.Errorf("kv_events insert does not write prev_revision: %s", q)
+		}
+		p.statements[i].query = q
 	}
 	return nil
 }
