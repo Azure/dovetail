@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgconn/ctxwatch"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -25,6 +26,13 @@ import (
 // These tests never initialize a Backend schema or use an implicit database URL.
 // Supply an isolated PostgreSQL database via DOVETAIL_TEST_DSN; -short skips all SQL.
 func newRangeTimeoutIntegrationBackend(t *testing.T, adminTimeout string) (*Backend, *pgx.Conn) {
+	t.Helper()
+	return newRangeTimeoutIntegrationBackendWith(t, adminTimeout, nil)
+}
+
+// newRangeTimeoutIntegrationBackendWith lets configure adjust the read pool's
+// configuration before the pool is created.
+func newRangeTimeoutIntegrationBackendWith(t *testing.T, adminTimeout string, configure func(*pgxpool.Config)) (*Backend, *pgx.Conn) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("requires isolated PostgreSQL")
@@ -45,12 +53,15 @@ func newRangeTimeoutIntegrationBackend(t *testing.T, adminTimeout string) (*Back
 	cfg.ConnConfig.ConnectTimeout = 5 * time.Second
 	cfg.ConnConfig.RuntimeParams["statement_timeout"] = adminTimeout
 	cfg.ConnConfig.RuntimeParams["application_name"] = "range-timeout-" + rand.Text()
+	observerConfig := cfg.ConnConfig.Copy()
+	if configure != nil {
+		configure(cfg)
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	require.NoError(t, pool.Ping(ctx))
 
-	observerConfig := cfg.ConnConfig.Copy()
 	observerConfig.RuntimeParams["statement_timeout"] = "5s"
 	observerConfig.RuntimeParams["application_name"] += "-observer"
 	observer, err := pgx.ConnectConfig(ctx, observerConfig)
@@ -67,7 +78,13 @@ func newRangeTimeoutIntegrationBackend(t *testing.T, adminTimeout string) (*Back
 // SET LOCAL was reset on the same physical connection, not on a replacement.
 func requireRangePoolRecovered(t *testing.T, b *Backend, pid uint32, timeout int64) {
 	t.Helper()
-	assert.Zero(t, b.readPool.Stat().AcquiredConns())
+	if pid == 0 {
+		// pgxpool destroys a discarded connection asynchronously; it counts
+		// as acquired until the destructor finishes.
+		assert.Eventually(t, func() bool { return b.readPool.Stat().AcquiredConns() == 0 }, 5*time.Second, 5*time.Millisecond)
+	} else {
+		assert.Zero(t, b.readPool.Stat().AcquiredConns())
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	conn, err := b.readPool.Acquire(ctx)
@@ -80,6 +97,12 @@ func requireRangePoolRecovered(t *testing.T, b *Backend, pid uint32, timeout int
 	var got int64
 	require.NoError(t, conn.QueryRow(ctx, "SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'").Scan(&got))
 	assert.Equal(t, timeout, got, "Range must not leak its transaction-local timeout")
+	var jitReset bool
+	var readOnly string
+	require.NoError(t, conn.QueryRow(ctx, `SELECT current_setting('jit') = reset_val,
+		current_setting('transaction_read_only') FROM pg_settings WHERE name = 'jit'`).Scan(&jitReset, &readOnly))
+	assert.True(t, jitReset, "Range must not leak its transaction-local jit setting")
+	assert.Equal(t, "off", readOnly, "Range must not leak its read-only transaction")
 	var one int
 	require.NoError(t, conn.QueryRow(ctx, "SELECT 1").Scan(&one))
 	assert.Equal(t, 1, one)
@@ -585,4 +608,174 @@ func TestRangeTimeoutIntegrationDisablesJIT(t *testing.T) {
 	var after string
 	require.NoError(t, b.readPool.QueryRow(ctx, "SELECT current_setting('jit')").Scan(&after))
 	assert.Equal(t, sessionJIT, after, "the setting is transaction-local")
+}
+
+// rangeSQLTrace records every statement pgx sends, including batch members.
+type rangeSQLTrace struct {
+	mu  sync.Mutex
+	sql []string
+}
+
+func (tr *rangeSQLTrace) record(sql string) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.sql = append(tr.sql, sql)
+}
+
+func (tr *rangeSQLTrace) take() []string {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	sql := tr.sql
+	tr.sql = nil
+	return sql
+}
+
+func (tr *rangeSQLTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	tr.record(data.SQL)
+	return ctx
+}
+func (*rangeSQLTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (*rangeSQLTrace) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+	return ctx
+}
+func (tr *rangeSQLTrace) TraceBatchQuery(_ context.Context, _ *pgx.Conn, data pgx.TraceBatchQueryData) {
+	tr.record(data.SQL)
+}
+func (*rangeSQLTrace) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+
+// A direct Range statement is one batch on a connection outside any
+// transaction: no BEGIN or ROLLBACK, yet the serving SQL still runs with the
+// transaction-local timeout, jit = off and a read-only transaction, all of
+// which are gone from the same connection afterwards.
+func TestRangeStatementIntegrationSingleBatch(t *testing.T) {
+	t.Parallel()
+	const probe = `SELECT setting::bigint, current_setting('jit'), current_setting('transaction_read_only')
+		FROM pg_settings WHERE name = 'statement_timeout'`
+	for _, method := range []string{"Query", "QueryRow"} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			trace := &rangeSQLTrace{}
+			b, _ := newRangeTimeoutIntegrationBackendWith(t, "0", func(cfg *pgxpool.Config) {
+				cfg.ConnConfig.Tracer = trace
+			})
+			ctx, cancel := context.WithTimeout(backend.WithRangeRequest(context.Background()), 15*time.Second)
+			defer cancel()
+			var pid uint32
+			require.NoError(t, b.readPool.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid))
+			// Prepare the statements first so the traced call is the steady state.
+			for range 2 {
+				trace.take()
+				var timeout int64
+				var jit, readOnly string
+				if method == "QueryRow" {
+					require.NoError(t, b.queryRangeRow(ctx, probe).Scan(&timeout, &jit, &readOnly))
+				} else {
+					rows, err := b.queryRange(ctx, probe)
+					require.NoError(t, err)
+					require.True(t, rows.Next())
+					require.NoError(t, rows.Scan(&timeout, &jit, &readOnly))
+					require.False(t, rows.Next())
+					require.NoError(t, rows.Err())
+					rows.Close()
+				}
+				assert.Positive(t, timeout, "serving SQL must run under the deadline-derived timeout")
+				assert.LessOrEqual(t, timeout, int64(15000))
+				assert.Equal(t, "off", jit)
+				assert.Equal(t, "on", readOnly)
+			}
+			assert.Equal(t, []string{rangeStatementSQL, probe}, trace.take(), "no BEGIN or ROLLBACK around the batch")
+			requireRangePoolRecovered(t, b, pid, 0)
+		})
+	}
+}
+
+// The serving SQL runs in a read-only transaction, as it did under BEGIN READ ONLY.
+func TestRangeStatementIntegrationReadOnly(t *testing.T) {
+	t.Parallel()
+	b, writer := newRangeTimeoutIntegrationBackend(t, "0")
+	ctx, cancel := context.WithTimeout(backend.WithRangeRequest(context.Background()), 15*time.Second)
+	defer cancel()
+	table := pgx.Identifier{"range_read_only_" + rand.Text()}.Sanitize()
+	_, err := writer.Exec(ctx, "CREATE TABLE "+table+" (a int)")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := writer.Exec(cleanupCtx, "DROP TABLE "+table)
+		assert.NoError(t, err)
+	})
+	var pid uint32
+	require.NoError(t, b.readPool.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid))
+	var value int
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, b.queryRangeRow(ctx, "INSERT INTO "+table+" VALUES (1) RETURNING a").Scan(&value), &pgErr)
+	assert.Equal(t, "25006", pgErr.Code, "read_only_sql_transaction")
+	var count int
+	require.NoError(t, writer.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&count))
+	assert.Zero(t, count)
+	requireRangePoolRecovered(t, b, pid, 0)
+}
+
+// With a cancel-request context handler pgx keeps the socket when a context
+// is cancelled: PostgreSQL cancels the statement, rolls back the implicit
+// transaction at the batch's Sync, and the same connection goes back to the
+// pool with its session settings. (The default handler closes the socket
+// instead; TestRangeTimeoutIntegrationCancellation covers that.)
+func TestRangeStatementIntegrationCancelKeepsCleanConnection(t *testing.T) {
+	t.Parallel()
+	for _, method := range []string{"Query", "QueryRow"} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			b, observer := newRangeTimeoutIntegrationBackendWith(t, "250s", func(cfg *pgxpool.Config) {
+				cfg.ConnConfig.BuildContextWatcherHandler = func(pgConn *pgconn.PgConn) ctxwatch.Handler {
+					return &pgconn.CancelRequestContextWatcherHandler{Conn: pgConn, DeadlineDelay: 10 * time.Second}
+				}
+			})
+			setup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+			defer stop()
+			var pid uint32
+			require.NoError(t, b.readPool.QueryRow(setup, "SELECT pg_backend_pid()").Scan(&pid))
+			ctx, cancel := context.WithTimeout(backend.WithRangeRequest(context.Background()), 30*time.Second)
+			defer cancel()
+			result := make(chan error, 1)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			// Cancellation (including test failure) stops SQL; join before closing the pool.
+			t.Cleanup(func() { cancel(); wg.Wait() })
+			go func() {
+				defer wg.Done()
+				const sql = "SELECT pg_sleep(60) /* range_cancel_probe */"
+				if method == "QueryRow" {
+					var value any
+					result <- b.queryRangeRow(ctx, sql).Scan(&value)
+					return
+				}
+				rows, err := b.queryRange(ctx, sql)
+				if err == nil {
+					for rows.Next() {
+					}
+					err = rows.Err()
+					rows.Close()
+				}
+				result <- err
+			}()
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				var sleeping bool
+				err := observer.QueryRow(setup, `SELECT EXISTS (
+					SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND state = 'active'
+					AND wait_event = 'PgSleep' AND query LIKE '%range_cancel_probe%'
+				)`, pid).Scan(&sleeping)
+				assert.NoError(c, err)
+				assert.True(c, sleeping)
+			}, 5*time.Second, 20*time.Millisecond)
+			cancel()
+			select {
+			case err := <-result:
+				require.Error(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Range SQL did not return after cancellation")
+			}
+			requireRangePoolRecovered(t, b, pid, 250000)
+		})
+	}
 }

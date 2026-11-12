@@ -68,7 +68,6 @@ type rangeTestTx struct {
 	scanErr       error
 	commands      []string // serving SQL that PostgreSQL executed
 	timeouts      []int64  // effective transaction-local timeouts
-	rollback      func(context.Context) error
 }
 
 func (tx *rangeTestTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
@@ -146,8 +145,6 @@ func (tx *rangeTestTx) Query(_ context.Context, sql string, _ ...any) (pgx.Rows,
 	tx.commands = append(tx.commands, sql)
 	return &rangeTestRows{}, tx.queryErr
 }
-
-func (tx *rangeTestTx) Rollback(ctx context.Context) error { return tx.rollback(ctx) }
 
 // A controlled deadline avoids sleeps and never cancels on its own.
 type rangeTestContext struct {
@@ -336,21 +333,14 @@ func TestRangeStatementCleanup(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			var rollbacks, releases int
+			var releases int
 			underlying := &rangeTestRows{scanErr: tt.scanErr, err: tt.iterationErr}
-			tx := &rangeTestTx{rollback: func(cleanupCtx context.Context) error {
-				rollbacks++
+			// The connection is released after its rows are closed and the
+			// statement context is cancelled; there is no ROLLBACK.
+			statement := &rangeStatement{cancel: cancel, release: func() {
+				releases++
 				assert.Equal(t, 1, underlying.closeCount)
 				require.ErrorIs(t, ctx.Err(), context.Canceled)
-				require.NoError(t, cleanupCtx.Err())
-				deadline, ok := cleanupCtx.Deadline()
-				require.True(t, ok)
-				assert.LessOrEqual(t, time.Until(deadline), cleanupRollbackTimeout)
-				return errors.New("rollback failed")
-			}}
-			statement := &rangeStatement{tx: tx, cancel: cancel, release: func() {
-				releases++
-				assert.Equal(t, 1, rollbacks)
 			}}
 			rows := &rangeRows{Rows: underlying, statement: statement}
 			tt.finish(t, rows)
@@ -359,7 +349,6 @@ func TestRangeStatementCleanup(t *testing.T) {
 			statement.close()
 			assert.False(t, rows.Next())
 			assert.Equal(t, 1, underlying.closeCount)
-			assert.Equal(t, 1, rollbacks)
 			assert.Equal(t, 1, releases)
 		})
 	}
@@ -378,15 +367,14 @@ func TestRangeRowCleanup(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			var rollbacks, releases int
+			var cancels, releases int
 			statement := &rangeStatement{
-				tx:     &rangeTestTx{rollback: func(context.Context) error { rollbacks++; return nil }},
-				cancel: func() {}, release: func() { releases++ },
+				cancel: func() { cancels++ }, release: func() { releases++ },
 			}
 			row := &rangeRow{Row: rangeTestRow(func(...any) error { return tt.err }), statement: statement}
 			require.ErrorIs(t, row.Scan(), tt.err)
 			statement.close()
-			assert.Equal(t, 1, rollbacks)
+			assert.Equal(t, 1, cancels)
 			assert.Equal(t, 1, releases)
 		})
 	}
