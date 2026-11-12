@@ -43,11 +43,74 @@ func rangeTimeoutMilliseconds(remaining time.Duration, admin int64) (int64, erro
 // current_setting renders statement_timeout as an integer with a unit suffix
 // (ms, s, min, h, d) or "0", all of which interval input accepts; unlike
 // pg_settings, it does not materialize every GUC on each call.
-const rangeTimeoutSQL = `SELECT a, set_config('statement_timeout', (CASE
+const rangeTimeoutSQL = rangeTimeoutSelect + rangeTimeoutFrom
+
+const (
+	rangeTimeoutSelect = `SELECT a, set_config('statement_timeout', (CASE
 	WHEN $1::bigint = 0 THEN a WHEN a = 0 THEN $1::bigint ELSE least(a, $1::bigint)
-	END)::text || 'ms', true), set_config('jit', 'off', true)
+	END)::text || 'ms', true), set_config('jit', 'off', true)`
+	rangeTimeoutFrom = `
 FROM (SELECT coalesce($2::bigint,
 	(extract(epoch FROM current_setting('statement_timeout')::interval) * 1000)::bigint) AS a) s`
+)
+
+// rangeStatementSQL is rangeTimeoutSQL for a Range statement sent without
+// BEGIN (see sendRangeStatement); $2 is then always NULL. It also makes the
+// statement's implicit transaction read only, as BEGIN READ ONLY did: unlike
+// leaving read-only mode, entering it is allowed after the transaction's first
+// snapshot.
+const rangeStatementSQL = rangeTimeoutSelect + `, set_config('transaction_read_only', 'on', true)` + rangeTimeoutFrom
+
+// rangeBatchSender is the transaction or bare connection a Range batch runs on.
+type rangeBatchSender interface {
+	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
+}
+
+// sendRangeBatch pipelines the timeout statement and the serving SQL in one
+// round trip and returns the administrative ceiling the timeout statement
+// used. PostgreSQL (13+) disarms the statement timer after each
+// extended-protocol Execute and re-arms it with the current setting for the
+// next statement, so the serving SQL runs under the timeout installed just
+// before it. statement selects rangeStatementSQL instead of rangeTimeoutSQL.
+// The caller owns the returned results and must Close them.
+func sendRangeBatch(ctx context.Context, sender rangeBatchSender, statement bool, admin *int64, sql string, args []any) (pgx.BatchResults, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, fmt.Errorf("range context ended: %w", err)
+	}
+	var budget int64
+	if deadline, ok := ctx.Deadline(); ok {
+		var err error
+		if budget, err = rangeTimeoutMilliseconds(time.Until(deadline), 0); err != nil {
+			return nil, 0, err
+		}
+	}
+	settingsSQL, columns := rangeTimeoutSQL, 3
+	if statement {
+		settingsSQL, columns = rangeStatementSQL, 4
+	}
+	batch := &pgx.Batch{}
+	batch.Queue(settingsSQL, budget, admin)
+	batch.Queue(sql, args...)
+	results := sender.SendBatch(ctx, batch)
+	var loaded int64
+	dest := [4]any{&loaded}
+	if err := results.QueryRow().Scan(dest[:columns]...); err != nil {
+		_ = results.Close()
+		return nil, 0, fmt.Errorf("failed to set Range statement timeout: %w", err)
+	}
+	return results, loaded, nil
+}
+
+// queryRangeBatch returns the serving rows of a Range batch; closing them
+// closes the batch.
+func queryRangeBatch(results pgx.BatchResults) (pgx.Rows, error) {
+	rows, err := results.Query()
+	if err != nil {
+		_ = results.Close()
+		return nil, fmt.Errorf("failed to query Range statement: %w", err)
+	}
+	return &batchRows{Rows: rows, results: results}, nil
+}
 
 // rangeTimeoutTx keeps the original administrative ceiling, not the timeout set
 // for an earlier statement. The embedded transaction retains its isolation level.
@@ -57,34 +120,16 @@ type rangeTimeoutTx struct {
 	adminLoaded  bool
 }
 
-// sendRange pipelines the timeout statement and the serving SQL in one round
-// trip. PostgreSQL (13+) disarms the statement timer after each extended-protocol
-// Execute and re-arms it with the current setting for the next statement, so
-// the serving SQL runs under the timeout installed just before it. The caller
-// owns the returned results and must Close them.
+// sendRange pipelines the timeout statement and serving SQL in one round
+// trip inside the transaction; see sendRangeBatch.
 func (tx *rangeTimeoutTx) sendRange(ctx context.Context, sql string, args []any) (pgx.BatchResults, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("range context ended: %w", err)
-	}
-	var budget int64
-	if deadline, ok := ctx.Deadline(); ok {
-		var err error
-		if budget, err = rangeTimeoutMilliseconds(time.Until(deadline), 0); err != nil {
-			return nil, err
-		}
-	}
 	var admin *int64
 	if tx.adminLoaded {
 		admin = &tx.adminTimeout
 	}
-	batch := &pgx.Batch{}
-	batch.Queue(rangeTimeoutSQL, budget, admin)
-	batch.Queue(sql, args...)
-	results := tx.SendBatch(ctx, batch)
-	var loaded int64
-	if err := results.QueryRow().Scan(&loaded, nil, nil); err != nil {
-		_ = results.Close()
-		return nil, fmt.Errorf("failed to set Range statement timeout: %w", err)
+	results, loaded, err := sendRangeBatch(ctx, tx.Tx, false, admin, sql, args)
+	if err != nil {
+		return nil, err
 	}
 	tx.adminTimeout, tx.adminLoaded = loaded, true
 	return results, nil
@@ -98,12 +143,7 @@ func (tx *rangeTimeoutTx) Query(ctx context.Context, sql string, args ...any) (p
 	if err != nil {
 		return nil, err
 	}
-	rows, err := results.Query()
-	if err != nil {
-		_ = results.Close()
-		return nil, fmt.Errorf("failed to query Range statement: %w", err)
-	}
-	return &batchRows{Rows: rows, results: results}, nil
+	return queryRangeBatch(results)
 }
 
 func (tx *rangeTimeoutTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
@@ -122,7 +162,8 @@ func (tx *rangeTimeoutTx) queryRow(ctx context.Context, sql string, args []any) 
 }
 
 // batchRows closes the pipeline after its serving rows, so the connection is
-// idle again before the statement's transaction is rolled back.
+// idle again (or, in a snapshot, ready for its next statement) before it is
+// released.
 type batchRows struct {
 	pgx.Rows
 	results  pgx.BatchResults
@@ -174,47 +215,67 @@ type rangeErrorRow struct{ err error }
 
 func (r rangeErrorRow) Scan(...any) error { return r.err }
 
-// rangeStatement owns exactly one original direct SQL statement. In particular,
-// a page and its count never share a transaction or retain a pool connection.
+// rangeStatement owns exactly one original direct SQL statement and the read
+// connection it runs on. In particular, a page and its count never share a
+// transaction or retain a pool connection.
 type rangeStatement struct {
-	tx      pgx.Tx
 	cancel  context.CancelFunc
 	release func()
 	once    sync.Once
 }
 
+// close needs no ROLLBACK: the statement's implicit transaction ended at its
+// batch's Sync. A connection whose batch did not complete (an unread or
+// cancelled pipeline) is closed, busy or not idle, and pgxpool's Release
+// destroys such a connection instead of pooling it, so no transaction-local
+// setting can reach the next user.
 func (s *rangeStatement) close() {
 	s.once.Do(func() {
 		s.cancel()
-		rollbackWithTimeout(s.tx)
 		s.release()
 	})
 }
 
-func (b *Backend) beginRangeStatement(ctx context.Context) (*rangeTimeoutTx, context.Context, *rangeStatement, error) {
+// beginRangeStatement acquires a read connection for one Range statement.
+func (b *Backend) beginRangeStatement(ctx context.Context) (*pgx.Conn, context.Context, *rangeStatement, error) {
 	conn, err := b.readShard().Acquire(ctx)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to acquire Range connection: %w", err)
 	}
-	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
-	if err != nil {
-		conn.Release()
-		return nil, nil, nil, fmt.Errorf("failed to begin Range statement transaction: %w", err)
-	}
 	ctx, cancel := context.WithCancel(ctx)
-	statement := &rangeStatement{tx: tx, cancel: cancel, release: conn.Release}
-	return &rangeTimeoutTx{Tx: tx}, ctx, statement, nil
+	return conn.Conn(), ctx, &rangeStatement{cancel: cancel, release: conn.Release}, nil
+}
+
+// sendRangeStatement sends the Range settings and the serving SQL as one batch
+// on a connection outside any transaction: one round trip where BEGIN, the
+// batch and ROLLBACK took three. pgx ends the batch's Bind/Execute messages
+// with a single Sync (statements new to the connection are prepared first,
+// under their own Sync, before anything executes), and PostgreSQL runs every
+// Execute up to a Sync in one implicit transaction, which it commits, or after
+// an error rolls back, at that Sync. The set_config(..., true) settings are
+// local to that transaction and end with it, as they ended at ROLLBACK, so the
+// connection goes back to the pool with its session settings. Unlike BEGIN
+// ISOLATION LEVEL READ COMMITTED, the implicit transaction takes the session's
+// default_transaction_isolation, which Dovetail does not change.
+func sendRangeStatement(ctx context.Context, conn *pgx.Conn, sql string, args []any) (pgx.BatchResults, error) {
+	results, _, err := sendRangeBatch(ctx, conn, true, nil, sql, args)
+	return results, err
 }
 
 func (b *Backend) queryRange(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
 	if !b.rangeStatementTimeouts || !backend.IsRangeRequest(ctx) {
 		return b.readShard().Query(ctx, sql, args...)
 	}
-	tx, ctx, statement, err := b.beginRangeStatement(ctx)
+	conn, ctx, statement, err := b.beginRangeStatement(ctx)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.Query(ctx, sql, args...)
+	results, err := sendRangeStatement(ctx, conn, sql, args)
+	if err != nil {
+		statement.close()
+		return nil, err
+	}
+	rows, err := queryRangeBatch(results)
 	if err != nil {
 		statement.close()
 		return nil, err
@@ -226,16 +287,16 @@ func (b *Backend) queryRangeRow(ctx context.Context, sql string, args ...any) pg
 	if !b.rangeStatementTimeouts || !backend.IsRangeRequest(ctx) {
 		return b.readShard().QueryRow(ctx, sql, args...)
 	}
-	tx, ctx, statement, err := b.beginRangeStatement(ctx)
+	conn, ctx, statement, err := b.beginRangeStatement(ctx)
 	if err != nil {
 		return rangeErrorRow{err: err}
 	}
-	row := tx.queryRow(ctx, sql, args)
-	if errRow, ok := row.(rangeErrorRow); ok {
+	results, err := sendRangeStatement(ctx, conn, sql, args)
+	if err != nil {
 		statement.close()
-		return errRow
+		return rangeErrorRow{err: err}
 	}
-	return &rangeRow{Row: row, statement: statement}
+	return &rangeRow{Row: batchRow{results: results}, statement: statement}
 }
 
 type rangeRows struct {
