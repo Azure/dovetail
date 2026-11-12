@@ -192,7 +192,7 @@ func (s *rangeStatement) close() {
 }
 
 func (b *Backend) beginRangeStatement(ctx context.Context) (*rangeTimeoutTx, context.Context, *rangeStatement, error) {
-	conn, err := b.readPool.Acquire(ctx)
+	conn, err := b.readShard().Acquire(ctx)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to acquire Range connection: %w", err)
 	}
@@ -208,7 +208,7 @@ func (b *Backend) beginRangeStatement(ctx context.Context) (*rangeTimeoutTx, con
 
 func (b *Backend) queryRange(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
 	if !b.rangeStatementTimeouts || !backend.IsRangeRequest(ctx) {
-		return b.readPool.Query(ctx, sql, args...)
+		return b.readShard().Query(ctx, sql, args...)
 	}
 	tx, ctx, statement, err := b.beginRangeStatement(ctx)
 	if err != nil {
@@ -224,7 +224,7 @@ func (b *Backend) queryRange(ctx context.Context, sql string, args ...any) (pgx.
 
 func (b *Backend) queryRangeRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	if !b.rangeStatementTimeouts || !backend.IsRangeRequest(ctx) {
-		return b.readPool.QueryRow(ctx, sql, args...)
+		return b.readShard().QueryRow(ctx, sql, args...)
 	}
 	tx, ctx, statement, err := b.beginRangeStatement(ctx)
 	if err != nil {

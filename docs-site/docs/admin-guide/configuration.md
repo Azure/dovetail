@@ -74,6 +74,7 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | `--write-pool-min-conns` | `DOVETAIL_WRITE_POOL_MIN_CONNS` | auto (up to `10`) | Minimum connections in write pool. |
 | `--read-pool-max-conns` | `DOVETAIL_READ_POOL_MAX_CONNS` | auto (`149` with fallback budget) | Read-side connection envelope before the watch pool is carved out. |
 | `--read-pool-min-conns` | `DOVETAIL_READ_POOL_MIN_CONNS` | auto (up to `10`) | Minimum connections in the shared read pool. |
+| `--read-pool-shards` | `DOVETAIL_READ_POOL_SHARDS` | `0` (auto) | Independent pools the read pool's max and min connections are split across evenly, so request-path reads do not contend on one pool lock. Auto uses about one shard per 32 connections, keeping at least 8 connections per shard (1 shard below 48 connections). An explicit value is capped at the read pool's max connections. Diagnostics use the first shard. The connection budget is unchanged. |
 | `--lease-pool-max-conns` | `DOVETAIL_LEASE_POOL_MAX_CONNS` | auto (`127` with fallback budget) | Maximum connections in dedicated lease pool (0 = use write pool). |
 | `--lease-pool-min-conns` | `DOVETAIL_LEASE_POOL_MIN_CONNS` | auto (up to `5`) | Minimum connections kept warm in lease pool. |
 | `--pool-acquire-timeout` | `DOVETAIL_POOL_ACQUIRE_TIMEOUT` | `30s` | Max time to wait for a pool connection when caller has no deadline. |

@@ -51,6 +51,7 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().Int32Var(&writePoolMinConns, "write-pool-min-conns", 10, "")
 	cmd.Flags().Int32Var(&readPoolMaxConns, "read-pool-max-conns", 30, "")
 	cmd.Flags().Int32Var(&readPoolMinConns, "read-pool-min-conns", 10, "")
+	cmd.Flags().IntVar(&readPoolShards, "read-pool-shards", 0, "")
 	cmd.Flags().IntVar(&rangeMaxInflight, "range-max-inflight", -1, "")
 	cmd.Flags().IntVar(&rangeCountMaxInflight, "range-count-max-inflight", -1, "")
 	cmd.Flags().Int32Var(&leasePoolMaxConns, "lease-pool-max-conns", 20, "")
@@ -255,6 +256,7 @@ func resetFlags() {
 	writePoolMinConns = 0
 	readPoolMaxConns = 0
 	readPoolMinConns = 0
+	readPoolShards = 0
 	writeBatchSize = 0
 	writeBatchWaitMs = 0
 	writeTimerFlushMode = false

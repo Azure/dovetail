@@ -140,6 +140,9 @@ type PoolConfig struct {
 	WriteMinConns   int32
 	ReadMaxConns    int32
 	ReadMinConns    int32
+	// ReadPoolShards splits the read pool's connections across this many
+	// independent pools (0 = automatic, about one shard per 32 connections).
+	ReadPoolShards int
 
 	// SyncCommit controls PostgreSQL synchronous_commit for the write pool.
 	// Valid values: "on" (default), "off", "local". Empty string means no override.
@@ -297,7 +300,7 @@ type Backend struct {
 	moveCheckHook    func(limit int)
 
 	pool               *pgxpool.Pool // Write pool - for transactions and writes
-	readPool           *pgxpool.Pool // Read pool - dedicated for snapshots/reads (higher concurrency)
+	readPool           *pgxpool.Pool // Read pool - dedicated for snapshots/reads (higher concurrency); shard 0 of readShards
 	watchPool          *pgxpool.Pool // Watch pool - dedicated for watch snapshot queries (nil if not configured)
 	leasePool          *pgxpool.Pool // Lease pool - dedicated for lease write operations (nil if not configured)
 	controlPool        *pgxpool.Pool
@@ -317,6 +320,12 @@ type Backend struct {
 	// rangeKeyArenaHint carries a running (approximate, lock-free) estimate of
 	// recent LIST page key bytes, used to pre-size the contiguous key arena.
 	rangeKeyArenaHint atomic.Int64
+
+	// readShards holds every read pool shard (readShards[0] == readPool);
+	// request-path reads pick one with readShard, advancing readShardNext.
+	readShards    []*pgxpool.Pool
+	readShardNext atomic.Uint64
+
 	rangeCountMetrics [2]rangeCountMetrics
 
 	// notifySupport caches the result of ProbeNotify. supportsNotifyKnown=false
@@ -494,19 +503,46 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	readConfig.ConnConfig.RuntimeParams["application_name"] = "dovetail-read"
 
 	disableAcquirePing(readConfig)
-	readPool, err := pgxpool.NewWithConfig(context.Background(), readConfig)
-	if err != nil {
-		writePool.Close()
-		cancel()
-		return nil, fmt.Errorf("failed to create read pool: %w", err)
-	}
 
-	// Synchronously pre-warm read pool connections
-	if err := prewarmPool(context.Background(), readPool, readConfig.MinConns); err != nil {
-		writePool.Close()
-		readPool.Close()
-		cancel()
-		return nil, fmt.Errorf("failed to prewarm read pool: %w", err)
+	// Request-path reads spread over independent pgxpool shards, each with
+	// its own mutex, so Acquire and Release do not serialize every read RPC
+	// on one lock. Shard 0 also serves diagnostics and feature detection.
+	shardCount := resolveReadPoolShards(cfg.ReadPoolShards, readConfig.MaxConns)
+	shardMax := splitConns(readConfig.MaxConns, shardCount)
+	shardMin := splitConns(readConfig.MinConns, shardCount)
+	readShards := make([]*pgxpool.Pool, 0, shardCount)
+	closeRead := func() {
+		for _, pool := range readShards {
+			pool.Close()
+		}
+	}
+	for i := range shardCount {
+		shardConfig := readConfig
+		if shardCount > 1 {
+			shardConfig = readConfig.Copy()
+			shardConfig.MaxConns, shardConfig.MinConns = shardMax[i], shardMin[i]
+		}
+		pool, err := pgxpool.NewWithConfig(context.Background(), shardConfig)
+		if err != nil {
+			writePool.Close()
+			closeRead()
+			cancel()
+			return nil, fmt.Errorf("failed to create read pool shard %d: %w", i, err)
+		}
+		readShards = append(readShards, pool)
+
+		// Synchronously pre-warm read pool connections
+		if err := prewarmPool(context.Background(), pool, shardConfig.MinConns); err != nil {
+			writePool.Close()
+			closeRead()
+			cancel()
+			return nil, fmt.Errorf("failed to prewarm read pool shard %d: %w", i, err)
+		}
+	}
+	readPool := readShards[0]
+	if shardCount > 1 {
+		logger.Info("PostgreSQL read pool sharded", "shards", shardCount,
+			"maxConns", readConfig.MaxConns, "minConns", readConfig.MinConns)
 	}
 
 	// ============================================================
@@ -521,7 +557,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		watchPoolConfig, err := pgxpool.ParseConfig(dsn)
 		if err != nil {
 			writePool.Close()
-			readPool.Close()
+			closeRead()
 			cancel()
 			return nil, fmt.Errorf("failed to parse watch config: %w", err)
 		}
@@ -546,14 +582,14 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		watchPool, err = pgxpool.NewWithConfig(context.Background(), watchPoolConfig)
 		if err != nil {
 			writePool.Close()
-			readPool.Close()
+			closeRead()
 			cancel()
 			return nil, fmt.Errorf("failed to create watch pool: %w", err)
 		}
 
 		if err := prewarmPool(context.Background(), watchPool, watchPoolConfig.MinConns); err != nil {
 			writePool.Close()
-			readPool.Close()
+			closeRead()
 			watchPool.Close()
 			cancel()
 			return nil, fmt.Errorf("failed to prewarm watch pool: %w", err)
@@ -572,7 +608,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		leasePoolConfig, err := pgxpool.ParseConfig(dsn)
 		if err != nil {
 			writePool.Close()
-			readPool.Close()
+			closeRead()
 			if watchPool != nil {
 				watchPool.Close()
 			}
@@ -616,7 +652,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 		leasePool, err = pgxpool.NewWithConfig(context.Background(), leasePoolConfig)
 		if err != nil {
 			writePool.Close()
-			readPool.Close()
+			closeRead()
 			if watchPool != nil {
 				watchPool.Close()
 			}
@@ -626,7 +662,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 
 		if err := prewarmPool(context.Background(), leasePool, leasePoolConfig.MinConns); err != nil {
 			writePool.Close()
-			readPool.Close()
+			closeRead()
 			if watchPool != nil {
 				watchPool.Close()
 			}
@@ -639,7 +675,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	// Test connections on both pools
 	if err := writePool.Ping(context.Background()); err != nil {
 		writePool.Close()
-		readPool.Close()
+		closeRead()
 		if watchPool != nil {
 			watchPool.Close()
 		}
@@ -652,7 +688,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 
 	if err := readPool.Ping(context.Background()); err != nil {
 		writePool.Close()
-		readPool.Close()
+		closeRead()
 		if watchPool != nil {
 			watchPool.Close()
 		}
@@ -673,7 +709,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	layoutCancel()
 	if err != nil {
 		writePool.Close()
-		readPool.Close()
+		closeRead()
 		if watchPool != nil {
 			watchPool.Close()
 		}
@@ -697,7 +733,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	// Create schema using write pool
 	if err := createSchema(writePool, resolvedRevisionBlockSize, kvEventsLayout); err != nil {
 		writePool.Close()
-		readPool.Close()
+		closeRead()
 		if watchPool != nil {
 			watchPool.Close()
 		}
@@ -712,7 +748,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 	clusterID, err := getOrCreateClusterID(writePool)
 	if err != nil {
 		writePool.Close()
-		readPool.Close()
+		closeRead()
 		if watchPool != nil {
 			watchPool.Close()
 		}
@@ -729,6 +765,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 
 		pool:               writePool,
 		readPool:           readPool,
+		readShards:         readShards,
 		watchPool:          watchPool,
 		leasePool:          leasePool,
 		clusterID:          clusterID,
@@ -994,7 +1031,7 @@ func (b *Backend) BeginLease(ctx context.Context) (backend.PipelinedTxn, error) 
 // IMPORTANT: Callers MUST call Close() when done to release the connection back
 // to the pool. Failing to close snapshots will exhaust the connection pool.
 func (b *Backend) GetSnapshot(ctx context.Context) (backend.Snapshot, error) {
-	return b.getSnapshotFromPool(ctx, b.readPool, "snapshot")
+	return b.getSnapshotFromPool(ctx, b.readShard(), "snapshot")
 }
 
 // GetWatchSnapshot creates a read-only snapshot from the dedicated watch pool.
@@ -1117,15 +1154,17 @@ func (b *Backend) DatabaseSize(ctx context.Context) (int64, error) {
 	return size, nil
 }
 
-// GetReadPool returns the read connection pool for read-heavy operations
+// GetReadPool returns the first read pool shard, for diagnostics and other
+// reads off the request path.
 func (b *Backend) GetReadPool() *pgxpool.Pool {
 	return b.readPool
 }
 
-// PoolStats returns connection pool statistics for both write and read pools.
-// Useful for monitoring connection pool health and identifying bottlenecks.
-func (b *Backend) PoolStats() (write, read *pgxpool.Stat) {
-	return b.pool.Stat(), b.readPool.Stat()
+// PoolStats returns connection pool statistics for both write and read pools,
+// summing the read pool over its shards. Useful for monitoring connection pool
+// health and identifying bottlenecks.
+func (b *Backend) PoolStats() (write *pgxpool.Stat, read PoolStat) {
+	return b.pool.Stat(), sumPoolStats(b.readPools())
 }
 
 // WatchPoolStats returns connection pool statistics for the dedicated watch pool.
@@ -1150,7 +1189,9 @@ func (b *Backend) LeasePoolStats() *pgxpool.Stat {
 // Pools that are not configured return 0.
 func (b *Backend) PoolMinConns() (write, read, watchPool, lease int32) {
 	write = b.pool.Config().MinConns
-	read = b.readPool.Config().MinConns
+	for _, pool := range b.readPools() {
+		read += pool.Config().MinConns
+	}
 	if b.watchPool != nil {
 		watchPool = b.watchPool.Config().MinConns
 	}
@@ -1256,8 +1297,10 @@ func (b *Backend) Close() error {
 		if b.partitionPool != nil {
 			b.partitionPool.Close()
 		}
-		b.pool.Close()     // Close write pool
-		b.readPool.Close() // Close read pool
+		b.pool.Close() // Close write pool
+		for _, pool := range b.readPools() {
+			pool.Close() // Close read pool shards
+		}
 		if b.watchPool != nil {
 			b.watchPool.Close() // Close watch pool
 		}
