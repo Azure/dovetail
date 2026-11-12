@@ -78,9 +78,9 @@ func (t *Transaction) GuardRevision(ctx context.Context) error {
 	return t.fenced.guard(ctx)
 }
 
-func (t *Transaction) GetEventByID(ctx context.Context, id int64) (*backend.Event, error) {
-	events, err := t.BatchGetEventsByIDs(ctx, []int64{id})
-	return events[id], err
+func (t *Transaction) GetEventByID(ctx context.Context, ref backend.EventRef) (*backend.Event, error) {
+	events, err := t.BatchGetEventsByIDs(ctx, []backend.EventRef{ref})
+	return events[ref.EventID], err
 }
 
 func (t *Transaction) IsLeaseAlive(ctx context.Context, id int64) (bool, error) {

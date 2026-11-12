@@ -121,8 +121,17 @@ type Event struct {
 // LatestEntry represents an entry mapping a key to its latest event.
 // Used by backends that support the kv_latest table optimization.
 type LatestEntry struct {
-	Key     []byte
-	EventID int64
+	Key      []byte
+	EventID  int64
+	Revision int64 // the event's revision
+}
+
+// EventRef locates one event: its revision and its event_id. Lookups take
+// both, so a backend can find the event through its (revision, event_id)
+// primary key; event_id alone may have no index.
+type EventRef struct {
+	Revision int64
+	EventID  int64
 }
 
 // EventMetadata holds only the metadata fields from an event, without the value.
@@ -307,10 +316,10 @@ type Txn interface {
 	// Returns empty map if events aren't supported.
 	BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map[string]*Event, error)
 
-	// BatchGetEventsByIDs fetches events by their event_ids.
+	// BatchGetEventsByIDs fetches the events refs locate, keyed by event_id.
 	// This is used for historical and PrevKv event fetching.
 	// Returns empty map if events aren't supported.
-	BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error)
+	BatchGetEventsByIDs(ctx context.Context, refs []EventRef) (map[int64]*Event, error)
 
 	// BatchGetLatestMetadata retrieves metadata (without values) for multiple keys
 	// using a single join query. This is the fast path for prefetch when PrevKv is
@@ -470,13 +479,13 @@ type Snapshot interface {
 	// Returns (entries, totalCount, hasMore, error).
 	RangeAtRevisionWithOptions(ctx context.Context, revision int64, opts *RangeQueryOptions) ([]LatestEntry, int64, bool, error)
 
-	// BatchGetEventsByIDs fetches events by their event_ids.
+	// BatchGetEventsByIDs fetches the events refs locate, keyed by event_id.
 	// Returns empty map if events aren't supported.
-	BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error)
+	BatchGetEventsByIDs(ctx context.Context, refs []EventRef) (map[int64]*Event, error)
 
-	// GetEventByID fetches a single event by its event_id.
+	// GetEventByID fetches the single event ref locates.
 	// Returns nil if the event doesn't exist or events aren't supported.
-	GetEventByID(ctx context.Context, eventID int64) (*Event, error)
+	GetEventByID(ctx context.Context, ref EventRef) (*Event, error)
 
 	// ListAllLeases returns all active leases.
 	// Returns nil if leases aren't supported by this backend.

@@ -158,24 +158,37 @@ func (t *Transaction) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (
 	return result, nil
 }
 
-// BatchGetEventsByIDs fetches events by their event_ids from kv_events.
-// This is used for the split query approach where events can be cached by event_id.
-func (t *Transaction) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error) {
-	if len(eventIDs) == 0 {
+// eventsByRefsQuery reads the events at ($1 revisions, $2 event_ids) pairs.
+// Each pair is one probe of the (revision, event_id) primary key, which on
+// the range layout reads only the tier-0 leaf that covers the revision and
+// the retained partition: that layout has no index on event_id alone. The
+// LATERAL ... LIMIT 1 keeps the probe per pair (no hash join over kv_events).
+const eventsByRefsQuery = `
+	SELECT e.event_id, e.revision, e.key, e.value, e.event_type,
+	       COALESCE(e.lease_id, 0), e.create_revision, e.mod_revision, e.version, COALESCE(e.prev_event_id, 0)
+	FROM unnest($1::bigint[], $2::bigint[]) AS r(revision, event_id)
+	CROSS JOIN LATERAL (
+		SELECT * FROM kv_events e WHERE e.revision = r.revision AND e.event_id = r.event_id LIMIT 1
+	) e`
+
+// queryEventsByRefs fetches the events refs locate, keyed by event_id.
+func queryEventsByRefs(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, refs []backend.EventRef) (map[int64]*Event, error) {
+	if len(refs) == 0 {
 		return make(map[int64]*Event), nil
 	}
-
-	rows, err := t.tx.Query(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_events WHERE event_id = ANY($1::bigint[])
-	`, eventIDs)
+	revisions, eventIDs := make([]int64, len(refs)), make([]int64, len(refs))
+	for i, ref := range refs {
+		revisions[i], eventIDs[i] = ref.Revision, ref.EventID
+	}
+	rows, err := q.Query(ctx, eventsByRefsQuery, revisions, eventIDs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to batch get events by IDs: %w", err)
 	}
 	defer rows.Close()
 
-	result := make(map[int64]*Event, len(eventIDs))
+	result := make(map[int64]*Event, len(refs))
 	for rows.Next() {
 		event := &Event{}
 		err := rows.Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
@@ -185,12 +198,17 @@ func (t *Transaction) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64)
 		}
 		result[event.EventID] = event
 	}
-
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("batch get events by IDs row iteration error: %w", err)
 	}
-
 	return result, nil
+}
+
+// BatchGetEventsByIDs fetches the events refs locate from kv_events, keyed
+// by event_id. This is used for the split query approach where events can be
+// cached by event_id.
+func (t *Transaction) BatchGetEventsByIDs(ctx context.Context, refs []backend.EventRef) (map[int64]*Event, error) {
+	return queryEventsByRefs(ctx, t.tx, refs)
 }
 
 // BatchGetLatestMetadata retrieves metadata (without values) for multiple keys

@@ -121,8 +121,11 @@ func kvEventsStorageReloptionStatements(partitions int) []string {
 func schemaIndexes(layout kvEventsLayout) []string {
 	if layout == kvEventsLayoutRangePartitioned {
 		// The primary key (revision, event_id, tier) covers lookups by
-		// revision, and (key, revision) covers lookups by key.
-		return []string{"kv_events_key_revision_idx", "kv_events_event_id_idx", "kv_leases_expires_at_idx", "kv_key_leases_key_idx"}
+		// revision and by (revision, event_id), and (key, revision) covers
+		// lookups by key. Lookups by event_id carry the event's revision,
+		// so there is no index on event_id alone (see the layout comment
+		// in events_partitions.go).
+		return []string{"kv_events_key_revision_idx", "kv_leases_expires_at_idx", "kv_key_leases_key_idx"}
 	}
 	return []string{
 		"kv_events_revision_idx", "kv_events_key_idx", "kv_events_event_id_idx",
@@ -607,12 +610,17 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLa
 	// Create event_id index for efficient joins from kv_latest.
 	// Required because PRIMARY KEY is (revision, event_id), so event_id-only lookups
 	// need a separate index. Without this, joins like "ON l.event_id = e.event_id"
-	// require sequential scans.
-	_, err = pool.Exec(ddlCtx, `
-		CREATE INDEX IF NOT EXISTS kv_events_event_id_idx ON kv_events (event_id)
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create kv_events_event_id_idx: %w", err)
+	// require sequential scans. The range layout has none: its lookups by
+	// event_id carry the revision (rangeLookupSQL) and use the primary key,
+	// and every insert would otherwise maintain a second B-tree whose
+	// rightmost leaf, like the primary key's, all concurrent writers share.
+	if layout != kvEventsLayoutRangePartitioned {
+		_, err = pool.Exec(ddlCtx, `
+			CREATE INDEX IF NOT EXISTS kv_events_event_id_idx ON kv_events (event_id)
+		`)
+		if err != nil {
+			return fmt.Errorf("failed to create kv_events_event_id_idx: %w", err)
+		}
 	}
 
 	// Migration: Add prev_event_id column if it doesn't exist (for existing databases)
@@ -715,31 +723,35 @@ func createSchema(pool *pgxpool.Pool, revisionBlockSize int64, layout kvEventsLa
 	// NOTE: This branch assumes fresh schema creation for benchmarking and tests,
 	// so these legacy backfills are retained only for defensive no-op compatibility.
 	// They can be removed entirely in a future schema cleanup once old layouts are
-	// no longer supported.
-	_, _ = pool.Exec(ddlCtx, `
-		UPDATE kv_latest l
-		SET mod_revision = e.mod_revision,
-		    create_revision = e.create_revision,
-		    lease_id = COALESCE(e.lease_id, 0),
-		    version = e.version,
-		    event_type = e.event_type
-		FROM kv_events e
-		WHERE l.event_id = e.event_id
-		  AND l.mod_revision IS NULL
-	`)
+	// no longer supported. The range layout postdates these columns, so every
+	// kv_latest row it has was written with them; it has no index on event_id
+	// alone to join by either, so it skips them.
+	if layout != kvEventsLayoutRangePartitioned {
+		_, _ = pool.Exec(ddlCtx, `
+			UPDATE kv_latest l
+			SET mod_revision = e.mod_revision,
+			    create_revision = e.create_revision,
+			    lease_id = COALESCE(e.lease_id, 0),
+			    version = e.version,
+			    event_type = e.event_type
+			FROM kv_events e
+			WHERE l.event_id = e.event_id
+			  AND l.mod_revision IS NULL
+		`)
 
-	// Backfill migration: populate prev_event_id from kv_events for existing rows.
-	// Only updates rows where kv_events has a non-zero prev_event_id (i.e. the key
-	// had a predecessor at the time of the last write). First-version keys have
-	// prev_event_id = 0 in kv_events, so the condition avoids unnecessary writes.
-	_, _ = pool.Exec(ddlCtx, `
-		UPDATE kv_latest l
-		SET prev_event_id = e.prev_event_id
-		FROM kv_events e
-		WHERE l.event_id = e.event_id
-		  AND l.prev_event_id = 0
-		  AND e.prev_event_id > 0
-	`)
+		// Backfill migration: populate prev_event_id from kv_events for existing rows.
+		// Only updates rows where kv_events has a non-zero prev_event_id (i.e. the key
+		// had a predecessor at the time of the last write). First-version keys have
+		// prev_event_id = 0 in kv_events, so the condition avoids unnecessary writes.
+		_, _ = pool.Exec(ddlCtx, `
+			UPDATE kv_latest l
+			SET prev_event_id = e.prev_event_id
+			FROM kv_events e
+			WHERE l.event_id = e.event_id
+			  AND l.prev_event_id = 0
+			  AND e.prev_event_id > 0
+		`)
+	}
 
 	logger.Debug("Schema: created kv_latest", "duration", time.Since(start))
 

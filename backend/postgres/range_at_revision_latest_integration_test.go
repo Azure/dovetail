@@ -85,9 +85,9 @@ func TestRangeAtRevisionFromLatestMatchesHistory(t *testing.T) {
 				var out []string
 				for rows.Next() {
 					var key []byte
-					var eventID int64
-					require.NoError(t, rows.Scan(&key, &eventID))
-					out = append(out, fmt.Sprintf("%s@%d", key, eventID))
+					var eventID, revision int64
+					require.NoError(t, rows.Scan(&key, &eventID, &revision))
+					out = append(out, fmt.Sprintf("%s@%d/%d", key, revision, eventID))
 				}
 				require.NoError(t, rows.Err())
 				return out

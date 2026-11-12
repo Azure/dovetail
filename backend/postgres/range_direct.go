@@ -281,7 +281,9 @@ func buildDirectLatestQueryWithBranchOrder(opts *backend.RangeQueryOptions, safe
 	//   - safeRevision == 0 and value needed: read the value via a correlated
 	//     scalar subquery on kv_events.event_id (NOT a top-level JOIN). This forces
 	//     a nested loop: kv_latest is scanned/limited by key first, then a
-	//     partition-pruned event_id index lookup fetches the value per output row.
+	//     partition-pruned index lookup fetches the value per output row (by
+	//     event_id, or on the range layout by (revision, event_id) through the
+	//     primary key, see rangeLookupSQL).
 	//     A plain JOIN lets the planner hash-join the entire partitioned kv_events,
 	//     building a multi-GB hash that spills to temp on large LISTs. The subquery
 	//     is also safe (compaction never deletes a kv_events row referenced by a

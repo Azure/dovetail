@@ -62,7 +62,11 @@ import (
 // The PRIMARY KEY must contain both levels' partition keys, so it is
 // (revision, event_id, tier). It also serves lookups by revision, and (key,
 // revision) serves lookups by key, so the layout has neither
-// kv_events_revision_idx nor kv_events_key_idx.
+// kv_events_revision_idx nor kv_events_key_idx. Nor has it
+// kv_events_event_id_idx: every lookup by event_id carries the event's
+// revision (above) and probes the primary key, and every insert would
+// otherwise maintain a second B-tree on an ever-increasing key, whose
+// rightmost leaf, like the primary key's, all concurrent writers contend on.
 const (
 	kvEventsLayoutRangePartitioned kvEventsLayout = "range-partitioned"
 

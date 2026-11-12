@@ -131,11 +131,11 @@ func (m *mockSnapshotExporter) GetEventAtRevision(ctx context.Context, key []byt
 	return nil, nil
 }
 
-func (m *mockSnapshotExporter) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error) {
+func (m *mockSnapshotExporter) BatchGetEventsByIDs(ctx context.Context, refs []backend.EventRef) (map[int64]*backend.Event, error) {
 	return nil, nil
 }
 
-func (m *mockSnapshotExporter) GetEventByID(ctx context.Context, eventID int64) (*backend.Event, error) {
+func (m *mockSnapshotExporter) GetEventByID(ctx context.Context, ref backend.EventRef) (*backend.Event, error) {
 	return nil, nil
 }
 

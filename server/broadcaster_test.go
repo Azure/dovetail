@@ -102,8 +102,8 @@ func (m *mockBroadcasterStorer) UnsubscribeWatermark(ch chan int64) {}
 
 // mockBackendSnapshot implements backend.Snapshot for testing
 type mockBackendSnapshot struct {
-	getEventByIDFn        func(ctx context.Context, eventID int64) (*backend.Event, error)
-	batchGetEventsByIDsFn func(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error)
+	getEventByIDFn        func(ctx context.Context, ref backend.EventRef) (*backend.Event, error)
+	batchGetEventsByIDsFn func(ctx context.Context, refs []backend.EventRef) (map[int64]*backend.Event, error)
 	forEachEventFn        func(ctx context.Context, minRev, maxRev int64, limit int, fn func(*backend.Event) bool) error
 	closeFn               func() error
 }
@@ -205,20 +205,20 @@ func TestMinActiveRevision(t *testing.T) {
 	}
 }
 
-func (m *mockBackendSnapshot) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*backend.Event, error) {
+func (m *mockBackendSnapshot) BatchGetEventsByIDs(ctx context.Context, refs []backend.EventRef) (map[int64]*backend.Event, error) {
 	if m.batchGetEventsByIDsFn != nil {
-		return m.batchGetEventsByIDsFn(ctx, eventIDs)
+		return m.batchGetEventsByIDsFn(ctx, refs)
 	}
 	// Fall back to individual GetEventByID calls if available
 	if m.getEventByIDFn != nil {
-		result := make(map[int64]*backend.Event, len(eventIDs))
-		for _, id := range eventIDs {
-			event, err := m.getEventByIDFn(ctx, id)
+		result := make(map[int64]*backend.Event, len(refs))
+		for _, ref := range refs {
+			event, err := m.getEventByIDFn(ctx, ref)
 			if err != nil {
 				return nil, err
 			}
 			if event != nil {
-				result[id] = event
+				result[ref.EventID] = event
 			}
 		}
 		return result, nil
@@ -226,9 +226,9 @@ func (m *mockBackendSnapshot) BatchGetEventsByIDs(ctx context.Context, eventIDs 
 	return nil, nil
 }
 
-func (m *mockBackendSnapshot) GetEventByID(ctx context.Context, eventID int64) (*backend.Event, error) {
+func (m *mockBackendSnapshot) GetEventByID(ctx context.Context, ref backend.EventRef) (*backend.Event, error) {
 	if m.getEventByIDFn != nil {
-		return m.getEventByIDFn(ctx, eventID)
+		return m.getEventByIDFn(ctx, ref)
 	}
 	return nil, nil
 }
