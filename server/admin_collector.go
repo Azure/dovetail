@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shirou/gopsutil/v4/process"
 
 	"github.com/Azure/dovetail/backend/postgres"
@@ -223,9 +222,26 @@ type PoolStatEntry struct {
 	MinConns        int32         `json:"min_conns"`
 	AcquireCount    int64         `json:"acquire_count"`
 	AcquireDuration time.Duration `json:"acquire_duration_ns"`
+	// EmptyAcquireCount counts acquires that waited because no connection was idle.
+	EmptyAcquireCount int64 `json:"empty_acquire_count"`
+	// CanceledAcquireCount counts acquires abandoned because their context ended.
+	CanceledAcquireCount int64 `json:"canceled_acquire_count"`
 }
 
-func poolStatToEntry(s *pgxpool.Stat) PoolStatEntry {
+// poolStat is satisfied by *pgxpool.Stat and by postgres.PoolStat, which sums
+// the read pool's shards.
+type poolStat interface {
+	TotalConns() int32
+	AcquiredConns() int32
+	IdleConns() int32
+	MaxConns() int32
+	AcquireCount() int64
+	AcquireDuration() time.Duration
+	EmptyAcquireCount() int64
+	CanceledAcquireCount() int64
+}
+
+func poolStatToEntry(s poolStat) PoolStatEntry {
 	return PoolStatEntry{
 		TotalConns:      s.TotalConns(),
 		AcquiredConns:   s.AcquiredConns(),
@@ -233,6 +249,9 @@ func poolStatToEntry(s *pgxpool.Stat) PoolStatEntry {
 		MaxConns:        s.MaxConns(),
 		AcquireCount:    s.AcquireCount(),
 		AcquireDuration: s.AcquireDuration(),
+
+		EmptyAcquireCount:    s.EmptyAcquireCount(),
+		CanceledAcquireCount: s.CanceledAcquireCount(),
 	}
 }
 

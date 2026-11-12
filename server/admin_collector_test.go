@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -206,4 +207,36 @@ func TestCollectWatchStats_StreamFailureLifetime(t *testing.T) {
 			assert.Contains(t, fields, "stream_failure_send_error")
 		})
 	}
+}
+
+type fakePoolStat struct{}
+
+func (fakePoolStat) TotalConns() int32              { return 5 }
+func (fakePoolStat) AcquiredConns() int32           { return 2 }
+func (fakePoolStat) IdleConns() int32               { return 3 }
+func (fakePoolStat) MaxConns() int32                { return 10 }
+func (fakePoolStat) AcquireCount() int64            { return 100 }
+func (fakePoolStat) AcquireDuration() time.Duration { return time.Millisecond }
+func (fakePoolStat) EmptyAcquireCount() int64       { return 7 }
+func (fakePoolStat) CanceledAcquireCount() int64    { return 4 }
+
+func TestPoolStatToEntryJSON(t *testing.T) {
+	t.Parallel()
+	entry := poolStatToEntry(fakePoolStat{})
+	entry.MinConns = 1
+	data, err := json.Marshal(entry)
+	require.NoError(t, err)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(data, &got))
+	assert.Equal(t, map[string]any{
+		"total_conns":            float64(5),
+		"acquired_conns":         float64(2),
+		"idle_conns":             float64(3),
+		"max_conns":              float64(10),
+		"min_conns":              float64(1),
+		"acquire_count":          float64(100),
+		"acquire_duration_ns":    float64(time.Millisecond),
+		"empty_acquire_count":    float64(7),
+		"canceled_acquire_count": float64(4),
+	}, got)
 }

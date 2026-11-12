@@ -84,7 +84,7 @@ func shadowRangePredicate(alias string, ranges []CanonicalShadowRange, firstArg 
 func (b *Backend) withCanonicalShadowSnapshot(ctx context.Context, fn func(pgx.Tx) error) error {
 	acquireCtx, cancel := b.acquireCtx(ctx)
 	defer cancel()
-	conn, err := b.readPool.Acquire(acquireCtx)
+	conn, err := b.readShard().Acquire(acquireCtx)
 	if err != nil {
 		return fmt.Errorf("failed to acquire canonical shadow connection: %w", err)
 	}

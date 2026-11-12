@@ -115,6 +115,7 @@ var (
 	writePoolMinConns int32
 	readPoolMaxConns  int32
 	readPoolMinConns  int32
+	readPoolShards    int
 	leasePoolMaxConns int32
 	leasePoolMinConns int32
 	// Batching configuration
@@ -281,6 +282,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "write-pool-min-conns", envVar: "DOVETAIL_WRITE_POOL_MIN_CONNS"},
 	{flag: "read-pool-max-conns", envVar: "DOVETAIL_READ_POOL_MAX_CONNS"},
 	{flag: "read-pool-min-conns", envVar: "DOVETAIL_READ_POOL_MIN_CONNS"},
+	{flag: "read-pool-shards", envVar: "DOVETAIL_READ_POOL_SHARDS"},
 	{flag: "lease-pool-max-conns", envVar: "DOVETAIL_LEASE_POOL_MAX_CONNS"},
 	{flag: "lease-pool-min-conns", envVar: "DOVETAIL_LEASE_POOL_MIN_CONNS"},
 
@@ -660,6 +662,7 @@ func main() {
 	rootCmd.Flags().Int32Var(&writePoolMinConns, "write-pool-min-conns", defaultPool.WriteMinConns, "Minimum connections in write pool")
 	rootCmd.Flags().Int32Var(&readPoolMaxConns, "read-pool-max-conns", defaultPool.ReadMaxConns, "Maximum connections in read pool")
 	rootCmd.Flags().Int32Var(&readPoolMinConns, "read-pool-min-conns", defaultPool.ReadMinConns, "Minimum connections in read pool")
+	rootCmd.Flags().IntVar(&readPoolShards, "read-pool-shards", 0, "Independent pools the read pool's connections are split across (0 = auto: about one per 32 connections, at least 8 connections each)")
 	rootCmd.Flags().Int32Var(&leasePoolMaxConns, "lease-pool-max-conns", postgresbackend.DefaultLeasePoolMaxConns, "Maximum connections in dedicated lease pool (0 = use write pool)")
 	rootCmd.Flags().Int32Var(&leasePoolMinConns, "lease-pool-min-conns", postgresbackend.DefaultLeasePoolMinConns, "Minimum connections in dedicated lease pool")
 
@@ -1109,6 +1112,9 @@ func runServer(cmd *cobra.Command, args []string) error {
 	if compactionLockTimeoutDuration < 0 {
 		return fmt.Errorf("--compaction-lock-timeout (%s) must not be negative (0 = disabled)", compactionLockTimeoutDuration)
 	}
+	if readPoolShards < 0 {
+		return fmt.Errorf("--read-pool-shards (%d) must not be negative (0 = auto)", readPoolShards)
+	}
 
 	switch backendType {
 	case "postgres":
@@ -1198,6 +1204,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 			WriteMinConns:           poolSizing.WriteMin,
 			ReadMaxConns:            poolSizing.ReadMax,
 			ReadMinConns:            poolSizing.ReadMin,
+			ReadPoolShards:          readPoolShards,
 			WatchPoolMaxConns:       int32(poolSizing.WatchMax),
 			WatchPoolMinConns:       int32(poolSizing.WatchMin),
 			LeasePoolMaxConns:       poolSizing.LeaseMax,
@@ -1225,6 +1232,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 			"writePoolMinConns", poolCfg.WriteMinConns,
 			"readPoolMaxConns", poolCfg.ReadMaxConns,
 			"readPoolMinConns", poolCfg.ReadMinConns,
+			"readPoolShards", poolCfg.ReadPoolShards,
 			"watchPoolMaxConns", poolCfg.WatchPoolMaxConns,
 			"watchPoolMinConns", poolCfg.WatchPoolMinConns,
 			"leasePoolMaxConns", poolCfg.LeasePoolMaxConns,
