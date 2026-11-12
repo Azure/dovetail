@@ -391,6 +391,7 @@ type ReadPipelineSnapshot struct {
 	RangeEncodedBytes                    int64     `json:"range_encoded_bytes"`
 	RangeReservedBytes                   int64     `json:"range_reserved_bytes"`
 	RangeEncodedWaiters                  int64     `json:"range_encoded_waiters"`
+	RangeEncodingBudgetRetries           uint64    `json:"range_encoding_budget_retries"`
 	RangeEncodingCancellations           uint64    `json:"range_encoding_cancellations"`
 	RangeEncodingFailures                uint64    `json:"range_encoding_failures"`
 	RangeEncodingAttempts                uint64    `json:"range_encoding_attempts"`
@@ -448,6 +449,7 @@ func (c *AdminCollector) collectReadPipelineStats() {
 		RangeEncodedBytes:          c.server.rangeEncodingMetrics.publishedBytes.Load(),
 		RangeReservedBytes:         c.server.rangeEncodingMetrics.reservedBytes.Load(),
 		RangeEncodedWaiters:        c.server.rangeEncodingMetrics.encodedWaiters.Load(),
+		RangeEncodingBudgetRetries: c.server.rangeEncodingMetrics.budgetRetries.Load(),
 		RangeEncodingCancellations: c.server.rangeEncodingMetrics.cancellations.Load(),
 		RangeEncodingFailures:      c.server.rangeEncodingMetrics.encodingFailures.Load(),
 		RangeEncodingAttempts:      c.server.rangeEncodingMetrics.attempts.Load(),

@@ -725,3 +725,109 @@ func (s *signalingRangeResponseServer) Range(ctx context.Context, _ *etcdserverp
 	}
 	return result.(*etcdserverpb.RangeResponse), nil
 }
+
+// TestRangeEncodingInterceptorReservesEncodedSize checks that a response holds
+// the budget it encodes into, not MaxRangeResponseBytes: a budget of one
+// worst-case reservation admits two responses that each use a fraction of it.
+func TestRangeEncodingInterceptorReservesEncodedSize(t *testing.T) {
+	t.Parallel()
+
+	resp := &etcdserverpb.RangeResponse{
+		Header: &etcdserverpb.ResponseHeader{},
+		Kvs:    []*mvccpb.KeyValue{{Key: []byte("key"), Value: make([]byte, 3<<19)}},
+	}
+	s := encodingTestServer(8 << 20)
+	s.rangeLifecycleSem = make(chan struct{}, 2)
+	worstCase, err := directRangeEncodedReservation(s.opts.MaxRangeResponseBytes)
+	require.NoError(t, err)
+
+	encoded := make(chan struct{})
+	finish := make(chan struct{})
+	type outcome struct {
+		result any
+		err    error
+	}
+	first := make(chan outcome, 1)
+	go func() {
+		result, err := s.rangeEncodingUnaryInterceptor(context.Background(), eligibleRangeRequest(), rangeUnaryInfo(), func(ctx context.Context, req any) (any, error) {
+			result, err := carrierResponseHandler(resp)(ctx, req)
+			close(encoded)
+			<-finish
+			return result, err
+		})
+		first <- outcome{result, err}
+	}()
+	<-encoded
+	held := s.rangeEncodingMetrics.reservedBytes.Load()
+	require.Less(t, held, worstCase/2, "the first response holds its encoded size")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	second, err := s.rangeEncodingUnaryInterceptor(ctx, eligibleRangeRequest(), rangeUnaryInfo(), carrierResponseHandler(resp))
+	require.NoError(t, err, "the second response is admitted while the first holds part of the budget")
+	close(finish)
+	got := <-first
+	require.NoError(t, got.err)
+
+	for _, result := range []any{got.result, second} {
+		wrapper, ok := result.(*managedPreEncodedMessage)
+		require.True(t, ok)
+		data, err := (&passthroughCodecV2{}).Marshal(wrapper)
+		require.NoError(t, err)
+		decoded := &etcdserverpb.RangeResponse{}
+		require.NoError(t, decoded.UnmarshalVT(data.Materialize()))
+		require.Equal(t, resp.Kvs[0].Value, decoded.Kvs[0].Value)
+		data.Free()
+	}
+	require.Zero(t, s.rangeEncodingMetrics.reservedBytes.Load())
+	require.Zero(t, s.rangeEncodingMetrics.budgetRetries.Load())
+	require.True(t, s.rangeEncodedSem.TryAcquire(worstCase), "every reserved byte is returned")
+	s.rangeEncodedSem.Release(worstCase)
+}
+
+// TestRangeEncodingInterceptorRetriesWithWorstCase checks the fallback when the
+// budget cannot cover a response as it grows: the partial response is dropped,
+// its bytes returned, and the read retried holding the worst case.
+func TestRangeEncodingInterceptorRetriesWithWorstCase(t *testing.T) {
+	t.Parallel()
+
+	resp := &etcdserverpb.RangeResponse{
+		Header: &etcdserverpb.ResponseHeader{},
+		Kvs:    []*mvccpb.KeyValue{{Key: []byte("key"), Value: make([]byte, 5<<19)}},
+	}
+	s := encodingTestServer(resp.SizeVT())
+	worstCase, err := directRangeEncodedReservation(s.opts.MaxRangeResponseBytes)
+	require.NoError(t, err)
+
+	calls := 0
+	result, err := s.rangeEncodingUnaryInterceptor(context.Background(), eligibleRangeRequest(), rangeUnaryInfo(), func(ctx context.Context, req any) (any, error) {
+		calls++
+		if calls > 1 {
+			require.Equal(t, worstCase, s.rangeEncodingMetrics.reservedBytes.Load(), "the retry holds the worst case")
+			return carrierResponseHandler(resp)(ctx, req)
+		}
+		// Another response takes everything but the initial chunk this one
+		// holds, so its first slab cannot be reserved.
+		other := worstCase - directRangeInitialChunkSize
+		require.True(t, s.rangeEncodedSem.TryAcquire(other))
+		defer s.rangeEncodedSem.Release(other)
+		result, err := carrierResponseHandler(resp)(ctx, req)
+		require.ErrorIs(t, err, errDirectRangeBudgetExhausted)
+		return result, err
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, calls)
+	require.Equal(t, uint64(1), s.rangeEncodingMetrics.budgetRetries.Load())
+
+	wrapper, ok := result.(*managedPreEncodedMessage)
+	require.True(t, ok)
+	data, err := (&passthroughCodecV2{}).Marshal(wrapper)
+	require.NoError(t, err)
+	decoded := &etcdserverpb.RangeResponse{}
+	require.NoError(t, decoded.UnmarshalVT(data.Materialize()))
+	require.Equal(t, resp.Kvs[0].Value, decoded.Kvs[0].Value)
+	data.Free()
+	require.Zero(t, s.rangeEncodingMetrics.reservedBytes.Load())
+	require.True(t, s.rangeEncodedSem.TryAcquire(worstCase), "every reserved byte is returned")
+	s.rangeEncodedSem.Release(worstCase)
+}

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/encoding"
@@ -30,7 +31,10 @@ const (
 	directRangeChunkSize        = 1 << 20
 )
 
-var errDirectRangeResponseTooLarge = errors.New("direct Range response exceeds configured maximum")
+var (
+	errDirectRangeResponseTooLarge = errors.New("direct Range response exceeds configured maximum")
+	errDirectRangeBudgetExhausted  = errors.New("direct Range encoded-byte budget exhausted")
+)
 
 // directRangeSlabPool recycles the 1 MiB payload slabs that back
 // directRangeChunkWriter.chunks. Large LIST responses previously allocated a
@@ -72,6 +76,7 @@ type rangeEncodingMetrics struct {
 	reservedBytes    atomic.Int64
 	publishedBytes   atomic.Int64
 	encodedWaiters   atomic.Int64
+	budgetRetries    atomic.Uint64
 	attempts         atomic.Uint64
 	successes        atomic.Uint64
 	fallbacks        atomic.Uint64
@@ -87,6 +92,7 @@ type directRangeCarrier struct {
 	mu         sync.Mutex
 	header     *etcdserverpb.ResponseHeader
 	maximum    int
+	budget     *directRangeReservation
 	writer     directRangeChunkWriter
 	staged     []*mvccpb.KeyValue
 	stagedSize int
@@ -223,6 +229,9 @@ func (c *directRangeCarrier) startChunkingLocked() error {
 		return fmt.Errorf("Range header encoded size mismatch: got %d, want %d", n, headerSize)
 	}
 	c.writer.maximum = c.maximum
+	if c.budget != nil {
+		c.writer.reserve = c.budget.grow
+	}
 	if err := c.writer.appendDelimitedField(0x0a, headerBytes); err != nil {
 		return err
 	}
@@ -254,6 +263,8 @@ type directRangeChunkWriter struct {
 	chunks  [][]byte
 	logical int
 	maximum int
+	// reserve, when set, accounts a chunk's capacity before it is allocated.
+	reserve func(capacity int64) error
 }
 
 func (w *directRangeChunkWriter) appendByte(value byte) error {
@@ -280,6 +291,15 @@ func (w *directRangeChunkWriter) appendBytes(value []byte) error {
 	}
 	for len(value) > 0 {
 		if len(w.chunks) == 0 || len(w.chunks[len(w.chunks)-1]) == cap(w.chunks[len(w.chunks)-1]) {
+			capacity := int64(directRangeChunkSize)
+			if len(w.chunks) == 0 {
+				capacity = directRangeInitialChunkSize
+			}
+			if w.reserve != nil {
+				if err := w.reserve(capacity); err != nil {
+					return err
+				}
+			}
 			if len(w.chunks) == 0 {
 				w.chunks = append(w.chunks, make([]byte, 0, directRangeInitialChunkSize))
 			} else {
@@ -358,6 +378,84 @@ func (w *directRangeChunkWriter) recycle() {
 	w.logical = 0
 }
 
+// directRangeReservation is the share of the encoded-byte budget one latest
+// direct Range response holds. It starts with the initial chunk and grows a
+// chunk at a time as the response is encoded, so the budget bounds the bytes
+// responses actually hold rather than MaxRangeResponseBytes per response.
+//
+// Growth never blocks: a response holding part of the budget must not wait for
+// more of it, or responses holding parts could wait on each other forever.
+// When the budget cannot cover the next chunk, the response is marked
+// exhausted and the interceptor retries it with the worst-case reservation,
+// acquired while holding nothing (prepaid). Because the budget is at least one
+// worst-case reservation, the retry is admitted once earlier responses drain.
+type directRangeReservation struct {
+	sem     *semaphore.Weighted
+	metrics *rangeEncodingMetrics
+	held    int64 // acquired from sem
+	used    int64 // chunk capacity accounted against held
+	prepaid bool  // held covers the worst case; growth only checks it
+	// exhausted records that growth found the budget short. It is checked by
+	// the interceptor directly, so the retry does not depend on how the
+	// handler wraps the error it returns.
+	exhausted bool
+}
+
+// acquire blocks until n more bytes are held. Callers hold nothing else of the
+// budget while they wait.
+func (r *directRangeReservation) acquire(ctx context.Context, n int64) error {
+	r.metrics.encodedWaiters.Add(1)
+	err := r.sem.Acquire(ctx, n)
+	r.metrics.encodedWaiters.Add(-1)
+	if err != nil {
+		return err
+	}
+	r.held += n
+	r.metrics.reservedBytes.Add(n)
+	return nil
+}
+
+// grow accounts capacity bytes of chunk storage. It is called with the
+// carrier's lock held and never blocks.
+func (r *directRangeReservation) grow(capacity int64) error {
+	if r.used+capacity <= r.held {
+		r.used += capacity
+		return nil
+	}
+	if r.prepaid {
+		// The worst case covers every response within MaxRangeResponseBytes.
+		return fmt.Errorf("direct Range chunk capacity %d exceeds reservation %d", r.used+capacity, r.held)
+	}
+	need := r.used + capacity - r.held
+	if !r.sem.TryAcquire(need) {
+		r.exhausted = true
+		return errDirectRangeBudgetExhausted
+	}
+	r.held += need
+	r.used += capacity
+	r.metrics.reservedBytes.Add(need)
+	return nil
+}
+
+// release returns n held bytes to the budget.
+func (r *directRangeReservation) release(n int64) {
+	if n <= 0 {
+		return
+	}
+	r.held -= n
+	r.metrics.reservedBytes.Add(-n)
+	r.sem.Release(n)
+}
+
+// reset releases everything held, for a retry or when the response ends
+// without handing chunks to the transport.
+func (r *directRangeReservation) reset() {
+	r.release(r.held)
+	r.used = 0
+	r.prepaid = false
+	r.exhausted = false
+}
+
 func (s *Server) rangeEncodingUnaryInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	request, eligible := s.latestDirectRangeEncodingRequest(info.FullMethod, req)
 	if !eligible {
@@ -387,55 +485,43 @@ func (s *Server) rangeEncodingUnaryInterceptor(ctx context.Context, req any, inf
 		}
 	}()
 
-	reservation, err := directRangeEncodedReservation(s.opts.MaxRangeResponseBytes)
+	worstCase, err := directRangeEncodedReservation(s.opts.MaxRangeResponseBytes)
 	if err != nil {
 		return nil, err
 	}
-	s.rangeEncodingMetrics.encodedWaiters.Add(1)
-	if err := s.rangeEncodedSem.Acquire(ctx, reservation); err != nil {
-		s.rangeEncodingMetrics.encodedWaiters.Add(-1)
+	budget := &directRangeReservation{sem: s.rangeEncodedSem, metrics: &s.rangeEncodingMetrics}
+	reservedOwned := true
+	defer func() {
+		if reservedOwned {
+			budget.reset()
+		}
+	}()
+	// Queue for the initial chunk while holding nothing, so responses are
+	// admitted in arrival order; later chunks are reserved as they are needed.
+	if err := budget.acquire(ctx, directRangeInitialChunkSize); err != nil {
 		s.rangeEncodingMetrics.cancellations.Add(1)
 		return nil, err
 	}
-	s.rangeEncodingMetrics.encodedWaiters.Add(-1)
-	s.rangeEncodingMetrics.reservedBytes.Add(reservation)
-	reservedOwned := true
-	releaseReservation := func(weight int64) {
-		s.rangeEncodingMetrics.reservedBytes.Add(-weight)
-		s.rangeEncodedSem.Release(weight)
-	}
-	defer func() {
-		if reservedOwned {
-			releaseReservation(reservation)
-		}
-	}()
 
 	if err := s.setRangeIdentityCompressor(ctx); err != nil {
 		s.rangeEncodingMetrics.encodingFailures.Add(1)
 		return nil, fmt.Errorf("failed to disable Range response compression: %w", err)
 	}
-	carrier := &directRangeCarrier{maximum: int(s.opts.MaxRangeResponseBytes)}
-	ctx = context.WithValue(ctx, directRangeCarrierContextKey{}, carrier)
-	result, err := handler(ctx, request)
-	if err != nil {
-		carrier.discard()
-		if errors.Is(err, errDirectRangeResponseTooLarge) {
-			return nil, status.Errorf(codes.ResourceExhausted, "etcdserver: range response exceeds maximum size of %d bytes", s.opts.MaxRangeResponseBytes)
+	resp, chunks, logical, chunked, err := s.encodeDirectRange(ctx, request, handler, budget)
+	if budget.exhausted {
+		// The response outgrew what the budget had free. Nothing has been
+		// sent, so drop it and read again with the worst case held: a latest
+		// read may return a newer revision, as any later request would.
+		s.rangeEncodingMetrics.budgetRetries.Add(1)
+		budget.reset()
+		if err := budget.acquire(ctx, worstCase); err != nil {
+			s.rangeEncodingMetrics.cancellations.Add(1)
+			return nil, err
 		}
-		return nil, err
+		budget.prepaid = true
+		resp, chunks, logical, chunked, err = s.encodeDirectRange(ctx, request, handler, budget)
 	}
-	resp, ok := result.(*etcdserverpb.RangeResponse)
-	if !ok {
-		carrier.discard()
-		s.rangeEncodingMetrics.encodingFailures.Add(1)
-		return nil, fmt.Errorf("range encoding interceptor received %T, want *etcdserverpb.RangeResponse", result)
-	}
-	chunks, logical, chunked, err := carrier.complete(resp)
 	if err != nil {
-		s.rangeEncodingMetrics.encodingFailures.Add(1)
-		if errors.Is(err, errDirectRangeResponseTooLarge) {
-			return nil, status.Errorf(codes.ResourceExhausted, "etcdserver: range response exceeds maximum size of %d bytes", s.opts.MaxRangeResponseBytes)
-		}
 		return nil, err
 	}
 	if !chunked {
@@ -444,17 +530,14 @@ func (s *Server) rangeEncodingUnaryInterceptor(ctx context.Context, req any, inf
 	}
 
 	capacity := directRangeChunksCapacity(chunks)
-	if capacity > reservation {
+	if capacity != budget.used || capacity > budget.held {
 		for _, chunk := range chunks {
 			recycleDirectRangeSlab(chunk)
 		}
 		s.rangeEncodingMetrics.encodingFailures.Add(1)
-		return nil, fmt.Errorf("direct Range chunk capacity %d exceeds reservation %d", capacity, reservation)
+		return nil, fmt.Errorf("direct Range chunk capacity %d does not match reservation (used %d, held %d)", capacity, budget.used, budget.held)
 	}
-	unused := reservation - capacity
-	if unused > 0 {
-		releaseReservation(unused)
-	}
+	budget.release(budget.held - capacity)
 	s.rangeEncodingMetrics.publishedBytes.Add(capacity)
 	s.rangeEncodingMetrics.logicalBytes.Add(uint64(logical))
 	s.rangeEncodingMetrics.successes.Add(1)
@@ -472,6 +555,44 @@ func (s *Server) rangeEncodingUnaryInterceptor(ctx context.Context, req any, inf
 	}
 	lifecycleOwned = false
 	return wrapper, nil
+}
+
+// encodeDirectRange runs the handler with a carrier that encodes rows into
+// chunks reserved from budget. When budget.exhausted is set afterwards the
+// result is discarded and the caller may retry.
+func (s *Server) encodeDirectRange(ctx context.Context, request *etcdserverpb.RangeRequest, handler grpc.UnaryHandler, budget *directRangeReservation) (*etcdserverpb.RangeResponse, [][]byte, int, bool, error) {
+	carrier := &directRangeCarrier{maximum: int(s.opts.MaxRangeResponseBytes), budget: budget}
+	ctx = context.WithValue(ctx, directRangeCarrierContextKey{}, carrier)
+	result, err := handler(ctx, request)
+	if budget.exhausted {
+		carrier.discard()
+		return nil, nil, 0, false, errDirectRangeBudgetExhausted
+	}
+	if err != nil {
+		carrier.discard()
+		if errors.Is(err, errDirectRangeResponseTooLarge) {
+			return nil, nil, 0, false, status.Errorf(codes.ResourceExhausted, "etcdserver: range response exceeds maximum size of %d bytes", s.opts.MaxRangeResponseBytes)
+		}
+		return nil, nil, 0, false, err
+	}
+	resp, ok := result.(*etcdserverpb.RangeResponse)
+	if !ok {
+		carrier.discard()
+		s.rangeEncodingMetrics.encodingFailures.Add(1)
+		return nil, nil, 0, false, fmt.Errorf("range encoding interceptor received %T, want *etcdserverpb.RangeResponse", result)
+	}
+	chunks, logical, chunked, err := carrier.complete(resp)
+	if budget.exhausted {
+		return nil, nil, 0, false, errDirectRangeBudgetExhausted
+	}
+	if err != nil {
+		s.rangeEncodingMetrics.encodingFailures.Add(1)
+		if errors.Is(err, errDirectRangeResponseTooLarge) {
+			return nil, nil, 0, false, status.Errorf(codes.ResourceExhausted, "etcdserver: range response exceeds maximum size of %d bytes", s.opts.MaxRangeResponseBytes)
+		}
+		return nil, nil, 0, false, err
+	}
+	return resp, chunks, logical, chunked, nil
 }
 
 func directRangeChunksCapacity(chunks [][]byte) int64 {
