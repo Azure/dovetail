@@ -136,14 +136,14 @@ func TestRangeLayoutSchema(t *testing.T) {
 	// Indexes: the reduced set, on the parent and every partition.
 	var indexes []string
 	require.NoError(t, pool.QueryRow(ctx, `SELECT array_agg(indexname ORDER BY indexname) FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'kv_events'`).Scan(&indexes))
-	require.Equal(t, []string{"kv_events_event_id_idx", "kv_events_key_revision_idx", "kv_events_pkey"}, indexes)
+	require.Equal(t, []string{"kv_events_key_revision_idx", "kv_events_pkey"}, indexes, "no index on event_id alone")
 	var primaryKey string
 	require.NoError(t, pool.QueryRow(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'kv_events'::regclass AND contype = 'p'`).Scan(&primaryKey))
 	require.Equal(t, "PRIMARY KEY (revision, event_id, tier)", primaryKey)
 	for name := range want {
 		var n int
 		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM pg_index WHERE indrelid = $1::regclass`, name).Scan(&n))
-		require.Equal(t, 3, n, "indexes of %s", name)
+		require.Equal(t, 2, n, "indexes of %s", name)
 	}
 
 	// Identity: the parent's event_id is an identity. PostgreSQL 17 and later

@@ -182,43 +182,14 @@ func (s *Snapshot) BatchGetLatestEvents(ctx context.Context, keys [][]byte) (map
 	return result, nil
 }
 
-// BatchGetEventsByIDs fetches events by their event_ids from kv_events.
-// This is used for the split query approach where events can be cached by event_id.
-func (s *Snapshot) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error) {
+// BatchGetEventsByIDs fetches the events refs locate from kv_events, keyed
+// by event_id. This is used for the split query approach where events can be
+// cached by event_id.
+func (s *Snapshot) BatchGetEventsByIDs(ctx context.Context, refs []backend.EventRef) (map[int64]*Event, error) {
 	if s.closed {
 		return nil, errors.New("snapshot is closed")
 	}
-
-	if len(eventIDs) == 0 {
-		return make(map[int64]*Event), nil
-	}
-
-	rows, err := s.tx.Query(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_events WHERE event_id = ANY($1::bigint[])
-	`, eventIDs)
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get events by IDs: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[int64]*Event, len(eventIDs))
-	for rows.Next() {
-		event := &Event{}
-		err := rows.Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-			&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan event row: %w", err)
-		}
-		result[event.EventID] = event
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get events by IDs row iteration error: %w", err)
-	}
-
-	return result, nil
+	return queryEventsByRefs(ctx, s.tx, refs)
 }
 
 // GetEventAtRevision retrieves the event for a key at a specific revision.
@@ -589,29 +560,14 @@ func (s *Snapshot) ListAllLeases(ctx context.Context) ([]*LeaseEntry, error) {
 	return leases, nil
 }
 
-// GetEventByID retrieves a single event by its event_id.
-func (s *Snapshot) GetEventByID(ctx context.Context, eventID int64) (*Event, error) {
-	if s.closed {
-		return nil, errors.New("snapshot is closed")
-	}
-
-	var event Event
-	err := s.tx.QueryRow(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_events
-		WHERE event_id = $1
-	`, eventID).Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-		&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
+// GetEventByID retrieves the single event ref locates, or nil when there is
+// none.
+func (s *Snapshot) GetEventByID(ctx context.Context, ref backend.EventRef) (*Event, error) {
+	events, err := s.BatchGetEventsByIDs(ctx, []backend.EventRef{ref})
 	if err != nil {
 		return nil, fmt.Errorf("failed to get event by ID: %w", err)
 	}
-
-	return &event, nil
+	return events[ref.EventID], nil
 }
 
 // GetCompactedRevision retrieves the compacted revision from storage.
@@ -668,7 +624,7 @@ func (s *Snapshot) RangeAtRevisionWithOptions(ctx context.Context, revision int6
 	entries := make([]backend.LatestEntry, 0, min(fetchLimit, 1000))
 	for rows.Next() {
 		var entry backend.LatestEntry
-		if err := rows.Scan(&entry.Key, &entry.EventID); err != nil {
+		if err := rows.Scan(&entry.Key, &entry.EventID, &entry.Revision); err != nil {
 			return nil, 0, false, fmt.Errorf("failed to scan entry at revision: %w", err)
 		}
 		entries = append(entries, entry)
@@ -785,8 +741,8 @@ func (s *Snapshot) buildAtRevisionWithOptionsQuery(revision int64, opts *backend
 	// Keys whose latest event is a DELETE are correctly excluded.
 	// No LEFT JOIN kv_leases — lease expiry is handled via DELETE events, not real-time clock checks.
 	query := fmt.Sprintf(`
-		SELECT key, event_id FROM (
-			SELECT DISTINCT ON (e.key) e.key, e.event_id, e.event_type, e.create_revision, e.mod_revision, e.version, e.value
+		SELECT key, event_id, revision FROM (
+			SELECT DISTINCT ON (e.key) e.key, e.event_id, e.revision, e.event_type, e.create_revision, e.mod_revision, e.version, e.value
 			FROM kv_events e
 			WHERE %s
 			ORDER BY e.key, e.revision DESC, e.event_id DESC
@@ -862,6 +818,18 @@ const latestAsOfEventID = `CASE WHEN l.revision <= $2 THEN CASE WHEN l.event_typ
 			WHERE e.key = l.key AND e.revision <= $2
 			ORDER BY e.revision DESC, e.event_id DESC LIMIT 1) END`
 
+// latestAsOfLateral is latestAsOfEventID as a LATERAL subquery that also
+// yields the event's revision (a.event_id, a.revision), so that the caller
+// can fetch the event by (revision, event_id). At most one branch runs: the
+// second is gated on l.revision > $2 before it probes kv_events.
+const latestAsOfLateral = `CROSS JOIN LATERAL (
+			SELECT CASE WHEN l.event_type = 0 THEN l.event_id END AS event_id, l.revision WHERE l.revision <= $2
+			UNION ALL
+			(SELECT CASE WHEN e.event_type = 0 THEN e.event_id END, e.revision FROM kv_events e
+				WHERE l.revision > $2 AND e.key = l.key AND e.revision <= $2
+				ORDER BY e.revision DESC, e.event_id DESC LIMIT 1)
+		) a`
+
 // buildAtRevisionFromLatestQuery is buildAtRevisionWithOptionsQuery for
 // latestReconstructable requests.
 func buildAtRevisionFromLatestQuery(revision int64, opts *backend.RangeQueryOptions) (string, []any) {
@@ -877,14 +845,12 @@ func buildAtRevisionFromLatestQuery(revision int64, opts *backend.RangeQueryOpti
 		args = append(args, opts.Limit+1)
 	}
 	query := fmt.Sprintf(`
-		SELECT key, event_id FROM (
-			SELECT l.key, %s AS event_id
-			FROM kv_latest l
-			WHERE %s
-		) subq
-		WHERE event_id IS NOT NULL
-		ORDER BY key%s
-	`, latestAsOfEventID, where, limitClause)
+		SELECT l.key, a.event_id, a.revision
+		FROM kv_latest l
+		%s
+		WHERE %s AND a.event_id IS NOT NULL
+		ORDER BY l.key%s
+	`, latestAsOfLateral, where, limitClause)
 	return query, args
 }
 

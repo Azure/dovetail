@@ -1208,9 +1208,11 @@ func (b *Backend) PoolMinConns() (write, read, watchPool, lease int32) {
 // from kv_events (kv_latest is metadata-only).
 func (b *Backend) GetLatestEventDirect(ctx context.Context, key []byte) (*backend.Event, bool, error) {
 	// Metadata comes from kv_latest (PK lookup); the value is fetched by INNER
-	// JOIN to kv_events on event_id. The join is partition-pruned via the
-	// kv_events event_id index and is safe because compaction never deletes a
-	// kv_events row referenced by a live kv_latest.event_id.
+	// JOIN to kv_events on event_id: through the event_id index, or on the
+	// range layout, which has none, through the (revision, event_id) primary
+	// key with kv_latest's revision (rangeLookupSQL). It is safe because
+	// compaction never deletes a kv_events row referenced by a live
+	// kv_latest.event_id.
 	var event backend.Event
 	err := b.queryRangeRow(ctx, rangeLookupSQL(b.KVEventsRangePartitioned(), `
 		SELECT l.event_id, l.revision, l.key, e.value, l.event_type,

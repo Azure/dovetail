@@ -119,38 +119,10 @@ func (t *PipelinedTxn) BatchGetLatestEvents(ctx context.Context, keys [][]byte) 
 	return result, nil
 }
 
-// BatchGetEventsByIDs fetches events by their event_ids from kv_events.
-func (t *PipelinedTxn) BatchGetEventsByIDs(ctx context.Context, eventIDs []int64) (map[int64]*Event, error) {
-	if len(eventIDs) == 0 {
-		return make(map[int64]*Event), nil
-	}
-
-	rows, err := t.conn.Query(ctx, `
-		SELECT event_id, revision, key, value, event_type,
-		       COALESCE(lease_id, 0), create_revision, mod_revision, version, COALESCE(prev_event_id, 0)
-		FROM kv_events WHERE event_id = ANY($1::bigint[])
-	`, eventIDs)
-	if err != nil {
-		return nil, fmt.Errorf("failed to batch get events by IDs: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[int64]*Event, len(eventIDs))
-	for rows.Next() {
-		event := &Event{}
-		err := rows.Scan(&event.EventID, &event.Revision, &event.Key, &event.Value,
-			&event.EventType, &event.LeaseID, &event.CreateRevision, &event.ModRevision, &event.Version, &event.PrevEventID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan event row: %w", err)
-		}
-		result[event.EventID] = event
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch get events by IDs row iteration error: %w", err)
-	}
-
-	return result, nil
+// BatchGetEventsByIDs fetches the events refs locate from kv_events, keyed
+// by event_id.
+func (t *PipelinedTxn) BatchGetEventsByIDs(ctx context.Context, refs []backend.EventRef) (map[int64]*Event, error) {
+	return queryEventsByRefs(ctx, t.conn, refs)
 }
 
 // BatchGetLatestMetadata retrieves metadata (without values) for multiple keys

@@ -69,10 +69,10 @@ func (m *mockSource) ForEachEventInRevisionRangeFiltered(context.Context, int64,
 func (m *mockSource) RangeAtRevisionWithOptions(context.Context, int64, *backend.RangeQueryOptions) ([]backend.LatestEntry, int64, bool, error) {
 	panic("unused")
 }
-func (m *mockSource) BatchGetEventsByIDs(context.Context, []int64) (map[int64]*backend.Event, error) {
+func (m *mockSource) BatchGetEventsByIDs(context.Context, []backend.EventRef) (map[int64]*backend.Event, error) {
 	panic("unused")
 }
-func (m *mockSource) GetEventByID(context.Context, int64) (*backend.Event, error) {
+func (m *mockSource) GetEventByID(context.Context, backend.EventRef) (*backend.Event, error) {
 	panic("unused")
 }
 func (m *mockSource) GetExpiredLeases(context.Context, int) ([]*backend.LeaseEntry, error) {

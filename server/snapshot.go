@@ -228,19 +228,19 @@ func (s *Snapshot) RangeAtRevisionWithOptions(ctx context.Context, revision int6
 	return s.snapshot.RangeAtRevisionWithOptions(ctx, revision, opts)
 }
 
-// GetEventsOrdered fetches events by their IDs directly from kv_events, returning
+// GetEventsOrdered fetches events by (revision, event_id) directly from kv_events, returning
 // them in input (key) order and filtering out tombstones.
 func (s *Snapshot) GetEventsOrdered(ctx context.Context, entries []backend.LatestEntry) ([]*backend.Event, error) {
 	if len(entries) == 0 {
 		return nil, nil
 	}
 
-	eventIDs := make([]int64, len(entries))
+	refs := make([]backend.EventRef, len(entries))
 	for i, entry := range entries {
-		eventIDs[i] = entry.EventID
+		refs[i] = backend.EventRef{Revision: entry.Revision, EventID: entry.EventID}
 	}
 
-	eventsMap, err := s.snapshot.BatchGetEventsByIDs(ctx, eventIDs)
+	eventsMap, err := s.snapshot.BatchGetEventsByIDs(ctx, refs)
 	if err != nil {
 		return nil, err
 	}
@@ -268,13 +268,13 @@ func (s *Snapshot) GetEventsOrdered(ctx context.Context, entries []backend.Lates
 // NOTE: LeaseKeyMappingIterator has been removed. Lease-key mappings are now
 // stored directly in the kv_key_leases table and accessed via GetKeysForLease.
 
-// GetEventByID retrieves an event by its event_id from the snapshot.
+// GetEventByID retrieves the event ref locates from the snapshot.
 // Returns nil if the event doesn't exist or events aren't supported.
-func (s *Snapshot) GetEventByID(ctx context.Context, eventID int64) (*backend.Event, error) {
-	if eventID == 0 {
+func (s *Snapshot) GetEventByID(ctx context.Context, ref backend.EventRef) (*backend.Event, error) {
+	if ref.EventID == 0 {
 		return nil, nil
 	}
-	return s.snapshot.GetEventByID(ctx, eventID)
+	return s.snapshot.GetEventByID(ctx, ref)
 }
 
 // RevisionsFiltered is like Revisions but applies a key filter at the SQL level for dramatically

@@ -47,7 +47,7 @@ func TestRevisionCorePreparedChanged(t *testing.T) {
 			prepared, err := b.BeginRevisionPreparation(ctx, reservation.Token, backend.RevisionPreparationLimits{MaxReadStatements: 1, StatementTimeout: 3 * time.Second, IdleTimeout: 5 * time.Second})
 			require.NoError(t, err)
 			defer prepared.Rollback()
-			var originalID int64
+			var originalID, originalRevision int64
 			switch scenario {
 			case "value", "tombstone":
 				values, err := prepared.BatchGetLatestEvents(ctx, [][]byte{key})
@@ -76,8 +76,8 @@ func TestRevisionCorePreparedChanged(t *testing.T) {
 				_, err := prepared.GetLeaseNew(ctx, id)
 				require.NoError(t, err)
 			case "historical-compacted":
-				require.NoError(t, pool.QueryRow(ctx, `SELECT event_id FROM kv_latest WHERE key=$1`, key).Scan(&originalID))
-				_, err := prepared.GetEventByID(ctx, originalID)
+				require.NoError(t, pool.QueryRow(ctx, `SELECT event_id, revision FROM kv_latest WHERE key=$1`, key).Scan(&originalID, &originalRevision))
+				_, err := prepared.GetEventByID(ctx, backend.EventRef{Revision: originalRevision, EventID: originalID})
 				require.NoError(t, err)
 			}
 			event.Revision++
@@ -101,7 +101,7 @@ func TestRevisionCorePreparedChanged(t *testing.T) {
 				require.NoError(t, err)
 				defer tx.Rollback()
 				require.NoError(t, tx.GuardRevision(ctx))
-				_, err = tx.tx.Exec(ctx, `DELETE FROM kv_events WHERE event_id=$1`, originalID)
+				_, err = tx.tx.Exec(ctx, `DELETE FROM kv_events WHERE revision=$1 AND event_id=$2`, originalRevision, originalID)
 				require.NoError(t, err)
 				require.NoError(t, tx.Commit(ctx))
 			default:
@@ -150,8 +150,14 @@ func TestRevisionCorePreparedReadSurfaces(t *testing.T) {
 			_, e := tx.BatchGetLatestMetadata(ctx, [][]byte{key})
 			return e
 		},
-		func(tx backend.PreparedRevisionTxn) error { _, e := tx.BatchGetEventsByIDs(ctx, []int64{id}); return e },
-		func(tx backend.PreparedRevisionTxn) error { _, e := tx.GetEventByID(ctx, id); return e },
+		func(tx backend.PreparedRevisionTxn) error {
+			_, e := tx.BatchGetEventsByIDs(ctx, []backend.EventRef{{Revision: r.Start, EventID: id}})
+			return e
+		},
+		func(tx backend.PreparedRevisionTxn) error {
+			_, e := tx.GetEventByID(ctx, backend.EventRef{Revision: r.Start, EventID: id})
+			return e
+		},
 		func(tx backend.PreparedRevisionTxn) error { _, e := tx.GetLeaseNew(ctx, 11); return e },
 		func(tx backend.PreparedRevisionTxn) error { _, e := tx.GetKeysForLease(ctx, 11); return e },
 		func(tx backend.PreparedRevisionTxn) error { _, e := tx.GetKeysForLeases(ctx, []int64{11}); return e },

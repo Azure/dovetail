@@ -259,7 +259,9 @@ func runKeysList(flags dbFlags, prefix, start, end string, limit int, showValues
 
 	query := fmt.Sprintf(`SELECT %s FROM kv_latest l`, selectCols)
 	if showValues {
-		query += ` JOIN kv_events e ON l.event_id = e.event_id`
+		// The revision lets every layout use the (revision, event_id)
+		// primary key; the range layout has no index on event_id alone.
+		query += ` JOIN kv_events e ON e.revision = l.revision AND e.event_id = l.event_id`
 	}
 	query += ` WHERE 1=1`
 

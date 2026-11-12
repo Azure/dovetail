@@ -436,12 +436,15 @@ func (t *revisionTx) validateCommitPrerequisites(ctx context.Context, plan *comm
 
 // kvEventsPrevRevision is the revision of the event prev names, for the
 // event of key being written: the key's kv_latest row as the statement
-// started, which a write's previous value is, or else (an older event, which
-// no write path names today) a lookup of the event; 0 for no previous value.
+// started, which a write's previous value is, or else a lookup of the event
+// among the key's own events (prev_event_id always names an event of the
+// same key), through the (key, revision) index: the range layout has no
+// index on event_id alone, and a lookup by event_id would read every leaf's
+// primary key. 0 for no previous value.
 func kvEventsPrevRevision(key, prev string) string {
 	return fmt.Sprintf(`CASE WHEN %[2]s = 0 THEN 0 ELSE COALESCE(
 		(SELECT pl.revision FROM kv_latest pl WHERE pl.key = %[1]s AND pl.event_id = %[2]s),
-		(SELECT pe.revision FROM kv_events pe WHERE pe.event_id = %[2]s LIMIT 1), 0) END`, key, prev)
+		(SELECT pe.revision FROM kv_events pe WHERE pe.key = %[1]s AND pe.event_id = %[2]s LIMIT 1), 0) END`, key, prev)
 }
 
 // prevRevisionRewriter makes the plan's kv_events inserts also write
