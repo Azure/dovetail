@@ -154,7 +154,7 @@ Keep `--write-pool-max-conns` near `--write-executors × --write-max-inflight-ba
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
 | `--write-max-retries` | `DOVETAIL_WRITE_MAX_RETRIES` | `10` | Max retries for write conflicts. |
-| `--write-max-inflight-batches` | `DOVETAIL_WRITE_MAX_INFLIGHT_BATCHES` | `10` | Max concurrent in-flight batches per executor. |
+| `--write-max-inflight-batches` | `DOVETAIL_WRITE_MAX_INFLIGHT_BATCHES` | `10` | Max concurrent in-flight batches per executor. A batch frees its slot once it commits, before its revisions are visible; up to four times this many committed batches per executor may wait for visibility. |
 | `--write-batch-timeout` | `DOVETAIL_WRITE_BATCH_TIMEOUT` | `30s` | Context timeout for executing a single batch group. |
 
 ### Watch System Tuning Flags
