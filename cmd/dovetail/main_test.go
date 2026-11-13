@@ -89,8 +89,6 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().IntVar(&writeMaxRetries, "write-max-retries", 10, "")
 	cmd.Flags().IntVar(&writeMaxInflightBatches, "write-max-inflight-batches", 5, "")
 	cmd.Flags().StringVar(&writeBatchTimeout, "write-batch-timeout", "30s", "")
-	cmd.Flags().Int64Var(&writeCommitSkewWindow, "write-commit-skew-window", 128, "")
-	cmd.Flags().StringVar(&writeCommitSkewMaxWait, "write-commit-skew-max-wait", "2ms", "")
 
 	// Watch system tuning (C3)
 	cmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", 10*1024, "")
@@ -109,13 +107,12 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&registryHeartbeatInterval, "registry-heartbeat-interval", "10s", "")
 	cmd.Flags().StringVar(&registryCleanupInterval, "registry-cleanup-interval", "30s", "")
 	cmd.Flags().StringVar(&registryTTL, "registry-ttl", "1h", "")
-	registerRemovedWatchFlags(cmd.Flags())
+	registerRemovedFlags(cmd.Flags())
 
 	// Revision sequencer tuning (C5)
 	cmd.Flags().Int64Var(&sequenceBumpSize, "sequence-bump-size", 100000, "")
 	cmd.Flags().Int64Var(&sequenceBumpThreshold, "sequence-bump-threshold", 50000, "")
 	cmd.Flags().StringVar(&watermarkSyncInterval, "watermark-sync-interval", "100ms", "")
-	cmd.Flags().Int64Var(&stuckWatermarkThreshold, "stuck-watermark-threshold", 100, "")
 	cmd.Flags().StringVar(&stuckWatermarkTimeout, "stuck-watermark-timeout", "5s", "")
 
 	// Compaction tuning (C6)
@@ -303,7 +300,6 @@ func resetFlags() {
 	sequenceBumpSize = 0
 	sequenceBumpThreshold = 0
 	watermarkSyncInterval = ""
-	stuckWatermarkThreshold = 0
 	stuckWatermarkTimeout = ""
 	// Compaction tuning (C6)
 	compactionInterval = ""
@@ -696,10 +692,10 @@ func TestResolveEnvVars_InvalidValues(t *testing.T) {
 	}
 }
 
-// TestRemovedWatchFlags verifies that the flags of the removed watch-index
-// polling path are still accepted (with any value, from the command line or
-// the environment), ignored, hidden, and marked deprecated.
-func TestRemovedWatchFlags(t *testing.T) {
+// TestRemovedFlags verifies that removed flags are still accepted (with any
+// value, from the command line or the environment), ignored, hidden, and
+// marked deprecated.
+func TestRemovedFlags(t *testing.T) {
 	tests := []struct {
 		name    string
 		args    []string
@@ -711,9 +707,15 @@ func TestRemovedWatchFlags(t *testing.T) {
 		{name: "non-bool value", args: []string{"--watch-index-polling=legacy"}},
 		{name: "sync timeout duration", args: []string{"--watch-sync-timeout=5s"}},
 		{name: "sync timeout garbage", args: []string{"--watch-sync-timeout", "not-a-duration"}},
+		{name: "commit skew", args: []string{"--write-commit-skew-window=128", "--write-commit-skew-max-wait=2ms"}},
+		{name: "commit skew garbage", args: []string{"--write-commit-skew-max-wait", "not-a-duration"}},
+		{name: "stuck watermark threshold", args: []string{"--stuck-watermark-threshold=100"}},
 		{name: "environment", envVars: map[string]string{
-			"DOVETAIL_WATCH_INDEX_POLLING": "true",
-			"DOVETAIL_WATCH_SYNC_TIMEOUT":  "garbage",
+			"DOVETAIL_WATCH_INDEX_POLLING":        "true",
+			"DOVETAIL_WATCH_SYNC_TIMEOUT":         "garbage",
+			"DOVETAIL_WRITE_COMMIT_SKEW_WINDOW":   "128",
+			"DOVETAIL_WRITE_COMMIT_SKEW_MAX_WAIT": "garbage",
+			"DOVETAIL_STUCK_WATERMARK_THRESHOLD":  "100",
 		}},
 	}
 	for _, tt := range tests {
@@ -731,7 +733,7 @@ func TestRemovedWatchFlags(t *testing.T) {
 
 	resetFlags()
 	cmd := newTestCmd()
-	for _, name := range []string{"watch-index-polling", "watch-sync-timeout"} {
+	for _, name := range []string{"watch-index-polling", "watch-sync-timeout", "write-commit-skew-window", "write-commit-skew-max-wait", "stuck-watermark-threshold"} {
 		f := cmd.Flags().Lookup(name)
 		require.NotNil(t, f, name)
 		assert.True(t, f.Hidden, name)

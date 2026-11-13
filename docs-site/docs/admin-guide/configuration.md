@@ -157,6 +157,8 @@ Keep `--write-pool-max-conns` near `--write-executors × --write-max-inflight-ba
 | `--write-max-inflight-batches` | `DOVETAIL_WRITE_MAX_INFLIGHT_BATCHES` | `10` | Max concurrent in-flight batches per executor. A batch frees its slot once it commits, before its revisions are visible; up to four times this many committed batches per executor may wait for visibility. |
 | `--write-batch-timeout` | `DOVETAIL_WRITE_BATCH_TIMEOUT` | `30s` | Context timeout for executing a single batch group. |
 
+`--write-commit-skew-window` (`DOVETAIL_WRITE_COMMIT_SKEW_WINDOW`), `--write-commit-skew-max-wait` (`DOVETAIL_WRITE_COMMIT_SKEW_MAX_WAIT`) and `--stuck-watermark-threshold` (`DOVETAIL_STUCK_WATERMARK_THRESHOLD`) are deprecated: the fenced write path never read them. They are still accepted, with any value, so existing configurations start, but they are hidden from `--help` and ignored.
+
 ### Watch System Tuning Flags
 
 | Flag | Environment Variable | Default | Description |
@@ -198,7 +200,6 @@ Every instance heartbeats a row in `watch_registry_ack`, whether or not it serve
 | `--sequence-bump-size` | `DOVETAIL_SEQUENCE_BUMP_SIZE` | `100000` | Increment size when bumping the sequence. |
 | `--sequence-bump-threshold` | `DOVETAIL_SEQUENCE_BUMP_THRESHOLD` | `50000` | How close to upperBound before triggering a bump. |
 | `--watermark-sync-interval` | `DOVETAIL_WATERMARK_SYNC_INTERVAL` | `20ms` | Durable revision discovery poll interval. |
-| `--stuck-watermark-threshold` | `DOVETAIL_STUCK_WATERMARK_THRESHOLD` | `100` | Pending heap size above which we check for stuck watermark. |
 | `--stuck-watermark-timeout` | `DOVETAIL_STUCK_WATERMARK_TIMEOUT` | `5s` | How long the watermark must be stuck before recovery. |
 
 ### Compaction Tuning Flags

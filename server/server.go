@@ -113,8 +113,6 @@ type Options struct {
 	WriteMaxRetries         int           // Max retries for write conflicts (default 10)
 	WriteMaxInflightBatches int           // Max concurrent in-flight batches per executor (default 10)
 	WriteBatchTimeout       time.Duration // Context timeout for executing a single batch group (default 30s)
-	WriteCommitSkewWindow   int64         // Max revision lead allowed before completion briefly waits (default 128)
-	WriteCommitSkewMaxWait  time.Duration // Max delay before publishing a far-ahead completion (default 2ms)
 
 	// Watch system tuning (C3)
 	WatcherEventBufferSize              int           // Capacity of each watcher's event channel (default 2048)
@@ -151,11 +149,10 @@ type Options struct {
 	RegistryTTL               time.Duration // How long an instance counts as a live peer after its last heartbeat (default 1h)
 
 	// Revision sequencer tuning (C5)
-	SequenceBumpSize        int64         // How much to increment the sequence when bumping (default 100000)
-	SequenceBumpThreshold   int64         // How close to upperBound before triggering a bump (default 50000)
-	WatermarkSyncInterval   time.Duration // How often the watermark is synced to the database (default 100ms)
-	StuckWatermarkThreshold int64         // Pending heap size above which we check for stuck watermark (default 100)
-	StuckWatermarkTimeout   time.Duration // How long the watermark must be stuck before recovery (default 5s)
+	SequenceBumpSize      int64         // How much to increment the sequence when bumping (default 100000)
+	SequenceBumpThreshold int64         // How close to upperBound before triggering a bump (default 50000)
+	WatermarkSyncInterval time.Duration // How often the watermark is synced to the database (default 100ms)
+	StuckWatermarkTimeout time.Duration // How long the watermark must be stuck before recovery (default 5s)
 
 	// Compaction tuning (C6)
 	CompactionInterval time.Duration // How often the background compaction worker runs (default 3s)
@@ -379,7 +376,6 @@ func NewServer(opts *Options) (*Server, error) {
 		concreteStore.sequenceBumpSize = opts.SequenceBumpSize
 		concreteStore.sequenceBumpThreshold = opts.SequenceBumpThreshold
 		concreteStore.watermarkSyncInterval = opts.WatermarkSyncInterval
-		concreteStore.stuckWatermarkThreshold = opts.StuckWatermarkThreshold
 		concreteStore.stuckWatermarkTimeout = opts.StuckWatermarkTimeout
 		concreteStore.sequencerBatchSize = opts.SequencerBatchSize
 		concreteStore.compactionBatchSize = opts.CompactionBatchSize

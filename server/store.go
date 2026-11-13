@@ -285,11 +285,10 @@ type Store struct {
 	compactionMapFallbacks atomic.Int64
 
 	// Configurable revision sequencer parameters (set from Server.opts before Open)
-	sequenceBumpSize        int64         // Sequence bump increment (0 = use package default)
-	sequenceBumpThreshold   int64         // How close to upperBound before bumping (0 = use package default)
-	watermarkSyncInterval   time.Duration // Watermark sync interval (0 = use package default)
-	stuckWatermarkThreshold int64         // Stuck watermark pending heap threshold (0 = use package default)
-	stuckWatermarkTimeout   time.Duration // Stuck watermark timeout (0 = use package default)
+	sequenceBumpSize      int64         // Sequence bump increment (0 = use package default)
+	sequenceBumpThreshold int64         // How close to upperBound before bumping (0 = use package default)
+	watermarkSyncInterval time.Duration // Watermark sync interval (0 = use package default)
+	stuckWatermarkTimeout time.Duration // Stuck watermark timeout (0 = use package default)
 
 	// Configurable sequencer parameters (set from Server.opts before Open, threaded to SequenceManager)
 	sequencerBatchSize uint64 // Sequence IDs allocated per batch from PostgreSQL (0 = use package default)
