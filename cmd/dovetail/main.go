@@ -71,11 +71,13 @@ const (
 	// as block profiling: about 3% of CPU at 1-in-100 under heavy write load.
 	defaultMutexProfileFraction = 0
 
-	// defaultGCPercent is the target GC percentage (GOGC). 100 is Go's
-	// default: the GC triggers when newly allocated memory equals the
-	// amount of live heap after the previous collection. Higher values
-	// reduce GC frequency at the cost of increased peak memory.
-	defaultGCPercent = 100
+	// defaultGCPercent is the target GC percentage (GOGC): the GC triggers
+	// when newly allocated memory reaches this percentage of the live heap
+	// after the previous collection (Go's default is 100). Under heavy write
+	// load most of Dovetail's GC work is scanning the stacks of in-flight
+	// request goroutines, so collecting less often is the largest CPU saving
+	// available; the auto-derived --mem-limit bounds the heap that costs.
+	defaultGCPercent = 800
 )
 
 // Version information set by goreleaser ldflags
@@ -771,8 +773,8 @@ func main() {
 	rootCmd.Flags().IntVar(&slowRequestLogRate, "slow-request-log-rate", 100, "Log every Nth slow request to reduce log volume (default: 100)")
 
 	// GC tuning flags (C19)
-	rootCmd.Flags().IntVar(&gcPercent, "gc-percent", defaultGCPercent, "Target GC percentage (GOGC). Higher values reduce GC frequency at the cost of more memory. 100 is Go's default. (default: 100)")
-	rootCmd.Flags().Int64Var(&memLimit, "mem-limit", 8*1024*1024*1024, "Soft memory limit in bytes (GOMEMLIMIT). Defaults to 8 GiB to cap the watch-load heap/RSS spike. -1 = auto-derive (tiered 70/75/80% of min(host RAM, cgroup limit), floor 6 GiB, cap 64 GiB), which also honors the GOMEMLIMIT env var; 0 = disabled; >0 = explicit. (default: 8589934592 = 8 GiB)")
+	rootCmd.Flags().IntVar(&gcPercent, "gc-percent", defaultGCPercent, "Target GC percentage (GOGC). Higher values reduce GC frequency at the cost of more memory; --mem-limit bounds the heap. Go's default is 100. (default: 800)")
+	rootCmd.Flags().Int64Var(&memLimit, "mem-limit", memLimitAuto, "Soft memory limit in bytes (GOMEMLIMIT). -1 = auto-derive (tiered 70/75/80% of min(host RAM, cgroup limit), floor 6 GiB, cap 64 GiB), which also honors the GOMEMLIMIT env var; 0 = disabled; >0 = explicit. Set it explicitly when the host's memory is shared, for example with PostgreSQL. (default: -1 = auto)")
 
 	// Connection pool lifetime/health flags (C9)
 	rootCmd.Flags().StringVar(&poolMaxConnLifetime, "pool-max-conn-lifetime", "30m", "Max lifetime of a connection before replacement (default: 30m)")

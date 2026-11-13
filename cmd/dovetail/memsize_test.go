@@ -289,9 +289,9 @@ func TestResolveMemoryDefaults_GoEnvPrecedence(t *testing.T) {
 		assert.LessOrEqual(t, gotMem, memLimitCap)
 	})
 
-	// The flag's real default is a concrete 8 GiB (not memLimitAuto), so these
-	// cases exercise the actual "operator did not set --mem-limit" path — where a
-	// GOMEMLIMIT env var was previously shadowed by the concrete default.
+	// A concrete flag default (the flag defaulted to 8 GiB before it defaulted
+	// to auto): an unset --mem-limit must still let a GOMEMLIMIT env var win
+	// over it, rather than shadow it.
 	flagDefault := 8 * gib
 
 	t.Run("GOMEMLIMIT env beats the concrete default when flag not set", func(t *testing.T) {

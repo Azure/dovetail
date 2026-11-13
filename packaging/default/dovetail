@@ -451,16 +451,18 @@
 # =============================================================================
 
 # Target GC percentage (GOGC). Controls how aggressively the garbage collector
-# runs. 100 is Go's default: GC triggers when newly allocated memory equals the
-# live heap from the previous collection. Higher values (e.g. 200) reduce GC
-# frequency — halving CPU spent on GC — at the cost of increased peak memory.
+# runs: GC triggers when newly allocated memory reaches this percentage of the
+# live heap from the previous collection (default: 800; Go's own default is
+# 100). Higher values collect less often at the cost of more peak memory, which
+# --mem-limit bounds. Lower it on small or shared hosts.
 # CLI flag: --gc-percent
-#DOVETAIL_GC_PERCENT=100
+#DOVETAIL_GC_PERCENT=800
 
-# Soft memory limit in bytes (GOMEMLIMIT). When set, the runtime keeps total
-# Go memory usage near this limit by triggering GC more aggressively as the
-# limit is approached. Set to ~80-90% of the container memory limit for best
-# results. 0 = disabled.
+# Soft memory limit in bytes (GOMEMLIMIT). The runtime keeps total Go memory
+# usage near this limit by triggering GC more aggressively as the limit is
+# approached. -1 (default) derives it from host RAM or the cgroup limit (70-80%,
+# at least 6 GiB, at most 64 GiB); set it explicitly when the host's memory is
+# shared, for example with PostgreSQL. 0 = disabled.
 # CLI flag: --mem-limit
 #DOVETAIL_MEM_LIMIT=6442450944
 

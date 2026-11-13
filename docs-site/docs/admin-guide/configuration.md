@@ -270,17 +270,22 @@ backstop and compatibility limitations.
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--gc-percent` | `DOVETAIL_GC_PERCENT` | `100` | Target GC percentage (`GOGC`). Higher values reduce GC frequency at the cost of more memory. Precedence: `--gc-percent` / `DOVETAIL_GC_PERCENT` > the native `GOGC` env var > the `100` default. `GOGC=off` disables GC. |
-| `--mem-limit` | `DOVETAIL_MEM_LIMIT` | `-1` (auto) | Soft memory limit in bytes (`GOMEMLIMIT`). `-1` = auto-derive a tiered fraction of `min(host RAM, cgroup limit)` — 70% ≤ 8 GiB, 75% ≤ 32 GiB, 80% above — floored at 6 GiB and **capped at 64 GiB**; `0` = disabled; `>0` = explicit bytes. Precedence: `--mem-limit` / `DOVETAIL_MEM_LIMIT` > the native `GOMEMLIMIT` env var (accepts `1GiB`, `512MiB`, `off`, or plain bytes) > auto-derivation. Set explicitly to ~80–90% of the container memory limit if you want to override auto-sizing. |
+| `--gc-percent` | `DOVETAIL_GC_PERCENT` | `800` | Target GC percentage (`GOGC`). Higher values reduce GC frequency at the cost of more memory; `--mem-limit` bounds the heap. Go's own default is `100`. Precedence: `--gc-percent` / `DOVETAIL_GC_PERCENT` > the native `GOGC` env var > the `800` default. `GOGC=off` disables GC. |
+| `--mem-limit` | `DOVETAIL_MEM_LIMIT` | `-1` (auto) | Soft memory limit in bytes (`GOMEMLIMIT`). `-1` = auto-derive a tiered fraction of `min(host RAM, cgroup limit)` — 70% ≤ 8 GiB, 75% ≤ 32 GiB, 80% above — floored at 6 GiB and **capped at 64 GiB**; `0` = disabled; `>0` = explicit bytes. Precedence: `--mem-limit` / `DOVETAIL_MEM_LIMIT` > the native `GOMEMLIMIT` env var (accepts `1GiB`, `512MiB`, `off`, or plain bytes) > auto-derivation. Set explicitly to ~80–90% of the container memory limit if you want to override auto-sizing, and set it explicitly when Dovetail shares its host with PostgreSQL: auto-sizing does not account for PostgreSQL's memory. |
 
-:::tip Raise `--gc-percent` for write-heavy, high-concurrency deployments
+:::tip `--gc-percent` and `--mem-limit` under heavy write load
 At tens of thousands of concurrent writers, garbage collection becomes the largest limit on write
 throughput: tracing the stacks of hundreds of thousands of request goroutines and mark assists in
-the write path take most of the CPU the server spends. Raising `--gc-percent` trades memory for
+the write path take most of the CPU the server spends. The `800` default trades memory for
 throughput, and `--mem-limit` (auto-derived by default) keeps the heap bounded by forcing collection
-as it approaches the limit.
+as it approaches the limit. A low limit overrides a high `--gc-percent`: with an 8 GiB limit,
+`--gc-percent` values from `400` to `3200` all gave the same write throughput.
 
-Measured on a 64-core Dovetail host (CAS writes, PostgreSQL 18 with a synchronous standby):
+Measured on a 48-core Dovetail host at 131,072 clients (CAS writes, PostgreSQL 18 with a synchronous
+standby, 64 GiB limit): `--gc-percent` `400` gave 353k ops/s at about 12 GiB of Dovetail memory, `800`
+gave 383k at about 25 GiB, and `1600` gave 387k at about 48 GiB. With an 8 GiB limit it gave 306k.
+
+Earlier, on a 64-core Dovetail host (CAS writes, PostgreSQL 18 with a synchronous standby):
 
 | `--gc-percent` | Writes at 32,768 clients | Writes at 262,144 clients | Dovetail memory at 262,144 clients |
 |:---|:---|:---|:---|
@@ -289,11 +294,10 @@ Measured on a 64-core Dovetail host (CAS writes, PostgreSQL 18 with a synchronou
 | `400` | 225k ops/s | 201k ops/s | about 19 GiB |
 | `800` | 235k ops/s | 212k ops/s | about 36 GiB |
 
-`400` is a good starting point when the host has memory to spare. It also cut the server's CPU from
-about 34–44 cores to 23–27 at the same load. Memory grows roughly in proportion to the setting and
-to the number of concurrent requests, so size the container for it, or set `--mem-limit` explicitly
-below the container limit. Small deployments and clusters with few concurrent clients see little
-benefit and should keep the default.
+Memory grows roughly in proportion to the setting and to the number of concurrent requests, so
+size the container for it, or set `--mem-limit` explicitly below the container limit. On a small
+host, or one shared with PostgreSQL, set `--mem-limit` explicitly or lower `--gc-percent` (for
+example to `100`); clusters with few concurrent clients see little benefit from a high setting.
 :::
 
 ### Connection Pool Lifetime & Health Flags
