@@ -262,8 +262,8 @@ backstop and compatibility limitations.
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--block-profile-rate` | `DOVETAIL_BLOCK_PROFILE_RATE` | `1000000` | Nanosecond threshold for block profiling; events shorter than this are not recorded. |
-| `--mutex-profile-fraction` | `DOVETAIL_MUTEX_PROFILE_FRACTION` | `100` | 1-in-N sampling rate for mutex contention profiling. |
+| `--block-profile-rate` | `DOVETAIL_BLOCK_PROFILE_RATE` | `0` | Nanosecond threshold for block profiling; events shorter than this are not recorded. `0` disables it. Enable it (for example `1000000`, 1ms) only while debugging: under heavy write load it costs a few percent of CPU. |
+| `--mutex-profile-fraction` | `DOVETAIL_MUTEX_PROFILE_FRACTION` | `0` | 1-in-N sampling rate for mutex contention profiling. `0` disables it. Enable it (for example `100`) only while debugging: under heavy write load it costs a few percent of CPU. |
 | `--slow-request-log-rate` | `DOVETAIL_SLOW_REQUEST_LOG_RATE` | `100` | Log every Nth slow request to reduce log volume. |
 
 ### Runtime Tuning Flags

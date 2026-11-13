@@ -426,12 +426,14 @@
 # =============================================================================
 
 # Nanosecond threshold for block profiling; events shorter than this are not
-# recorded. Lower values capture more events at higher overhead (default: 1ms).
+# recorded, and 0 disables it (default: 0). Enable it only while debugging,
+# for example at 1ms: under heavy write load it costs a few percent of CPU.
 # CLI flag: --block-profile-rate
 #DOVETAIL_BLOCK_PROFILE_RATE=1000000
 
-# 1-in-N sampling rate for mutex contention profiling. Higher values reduce
-# overhead but capture fewer events (default: 100).
+# 1-in-N sampling rate for mutex contention profiling; 0 disables it
+# (default: 0). Enable it only while debugging, for example at 100: under
+# heavy write load it costs a few percent of CPU.
 # CLI flag: --mutex-profile-fraction
 #DOVETAIL_MUTEX_PROFILE_FRACTION=100
 

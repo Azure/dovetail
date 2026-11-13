@@ -60,14 +60,16 @@ const (
 	// bursty hot prefixes via --watcher-event-buffer-size.
 	defaultWatcherEventBufferSize = 512
 
-	// defaultBlockProfileRate is the nanosecond threshold for block profiling.
-	// Events shorter than this are not recorded. 1ms keeps profiling useful
-	// while avoiding the massive overhead of sub-microsecond recording.
-	defaultBlockProfileRate = 1_000_000 // 1ms
+	// defaultBlockProfileRate is the nanosecond threshold for block profiling;
+	// 0 disables it. Recording unwinds the blocked goroutine's stack, which
+	// under heavy write load (100k+ in-flight requests) cost about 3% of CPU
+	// even at a 1ms threshold, so it is off unless enabled for debugging.
+	defaultBlockProfileRate = 0
 
 	// defaultMutexProfileFraction is the 1-in-N sampling rate for mutex
-	// contention profiling. 100 means ~1% of contention events are recorded.
-	defaultMutexProfileFraction = 100
+	// contention profiling; 0 disables it. Off by default for the same reason
+	// as block profiling: about 3% of CPU at 1-in-100 under heavy write load.
+	defaultMutexProfileFraction = 0
 
 	// defaultGCPercent is the target GC percentage (GOGC). 100 is Go's
 	// default: the GC triggers when newly allocated memory equals the
@@ -764,8 +766,8 @@ func main() {
 	rootCmd.Flags().StringVar(&rangeRequestMaxTimeout, "range-request-max-timeout", "0", "Maximum timeout for unary Range RPCs, including client deadlines (0 = disabled)")
 
 	// Profiling and logging flags (C16/C17)
-	rootCmd.Flags().IntVar(&blockProfileRate, "block-profile-rate", defaultBlockProfileRate, "Nanosecond threshold for block profiling; events shorter than this are not recorded (default: 1000000)")
-	rootCmd.Flags().IntVar(&mutexProfileFraction, "mutex-profile-fraction", defaultMutexProfileFraction, "1-in-N sampling rate for mutex contention profiling (default: 100)")
+	rootCmd.Flags().IntVar(&blockProfileRate, "block-profile-rate", defaultBlockProfileRate, "Nanosecond threshold for block profiling; events shorter than this are not recorded; 0 disables (default: 0)")
+	rootCmd.Flags().IntVar(&mutexProfileFraction, "mutex-profile-fraction", defaultMutexProfileFraction, "1-in-N sampling rate for mutex contention profiling; 0 disables (default: 0)")
 	rootCmd.Flags().IntVar(&slowRequestLogRate, "slow-request-log-rate", 100, "Log every Nth slow request to reduce log volume (default: 100)")
 
 	// GC tuning flags (C19)
