@@ -78,18 +78,41 @@ func setRevisionTimeouts(ctx context.Context, tx pgx.Tx, limits backend.Revision
 	if err := limits.Validate(); err != nil {
 		return err
 	}
-	for _, setting := range []struct {
-		name     string
-		duration time.Duration
-	}{
+	// The six statements go out as one pipelined batch rather than a round
+	// trip each. Each SET still runs before the SHOW that verifies it, in the
+	// same order, and every result is checked before the transaction is used.
+	settings := []revisionTimeoutSetting{
 		{"statement_timeout", limits.StatementTimeout}, {"idle_in_transaction_session_timeout", limits.IdleTimeout},
-	} {
+	}
+	batch := &pgx.Batch{}
+	for _, setting := range settings {
 		value := strconv.FormatInt(setting.duration.Milliseconds(), 10)
-		if _, err := tx.Exec(ctx, `SET LOCAL `+setting.name+` = '`+value+`ms'`); err != nil {
+		batch.Queue(`SET LOCAL ` + setting.name + ` = '` + value + `ms'`)
+		batch.Queue(`SHOW ` + setting.name)
+	}
+	batch.Queue(`SET LOCAL synchronous_commit = '` + string(durability) + `'`)
+	batch.Queue(`SHOW synchronous_commit`)
+	results := tx.SendBatch(ctx, batch)
+	err := checkRevisionTimeouts(results, settings, durability)
+	if closeErr := results.Close(); err == nil && closeErr != nil {
+		err = closeErr
+	}
+	return err
+}
+
+type revisionTimeoutSetting struct {
+	name     string
+	duration time.Duration
+}
+
+// checkRevisionTimeouts reads setRevisionTimeouts' batch results in order.
+func checkRevisionTimeouts(results pgx.BatchResults, settings []revisionTimeoutSetting, durability revisionCommitDurability) error {
+	for _, setting := range settings {
+		if _, err := results.Exec(); err != nil {
 			return fmt.Errorf("set revision timeout: %w", err)
 		}
 		var actual string
-		if err := tx.QueryRow(ctx, `SHOW `+setting.name).Scan(&actual); err != nil {
+		if err := results.QueryRow().Scan(&actual); err != nil {
 			return err
 		}
 		// PostgreSQL returns units; some compatible engines return bare ms.
@@ -98,11 +121,11 @@ func setRevisionTimeouts(ctx context.Context, tx pgx.Tx, limits backend.Revision
 			return fmt.Errorf("unverified revision timeout %s", setting.name)
 		}
 	}
-	if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = '`+string(durability)+`'`); err != nil {
+	if _, err := results.Exec(); err != nil {
 		return err
 	}
 	var actual string
-	if err := tx.QueryRow(ctx, `SHOW synchronous_commit`).Scan(&actual); err != nil {
+	if err := results.QueryRow().Scan(&actual); err != nil {
 		return err
 	}
 	if actual != string(durability) {
