@@ -158,8 +158,6 @@ var (
 	writeMaxRetries         int
 	writeMaxInflightBatches int
 	writeBatchTimeout       string
-	writeCommitSkewWindow   int64
-	writeCommitSkewMaxWait  string
 	// Watch system tuning (C3)
 	watcherEventBufferSize       int
 	watchSendWorkers             int
@@ -177,11 +175,10 @@ var (
 	registryCleanupInterval   string
 	registryTTL               string
 	// Revision sequencer tuning (C5)
-	sequenceBumpSize        int64
-	sequenceBumpThreshold   int64
-	watermarkSyncInterval   string
-	stuckWatermarkThreshold int64
-	stuckWatermarkTimeout   string
+	sequenceBumpSize      int64
+	sequenceBumpThreshold int64
+	watermarkSyncInterval string
+	stuckWatermarkTimeout string
 	// Compaction tuning (C6)
 	compactionInterval string
 	compactionGap      int64
@@ -331,8 +328,8 @@ var envVarBindings = []envVarBinding{
 	{flag: "write-max-retries", envVar: "DOVETAIL_WRITE_MAX_RETRIES"},
 	{flag: "write-max-inflight-batches", envVar: "DOVETAIL_WRITE_MAX_INFLIGHT_BATCHES"},
 	{flag: "write-batch-timeout", envVar: "DOVETAIL_WRITE_BATCH_TIMEOUT"},
-	{flag: "write-commit-skew-window", envVar: "DOVETAIL_WRITE_COMMIT_SKEW_WINDOW"},
-	{flag: "write-commit-skew-max-wait", envVar: "DOVETAIL_WRITE_COMMIT_SKEW_MAX_WAIT"},
+	{flag: "write-commit-skew-window", envVar: "DOVETAIL_WRITE_COMMIT_SKEW_WINDOW"},     // deprecated no-op
+	{flag: "write-commit-skew-max-wait", envVar: "DOVETAIL_WRITE_COMMIT_SKEW_MAX_WAIT"}, // deprecated no-op
 
 	// Watch system tuning (C3)
 	{flag: "watcher-event-buffer-size", envVar: "DOVETAIL_WATCHER_EVENT_BUFFER_SIZE"},
@@ -358,7 +355,7 @@ var envVarBindings = []envVarBinding{
 	{flag: "sequence-bump-size", envVar: "DOVETAIL_SEQUENCE_BUMP_SIZE"},
 	{flag: "sequence-bump-threshold", envVar: "DOVETAIL_SEQUENCE_BUMP_THRESHOLD"},
 	{flag: "watermark-sync-interval", envVar: "DOVETAIL_WATERMARK_SYNC_INTERVAL"},
-	{flag: "stuck-watermark-threshold", envVar: "DOVETAIL_STUCK_WATERMARK_THRESHOLD"},
+	{flag: "stuck-watermark-threshold", envVar: "DOVETAIL_STUCK_WATERMARK_THRESHOLD"}, // deprecated no-op
 	{flag: "stuck-watermark-timeout", envVar: "DOVETAIL_STUCK_WATERMARK_TIMEOUT"},
 
 	// Compaction tuning (C6)
@@ -461,21 +458,27 @@ func (v *ignoredFlagValue) String() string     { return v.value }
 func (v *ignoredFlagValue) Set(s string) error { v.value = s; return nil }
 func (v *ignoredFlagValue) Type() string       { return "string" }
 
-// registerRemovedWatchFlags keeps the flags of the removed watch-index
-// polling path (--watch-index-polling, --watch-sync-timeout) registered as
-// hidden, deprecated no-ops, so existing command lines and environment
-// variables still start the server. Any value is accepted and ignored;
-// --watch-index-polling may be given without a value like the former bool.
-func registerRemovedWatchFlags(fs *pflag.FlagSet) {
-	removed := []struct{ name, noOptDefVal string }{
-		{name: "watch-index-polling", noOptDefVal: "true"},
-		{name: "watch-sync-timeout"},
+// registerRemovedFlags keeps removed flags registered as hidden, deprecated
+// no-ops, so existing command lines and environment variables still start
+// the server. Any value is accepted and ignored. They are the flags of the
+// removed watch-index polling path (--watch-index-polling, which may be
+// given without a value like the former bool, and --watch-sync-timeout) and
+// tuning flags the fenced write path never read (--write-commit-skew-window,
+// --write-commit-skew-max-wait, --stuck-watermark-threshold).
+func registerRemovedFlags(fs *pflag.FlagSet) {
+	const unread = "the fenced write path never read it; this flag is ignored"
+	removed := []struct{ name, noOptDefVal, reason string }{
+		{name: "watch-index-polling", noOptDefVal: "true", reason: "live watches always read kv_events; this flag is ignored"},
+		{name: "watch-sync-timeout", reason: "live watches always read kv_events; this flag is ignored"},
+		{name: "write-commit-skew-window", reason: unread},
+		{name: "write-commit-skew-max-wait", reason: unread},
+		{name: "stuck-watermark-threshold", reason: unread},
 	}
 	for _, r := range removed {
 		f := fs.VarPF(&ignoredFlagValue{}, r.name, "", "Removed; accepted and ignored")
 		f.NoOptDefVal = r.noOptDefVal
 		// Errors are impossible here: the flag was just registered.
-		_ = fs.MarkDeprecated(r.name, "live watches always read kv_events; this flag is ignored")
+		_ = fs.MarkDeprecated(r.name, r.reason)
 		_ = fs.MarkHidden(r.name)
 	}
 }
@@ -716,8 +719,6 @@ func main() {
 	rootCmd.Flags().IntVar(&writeMaxRetries, "write-max-retries", 10, "Max retries for write conflicts (default: 10)")
 	rootCmd.Flags().IntVar(&writeMaxInflightBatches, "write-max-inflight-batches", 10, "Max concurrent in-flight batches per executor (default: 10)")
 	rootCmd.Flags().StringVar(&writeBatchTimeout, "write-batch-timeout", "30s", "Context timeout for executing a single batch group (default: 30s)")
-	rootCmd.Flags().Int64Var(&writeCommitSkewWindow, "write-commit-skew-window", 128, "Max revision lead allowed before completion briefly waits (default: 128)")
-	rootCmd.Flags().StringVar(&writeCommitSkewMaxWait, "write-commit-skew-max-wait", "2ms", "Max delay before publishing a far-ahead completion (default: 2ms)")
 
 	// Watch system tuning flags (C3)
 	rootCmd.Flags().IntVar(&watcherEventBufferSize, "watcher-event-buffer-size", defaultWatcherEventBufferSize, "Capacity of each watcher's event channel (default: 512)")
@@ -736,13 +737,12 @@ func main() {
 	rootCmd.Flags().StringVar(&registryHeartbeatInterval, "registry-heartbeat-interval", "10s", "How often each instance refreshes its liveness heartbeat used for compaction acknowledgement (default: 10s)")
 	rootCmd.Flags().StringVar(&registryCleanupInterval, "registry-cleanup-interval", "30s", "How often stale compaction acknowledgement rows of stopped instances are removed (default: 30s)")
 	rootCmd.Flags().StringVar(&registryTTL, "registry-ttl", "1h", "How long an instance counts as a live peer for compaction acknowledgement after its last heartbeat (default: 1h)")
-	registerRemovedWatchFlags(rootCmd.Flags())
+	registerRemovedFlags(rootCmd.Flags())
 
 	// Revision sequencer tuning flags (C5)
 	rootCmd.Flags().Int64Var(&sequenceBumpSize, "sequence-bump-size", 100000, "How much to increment the sequence when bumping (default: 100000)")
 	rootCmd.Flags().Int64Var(&sequenceBumpThreshold, "sequence-bump-threshold", 50000, "How close to upperBound before triggering a bump (default: 50000)")
 	rootCmd.Flags().StringVar(&watermarkSyncInterval, "watermark-sync-interval", "20ms", "Durable revision discovery poll interval (default: 20ms)")
-	rootCmd.Flags().Int64Var(&stuckWatermarkThreshold, "stuck-watermark-threshold", 100, "Pending heap size above which we check for stuck watermark (default: 100)")
 	rootCmd.Flags().StringVar(&stuckWatermarkTimeout, "stuck-watermark-timeout", "5s", "How long the watermark must be stuck before recovery (default: 5s)")
 
 	// Compaction tuning flags (C6)
@@ -947,10 +947,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	writeBatchTimeoutDuration, err := parseDuration("write-batch-timeout", writeBatchTimeout)
-	if err != nil {
-		return err
-	}
-	writeCommitSkewMaxWaitDuration, err := parseDuration("write-commit-skew-max-wait", writeCommitSkewMaxWait)
 	if err != nil {
 		return err
 	}
@@ -1291,8 +1287,6 @@ func runServer(cmd *cobra.Command, args []string) error {
 		WriteMaxRetries:         writeMaxRetries,
 		WriteMaxInflightBatches: writeMaxInflightBatches,
 		WriteBatchTimeout:       writeBatchTimeoutDuration,
-		WriteCommitSkewWindow:   writeCommitSkewWindow,
-		WriteCommitSkewMaxWait:  writeCommitSkewMaxWaitDuration,
 		// Watch system tuning (C3)
 		WatcherEventBufferSize:              watcherEventBufferSize,
 		WatchSendWorkers:                    watchSendWorkers,
@@ -1315,11 +1309,10 @@ func runServer(cmd *cobra.Command, args []string) error {
 		RegistryCleanupInterval:   regCleanupDuration,
 		RegistryTTL:               regTTLDuration,
 		// Revision sequencer tuning (C5)
-		SequenceBumpSize:        sequenceBumpSize,
-		SequenceBumpThreshold:   sequenceBumpThreshold,
-		WatermarkSyncInterval:   wmSyncDuration,
-		StuckWatermarkThreshold: stuckWatermarkThreshold,
-		StuckWatermarkTimeout:   stuckWmTimeoutDuration,
+		SequenceBumpSize:      sequenceBumpSize,
+		SequenceBumpThreshold: sequenceBumpThreshold,
+		WatermarkSyncInterval: wmSyncDuration,
+		StuckWatermarkTimeout: stuckWmTimeoutDuration,
 		// Compaction tuning (C6)
 		CompactionInterval: compactionIntervalDuration,
 		CompactionGap:      compactionGap,

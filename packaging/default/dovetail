@@ -365,9 +365,10 @@
 # CLI flag: --watermark-sync-interval
 #DOVETAIL_WATERMARK_SYNC_INTERVAL=100ms
 
-# Pending heap size above which we check for stuck watermark.
-# CLI flag: --stuck-watermark-threshold
-#DOVETAIL_STUCK_WATERMARK_THRESHOLD=100
+# DOVETAIL_STUCK_WATERMARK_THRESHOLD / --stuck-watermark-threshold,
+# DOVETAIL_WRITE_COMMIT_SKEW_WINDOW / --write-commit-skew-window and
+# DOVETAIL_WRITE_COMMIT_SKEW_MAX_WAIT / --write-commit-skew-max-wait are
+# deprecated and ignored.
 
 # How long the watermark must be stuck before recovery (Go duration syntax).
 # CLI flag: --stuck-watermark-timeout
