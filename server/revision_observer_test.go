@@ -323,3 +323,52 @@ func TestRevisionObserverBarrierClose(t *testing.T) {
 	}
 	require.Error(t, <-result)
 }
+
+// AdvanceVisible raises the visible revision only for the current healthy
+// term, never backwards and never past its reservation, and wakes waiters.
+func TestRevisionObserverAdvanceVisible(t *testing.T) {
+	t.Parallel()
+	p := &observationTestProvider{d: observerTestDiscovery()}
+	o, err := NewRevisionObserver(p, RevisionObserverOptions{Interval: time.Hour})
+	require.NoError(t, err)
+	defer o.Close()
+	require.NoError(t, o.Start(t.Context()))
+	token, reserved := p.d.State.Token, p.d.State.ReservedThrough
+	require.Greater(t, reserved, int64(103))
+
+	waited := make(chan error, 1)
+	go func() { waited <- o.WaitForRevision(t.Context(), 103) }()
+	o.AdvanceVisible(backend.RevisionToken{Epoch: token.Epoch + 1, Owner: token.Owner}, 103)
+	o.AdvanceVisible(backend.RevisionToken{Epoch: token.Epoch, Owner: "other"}, 103)
+	require.Equal(t, int64(100), o.VisibleRevision(), "another term's publication is ignored")
+	o.AdvanceVisible(token, reserved+1)
+	require.Equal(t, int64(100), o.VisibleRevision(), "never past the reservation")
+	o.AdvanceVisible(token, 103)
+	require.Equal(t, int64(103), o.VisibleRevision())
+	select {
+	case err := <-waited:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter not woken")
+	}
+	o.AdvanceVisible(token, 102)
+	require.Equal(t, int64(103), o.VisibleRevision(), "never backwards")
+
+	// A load that read the database before the publication must not move
+	// the revision back.
+	require.NoError(t, o.Refresh(t.Context()))
+	require.Equal(t, int64(103), o.VisibleRevision())
+	p.mu.Lock()
+	p.d.State.VisibleRevision = 104
+	p.mu.Unlock()
+	require.NoError(t, o.Refresh(t.Context()))
+	require.Equal(t, int64(104), o.VisibleRevision())
+
+	// Unhealthy observations are left to Refresh.
+	p.mu.Lock()
+	p.err = errors.New("offline")
+	p.mu.Unlock()
+	require.Error(t, o.Refresh(t.Context()))
+	o.AdvanceVisible(token, 105)
+	require.Equal(t, int64(104), o.VisibleRevision())
+}

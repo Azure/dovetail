@@ -126,6 +126,7 @@ func NewRevisionController(manager backend.RevisionManager, options RevisionCont
 		StuckWatermarkTimeout: options.RecoveryDetection,
 		ReservationBlock:      options.InitialReservation,
 		OnHorizonStall:        options.OnHorizonStall,
+		OnPublished:           c.observer.AdvanceVisible,
 		OnRecoveryRequest: func(event FencedRevisionRecoveryRequest) {
 			select {
 			case c.recovery <- event:
