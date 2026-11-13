@@ -45,6 +45,11 @@ type RevisionObserver struct {
 	snapshot        atomic.Pointer[revisionObservation]
 	refreshGate     chan struct{}
 	refreshNotify   chan struct{}
+	// loadedVisible is the visible revision of the last accepted load,
+	// before any AdvanceVisible. Loads are validated against it, since an
+	// advance may run ahead of what the database showed. Guarded by
+	// refreshGate.
+	loadedVisible int64
 	mu              sync.Mutex
 	generation      chan struct{}
 	subscribers     map[<-chan struct{}]chan struct{}
@@ -134,8 +139,13 @@ func (o *RevisionObserver) Refresh(ctx context.Context) error {
 	}
 	fatal := false
 	if err == nil {
-		err = validateRevisionDiscovery(d, old.discovery)
+		base := old.discovery
+		base.State.VisibleRevision = min(base.State.VisibleRevision, o.loadedVisible)
+		err = validateRevisionDiscovery(d, base)
 		fatal = err != nil
+		if err == nil {
+			o.loadedVisible = d.State.VisibleRevision
+		}
 	} else if errors.Is(err, backend.ErrSchemaIncomplete) {
 		fatal = true
 	}
@@ -147,6 +157,12 @@ func (o *RevisionObserver) Refresh(ctx context.Context) error {
 	if o.closed {
 		o.mu.Unlock()
 		return ErrRevisionObserverClosed
+	}
+	// AdvanceVisible may have moved past what this load read while it ran:
+	// keep the higher revision within the same term, so it never regresses.
+	if cur := o.snapshot.Load(); err == nil && cur.err == nil && cur.discovery.State.Token == d.State.Token &&
+		cur.discovery.State.VisibleRevision > d.State.VisibleRevision && cur.discovery.State.VisibleRevision <= d.State.ReservedThrough {
+		d.State.VisibleRevision = cur.discovery.State.VisibleRevision
 	}
 	o.snapshot.Store(&revisionObservation{discovery: d, err: err, fatal: fatal})
 	if d != old.discovery || err != nil || old.err != nil {
@@ -254,7 +270,32 @@ func (o *RevisionObserver) notifyLocked() {
 	}
 }
 
-// RequestRefresh coalesces notification hints; only Refresh can accept metadata.
+// AdvanceVisible accepts a watermark this process's sequencer has just
+// published durably for token: it raises the visible revision without a
+// load, so the leader's writers need not wait for the next one. It changes
+// nothing else and only acts within the current, healthy observation of the
+// same term, never past its reservation; a new term, a claim or readiness
+// change, and every other field still come only from Refresh.
+func (o *RevisionObserver) AdvanceVisible(token backend.RevisionToken, revision int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed {
+		return
+	}
+	cur := o.snapshot.Load()
+	s := cur.discovery.State
+	if cur.err != nil || cur.fatal || !s.Active || !s.Ready || s.Token != token ||
+		revision <= s.VisibleRevision || revision > s.ReservedThrough {
+		return
+	}
+	d := cur.discovery
+	d.State.VisibleRevision = revision
+	o.snapshot.Store(&revisionObservation{discovery: d})
+	o.notifyLocked()
+}
+
+// RequestRefresh coalesces notification hints; Refresh accepts all metadata
+// other than the leader's own publications (AdvanceVisible).
 func (o *RevisionObserver) RequestRefresh() {
 	select {
 	case <-o.ctx.Done():

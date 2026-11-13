@@ -75,6 +75,10 @@ type FencedRevisionSequencerOptions struct {
 	// must be a nonblocking notification: the extension retries with backoff
 	// until the horizon has advanced or the term ends.
 	OnHorizonStall func(need int64)
+	// OnPublished, when set, is called after a durable watermark publication
+	// with the term's token and the revision now visible, outside the
+	// sequencer's lock. It must not block or call back into the sequencer.
+	OnPublished func(token backend.RevisionToken, visible int64)
 }
 
 // fencedRevisionAdmission is a snapshot of a term's token and readiness.
@@ -747,6 +751,12 @@ func (s *FencedRevisionSequencer) MarkComplete(ctx context.Context, token backen
 	})
 	s.mu.Unlock()
 	err = s.manager.PublishRevisionWatermark(publicationCtx, token, target)
+	var published int64
+	defer func() {
+		if published > 0 && s.options.OnPublished != nil {
+			s.options.OnPublished(token, published)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.term != t || t.publication != p || !p.active || t.ctx.Err() != nil || !t.state.Ready || !t.state.Open || s.ctx.Err() != nil {
@@ -762,6 +772,7 @@ func (s *FencedRevisionSequencer) MarkComplete(ctx context.Context, token backen
 	}
 	s.finishPublicationLocked(t)
 	t.state.VisibleRevision = target
+	published = target
 	t.completed = trimCompletedThrough(t.completed, target)
 	n := 0
 	for n < len(t.pending) && t.pending[n].end-1 <= target {
