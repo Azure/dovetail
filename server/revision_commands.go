@@ -113,7 +113,11 @@ func (cq *CommandQueue) executeFencedBatchGroup(batch *BatchGroup) {
 		if start >= singlesUntil {
 			end = start + fencedSegmentLength(batch.commands[start:])
 		}
-		proceed, split := cq.executeFencedBatch(ctx, h, &BatchGroup{commands: batch.commands[start:end], keys: batch.keys})
+		segment := &BatchGroup{commands: batch.commands[start:end], keys: batch.keys}
+		if end == len(batch.commands) {
+			segment.committed = batch.committed
+		}
+		proceed, split := cq.executeFencedBatch(ctx, h, segment)
 		if split {
 			singlesUntil = end
 			continue
@@ -346,6 +350,11 @@ func (cq *CommandQueue) executeFencedBatch(ctx context.Context, h RevisionRuntim
 		maxRevision := revisions[len(revisions)-1]
 		revisions = nil
 		if err == nil {
+			// The batch has committed and its revisions are complete: give up
+			// its keys and in-flight slot before the visibility wait.
+			if batch.committed != nil {
+				batch.committed()
+			}
 			if err = store.WaitForRevision(ctx, maxRevision); err != nil {
 				broadcastError(batch, completionFailure(backend.RevisionOutcomeCommitted, err, "visibility", time.Now()))
 				responded = true

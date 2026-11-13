@@ -42,6 +42,14 @@ const (
 	// each, max concurrent batches = 80, within the default write pool of 100.
 	maxInFlightBatchesPerExecutor = 10
 
+	// visibilityWaitFactor bounds, per executor, the batches that have
+	// released their in-flight slot after committing and still wait for
+	// their revisions to become visible: visibilityWaitFactor times the
+	// in-flight limit. A batch that would exceed it keeps its slot until it
+	// is answered, so a stalled watermark stops the executor after a bounded
+	// number of committed, unanswered batches.
+	visibilityWaitFactor = 4
+
 	// goSchedThreshold is the batch size below which the drain loop yields the CPU
 	// once via runtime.Gosched() before flushing. This gives in-flight Submit() calls
 	// a chance to enqueue their commands, improving batch sizes under moderate load.
@@ -456,6 +464,13 @@ type Executor struct {
 	// This creates backpressure when the connection pool is exhausted,
 	// preventing unbounded goroutine accumulation waiting for DB connections.
 	inFlightSem chan struct{}
+	// visibilitySem bounds the committed batches that no longer hold an
+	// in-flight slot and wait for visibility; see visibilityWaitFactor.
+	visibilitySem chan struct{}
+	// batches counts batch goroutines, through their visibility wait, for
+	// shutdown: a committed batch leaves the key-ownership map before it is
+	// answered.
+	batches sync.WaitGroup
 
 	// flushBatchFn is set only by focused executor-loop tests.
 	flushBatchFn func()
@@ -466,7 +481,10 @@ type inFlightBatch struct {
 	keys map[string]struct{}
 	// ranges are the key intervals the batch reads or deletes as a whole.
 	ranges []keyRange
-	done   chan struct{}
+	// done closes when the batch gives up its keys: once its last segment
+	// has committed and its revisions are complete, before it waits for them
+	// to become visible, or when it ends without committing.
+	done chan struct{}
 }
 
 // NewCommandQueue creates a new command queue with round-robin distribution
@@ -539,11 +557,12 @@ func NewCommandQueue(s *Server, maxBatchSize, maxBatchWaitMs int) *CommandQueue 
 	for i := range numExecutors {
 		cmdSlicePtr := batchCommandsPool.Get().(*[]*QueuedCommand)
 		executor := &Executor{
-			id:          i,
-			queue:       cq,
-			inbox:       newCommandInbox(),
-			ctx:         ctx,
-			inFlightSem: make(chan struct{}, maxInflight),
+			id:            i,
+			queue:         cq,
+			inbox:         newCommandInbox(),
+			ctx:           ctx,
+			inFlightSem:   make(chan struct{}, maxInflight),
+			visibilitySem: make(chan struct{}, maxInflight*visibilityWaitFactor),
 			batch: &BatchGroup{
 				commands:    (*cmdSlicePtr)[:0], // Reset length, keep capacity
 				commandsPtr: cmdSlicePtr,        // Track original pointer for pool return
@@ -928,6 +947,7 @@ func (e *Executor) flushAndShutdown() {
 		e.flushBatch()
 	}
 	e.waitForInFlight()
+	e.batches.Wait()
 	closedErr := errors.New("command queue closed")
 	for _, qc := range rest {
 		qc.ResultCh <- CommandResult{Error: closedErr}
@@ -1231,9 +1251,41 @@ func (e *Executor) executeBatch() {
 
 	batchSize := int64(len(batchToExecute.commands))
 
+	// release gives up the batch's key ownership and its in-flight slot,
+	// once. A batch whose last segment committed calls it once its revisions
+	// are complete, before the visibility wait (see BatchGroup.committed);
+	// otherwise it runs when the batch ends.
+	// Ownership orders writers of a key by commit, which is all a later
+	// writer needs: it reads the committed row, allocates above it, and is
+	// answered only once its own, higher, revision is visible.
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			e.queue.releaseBatchKeys(thisBatch)
+			close(thisBatch.done)
+			<-e.inFlightSem
+		})
+	}
+	// committed never blocks: with no visibility-wait slot free, the batch
+	// keeps its in-flight slot and keys until it ends.
+	awaitingVisibility := false
+	batchToExecute.committed = func() {
+		if awaitingVisibility {
+			return
+		}
+		select {
+		case e.visibilitySem <- struct{}{}:
+			awaitingVisibility = true
+			release()
+		default:
+		}
+	}
+
 	// Execute in goroutine - wait only for batches with overlapping keys
 	// This allows non-overlapping batches to execute concurrently
+	e.batches.Add(1)
 	go func() {
+		defer e.batches.Done()
 		// Wait only for batches with overlapping keys
 		for _, done := range waitFor {
 			<-done
@@ -1248,10 +1300,12 @@ func (e *Executor) executeBatch() {
 			e.queue.metrics.batchesExecuted.Add(1)
 			e.queue.metrics.commandsProcessed.Add(batchSize)
 
-			// Release this batch's key ownership and signal completion so any
-			// batches waiting on an overlapping key can proceed.
-			e.queue.releaseBatchKeys(thisBatch)
-			close(thisBatch.done)
+			// Release key ownership and the in-flight slot if the batch did
+			// not commit, and its visibility-wait slot if it did.
+			release()
+			if awaitingVisibility {
+				<-e.visibilitySem
+			}
 
 			// Return the keys map and commands slice to pool after batch is done
 			// Clear the map before returning to avoid memory leaks
@@ -1267,7 +1321,6 @@ func (e *Executor) executeBatch() {
 		}()
 
 		e.queue.executeBatchGroup(batchToExecute)
-		<-e.inFlightSem
 	}()
 }
 
@@ -1304,6 +1357,11 @@ type BatchGroup struct {
 	commandsPtr *[]*QueuedCommand // Original pool pointer for proper return
 	keys        map[string]struct{}
 	ranges      []keyRange
+	// committed, when set, is called once the batch's last segment has
+	// committed and its revisions are complete, before the visibility wait.
+	// It releases the batch's key ownership and in-flight slot if a
+	// visibility-wait slot is free, and does not block.
+	committed func()
 }
 
 // broadcastError sends the same error to all commands in a batch and returns them to the pool.
