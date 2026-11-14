@@ -10,8 +10,7 @@ import (
 	"sync"
 	"time"
 
-	etcderrors "go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
-
+	"github.com/Azure/dovetail/pkg/etcderrors"
 	"github.com/Azure/dovetail/pkg/logger"
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
