@@ -3,7 +3,8 @@
 # Licensed under the MIT License.
 #
 # Usage: POSTGRES_CONTAINER=dovetail-postgres bash scripts/test-release-binaries-no-proto-override.sh
-# Requires Linux, native Go, GNU timeout, and a local Docker daemon using the
+# Requires Linux, native Go, a timeout(1) with GNU semantics (GNU coreutils or
+# uutils), and a local Docker daemon using the
 # same architecture and filesystem. The caller owns a RUNNING, DISPOSABLE
 # PostgreSQL container: postgres/postgres, database dovetail, port 5432.
 # Only PostgreSQL port 5432 may be published. No canonical Dovetail instance
@@ -33,8 +34,16 @@ for tool in go docker timeout mktemp mkdir rm grep cat uname id; do
     command -v "$tool" >/dev/null || fail "Required tool missing: $tool"
 done
 [[ $(timeout -k 2s 5s uname -s) == Linux ]] || fail 'This probe requires Linux.'
-timeout_version=$(timeout -k 2s 5s timeout --version)
-[[ $timeout_version == *'GNU coreutils'* ]] || fail 'GNU timeout is required.'
+# The probe relies on --kill-after, exit status 124 on expiry, and the
+# command's own status otherwise; GNU coreutils and uutils (Ubuntu's default
+# since 25.10) both provide them, so check the behaviour, not the vendor.
+timeout -k 2s 5s true || fail 'timeout -k must run a command that succeeds.'
+status=0
+timeout -k 1s 0.2s sleep 5 || status=$?
+[[ $status == 124 ]] || fail "timeout must exit 124 when the limit expires (got $status)."
+status=0
+timeout -k 2s 5s sh -c 'exit 7' || status=$?
+[[ $status == 7 ]] || fail "timeout must pass the command's exit status through (got $status)."
 [[ $# == 0 ]] || fail 'Configure POSTGRES_CONTAINER through the environment; no arguments are supported.'
 
 script_dir=${BASH_SOURCE[0]%/*}
