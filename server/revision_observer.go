@@ -40,16 +40,16 @@ type revisionObservation struct {
 // One process-wide poller serves all subscribers, including followers. Snapshot
 // values contain only scalars; callers cannot mutate retained state.
 type RevisionObserver struct {
-	provider        backend.RevisionDiscoveryProvider
-	options         RevisionObserverOptions
-	snapshot        atomic.Pointer[revisionObservation]
-	refreshGate     chan struct{}
-	refreshNotify   chan struct{}
+	provider      backend.RevisionDiscoveryProvider
+	options       RevisionObserverOptions
+	snapshot      atomic.Pointer[revisionObservation]
+	refreshGate   chan struct{}
+	refreshNotify chan struct{}
 	// loadedVisible is the visible revision of the last accepted load,
 	// before any AdvanceVisible. Loads are validated against it, since an
 	// advance may run ahead of what the database showed. Guarded by
 	// refreshGate.
-	loadedVisible int64
+	loadedVisible   int64
 	mu              sync.Mutex
 	generation      chan struct{}
 	subscribers     map[<-chan struct{}]chan struct{}
