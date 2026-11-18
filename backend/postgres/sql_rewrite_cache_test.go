@@ -66,6 +66,7 @@ func allRangeQueryShapes() []string {
 }
 
 func TestRangeLookupSQLCacheMatchesRewrite(t *testing.T) {
+	t.Parallel()
 	shapes := allRangeQueryShapes()
 	t.Logf("distinct Range SQL shapes: %d (cache bound %d)", len(shapes), sqlRewriteCacheMax)
 	require.Less(t, len(shapes), sqlRewriteCacheMax, "every Range shape fits in the cache")
@@ -119,6 +120,7 @@ func TestSQLRewriteCacheConcurrent(t *testing.T) {
 }
 
 func TestWritePrevRevisionCachedMatchesRewrite(t *testing.T) {
+	t.Parallel()
 	for _, track := range []bool{false, true} {
 		for _, n := range []int{1, fencedSetMinimum} {
 			events := make([]backend.EventWrite, n)
