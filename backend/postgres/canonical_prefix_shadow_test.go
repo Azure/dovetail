@@ -162,12 +162,12 @@ func cleanupCanonicalShadowTestKey(t *testing.T, be *Backend, key []byte) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, err := be.GetPool().Exec(ctx, `
-			DELETE FROM kv_key_leases WHERE key = $1;
-			DELETE FROM kv_latest WHERE key = $1;
-			DELETE FROM kv_events WHERE key = $1;
-		`, key)
-		require.NoError(t, err)
+		// One statement per Exec: with arguments, pgx uses the extended
+		// protocol, which rejects multiple commands in one statement.
+		for _, table := range []string{"kv_key_leases", "kv_latest", "kv_events"} {
+			_, err := be.GetPool().Exec(ctx, `DELETE FROM `+table+` WHERE key = $1`, key)
+			require.NoError(t, err, "clean up %s", table)
+		}
 	})
 }
 
