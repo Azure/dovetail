@@ -141,6 +141,8 @@ func (r *rangeTestBatchResults) QueryRow() pgx.Row {
 
 func (r *rangeTestBatchResults) Close() error { r.closes++; return nil }
 
+func (r *rangeTestBatchResults) Tx() pgx.Tx { return nil }
+
 func (tx *rangeTestTx) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
 	tx.commands = append(tx.commands, sql)
 	return &rangeTestRows{}, tx.queryErr

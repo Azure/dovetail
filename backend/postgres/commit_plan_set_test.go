@@ -156,6 +156,7 @@ func (r rowsResults) Exec() (pgconn.CommandTag, error) {
 func (rowsResults) Query() (pgx.Rows, error) { return nil, errors.New("unexpected Query") }
 func (rowsResults) QueryRow() pgx.Row        { return nil }
 func (rowsResults) Close() error             { return nil }
+func (rowsResults) Tx() pgx.Tx               { return nil }
 
 func sliceLen(v any) int {
 	switch s := v.(type) {

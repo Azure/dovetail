@@ -453,6 +453,7 @@ func (r revisionBatchError) Exec() (pgconn.CommandTag, error) { return pgconn.Co
 func (r revisionBatchError) Query() (pgx.Rows, error)         { return nil, r.err }
 func (r revisionBatchError) QueryRow() pgx.Row                { return revisionRowError(r) }
 func (r revisionBatchError) Close() error                     { return r.err }
+func (r revisionBatchError) Tx() pgx.Tx                       { return nil }
 func (t *revisionTx) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults {
 	if err := t.preflight(batch.Len(), true); err != nil {
 		return revisionBatchError{err}

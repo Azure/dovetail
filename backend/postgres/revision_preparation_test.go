@@ -212,6 +212,8 @@ func (r *replayBatchResults) QueryRow() pgx.Row {
 }
 func (r *replayBatchResults) Close() error { return nil }
 
+func (r *replayBatchResults) Tx() pgx.Tx { return nil }
+
 func (t *preparationTestTx) Query(context.Context, string, ...any) (pgx.Rows, error) {
 	t.queries++
 	if t.err != nil {
