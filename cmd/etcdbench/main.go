@@ -129,7 +129,7 @@ func main() {
 	flag.StringVar(&micro.Prefix, "micro-prefix", "/registry/micro/", "micro: benchmark-owned key prefix")
 	flag.BoolVar(&micro.Serializable, "micro-serializable", false, "micro/get: serializable instead of linearizable reads")
 	flag.IntVar(&micro.PreloadRevs, "micro-preload-revisions", 0, "micro/cas: revisions to write before measuring")
-	flag.IntVar(&micro.CASWatches, "micro-cas-watches", 0, "micro/cas: nested prefix watches matching every written key")
+	flag.IntVar(&micro.CASWatches, "micro-cas-watches", 0, "micro/cas: nested prefix watches matching every written key (opened by shard 0 only)")
 	flag.IntVar(&micro.PageLimit, "micro-page-limit", 500, "micro/paginate: page size")
 	flag.IntVar(&micro.Iterations, "micro-iterations", 20, "micro: full lists (paginate) or creates (watchcreate)")
 	flag.IntVar(&micro.IdlePrefixes, "micro-idle-prefixes", 100, "micro/watchlat: watched prefixes receiving no writes")
@@ -140,6 +140,11 @@ func main() {
 	flag.BoolVar(&micro.SeedOnly, "micro-seed-only", false, "micro: write the workload dataset and exit")
 	flag.BoolVar(&micro.SkipSeed, "micro-skip-seed", false, "micro: skip dataset writes (dataset from a prior --micro-seed-only run)")
 	flag.StringVar(&micro.Label, "micro-label", "", "micro: label copied into results")
+	var microShard string
+	var microStartAt int64
+	flag.StringVar(&microShard, "micro-shard", "", "micro: i/n to run shard i of a run split across n etcdbench processes; concurrency is per process (cas, get)")
+	flag.Int64Var(&microStartAt, "micro-start-at", 0, "micro: unix time in seconds to start measuring, so sharded processes run in step (0: at once)")
+	flag.BoolVar(&micro.Histogram, "micro-histogram", false, "micro: include latency histograms in --micro-json results for merging across processes")
 	var crash CrashConfig
 	flag.StringVar(&crash.Log, "crash-log", "", "crash-write/crash-verify: log of attempted and acknowledged writes")
 	flag.StringVar(&crash.Prefix, "crash-prefix", "/registry/crash/", "crash-write: key prefix")
@@ -174,6 +179,17 @@ func main() {
 			os.Exit(2)
 		}
 		micro.Concurrency = c
+		if micro.Shard, micro.Shards, err = parseMicroShard(microShard); err != nil {
+			fmt.Fprintf(os.Stderr, "invalid --micro-shard: %v\n", err)
+			os.Exit(2)
+		}
+		if micro.Shards > 1 && micro.Workload != "cas" && micro.Workload != "get" {
+			fmt.Fprintln(os.Stderr, "micro: --micro-shard supports only the cas and get workloads")
+			os.Exit(2)
+		}
+		if microStartAt != 0 {
+			micro.StartAt = time.Unix(microStartAt, 0)
+		}
 		if micro.Keys <= 0 || micro.PageLimit <= 0 || micro.Iterations <= 0 || micro.WriteQPS <= 0 || micro.StepDuration <= 0 {
 			fmt.Fprintln(os.Stderr, "micro: keys, page-limit, iterations, write-qps and step-duration must be positive")
 			os.Exit(2)
