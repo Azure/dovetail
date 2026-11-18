@@ -382,7 +382,7 @@ func eventFromPackedEntry(arena *byteArena, entry PackedRevisionEntry, includePr
 // deliverHistory sends w its matching events after its cursor through
 // throughRev, at most its free channel capacity in one read. It reports
 // whether w is complete through throughRev; otherwise its cursor covers
-// exactly what was sent.
+// exactly what was sent, and after a full page every row read.
 func (b *DefaultBroadcaster) deliverHistory(ctx context.Context, w *WatcherInfo, throughRev int64) (done bool, err error) {
 	rev, eid := cursorOf(w)
 	if !cursorBefore(rev, eid, throughRev, 0) {
@@ -421,7 +421,16 @@ func (b *DefaultBroadcaster) deliverHistory(ctx context.Context, w *WatcherInfo,
 	if scanErr != nil {
 		return false, fmt.Errorf("failed to read history from revision %d through %d: %w", fromRev, throughRev, scanErr)
 	}
-	if !b.fanOutTailed(w, events) || scanned >= limit {
+	if !b.fanOutTailed(w, events) {
+		return false, nil
+	}
+	if scanned >= limit {
+		// fanOutTailed moves the cursor only past events it sends. Every
+		// matching event of this full page was sent, so move it past the
+		// rows w's filters excluded too: otherwise a page of excluded rows
+		// is reread forever.
+		last := events[len(events)-1]
+		w.SetLastDeliveredCursor(last.revision, last.eventID)
 		return false, nil
 	}
 	w.SetLastDeliveredCursor(throughRev, 0)

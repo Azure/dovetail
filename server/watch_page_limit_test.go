@@ -8,6 +8,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 func TestWatchPageLimit(t *testing.T) {
@@ -83,4 +86,30 @@ func TestDeliverHistoryLegacyRevisionFitsPage(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, done)
 	require.Len(t, w.ch, 400)
+}
+
+// TestDeliverHistorySkipsFilteredFullPage catches up a watcher whose filters
+// exclude whole pages of history: catch-up must move past them, not reread
+// the first page forever.
+func TestDeliverHistorySkipsFilteredFullPage(t *testing.T) {
+	t.Parallel()
+	events := append(replayCursorEvents(12), &backend.Event{ // PUTs at revision 10, then
+		Revision: 11, EventID: 200, ModRevision: 11, CreateRevision: 5, Key: []byte("/key/0"), EventType: backend.EventTypeDelete,
+	})
+	store := &mockBroadcasterStorer{snapshotFn: func(context.Context) (*Snapshot, error) {
+		return NewSnapshot(&replayCursorSnapshot{&replayLegacySnapshot{events: events}}), nil
+	}}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.watchIndexScanLimit = 4
+	w := NewWatcherInfo(1, 10, nil, nil, false, false, []mvccpb.Event_EventType{mvccpb.DELETE})
+	defer w.Cancel()
+	w.ch = make(chan watchEvent, 8)
+	var done bool
+	for reads := 0; !done; reads++ {
+		require.Less(t, reads, 10, "catch-up must advance past pages its filters exclude")
+		var err error
+		done, err = b.deliverHistory(t.Context(), w, 11)
+		require.NoError(t, err)
+	}
+	require.Len(t, w.ch, 1, "only the DELETE matches")
 }
