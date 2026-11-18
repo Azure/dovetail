@@ -240,8 +240,9 @@ func TestPartitionRetirement(t *testing.T) {
 	time.Sleep(time.Second)
 	require.Equal(t, lowest.Name, c.lowest().Name, "the detach waits for the older snapshot")
 	var blocked int
+	// pg_locks spans the server; count only this database's waits.
 	require.NoError(t, c.be[0].GetPool().QueryRow(ctx, `SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
-		WHERE NOT l.granted AND a.query NOT LIKE '%DETACH PARTITION%'`).Scan(&blocked))
+		WHERE NOT l.granted AND a.datname = current_database() AND a.query NOT LIKE '%DETACH PARTITION%'`).Scan(&blocked))
 	require.Zero(t, blocked, "only the detach waits")
 	require.Equal(t, atC, c.snapshot(kv, compacted), "the read at the compacted revision is unchanged")
 	var after, afterMoved int
