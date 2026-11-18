@@ -1442,7 +1442,7 @@ func (b *DefaultBroadcaster) admitReplayPage(ctx context.Context, w *WatcherInfo
 		if err != nil {
 			return page, err
 		}
-		pageLimit = min(b.watchIndexScanLimit, cap(w.ch)-len(w.ch))
+		pageLimit = watchPageLimit(b.watchIndexScanLimit, cap(w.ch)-len(w.ch))
 		if pageLimit > 0 {
 			break
 		}

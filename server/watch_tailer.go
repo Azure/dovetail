@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
 	"sync"
 	"time"
 
@@ -391,7 +392,7 @@ func (b *DefaultBroadcaster) deliverHistory(ctx context.Context, w *WatcherInfo,
 		w.signalCancel(etcderrors.ErrGRPCCompacted)
 		return false, errWatcherCompacted
 	}
-	limit := min(b.watchIndexScanLimit, cap(w.ch)-len(w.ch))
+	limit := watchPageLimit(b.watchIndexScanLimit, cap(w.ch)-len(w.ch))
 	if limit <= 0 {
 		return false, nil
 	}
@@ -474,4 +475,23 @@ func (b *DefaultBroadcaster) startCatchUp(w *WatcherInfo) {
 			}
 		}
 	})
+}
+
+// watchPageLimit is a history page's size: the free channel capacity, capped
+// by the scan limit and rounded down to 2^k or 3*2^(k-1). The page size is the
+// SQL LIMIT, and each distinct LIMIT is its own cached prepared statement, so
+// sizing pages by raw free capacity (1..cap) churned the statement cache.
+// Rounding down keeps every page within the capacity it was sized for, and at
+// least 2/3 of it; a smaller page is only a shorter read, as when the channel
+// is fuller.
+func watchPageLimit(scanLimit, free int) int {
+	limit := min(scanLimit, free)
+	if limit <= 4 || limit == scanLimit {
+		return limit
+	}
+	p := 1 << (bits.Len(uint(limit)) - 1)
+	if p+p/2 <= limit {
+		return p + p/2
+	}
+	return p
 }

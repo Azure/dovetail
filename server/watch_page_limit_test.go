@@ -1,0 +1,56 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package server
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestWatchPageLimit(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name            string
+		scanLimit, free int
+		want            int
+	}{
+		{name: "no capacity", scanLimit: 5000, free: 0, want: 0},
+		{name: "negative capacity", scanLimit: 5000, free: -1, want: -1},
+		{name: "one slot", scanLimit: 5000, free: 1, want: 1},
+		{name: "power of two kept", scanLimit: 5000, free: 1024, want: 1024},
+		{name: "rounded down to 3*2^k", scanLimit: 5000, free: 1600, want: 1536},
+		{name: "rounded down to 2^k", scanLimit: 5000, free: 1500, want: 1024},
+		{name: "small capacities exact", scanLimit: 5000, free: 3, want: 3},
+		{name: "five rounds to four", scanLimit: 5000, free: 5, want: 4},
+		{name: "seven rounds to six", scanLimit: 5000, free: 7, want: 6},
+		{name: "just below power", scanLimit: 5000, free: 2047, want: 1536},
+		{name: "capacity above scan limit uses scan limit exactly", scanLimit: 5000, free: 9000, want: 5000},
+		{name: "capacity equal to scan limit", scanLimit: 5000, free: 5000, want: 5000},
+		{name: "non power of two scan limit not reached", scanLimit: 3000, free: 2999, want: 2048},
+		{name: "default buffer full", scanLimit: 5000, free: 2048, want: 2048},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, watchPageLimit(tt.scanLimit, tt.free))
+		})
+	}
+}
+
+func TestWatchPageLimitInvariants(t *testing.T) {
+	t.Parallel()
+	for _, scanLimit := range []int{1, 2, 7, 500, 5000} {
+		distinct := map[int]struct{}{}
+		for free := 1; free <= 2*scanLimit+3; free++ {
+			got := watchPageLimit(scanLimit, free)
+			bound := min(scanLimit, free)
+			require.LessOrEqual(t, got, bound, "never exceeds free capacity or the scan limit")
+			require.GreaterOrEqual(t, 3*got, 2*bound, "at least 2/3 of the usable capacity")
+			require.GreaterOrEqual(t, got, 1)
+			distinct[got] = struct{}{}
+		}
+		require.LessOrEqual(t, len(distinct), 26, "scan limit %d: few distinct LIMITs", scanLimit)
+	}
+}
