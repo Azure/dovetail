@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,7 +27,10 @@ func TestSnapshotCloseRacesBackendClose(t *testing.T) {
 	}
 	iterations := 150
 	if v := os.Getenv("RACE_ITERS"); v != "" {
-		_, _ = fmt.Sscan(v, &iterations)
+		n, err := strconv.Atoi(v)
+		require.NoError(t, err, "RACE_ITERS must be an integer")
+		require.Positive(t, n, "RACE_ITERS must run at least one iteration")
+		iterations = n
 	}
 	var panics, stranded, slowCloses atomic.Int64
 	var firstPanic atomic.Value
