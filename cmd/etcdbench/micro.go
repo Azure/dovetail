@@ -47,6 +47,19 @@ type MicroConfig struct {
 	WatchersPerOp int           // watchcreate: concurrent create workers
 	SeedOnly      bool          // write the workload's dataset and exit
 	SkipSeed      bool          // assume the dataset was written by a SeedOnly run
+	Shard         int           // this process's shard of a multi-process run (cas, get)
+	Shards        int           // processes in the run; 1 when not sharded
+	StartAt       time.Time     // when to start measuring; zero to start at once
+	Histogram     bool          // include latency histograms in JSON results
+}
+
+// shards returns the number of processes sharing the run, at least 1.
+func (mc MicroConfig) shards() int { return max(mc.Shards, 1) }
+
+// keyCount returns the working-set size of a cas run: every worker of every
+// shard owns at least one key.
+func (mc MicroConfig) keyCount() int {
+	return max(mc.Keys, slices.Max(mc.Concurrency)*mc.shards())
 }
 
 // MicroResult is one measured step of a micro workload.
@@ -65,6 +78,9 @@ type MicroResult struct {
 	P99Ms       float64            `json:"p99_ms"`
 	MaxMs       float64            `json:"max_ms"`
 	Extra       map[string]float64 `json:"extra,omitempty"`
+	// Histogram holds the measured latencies (--micro-histogram) so results
+	// of several processes can be merged.
+	Histogram *MicroHistogram `json:"histogram,omitempty"`
 }
 
 func parseConcurrencyList(s string) ([]int, error) {
@@ -124,6 +140,7 @@ func (l *latencies) result(workload, metric string, concurrency int, elapsed tim
 		r.P99Ms = ms(percentile(s, 99))
 		r.MaxMs = ms(s[len(s)-1])
 	}
+	r.Histogram = newMicroHistogram(s)
 	return r
 }
 
@@ -165,8 +182,8 @@ func microKey(prefix string, i int) string {
 func microSeed(ctx context.Context, clients []*clientv3.Client, mc MicroConfig) error {
 	switch mc.Workload {
 	case "cas":
-		fmt.Printf("micro/cas: seeding %d keys under %s\n", max(mc.Keys, slices.Max(mc.Concurrency)), mc.Prefix)
-		if err := seedKeys(ctx, clients, mc.Prefix, max(mc.Keys, slices.Max(mc.Concurrency)), mc.ValueSize); err != nil {
+		fmt.Printf("micro/cas: seeding %d keys under %s\n", mc.keyCount(), mc.Prefix)
+		if err := seedKeys(ctx, clients, mc.Prefix, mc.keyCount(), mc.ValueSize); err != nil {
 			return err
 		}
 		if mc.PreloadRevs > 0 {
@@ -191,6 +208,11 @@ func runMicro(ctx context.Context, clients, watchClients []*clientv3.Client, mc 
 	if mc.SeedOnly {
 		return nil
 	}
+	if !mc.StartAt.IsZero() {
+		if err := waitUntil(ctx, mc.StartAt); err != nil {
+			return err
+		}
+	}
 	var (
 		results []MicroResult
 		err     error
@@ -214,6 +236,9 @@ func runMicro(ctx context.Context, clients, watchClients []*clientv3.Client, mc 
 	}
 	for i := range results {
 		results[i].Label = mc.Label
+		if !mc.Histogram {
+			results[i].Histogram = nil
+		}
 		r := results[i]
 		fmt.Printf("%-12s %-14s c=%-4d ops=%-8d err=%-4d %9.1f/s  p50=%7.2fms p90=%7.2fms p99=%7.2fms max=%7.2fms",
 			r.Workload, r.Metric, r.Concurrency, r.Ops, r.Errors, r.Throughput, r.P50Ms, r.P90Ms, r.P99Ms, r.MaxMs)
@@ -277,7 +302,9 @@ func seedKeys(ctx context.Context, clients []*clientv3.Client, prefix string, n,
 
 // sweep runs worker at each concurrency level for warmup+step. Samples are
 // recorded only while measuring is set. Each worker gets its own index for
-// key partitioning; workers exit when their context is cancelled.
+// key partitioning; workers exit when their context is cancelled. Results
+// report the concurrency of the whole run: with n shards, each level runs on
+// every shard.
 func sweep(ctx context.Context, mc MicroConfig, workload, metric string, worker func(ctx context.Context, idx, concurrency int, lat *latencies, measuring *atomic.Bool)) []MicroResult {
 	var results []MicroResult
 	for _, c := range mc.Concurrency {
@@ -317,18 +344,19 @@ func sweep(ctx context.Context, mc MicroConfig, workload, metric string, worker 
 		elapsed := time.Since(start)
 		cancel()
 		wg.Wait()
-		results = append(results, lat.result(workload, metric, c, elapsed))
+		results = append(results, lat.result(workload, metric, c*mc.shards(), elapsed))
 	}
 	return results
 }
 
 // microCAS issues Kubernetes-shaped optimistic updates:
 // Txn(If ModRevision(k)==rev).Then(Put k).Else(Get k). Each worker owns a
-// disjoint key slice, so the compare normally succeeds.
+// disjoint key slice, across shards too, so the compare normally succeeds.
 func microCAS(ctx context.Context, clients, watchClients []*clientv3.Client, mc MicroConfig) ([]MicroResult, error) {
-	keys := max(mc.Keys, slices.Max(mc.Concurrency))
+	keys := mc.keyCount()
 	value := string(makeValue(mc.ValueSize, "prng"))
-	if mc.CASWatches > 0 {
+	// The watches belong to the whole run, so only the first shard opens them.
+	if mc.CASWatches > 0 && mc.Shard == 0 {
 		stop, err := openMatchingWatches(ctx, watchClients, mc.Prefix, mc.CASWatches)
 		if err != nil {
 			return nil, err
@@ -337,9 +365,11 @@ func microCAS(ctx context.Context, clients, watchClients []*clientv3.Client, mc 
 	}
 	return sweep(ctx, mc, "cas", "txn", func(ctx context.Context, idx, c int, lat *latencies, measuring *atomic.Bool) {
 		cli := clients[idx%len(clients)]
-		// Worker idx owns keys idx, idx+c, idx+2c, ...
-		owned := make([]string, 0, keys/c+1)
-		for k := idx; k < keys; k += c {
+		// Worker g = shard*c+idx of the run's c*shards workers owns keys g,
+		// g+c*shards, g+2*c*shards, ...
+		total, g := c*mc.shards(), mc.Shard*c+idx
+		owned := make([]string, 0, keys/total+1)
+		for k := g; k < keys; k += total {
 			owned = append(owned, microKey(mc.Prefix, k))
 		}
 		revs := make(map[string]int64, len(owned))
@@ -388,9 +418,11 @@ func microGet(ctx context.Context, clients []*clientv3.Client, mc MicroConfig) (
 		metric = "get_serializable"
 		opts = append(opts, clientv3.WithSerializable())
 	}
-	return sweep(ctx, mc, "get", metric, func(ctx context.Context, idx, _ int, lat *latencies, measuring *atomic.Bool) {
+	return sweep(ctx, mc, "get", metric, func(ctx context.Context, idx, c int, lat *latencies, measuring *atomic.Bool) {
 		cli := clients[idx%len(clients)]
-		rng := rand.New(rand.NewPCG(uint64(idx), 0x5eed))
+		// Seeded by the worker's index in the whole run so shards read
+		// different key sequences.
+		rng := rand.New(rand.NewPCG(uint64(mc.Shard*c+idx), 0x5eed))
 		for ctx.Err() == nil {
 			key := microKey(mc.Prefix, rng.IntN(mc.Keys))
 			start := time.Now()
