@@ -1251,7 +1251,7 @@ func (b *Backend) GetEventAtRevisionDirect(ctx context.Context, key []byte, revi
 	`
 	if b.KVEventsRangePartitioned() {
 		// Split by tier (see rangeLatestAtSQL).
-		query = rangeLatestAtSQL(`
+		query = rangeLatestAtSQLCache.get(`
 		SELECT l.event_id, l.revision, l.key, l.value, l.event_type,
 		       COALESCE(l.lease_id, 0), l.create_revision, l.mod_revision, l.version, COALESCE(l.prev_event_id, 0)
 		FROM (SELECT e.event_id, e.revision, e.key, e.value, e.event_type, e.lease_id, e.create_revision, e.mod_revision, e.version, e.prev_event_id
