@@ -124,7 +124,11 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 			}
 			newCompactRev := s.Revision() - gap
 
-			if capped := s.capAutoCompactionRevision(newCompactRev); capped < newCompactRev {
+			capped := s.capAutoCompactionRevision(newCompactRev)
+			if hook := s.autoCompactionHook.Load(); hook != nil {
+				(*hook)(newCompactRev, capped)
+			}
+			if capped < newCompactRev {
 				logger.DebugContext(ctx, "Compaction auto-advance capped by active watcher",
 					"cappedRevision", capped, "candidateRevision", newCompactRev)
 				newCompactRev = capped

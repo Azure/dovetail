@@ -741,6 +741,18 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 	// rows within the test; the compaction marker is the evidence there.
 	rangeLayout := r.f.store.backend.(*postgres.Backend).KVEventsRangePartitioned()
 	deleted := func(exists bool) bool { return rangeLayout || !exists }
+	// The gate opens only after a compaction pass sampled a candidate past
+	// the watched start and the active watcher capped it below: a marker
+	// alone may predate the candidate crossing start, and on the range
+	// layout no row deletion follows to order the passes.
+	var cappedAboveStart atomic.Bool
+	observeCap := func(candidate, capped int64) {
+		if candidate > start && capped < start {
+			cappedAboveStart.Store(true)
+		}
+	}
+	r.f.store.autoCompactionHook.Store(&observeCap)
+	defer r.f.store.autoCompactionHook.Store(nil)
 	probe := func(ctx context.Context) {
 		t.Helper()
 		require.NoError(t, r.f.observer.QueryRow(ctx, `SELECT
@@ -756,7 +768,7 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 		probe(gate.ctx)
 		require.Less(t, marker, start)
 		require.True(t, watchEvent)
-		return r.f.store.Revision()-r.f.store.compactionGap > start && marker > initialMarker && marker > oldControl.revision &&
+		return cappedAboveStart.Load() && marker > initialMarker && marker > oldControl.revision &&
 			marker <= controls[len(controls)-1].revision && deleted(controlEvent) && !controlLatest && !watchLatest && reads.Load() > 0
 	})
 	require.True(t, r.admission(2, 6))
