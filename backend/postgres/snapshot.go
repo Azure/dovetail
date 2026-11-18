@@ -39,26 +39,25 @@ func (s *Snapshot) Close() error {
 	}
 	s.closed = true
 
-	// If backend is closed, the cleanup channel is closed - do synchronous cleanup.
-	// Check this before trying to send to avoid panic on closed channel.
+	// Synchronous cleanup for Range snapshots and once the backend is closed.
 	if s.syncCleanup || s.backend.closed.Load() {
 		rollbackWithTimeout(s.tx)
 		s.conn.Release()
 		return nil
 	}
 
-	// Non-blocking: send to cleanup worker for async rollback and release.
+	// Non-blocking: hand off to a cleanup worker for async rollback and release.
 	// This removes the 1-2ms blocking Rollback() call from the critical path.
-	select {
-	case s.backend.cleanupCh <- &cleanupItem{tx: s.tx, conn: s.conn}:
-		// Successfully queued for async cleanup
-	default:
-		// Channel full - do synchronous cleanup as fallback
-		s.backend.cleanupFallbacks.Add(1)
-		if s.backend.cleanupFallbacks.Load()%1000 == 1 {
-			logger.Warn("Cleanup channel full, using synchronous fallback",
-				"total_fallbacks", s.backend.cleanupFallbacks.Load())
+	switch s.backend.enqueueCleanup(&cleanupItem{tx: s.tx, conn: s.conn}) {
+	case cleanupQueued:
+	case cleanupQueueFull:
+		total := s.backend.cleanupFallbacks.Add(1)
+		if total%1000 == 1 {
+			logger.Warn("Cleanup channel full, using synchronous fallback", "total_fallbacks", total)
 		}
+		rollbackWithTimeout(s.tx)
+		s.conn.Release()
+	case cleanupBackendClosed:
 		rollbackWithTimeout(s.tx)
 		s.conn.Release()
 	}
