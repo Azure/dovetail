@@ -299,7 +299,13 @@ func TestWatchStartupFailures(t *testing.T) {
 				t.Parallel()
 				cfg := DefaultConfig()
 				cfg.WatchCount, cfg.WatchStreamMode = 1, mode
-				cfg.WatchStartupTimeout = 50 * time.Millisecond
+				// Only the deadline cases wait for the startup deadline. The
+				// others already have their response queued; a short deadline
+				// there races the watcher goroutine under CPU contention.
+				cfg.WatchStartupTimeout = 10 * time.Second
+				if test.deadline {
+					cfg.WatchStartupTimeout = 50 * time.Millisecond
+				}
 				w := NewWatcher([]*clientv3.Client{{}}, cfg, NewReporter())
 				fake := &benchmarkFakeWatcher{watch: func(ctx context.Context, _ string, _ ...clientv3.OpOption) clientv3.WatchChan {
 					if test.blocked {
@@ -340,7 +346,9 @@ func TestWatchCreatedBarrierAndLifetime(t *testing.T) {
 	t.Parallel()
 	cfg := DefaultConfig()
 	cfg.WatchCount = 2
-	cfg.WatchStartupTimeout = 200 * time.Millisecond
+	// Covers the checks between the two Created responses with room for CPU
+	// contention; the lifetime check below sleeps past it.
+	cfg.WatchStartupTimeout = time.Second
 	cfg.WatchStaleAfter = time.Millisecond
 	w := NewWatcher([]*clientv3.Client{{}}, cfg, NewReporter())
 	channels := make(chan chan clientv3.WatchResponse, 2)
