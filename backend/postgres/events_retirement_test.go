@@ -476,10 +476,13 @@ func TestKVEventsCancelledDetachIsFinalized(t *testing.T) {
 		_ = f.pool.QueryRow(ctx, `SELECT inhdetachpending FROM pg_inherits WHERE inhrelid = to_regclass($1)`, p.Name).Scan(&pending)
 		return pending
 	}, 10*time.Second, 20*time.Millisecond)
-	// Cancel it, as pg_cancel_backend or a statement timeout would.
-	var cancelled bool
-	require.NoError(t, f.pool.QueryRow(ctx, `SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE query LIKE '%DETACH PARTITION%CONCURRENTLY%' AND pid <> pg_backend_pid()`).Scan(&cancelled))
-	require.True(t, cancelled)
+	// Cancel it, as pg_cancel_backend or a statement timeout would. Only in
+	// this database: pg_stat_activity spans the server, where parallel tests
+	// detach partitions in their own databases.
+	var cancelled int
+	require.NoError(t, f.pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE pg_cancel_backend(pid)) FROM pg_stat_activity
+		WHERE datname = current_database() AND query LIKE '%DETACH PARTITION%CONCURRENTLY%' AND pid <> pg_backend_pid()`).Scan(&cancelled))
+	require.Equal(t, 1, cancelled, "exactly this test's detach is cancelled")
 	require.Error(t, <-detached)
 	partitions, err := f.b.KVEventsTierZeroPartitions(ctx)
 	require.NoError(t, err)
