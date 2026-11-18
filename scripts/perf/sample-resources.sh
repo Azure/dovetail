@@ -9,7 +9,8 @@
 # Usage: sample-resources.sh <out.tsv> [container [pg-host]]
 #
 # Columns: unix time, host CPU busy % (all cores), host cores, and with a
-# container: its CPU in cores and memory in MiB; with a PostgreSQL host:
+# container: its CPU in cores and memory in MiB; with a PostgreSQL host (or
+# unix socket directory):
 # dovetail_perf backends that are active, idle in transaction, and the
 # active ones by wait event ("CPU" when not waiting). PostgreSQL is queried
 # as dovetail_perf with PERF_PG_PASSWORD from ~/.dovetail-perf.env, which sees
@@ -30,7 +31,10 @@ fi
 if [[ -n "$pghost" ]]; then
 	# shellcheck disable=SC1090
 	. ~/.dovetail-perf.env
-	export PGHOST=$pghost PGUSER=dovetail_perf PGPASSWORD=$PERF_PG_PASSWORD PGSSLMODE=require PGDATABASE=dovetail_perf
+	sslmode=require
+	# A unix socket directory (colocated PostgreSQL) has no TLS.
+	[[ "$pghost" == /* ]] && sslmode=disable
+	export PGHOST=$pghost PGUSER=dovetail_perf PGPASSWORD=$PERF_PG_PASSWORD PGSSLMODE=$sslmode PGDATABASE=dovetail_perf
 fi
 
 cpu_ticks() { awk '/^cpu /{idle=$5+$6; t=0; for(i=2;i<=9;i++) t+=$i; print t, idle}' /proc/stat; }
