@@ -407,6 +407,7 @@ func (b *DefaultBroadcaster) deliverHistory(ctx context.Context, w *WatcherInfo,
 		return false, err
 	}
 	limit = snap.historyPageLimit(b.watchIndexScanLimit, limit)
+	cursorScans := snap.cursorScans()
 	arena := newByteArena(65536)
 	var events []tailedEvent
 	scanned := 0
@@ -428,9 +429,17 @@ func (b *DefaultBroadcaster) deliverHistory(ctx context.Context, w *WatcherInfo,
 		// fanOutTailed moves the cursor only past events it sends. Every
 		// matching event of this full page was sent, so move it past the
 		// rows w's filters excluded too: otherwise a page of excluded rows
-		// is reread forever.
+		// is reread forever. A legacy scan restarts at the cursor's
+		// revision, so there it moves only past whole revisions, keeping the
+		// next scan's skipped rows no more than before. Revisions before the
+		// page's last are complete either way, as the tailer marks its pages.
 		last := events[len(events)-1]
-		w.SetLastDeliveredCursor(last.revision, last.eventID)
+		if cursorScans {
+			w.SetLastDeliveredCursor(last.revision, last.eventID)
+		} else {
+			w.SetLastDeliveredCursor(last.revision-1, 0)
+		}
+		w.advanceProducerComplete(last.revision - 1)
 		return false, nil
 	}
 	w.SetLastDeliveredCursor(throughRev, 0)

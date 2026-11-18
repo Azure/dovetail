@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -112,4 +113,60 @@ func TestDeliverHistorySkipsFilteredFullPage(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Len(t, w.ch, 1, "only the DELETE matches")
+}
+
+// TestDeliverHistoryLegacySkipsOnlyWholeRevisions catches up a DELETE-only
+// watcher with four free slots through a snapshot without cursor scans, over
+// revision 10 (PUT, PUT, DELETE, PUT, PUT) and a revision-11 DELETE. A legacy
+// scan restarts at the cursor's revision, so moving the cursor past revision
+// 10's filtered rows would leave the next, smaller page unable to scan past it.
+func TestDeliverHistoryLegacySkipsOnlyWholeRevisions(t *testing.T) {
+	t.Parallel()
+	put := backend.EventTypePut
+	del := backend.EventTypeDelete
+	var events []*backend.Event
+	for i, typ := range []backend.EventType{put, put, del, put, put} {
+		events = append(events, &backend.Event{Revision: 10, EventID: int64(101 + i), ModRevision: 10, CreateRevision: 5, Key: fmt.Appendf(nil, "/key/%d", i), EventType: typ})
+	}
+	events = append(events, &backend.Event{Revision: 11, EventID: 200, ModRevision: 11, CreateRevision: 5, Key: []byte("/key/0"), EventType: del})
+	store := &mockBroadcasterStorer{snapshotFn: func(context.Context) (*Snapshot, error) {
+		return NewSnapshot(&replayLegacySnapshot{events: events}), nil
+	}}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	w := NewWatcherInfo(1, 10, nil, nil, false, false, []mvccpb.Event_EventType{mvccpb.DELETE})
+	defer w.Cancel()
+	w.ch = make(chan watchEvent, 4)
+	var done bool
+	for reads := 0; !done; reads++ {
+		require.Less(t, reads, 10, "catch-up must finish")
+		var err error
+		done, err = b.deliverHistory(t.Context(), w, 11)
+		require.NoError(t, err)
+	}
+	require.Len(t, w.ch, 2, "both DELETEs are delivered without draining the channel")
+}
+
+// TestDeliverHistoryCompletesRevisionsOfFilteredPage catches up a DELETE-only
+// watcher over a DELETE at revision 10 and puts at later revisions. A full
+// page ending in filtered rows of later revisions completes revision 10, so
+// the sender need not hold its DELETE until catch-up ends.
+func TestDeliverHistoryCompletesRevisionsOfFilteredPage(t *testing.T) {
+	t.Parallel()
+	events := []*backend.Event{{Revision: 10, EventID: 100, ModRevision: 10, CreateRevision: 5, Key: []byte("/key/d"), EventType: backend.EventTypeDelete}}
+	for rev := int64(11); rev <= 20; rev++ {
+		events = append(events, &backend.Event{Revision: rev, EventID: 100 + rev, ModRevision: rev, CreateRevision: 5, Key: []byte("/key/p"), EventType: backend.EventTypePut})
+	}
+	store := &mockBroadcasterStorer{snapshotFn: func(context.Context) (*Snapshot, error) {
+		return NewSnapshot(&replayCursorSnapshot{&replayLegacySnapshot{events: events}}), nil
+	}}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.watchIndexScanLimit = 4
+	w := NewWatcherInfo(1, 10, nil, nil, false, false, []mvccpb.Event_EventType{mvccpb.DELETE})
+	defer w.Cancel()
+	w.ch = make(chan watchEvent, 8)
+	done, err := b.deliverHistory(t.Context(), w, 20)
+	require.NoError(t, err)
+	require.False(t, done, "the first page is full")
+	require.Len(t, w.ch, 1)
+	require.Equal(t, int64(12), w.producerCompleteRevision(), "complete through the revision before the page's last row")
 }
