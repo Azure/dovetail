@@ -362,14 +362,18 @@ func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) 
 		PGMaintenance: PGMaintenanceConfig{Enabled: false},
 	})
 	require.NoError(t, err)
+	// As in production, Close alone ends the server: teardown cancels ctx
+	// before Close, and a server rooted in ctx would lose its revision
+	// observer before the compaction acker removes its row on Close.
+	serverCtx := context.WithoutCancel(ctx)
 	if options.newBroadcaster != nil {
 		original := NewBroadcasterFn
 		t.Cleanup(func() { NewBroadcasterFn = original })
 		NewBroadcasterFn = options.newBroadcaster
-		err = srv.Open(ctx)
+		err = srv.Open(serverCtx)
 		NewBroadcasterFn = original
 	} else {
-		err = srv.Open(ctx)
+		err = srv.Open(serverCtx)
 	}
 	require.NoError(t, err)
 	opened = true
