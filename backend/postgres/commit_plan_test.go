@@ -246,6 +246,8 @@ func (r *planTestResults) Query() (pgx.Rows, error) {
 
 func (r *planTestResults) Close() error { r.closes++; return r.closeErr }
 
+func (r *planTestResults) Tx() pgx.Tx { return nil }
+
 func TestCommitPlanResultErrors(t *testing.T) {
 	t.Parallel()
 	for _, track := range []bool{false, true} {
