@@ -17,6 +17,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/backend/postgres"
 )
 
 type postgresReplayEvent struct {
@@ -735,6 +736,11 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 	})
 	var marker int64
 	var controlEvent, controlLatest, watchEvent, watchLatest bool
+	// The range layout deletes kv_events rows only when a whole tier-0 leaf
+	// (at least 2^20 revisions) retires, so its compaction never removes these
+	// rows within the test; the compaction marker is the evidence there.
+	rangeLayout := r.f.store.backend.(*postgres.Backend).KVEventsRangePartitioned()
+	deleted := func(exists bool) bool { return rangeLayout || !exists }
 	probe := func(ctx context.Context) {
 		t.Helper()
 		require.NoError(t, r.f.observer.QueryRow(ctx, `SELECT
@@ -751,7 +757,7 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 		require.Less(t, marker, start)
 		require.True(t, watchEvent)
 		return r.f.store.Revision()-r.f.store.compactionGap > start && marker > initialMarker && marker > oldControl.revision &&
-			marker <= controls[len(controls)-1].revision && !controlEvent && !controlLatest && !watchLatest && reads.Load() > 0
+			marker <= controls[len(controls)-1].revision && deleted(controlEvent) && !controlLatest && !watchLatest && reads.Load() > 0
 	})
 	require.True(t, r.admission(2, 6))
 	require.NoError(t, gate.ctx.Err())
@@ -815,7 +821,7 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 			require.NoError(t, aw.session.ctx.Err())
 		}
 		probe(r.ctx)
-		return marker > oldWatch.revision && !watchEvent && !watchLatest
+		return marker > oldWatch.revision && deleted(watchEvent) && !watchLatest
 	})
 	require.True(t, r.admission(0, 0))
 	require.Equal(t, int64(1), r.f.rpcCount.Load())
