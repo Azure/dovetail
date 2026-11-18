@@ -4,6 +4,7 @@
 package server
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -53,4 +54,33 @@ func TestWatchPageLimitInvariants(t *testing.T) {
 		}
 		require.LessOrEqual(t, len(distinct), 26, "scan limit %d: few distinct LIMITs", scanLimit)
 	}
+}
+
+func TestHistoryPageLimitRoundsOnlyCursorScans(t *testing.T) {
+	t.Parallel()
+	cursor := NewSnapshot(&replayCursorSnapshot{&replayLegacySnapshot{}})
+	legacy := NewSnapshot(&replayLegacySnapshot{})
+	require.Equal(t, 384, cursor.historyPageLimit(5000, 500))
+	require.Equal(t, 5000, cursor.historyPageLimit(5000, 5000))
+	require.Equal(t, 500, legacy.historyPageLimit(5000, 500), "legacy pages are not rounded")
+}
+
+// TestDeliverHistoryLegacyRevisionFitsPage catches up 400 events of one
+// revision into 500 free slots through a snapshot without cursor scans. The
+// page holds the whole revision, so the legacy fallback, which pages from the
+// cursor's revision, never has to page from inside it.
+func TestDeliverHistoryLegacyRevisionFitsPage(t *testing.T) {
+	t.Parallel()
+	events := replayCursorEvents(400) // all at revision 10
+	store := &mockBroadcasterStorer{snapshotFn: func(context.Context) (*Snapshot, error) {
+		return NewSnapshot(&replayLegacySnapshot{events: events}), nil
+	}}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	w := NewWatcherInfo(1, 10, nil, nil, false, false, nil)
+	defer w.Cancel()
+	w.ch = make(chan watchEvent, 500)
+	done, err := b.deliverHistory(t.Context(), w, 10)
+	require.NoError(t, err)
+	require.True(t, done)
+	require.Len(t, w.ch, 400)
 }

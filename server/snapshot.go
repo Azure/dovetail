@@ -303,6 +303,18 @@ func (s *Snapshot) RevisionsFiltered(ctx context.Context, minRevision, maxRevisi
 	return iterErr
 }
 
+// historyPageLimit sizes a history page of at most limit rows read from this
+// snapshot: watchPageLimit for a cursor scan, whose page size is a SQL LIMIT,
+// and limit itself for the legacy fallback, which pages from the cursor's
+// revision with a raw limit of twice the page and so must not shrink a page
+// that would fit a revision's events whole.
+func (s *Snapshot) historyPageLimit(scanLimit, limit int) int {
+	if _, ok := s.snapshot.(backend.EventCursorSnapshot); ok {
+		return watchPageLimit(scanLimit, limit)
+	}
+	return limit
+}
+
 var errEventCursorUnsupported = errors.New("event cursor replay unsupported: ambiguous exhaustion of bounded legacy scan")
 
 // RevisionsFilteredAfter is like RevisionsFiltered but scans strictly after the

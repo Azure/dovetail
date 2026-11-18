@@ -1442,7 +1442,7 @@ func (b *DefaultBroadcaster) admitReplayPage(ctx context.Context, w *WatcherInfo
 		if err != nil {
 			return page, err
 		}
-		pageLimit = watchPageLimit(b.watchIndexScanLimit, cap(w.ch)-len(w.ch))
+		pageLimit = min(b.watchIndexScanLimit, cap(w.ch)-len(w.ch))
 		if pageLimit > 0 {
 			break
 		}
@@ -1486,6 +1486,7 @@ func (b *DefaultBroadcaster) scanPublishReplayPage(ctx context.Context, w *Watch
 		snap.Close()
 		return 0, 0, false, err
 	}
+	pageLimit = snap.historyPageLimit(b.watchIndexScanLimit, pageLimit)
 
 	// Scan one page of events.
 	// Arena pools byte copies for this page, reducing per-event heap
