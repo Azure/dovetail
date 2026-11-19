@@ -372,7 +372,11 @@ func TestWatchCreatedBarrier(t *testing.T) {
 	})
 	first, second := <-channels, <-channels
 	first <- clientv3.WatchResponse{Created: true}
-	require.Eventually(t, func() bool { return w.established.Load() == 1 }, 10*time.Second, time.Millisecond)
+	// A channel arrives before runWatch marks its watch open, so wait for
+	// both watches to be open as well as for the first to be established.
+	require.Eventually(t, func() bool {
+		return w.established.Load() == 1 && w.Stats(time.Now()).Open == 2
+	}, 10*time.Second, time.Millisecond)
 	select {
 	case err := <-started:
 		t.Fatalf("Start returned before all Created responses: %v", err)
