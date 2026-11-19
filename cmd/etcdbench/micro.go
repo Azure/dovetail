@@ -51,6 +51,10 @@ type MicroConfig struct {
 	Shards        int           // processes in the run; 1 when not sharded
 	StartAt       time.Time     // when to start measuring; zero to start at once
 	Histogram     bool          // include latency histograms in JSON results
+
+	// revs holds every key's ModRevision under Prefix, loaded before a cas
+	// run starts so workers need not read a key before first updating it.
+	revs map[string]int64
 }
 
 // shards returns the number of processes sharing the run, at least 1.
@@ -208,6 +212,14 @@ func runMicro(ctx context.Context, clients, watchClients []*clientv3.Client, mc 
 	if mc.SeedOnly {
 		return nil
 	}
+	if mc.Workload == "cas" {
+		// Before the start time, so every shard measures the same window.
+		revs, err := loadRevisions(ctx, clients[0], mc.Prefix)
+		if err != nil {
+			return err
+		}
+		mc.revs = revs
+	}
 	if !mc.StartAt.IsZero() {
 		if err := waitUntil(ctx, mc.StartAt); err != nil {
 			return err
@@ -265,6 +277,29 @@ func runMicro(ctx context.Context, clients, watchClients []*clientv3.Client, mc 
 	return nil
 }
 
+// loadRevisions returns the ModRevision of every key under prefix, read with
+// a paginated keys-only list, as a Kubernetes client knows them from its
+// informer cache.
+func loadRevisions(ctx context.Context, cli *clientv3.Client, prefix string) (map[string]int64, error) {
+	const page = 10000
+	revs := make(map[string]int64)
+	end := clientv3.GetPrefixRangeEnd(prefix)
+	for key := prefix; ; {
+		resp, err := cli.Get(ctx, key, clientv3.WithRange(end), clientv3.WithKeysOnly(),
+			clientv3.WithLimit(page))
+		if err != nil {
+			return nil, fmt.Errorf("failed to list revisions under %s: %w", prefix, err)
+		}
+		for _, kv := range resp.Kvs {
+			revs[string(kv.Key)] = kv.ModRevision
+		}
+		if !resp.More || len(resp.Kvs) == 0 {
+			return revs, nil
+		}
+		key = string(resp.Kvs[len(resp.Kvs)-1].Key) + "\x00"
+	}
+}
+
 // seedKeys writes keys [0,n) under prefix using bounded parallelism.
 func seedKeys(ctx context.Context, clients []*clientv3.Client, prefix string, n, valueSize int) error {
 	value := string(makeValue(valueSize, "prng"))
@@ -274,7 +309,7 @@ func seedKeys(ctx context.Context, clients []*clientv3.Client, prefix string, n,
 		firstMu sync.Mutex
 		first   error
 	)
-	workers := min(64, max(1, n))
+	workers := min(256, max(1, n))
 	for w := range workers {
 		wg.Add(1)
 		go func() {
@@ -373,6 +408,11 @@ func microCAS(ctx context.Context, clients, watchClients []*clientv3.Client, mc 
 			owned = append(owned, microKey(mc.Prefix, k))
 		}
 		revs := make(map[string]int64, len(owned))
+		for _, k := range owned {
+			if rev, ok := mc.revs[k]; ok {
+				revs[k] = rev
+			}
+		}
 		for i := 0; ctx.Err() == nil; i++ {
 			key := owned[i%len(owned)]
 			rev, ok := revs[key]
