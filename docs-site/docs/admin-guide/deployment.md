@@ -156,6 +156,9 @@ For Kubernetes deployments, see the [Kubernetes Integration](kubernetes.md) guid
 | Medium | 1-2 | 1-2 GB | 10 GB |
 | Heavy | 2-4 | 2-4 GB | 20 GB |
 
+For measured throughput and latency by VM size, with Dovetail and PostgreSQL
+on the same host, see [Benchmarks](../benchmarks.mdx).
+
 ### Environment Variables
 
 | Variable | Description |
