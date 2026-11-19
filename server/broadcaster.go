@@ -1431,6 +1431,16 @@ type replayPageResult struct {
 	full, newer, future             bool
 }
 
+// historyScanContext marks a history scan whose limit is the watch scan limit:
+// the tailer's every scan, and history pages when a watcher has that much free
+// capacity. Other page sizes vary with free capacity.
+func (b *DefaultBroadcaster) historyScanContext(ctx context.Context, limit int) context.Context {
+	if limit == b.watchIndexScanLimit {
+		return backend.WithFixedScanLimit(ctx)
+	}
+	return ctx
+}
+
 func (b *DefaultBroadcaster) admitReplayPage(ctx context.Context, w *WatcherInfo, pageFrom, high, after int64, newPass bool) (page replayPageResult, err error) {
 	var lease *replayLease
 	var pageLimit int
@@ -1510,7 +1520,7 @@ func (b *DefaultBroadcaster) scanPublishReplayPage(ctx context.Context, w *Watch
 	// unblocks even under pathological database conditions (lock contention,
 	// network partition). If triggered, pgx will destroy the connection
 	// (acceptable — this is an exceptional path).
-	pageCtx, pageCancel := context.WithTimeout(ctx, historicalEventsPageTimeout)
+	pageCtx, pageCancel := context.WithTimeout(b.historyScanContext(ctx, pageLimit), historicalEventsPageTimeout)
 	scanErr := snap.RevisionsFilteredAfter(pageCtx, pageFrom, safeRev, cursorEventID, pageLimit, w.Key(), w.RangeEnd(), func(key []byte, entry PackedRevisionEntry) (bool, error) {
 		scannedCount++
 		lastScannedRev = entry.Revision()

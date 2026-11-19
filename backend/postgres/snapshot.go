@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -29,6 +30,8 @@ type Snapshot struct {
 	tx          pgx.Tx        // REPEATABLE READ read-only transaction
 	ctx         context.Context
 	closed      bool // Tracks whether Close() has been called
+	// noDescriptionCache copies Backend.noDescriptionCache.
+	noDescriptionCache bool
 }
 
 // Close releases the snapshot's database connection back to the pool.
@@ -370,9 +373,7 @@ func (s *Snapshot) ForEachEventInRevisionRangeFilteredAfter(ctx context.Context,
 		}
 	}
 	query += " ORDER BY e.revision, e.event_id"
-	if limit > 0 {
-		query += fmt.Sprintf(" LIMIT %d", limit)
-	}
+	query, args = limitHistorySQL(query, args, limit, backend.IsFixedScanLimit(ctx), s.unnamedQueryExecMode())
 
 	rows, err := s.tx.Query(ctx, query, args...)
 	if err != nil {
@@ -398,6 +399,52 @@ func (s *Snapshot) ForEachEventInRevisionRangeFilteredAfter(ctx context.Context,
 	// Early callback stops can surface terminal errors only while closing rows.
 	rows.Close()
 	return rows.Err()
+}
+
+// literalHistoryLimit reports whether limitHistorySQL writes a varying page
+// limit literally: at most 4, 2^k or 3*2^(k-1), about two per doubling.
+func literalHistoryLimit(limit int) bool {
+	if limit <= 4 {
+		return true
+	}
+	if limit%3 == 0 {
+		limit /= 3
+	}
+	return limit&(limit-1) == 0
+}
+
+// unnamedQueryExecMode is how limitHistorySQL runs a LIMIT parameter: as an
+// unnamed statement, with its description cached unless the DSN disabled the
+// cache (description_cache_capacity=0), which QueryExecModeCacheDescribe
+// rejects.
+func (s *Snapshot) unnamedQueryExecMode() pgx.QueryExecMode {
+	if s.noDescriptionCache {
+		return pgx.QueryExecModeDescribeExec
+	}
+	return pgx.QueryExecModeCacheDescribe
+}
+
+// limitHistorySQL limits an ordered history query to limit rows, none if
+// limit is not positive, and returns it with its Query arguments.
+//
+// Each distinct SQL text is its own statement in pgx's statement cache, and
+// history pages are sized by free watcher channel capacity, so a literal
+// LIMIT of every size churned the cache, preparing a statement for most
+// pages. A fixed limit (the watch scan limit, see backend.WithFixedScanLimit)
+// and page limits pages often repeat (see literalHistoryLimit) stay literal.
+// Any other is a parameter of one statement run unnamed (mode), which
+// PostgreSQL plans on each call for its value, as it does a new literal
+// LIMIT. A cached LIMIT $n would switch to a generic plan for a tenth of the
+// rows, which walks revision order across a selective key range.
+func limitHistorySQL(query string, args []any, limit int, fixed bool, mode pgx.QueryExecMode) (string, []any) {
+	if limit <= 0 {
+		return query, args
+	}
+	if fixed || literalHistoryLimit(limit) {
+		return query + " LIMIT " + strconv.Itoa(limit), args
+	}
+	query += " LIMIT $" + strconv.Itoa(len(args)+1)
+	return query, append(append([]any{mode}, args...), limit)
 }
 
 // GetLeaseNew retrieves lease information.

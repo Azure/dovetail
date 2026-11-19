@@ -303,6 +303,13 @@ func (s *Snapshot) RevisionsFiltered(ctx context.Context, minRevision, maxRevisi
 	return iterErr
 }
 
+// cursorScans reports whether history scans resume exactly after a cursor
+// (backend.EventCursorSnapshot), rather than through the legacy fallback.
+func (s *Snapshot) cursorScans() bool {
+	_, ok := s.snapshot.(backend.EventCursorSnapshot)
+	return ok
+}
+
 var errEventCursorUnsupported = errors.New("event cursor replay unsupported: ambiguous exhaustion of bounded legacy scan")
 
 // RevisionsFilteredAfter is like RevisionsFiltered but scans strictly after the

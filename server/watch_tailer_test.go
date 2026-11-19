@@ -25,6 +25,8 @@ type tailLog struct {
 	safe    atomic.Int64
 	// allKeyReads counts unfiltered reads, the tailer's own.
 	allKeyReads atomic.Int64
+	// unfixedAllKeyReads counts those without backend.WithFixedScanLimit.
+	unfixedAllKeyReads atomic.Int64
 }
 
 // write appends one revision holding an event per key and makes it visible.
@@ -51,6 +53,9 @@ type tailLogSnapshot struct {
 func (s *tailLogSnapshot) ForEachEventInRevisionRangeFilteredAfter(ctx context.Context, min, max, after int64, limit int, key, rangeEnd []byte, fn func(*backend.Event) bool) error {
 	if key == nil {
 		s.log.allKeyReads.Add(1)
+		if !backend.IsFixedScanLimit(ctx) {
+			s.log.unfixedAllKeyReads.Add(1)
+		}
 	}
 	return s.scan(ctx, min, max, after, limit, key, rangeEnd, fn)
 }
@@ -131,6 +136,8 @@ func TestWatchTailerDeliversMatchingEvents(t *testing.T) {
 	require.Equal(t, []delivered{{"/a/1", r2}, {"/a/2", r3}, {"/a/3", r4}, {"/a/4", r4}}, drain(prefix))
 	require.Equal(t, []delivered{{"/b", r2}, {"/b", r4}}, drain(exact))
 	require.Empty(t, drain(puts), "the filter excludes every put")
+	require.Positive(t, log.allKeyReads.Load())
+	require.Zero(t, log.unfixedAllKeyReads.Load(), "tailer scans are limited to the fixed scan limit")
 	for _, w := range []*WatcherInfo{prefix, exact, puts} {
 		rev, seq := w.LastDeliveredCursor()
 		require.Equal(t, [2]int64{r4, 0}, [2]int64{rev, seq}, "members are complete through the safe revision")

@@ -226,10 +226,13 @@ func TestBuildAtRevisionCountQuery_ArgBinding(t *testing.T) {
 
 type replayCursorTestTx struct {
 	pgx.Tx
-	rows pgx.Rows
+	rows  pgx.Rows
+	query string
+	args  []any
 }
 
-func (tx *replayCursorTestTx) Query(context.Context, string, ...any) (pgx.Rows, error) {
+func (tx *replayCursorTestTx) Query(_ context.Context, query string, args ...any) (pgx.Rows, error) {
+	tx.query, tx.args = query, args
 	return tx.rows, nil
 }
 
@@ -374,47 +377,49 @@ func TestForEachEventInRevisionRangeFilteredAfter(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// Subtests share a transaction, so queries must run sequentially.
-			minRevision, afterEventID := int64(10), int64(10)
-			const limit = 2
-			for offset := 0; ; offset += limit {
-				var ids []int64
-				err := snapshot.ForEachEventInRevisionRangeFilteredAfter(ctx, minRevision, 11, afterEventID, limit, tc.key, tc.rangeEnd, func(event *backend.Event) bool {
-					assert.True(t, event.Revision > minRevision || (event.Revision == minRevision && event.EventID > afterEventID))
-					assert.LessOrEqual(t, event.Revision, int64(11))
-					ids = append(ids, event.EventID)
-					minRevision, afterEventID = event.Revision, event.EventID
-					switch event.EventID {
-					case 12:
-						assert.Equal(t, []byte("updated"), event.Value)
-						assert.Equal(t, int64(100), event.PrevEventID)
-						assert.Equal(t, []byte("previous"), event.PrevKvValue)
-						assert.Equal(t, int64(1), event.PrevKvCreateRevision)
-						assert.Equal(t, int64(9), event.PrevKvModRevision)
-						assert.Equal(t, int64(3), event.PrevKvVersion)
-						assert.Equal(t, int64(7), event.PrevKvLease)
-					case 14, 16:
-						assert.Nil(t, event.PrevKvValue)
-						assert.Zero(t, event.PrevKvCreateRevision)
-						assert.Zero(t, event.PrevKvModRevision)
-						assert.Zero(t, event.PrevKvVersion)
-						assert.Zero(t, event.PrevKvLease)
-					case 20:
-						assert.Equal(t, backend.EventTypeDelete, event.EventType)
-						assert.Nil(t, event.Value)
-						assert.Equal(t, []byte("before delete"), event.PrevKvValue)
+			// Limits 5 and 7 are parameters of an unnamed statement.
+			for _, limit := range []int{2, 5, 7} {
+				minRevision, afterEventID := int64(10), int64(10)
+				for offset := 0; ; offset += limit {
+					var ids []int64
+					err := snapshot.ForEachEventInRevisionRangeFilteredAfter(ctx, minRevision, 11, afterEventID, limit, tc.key, tc.rangeEnd, func(event *backend.Event) bool {
+						assert.True(t, event.Revision > minRevision || (event.Revision == minRevision && event.EventID > afterEventID))
+						assert.LessOrEqual(t, event.Revision, int64(11))
+						ids = append(ids, event.EventID)
+						minRevision, afterEventID = event.Revision, event.EventID
+						switch event.EventID {
+						case 12:
+							assert.Equal(t, []byte("updated"), event.Value)
+							assert.Equal(t, int64(100), event.PrevEventID)
+							assert.Equal(t, []byte("previous"), event.PrevKvValue)
+							assert.Equal(t, int64(1), event.PrevKvCreateRevision)
+							assert.Equal(t, int64(9), event.PrevKvModRevision)
+							assert.Equal(t, int64(3), event.PrevKvVersion)
+							assert.Equal(t, int64(7), event.PrevKvLease)
+						case 14, 16:
+							assert.Nil(t, event.PrevKvValue)
+							assert.Zero(t, event.PrevKvCreateRevision)
+							assert.Zero(t, event.PrevKvModRevision)
+							assert.Zero(t, event.PrevKvVersion)
+							assert.Zero(t, event.PrevKvLease)
+						case 20:
+							assert.Equal(t, backend.EventTypeDelete, event.EventType)
+							assert.Nil(t, event.Value)
+							assert.Equal(t, []byte("before delete"), event.PrevKvValue)
+						}
+						return true
+					})
+					require.NoError(t, err)
+					if offset >= len(tc.wantIDs) {
+						require.Empty(t, ids, "cursor must be exhausted")
+						break
 					}
-					return true
-				})
-				require.NoError(t, err)
-				if offset >= len(tc.wantIDs) {
-					require.Empty(t, ids, "cursor must be exhausted")
-					break
+					require.Equal(t, tc.wantIDs[offset:min(offset+limit, len(tc.wantIDs))], ids)
 				}
-				require.Equal(t, tc.wantIDs[offset:min(offset+limit, len(tc.wantIDs))], ids)
-			}
 
+			}
 			calls := 0
-			err := snapshot.ForEachEventInRevisionRangeFilteredAfter(ctx, 10, 11, 10, limit, tc.key, tc.rangeEnd, func(event *backend.Event) bool {
+			err := snapshot.ForEachEventInRevisionRangeFilteredAfter(ctx, 10, 11, 10, 2, tc.key, tc.rangeEnd, func(event *backend.Event) bool {
 				calls++
 				assert.Equal(t, tc.wantIDs[0], event.EventID)
 				return false

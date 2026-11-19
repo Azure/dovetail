@@ -285,7 +285,11 @@ func prewarmPool(ctx context.Context, pool *pgxpool.Pool, count int32) error {
 // Backend implements the backend.Backend interface for PostgreSQL
 type Backend struct {
 	rangeStatementTimeouts bool // Vanilla PostgreSQL and Citus support SET LOCAL statement_timeout.
-	kvEventsLayout         kvEventsLayout
+	// noDescriptionCache is set when the DSN disables pgx's description
+	// cache (description_cache_capacity=0) for the read and watch pools,
+	// which parse the same DSN.
+	noDescriptionCache bool
+	kvEventsLayout     kvEventsLayout
 	// partitionPool serves ExtendKVEventsHorizon (range layout only).
 	partitionPool *pgxpool.Pool
 	// partitionHook, set by tests, runs at stages of ExtendKVEventsHorizon.
@@ -762,6 +766,7 @@ func NewBackend(dsn string, cfg PoolConfig) (*Backend, error) {
 
 	b := &Backend{
 		rangeStatementTimeouts: rangeStatementTimeouts,
+		noDescriptionCache:     readConfig.ConnConfig.DescriptionCacheCapacity <= 0,
 		kvEventsLayout:         kvEventsLayout,
 
 		pool:               writePool,
@@ -1096,12 +1101,13 @@ func (b *Backend) getSnapshotFromPool(ctx context.Context, pool *pgxpool.Pool, l
 		tx = &rangeTimeoutTx{Tx: tx}
 	}
 	return &Snapshot{
-		syncCleanup: backend.IsRangeRequest(ctx),
-		rangeLayout: b.KVEventsRangePartitioned(),
-		backend:     b,
-		conn:        conn,
-		tx:          tx,
-		ctx:         b.ctx, // Use backend context for ongoing operations
+		syncCleanup:        backend.IsRangeRequest(ctx),
+		rangeLayout:        b.KVEventsRangePartitioned(),
+		backend:            b,
+		conn:               conn,
+		tx:                 tx,
+		ctx:                b.ctx, // Use backend context for ongoing operations
+		noDescriptionCache: b.noDescriptionCache,
 	}, nil
 }
 

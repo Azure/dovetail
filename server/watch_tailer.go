@@ -231,7 +231,7 @@ func (t *watchTailer) step(ctx context.Context) (more bool, err error) {
 	arena := newByteArena(65536)
 	var events []tailedEvent
 	var lastRev, lastEID int64
-	pageCtx, pageCancel := context.WithTimeout(ctx, historicalEventsPageTimeout)
+	pageCtx, pageCancel := context.WithTimeout(b.historyScanContext(ctx, limit), historicalEventsPageTimeout)
 	scanErr := snap.RevisionsFilteredAfter(pageCtx, fromRev, safeRev, afterEID, limit, nil, nil, func(_ []byte, entry PackedRevisionEntry) (bool, error) {
 		lastRev, lastEID = entry.Revision(), entry.EventID()
 		events = append(events, tailedEvent{event: eventFromPackedEntry(arena, entry, needPrevKv), revision: lastRev, eventID: lastEID})
@@ -380,8 +380,12 @@ func eventFromPackedEntry(arena *byteArena, entry PackedRevisionEntry, includePr
 
 // deliverHistory sends w its matching events after its cursor through
 // throughRev, at most its free channel capacity in one read. It reports
-// whether w is complete through throughRev; otherwise its cursor covers
-// exactly what was sent.
+// whether w is complete through throughRev. Otherwise its cursor covers what
+// was sent and, after a full page, the rows read: all of them with cursor
+// scans, but only the revisions before the page's last with the legacy
+// fallback, which restarts at the cursor's revision. A legacy page within one
+// revision that sends nothing therefore leaves the cursor in place, and is
+// reread until a page reaches past that revision.
 func (b *DefaultBroadcaster) deliverHistory(ctx context.Context, w *WatcherInfo, throughRev int64) (done bool, err error) {
 	rev, eid := cursorOf(w)
 	if !cursorBefore(rev, eid, throughRev, 0) {
@@ -405,10 +409,11 @@ func (b *DefaultBroadcaster) deliverHistory(ctx context.Context, w *WatcherInfo,
 	if err != nil {
 		return false, err
 	}
+	cursorScans := snap.cursorScans()
 	arena := newByteArena(65536)
 	var events []tailedEvent
 	scanned := 0
-	pageCtx, pageCancel := context.WithTimeout(ctx, historicalEventsPageTimeout)
+	pageCtx, pageCancel := context.WithTimeout(b.historyScanContext(ctx, limit), historicalEventsPageTimeout)
 	scanErr := snap.RevisionsFilteredAfter(pageCtx, fromRev, throughRev, afterEID, limit, w.Key(), w.RangeEnd(), func(_ []byte, entry PackedRevisionEntry) (bool, error) {
 		scanned++
 		events = append(events, tailedEvent{event: eventFromPackedEntry(arena, entry, w.prevKv), revision: entry.Revision(), eventID: entry.EventID()})
@@ -419,7 +424,24 @@ func (b *DefaultBroadcaster) deliverHistory(ctx context.Context, w *WatcherInfo,
 	if scanErr != nil {
 		return false, fmt.Errorf("failed to read history from revision %d through %d: %w", fromRev, throughRev, scanErr)
 	}
-	if !b.fanOutTailed(w, events) || scanned >= limit {
+	if !b.fanOutTailed(w, events) {
+		return false, nil
+	}
+	if scanned >= limit {
+		// fanOutTailed moves the cursor only past events it sends. Every
+		// matching event of this full page was sent, so move it past the
+		// rows w's filters excluded too: otherwise a page of excluded rows
+		// is reread forever. A legacy scan restarts at the cursor's
+		// revision, so there it moves only past whole revisions, keeping the
+		// next scan's skipped rows no more than before. Revisions before the
+		// page's last are complete either way, as the tailer marks its pages.
+		last := events[len(events)-1]
+		if cursorScans {
+			w.SetLastDeliveredCursor(last.revision, last.eventID)
+		} else {
+			w.SetLastDeliveredCursor(last.revision-1, 0)
+		}
+		w.advanceProducerComplete(last.revision - 1)
 		return false, nil
 	}
 	w.SetLastDeliveredCursor(throughRev, 0)
