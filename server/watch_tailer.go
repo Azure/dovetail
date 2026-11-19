@@ -231,7 +231,7 @@ func (t *watchTailer) step(ctx context.Context) (more bool, err error) {
 	arena := newByteArena(65536)
 	var events []tailedEvent
 	var lastRev, lastEID int64
-	pageCtx, pageCancel := context.WithTimeout(ctx, historicalEventsPageTimeout)
+	pageCtx, pageCancel := context.WithTimeout(b.historyScanContext(ctx, limit), historicalEventsPageTimeout)
 	scanErr := snap.RevisionsFilteredAfter(pageCtx, fromRev, safeRev, afterEID, limit, nil, nil, func(_ []byte, entry PackedRevisionEntry) (bool, error) {
 		lastRev, lastEID = entry.Revision(), entry.EventID()
 		events = append(events, tailedEvent{event: eventFromPackedEntry(arena, entry, needPrevKv), revision: lastRev, eventID: lastEID})
@@ -413,7 +413,7 @@ func (b *DefaultBroadcaster) deliverHistory(ctx context.Context, w *WatcherInfo,
 	arena := newByteArena(65536)
 	var events []tailedEvent
 	scanned := 0
-	pageCtx, pageCancel := context.WithTimeout(ctx, historicalEventsPageTimeout)
+	pageCtx, pageCancel := context.WithTimeout(b.historyScanContext(ctx, limit), historicalEventsPageTimeout)
 	scanErr := snap.RevisionsFilteredAfter(pageCtx, fromRev, throughRev, afterEID, limit, w.Key(), w.RangeEnd(), func(_ []byte, entry PackedRevisionEntry) (bool, error) {
 		scanned++
 		events = append(events, tailedEvent{event: eventFromPackedEntry(arena, entry, w.prevKv), revision: entry.Revision(), eventID: entry.EventID()})

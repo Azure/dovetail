@@ -4,6 +4,9 @@
 package postgres
 
 import (
+	"context"
+	"math/bits"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -16,19 +19,22 @@ import (
 
 func TestLiteralHistoryLimit(t *testing.T) {
 	t.Parallel()
-	for _, limit := range []int{-1, 0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 384, 512, 768, 2048, 3072, 4096, 4097, 5000, 1 << 40} {
+	for _, limit := range []int{-1, 0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 384, 512, 768, 2048, 3072, 4096, 6144, 8192, 1 << 40} {
 		require.True(t, literalHistoryLimit(limit), "limit %d", limit)
 	}
-	for _, limit := range []int{5, 7, 9, 10, 11, 13, 18, 36, 383, 385, 511, 513, 1000, 2047, 4095} {
+	for _, limit := range []int{5, 7, 9, 10, 11, 13, 18, 36, 383, 385, 511, 513, 1000, 2047, 4095, 4097, 5000, 8191} {
 		require.False(t, literalHistoryLimit(limit), "limit %d", limit)
 	}
-	literal := 0
-	for limit := 1; limit < historyLimitLiteralMin; limit++ {
-		if literalHistoryLimit(limit) {
-			literal++
+	// Literal page limits stay few at any watcher buffer size.
+	for _, n := range []int{4096, 1 << 20} {
+		literal := 0
+		for limit := 1; limit < n; limit++ {
+			if literalHistoryLimit(limit) {
+				literal++
+			}
 		}
+		require.LessOrEqual(t, literal, 2*bits.Len(uint(n)), "literal limits below %d", n)
 	}
-	require.LessOrEqual(t, literal, 25, "few literal limits below historyLimitLiteralMin")
 }
 
 func TestLimitHistorySQL(t *testing.T) {
@@ -37,6 +43,8 @@ func TestLimitHistorySQL(t *testing.T) {
 	tests := []struct {
 		name     string
 		limit    int
+		fixed    bool
+		mode     pgx.QueryExecMode
 		wantSQL  string
 		wantArgs []any
 	}{
@@ -44,13 +52,16 @@ func TestLimitHistorySQL(t *testing.T) {
 		{name: "small limit literal", limit: 3, wantSQL: q + " LIMIT 3", wantArgs: []any{1, 2}},
 		{name: "power of two literal", limit: 512, wantSQL: q + " LIMIT 512", wantArgs: []any{1, 2}},
 		{name: "three times a power of two literal", limit: 384, wantSQL: q + " LIMIT 384", wantArgs: []any{1, 2}},
-		{name: "scan limit literal", limit: 5000, wantSQL: q + " LIMIT 5000", wantArgs: []any{1, 2}},
-		{name: "other limit unnamed parameter", limit: 511, wantSQL: q + " LIMIT $3", wantArgs: []any{pgx.QueryExecModeCacheDescribe, 1, 2, 511}},
+		{name: "fixed scan limit literal", limit: 5000, fixed: true, wantSQL: q + " LIMIT 5000", wantArgs: []any{1, 2}},
+		{name: "small fixed scan limit literal", limit: 1000, fixed: true, wantSQL: q + " LIMIT 1000", wantArgs: []any{1, 2}},
+		{name: "other limit unnamed parameter", limit: 511, mode: pgx.QueryExecModeCacheDescribe, wantSQL: q + " LIMIT $3", wantArgs: []any{pgx.QueryExecModeCacheDescribe, 1, 2, 511}},
+		{name: "large page limit unnamed parameter", limit: 5000, mode: pgx.QueryExecModeCacheDescribe, wantSQL: q + " LIMIT $3", wantArgs: []any{pgx.QueryExecModeCacheDescribe, 1, 2, 5000}},
+		{name: "unnamed parameter without description cache", limit: 511, mode: pgx.QueryExecModeDescribeExec, wantSQL: q + " LIMIT $3", wantArgs: []any{pgx.QueryExecModeDescribeExec, 1, 2, 511}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			gotSQL, gotArgs := limitHistorySQL(q, []any{1, 2}, tt.limit)
+			gotSQL, gotArgs := limitHistorySQL(q, []any{1, 2}, tt.limit, tt.fixed, tt.mode)
 			require.Equal(t, tt.wantSQL, gotSQL)
 			require.Equal(t, tt.wantArgs, gotArgs)
 		})
@@ -59,12 +70,54 @@ func TestLimitHistorySQL(t *testing.T) {
 
 func TestForEachEventInRevisionRangeFilteredAfterLimitsQuery(t *testing.T) {
 	t.Parallel()
-	tx := &replayCursorTestTx{rows: &replayCursorTestRows{}}
-	snapshot := &Snapshot{tx: tx}
-	err := snapshot.ForEachEventInRevisionRangeFilteredAfter(t.Context(), 10, 20, 7, 300, []byte("/a/"), []byte("/a0"), func(*backend.Event) bool { return true })
+	for _, tt := range []struct {
+		name     string
+		ctx      context.Context
+		snapshot Snapshot
+		wantSQL  string
+		wantArgs []any
+	}{
+		{name: "page", ctx: t.Context(), wantSQL: " LIMIT $6", wantArgs: []any{pgx.QueryExecModeCacheDescribe, int64(10), int64(20), int64(7), []byte("/a/"), []byte("/a0"), 300}},
+		{name: "page without description cache", ctx: t.Context(), snapshot: Snapshot{noDescriptionCache: true}, wantSQL: " LIMIT $6", wantArgs: []any{pgx.QueryExecModeDescribeExec, int64(10), int64(20), int64(7), []byte("/a/"), []byte("/a0"), 300}},
+		{name: "fixed scan limit", ctx: backend.WithFixedScanLimit(t.Context()), wantSQL: " LIMIT 300", wantArgs: []any{int64(10), int64(20), int64(7), []byte("/a/"), []byte("/a0")}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tx := &replayCursorTestTx{rows: &replayCursorTestRows{}}
+			snapshot := tt.snapshot
+			snapshot.tx = tx
+			err := snapshot.ForEachEventInRevisionRangeFilteredAfter(tt.ctx, 10, 20, 7, 300, []byte("/a/"), []byte("/a0"), func(*backend.Event) bool { return true })
+			require.NoError(t, err)
+			require.True(t, strings.HasSuffix(tx.query, " ORDER BY e.revision, e.event_id"+tt.wantSQL), tx.query)
+			require.Equal(t, tt.wantArgs, tx.args)
+		})
+	}
+}
+
+// TestForEachEventInRevisionRangeFilteredAfterWithoutDescriptionCache reads
+// a parameter-limit page through a backend whose DSN disables pgx's
+// description cache, which QueryExecModeCacheDescribe rejects.
+func TestForEachEventInRevisionRangeFilteredAfterWithoutDescriptionCache(t *testing.T) {
+	t.Parallel()
+	pool := schemaTestDatabase(t)
+	u, err := url.Parse(pool.Config().ConnString())
 	require.NoError(t, err)
-	require.True(t, strings.HasSuffix(tx.query, " ORDER BY e.revision, e.event_id LIMIT $6"), tx.query)
-	require.Equal(t, []any{pgx.QueryExecModeCacheDescribe, int64(10), int64(20), int64(7), []byte("/a/"), []byte("/a0"), 300}, tx.args)
+	query := u.Query()
+	query.Set("description_cache_capacity", "0")
+	u.RawQuery = query.Encode()
+	b, err := NewBackend(u.String(), PoolConfig{WriteMaxConns: 2, ReadMaxConns: 1, LeasePoolMaxConns: 1})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, b.Close()) })
+	for _, get := range []func(context.Context) (backend.Snapshot, error){b.GetSnapshot, b.GetWatchSnapshot} {
+		snap, err := get(t.Context())
+		require.NoError(t, err)
+		cursor, ok := snap.(*Snapshot)
+		require.True(t, ok)
+		require.Zero(t, cursor.conn.Conn().Config().DescriptionCacheCapacity)
+		err = cursor.ForEachEventInRevisionRangeFilteredAfter(t.Context(), 0, 1<<40, 0, 511, nil, nil, func(*backend.Event) bool { return true })
+		require.NoError(t, snap.Close())
+		require.NoError(t, err)
+	}
 }
 
 // populateHashHistoryFixture fills a hash-layout kv_events with versions

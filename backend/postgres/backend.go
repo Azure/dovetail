@@ -1089,12 +1089,13 @@ func (b *Backend) getSnapshotFromPool(ctx context.Context, pool *pgxpool.Pool, l
 		tx = &rangeTimeoutTx{Tx: tx}
 	}
 	return &Snapshot{
-		syncCleanup: backend.IsRangeRequest(ctx),
-		rangeLayout: b.KVEventsRangePartitioned(),
-		backend:     b,
-		conn:        conn,
-		tx:          tx,
-		ctx:         b.ctx, // Use backend context for ongoing operations
+		syncCleanup:        backend.IsRangeRequest(ctx),
+		rangeLayout:        b.KVEventsRangePartitioned(),
+		backend:            b,
+		conn:               conn,
+		tx:                 tx,
+		ctx:                b.ctx, // Use backend context for ongoing operations
+		noDescriptionCache: conn.Conn().Config().DescriptionCacheCapacity <= 0,
 	}, nil
 }
 

@@ -73,6 +73,45 @@ func TestSendHistoricalEventsReadsFreeCapacityInOneQuery(t *testing.T) {
 	require.Len(t, w.ch, 511)
 }
 
+// TestHistoryPagesAtScanLimitAreFixed catches up and replays 150 events into
+// a 512-slot channel with a scan limit of 100. Pages limited to the scan
+// limit, not to free capacity, are marked as fixed, so the backend may cache
+// their query as it does the tailer's.
+func TestHistoryPagesAtScanLimitAreFixed(t *testing.T) {
+	t.Parallel()
+	for _, replay := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replay=%t", replay), func(t *testing.T) {
+			t.Parallel()
+			events := replayCursorEvents(150)
+			w := NewWatcherInfo(1, 10, nil, nil, false, false, nil)
+			defer w.Cancel()
+			w.ch = make(chan watchEvent, 512)
+			var pages []pageRead
+			store := &mockBroadcasterStorer{
+				revisionFn:     func() int64 { return 10 },
+				safeRevisionFn: func() int64 { return 10 },
+				snapshotFn: func(context.Context) (*Snapshot, error) {
+					return NewSnapshot(&pageRecordingSnapshot{&replayCursorSnapshot{&replayLegacySnapshot{events: events}}, w, &pages}), nil
+				},
+			}
+			b := NewBroadcaster(store).(*DefaultBroadcaster)
+			b.watchIndexScanLimit = 100
+			if replay {
+				require.NoError(t, b.sendHistoricalEvents(t.Context(), w))
+			} else {
+				for done := false; !done; {
+					var err error
+					done, err = b.deliverHistory(t.Context(), w, 10)
+					require.NoError(t, err)
+				}
+			}
+			require.Len(t, w.ch, 150)
+			requirePagesWithinCapacity(t, pages, 100)
+			require.True(t, pages[0].fixed)
+		})
+	}
+}
+
 // TestDeliverHistoryLegacyRevisionFitsPage catches up 400 events of one
 // revision into 500 free slots through a snapshot without cursor scans. The
 // page holds the whole revision, so the legacy fallback, which pages from the
@@ -262,8 +301,12 @@ func pagedHistoryWatcher(key, rangeEnd []byte, deletesOnly bool, capacity int) (
 }
 
 // pageRead is one cursor scan's limit, the free channel capacity of the
-// watcher it was read for, and the rows it passed to its callback.
-type pageRead struct{ limit, free, rows int }
+// watcher it was read for, the rows it passed to its callback, and whether it
+// was marked as limited to the fixed scan limit.
+type pageRead struct {
+	limit, free, rows int
+	fixed             bool
+}
 
 // pageRecordingSnapshot records each cursor scan's pageRead.
 type pageRecordingSnapshot struct {
@@ -273,7 +316,7 @@ type pageRecordingSnapshot struct {
 }
 
 func (s *pageRecordingSnapshot) ForEachEventInRevisionRangeFilteredAfter(ctx context.Context, min, max, after int64, limit int, key, rangeEnd []byte, fn func(*backend.Event) bool) error {
-	read := pageRead{limit: limit, free: cap(s.w.ch) - len(s.w.ch)}
+	read := pageRead{limit: limit, free: cap(s.w.ch) - len(s.w.ch), fixed: backend.IsFixedScanLimit(ctx)}
 	err := s.replayCursorSnapshot.ForEachEventInRevisionRangeFilteredAfter(ctx, min, max, after, limit, key, rangeEnd, func(e *backend.Event) bool {
 		read.rows++
 		return fn(e)
@@ -283,14 +326,15 @@ func (s *pageRecordingSnapshot) ForEachEventInRevisionRangeFilteredAfter(ctx con
 }
 
 // requirePagesWithinCapacity checks that every cursor scan was limited to
-// its watcher's free capacity, capped by the scan limit, and read no more
-// rows than that.
+// its watcher's free capacity, capped by the scan limit, read no more rows
+// than that, and was marked fixed exactly when limited to the scan limit.
 func requirePagesWithinCapacity(t *testing.T, pages []pageRead, scanLimit int) {
 	t.Helper()
 	require.NotEmpty(t, pages)
 	for _, p := range pages {
 		require.Equal(t, min(scanLimit, p.free), p.limit, "page read with %d free", p.free)
 		require.LessOrEqual(t, p.rows, p.limit, "page read with %d free", p.free)
+		require.Equal(t, p.limit == scanLimit, p.fixed, "page read with %d free", p.free)
 	}
 }
 
