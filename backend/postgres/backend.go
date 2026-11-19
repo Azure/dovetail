@@ -310,6 +310,7 @@ type Backend struct {
 	ctx                context.Context    // Backend-level context for cancellation
 	cancel             context.CancelFunc // Cancel function to stop pending operations
 	cleanupCh          chan *cleanupItem  // Channel for async snapshot cleanup
+	cleanupMu          sync.RWMutex       // Sends on cleanupCh hold it for reading; Close holds it to close cleanupCh
 	cleanupWg          sync.WaitGroup     // WaitGroup for graceful shutdown of cleanup workers
 	closed             atomic.Bool        // Flag to track if backend is closed
 	cleanupFallbacks   atomic.Int64       // Count of synchronous fallbacks when channel full
@@ -836,39 +837,45 @@ func (b *Backend) KVEventsRangePartitioned() bool {
 func (b *Backend) GetControlPool() *pgxpool.Pool { return b.controlPool }
 
 // cleanupWorker processes snapshot cleanup items asynchronously.
-// This removes the blocking Rollback() call from the critical path.
+// This removes the blocking Rollback() call from the critical path. It runs
+// until Close closes cleanupCh, processing every item queued before then.
 func (b *Backend) cleanupWorker() {
-	for {
-		select {
-		case <-b.ctx.Done():
-			// Drain remaining items on shutdown
-			for {
-				select {
-				case item, ok := <-b.cleanupCh:
-					if !ok {
-						return // Channel closed
-					}
-					if item != nil && item.tx != nil {
-						rollbackWithTimeout(item.tx)
-					}
-					if item != nil && item.conn != nil {
-						item.conn.Release()
-					}
-				default:
-					return
-				}
-			}
-		case item, ok := <-b.cleanupCh:
-			if !ok {
-				return // Channel closed
-			}
-			if item != nil && item.tx != nil {
-				rollbackWithTimeout(item.tx)
-			}
-			if item != nil && item.conn != nil {
-				item.conn.Release()
-			}
+	for item := range b.cleanupCh {
+		if item == nil {
+			continue
 		}
+		if item.tx != nil {
+			rollbackWithTimeout(item.tx)
+		}
+		if item.conn != nil {
+			item.conn.Release()
+		}
+	}
+}
+
+type cleanupOutcome uint8
+
+const (
+	cleanupQueued cleanupOutcome = iota
+	cleanupQueueFull
+	cleanupBackendClosed
+)
+
+// enqueueCleanup hands item to the cleanup workers without blocking. The read
+// lock orders it before Close's close(cleanupCh): a send never meets a closed
+// channel, and every queued item is drained by a worker. On any outcome but
+// cleanupQueued the caller keeps ownership of item.
+func (b *Backend) enqueueCleanup(item *cleanupItem) cleanupOutcome {
+	b.cleanupMu.RLock()
+	defer b.cleanupMu.RUnlock()
+	if b.closed.Load() {
+		return cleanupBackendClosed
+	}
+	select {
+	case b.cleanupCh <- item:
+		return cleanupQueued
+	default:
+		return cleanupQueueFull
 	}
 }
 
@@ -1278,13 +1285,14 @@ func (b *Backend) Close() error {
 	if !b.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	b.cancel() // Cancel all pending operations, signals cleanup workers to drain
+	b.cancel() // Cancel all pending operations
 
-	// Mark backend as closed before closing channel to prevent sends from panicking
-
-	// Close cleanup channel and wait for workers to finish draining.
-	// Workers will process remaining items when they see ctx.Done().
+	// closed is already set, so no enqueueCleanup sends after it holds the
+	// read lock; taking the write lock waits out sends that started earlier.
+	// Workers then drain every queued item and exit when the channel is empty.
+	b.cleanupMu.Lock()
 	close(b.cleanupCh)
+	b.cleanupMu.Unlock()
 	b.cleanupWg.Wait()
 
 	// Close both pools with a timeout to prevent blocking indefinitely
