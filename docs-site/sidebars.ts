@@ -8,6 +8,7 @@ const sidebars: SidebarsConfig = {
       collapsed: false,
       items: ['intro', 'getting-started'],
     },
+    'benchmarks',
     {
       type: 'category',
       label: 'Concepts',

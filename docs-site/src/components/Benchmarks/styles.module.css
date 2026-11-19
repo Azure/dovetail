@@ -1,0 +1,164 @@
+/* Chart colors: categorical slots 1-5 of the validated reference palette,
+   stepped separately for the dark theme. Light-mode slots 3-5 are below 3:1
+   contrast on white, so every chart has direct labels and a data table. */
+.figure {
+  --series-1: #2a78d6;
+  --series-2: #eb6834;
+  --series-3: #1baf7a;
+  --series-4: #eda100;
+  --series-5: #e87ba4;
+  --grid: #e3e2de;
+  --axis: #52514e;
+  --surface: var(--ifm-background-color);
+  margin: 1.5rem 0 1rem;
+}
+
+[data-theme='dark'] .figure {
+  --series-1: #3987e5;
+  --series-2: #d95926;
+  --series-3: #199e70;
+  --series-4: #c98500;
+  --series-5: #d55181;
+  --grid: #34332f;
+  --axis: #c3c2b7;
+}
+
+.caption {
+  font-weight: 600;
+  margin-bottom: 0.25rem;
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  font-size: 0.85rem;
+  color: var(--ifm-color-content-secondary);
+  margin-bottom: 0.25rem;
+}
+
+.legendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--series-1);
+}
+
+.swatch[data-series='2'] { background: var(--series-2); }
+.swatch[data-series='3'] { background: var(--series-3); }
+.swatch[data-series='4'] { background: var(--series-4); }
+.swatch[data-series='5'] { background: var(--series-5); }
+
+.plot {
+  position: relative;
+}
+
+.plot svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+
+.grid {
+  stroke: var(--grid);
+  stroke-width: 1;
+}
+
+.axis {
+  fill: var(--axis);
+  font-size: 12px;
+}
+
+.label {
+  fill: var(--ifm-font-color-base);
+  font-size: 12px;
+}
+
+.crosshair {
+  stroke: var(--axis);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.series {
+  --c: var(--series-1);
+}
+
+.series[data-series='2'] { --c: var(--series-2); }
+.series[data-series='3'] { --c: var(--series-3); }
+.series[data-series='4'] { --c: var(--series-4); }
+.series[data-series='5'] { --c: var(--series-5); }
+
+.series path {
+  fill: none;
+  stroke: var(--c);
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+
+/* A ring in the surface color keeps overlapping markers apart. */
+.series circle {
+  fill: var(--c);
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+
+.hit {
+  fill: transparent;
+  cursor: crosshair;
+}
+
+.tooltip {
+  position: absolute;
+  top: 0;
+  pointer-events: none;
+  background: var(--ifm-background-surface-color);
+  border: 1px solid var(--ifm-color-emphasis-300);
+  border-radius: 6px;
+  padding: 0.4rem 0.6rem;
+  font-size: 0.8rem;
+  white-space: nowrap;
+  box-shadow: var(--ifm-global-shadow-lw);
+}
+
+.tableWrap {
+  overflow-x: auto;
+  margin-bottom: 1.5rem;
+}
+
+.tableWrap table {
+  font-size: 0.85rem;
+}
+
+.muted {
+  color: var(--ifm-color-content-secondary);
+  font-size: 0.8em;
+}
+
+.pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.8rem;
+  margin: 0;
+}
+
+.empty {
+  color: var(--ifm-color-content-secondary);
+  font-style: italic;
+}
+
+/* The chart scales with its width; keep its text readable on phones. */
+@media (max-width: 600px) {
+  .axis,
+  .label {
+    font-size: 20px;
+  }
+}
