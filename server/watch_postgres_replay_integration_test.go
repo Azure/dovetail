@@ -742,12 +742,15 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 	rangeLayout := r.f.store.backend.(*postgres.Backend).KVEventsRangePartitioned()
 	deleted := func(exists bool) bool { return rangeLayout || !exists }
 	// The gate opens only after a compaction pass sampled a candidate past
-	// the watched start and the active watcher capped it below: a marker
-	// alone may predate the candidate crossing start, and on the range
-	// layout no row deletion follows to order the passes.
+	// the watched start, the active watcher capped it below, and the pass
+	// persisted that: a marker alone may predate the candidate crossing
+	// start, and on the range layout no row deletion follows to order the
+	// passes. The hook runs after persistence and the wait loads the signal
+	// before reading the marker, so the marker checked is at least that
+	// pass's.
 	var cappedAboveStart atomic.Bool
-	observeCap := func(candidate, capped int64) {
-		if candidate > start && capped < start {
+	observeCap := func(candidate, capped int64, err error) {
+		if err == nil && candidate > start && capped < start {
 			cappedAboveStart.Store(true)
 		}
 	}
@@ -765,10 +768,11 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 			Scan(&marker, &controlEvent, &controlLatest, &watchEvent, &watchLatest))
 	}
 	r.wait(t, gate.ctx, "gated automatic compaction deletes old control but retains old watched source", func() bool {
+		capped := cappedAboveStart.Load()
 		probe(gate.ctx)
 		require.Less(t, marker, start)
 		require.True(t, watchEvent)
-		return cappedAboveStart.Load() && marker > initialMarker && marker > oldControl.revision &&
+		return capped && marker > initialMarker && marker > oldControl.revision &&
 			marker <= controls[len(controls)-1].revision && deleted(controlEvent) && !controlLatest && !watchLatest && reads.Load() > 0
 	})
 	require.True(t, r.admission(2, 6))

@@ -269,10 +269,11 @@ type Store struct {
 	// fencedMapDelay, when set, makes the map's transaction sleep that long
 	// under its timeout (tests).
 	fencedMapDelay time.Duration
-	// autoCompactionHook, when set, observes each automatic compaction pass's
-	// candidate revision and the revision the active-watcher cap left it at
-	// (tests).
-	autoCompactionHook atomic.Pointer[func(candidate, capped int64)]
+	// autoCompactionHook, when set, observes each automatic compaction pass
+	// once it has persisted its revision or found it already reached: the
+	// candidate, the revision the active-watcher cap left it at, and the
+	// persistence error (tests).
+	autoCompactionHook atomic.Pointer[func(candidate, capped int64, err error)]
 
 	// Compaction progress counters (atomic, memory-only). Reset each cycle.
 	compactionPhase        atomic.Int64 // 0=idle, 1=tombstones, 2=events

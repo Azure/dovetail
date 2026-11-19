@@ -123,21 +123,23 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 				gap = s.compactionGap
 			}
 			newCompactRev := s.Revision() - gap
+			candidate := newCompactRev
 
-			capped := s.capAutoCompactionRevision(newCompactRev)
-			if hook := s.autoCompactionHook.Load(); hook != nil {
-				(*hook)(newCompactRev, capped)
-			}
-			if capped < newCompactRev {
+			if capped := s.capAutoCompactionRevision(newCompactRev); capped < newCompactRev {
 				logger.DebugContext(ctx, "Compaction auto-advance capped by active watcher",
 					"cappedRevision", capped, "candidateRevision", newCompactRev)
 				newCompactRev = capped
 			}
 
+			var compactErr error
 			if newCompactRev > s.CompactedRevision() {
 				if err := s.SetCompactedRevision(ctx, newCompactRev); err != nil && !errors.Is(err, errAlreadyCompacted) {
 					logger.WarnContext(ctx, "Background compaction failed for revision", "revision", newCompactRev, "error", err.Error())
+					compactErr = err
 				}
+			}
+			if hook := s.autoCompactionHook.Load(); hook != nil {
+				(*hook)(candidate, newCompactRev, compactErr)
 			}
 		}
 	}
