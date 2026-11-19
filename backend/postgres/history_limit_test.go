@@ -95,8 +95,9 @@ func TestForEachEventInRevisionRangeFilteredAfterLimitsQuery(t *testing.T) {
 }
 
 // TestForEachEventInRevisionRangeFilteredAfterWithoutDescriptionCache reads
-// a parameter-limit page through a backend whose DSN disables pgx's
-// description cache, which QueryExecModeCacheDescribe rejects.
+// a parameter-limit page through the read pool and the dedicated watch pool
+// of a backend whose DSN disables pgx's description cache, which
+// QueryExecModeCacheDescribe rejects.
 func TestForEachEventInRevisionRangeFilteredAfterWithoutDescriptionCache(t *testing.T) {
 	t.Parallel()
 	pool := schemaTestDatabase(t)
@@ -105,18 +106,30 @@ func TestForEachEventInRevisionRangeFilteredAfterWithoutDescriptionCache(t *test
 	query := u.Query()
 	query.Set("description_cache_capacity", "0")
 	u.RawQuery = query.Encode()
-	b, err := NewBackend(u.String(), PoolConfig{WriteMaxConns: 2, ReadMaxConns: 1, LeasePoolMaxConns: 1})
+	b, err := NewBackend(u.String(), PoolConfig{WriteMaxConns: 2, ReadMaxConns: 1, WatchPoolMaxConns: 1, LeasePoolMaxConns: 1})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, b.Close()) })
-	for _, get := range []func(context.Context) (backend.Snapshot, error){b.GetSnapshot, b.GetWatchSnapshot} {
-		snap, err := get(t.Context())
-		require.NoError(t, err)
-		cursor, ok := snap.(*Snapshot)
-		require.True(t, ok)
-		require.Zero(t, cursor.conn.Conn().Config().DescriptionCacheCapacity)
-		err = cursor.ForEachEventInRevisionRangeFilteredAfter(t.Context(), 0, 1<<40, 0, 511, nil, nil, func(*backend.Event) bool { return true })
-		require.NoError(t, snap.Close())
-		require.NoError(t, err)
+	require.NotNil(t, b.watchPool, "a dedicated watch pool")
+	for _, tt := range []struct {
+		name string
+		get  func(context.Context) (backend.Snapshot, error)
+		pool *pgxpool.Pool
+	}{
+		{name: "read", get: b.GetSnapshot, pool: b.readPool},
+		{name: "watch", get: b.GetWatchSnapshot, pool: b.watchPool},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			snap, err := tt.get(t.Context())
+			require.NoError(t, err)
+			cursor, ok := snap.(*Snapshot)
+			require.True(t, ok)
+			config := cursor.conn.Conn().Config()
+			require.Equal(t, tt.pool.Config().ConnConfig.RuntimeParams["application_name"], config.RuntimeParams["application_name"], "snapshot from the %s pool", tt.name)
+			require.Zero(t, config.DescriptionCacheCapacity)
+			err = cursor.ForEachEventInRevisionRangeFilteredAfter(t.Context(), 0, 1<<40, 0, 511, nil, nil, func(*backend.Event) bool { return true })
+			require.NoError(t, snap.Close())
+			require.NoError(t, err)
+		})
 	}
 }
 
