@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/bits"
 	"strconv"
 
 	"github.com/jackc/pgx/v5"
@@ -401,52 +400,45 @@ func (s *Snapshot) ForEachEventInRevisionRangeFilteredAfter(ctx context.Context,
 	return rows.Err()
 }
 
-// historyLimitBucketMax bounds the limits historyLimitBucket rounds. Larger
-// ones, such as the watch tailer's constant scan limit (default 5000), are
-// used exactly; history pages, sized by free watcher channel capacity (512
-// shipped, 2048 by default), stay below it.
-const historyLimitBucketMax = 4096
+// historyLimitLiteralMin is the smallest limit limitHistorySQL always writes
+// literally. The watch tailer's constant scan limit (default 5000) is above
+// it; history pages, sized by free watcher channel capacity (512 shipped,
+// 2048 by default), stay below it.
+const historyLimitLiteralMin = 4096
 
-// historyLimitBucket rounds limit up to 2^k or 3*2^(k-1). Limits of at most 4
-// and of at least historyLimitBucketMax are returned as they are.
-func historyLimitBucket(limit int) int {
-	if limit <= 4 || limit >= historyLimitBucketMax {
-		return limit
+// literalHistoryLimit reports whether limitHistorySQL writes limit literally:
+// at most 4, at least historyLimitLiteralMin, 2^k or 3*2^(k-1).
+func literalHistoryLimit(limit int) bool {
+	if limit <= 4 || limit >= historyLimitLiteralMin {
+		return true
 	}
-	p := 1 << (bits.Len(uint(limit)) - 1)
-	switch {
-	case limit == p:
-		return p
-	case limit <= p+p/2:
-		return p + p/2
-	default:
-		return 2 * p
+	if limit%3 == 0 {
+		limit /= 3
 	}
+	return limit&(limit-1) == 0
 }
 
-// limitHistorySQL limits an ordered history query to limit rows (none if limit
-// is not positive), appending to args any parameter it needs.
+// limitHistorySQL limits an ordered history query to limit rows, none if
+// limit is not positive, and returns it with its Query arguments.
 //
-// Each distinct SQL text is its own cached prepared statement, and history
-// pages are sized by free watcher channel capacity, so a literal LIMIT of
-// every size churned the statement cache. A limit that is not its own
-// historyLimitBucket is read through a materialized CTE whose literal LIMIT
-// is the bucket, bounding the distinct statements. The CTE is planned on its
-// own for that LIMIT, as a plain LIMIT of the bucket would be; a LIMIT $n
-// would be planned for a tenth of the rows, which walks revision order across
-// a selective key range. The outer LIMIT $n returns exactly limit rows: the
-// CTE runs only as far as they are read, so later rows are neither produced
-// nor sent, and its scan returns them in the CTE's order.
+// Each distinct SQL text is its own statement in pgx's statement cache, and
+// history pages are sized by free watcher channel capacity, so a literal
+// LIMIT of every size churned the cache, preparing a statement for most
+// pages. Only limits pages often repeat (see literalHistoryLimit) stay
+// literal. Any other is a parameter of one statement run unnamed
+// (QueryExecModeCacheDescribe), which PostgreSQL plans on each call for its
+// value, as it does a new literal LIMIT. A cached LIMIT $n would switch to a
+// generic plan for a tenth of the rows, which walks revision order across a
+// selective key range.
 func limitHistorySQL(query string, args []any, limit int) (string, []any) {
 	if limit <= 0 {
 		return query, args
 	}
-	bucket := historyLimitBucket(limit)
-	if bucket == limit {
+	if literalHistoryLimit(limit) {
 		return query + " LIMIT " + strconv.Itoa(limit), args
 	}
-	args = append(args, limit)
-	return "WITH h AS MATERIALIZED (" + query + " LIMIT " + strconv.Itoa(bucket) + ") SELECT * FROM h LIMIT $" + strconv.Itoa(len(args)), args
+	query += " LIMIT $" + strconv.Itoa(len(args)+1)
+	return query, append(append([]any{pgx.QueryExecModeCacheDescribe}, args...), limit)
 }
 
 // GetLeaseNew retrieves lease information.

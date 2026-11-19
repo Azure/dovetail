@@ -377,7 +377,7 @@ func TestForEachEventInRevisionRangeFilteredAfter(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// Subtests share a transaction, so queries must run sequentially.
-			// Limits 5 and 7 are read through the LIMITs of their buckets, 6 and 8.
+			// Limits 5 and 7 are parameters of an unnamed statement.
 			for _, limit := range []int{2, 5, 7} {
 				minRevision, afterEventID := int64(10), int64(10)
 				for offset := 0; ; offset += limit {
