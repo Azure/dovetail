@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -299,7 +300,13 @@ func TestWatchStartupFailures(t *testing.T) {
 				t.Parallel()
 				cfg := DefaultConfig()
 				cfg.WatchCount, cfg.WatchStreamMode = 1, mode
-				cfg.WatchStartupTimeout = 50 * time.Millisecond
+				// Only the deadline cases wait for the startup deadline. The
+				// others already have their response queued; a short deadline
+				// there races the watcher goroutine under CPU contention.
+				cfg.WatchStartupTimeout = 10 * time.Second
+				if test.deadline {
+					cfg.WatchStartupTimeout = 50 * time.Millisecond
+				}
 				w := NewWatcher([]*clientv3.Client{{}}, cfg, NewReporter())
 				fake := &benchmarkFakeWatcher{watch: func(ctx context.Context, _ string, _ ...clientv3.OpOption) clientv3.WatchChan {
 					if test.blocked {
@@ -336,11 +343,14 @@ func TestWatchStartupFailures(t *testing.T) {
 	}
 }
 
-func TestWatchCreatedBarrierAndLifetime(t *testing.T) {
+// TestWatchCreatedBarrier checks that Start returns only once every watch has
+// sent Created, and how later responses are counted. Its startup deadline is
+// far beyond its waits, so CPU contention cannot expire it.
+func TestWatchCreatedBarrier(t *testing.T) {
 	t.Parallel()
 	cfg := DefaultConfig()
 	cfg.WatchCount = 2
-	cfg.WatchStartupTimeout = 200 * time.Millisecond
+	cfg.WatchStartupTimeout = time.Minute
 	cfg.WatchStaleAfter = time.Millisecond
 	w := NewWatcher([]*clientv3.Client{{}}, cfg, NewReporter())
 	channels := make(chan chan clientv3.WatchResponse, 2)
@@ -363,7 +373,11 @@ func TestWatchCreatedBarrierAndLifetime(t *testing.T) {
 	})
 	first, second := <-channels, <-channels
 	first <- clientv3.WatchResponse{Created: true}
-	require.Eventually(t, func() bool { return w.established.Load() == 1 }, time.Second, time.Millisecond)
+	// A channel arrives before runWatch marks its watch open, so wait for
+	// both watches to be open as well as for the first to be established.
+	require.Eventually(t, func() bool {
+		return w.established.Load() == 1 && w.Stats(time.Now()).Open == 2
+	}, 10*time.Second, time.Millisecond)
 	select {
 	case err := <-started:
 		t.Fatalf("Start returned before all Created responses: %v", err)
@@ -377,12 +391,11 @@ func TestWatchCreatedBarrierAndLifetime(t *testing.T) {
 	first <- clientv3.WatchResponse{Created: true}
 	first <- clientv3.WatchResponse{Header: &pb.ResponseHeader{Revision: 1}}
 	first <- clientv3.WatchResponse{Events: []*clientv3.Event{{}, {}, {}}}
-	require.Eventually(t, func() bool { return w.reporter.Count(OpWatch) == 3 }, time.Second, time.Millisecond)
-	time.Sleep(2 * cfg.WatchStartupTimeout)
+	require.Eventually(t, func() bool { return w.reporter.Count(OpWatch) == 3 }, 10*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return w.Stats(time.Now()).Stale == 2 }, 10*time.Second, time.Millisecond)
 	stats = w.Stats(time.Now())
 	assert.Equal(t, int64(2), stats.Established)
 	assert.Equal(t, int64(2), stats.Open)
-	assert.Equal(t, int64(2), stats.Stale)
 	assert.Equal(t, int64(1), stats.Progress)
 	assert.Equal(t, int64(3), stats.Events)
 	assert.False(t, stats.LastResponse.IsZero())
@@ -391,6 +404,40 @@ func TestWatchCreatedBarrierAndLifetime(t *testing.T) {
 	joined.Wait()
 	assert.Equal(t, int64(1), fake.closed.Load())
 	assert.Equal(t, int64(2), w.Stats(time.Now()).LocalCanceled)
+}
+
+// TestWatchesOutliveStartupDeadline checks that established watches stay open
+// after the startup deadline passes. It runs on synctest's virtual clock: the
+// deadline cannot pass while the consumers can still read their queued
+// Created responses, however the scheduler delays them.
+func TestWatchesOutliveStartupDeadline(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.WatchCount = 2
+		cfg.WatchStartupTimeout = 500 * time.Millisecond
+		w := NewWatcher([]*clientv3.Client{{}}, cfg, NewReporter())
+		fake := &benchmarkFakeWatcher{watch: func(context.Context, string, ...clientv3.OpOption) clientv3.WatchChan {
+			ch := make(chan clientv3.WatchResponse, 1)
+			ch <- clientv3.WatchResponse{Created: true}
+			return ch
+		}}
+		w.newWatcher = func(*clientv3.Client) clientv3.Watcher { return fake }
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stop, wg, err := w.Start(ctx)
+		require.NoError(t, err)
+		time.Sleep(2 * cfg.WatchStartupTimeout)
+		stats := w.Stats(time.Now())
+		assert.Equal(t, int64(2), stats.Established)
+		assert.Equal(t, int64(2), stats.Open)
+		assert.Zero(t, fake.closed.Load())
+		cancel()
+		stop()
+		wg.Wait()
+		assert.Equal(t, int64(1), fake.closed.Load())
+		assert.Equal(t, int64(2), w.Stats(time.Now()).LocalCanceled)
+	})
 }
 
 func TestWatchParentCancellationDuringStartup(t *testing.T) {
