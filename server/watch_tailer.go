@@ -381,8 +381,12 @@ func eventFromPackedEntry(arena *byteArena, entry PackedRevisionEntry, includePr
 
 // deliverHistory sends w its matching events after its cursor through
 // throughRev, at most its free channel capacity in one read. It reports
-// whether w is complete through throughRev; otherwise its cursor covers
-// exactly what was sent, and after a full page every row read.
+// whether w is complete through throughRev. Otherwise its cursor covers what
+// was sent and, after a full page, the rows read: all of them with cursor
+// scans, but only the revisions before the page's last with the legacy
+// fallback, which restarts at the cursor's revision. A legacy page within one
+// revision that sends nothing therefore leaves the cursor in place, and is
+// reread until a page reaches past that revision.
 func (b *DefaultBroadcaster) deliverHistory(ctx context.Context, w *WatcherInfo, throughRev int64) (done bool, err error) {
 	rev, eid := cursorOf(w)
 	if !cursorBefore(rev, eid, throughRev, 0) {

@@ -147,6 +147,39 @@ func TestDeliverHistoryLegacySkipsOnlyWholeRevisions(t *testing.T) {
 	require.Len(t, w.ch, 2, "both DELETEs are delivered without draining the channel")
 }
 
+// TestDeliverHistoryLegacyPageWithinFilteredRevision pins the legacy
+// fallback's limit: a DELETE-only watcher's full page of revision 10's six
+// PUTs sends nothing and cannot move the cursor into the revision, so
+// catch-up rereads it until a page reaches past it to revision 11's DELETE.
+func TestDeliverHistoryLegacyPageWithinFilteredRevision(t *testing.T) {
+	t.Parallel()
+	var events []*backend.Event
+	for i := range 6 {
+		events = append(events, &backend.Event{Revision: 10, EventID: int64(101 + i), ModRevision: 10, CreateRevision: 5, Key: fmt.Appendf(nil, "/key/%d", i), EventType: backend.EventTypePut})
+	}
+	events = append(events, &backend.Event{Revision: 11, EventID: 200, ModRevision: 11, CreateRevision: 5, Key: []byte("/key/0"), EventType: backend.EventTypeDelete})
+	store := &mockBroadcasterStorer{snapshotFn: func(context.Context) (*Snapshot, error) {
+		return NewSnapshot(&replayLegacySnapshot{events: events}), nil
+	}}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	b.watchIndexScanLimit = 4
+	w := NewWatcherInfo(1, 10, nil, nil, false, false, []mvccpb.Event_EventType{mvccpb.DELETE})
+	defer w.Cancel()
+	w.ch = make(chan watchEvent, 8)
+	for range 2 {
+		done, err := b.deliverHistory(t.Context(), w, 11)
+		require.NoError(t, err)
+		require.False(t, done, "the page is full")
+		rev, eid := cursorOf(w)
+		require.Equal(t, [2]int64{9, 0}, [2]int64{rev, eid}, "the cursor stays before revision 10")
+	}
+	b.watchIndexScanLimit = 8
+	done, err := b.deliverHistory(t.Context(), w, 11)
+	require.NoError(t, err)
+	require.True(t, done, "a page past revision 10 completes catch-up")
+	require.Len(t, w.ch, 1)
+}
+
 // TestDeliverHistoryCompletesRevisionsOfFilteredPage catches up a DELETE-only
 // watcher over a DELETE at revision 10 and puts at later revisions. A full
 // page ending in filtered rows of later revisions completes revision 10, so
