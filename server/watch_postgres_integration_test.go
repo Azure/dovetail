@@ -170,6 +170,12 @@ func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) 
 	}
 	// Not parallel: NewServer.Open also writes process-global gRPC tracing state.
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	// As in production, Close alone ends the server: teardown cancels ctx
+	// before Close, and a server rooted in ctx would lose its revision
+	// observer before the compaction acker removes its row on Close. The
+	// server keeps ctx's deadline, so a stuck startup still fails in time.
+	deadline, _ := ctx.Deadline()
+	serverCtx, cancelServer := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	gate := &postgresWatchGate{t: t, ctx: ctx, key: "watch-pg-a", entered: make(chan postgresWatchGateEntry, 1), release: make(chan struct{})}
 	var observer *pgx.Conn
 	var be *postgres.Backend
@@ -281,6 +287,7 @@ func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) 
 		} else if be != nil {
 			assert.NoError(t, be.Close())
 		}
+		cancelServer()
 		if observer != nil {
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Second)
 			defer closeCancel()
@@ -362,10 +369,6 @@ func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) 
 		PGMaintenance: PGMaintenanceConfig{Enabled: false},
 	})
 	require.NoError(t, err)
-	// As in production, Close alone ends the server: teardown cancels ctx
-	// before Close, and a server rooted in ctx would lose its revision
-	// observer before the compaction acker removes its row on Close.
-	serverCtx := context.WithoutCancel(ctx)
 	if options.newBroadcaster != nil {
 		original := NewBroadcasterFn
 		t.Cleanup(func() { NewBroadcasterFn = original })
