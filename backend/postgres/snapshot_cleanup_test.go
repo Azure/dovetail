@@ -9,7 +9,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -66,6 +68,49 @@ func TestEnqueueCleanupRacesClose(t *testing.T) {
 		close(start)
 		wg.Wait()
 		require.Zero(t, len(b.cleanupCh), "Close returned with %d of %d queued items undrained", len(b.cleanupCh), queued.Load())
+	}
+}
+
+// countingTx is a transaction whose only use, Rollback, is counted.
+type countingTx struct {
+	pgx.Tx
+	rollbacks *atomic.Int64
+}
+
+func (tx countingTx) Rollback(context.Context) error {
+	tx.rollbacks.Add(1)
+	return nil
+}
+
+// TestSnapshotCloseRacesBackendCloseWithoutDB races the real Snapshot.Close
+// with Backend.Close many times. A zero pgxpool.Conn releases as a no-op, so
+// this needs no database. With 32 snapshots and room for 8 queued, Close is
+// queued, falls back when the queue is full, or finds the backend closed; on
+// every path no Close may panic and each transaction is rolled back once.
+func TestSnapshotCloseRacesBackendCloseWithoutDB(t *testing.T) {
+	t.Parallel()
+	for range 1000 {
+		b := newCleanupTestBackend(t, 8)
+		var rollbacks atomic.Int64
+		snaps := make([]*Snapshot, 32)
+		for i := range snaps {
+			snaps[i] = &Snapshot{backend: b, conn: &pgxpool.Conn{}, tx: countingTx{rollbacks: &rollbacks}}
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, s := range snaps {
+			wg.Go(func() {
+				<-start
+				assert.NoError(t, s.Close())
+			})
+		}
+		wg.Go(func() {
+			<-start
+			assert.NoError(t, b.Close())
+		})
+		close(start)
+		wg.Wait()
+		require.Equal(t, int64(len(snaps)), rollbacks.Load(), "every snapshot is rolled back exactly once")
 	}
 }
 
