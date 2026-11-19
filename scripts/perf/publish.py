@@ -13,6 +13,10 @@ repetitions of throughput and p50/p90/p99 latency, the spread of throughput
 
   server_cpu_pct   app host CPU busy %, median of each rep's mean
   dovetail_cores   Dovetail container CPU in cores, median of each rep's mean
+  resources        the same median of each rep's mean for every other app host
+                   column of sample-resources.sh that was recorded: Dovetail
+                   memory, PostgreSQL CPU and memory, host memory, and disk
+                   IOPS, MB/s, flushes and utilization
   client_cpu_pct   the busiest bench host's CPU busy %, highest rep
   client_bound     client_cpu_pct above CLIENT_CPU_LIMIT: the clients may have
                    limited the result, so the page flags it
@@ -32,6 +36,9 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+# sample-resources.sh columns published per measurement, besides CPU.
+RESOURCE_COLS = ("dovetail_mib", "pg_cores", "pg_mib", "host_mem_mib", "disk_r_iops", "disk_w_iops",
+                 "disk_r_mbps", "disk_w_mbps", "disk_flush_ps", "disk_util_pct")
 RUN_RE = re.compile(r"^(?P<wl>.+)-net-r(?P<rep>\d+)$")
 CLIENT_CPU_LIMIT = 60.0
 SKIP = 4  # first resource samples of a rep cover the warmup
@@ -99,8 +106,20 @@ def commands(base, hosts):
     return out
 
 
+def mask_hosts(v):
+    """Replace IPv4 addresses (e.g. the standby's primary_conninfo) in a manifest."""
+    if isinstance(v, dict):
+        return {k: mask_hosts(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [mask_hosts(x) for x in v]
+    if isinstance(v, str):
+        return re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "<address>", v)
+    return v
+
+
 def label_data(d: Path):
     manifest = json.loads((d / "manifest.json").read_text()) if (d / "manifest.json").exists() else {}
+    manifest = mask_hosts(manifest)
     steps = defaultdict(list)  # (wl, metric, conc) -> [(result, base)]
     first_rep_cmds = {}
     hosts = []
@@ -135,6 +154,10 @@ def label_data(d: Path):
             "client_cpu_pct": max(ccpu) if ccpu else None,
             "client_bound": bool(ccpu) and max(ccpu) > CLIENT_CPU_LIMIT,
             "sync_standby": all(sync) if sync else None,
+            "resources": {
+                col: med([v for v in (mean_col(b.with_name(b.name + ".res.tsv"), col) for b in bases) if v is not None])
+                for col in RESOURCE_COLS
+            },
         }
         workloads[wl].append(row)
     app = manifest.get("hosts", {}).get("app", {})
@@ -153,6 +176,10 @@ def main(argv):
         print(__doc__, file=sys.stderr)
         return 2
     labels = [label_data(Path(p)) for p in argv[2:]]
+    empty = [l["label"] for l in labels if not l["workloads"] or not l["manifest"]]
+    if empty:
+        print(f"no results or manifest in: {', '.join(empty)}", file=sys.stderr)
+        return 1
     labels.sort(key=lambda l: l["cores"] or 0)
     data = {
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),

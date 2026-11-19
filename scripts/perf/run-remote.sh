@@ -224,10 +224,26 @@ BENCH="$REMOTE_DIR/bin/etcdbench --endpoints $BENCH_ADDR:$PORT \
 --cert $REMOTE_DIR/certs/dovetail-client.crt --key $REMOTE_DIR/certs/dovetail-client.key --cacert $REMOTE_DIR/certs/ca.crt \
 --clients ${PERF_BENCH_CLIENTS:-8} --mode micro --micro-label $LABEL --micro-step-duration $STEP"
 
+# conc_of / keys_of <workload>: the concurrency and key count of a
+# <op>-c<N>-k<K> workload name.
+conc_of() { local c=${1#*-c}; echo "${c%%-k*}"; }
+keys_of() {
+	local k=${1##*-k}
+	case "$k" in
+	*m) echo $((${k%m} * 1000000)) ;;
+	*k) echo $((${k%k} * 1000)) ;;
+	*) echo "$k" ;;
+	esac
+}
+
 workload_args() {
 	case "$1" in
 	cas-serial) echo "--micro-workload cas --micro-concurrency 1" ;;
 	cas-sweep) echo "--micro-workload cas --micro-concurrency 16,64,256" ;;
+	# Single-concurrency steps over a larger key set, e.g. cas-c4096-k1m or
+	# get-c1024-k100k: k and m are thousands and millions of keys.
+	cas-c[0-9]*-k[0-9]*) echo "--micro-workload cas --micro-concurrency $(conc_of "$1") --micro-keys $(keys_of "$1")" ;;
+	get-c[0-9]*-k[0-9]*) echo "--micro-workload get --micro-concurrency $(conc_of "$1") --micro-keys $(keys_of "$1")" ;;
 	# Single-concurrency steps for saturation ladders: cas-c1024, get-c4096,
 	# cw10-c1024 (CAS with 10 prefix watches per written key).
 	cas-c[0-9]*) echo "--micro-workload cas --micro-concurrency ${1#cas-c}" ;;
@@ -294,7 +310,7 @@ needs_follower() { [[ "$1" == *-follower ]]; }
 # container, PostgreSQL backends as dovetail_perf) and, with a separate bench
 # host, that host's CPU, until stop_resource_sampling.
 start_resource_sampling() {
-	app "nohup bash $REMOTE_DIR/bin/sample-resources.sh $REMOTE_DIR/out/$1.res.tsv dovetail-perf $PG_ADDR \
+	app "nohup bash $REMOTE_DIR/bin/sample-resources.sh $REMOTE_DIR/out/$1.res.tsv dovetail-perf $PG_ADDR $SAMPLE_PGDATA \
 >/dev/null 2>&1 </dev/null &"
 	local i
 	for i in "${!BENCH_HOSTS[@]}"; do
@@ -426,13 +442,26 @@ per_host_args() {
 	echo "${args/--micro-concurrency $levels/--micro-concurrency $out}"
 }
 
+# conn_args <args>: --clients for a bench host running <args>: enough gRPC
+# connections for its highest concurrency at the server's 256 streams per
+# connection, and at least PERF_BENCH_CLIENTS.
+conn_args() {
+	local n=${PERF_BENCH_CLIENTS:-8} c
+	if [[ "$1" =~ --micro-concurrency\ ([0-9,]+) ]]; then
+		for c in ${BASH_REMATCH[1]//,/ }; do
+			((c > n * 256)) && n=$(((c + 255) / 256))
+		done
+	fi
+	echo "--clients $n"
+}
+
 # measure <name> <base> <args>: run the measured step(s) and leave the
 # results in <base>.json. A sharded workload runs on every bench host,
 # starting together, and the per-host results are merged.
 measure() {
-	local name=$1 base=$2 args=$3 i pids=() per start rc=0 cmd
+	local name=$1 base=$2 args=$3 i pids=() per start rc=0 cmd lead
 	if ! sharded "$args"; then
-		cmd="$BENCH $args --micro-skip-seed --micro-histogram --micro-json $REMOTE_DIR/out/$name.json"
+		cmd="$BENCH $(conn_args "$args") $args --micro-skip-seed --micro-histogram --micro-json $REMOTE_DIR/out/$name.json"
 		echo "${BENCH_SSH:-$APP_SSH}: $cmd" >>"$base.cmd"
 		benchhost "$cmd" 2>&1 | grep -v '"level":"warn"' | tee "$base.log"
 		scp -q -o BatchMode=yes "${BENCH_SSH:-$APP_SSH}:dovetail-perf/out/$name.json" "$base.json"
@@ -441,10 +470,13 @@ measure() {
 	per=$(per_host_args "$args")
 	# The start time comes from the first bench host's clock, which the
 	# others share through NTP; this machine's clock may differ.
-	# shellcheck disable=SC2016
-	start=$(benchhost 'echo $(( $(date +%s) + 10 ))')
+	# A cas run first lists its keys' revisions (etcdbench loadRevisions):
+	# about 45s for 1M keys on 4 vCPU with two bench hosts listing at once.
+	lead=10
+	[[ "$args" =~ --micro-keys\ ([0-9]+) ]] && lead=$((10 + BASH_REMATCH[1] / 8000))
+	start=$(benchhost "echo \$(( \$(date +%s) + $lead ))")
 	for i in "${!BENCH_HOSTS[@]}"; do
-		cmd="$BENCH $per --micro-shard $i/$NBENCH --micro-start-at $start --micro-skip-seed --micro-histogram \
+		cmd="$BENCH $(conn_args "$per") $per --micro-shard $i/$NBENCH --micro-start-at $start --micro-skip-seed --micro-histogram \
 --micro-json $REMOTE_DIR/out/$name.$i.json"
 		echo "${BENCH_HOSTS[$i]}: $cmd" >>"$base.cmd"
 		benchon "$i" "$cmd" 2>&1 | grep -v '"level":"warn"' >"$base.client$i.log" &
@@ -485,6 +517,9 @@ require_sync_standby() {
 }
 
 # write_manifest: record the environment of this run as it is on the hosts.
+# SAMPLE_PGDATA: PGDATA when PostgreSQL is on the app host, for disk sampling;
+# set by write_manifest.
+SAMPLE_PGDATA=""
 write_manifest() {
 	local facts="$OUT/$LABEL/facts" pgdata="${PERF_PGDATA:-}" i
 	mkdir -p "$facts"
@@ -495,6 +530,7 @@ write_manifest() {
 		app "bash $REMOTE_DIR/bin/host-facts.sh" >"$facts/app.json"
 	elif [[ "$PG_SSH" == "$APP_SSH" ]]; then
 		app "bash $REMOTE_DIR/bin/host-facts.sh $pgdata" >"$facts/app.json"
+		SAMPLE_PGDATA=$pgdata
 	else
 		app "bash $REMOTE_DIR/bin/host-facts.sh" >"$facts/app.json"
 		pg "bash -s $pgdata" <"$ROOT/scripts/perf/host-facts.sh" >"$facts/postgres.json"
