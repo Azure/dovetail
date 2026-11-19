@@ -63,7 +63,7 @@ func TestEnqueueCleanupRacesClose(t *testing.T) {
 		}
 		wg.Go(func() {
 			<-start
-			require.NoError(t, b.Close())
+			assert.NoError(t, b.Close())
 		})
 		close(start)
 		wg.Wait()
