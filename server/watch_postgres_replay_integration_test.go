@@ -743,6 +743,14 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 	// observable.
 	rangeLayout := r.f.store.backend.(*postgres.Backend).KVEventsRangePartitioned()
 	deletionEvidenceMet := func(rowExists bool) bool { return rangeLayout || !rowExists }
+	// rowState is what the logs report of a compacted row: only the hash
+	// layout's checks observe its deletion.
+	rowState := func(rowExists bool) string {
+		if rowExists {
+			return "retained (range layout; marker passed it)"
+		}
+		return "deleted"
+	}
 	// The gate opens only after a compaction pass sampled a candidate past
 	// the watched start, the active watcher capped it below, and the pass
 	// persisted that: a marker alone may predate the candidate crossing
@@ -769,7 +777,7 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 			oldControl.revision, oldControl.eventID, oldWatch.revision, oldWatch.eventID).
 			Scan(&marker, &controlEvent, &controlLatest, &watchEvent, &watchLatest))
 	}
-	r.wait(t, gate.ctx, "gated automatic compaction deletes old control but retains old watched source", func() bool {
+	r.wait(t, gate.ctx, "gated automatic compaction passes old control, deleting it where observable, but retains old watched source", func() bool {
 		capped := cappedAboveStart.Load()
 		probe(gate.ctx)
 		require.Less(t, marker, start)
@@ -785,9 +793,9 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 		t.Fatal("safety release occurred before all gated evidence")
 	default:
 	}
-	t.Logf("gated: elapsed=%s writes=%d reads=%d candidate=%d marker=%d watchStart=%d control=(%d,%d) watched=(%d,%d)",
+	t.Logf("gated: elapsed=%s writes=%d reads=%d candidate=%d marker=%d watchStart=%d control=(%d,%d) %s watched=(%d,%d) retained",
 		time.Since(gate.started), successful.Load(), reads.Load(), r.f.store.Revision()-r.f.store.compactionGap, marker, start,
-		oldControl.revision, oldControl.eventID, oldWatch.revision, oldWatch.eventID)
+		oldControl.revision, oldControl.eventID, rowState(controlEvent), oldWatch.revision, oldWatch.eventID)
 	gate.unblock()
 	gate.close()
 	require.False(t, gate.expired.Load())
@@ -860,5 +868,5 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 		require.Zero(t, w.deliveryErrors.Load())
 		require.Zero(t, w.eventsDropped.Load())
 	}
-	t.Logf("registered-watch cleanup: marker=%d passed watched revision=%d; source deleted", marker, oldWatch.revision)
+	t.Logf("registered-watch cleanup: marker=%d passed watched revision=%d; source %s", marker, oldWatch.revision, rowState(watchEvent))
 }
