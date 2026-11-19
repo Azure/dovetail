@@ -6,6 +6,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -169,4 +170,198 @@ func TestDeliverHistoryCompletesRevisionsOfFilteredPage(t *testing.T) {
 	require.False(t, done, "the first page is full")
 	require.Len(t, w.ch, 1)
 	require.Equal(t, int64(12), w.producerCompleteRevision(), "complete through the revision before the page's last row")
+}
+
+// pagedHistory returns revisions 10 through 129 of one to five events each,
+// alternating between keys under /a/ and /b/, every third event a DELETE.
+func pagedHistory() []*backend.Event {
+	var events []*backend.Event
+	eid := int64(1000)
+	for rev := int64(10); rev < 130; rev++ {
+		for i := range 1 + int(rev%5) {
+			eid++
+			typ := backend.EventTypePut
+			if eid%3 == 0 {
+				typ = backend.EventTypeDelete
+			}
+			events = append(events, &backend.Event{
+				Revision: rev, EventID: eid, ModRevision: rev, CreateRevision: 5, Version: 1,
+				Key: fmt.Appendf(nil, "/%c/%d", 'a'+i%2, i), EventType: typ,
+			})
+		}
+	}
+	return events
+}
+
+var pagedHistoryWatches = []struct {
+	name          string
+	key, rangeEnd []byte
+	deletesOnly   bool
+}{
+	{name: "every key"},
+	{name: "prefix", key: []byte("/a/"), rangeEnd: []byte("/a0")},
+	{name: "deletes", deletesOnly: true},
+	{name: "single key deletes", key: []byte("/b/3"), deletesOnly: true},
+}
+
+// pagedHistoryWatcher returns a watcher from revision 10 with the given
+// channel capacity, and the events of pagedHistory it must receive.
+func pagedHistoryWatcher(key, rangeEnd []byte, deletesOnly bool, capacity int) (*WatcherInfo, []delivered) {
+	var filters []mvccpb.Event_EventType
+	if deletesOnly {
+		filters = []mvccpb.Event_EventType{mvccpb.DELETE}
+	}
+	w := NewWatcherInfo(1, 10, key, rangeEnd, false, false, filters)
+	w.ch = make(chan watchEvent, capacity)
+	var want []delivered
+	for _, e := range pagedHistory() {
+		k := string(e.Key)
+		inRange := key == nil || (rangeEnd == nil && k == string(key)) ||
+			(rangeEnd != nil && k >= string(key) && k < string(rangeEnd))
+		if inRange && (!deletesOnly || e.EventType == backend.EventTypeDelete) {
+			want = append(want, delivered{k, e.Revision})
+		}
+	}
+	return w, want
+}
+
+// pageRead is one cursor scan's limit and the free channel capacity of the
+// watcher it was read for.
+type pageRead struct{ limit, free int }
+
+// pageRecordingSnapshot records each cursor scan's pageRead.
+type pageRecordingSnapshot struct {
+	*replayCursorSnapshot
+	w     *WatcherInfo
+	pages *[]pageRead
+}
+
+func (s *pageRecordingSnapshot) ForEachEventInRevisionRangeFilteredAfter(ctx context.Context, min, max, after int64, limit int, key, rangeEnd []byte, fn func(*backend.Event) bool) error {
+	*s.pages = append(*s.pages, pageRead{limit: limit, free: cap(s.w.ch) - len(s.w.ch)})
+	return s.replayCursorSnapshot.ForEachEventInRevisionRangeFilteredAfter(ctx, min, max, after, limit, key, rangeEnd, fn)
+}
+
+// requireRoundedPages checks that every cursor scan used its rounded page
+// size and that some left free capacity unused, so continuation after
+// rounded pages was exercised.
+func requireRoundedPages(t *testing.T, pages []pageRead, scanLimit int) {
+	t.Helper()
+	short := 0
+	for _, p := range pages {
+		require.Equal(t, watchPageLimit(scanLimit, p.free), p.limit, "page read with %d free", p.free)
+		if p.limit < p.free {
+			short++
+		}
+	}
+	require.Positive(t, short, "some pages were rounded below free capacity")
+}
+
+// drainUpTo takes at most n events buffered for w.
+func drainUpTo(w *WatcherInfo, n int) []delivered {
+	var out []delivered
+	for range n {
+		msg, ok := w.tryReceive()
+		if !ok {
+			break
+		}
+		out = append(out, delivered{string(msg.event.Kv.Key), msg.event.Kv.ModRevision})
+	}
+	return out
+}
+
+// TestDeliverHistoryPagesDeliverEachEventOnce catches up watchers over
+// revisions of one to five events, draining a varying number of events
+// between reads so each read sees different free capacity. Cursor scans round
+// those reads down, ending pages mid-revision with capacity left unused;
+// every matching event must still arrive exactly once, in order.
+func TestDeliverHistoryPagesDeliverEachEventOnce(t *testing.T) {
+	t.Parallel()
+	const capacity, scanLimit, through = 37, 50, 129
+	// A legacy scan pages only from whole revisions; with fewer free slots
+	// than its revisions' rows plus those it skips it cannot advance.
+	const legacyMinFree = 8
+	events := pagedHistory()
+	for _, cursorScans := range []bool{true, false} {
+		for _, tt := range pagedHistoryWatches {
+			t.Run(fmt.Sprintf("%s/cursor=%t", tt.name, cursorScans), func(t *testing.T) {
+				t.Parallel()
+				w, want := pagedHistoryWatcher(tt.key, tt.rangeEnd, tt.deletesOnly, capacity)
+				defer w.Cancel()
+				var pages []pageRead
+				store := &mockBroadcasterStorer{snapshotFn: func(context.Context) (*Snapshot, error) {
+					inner := &replayLegacySnapshot{events: events}
+					if !cursorScans {
+						return NewSnapshot(inner), nil
+					}
+					return NewSnapshot(&pageRecordingSnapshot{&replayCursorSnapshot{inner}, w, &pages}), nil
+				}}
+				b := NewBroadcaster(store).(*DefaultBroadcaster)
+				b.watchIndexScanLimit = scanLimit
+				rng := rand.New(rand.NewPCG(1, 2))
+				var got []delivered
+				for reads, done := 0, false; !done; reads++ {
+					require.Less(t, reads, 1000, "catch-up must finish")
+					var err error
+					done, err = b.deliverHistory(t.Context(), w, through)
+					require.NoError(t, err)
+					n := rng.IntN(len(w.ch) + 1)
+					if !cursorScans {
+						n = max(n, len(w.ch)-(capacity-legacyMinFree))
+					}
+					got = append(got, drainUpTo(w, n)...)
+				}
+				got = append(got, drain(w)...)
+				require.Equal(t, want, got)
+				rev, eid := w.LastDeliveredCursor()
+				require.Equal(t, [2]int64{through, 0}, [2]int64{rev, eid})
+				require.Equal(t, int64(through), w.producerCompleteRevision())
+				if cursorScans {
+					requireRoundedPages(t, pages, scanLimit)
+				}
+			})
+		}
+	}
+}
+
+// TestSendHistoricalEventsPagesDeliverEachEventOnce replays the same history
+// while the consumer drains a varying number of events after each
+// publication, so each admitted page sees different free capacity and is
+// rounded down. Every matching event must arrive exactly once, in order.
+func TestSendHistoricalEventsPagesDeliverEachEventOnce(t *testing.T) {
+	t.Parallel()
+	const capacity, scanLimit, high = 37, 50, 129
+	events := pagedHistory()
+	for _, tt := range pagedHistoryWatches {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			w, want := pagedHistoryWatcher(tt.key, tt.rangeEnd, tt.deletesOnly, capacity)
+			defer w.Cancel()
+			var pages []pageRead
+			store := &mockBroadcasterStorer{
+				revisionFn:     func() int64 { return high },
+				safeRevisionFn: func() int64 { return high },
+				snapshotFn: func(context.Context) (*Snapshot, error) {
+					return NewSnapshot(&pageRecordingSnapshot{&replayCursorSnapshot{&replayLegacySnapshot{events: events}}, w, &pages}), nil
+				},
+			}
+			b := NewBroadcaster(store).(*DefaultBroadcaster)
+			b.watchIndexScanLimit = scanLimit
+			rng := rand.New(rand.NewPCG(1, 2))
+			var got []delivered
+			b.sendReadyHook = func(w *WatcherInfo) {
+				n := rng.IntN(3)
+				if len(w.ch) == cap(w.ch) {
+					// Admitting the next page needs a free slot, and only
+					// this hook drains.
+					n = max(n, 1)
+				}
+				got = append(got, drainUpTo(w, n)...)
+			}
+			require.NoError(t, b.sendHistoricalEvents(t.Context(), w))
+			got = append(got, drain(w)...)
+			require.Equal(t, want, got)
+			require.Equal(t, int64(high), w.LastDeliveredRevision())
+			requireRoundedPages(t, pages, scanLimit)
+		})
+	}
 }
