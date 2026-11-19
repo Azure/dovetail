@@ -757,7 +757,9 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 	// start, and on the range layout no row deletion follows to order the
 	// passes. The hook runs after persistence and the wait loads the signal
 	// before reading the marker, so the marker checked is at least that
-	// pass's.
+	// pass's. The marker is bounded only by start, not by the last control
+	// revision: revisions are not contiguous (a retried write consumes its
+	// sequence value), so the cap at start-1 may lie above every control.
 	var cappedAboveStart atomic.Bool
 	observeCap := func(candidate, capped int64, err error) {
 		if err == nil && candidate > start && capped < start {
@@ -783,7 +785,7 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 		require.Less(t, marker, start)
 		require.True(t, watchEvent)
 		return capped && marker > initialMarker && marker > oldControl.revision &&
-			marker <= controls[len(controls)-1].revision && deletionEvidenceMet(controlEvent) && !controlLatest && !watchLatest && reads.Load() > 0
+			deletionEvidenceMet(controlEvent) && !controlLatest && !watchLatest && reads.Load() > 0
 	})
 	require.True(t, r.admission(2, 6))
 	require.NoError(t, gate.ctx.Err())
