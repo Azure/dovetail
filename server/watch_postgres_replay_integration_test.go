@@ -743,8 +743,8 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 	// observable.
 	rangeLayout := r.f.store.backend.(*postgres.Backend).KVEventsRangePartitioned()
 	deletionEvidenceMet := func(rowExists bool) bool { return rangeLayout || !rowExists }
-	// rowState is what the logs report of a compacted row: only the hash
-	// layout's checks observe its deletion.
+	// rowState is what the logs report of a compacted row: the checks of
+	// every layout but range observe its deletion.
 	rowState := func(rowExists bool) string {
 		if rowExists {
 			return "retained (range layout; marker passed it)"
