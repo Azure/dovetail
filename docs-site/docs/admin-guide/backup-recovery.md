@@ -44,13 +44,13 @@ ETCDCTL_API=3 etcdctl --endpoints=http://localhost:3379 snapshot save backup.db
 #### Using `dovetail-ctl` via gRPC (against a running server)
 
 ```bash
-dovetail-ctl snapshot save backup.db --endpoints=http://localhost:3379
+GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl snapshot save backup.db --endpoints=http://localhost:3379
 ```
 
 #### Using `dovetail-ctl` via direct PostgreSQL (no running server needed)
 
 ```bash
-dovetail-ctl snapshot save backup.db \
+GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl snapshot save backup.db \
   --dsn="postgres://user:pass@localhost:5432/dovetail?sslmode=disable"
 ```
 
@@ -61,7 +61,7 @@ This is useful for creating backups without a running Dovetail server — for ex
 #### Status (summary)
 
 ```bash
-dovetail-ctl snapshot status backup.db
+GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl snapshot status backup.db
 ```
 
 Output:
@@ -76,13 +76,13 @@ Snapshot: backup.db
   Term:              2
 ```
 
-#### Verify (structural validation)
+#### Verify (structure check)
 
 ```bash
-dovetail-ctl snapshot verify backup.db
+GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl snapshot verify backup.db
 ```
 
-Validates:
+Checks:
 - Required bbolt buckets exist (`key`, `meta`, `lease`)
 - All key entries are valid protobuf and correctly ordered by revision
 - All lease entries are valid protobuf
@@ -92,55 +92,40 @@ Reports any structural issues found.
 
 ### Restoring a Snapshot
 
-#### Via gRPC (to a running Dovetail server)
+Restores run offline. A running Dovetail server rejects restore requests, so you cannot restore over gRPC with `--endpoints`.
 
-```bash
-dovetail-ctl snapshot restore backup.db --endpoints=http://localhost:3379 --force
-```
+1. Stop every Dovetail instance and anything else that writes to the database. Turn off automatic restarts while you work.
+2. Run the restore directly against PostgreSQL:
 
-This streams the snapshot file to the server via gRPC. The server:
-1. Pauses all client transactions (Put/Delete/Txn return `UNAVAILABLE`)
-2. Clears all existing data
-3. Restores keys, leases, and metadata from the snapshot
-4. Reinitializes in-memory state (revision sequencer)
-5. Resumes normal operations
+   ```bash
+   GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl snapshot restore backup.db \
+     --dsn="postgres://user:pass@localhost:5432/dovetail?sslmode=disable" \
+     --force --confirm-offline
+   ```
+
+3. Start Dovetail again.
 
 **Flags:**
+- `--dsn` — PostgreSQL connection string to restore into.
 - `--force` — Required when the database already contains data. Without this flag, restore fails if `kv_events` has any rows.
+- `--confirm-offline` — Says that you have stopped all Dovetail processes and other writers. Dovetail cannot check this for you. On a database that has been set up with `fencing-init`, restore fails without it.
 - `--timeout` — Maximum time to wait for the restore to complete (default: `5m`).
-
-#### Via direct PostgreSQL (server must be stopped)
-
-```bash
-dovetail-ctl snapshot restore backup.db \
-  --dsn="postgres://user:pass@localhost:5432/dovetail?sslmode=disable" --force
-```
-
-Use this when the Dovetail server is not running. The tool connects directly to PostgreSQL and writes the data.
 
 #### Dry-run mode
 
 Preview what a restore would do without modifying the database:
 
 ```bash
-dovetail-ctl snapshot restore backup.db --dry-run
+GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl snapshot restore backup.db --dry-run
 ```
 
 `--dry-run` does not require `--dsn` or `--endpoints` — it only reads the snapshot file locally.
 
 ### What Happens During Restore
 
-When restoring via gRPC to a running server:
+The restore replaces all data in one transaction. If the import fails, nothing is replaced. Revision numbers never go backward: after the restore, new writes get revisions higher than both the old database and the snapshot.
 
-1. **Transaction gate** — The server sets a `restoring` flag. Any new `Put`, `Delete`, `Txn`, or `LeaseGrant` requests receive a gRPC `UNAVAILABLE` error.
-2. **In-flight drain** — A brief pause allows in-flight transactions to complete.
-3. **Data clear** — All tables are truncated: `kv_events`, `kv_latest`, `kv_leases`, `kv_key_leases`, `kv_compaction`, watch tables.
-4. **Data insert** — Keys, leases, and metadata are inserted from the snapshot in a single transaction.
-5. **Sequence reset** — PostgreSQL sequences and `revision_watermark` are set to match the restored max revision.
-6. **State reinit** — The revision sequencer and sequence manager are reinitialized from the new database state.
-7. **Resume** — The `restoring` flag is cleared. Normal operations resume.
-
-**Important:** Existing watch streams will be disrupted. Clients should handle disconnects and reconnect.
+**Important:** Watch history does not survive a restore. Restart clients and watches after the restore. See [Revision Fencing](../operations/revision-fencing.md#restore-and-reset) for details.
 
 ## Migrating from etcd to Dovetail
 
@@ -168,28 +153,29 @@ ETCDCTL_API=3 etcdctl --endpoints=https://etcd-host:2379 \
 **2. (Optional) Verify the snapshot**
 
 ```bash
-dovetail-ctl snapshot verify etcd-backup.db
+GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl snapshot verify etcd-backup.db
 ```
 
-**3. Start Dovetail and PostgreSQL**
+**3. Start PostgreSQL and set up the database**
+
+Start PostgreSQL, but keep Dovetail stopped. Then set up the database. `fencing-init` creates the tables and the revision metadata Dovetail needs before it can start:
 
 ```bash
-docker compose -f docker-compose.dovetail.yml up -d
+GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl db fencing-init \
+  --dsn="postgres://dovetail:secret@localhost:5432/dovetail?sslmode=disable" --confirm-offline
 ```
 
-Or deploy Dovetail however you prefer — just ensure PostgreSQL is running and accessible.
+**4. Restore the snapshot, then start Dovetail**
 
-**4. Restore the snapshot into Dovetail**
+With Dovetail still stopped:
 
 ```bash
-# Via direct PostgreSQL (if Dovetail server is freshly started with empty DB):
-dovetail-ctl snapshot restore etcd-backup.db \
-  --dsn="postgres://dovetail:secret@localhost:5432/dovetail?sslmode=disable"
-
-# Or via gRPC (to a running Dovetail server):
-dovetail-ctl snapshot restore etcd-backup.db \
-  --endpoints=http://localhost:3379 --force
+GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl snapshot restore etcd-backup.db \
+  --dsn="postgres://dovetail:secret@localhost:5432/dovetail?sslmode=disable" \
+  --force --confirm-offline
 ```
+
+Then start Dovetail however you deploy it.
 
 **5. Point your workload at Dovetail**
 
@@ -230,10 +216,10 @@ If you need to move data back to a standard etcd cluster.
 ETCDCTL_API=3 etcdctl --endpoints=http://dovetail-host:3379 snapshot save dovetail-backup.db
 
 # Or via dovetail-ctl:
-dovetail-ctl snapshot save dovetail-backup.db --endpoints=http://dovetail-host:3379
+GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl snapshot save dovetail-backup.db --endpoints=http://dovetail-host:3379
 
 # Or directly from PostgreSQL (no running server):
-dovetail-ctl snapshot save dovetail-backup.db \
+GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl snapshot save dovetail-backup.db \
   --dsn="postgres://dovetail:secret@localhost:5432/dovetail?sslmode=disable"
 ```
 
@@ -282,7 +268,7 @@ etcd --data-dir=/var/lib/etcd \
 
 ## PostgreSQL-Native Backups
 
-For production deployments, PostgreSQL-native backups complement snapshot-based backups. Use these when you need point-in-time recovery, continuous backup, or when leveraging managed database services.
+For production deployments, PostgreSQL-native backups complement snapshot-based backups. Use these when you need point-in-time recovery, continuous backup, or when using managed database services.
 
 ### pg_dump (Logical Backup)
 
@@ -354,7 +340,7 @@ Most managed PostgreSQL services (AWS RDS, Azure Database, Google Cloud SQL) pro
 |:---|:---|
 | Single Dovetail instance failure | < 5 minutes (restart) |
 | PostgreSQL standby failover | < 1 minute |
-| Snapshot restore (gRPC to running server) | 1–5 minutes (depends on data size) |
+| Snapshot restore (offline, with Dovetail stopped) | 1–5 minutes (depends on data size) |
 | Full PostgreSQL restore | 15–60 minutes (depends on size) |
 
 ### Recovery Point Objective (RPO)

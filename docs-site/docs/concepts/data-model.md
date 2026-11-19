@@ -19,24 +19,24 @@ Range queries that read the current state of keys would be expensive if they had
 
 `kv_latest` has one row per key, storing the key and a pointer to its latest event in `kv_events`. When a new event is written, `kv_latest` is updated atomically in the same transaction using an upsert — inserting a new row if the key is new, or updating the pointer if the key already exists. This is done within a single SQL CTE (Common Table Expression) so the event insert and index update happen in one statement.
 
-For point lookups, Dovetail joins `kv_latest` with `kv_events` to fetch the full event in a single query. For range scans, it queries `kv_latest` first to collect matching key pointers, then batch-fetches the full events from `kv_events` by their IDs.
+Point lookups and range scans both join `kv_latest` with `kv_events` and fetch the full events in a single query.
 
-## Single-Hop Latest Reads
+## Latest Reads
 
-`kv_latest` stores the current value inline alongside its metadata (revision,
-create/mod revision, version, lease, event type). This lets Dovetail serve the
-dominant read paths — single-key `Get` and latest `Range`/`List` — from a single
-index lookup on `kv_latest`, returning complete serving data in one query with no
-second hop to `kv_events` and no application-side cache. PostgreSQL's own shared
-buffers keep the hot working set in memory.
+`kv_latest` holds metadata only: the latest event's ID and revision, the
+create and mod revision, version, lease, event type, and the ID of the previous
+event (`prev_event_id`). It does not hold the value. A single-key `Get` or a
+latest `Range`/`List` filters and sorts on `kv_latest`, then reads each value
+from `kv_events` by event ID in the same query. There is no application-side
+cache. PostgreSQL's own shared buffers keep the hot working set in memory.
 
-`kv_events` remains the append-only history and is consulted only for
-historical/revisioned reads and for materializing a watch event's `PrevKv`
-(the previous version of a key, looked up by `prev_event_id`).
+`kv_events` is also where historical reads at a revision come from, and where a
+watch event's `PrevKv` (the previous version of a key, found by `prev_event_id`)
+is read.
 
 ## Compaction
 
-On PostgreSQL, `kv_events` is hash-partitioned by `event_id` into 8 partitions, so concurrent inserts spread across separate files instead of queueing to extend one. Partitioning is not used for retention: every partition holds events of every age, so old events are removed by compaction, not by dropping partitions. A database created by an earlier release with 32 partitions keeps them. On CockroachDB, YugabyteDB and other PostgreSQL-compatible databases `kv_events` is an ordinary table.
+On PostgreSQL older than 16, and on Citus, `kv_events` is hash-partitioned by `event_id` into 8 partitions, so concurrent inserts spread across separate files instead of queueing to extend one. Partitioning is not used for retention: every partition holds events of every age, so old events are removed by compaction, not by dropping partitions. A database created by an earlier release with 32 partitions keeps them. On CockroachDB, YugabyteDB and other PostgreSQL-compatible databases `kv_events` is an ordinary table.
 
 On vanilla PostgreSQL 16 or later, a new database gets the range-partitioned layout instead. `kv_events` is partitioned by tier into `kv_events_live`, itself partitioned into leaves by revision range, created ahead of writes, and `kv_events_retained`, which holds the events compaction keeps when a whole leaf below the compaction point is retired and dropped. Its indexes are the primary key `(revision, event_id, tier)` and `(key, revision)`, with no index on `event_id` alone: every lookup of an event carries the event's revision (`kv_latest.revision` for a key's latest event, `kv_events.prev_revision` for a previous value) and probes one leaf and the retained partition through the primary key. A database keeps the layout, and the indexes, it was created with.
 
@@ -44,7 +44,7 @@ Point reads join `kv_latest` to `kv_events` on `event_id`, which is not known wh
 
 Dovetail uses background row-level DELETE compaction to remove superseded events and reclaim storage.
 
-A background worker runs every few seconds to advance the compaction point and delete old rows in two phases: (1) delete tombstones from `kv_latest`, and (2) delete old events from `kv_events`. Phase 2 keeps every event `kv_latest` references, and each key's last event below the compaction point when the key's first retained event names it as its previous value, so watches and replays that ask for previous values still find them. Rows are deleted in configurable batches to limit lock contention and WAL pressure.
+A background worker runs every second by default (`--compaction-interval`) to advance the compaction point and delete old rows in two phases: (1) delete tombstones from `kv_latest`, and (2) delete old events from `kv_events`. Phase 2 keeps every event `kv_latest` references, and each key's last event below the compaction point when the key's first retained event names it as its previous value, so watches and replays that ask for previous values still find them. Rows are deleted in configurable batches to limit lock contention and WAL pressure.
 
 Autovacuum is tuned aggressively on `kv_events` and `kv_latest` to reclaim space promptly after compaction deletes. A `kv_compaction` table (single row) tracks the current compaction watermark.
 
@@ -54,7 +54,7 @@ Leases are stored in two tables. The `kv_leases` table tracks each lease's ID, T
 
 When a lease is renewed via KeepAlive, the expiration timestamp is updated using the database server's clock (`now() + ttl`) to avoid clock skew between application instances. A background worker checks for expired leases every second — when a lease expires, all its associated keys are deleted by inserting Delete events into the event log, and the lease is removed.
 
-At startup, all active leases are loaded into an in-memory map for fast expiration checks during reads, avoiding a database round-trip for every range query that encounters a leased key.
+Lease state is not cached in memory. Each instance reads it from PostgreSQL, so all instances see the same leases.
 
 ## Watch Delivery
 
@@ -76,7 +76,7 @@ Only one instance handles revision allocation at a time. If the leader dies, a n
 
 ### Visibility Watermark
 
-Because revisions are allocated ahead of time and committed asynchronously, a given revision may be allocated before an earlier revision has finished committing. Dovetail tracks a visibility watermark — the highest revision where all prior revisions are known to be committed. Watchers only see events up to the watermark, ensuring they observe a consistent, gap-free stream of changes. The watermark is advanced in-memory using a min-heap and periodically synced to a `revision_watermark` table in PostgreSQL.
+Because revisions are allocated ahead of time and committed asynchronously, a given revision may be allocated before an earlier revision has finished committing. Dovetail tracks a visibility watermark — the highest revision where all prior revisions are known to be committed. Watchers only see events up to the watermark, so they get a consistent stream of changes with nothing missing. The watermark is advanced in-memory using a min-heap and periodically synced to a `revision_watermark` table in PostgreSQL.
 
 ## Performance Optimizations
 
@@ -86,21 +86,19 @@ The defaults below work well for most workloads. For sizing guidance, PgBouncer 
 
 ### Write Batching
 
-Client write requests (Put, Delete, Txn) are not executed one at a time. Instead, they are routed to a pool of write executors (default: 4) based on a hash of the key. Each executor accumulates incoming requests into batches — up to 1,000 commands or 10ms of wait time, whichever comes first — and then executes the entire batch in a single PostgreSQL transaction.
+Client write requests (Put, Delete, Txn) are not executed one at a time. Instead, they are routed to a pool of write executors (default: 8) based on a hash of the key. Each executor accumulates incoming requests into batches — up to 1,000 commands or 10ms of wait time, whichever comes first — and then executes the entire batch in a single PostgreSQL transaction.
 
 Before executing a batch, the prior version of every key in the batch is prefetched in a single query against `kv_latest`. This eliminates per-command database lookups during execution.
 
-### Read Multiplexing
+### Reads
 
-Range queries are batched in a similar way. A pool of read workers (default: 4) collects incoming range requests and combines them into a single PostgreSQL batch call. Multiple client queries are answered from a single database round-trip.
-
-For higher throughput, Dovetail can use a range query multiplexer where each worker holds a dedicated long-lived database connection. This eliminates per-query connection acquisition overhead and improves PostgreSQL statement cache hit rates.
+Reads are not batched. Each read runs as its own query on the read connection pool. You can split that pool into several smaller pools with `--read-pool-shards`. The number of reads running at once is limited by the pool size, by `--range-max-inflight` for prefix ranges, and by `--range-count-max-inflight` for count-only ranges.
 
 ### Pipelining
 
 Dovetail uses PostgreSQL's pipeline/batch protocol to combine multiple SQL statements into a single network round-trip. A write transaction that inserts events, updates the latest-value index, and manages lease mappings is built as a single pipelined batch — including the `BEGIN` and `COMMIT` — and sent to PostgreSQL in one call. This reduces what would otherwise be many sequential round-trips to a single exchange.
 
-The same technique applies to reads: multiple range queries from different clients are assembled into a single `pgx.Batch` and sent together.
+Reads use it in a smaller way: each read sends its statement timeout setting and its query together in one round-trip. Reads from different clients are not combined.
 
 ### Connection Pools
 

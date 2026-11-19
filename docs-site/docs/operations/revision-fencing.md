@@ -31,10 +31,10 @@ Fenced `Store.BeginLease` is internal-only and requires an existing live permit
 for that same Store. Its outer operation must retain the permit through COMMIT,
 rollback, and outcome cleanup; a standalone BEGIN cannot safely own that lifetime.
 
-Runtime validation uses separate `Transactions`, `Recovery`, and `Offline`
+Runtime tests use separate `Transactions`, `Recovery`, and `Offline`
 subtests, each with its own database and 60-second context from before setup.
 The aggregate test may exceed 60 seconds; production operation budgets are
-unchanged. Offline validation closes all servers before opening maintenance pools.
+unchanged. The offline test closes all servers before opening maintenance pools.
 
 Dovetail requires initialized revision-fencing metadata before serving traffic.
 There is no unfenced startup mode, including for an empty database. Every process
@@ -59,9 +59,9 @@ does not re-resolve on every transaction. Restart Dovetail after changing the
 role's `search_path` or creating, moving or dropping tables in its schemas.
 
 `--confirm-offline` is an **operator attestation**, not an automated proof that
-writers are stopped. Initialization validates an already initialized database
+writers are stopped. Initialization checks an already initialized database
 without resetting its epoch or allocator. `--dry-run` performs no connection or
-metadata change. Initialization uses a separate 21-statement bootstrap budget;
+metadata change, but it still requires `--confirm-offline`. Initialization uses a separate 21-statement bootstrap budget;
 runtime control operations use 16 statements.
 
 An empty database starts at a **durable minimum revision of 1**, matching etcd;
@@ -70,7 +70,7 @@ existing event, latest-row, watermark, compaction, and legacy-sequence high-wate
 marks in the same transaction. This is persisted revision state, not a response
 header adjustment, and positive high-water marks are never lowered.
 
-For already initialized zero-cap metadata, `fencing-init` only validates state;
+For already initialized zero-cap metadata, `fencing-init` only checks state;
 it does not rebootstrap or reset it. Normal epoch activation establishes the
 write barrier, verifies the closed claim, then persists a floor of
 `max(1, predecessor reserved-through)`. A positive predecessor reservation is

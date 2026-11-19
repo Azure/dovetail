@@ -56,4 +56,4 @@ Dovetail aims for full compatibility with the etcd v3 API for KV, Watch, and Lea
 
 - **Auth** — Authentication and role-based access control are not implemented. Use TLS client certificates for access control. See [TLS & Security](/admin-guide/tls-security).
 - **Cluster** — `MemberList` returns the current instance. Member management operations (add, remove, update, promote) are not applicable since Dovetail instances are stateless.
-- **Maintenance** — `Status` and `Alarm` are supported. Defragment, Hash, Snapshot, and MoveLeader are not applicable.
+- **Maintenance** — `Status`, `Snapshot`, and `Alarm` work. `Alarm` always returns an empty list. `Defragment`, `Hash`, `HashKV`, `MoveLeader`, and `Downgrade` return `Unimplemented`.

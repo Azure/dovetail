@@ -8,7 +8,7 @@ title: Introduction
 
 ## What is Dovetail?
 
-Dovetail is an etcd-compatible key-value store that uses PostgreSQL as its storage backend. It implements the etcd v3 gRPC API, allowing existing etcd clients — including Kubernetes API Server, K3s, and etcdctl — to connect without modification. Dovetail itself is stateless; all data lives in PostgreSQL.
+Dovetail is an etcd-compatible key-value store that uses PostgreSQL as its storage backend. It implements the etcd v3 gRPC API, allowing existing etcd clients — including Kubernetes API Server, K3s, and etcdctl — to connect without modification. Dovetail keeps no data of its own; all data lives in PostgreSQL.
 
 <img src="/img/architecture.svg" alt="Architecture: etcd clients connect via gRPC to Dovetail, which stores data in PostgreSQL" width="620" />
 
@@ -26,9 +26,9 @@ Dovetail allows multiple Kubernetes clusters to share managed PostgreSQL infrast
 
 ## How It Works
 
-Dovetail is a stateless translation layer that sits between etcd clients and PostgreSQL. It receives etcd gRPC requests, translates them into SQL operations, and returns etcd-compatible responses.
+Dovetail is a translation layer that sits between etcd clients and PostgreSQL. It receives etcd gRPC requests, translates them into SQL operations, and returns etcd-compatible responses. When you run more than one Dovetail instance, one of them is the leader that assigns revisions. The others serve reads themselves and forward writes to the leader.
 
-Namespaces provide tenant isolation. Each namespace uses a separate PostgreSQL schema and database user, ensuring that data from different tenants is fully isolated at the database level.
+Namespaces provide tenant isolation. Each namespace uses a separate PostgreSQL schema and database user, so data from different tenants is kept apart at the database level.
 
 ## Next Steps
 

@@ -8,7 +8,6 @@ const sidebars: SidebarsConfig = {
       collapsed: false,
       items: ['intro', 'getting-started'],
     },
-    'benchmarks',
     {
       type: 'category',
       label: 'Concepts',
@@ -49,6 +48,7 @@ const sidebars: SidebarsConfig = {
         'developer-guide/dovetail-ctl',
       ],
     },
+    'benchmarks',
   ],
 };
 

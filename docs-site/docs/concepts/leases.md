@@ -13,7 +13,7 @@ Leases provide TTL-based (Time-To-Live) key expiration. When a lease expires or 
 
 | Operation | Description |
 |-----------|-------------|
-| **LeaseGrant** | Create a lease with a specified TTL in seconds. Returns a lease ID. |
+| **LeaseGrant** | Create a lease with a specified TTL in seconds. Returns a lease ID. The server always picks the ID; an ID set in the request is ignored. |
 | **LeaseRevoke** | Immediately revoke a lease and delete all attached keys. |
 | **LeaseKeepAlive** | Bidirectional stream that refreshes a lease's TTL before it expires. |
 | **LeaseTimeToLive** | Query the remaining TTL and optionally list all attached keys. |
@@ -43,7 +43,7 @@ etcdctl --endpoints=localhost:3379 lease revoke $lease
 
 - **Session management** — Track active client sessions via heartbeats. If a client stops sending keep-alives, its session keys are automatically cleaned up.
 - **Service discovery** — Register services with a lease. Unhealthy services that stop renewing are automatically removed from the registry.
-- **Distributed locks** — Ensure locks are released if the holder crashes, preventing deadlocks.
+- **Distributed locks** — Locks are released if the holder crashes, preventing deadlocks.
 - **Ephemeral configuration** — Store temporary state that should not persist beyond a session.
 
 See the [etcd Lease API documentation](https://etcd.io/docs/v3.5/learning/api/#lease-api) for full protocol details.
