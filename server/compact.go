@@ -123,6 +123,7 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 				gap = s.compactionGap
 			}
 			newCompactRev := s.Revision() - gap
+			candidate := newCompactRev
 
 			if capped := s.capAutoCompactionRevision(newCompactRev); capped < newCompactRev {
 				logger.DebugContext(ctx, "Compaction auto-advance capped by active watcher",
@@ -130,10 +131,15 @@ func (s *Store) backgroundCompactionWorker(ctx context.Context) {
 				newCompactRev = capped
 			}
 
+			var compactErr error
 			if newCompactRev > s.CompactedRevision() {
 				if err := s.SetCompactedRevision(ctx, newCompactRev); err != nil && !errors.Is(err, errAlreadyCompacted) {
 					logger.WarnContext(ctx, "Background compaction failed for revision", "revision", newCompactRev, "error", err.Error())
+					compactErr = err
 				}
+			}
+			if hook := s.autoCompactionHook.Load(); hook != nil {
+				(*hook)(candidate, newCompactRev, compactErr)
 			}
 		}
 	}

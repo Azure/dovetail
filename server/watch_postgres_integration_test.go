@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -27,6 +28,63 @@ import (
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 )
+
+// startupBoundContext returns the context of a server whose startup, but not
+// lifetime, bound limits: bound's end cancels ctx until started is called,
+// which reports whether startup finished first. Only cancel ends ctx after.
+func startupBoundContext(bound context.Context) (ctx context.Context, started func() bool, cancel context.CancelFunc) {
+	ctx, cancel = context.WithCancel(context.WithoutCancel(bound))
+	return ctx, context.AfterFunc(bound, cancel), cancel
+}
+
+func TestStartupBoundContext(t *testing.T) {
+	t.Parallel()
+	t.Run("blocked startup is cancelled at the deadline", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			bound, cancelBound := context.WithTimeout(t.Context(), time.Minute)
+			defer cancelBound()
+			ctx, started, cancel := startupBoundContext(bound)
+			defer cancel()
+			begin := time.Now()
+			<-ctx.Done()
+			require.Equal(t, time.Minute, time.Since(begin))
+			require.False(t, started(), "startup did not finish first")
+		})
+	})
+	for _, tt := range []struct {
+		name string
+		end  func(cancelBound context.CancelFunc)
+	}{
+		{name: "started server outlives the deadline", end: func(context.CancelFunc) { time.Sleep(2 * time.Minute) }},
+		{name: "started server outlives teardown's cancel", end: func(cancelBound context.CancelFunc) { cancelBound() }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				bound, cancelBound := context.WithTimeout(t.Context(), time.Minute)
+				defer cancelBound()
+				ctx, started, cancel := startupBoundContext(bound)
+				require.True(t, started())
+				tt.end(cancelBound)
+				synctest.Wait()
+				require.Error(t, bound.Err())
+				require.NoError(t, ctx.Err(), "only cancel ends a started server")
+				cancel()
+				require.ErrorIs(t, ctx.Err(), context.Canceled)
+			})
+		})
+	}
+	t.Run("teardown before startup ends it", func(t *testing.T) {
+		t.Parallel()
+		bound, cancelBound := context.WithCancel(t.Context())
+		ctx, started, cancel := startupBoundContext(bound)
+		defer cancel()
+		cancelBound()
+		<-ctx.Done()
+		require.False(t, started())
+	})
+}
 
 type postgresWatchGateEntry struct {
 	ctx      context.Context
@@ -170,6 +228,11 @@ func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) 
 	}
 	// Not parallel: NewServer.Open also writes process-global gRPC tracing state.
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	// As in production, Close alone ends the server: teardown cancels ctx
+	// before Close, and a server rooted in ctx would lose its revision
+	// observer before the compaction acker removes its row on Close. ctx
+	// bounds only the server's startup, so a stuck Open still fails in time.
+	serverCtx, serverStarted, cancelServer := startupBoundContext(ctx)
 	gate := &postgresWatchGate{t: t, ctx: ctx, key: "watch-pg-a", entered: make(chan postgresWatchGateEntry, 1), release: make(chan struct{})}
 	var observer *pgx.Conn
 	var be *postgres.Backend
@@ -281,6 +344,7 @@ func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) 
 		} else if be != nil {
 			assert.NoError(t, be.Close())
 		}
+		cancelServer()
 		if observer != nil {
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Second)
 			defer closeCancel()
@@ -366,13 +430,15 @@ func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) 
 		original := NewBroadcasterFn
 		t.Cleanup(func() { NewBroadcasterFn = original })
 		NewBroadcasterFn = options.newBroadcaster
-		err = srv.Open(ctx)
+		err = srv.Open(serverCtx)
 		NewBroadcasterFn = original
 	} else {
-		err = srv.Open(ctx)
+		err = srv.Open(serverCtx)
 	}
+	startedInTime := serverStarted()
 	require.NoError(t, err)
 	opened = true
+	require.True(t, startedInTime, "server startup outlived the fixture deadline")
 	require.True(t, srv.IsLeader(), "normal election must start automatic compaction")
 	store := srv.store.(*Store)
 	broadcaster := srv.broadcaster.(*DefaultBroadcaster)

@@ -490,6 +490,81 @@ func TestCompactionAutoAdvance_PersistedRevisionMonotonic(t *testing.T) {
 	}
 }
 
+// TestAutoCompactionHookObservesEachPass checks that the automatic compaction
+// hook runs on every pass, after the pass has persisted its revision or
+// skipped it, with the candidate, the capped revision and only a real
+// persistence error. The revision advances by 10 between passes, so each
+// pass has a new candidate.
+func TestAutoCompactionHookObservesEachPass(t *testing.T) {
+	t.Parallel()
+	errBoom := errors.New("boom")
+	// pass is one hook call, with the writes and compacted revision as of it.
+	type pass struct {
+		candidate, capped, writes, compacted int64
+		err                                  error
+	}
+	tests := []struct {
+		name        string
+		bound       int64   // active watcher cap; 0 for none
+		persistErrs []error // returned by successive writes; nil past the end
+		want        []pass
+	}{
+		{name: "advances", want: []pass{{100, 100, 1, 100, nil}, {110, 110, 2, 110, nil}, {120, 120, 3, 120, nil}}},
+		{name: "capped by watcher", bound: 70, want: []pass{{100, 70, 1, 70, nil}, {110, 70, 1, 70, nil}, {120, 70, 1, 70, nil}}},
+		{name: "cap not above compacted", bound: 40, want: []pass{{100, 40, 0, 50, nil}, {110, 40, 0, 50, nil}, {120, 40, 0, 50, nil}}},
+		{
+			name:        "already compacted elsewhere",
+			persistErrs: []error{errAlreadyCompacted, errAlreadyCompacted, errAlreadyCompacted},
+			want:        []pass{{100, 100, 1, 50, nil}, {110, 110, 2, 50, nil}, {120, 120, 3, 50, nil}},
+		},
+		{
+			name:        "persistence fails",
+			persistErrs: []error{errBoom, errBoom, errBoom},
+			want:        []pass{{100, 100, 1, 50, errBoom}, {110, 110, 2, 50, errBoom}, {120, 120, 3, 50, errBoom}},
+		},
+		{
+			name:        "recovers after a failed pass",
+			persistErrs: []error{errBoom},
+			want:        []pass{{100, 100, 1, 50, errBoom}, {110, 110, 2, 110, nil}, {120, 120, 3, 120, nil}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				// The hook cancels after the last expected pass; the deadline,
+				// on synctest's clock, ends a worker that stops calling it.
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				s := &Store{compactionGap: 100, compactionInterval: time.Second}
+				s.maxCommittedRevision.Store(200)
+				s.compactedRevision.Store(50)
+				if tt.bound > 0 {
+					s.SetMinActiveCompactionBoundFn(func() (int64, bool) { return tt.bound, true })
+				}
+				var writes atomic.Int64
+				s.setCompactedRevisionFn = func(context.Context, int64) error {
+					if n := int(writes.Add(1)); n <= len(tt.persistErrs) {
+						return tt.persistErrs[n-1]
+					}
+					return nil
+				}
+				var passes []pass
+				hook := func(candidate, capped int64, err error) {
+					passes = append(passes, pass{candidate, capped, writes.Load(), s.CompactedRevision(), err})
+					if len(passes) == len(tt.want) {
+						cancel()
+					}
+					s.maxCommittedRevision.Add(10)
+				}
+				s.autoCompactionHook.Store(&hook)
+				s.backgroundCompactionWorker(ctx)
+				require.Equal(t, tt.want, passes)
+			})
+		})
+	}
+}
+
 func TestCapAutoCompactionRevision_DefaultBroadcasterObligations(t *testing.T) {
 	t.Parallel()
 	var safe atomic.Int64
