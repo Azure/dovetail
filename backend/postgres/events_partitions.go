@@ -740,6 +740,19 @@ func rangeLookupSQL(rangeLayout bool, sql string) string {
 	if !rangeLayout {
 		return sql
 	}
+	return rangeLookupSQLCache.get(sql)
+}
+
+// rangeLookupSQLCache memoizes rewriteRangeLookupSQL, which runs a regular
+// expression over every statement and is on every range-layout read.
+var rangeLookupSQLCache = newSQLRewriteCache(rewriteRangeLookupSQL)
+
+// rangeLatestAtSQLCache memoizes rangeLatestAtSQL for callers that split a
+// latest-at probe without the event_id rewrite.
+var rangeLatestAtSQLCache = newSQLRewriteCache(rangeLatestAtSQL)
+
+// rewriteRangeLookupSQL is rangeLookupSQL for the range layout, uncached.
+func rewriteRangeLookupSQL(sql string) string {
 	return rangeLatestAtSQL(rangeLookupRewriter.Replace(sql))
 }
 

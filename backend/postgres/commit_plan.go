@@ -461,6 +461,10 @@ var prevRevisionRewriter = strings.NewReplacer(
 	"SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, "+kvEventsPrevRevision("$2::bytea", "$9::bigint")+"\n",
 )
 
+// prevRevisionSQLCache memoizes prevRevisionRewriter over the plan's few
+// kv_events insert statements.
+var prevRevisionSQLCache = newSQLRewriteCache(prevRevisionRewriter.Replace)
+
 // writePrevRevision rewrites the plan's kv_events inserts to write
 // prev_revision, for the range layout, where lookups of an event's previous
 // value carry its revision. It fails if an insert escaped the rewrite.
@@ -470,7 +474,7 @@ func (p *commitPlan) writePrevRevision() error {
 		if !strings.Contains(q, "INSERT INTO kv_events") {
 			continue
 		}
-		q = prevRevisionRewriter.Replace(q)
+		q = prevRevisionSQLCache.get(q)
 		if !strings.Contains(q, "prev_event_id, prev_revision)") || !strings.Contains(q, "pl.revision") {
 			return fmt.Errorf("kv_events insert does not write prev_revision: %s", q)
 		}
