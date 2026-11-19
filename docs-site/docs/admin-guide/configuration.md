@@ -8,6 +8,8 @@ title: Configuration Reference
 Every CLI flag has a corresponding `DOVETAIL_*` environment variable. Precedence:
 **explicit CLI flag > environment variable > compiled default**.
 
+Log level is the one exception: if `DOVETAIL_LOG_LEVEL` or `LOG_LEVEL` is set, it wins over `--log-level`.
+
 When running as a systemd service, configure via `/etc/default/dovetail`.
 See [Deployment](deployment.md) for details.
 
@@ -27,7 +29,7 @@ See [Deployment](deployment.md) for details.
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
 | `--port` | `DOVETAIL_PORT` | `3379` | Port for gRPC/HTTP server. |
-| `--pprof-port` | `DOVETAIL_PPROF_PORT` | `6060` | Port for pprof server (localhost only). Set empty to disable. |
+| `--pprof-port` | `DOVETAIL_PPROF_PORT` | `6060` | Port for the pprof and admin server. It listens on `--pprof-address`. Set empty to disable. |
 | `--pprof-address` | `DOVETAIL_PPROF_ADDRESS` | `localhost` | Address for pprof/admin server to bind to. |
 
 ### Backend Flags
@@ -54,6 +56,8 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
 | `--admin-ui` | `DOVETAIL_ADMIN_UI` | `true` | Enable the embedded admin dashboard on the pprof port. |
+| `--pg-health-enabled` | `DOVETAIL_PG_HEALTH_ENABLED` | `true` | Collect PostgreSQL health data for the admin Database tab. |
+| `--pg-host-metrics-enabled` | `DOVETAIL_PG_HOST_METRICS_ENABLED` | `true` | Collect host CPU, memory, disk, and network metrics through the PostgreSQL `system_stats` extension. Ignored when `--pg-health-enabled=false`. |
 | `--admin-metrics-dir` | `DOVETAIL_ADMIN_METRICS_DIR` | `/tmp/dovetail-admin-metrics` | Directory for admin metrics storage. |
 | `--admin-metrics-max-disk` | `DOVETAIL_ADMIN_METRICS_MAX_DISK` | `67108864` | Maximum disk for admin metrics store in bytes (64 MB). |
 
@@ -61,8 +65,8 @@ For setup instructions, see the [TLS & Security](tls-security.md) guide.
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--max-request-bytes` | `DOVETAIL_MAX_REQUEST_BYTES` | `1572864` | Maximum size of any request in bytes (1.5 MiB). |
-| `--max-delete-range` | `DOVETAIL_MAX_DELETE_RANGE` | `100000` | Maximum keys to delete in a single DeleteRange (0 = unlimited). |
+| `--max-request-bytes` | `DOVETAIL_MAX_REQUEST_BYTES` | `1572864` | Maximum key plus value bytes in a Put, or summed across the Puts in a Txn (1.5 MiB). Larger requests fail with `request is too large`. |
+| `--max-delete-range` | `DOVETAIL_MAX_DELETE_RANGE` | `100000` | Maximum keys to delete in a single DeleteRange (0 = unlimited). If a DeleteRange matches more keys than this, only the first N keys in key order are deleted and the call still succeeds. Run it again to delete the rest. |
 | `--max-restore-bytes` | `DOVETAIL_MAX_RESTORE_BYTES` | `107374182400` | Maximum total upload size in bytes for a single Restore RPC (100 GiB; 0 = unlimited). |
 
 ### Connection Pool Flags
@@ -106,8 +110,6 @@ Keep `--write-pool-max-conns` near `--write-executors × --write-max-inflight-ba
 | `--write-batch-size` | `DOVETAIL_WRITE_BATCH_SIZE` | `1000` | Maximum commands per write batch. |
 | `--write-batch-wait-ms` | `DOVETAIL_WRITE_BATCH_WAIT_MS` | `10` | Safety timeout in default mode; accumulation window in timer mode. |
 | `--write-flush-mode-timer` | `DOVETAIL_WRITE_FLUSH_MODE_TIMER` | `false` | Opt in to intentional write accumulation until the batch wait expires. |
-| `--read-batch-size` | `DOVETAIL_READ_BATCH_SIZE` | `500` | Maximum queries per read batch. |
-| `--read-batch-wait-ms` | `DOVETAIL_READ_BATCH_WAIT_MS` | `5` | Max wait time (ms) before flushing read batch. |
 
 ### Leader Election Flags
 
@@ -115,7 +117,7 @@ Keep `--write-pool-max-conns` near `--write-executors × --write-max-inflight-ba
 |:---|:---|:---|:---|
 | `--leader-heartbeat-interval` | `DOVETAIL_LEADER_HEARTBEAT_INTERVAL` | `5s` | Interval between leader heartbeats. |
 | `--leader-lease-timeout` | `DOVETAIL_LEADER_LEASE_TIMEOUT` | `15s` | Timeout before leader lease expires. |
-| `--grpc-address` | `DOVETAIL_GRPC_ADDRESS` | `127.0.0.1:50051` | Address for the internal revision-service gRPC listener. Defaults to loopback; override with a routable host:port for multi-instance deployments. Requires mTLS when `--client-cert-auth` is enabled. |
+| `--grpc-address` | `DOVETAIL_GRPC_ADDRESS` | `127.0.0.1:50051` | Internal gRPC listener between Dovetail instances. Followers send writes to the leader at this address. It also serves the etcd KV, Lease, and Watch APIs. The default only works for a single instance. With more than one instance, set it on each one to an address the others can reach. It uses mutual TLS only when both `--client-cert-auth` and `--trusted-ca-key` are set; otherwise it is plain text with no authentication. See [TLS & Security](tls-security.md#intra-cluster-tls). |
 
 ### Logging Flags
 
@@ -129,8 +131,6 @@ Keep `--write-pool-max-conns` near `--write-executors × --write-max-inflight-ba
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
 | `--write-executors` | `DOVETAIL_WRITE_EXECUTORS` | `8` | Number of parallel write executors. |
-| `--read-workers` | `DOVETAIL_READ_WORKERS` | `4` | Number of read batcher worker goroutines. |
-| `--range-mux-workers` | `DOVETAIL_RANGE_MULTIPLEXER_WORKERS` | `0` | Number of range query multiplexer workers (0 = auto-size from read pool). |
 | `--progress-interval` | `DOVETAIL_PROGRESS_INTERVAL` | `5s` | Interval for watch progress notifications. |
 | `--sync-commit` | `DOVETAIL_SYNC_COMMIT` | _(unset)_ | PostgreSQL `synchronous_commit` setting: `on`, `off`, or `local`. |
 
@@ -138,9 +138,9 @@ Keep `--write-pool-max-conns` near `--write-executors × --write-max-inflight-ba
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--slow-operation-threshold` | `DOVETAIL_SLOW_OPERATION_THRESHOLD` | `250ms` | Threshold for logging slow gRPC operations. |
-| `--grpc-initial-window-size` | `DOVETAIL_GRPC_INITIAL_WINDOW_SIZE` | `65536` | Per-stream flow control window in bytes (64 KB). |
-| `--grpc-initial-conn-window-size` | `DOVETAIL_GRPC_INITIAL_CONN_WINDOW_SIZE` | `524288` | Per-connection flow control window in bytes (512 KB). |
+| `--slow-operation-threshold` | `DOVETAIL_SLOW_OPERATION_THRESHOLD` | `250ms` | gRPC calls slower than this are logged as slow. See also `--slow-request-log-rate`. |
+| `--grpc-initial-window-size` | `DOVETAIL_GRPC_INITIAL_WINDOW_SIZE` | `262144` | Per-stream flow control window in bytes (256 KB). |
+| `--grpc-initial-conn-window-size` | `DOVETAIL_GRPC_INITIAL_CONN_WINDOW_SIZE` | `2097152` | Per-connection flow control window in bytes (2 MB). |
 | `--grpc-stream-workers` | `DOVETAIL_GRPC_STREAM_WORKERS` | `0` | Goroutines for processing gRPC streams (0 = auto: `runtime.NumCPU`). |
 | `--grpc-max-concurrent-streams` | `DOVETAIL_GRPC_MAX_CONCURRENT_STREAMS` | `256` | Max concurrent gRPC streams per connection (0 = unlimited). |
 | `--grpc-keepalive-time` | `DOVETAIL_GRPC_KEEPALIVE_TIME` | `30s` | Interval between server keepalive pings. |
@@ -164,6 +164,7 @@ Keep `--write-pool-max-conns` near `--write-executors × --write-max-inflight-ba
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
 | `--watcher-event-buffer-size` | `DOVETAIL_WATCHER_EVENT_BUFFER_SIZE` | `512` | Capacity of each watcher's event channel (~80 B/slot, ~40 KB/watcher at 512). Higher values absorb larger bursts on hot prefixes at the cost of more per-watcher memory. |
+| `--watch-send-workers` | `DOVETAIL_WATCH_SEND_WORKERS` | `0` | Size of the worker pool that sends watch events. `0` sizes it from `GOMAXPROCS`. A negative value turns the pool off and uses one goroutine per watch. |
 | `--watcher-poll-interval` | `DOVETAIL_WATCHER_POLL_INTERVAL` | `100ms` | How often a watcher polls for new events. |
 | `--watcher-historical-timeout` | `DOVETAIL_WATCHER_HISTORICAL_TIMEOUT` | `5s` | Timeout for historical event snapshot acquisition. |
 | `--watcher-replay-delivery-timeout` | `DOVETAIL_WATCHER_REPLAY_DELIVERY_TIMEOUT` | `30s` | Per-event delivery timeout during historical replay. |
@@ -177,8 +178,9 @@ Keep `--write-pool-max-conns` near `--write-executors × --write-max-inflight-ba
 | `--canonical-prefix-shadow-verify-interval` | `DOVETAIL_CANONICAL_PREFIX_SHADOW_VERIFY_INTERVAL` | `30s` | Authoritative current-state SQL audit cadence for the canonical-prefix shadow. |
 | `--max-replay-concurrency` | `DOVETAIL_MAX_REPLAY_CONCURRENCY` | `0` | Max concurrent replay goroutines holding read-pool connections (0 = auto-size from read pool). |
 | `--watch-pool-max-conns` | `DOVETAIL_WATCH_POOL_MAX_CONNS` | `0` | Max connections in dedicated watch pool (0 = auto-size from read pool). |
-| `--watch-flush-interval` | `DOVETAIL_WATCH_FLUSH_INTERVAL` | `250ms` | How often watch responses flush accumulated events. |
-| `--max-watch-batch-size` | `DOVETAIL_MAX_WATCH_BATCH_SIZE` | `1000` | Maximum events per watch response message. |
+| `--watch-pool-min-conns` | `DOVETAIL_WATCH_POOL_MIN_CONNS` | `0` | Connections kept open in the watch pool (0 = half the watch pool max). |
+| `--watch-flush-interval` | `DOVETAIL_WATCH_FLUSH_INTERVAL` | `100ms` | How often watch responses flush accumulated events. |
+| `--max-watch-batch-size` | `DOVETAIL_MAX_WATCH_BATCH_SIZE` | `100` | Maximum events per watch response message. |
 | `--watch-index-scan-limit` | `DOVETAIL_WATCH_INDEX_SCAN_LIMIT` | `0` | Max events per live watch tailer page and historical replay page (0 = default 5000). |
 
 Live watch events are always delivered by tailing `kv_events`. The flags of the removed watch-index polling path, `--watch-index-polling` (`DOVETAIL_WATCH_INDEX_POLLING`) and `--watch-sync-timeout` (`DOVETAIL_WATCH_SYNC_TIMEOUT`), are deprecated: they are still accepted, with any value, so existing configurations start, but they are hidden from `--help` and ignored.
@@ -206,10 +208,11 @@ Every instance heartbeats a row in `watch_registry_ack`, whether or not it serve
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--compaction-interval` | `DOVETAIL_COMPACTION_INTERVAL` | `3s` | How often the background compaction worker runs. |
+| `--compaction-interval` | `DOVETAIL_COMPACTION_INTERVAL` | `1s` | How often the background compaction worker runs. |
 | `--compaction-gap` | `DOVETAIL_COMPACTION_GAP` | `100000` | Revisions behind current at which compacted revision is auto-advanced. |
 | `--revision-block-size` | `DOVETAIL_REVISION_BLOCK_SIZE` | `10000` | Number of revisions per compaction block (minimum: 100). |
 | `--compaction-batch-size` | `DOVETAIL_COMPACTION_BATCH_SIZE` | `10000` | Maximum rows deleted per compaction batch (minimum: 100). |
+| `--compaction-work-mem` | `DOVETAIL_COMPACTION_WORK_MEM` | `256MB` | PostgreSQL `work_mem` set for the compaction query that finds rows to delete. |
 | `--compaction-statement-timeout` | `DOVETAIL_COMPACTION_STATEMENT_TIMEOUT` | `60s` | Bounds a single compaction DELETE statement to prevent long lock holds; `0` disables. |
 | `--compaction-lock-timeout` | `DOVETAIL_COMPACTION_LOCK_TIMEOUT` | `5s` | Max time a compaction statement waits for a lock before aborting, preventing long lock holds; `0` disables. |
 
@@ -265,7 +268,7 @@ backstop and compatibility limitations.
 |:---|:---|:---|:---|
 | `--block-profile-rate` | `DOVETAIL_BLOCK_PROFILE_RATE` | `0` | Nanosecond threshold for block profiling; events shorter than this are not recorded. `0` disables it. Enable it (for example `1000000`, 1ms) only while debugging: under heavy write load it costs a few percent of CPU. |
 | `--mutex-profile-fraction` | `DOVETAIL_MUTEX_PROFILE_FRACTION` | `0` | 1-in-N sampling rate for mutex contention profiling. `0` disables it. Enable it (for example `100`) only while debugging: under heavy write load it costs a few percent of CPU. |
-| `--slow-request-log-rate` | `DOVETAIL_SLOW_REQUEST_LOG_RATE` | `100` | Log every Nth slow request to reduce log volume. |
+| `--slow-request-log-rate` | `DOVETAIL_SLOW_REQUEST_LOG_RATE` | `100` | Log only every Nth slow request (see `--slow-operation-threshold`) to keep log volume down. |
 
 ### Runtime Tuning Flags
 
@@ -312,38 +315,17 @@ example to `100`); clusters with few concurrent clients see little benefit from 
 | `--write-pool-statement-cache` | `DOVETAIL_WRITE_POOL_STATEMENT_CACHE` | `256` | Prepared statements cached per write connection. |
 | `--read-pool-statement-cache` | `DOVETAIL_READ_POOL_STATEMENT_CACHE` | `512` | Prepared statements cached per read connection. |
 
-### Range Multiplexer Tuning Flags
-
-| Flag | Environment Variable | Default | Description |
-|:---|:---|:---|:---|
-| `--range-mux-batch-size` | `DOVETAIL_RANGE_MUX_BATCH_SIZE` | `500` | Max queries per range multiplexer batch. |
-| `--range-mux-batch-wait` | `DOVETAIL_RANGE_MUX_BATCH_WAIT` | `2ms` | Max time to wait before flushing range mux batch. |
-| `--range-mux-input-buffer` | `DOVETAIL_RANGE_MUX_INPUT_BUFFER` | `1000` | Input channel buffer size per range mux worker. |
-
-### Legacy Read-Pool Budget Knobs
-
-The key-lookup and event-fetch batchers were removed; latest reads (single-key
-and range) are served in a single hop directly from `kv_latest`. Only the
-`*-workers` flags remain, and solely as read-pool connection-budget
-contributions. The `*-batch-size`, `*-batch-wait`, and `*-input-buffer` flags
-are accepted for backward compatibility but ignored.
-
-| Flag | Environment Variable | Default | Description |
-|:---|:---|:---|:---|
-| `--key-lookup-workers` | `DOVETAIL_KEY_LOOKUP_WORKERS` | `0` | Read-pool budget contribution (0 = auto). |
-| `--event-fetch-workers` | `DOVETAIL_EVENT_FETCH_WORKERS` | `0` | Read-pool budget contribution (0 = auto). |
-
 ### Sequencer Tuning Flags
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--sequencer-batch-size` | `DOVETAIL_SEQUENCER_BATCH_SIZE` | `1000` | Sequence IDs allocated per batch from PostgreSQL. |
+| `--sequencer-batch-size` | `DOVETAIL_SEQUENCER_BATCH_SIZE` | `10000` | Sequence IDs allocated per batch from PostgreSQL. |
 
 ### PostgreSQL Maintenance Flags
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--pg-maintenance-enabled` | `DOVETAIL_PG_MAINTENANCE_ENABLED` | `false` | Enable automatic PostgreSQL maintenance (VACUUM, ANALYZE, REINDEX). |
+| `--pg-maintenance-enabled` | `DOVETAIL_PG_MAINTENANCE_ENABLED` | `true` | Enable automatic PostgreSQL maintenance (VACUUM, ANALYZE, REINDEX). |
 | `--pg-maintenance-interval` | `DOVETAIL_PG_MAINTENANCE_INTERVAL` | `5m` | How often to evaluate maintenance actions. |
 | `--pg-vacuum-cooldown` | `DOVETAIL_PG_VACUUM_COOLDOWN` | `30m` | Minimum time between VACUUM on the same table. |
 | `--pg-analyze-cooldown` | `DOVETAIL_PG_ANALYZE_COOLDOWN` | `1h` | Minimum time between ANALYZE on the same table. |
@@ -363,11 +345,11 @@ are accepted for backward compatibility but ignored.
 | `--db-size-quota` | `DOVETAIL_DB_SIZE_QUOTA` | `8589934592` | Database size quota reported in Status RPC in bytes (8 GB). |
 | `--snapshot-chunk-size` | `DOVETAIL_SNAPSHOT_CHUNK_SIZE` | `65536` | Size of each chunk when streaming snapshots in bytes (64 KB). |
 
-## Configuration Validation
+## Startup Checks
 
-### Cross-Field Validations
+### Flag Combinations
 
-Dovetail validates flag combinations at startup and rejects invalid configurations:
+Dovetail checks flag combinations at startup and refuses to start if they conflict:
 
 | Constraint | Rule |
 |:---|:---|
@@ -377,9 +359,9 @@ Dovetail validates flag combinations at startup and rejects invalid configuratio
 | Compaction batch size | `--compaction-batch-size` must be &ge; 100 |
 | DSN exclusivity | `--postgres-dsn` and `--postgres-dsn-file` are mutually exclusive |
 
-### DSN Validation
+### DSN Errors
 
-The PostgreSQL DSN is validated at startup. Common errors:
+Dovetail checks the PostgreSQL DSN at startup. Common errors:
 - Missing host or database name
 - Invalid SSL mode
 - Certificate file not found
@@ -404,9 +386,6 @@ postgres://user:password@db.internal:5432/dovetail?sslmode=require
 
 # With certificate verification
 postgres://user:password@db.internal:5432/dovetail?sslmode=verify-full&sslrootcert=/path/to/ca.crt
-
-# With connection pooling parameters
-postgres://user:password@localhost:5432/dovetail?pool_max_conns=50&pool_min_conns=10
 ```
 
 ### DSN Parameters
@@ -419,8 +398,8 @@ postgres://user:password@localhost:5432/dovetail?pool_max_conns=50&pool_min_conn
 | `sslkey` | Path to client private key file. |
 | `connect_timeout` | Connection timeout in seconds. |
 | `application_name` | Name shown in PostgreSQL logs. |
-| `pool_max_conns` | Maximum connections in the pool. |
-| `pool_min_conns` | Minimum connections in the pool. |
+
+Do not set `pool_max_conns` or `pool_min_conns` in the DSN. Dovetail ignores them and sizes its pools from its own flags. Use `--postgres-max-connections` and the [connection pool flags](#connection-pool-flags) instead.
 
 ## Performance Tuning
 
@@ -432,16 +411,6 @@ dovetail --write-executors=1 ...
 
 # High parallelism
 dovetail --write-executors=8 ...
-```
-
-### Read Workers
-
-```bash
-# Fewer workers (less memory)
-dovetail --read-workers=2 ...
-
-# More workers (higher throughput)
-dovetail --read-workers=8 ...
 ```
 
 ## Example Configurations
@@ -482,14 +451,11 @@ dovetail \
 ```bash
 # Toggle debug logging
 kill -USR1 $(pidof dovetail)
-
-# Trigger compaction
-kill -USR2 $(pidof dovetail)
 ```
 
 ## Profiling
 
-Access pprof endpoints at the port specified by `--pprof-port` (localhost only).
+Access pprof endpoints at the port specified by `--pprof-port`. The server binds to `--pprof-address`, which is `localhost` by default.
 
 ```bash
 # CPU profile

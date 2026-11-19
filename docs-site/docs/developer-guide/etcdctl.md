@@ -137,6 +137,7 @@ Manually compact the revision history.
 ```bash
 etcdctl compact <revision>
 ```
+The command returns once the new compaction point is saved. Old events are deleted later in the background, and `--physical` has no effect. See [Compaction](/concepts/compaction).
 
 ## Common Patterns
 

@@ -17,14 +17,14 @@ Dovetail provides an HTTP health check endpoint on the same port as gRPC (multip
 GET /health
 ```
 
-It returns a JSON response when the server is running.
+It returns a JSON response when the server process is running.
 
 ```bash
 curl http://localhost:3379/health
 # {"health":"true"}
 ```
 
-Use this for load balancers and Kubernetes probes.
+The response is always the same. It does not check PostgreSQL or whether the instance can serve requests. It only tells you the process is up and answering HTTP. Use it for liveness checks. To check the database, use `/admin/api/pg/health` (see [Admin API](#admin-api)).
 
 ### Version Endpoint
 
@@ -41,7 +41,7 @@ curl http://localhost:3379/version
 
 ## Profiling
 
-Dovetail exposes Go pprof endpoints on a separate port (default: 6060, accessible only via localhost).
+Dovetail exposes Go pprof endpoints on a separate port, set with `--pprof-port` (default: 6060). It binds to `--pprof-address`, which defaults to `localhost`, so you can only reach it from the same host unless you change that.
 
 | Endpoint | Description |
 |:---|:---|
@@ -50,6 +50,9 @@ Dovetail exposes Go pprof endpoints on a separate port (default: 6060, accessibl
 | `/debug/pprof/goroutine` | Current goroutine stack traces |
 | `/debug/pprof/goroutineleak` | Goroutines the runtime detects as permanently blocked |
 | `/debug/pprof/mutex` | Mutex contention analysis |
+| `/debug/pprof/block` | Time goroutines spend blocked |
+
+The mutex and block profiles are empty by default. Turn them on with `--mutex-profile-fraction` (for example `100` to sample 1 in 100 events) and `--block-profile-rate` (in nanoseconds). Both default to `0`, which means off. They add some overhead, so turn them on only while you investigate.
 
 ### Usage Examples
 
@@ -78,8 +81,10 @@ Set the log level using the `LOG_LEVEL` environment variable. Supported levels a
 By default, Dovetail outputs human-readable structured logs. Use `--json-logs` to switch to JSON format.
 
 ```json
-{"time":"2024-01-15T10:30:00.000Z","level":"INFO","msg":"Server listening","port":"3379","namespace":"default"}
+{"level":"info","port":"3379","time":"2024-01-15T10:30:00.000000Z","message":"Server listening"}
 ```
+
+Each line has `level` (lowercase: `debug`, `info`, `warn`, `error`), `time`, and `message`, plus the key/value fields for that message.
 
 ### Runtime Level Changes
 You can toggle the log level between INFO and DEBUG without restarting the process.
@@ -96,10 +101,29 @@ Monitor these indicators to track Dovetail's health.
 
 | Metric | Source |
 |:---|:---|
-| Request Latency | Logs (look for "slow operation" \> 250ms) |
+| Request Latency | Logs (WARN lines such as `Range (sampled 1/100)`, see [Slow Operations](#slow-operations)) |
 | Active Connections | Process inspection |
 | Goroutine Count | pprof endpoint |
 | Watch Subscriptions | Application state |
+
+### Admin API
+
+The admin dashboard and its JSON API run on the pprof port (default 6060). They are on by default; turn them off with `--admin-ui=false`.
+
+| Endpoint | Description |
+|:---|:---|
+| `/admin/` | Admin dashboard (web UI) |
+| `/admin/api/metrics` | Current metrics snapshot |
+| `/admin/api/metrics/history` | Recent metrics history |
+| `/admin/api/pg/health` | PostgreSQL health |
+| `/admin/api/maintenance/status` | Status of the PostgreSQL maintenance worker |
+| `/admin/api/compaction/pending-count` | Number of events waiting for compaction |
+
+```bash
+curl http://localhost:6060/admin/api/pg/health
+```
+
+Dovetail does not have a built-in Prometheus `/metrics` endpoint. Use the admin API, logs, and external exporters instead.
 
 ### Watch Metrics
 
@@ -260,11 +284,11 @@ Database health is critical for Dovetail performance.
 ## Monitoring Stack
 
 ### Prometheus and Grafana
-We recommend using exporters to feed data into Prometheus.
+Dovetail does not export Prometheus metrics itself. We recommend using exporters to feed data into Prometheus.
 
 1.  **PostgreSQL Exporter**: Monitor database performance.
 2.  **Process Exporter**: Track CPU and memory for the Dovetail process.
-3.  **Blackbox Exporter**: Probe the `/health` endpoint to ensure availability.
+3.  **Blackbox Exporter**: Probe the `/health` endpoint to check that the process is up.
 
 ### Log Aggregation
 Send your logs to a central system like ELK or Loki.
@@ -275,6 +299,8 @@ Send your logs to a central system like ELK or Loki.
     Name              tail
     Path              /var/log/dovetail/*.log
     Parser            json
+    # Dovetail JSON logs use "time", "level", and "message".
+    # Use --json-logs so each line is JSON.
 
 [OUTPUT]
     Name              elasticsearch
@@ -285,7 +311,7 @@ Send your logs to a central system like ELK or Loki.
 ## Health Checks
 
 ### Kubernetes Probes
-Configure liveness and readiness probes in your pod spec.
+Use `/health` as a liveness probe. It only shows the process is up. It does not check PostgreSQL, so it does not tell you the instance is ready for traffic.
 
 ```yaml
 livenessProbe:
@@ -294,16 +320,10 @@ livenessProbe:
     port: 3379
   initialDelaySeconds: 10
   periodSeconds: 10
-readinessProbe:
-  httpGet:
-    path: /health
-    port: 3379
-  initialDelaySeconds: 5
-  periodSeconds: 5
 ```
 
 ### Load Balancer Checks
-Use HTTP checks if possible. For HAProxy:
+Use HTTP checks if possible. Keep in mind that `/health` only shows the process is up. For HAProxy:
 
 ```
 backend dovetail
@@ -328,7 +348,9 @@ backend dovetail
 ## Debugging
 
 ### Slow Operations
-Dovetail logs any operation taking longer than 250ms with a "slow operation" message.
+When a request takes longer than `--slow-operation-threshold` (default `250ms`), Dovetail can log it at WARN. To keep log volume down, it logs only 1 in every `--slow-request-log-rate` slow requests (default `100`). The message is the RPC name plus the sample rate, such as `Range (sampled 1/100)` or `Put (sampled 1/100)`. The line also has fields such as `key`, `duration`, `status`, and `client`.
+
+Set `--slow-request-log-rate=1` to log every slow request.
 
 ### Memory Analysis
 If memory usage is high, capture a heap profile and analyze it with `pprof`.
@@ -338,4 +360,4 @@ go tool pprof -top heap.pprof
 ```
 
 ### Connection Issues
-Check logs for "connection refused" or "postgres" errors. Ensure your DSN is correct and the database is reachable from the Dovetail instance.
+Check logs for "connection refused" or "postgres" errors. Check that your DSN is correct and the database is reachable from the Dovetail instance.

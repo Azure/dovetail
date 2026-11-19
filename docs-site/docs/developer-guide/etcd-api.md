@@ -19,7 +19,7 @@ Dovetail implements the **Kubernetes-required subset of the etcd v3.6 gRPC API**
 
 The gRPC `Maintenance.Status` response advertises `3.6.12`. Updating upstream etcd Go dependencies does not change this server contract or automatically implement new RPCs. etcd 3.6 and 3.7 clients can use the supported v3.6 operations; a 3.7 client must not assume that `RangeStream` is available. Implementing streaming Range and advertising v3.7 support are separate future work.
 
-The Kubernetes compatibility target is the upstream-supported minor-release window: the current release and the previous two (N through N-2). The pinned compatibility matrix currently exercises **v1.35.8, v1.36.4, and v1.37.0** using authenticated ConfigMap CRUD/watch, coordination Lease renewal, and persistence across API-server restart. Kubernetes coordination Lease objects are not etcd TTL leases. These checks validate the tested storage behavior, not every etcd API or Kubernetes deployment configuration.
+The Kubernetes compatibility target is the upstream-supported minor-release window: the current release and the previous two (N through N-2). The pinned compatibility matrix currently exercises **v1.35.8, v1.36.4, and v1.37.0** using authenticated ConfigMap CRUD/watch, coordination Lease renewal, and persistence across API-server restart. Kubernetes coordination Lease objects are not etcd TTL leases. These checks cover the tested storage behavior, not every etcd API or Kubernetes deployment configuration.
 
 :::note CLI protobuf workaround
 `dovetail-ctl` links both local and upstream etcd protobuf definitions. It currently requires `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` to avoid a duplicate-registration startup panic. This is a CLI limitation, not a requirement for the main Dovetail server or standalone etcd clients. Snapshot save/status/verify are tested with the CLI workaround; the CLI is not claimed to work without it. Its gRPC snapshot-save command currently has no TLS credential flags, so it cannot authenticate directly to an mTLS endpoint.
@@ -31,19 +31,24 @@ The KV API provides operations to manage key-value pairs stored in Dovetail.
 
 ### Put
 Create or update a key-value pair.
-* **Parameters**: `key`, `value`, `lease`, `prev_kv`
+* **Parameters**: `key`, `value`, `lease`, `prev_kv`, `ignore_value`, `ignore_lease`
+* **Size limit**: the key plus value can be at most `--max-request-bytes` (default 1.5 MiB). Larger requests fail with `InvalidArgument` ("request is too large").
 
 ### Range (Get)
 Retrieve keys and their associated values.
-* **Parameters**: `key`, `range_end`, `limit`, `revision`, `sort_order`, `sort_target`, `keys_only`, `count_only`
+* **Parameters**: `key`, `range_end`, `limit`, `revision`, `sort_order`, `sort_target`, `serializable`, `keys_only`, `count_only`, `min_mod_revision`, `max_mod_revision`, `min_create_revision`, `max_create_revision`
+* **Response size limit**: set `--max-range-response-bytes` to cap the size of a Range response. The default is `0`, which means no limit. A response over the limit fails with `ResourceExhausted`.
 
 ### DeleteRange
 Delete keys matching a key or range.
 * **Parameters**: `key`, `range_end`, `prev_kv`
+* **Limit**: one call deletes at most `--max-delete-range` keys (default 100000). If more keys match, only the first N in key order are deleted. The call still succeeds and `deleted` shows N. To delete more, repeat the call until `deleted` is 0. Set the flag to `0` for no limit.
 
 ### Compact
-Remove historical data up to a specific revision.
-* **Parameters**: `revision`
+Remove historical data below a specific revision.
+* **Parameters**: `revision`, `physical` (accepted but has no effect)
+
+The call returns once the new compaction point is saved. Old events are deleted later in the background. See [Compaction](/concepts/compaction).
 
 ## Watch API
 
@@ -51,7 +56,8 @@ The Watch API allows clients to monitor changes to keys via a bidirectional gRPC
 
 ### WatchCreate
 Start watching a key or range.
-* **Parameters**: `key`, `range_end`, `start_revision`, `progress_notify`, `filters`, `prev_kv`
+* **Parameters**: `key`, `range_end`, `start_revision`, `progress_notify`, `filters`, `prev_kv`, `fragment`
+* Leave `watch_id` at `0` so the server picks the ID. A create request with a non-zero `watch_id` gets no response.
 
 ### WatchCancel
 Stop an existing watch stream.
@@ -68,7 +74,7 @@ Request a progress notification on the watch stream.
 The Lease API handles temporary key ownership with a Time-To-Live (TTL).
 
 ### LeaseGrant
-Create a new lease with a specific TTL.
+Create a new lease with a specific TTL. The server always picks the lease ID. An ID set in the request is ignored.
 
 ### LeaseRevoke
 Delete a lease and all keys attached to it.
@@ -90,6 +96,8 @@ The Transaction API supports atomic conditional updates.
 Performs an atomic if/then/else operation.
 * **Compare targets**: `VERSION`, `CREATE`, `MOD`, `VALUE`, `LEASE`
 * **Compare operators**: `EQUAL`, `NOT_EQUAL`, `GREATER`, `LESS`
+* Each compare checks only its single `key`. A `range_end` on a compare is ignored.
+* The Put operations in both branches count toward `--max-request-bytes` together (key plus value sizes).
 
 ## Maintenance API
 
@@ -113,6 +121,8 @@ The following Maintenance API operations are **not implemented** in Dovetail: `D
 
 ### MemberList
 Returns a single-member cluster list with the current Dovetail instance. This provides compatibility with clients that expect a cluster membership response.
+
+The member's client URL is always `http://localhost:<port>`, not the address you connected to. Turn off endpoint auto-sync in your client (for the Go client, leave `AutoSyncInterval` at `0` and don't call `Sync`). Otherwise the client may replace your endpoints with `localhost`.
 
 :::note Unsupported Operations
 The following Cluster API operations are **not implemented**: `MemberAdd`, `MemberRemove`, `MemberUpdate`, and `MemberPromote`.

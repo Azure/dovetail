@@ -112,7 +112,7 @@ For TLS, configure the appropriate `--etcd-cafile`/`--etcd-certfile`/`--etcd-key
 
 ## Kubernetes Probes
 
-Dovetail exposes a `/health` HTTP endpoint on the same port as gRPC (multiplexed). It returns `{"health":"true"}` when the server is running.
+Dovetail exposes a `/health` HTTP endpoint on the same port as gRPC (multiplexed). It always returns `{"health":"true"}` and does not check PostgreSQL, so it only shows that the process is up. The example below is for a server without TLS.
 
 ```yaml
 livenessProbe:
@@ -121,6 +121,19 @@ livenessProbe:
   periodSeconds: 10
 readinessProbe:
   httpGet: { path: /health, port: 3379 }
+  initialDelaySeconds: 5
+  periodSeconds: 5
+```
+
+With TLS on, port 3379 uses TLS for everything, so add `scheme: HTTPS` to `httpGet`. With `--client-cert-auth`, the kubelet cannot present a client certificate and the TLS handshake fails, so use a `tcpSocket` probe instead:
+
+```yaml
+livenessProbe:
+  tcpSocket: { port: 3379 }
+  initialDelaySeconds: 10
+  periodSeconds: 10
+readinessProbe:
+  tcpSocket: { port: 3379 }
   initialDelaySeconds: 5
   periodSeconds: 5
 ```
@@ -142,6 +155,45 @@ type: Opaque
 stringData:
   postgres-dsn: postgres://user:password@postgres-host:5432/dovetail?sslmode=require
 ```
+
+### Initialize the Database
+
+A new database must be set up once before Dovetail will start. Run
+`dovetail-ctl db fencing-init` as a one-off Job before the first deploy. Do
+not run it as an initContainer: it must run while no Dovetail pods are
+running. Running it again on a database that is already set up is safe. See
+[Revision Fencing](../operations/revision-fencing.md) for details.
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dovetail-fencing-init
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: fencing-init
+        image: ghcr.io/azure/dovetail:latest
+        command: ["/dovetail-ctl"]
+        args:
+          - db
+          - fencing-init
+          - --confirm-offline
+          - --dsn=$(POSTGRES_DSN)
+        env:
+        - name: GOLANG_PROTOBUF_REGISTRATION_CONFLICT
+          value: warn
+        - name: POSTGRES_DSN
+          valueFrom:
+            secretKeyRef:
+              name: dovetail-secrets
+              key: postgres-dsn
+```
+
+Wait for the Job to finish before you create the Deployment.
 
 ### Deployment
 
@@ -167,10 +219,18 @@ spec:
         image: ghcr.io/azure/dovetail:latest
         args:
           - --postgres-dsn=$(POSTGRES_DSN)
+          - --grpc-address=$(POD_IP):50051
+          - --mem-limit=858993459   # about 80% of the 1Gi memory limit
         ports:
         - containerPort: 3379
           name: client
+        - containerPort: 50051
+          name: peer
         env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
         - name: POSTGRES_DSN
           valueFrom:
             secretKeyRef:
@@ -188,6 +248,13 @@ spec:
           requests: { cpu: 100m, memory: 256Mi }
           limits:   { cpu: 1000m, memory: 1Gi }
 ```
+
+Notes on this manifest:
+
+- With more than one replica, one pod is the leader for revisions and the others forward writes to it on `--grpc-address`. Each pod must set it to its own pod IP, as shown. The default `127.0.0.1:50051` only works for a single instance.
+- Port 50051 has no authentication unless both `--client-cert-auth` and `--trusted-ca-key` are set. Use a NetworkPolicy so only Dovetail pods can reach it. See [TLS & Security](/admin-guide/tls-security#intra-cluster-tls).
+- The automatic Go memory limit is never lower than 6 GiB. In a smaller container, set `--mem-limit` to about 80% of the container memory limit, as shown. Otherwise the pod can be OOM-killed.
+- The probes above are for a server without TLS. See [Kubernetes Probes](#kubernetes-probes) for TLS.
 
 ### Service
 
@@ -212,8 +279,11 @@ For multi-tenant manual setups, deploy one such `Deployment`+`Service` per tenan
 
 You can test these integrations locally using the provided Docker Compose files. **Pick one** Kubernetes flavor &mdash; only K3s _or_ kubeadm may run against Dovetail at a time, since both publish a control plane on the same shared `dovetail-net` network.
 
-1.  **Start Dovetail**: `docker compose -f docker-compose.dovetail.yml up -d`
-2.  **Start Kubernetes (choose one)**:
+The quickest path is `make e2e-kubeadm` or `make e2e-k3s`, which create the certificates, start everything, check the cluster, and tear it down. To run the steps by hand:
+
+1.  **Create certificates**: `docker-compose.dovetail.yml` mounts `./certs` and needs `ca.crt`, `ca.key`, `server.crt`, and `server.key` there. Run `make _e2e-certs` to create them (it does nothing if `./certs/ca.crt` already exists).
+2.  **Start Dovetail**: `docker compose -f docker-compose.dovetail.yml up -d`
+3.  **Start Kubernetes (choose one)**:
     - K3s: `docker compose -f docker-compose.k3s.yml up -d`
     - kubeadm: `docker compose -f docker-compose.k8s.yml up -d`
 

@@ -81,7 +81,9 @@ dovetail \
 The option is disabled by default. When set, Dovetail first performs normal
 client certificate verification and then requires an exact, case-sensitive
 match in a URI SAN on the verified leaf certificate. DNS SANs, common names,
-and SANs on intermediate certificates do not satisfy the requirement.
+and SANs on intermediate certificates do not satisfy the requirement. This
+check applies to the client port only, not to the internal `--grpc-address`
+listener (see [Intra-Cluster TLS](#intra-cluster-tls)).
 
 The URI must be an absolute ASCII URI, such as a SPIFFE ID. The current
 `dovetail-ctl tls create-client-cert` command does not add URI SANs; use a
@@ -89,15 +91,25 @@ client certificate issued by an external PKI when enabling this restriction.
 
 ## Intra-Cluster TLS
 
-The `--grpc-address` flag controls the internal revision-service listener that
-follower instances dial on the elected leader. To prevent off-host access to
-this listener it now defaults to `127.0.0.1:50051`; multi-instance deployments
-must override it with a routable `host:port`.
+The `--grpc-address` flag sets the internal listener between Dovetail
+instances. Followers send writes to the leader on this address. Besides the
+internal revision service, this listener also serves the etcd KV, Lease, and
+Watch APIs. It defaults to `127.0.0.1:50051`, which only works for a single
+instance. With more than one instance, set it on each one to a `host:port`
+the other instances can reach.
 
-When `--client-cert-auth` is enabled and a `--trusted-ca-key` is supplied,
-Dovetail enforces mutual TLS on the revision-service listener using a
-short-lived peer certificate issued in-process from the trusted CA. Operators
-do not have to pre-issue per-instance peer certs.
+This listener uses mutual TLS only when both `--client-cert-auth` and
+`--trusted-ca-key` are set. Dovetail then issues itself a short-lived peer
+certificate from the trusted CA, so you do not have to create one per
+instance. In every other case the listener is plain text with no
+authentication, even if `--cert-file` and `--key-file` are set.
+
+`--client-cert-expected-uri-san` is checked only on the client port
+(`--port`). The internal listener accepts any certificate signed by the
+trusted CA.
+
+Because of this, only let other Dovetail instances reach port 50051. Block it
+from everything else with a firewall or Kubernetes network policy.
 
 The shipped `docker-compose.dovetail.yml` and `docker-compose.multi.yml`
 stacks are configured to require mTLS end-to-end. Generate the required

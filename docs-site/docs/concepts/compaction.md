@@ -13,9 +13,9 @@ Compaction removes superseded [revision](/concepts/revisions) history to reclaim
 
 When you compact the store to a specific revision:
 
-- All historical events at or before that revision are permanently removed.
-- The **latest value** for every key is always preserved, even if its last modification was before the compaction point.
-- [Historical reads](/concepts/revisions) at compacted revisions return `ErrCompacted`.
+- [Historical reads](/concepts/revisions) below that revision return `ErrCompacted`. A read at exactly the compaction revision still works.
+- The **latest value** for every key is always kept, even if its last change was before the compaction point. When a later change needs it for `prev_kv`, the value before that change is kept too.
+- Old events are deleted later by a background worker, not during the `Compact` call. The call returns as soon as the new compaction point is saved. The `physical` option has no effect.
 - [Watches](/concepts/watches) cannot start with a `start_revision` older than the compacted revision.
 
 ## Manual Compaction
@@ -23,19 +23,21 @@ When you compact the store to a specific revision:
 Trigger compaction explicitly via `etcdctl` or the `Compact` API:
 
 ```bash
-# Compact all revisions up to and including revision 1000
+# Compact history below revision 1000
 etcdctl --endpoints=localhost:3379 compact 1000
 ```
 
-You can also compact via `dovetail-ctl`:
+`dovetail-ctl` has no compact command. To see the current compaction state, read it from the database:
 
 ```bash
-dovetail-ctl --postgres-dsn="..." compact --revision=1000
+GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl db compaction status --dsn="..."
 ```
+
+See the [dovetail-ctl reference](/developer-guide/dovetail-ctl) for why the environment variable is needed.
 
 ## Automatic Compaction
 
-Dovetail supports automatic periodic compaction. When enabled, it compacts the store at regular intervals, retaining a configurable window of revision history. See the [Configuration](/admin-guide/configuration) guide for details.
+Automatic compaction is on by default. Every `--compaction-interval` (default `1s`), Dovetail moves the compaction point to the current revision minus `--compaction-gap` (default `100000`). Set `--compaction-interval` to a negative value to turn it off. This also stops the background deletion of old events, including after a manual `Compact`. See the [Configuration](/admin-guide/configuration) guide for details.
 
 Automatic advancement also samples a **local active-watch delivery bound**. Each
 registered watch has an inclusive certificate `S`, limited by the store's safe

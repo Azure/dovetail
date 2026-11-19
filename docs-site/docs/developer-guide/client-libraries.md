@@ -35,6 +35,8 @@ func main() {
 }
 ```
 
+Leave `AutoSyncInterval` unset (`0`) and don't call `cli.Sync()`. Dovetail's `MemberList` always reports `http://localhost:<port>` as the client URL, so syncing would replace your endpoints with `localhost`. The same applies to any client library that syncs endpoints from the member list.
+
 ### Put/Get/Delete Examples
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

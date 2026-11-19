@@ -5,7 +5,7 @@ sidebar_position: 2
 
 # Revisions
 
-Every mutation in Dovetail receives a globally unique, monotonically increasing **revision number**. Revisions are the foundation for consistent reads, historical queries, and [watch](/concepts/watches) streams. This model is identical to [etcd's revision system](https://etcd.io/docs/v3.5/learning/data_model/).
+Every mutation in Dovetail receives a globally unique, monotonically increasing **revision number**. Revisions are the foundation for consistent reads, historical queries, and [watch](/concepts/watches) streams. This model follows [etcd's revision system](https://etcd.io/docs/v3.5/learning/data_model/), with one difference: revisions always increase, but they can skip numbers. Gaps appear when a new leader takes over revision allocation, or when an allocation fails. Don't assume revision N+1 exists.
 
 <img src="/img/revision-timeline.svg" alt="Revision Timeline" style={{maxWidth: '100%', margin: '24px 0'}} />
 
@@ -48,7 +48,7 @@ etcdctl --endpoints=localhost:3379 get /foo
 etcdctl --endpoints=localhost:3379 get /foo --rev=5
 ```
 
-This is essential for distributed systems that need consistent, point-in-time snapshots — for example, Kubernetes uses revision-based reads to implement its watch cache and list operations.
+This matters for distributed systems that need consistent, point-in-time snapshots — for example, Kubernetes uses revision-based reads to implement its watch cache and list operations.
 
 ## Revisions and Watches
 

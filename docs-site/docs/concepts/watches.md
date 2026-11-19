@@ -25,6 +25,9 @@ Watches provide real-time event notifications when keys are created, updated, or
 | `progress_notify` | Request periodic progress notifications from the server, even when no events occur. |
 | `prev_kv` | Include the previous key-value pair in each event. |
 | `filters` | Filter events by type: `NOPUT` (only deletions) or `NODELETE` (only puts). |
+| `fragment` | Split very large responses into several messages. |
+
+Leave `watch_id` at `0` so the server picks the ID. A create request with a non-zero `watch_id` gets no response.
 
 ## Event Types
 

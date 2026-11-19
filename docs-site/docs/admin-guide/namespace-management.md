@@ -46,7 +46,19 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_prod
 ALTER ROLE dovetail_prod SET search_path TO tenant_prod;
 ```
 
-### 2. Start a Dovetail Instance
+### 2. Set Up the Tenant's Tables
+
+Before the first start, run `fencing-init` with the tenant's DSN. It creates the Dovetail tables in the user's default schema and sets up revision fencing. Dovetail will not start until this has been done.
+
+```bash
+GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl db fencing-init \
+  --dsn="postgres://dovetail_prod:secure-password@localhost:5432/dovetail?sslmode=require" \
+  --confirm-offline
+```
+
+Run it while no Dovetail instance is running for this tenant. See [Revision Fencing](../operations/revision-fencing.md#offline-initialization).
+
+### 3. Start a Dovetail Instance
 
 Start a Dovetail instance with the tenant's DSN.
 
@@ -55,9 +67,7 @@ dovetail \
   --postgres-dsn="postgres://dovetail_prod:secure-password@localhost:5432/dovetail?sslmode=require"
 ```
 
-Dovetail will automatically create all necessary tables in the user's default schema on first startup.
-
-### 3. Verify
+### 4. Verify
 
 Connect with `etcdctl` to confirm the instance is working.
 
@@ -92,18 +102,26 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_dev
 ALTER ROLE dovetail_dev SET search_path TO tenant_dev;
 ```
 
-Start separate Dovetail instances for each tenant:
+Run `fencing-init` once for each tenant's DSN, as in step 2 above. Then start separate Dovetail instances for each tenant.
+
+If you run more than one instance on the same host, give each one its own ports. Besides `--port`, each instance opens an internal gRPC listener (`--grpc-address`, default `127.0.0.1:50051`) and a pprof/admin listener (`--pprof-port`, default `6060`). If two instances use the same `--grpc-address`, the second one fails to start. If they share `--pprof-port`, the second one starts but logs a `pprof server error` and has no pprof or admin endpoints. Also give each instance its own `--admin-metrics-dir`, or the second one runs without admin metrics.
 
 ```bash
 # Production (port 3379)
 dovetail \
   --postgres-dsn="postgres://dovetail_prod:secure-password@db:5432/dovetail" \
-  --port=3379
+  --port=3379 \
+  --grpc-address=127.0.0.1:50051 \
+  --pprof-port=6060 \
+  --admin-metrics-dir=/var/lib/dovetail/prod-admin-metrics
 
 # Staging (port 3380)
 dovetail \
   --postgres-dsn="postgres://dovetail_staging:staging-password@db:5432/dovetail" \
-  --port=3380
+  --port=3380 \
+  --grpc-address=127.0.0.1:50052 \
+  --pprof-port=6061 \
+  --admin-metrics-dir=/var/lib/dovetail/staging-admin-metrics
 ```
 
 ## Listing Tenants
@@ -134,4 +152,4 @@ DROP USER dovetail_old;
 ## Isolation Properties
 
 *   **Isolation**: One tenant cannot see or modify data in another, enforced by PostgreSQL schema and user ACLs.
-*   **Performance**: Each tenant has its own tables and its own independent L1/L2 caches.
+*   **Performance**: Each tenant has its own tables, so table size and vacuum work are per tenant. Tenants on the same PostgreSQL server still share its CPU, memory, disk, and connections.

@@ -22,7 +22,7 @@
 
 ## What is Dovetail?
 
-Dovetail is a drop-in replacement for etcd built on PostgreSQL. It serves the full etcd v3 API — so `etcdctl`, Kubernetes, and K3s work without modification — while leveraging PostgreSQL's proven reliability, tooling, and operational simplicity.
+Dovetail is a drop-in replacement for etcd built on PostgreSQL. It serves the full etcd v3 API — so `etcdctl`, Kubernetes, and K3s work without modification — and you keep PostgreSQL's reliability, tooling, and familiar operations.
 
 ## Features
 
@@ -38,11 +38,21 @@ Dovetail is a drop-in replacement for etcd built on PostgreSQL. It serves the fu
 **Start Dovetail:**
 
 ```bash
+# Download the compose file and start PostgreSQL
 curl -sL https://raw.githubusercontent.com/Azure/dovetail/main/docker-compose.quickstart.yml \
-  -o docker-compose.yml && docker compose up -d
+  -o docker-compose.yml
+docker compose up -d postgres
+
+# Set up the new database once (Dovetail will not start without this)
+docker compose run --rm -e GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn \
+  --entrypoint /dovetail-ctl dovetail db fencing-init --confirm-offline \
+  --dsn="postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable"
+
+# Start Dovetail
+docker compose up -d
 ```
 
-Dovetail is available at `localhost:3379` once PostgreSQL is healthy.
+Dovetail is available at `localhost:3379` once it starts. The `fencing-init` step is only needed once per new database. See [Revision Fencing](https://azure.github.io/dovetail/operations/revision-fencing) for details.
 
 **Try it:**
 

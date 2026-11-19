@@ -29,6 +29,8 @@ Both success and failure branches can contain any combination of `Put`, `Range`,
 | **MOD** | The [ModRevision](/concepts/revisions) of the key. |
 | **LEASE** | The [lease](/concepts/leases) ID attached to the key. |
 
+Each compare checks a single key. If a compare sets `range_end`, it is ignored.
+
 ## Compare Operators
 
 | Operator | Meaning |

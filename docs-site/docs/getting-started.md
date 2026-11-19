@@ -14,11 +14,30 @@ Get Dovetail running in under a minute.
 
 ## 1. Start Dovetail
 
+Download the compose file and start PostgreSQL:
+
 ```bash
-curl -sL https://raw.githubusercontent.com/Azure/dovetail/main/docker-compose.quickstart.yml -o docker-compose.yml && docker compose up -d
+curl -sL https://raw.githubusercontent.com/Azure/dovetail/main/docker-compose.quickstart.yml -o docker-compose.yml
+docker compose up -d postgres
 ```
 
-This pulls down a minimal Docker Compose configuration with Dovetail and PostgreSQL, then starts both services. Dovetail will be available at `localhost:3379` once PostgreSQL is healthy.
+Set up the new database. Dovetail will not start until this has run once. It creates the schema and the revision state Dovetail needs:
+
+```bash
+docker compose run --rm -e GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn \
+  --entrypoint /dovetail-ctl dovetail db fencing-init --confirm-offline \
+  --dsn="postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable"
+```
+
+The `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` setting works around a known issue in `dovetail-ctl`. See [Revision Fencing](/operations/revision-fencing) for details.
+
+Start Dovetail:
+
+```bash
+docker compose up -d
+```
+
+Dovetail will be available at `localhost:3379` once it starts.
 
 ## 2. Try It
 

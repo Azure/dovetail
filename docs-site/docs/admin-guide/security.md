@@ -24,6 +24,9 @@ When `--client-cert-auth` is enabled:
   (defense-in-depth).
 - A startup warning is emitted if the flag is **not** set.
 
+These checks apply to the client port (`--port`). The internal listener
+between instances works differently; see below.
+
 Generate certificates using `dovetail-ctl`:
 
 ```bash
@@ -38,32 +41,36 @@ dovetail-ctl tls create-client-cert --output-dir=./certs \
 See [TLS Security](tls-security.md) for detailed flag reference and
 intra-cluster TLS documentation.
 
-## Intra-Cluster Peer Certificates
+## Internal Listener (`--grpc-address`)
 
-When running multiple Dovetail instances with `--client-cert-auth` and
-`--trusted-ca-key`, each instance automatically issues itself a short-lived
-peer certificate (RSA-2048, 24-hour lifetime, auto-renewed). This secures:
+Dovetail instances talk to each other on `--grpc-address` (default
+`127.0.0.1:50051`). Followers send writes to the leader there. This listener
+serves the internal revision service and also the etcd KV, Lease, and Watch
+APIs.
 
-- The **RevisionService** gRPC listener (bound to `127.0.0.1:50051` by
-  default).
-- The **RemoteRevisionClient** dial from non-leader instances to the leader.
+- It uses mutual TLS only when both `--client-cert-auth` and
+  `--trusted-ca-key` are set. Each instance then issues itself a short-lived
+  peer certificate (RSA-2048, 24-hour lifetime, renewed automatically), so no
+  per-node certificates are needed.
+- Otherwise it is plain text with no authentication.
+- `--client-cert-expected-uri-san` is not checked here. Any certificate signed
+  by the trusted CA is accepted.
 
-No manual per-node certificate provisioning is required.
+Only let other Dovetail instances reach this port. Block it from everything
+else with a firewall or network policy.
 
-## Restore RPC Hardening
+## Restore
 
-The Restore RPC includes multiple safeguards:
+The running server rejects online restore requests with `revision-fenced
+restore requires offline maintenance with all writers stopped`. Restores are
+offline only. Stop every Dovetail process, then run:
 
-| Protection | Behavior |
-|---|---|
-| Concurrent request rejection | Only one restore may execute at a time; concurrent callers receive `FailedPrecondition`. |
-| Upload size cap | `--max-restore-bytes` (default 100 GiB) aborts uploads exceeding the limit with `ResourceExhausted`. |
-| Isolated temp directory | Snapshot uploads are staged as a mode-0600 temp file created via the OS temp directory, then atomically applied. |
+```bash
+GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn \
+  dovetail-ctl snapshot restore snapshot.db --dsn="postgres://..." --force --confirm-offline
+```
 
-## RevisionService Rate Limiting
-
-`AllocateRevisions` rejects requests for more than 1024 revisions in a single
-call, preventing resource exhaustion from malformed or malicious clients.
+See [Revision Fencing](../operations/revision-fencing.md) for why `dovetail-ctl` needs that environment variable.
 
 ## Debug / Admin Endpoints
 
@@ -98,12 +105,12 @@ examples.
 ┌─────────────────┐       mTLS        ┌─────────────────┐
 │  kube-apiserver │ ─────────────────▶ │    Dovetail     │
 │     (client)    │                    │   :3379 (KV)    │
-└─────────────────┘                    └────────┬────────┘
-                                                │ mTLS (peer cert)
-                                       ┌────────▼────────┐
-                                       │ RevisionService  │
-                                       │ 127.0.0.1:50051  │
-                                       └─────────────────┘
+└─────────────────┘                    └─────────────────┘
+
+┌─────────────────┐  writes forwarded  ┌─────────────────┐
+│ Dovetail        │ ─────────────────▶ │ Dovetail leader │
+│ (follower)      │  mTLS only if set  │  :50051 (peer)  │
+└─────────────────┘                    └─────────────────┘
 ```
 
 ## Future Considerations
