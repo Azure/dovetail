@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -406,34 +407,37 @@ func TestWatchCreatedBarrier(t *testing.T) {
 }
 
 // TestWatchesOutliveStartupDeadline checks that established watches stay open
-// after the startup deadline passes. Each watch's Created response is queued
-// before Start reads it, so the short deadline only has to cover scheduling.
+// after the startup deadline passes. It runs on synctest's virtual clock: the
+// deadline cannot pass while the consumers can still read their queued
+// Created responses, however the scheduler delays them.
 func TestWatchesOutliveStartupDeadline(t *testing.T) {
 	t.Parallel()
-	cfg := DefaultConfig()
-	cfg.WatchCount = 2
-	cfg.WatchStartupTimeout = 500 * time.Millisecond
-	w := NewWatcher([]*clientv3.Client{{}}, cfg, NewReporter())
-	fake := &benchmarkFakeWatcher{watch: func(context.Context, string, ...clientv3.OpOption) clientv3.WatchChan {
-		ch := make(chan clientv3.WatchResponse, 1)
-		ch <- clientv3.WatchResponse{Created: true}
-		return ch
-	}}
-	w.newWatcher = func(*clientv3.Client) clientv3.Watcher { return fake }
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stop, wg, err := w.Start(ctx)
-	require.NoError(t, err)
-	time.Sleep(2 * cfg.WatchStartupTimeout)
-	stats := w.Stats(time.Now())
-	assert.Equal(t, int64(2), stats.Established)
-	assert.Equal(t, int64(2), stats.Open)
-	assert.Zero(t, fake.closed.Load())
-	cancel()
-	stop()
-	wg.Wait()
-	assert.Equal(t, int64(1), fake.closed.Load())
-	assert.Equal(t, int64(2), w.Stats(time.Now()).LocalCanceled)
+	synctest.Test(t, func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.WatchCount = 2
+		cfg.WatchStartupTimeout = 500 * time.Millisecond
+		w := NewWatcher([]*clientv3.Client{{}}, cfg, NewReporter())
+		fake := &benchmarkFakeWatcher{watch: func(context.Context, string, ...clientv3.OpOption) clientv3.WatchChan {
+			ch := make(chan clientv3.WatchResponse, 1)
+			ch <- clientv3.WatchResponse{Created: true}
+			return ch
+		}}
+		w.newWatcher = func(*clientv3.Client) clientv3.Watcher { return fake }
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stop, wg, err := w.Start(ctx)
+		require.NoError(t, err)
+		time.Sleep(2 * cfg.WatchStartupTimeout)
+		stats := w.Stats(time.Now())
+		assert.Equal(t, int64(2), stats.Established)
+		assert.Equal(t, int64(2), stats.Open)
+		assert.Zero(t, fake.closed.Load())
+		cancel()
+		stop()
+		wg.Wait()
+		assert.Equal(t, int64(1), fake.closed.Load())
+		assert.Equal(t, int64(2), w.Stats(time.Now()).LocalCanceled)
+	})
 }
 
 func TestWatchParentCancellationDuringStartup(t *testing.T) {
