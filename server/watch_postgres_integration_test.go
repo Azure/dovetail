@@ -172,10 +172,9 @@ func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	// As in production, Close alone ends the server: teardown cancels ctx
 	// before Close, and a server rooted in ctx would lose its revision
-	// observer before the compaction acker removes its row on Close. The
-	// server keeps ctx's deadline, so a stuck startup still fails in time.
-	deadline, _ := ctx.Deadline()
-	serverCtx, cancelServer := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	// observer before the compaction acker removes its row on Close. ctx
+	// bounds only the server's startup, so a stuck Open still fails in time.
+	serverCtx, cancelServer := context.WithCancel(context.WithoutCancel(ctx))
 	gate := &postgresWatchGate{t: t, ctx: ctx, key: "watch-pg-a", entered: make(chan postgresWatchGateEntry, 1), release: make(chan struct{})}
 	var observer *pgx.Conn
 	var be *postgres.Backend
@@ -369,6 +368,7 @@ func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) 
 		PGMaintenance: PGMaintenanceConfig{Enabled: false},
 	})
 	require.NoError(t, err)
+	stopStartupWatchdog := context.AfterFunc(ctx, cancelServer)
 	if options.newBroadcaster != nil {
 		original := NewBroadcasterFn
 		t.Cleanup(func() { NewBroadcasterFn = original })
@@ -378,8 +378,10 @@ func newPostgresWatchFixture(t *testing.T, options postgresWatchFixtureOptions) 
 	} else {
 		err = srv.Open(serverCtx)
 	}
+	startedInTime := stopStartupWatchdog()
 	require.NoError(t, err)
 	opened = true
+	require.True(t, startedInTime, "server startup outlived the fixture deadline")
 	require.True(t, srv.IsLeader(), "normal election must start automatic compaction")
 	store := srv.store.(*Store)
 	broadcaster := srv.broadcaster.(*DefaultBroadcaster)
