@@ -11,7 +11,9 @@
 #   clients   AZ_CLIENTS VMs running etcdbench, so the client side is not the
 #             bottleneck.
 #
-# All VMs share one zone and proximity placement group, with accelerated
+# The primary and the clients share AZ_ZONE and a proximity placement group;
+# the standby is in AZ_STANDBY_ZONE, so every synchronous commit crosses
+# zones as in a production deployment. All VMs have accelerated
 # networking. Idempotent: existing resources are kept.
 #
 # The local NVMe disk is erased when a VM is deallocated or resized, so
@@ -31,7 +33,9 @@
 #   AZ_SUBSCRIPTION  subscription ID                          (required)
 #   AZ_RG            resource group                           [dovetail-colo]
 #   AZ_LOCATION      region                                   [westus3]
-#   AZ_ZONE          availability zone                        [1]
+#   AZ_ZONE          availability zone of the primary and clients [1]
+#   AZ_STANDBY_ZONE  availability zone of the standby; a different zone
+#                    from AZ_ZONE                       [the next zone, 1-3]
 #   AZ_PREFIX        resource name prefix                     [dvcolo]
 #   AZ_SERVER_SIZE   primary and standby VM size; needs local NVMe
 #                                                             [Standard_D16ds_v6]
@@ -50,6 +54,7 @@ SUB=${AZ_SUBSCRIPTION:?set AZ_SUBSCRIPTION}
 RG=${AZ_RG:-dovetail-colo}
 LOC=${AZ_LOCATION:-westus3}
 ZONE=${AZ_ZONE:-1}
+STANDBY_ZONE=${AZ_STANDBY_ZONE:-$((ZONE % 3 + 1))}
 PREFIX=${AZ_PREFIX:-dvcolo}
 SERVER_SIZE=${AZ_SERVER_SIZE:-Standard_D16ds_v6}
 CLIENT_SIZE=${AZ_CLIENT_SIZE:-Standard_D16s_v6}
@@ -122,17 +127,21 @@ packages: [python3, curl]
 EOF
 }
 
-create_vm() { # <name> <size> <cloud-init function>
-	local ci
+create_vm() { # <name> <size> <cloud-init function> [zone]
+	local ci zone=${4:-$ZONE} ppg=()
 	ci=$(mktemp)
 	"$3" >"$ci"
-	log "vm $1 ($2, zone $ZONE)"
-	az vm create -g "$RG" -n "$1" -l "$LOC" --zone "$ZONE" --size "$2" --ppg "$PPG" \
+	# A proximity placement group is within one zone.
+	[[ "$zone" == "$ZONE" ]] && ppg=(--ppg "$PPG")
+	log "vm $1 ($2, zone $zone)"
+	az vm create -g "$RG" -n "$1" -l "$LOC" --zone "$zone" --size "$2" "${ppg[@]}" \
 		--image "$IMAGE" --admin-username azureuser --ssh-key-values "$SSH_KEY" \
 		--vnet-name "$VNET" --subnet "$SUBNET" --nsg "$NSG" --public-ip-sku Standard \
 		--os-disk-size-gb 64 --storage-sku Premium_LRS --accelerated-networking true \
 		--custom-data "$ci" -o none
 	rm -f "$ci"
+	# A new VM has a new host key; drop any key cached for a recycled public IP.
+	ssh-keygen -R "$(vm_ip "$1")" >/dev/null 2>&1 || true
 }
 
 # prepare_postgres: (re)build the primary and the synchronous standby on the
@@ -152,7 +161,16 @@ prepare_postgres() {
 		ssh_to "$STANDBY" "set -a; . /dev/stdin; set +a; sudo -E bash ~/colocated/host-setup.sh standby $primary_ip"
 	log "writing ~/.dovetail-perf.env on $PRIMARY"
 	printf 'PERF_PG_PASSWORD=%s\n' "$PERF_PG_PASSWORD" | ssh_to "$PRIMARY" 'umask 077; cat > ~/.dovetail-perf.env'
-	ssh_to "$PRIMARY" "sudo -u postgres psql -Atc \"SELECT application_name || ' ' || sync_state FROM pg_stat_replication\""
+	local i
+	for i in $(seq 1 30); do
+		if ssh_to "$PRIMARY" "sudo -u postgres psql -Atc \"SELECT 1 FROM pg_stat_replication WHERE application_name = 'standby' AND sync_state = 'sync'\"" | grep -qx 1; then
+			log "standby is synchronous"
+			return
+		fi
+		sleep 2
+	done
+	echo "standby did not reach sync state; see /var/log/postgresql on $STANDBY" >&2
+	exit 1
 }
 
 up() {
@@ -177,10 +195,11 @@ up() {
 		--destination-port-ranges 22 -o none
 	if ! az ppg show -g "$RG" -n "$PPG" -o none 2>/dev/null; then
 		log "proximity placement group $PPG"
-		az ppg create -g "$RG" -n "$PPG" -l "$LOC" --zone "$ZONE" -t Standard -o none
+		az ppg create -g "$RG" -n "$PPG" -l "$LOC" -t Standard -o none
 	fi
 
-	for c in $(servers); do vm_exists "$c" || create_vm "$c" "$SERVER_SIZE" server_cloud_init; done
+	vm_exists "$PRIMARY" || create_vm "$PRIMARY" "$SERVER_SIZE" server_cloud_init
+	vm_exists "$STANDBY" || create_vm "$STANDBY" "$SERVER_SIZE" server_cloud_init "$STANDBY_ZONE"
 	for c in $(clients); do vm_exists "$c" || create_vm "$c" "$CLIENT_SIZE" client_cloud_init; done
 	for c in $(clients); do wait_ssh "$c"; done
 	prepare_postgres

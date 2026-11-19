@@ -122,7 +122,14 @@ local   all             all                                     peer
 host    replication     replicator      $subnet                 scram-sha-256
 EOF
 	start_cluster
-	sudo -u postgres psql -v ON_ERROR_STOP=1 -q -v pw="$PERF_PG_PASSWORD" -v rpw="$REPL_PASSWORD" <<'SQL'
+	# synchronous_standby_names already names the standby, which does not
+	# exist yet (or is being rebuilt): commit these locally so they do not
+	# wait for it. The passwords come from the environment (\getenv) so they
+	# stay out of the process list.
+	sudo -u postgres --preserve-env=PERF_PG_PASSWORD,REPL_PASSWORD psql -v ON_ERROR_STOP=1 -q <<'SQL'
+SET synchronous_commit = local;
+\getenv pw PERF_PG_PASSWORD
+\getenv rpw REPL_PASSWORD
 SELECT format('CREATE ROLE dovetail_perf LOGIN PASSWORD %L', :'pw')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dovetail_perf') \gexec
 ALTER ROLE dovetail_perf PASSWORD :'pw';
@@ -142,16 +149,14 @@ standby() {
 	log "pg_basebackup from $primary_ip"
 	rm -rf "$PGDATA"
 	install -d -o postgres -g postgres -m 700 "$(dirname "$PGDATA")"
-	# A password file keeps the password out of the process list; -R copies
-	# it into primary_conninfo, readable only by postgres.
-	local pgpass
-	pgpass=$(mktemp)
-	printf '%s:5432:replication:replicator:%s\n' "$primary_ip" "$REPL_PASSWORD" >"$pgpass"
-	chown postgres "$pgpass"
-	chmod 600 "$pgpass"
-	sudo -u postgres env PGPASSFILE="$pgpass" pg_basebackup -h "$primary_ip" -U replicator -D "$PGDATA" \
-		-X stream -R -d "application_name=standby"
-	rm -f "$pgpass"
+	# A password file keeps the password out of the process list. It stays:
+	# -R writes its path into primary_conninfo, and the WAL receiver reads it
+	# on every connection.
+	local pgpass=/var/lib/postgresql/.pgpass
+	(umask 077 && printf '%s:5432:replication:replicator:%s\n' "$primary_ip" "$REPL_PASSWORD" >"$pgpass")
+	chown postgres:postgres "$pgpass"
+	sudo -u postgres pg_basebackup -h "$primary_ip" -U replicator -D "$PGDATA" \
+		-X stream -R -d "application_name=standby passfile=$pgpass"
 	# Debian keeps the configuration in /etc/postgresql.
 	rm -f "$PGDATA"/postgresql.conf "$PGDATA"/pg_hba.conf "$PGDATA"/pg_ident.conf
 	start_cluster
