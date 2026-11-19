@@ -30,7 +30,7 @@ type Snapshot struct {
 	tx          pgx.Tx        // REPEATABLE READ read-only transaction
 	ctx         context.Context
 	closed      bool // Tracks whether Close() has been called
-	// noDescriptionCache is set when conn's description cache is disabled.
+	// noDescriptionCache copies Backend.noDescriptionCache.
 	noDescriptionCache bool
 }
 
