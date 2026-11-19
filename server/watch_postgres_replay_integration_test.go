@@ -739,8 +739,10 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 	// The range layout deletes kv_events rows only when a whole tier-0 leaf
 	// (at least 2^20 revisions) retires, so its compaction never removes these
 	// rows within the test; the compaction marker is the evidence there.
+	// deletionEvidenceMet requires a row's deletion only where it is
+	// observable.
 	rangeLayout := r.f.store.backend.(*postgres.Backend).KVEventsRangePartitioned()
-	deleted := func(exists bool) bool { return rangeLayout || !exists }
+	deletionEvidenceMet := func(rowExists bool) bool { return rangeLayout || !rowExists }
 	// The gate opens only after a compaction pass sampled a candidate past
 	// the watched start, the active watcher capped it below, and the pass
 	// persisted that: a marker alone may predate the candidate crossing
@@ -773,7 +775,7 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 		require.Less(t, marker, start)
 		require.True(t, watchEvent)
 		return capped && marker > initialMarker && marker > oldControl.revision &&
-			marker <= controls[len(controls)-1].revision && deleted(controlEvent) && !controlLatest && !watchLatest && reads.Load() > 0
+			marker <= controls[len(controls)-1].revision && deletionEvidenceMet(controlEvent) && !controlLatest && !watchLatest && reads.Load() > 0
 	})
 	require.True(t, r.admission(2, 6))
 	require.NoError(t, gate.ctx.Err())
@@ -837,7 +839,7 @@ func testWatchPostgresReplayFiniteWrites(t *testing.T) {
 			require.NoError(t, aw.session.ctx.Err())
 		}
 		probe(r.ctx)
-		return marker > oldWatch.revision && deleted(watchEvent) && !watchLatest
+		return marker > oldWatch.revision && deletionEvidenceMet(watchEvent) && !watchLatest
 	})
 	require.True(t, r.admission(0, 0))
 	require.Equal(t, int64(1), r.f.rpcCount.Load())
