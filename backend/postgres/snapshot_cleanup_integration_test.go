@@ -46,12 +46,7 @@ func TestSnapshotCloseRacesBackendClose(t *testing.T) {
 		for range defaultCleanupWorkers {
 			b.cleanupWg.Go(b.cleanupWorker)
 		}
-		snaps := make([]*Snapshot, 0, 20)
-		for range 20 {
-			s, err := b.GetSnapshot(context.Background())
-			require.NoError(t, err)
-			snaps = append(snaps, s.(*Snapshot))
-		}
+		snaps := acquireSnapshots(t, b, 20)
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		for _, s := range snaps {
@@ -87,4 +82,24 @@ func TestSnapshotCloseRacesBackendClose(t *testing.T) {
 	require.Zero(t, panics.Load(), "Snapshot.Close must not panic when racing Backend.Close")
 	require.Zero(t, stranded.Load(), "no cleanup item may be left unprocessed")
 	require.Zero(t, slowCloses.Load(), "Backend.Close must not wait out the pool-close timeout")
+}
+
+// acquireSnapshots takes n snapshots from b. If one cannot be taken, it closes
+// those it took and then b before failing t, so no connection or cleanup
+// worker outlives the test.
+func acquireSnapshots(t *testing.T, b *Backend, n int) []*Snapshot {
+	t.Helper()
+	snaps := make([]*Snapshot, 0, n)
+	for range n {
+		s, err := b.GetSnapshot(context.Background())
+		if err != nil {
+			for _, s := range snaps {
+				_ = s.Close()
+			}
+			_ = b.Close()
+			require.NoError(t, err)
+		}
+		snaps = append(snaps, s.(*Snapshot))
+	}
+	return snaps
 }
