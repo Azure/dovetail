@@ -16,6 +16,7 @@ import (
 // newCleanupTestBackend returns a backend whose pools never connect, with its
 // cleanup workers running, as NewBackend starts them.
 func newCleanupTestBackend(t testing.TB, queue int) *Backend {
+	t.Helper()
 	cfg, err := pgxpool.ParseConfig("postgres://cleanup-test.invalid:1/x")
 	require.NoError(t, err)
 	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
