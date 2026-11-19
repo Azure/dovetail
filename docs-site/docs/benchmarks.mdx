@@ -75,14 +75,11 @@ What the results show:
 
 ## Topology
 
-```text
- ┌──────── zone 1, proximity placement group ────────┐      ┌──── zone 2 ────┐
- │ bench VMs        primary VM                       │      │ standby VM     │
- │ etcdbench ─────► Dovetail ──unix socket──► PostgreSQL ──sync──► PostgreSQL │
- │ gRPC + mTLS      (Docker, host network)  PGDATA on /mnt   │ replication    │
- │                  local NVMe, XFS                   │      │ PGDATA on /mnt │
- └───────────────────────────────────────────────────┘      └────────────────┘
-```
+<img
+  src="/img/benchmark-topology.svg"
+  alt="Benchmark topology: bench VMs in zone 1 send gRPC over mutual TLS to Dovetail on the primary VM, which reaches PostgreSQL 18 over a unix socket; PostgreSQL replicates synchronously to a standby VM in zone 2. PGDATA is on local NVMe on both servers."
+  style={{maxWidth: '100%', margin: '24px 0'}}
+/>
 
 - **Primary VM**: Dovetail (one instance, in a container on the host network)
   and PostgreSQL 18. Dovetail connects to PostgreSQL over
