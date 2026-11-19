@@ -303,18 +303,6 @@ func (s *Snapshot) RevisionsFiltered(ctx context.Context, minRevision, maxRevisi
 	return iterErr
 }
 
-// historyQueryLimit is the limit to pass RevisionsFilteredAfter for a history
-// page of page rows, at most scanLimit, whose callback stops after page rows:
-// watchQueryLimit for a cursor scan, whose limit is a SQL LIMIT, and page
-// itself for the legacy fallback, whose raw limit of twice its limit bounds
-// what it may skip and when it can certify exhaustion.
-func (s *Snapshot) historyQueryLimit(scanLimit, page int) int {
-	if s.cursorScans() {
-		return watchQueryLimit(scanLimit, page)
-	}
-	return page
-}
-
 // cursorScans reports whether history scans resume exactly after a cursor
 // (backend.EventCursorSnapshot), rather than through the legacy fallback.
 func (s *Snapshot) cursorScans() bool {

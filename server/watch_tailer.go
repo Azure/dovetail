@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/bits"
 	"sync"
 	"time"
 
@@ -410,13 +409,12 @@ func (b *DefaultBroadcaster) deliverHistory(ctx context.Context, w *WatcherInfo,
 	if err != nil {
 		return false, err
 	}
-	queryLimit := snap.historyQueryLimit(b.watchIndexScanLimit, limit)
 	cursorScans := snap.cursorScans()
 	arena := newByteArena(65536)
 	var events []tailedEvent
 	scanned := 0
 	pageCtx, pageCancel := context.WithTimeout(ctx, historicalEventsPageTimeout)
-	scanErr := snap.RevisionsFilteredAfter(pageCtx, fromRev, throughRev, afterEID, queryLimit, w.Key(), w.RangeEnd(), func(_ []byte, entry PackedRevisionEntry) (bool, error) {
+	scanErr := snap.RevisionsFilteredAfter(pageCtx, fromRev, throughRev, afterEID, limit, w.Key(), w.RangeEnd(), func(_ []byte, entry PackedRevisionEntry) (bool, error) {
 		scanned++
 		events = append(events, tailedEvent{event: eventFromPackedEntry(arena, entry, w.prevKv), revision: entry.Revision(), eventID: entry.EventID()})
 		return scanned < limit, nil
@@ -498,28 +496,4 @@ func (b *DefaultBroadcaster) startCatchUp(w *WatcherInfo) {
 			}
 		}
 	})
-}
-
-// watchQueryLimit is the SQL LIMIT of a cursor scan for a history page of
-// page rows, at most scanLimit: page rounded up to 2^k or 3*2^(k-1), capped
-// by scanLimit. Each distinct LIMIT is its own cached prepared statement, so
-// a LIMIT of the raw page size, the free channel capacity (1..cap), churned
-// the statement cache. The scan still stops after page rows, so pages, and
-// the queries needed to read a backlog, are those of the raw page size; the
-// rounding reads less than page/2 rows more, discarded unscanned.
-func watchQueryLimit(scanLimit, page int) int {
-	if page <= 4 || page >= scanLimit {
-		return page
-	}
-	p := 1 << (bits.Len(uint(page)) - 1)
-	if p == page {
-		return page
-	}
-	if page <= p+p/2 {
-		return min(p+p/2, scanLimit)
-	}
-	if p > scanLimit/2 {
-		return scanLimit
-	}
-	return 2 * p
 }

@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -371,9 +373,7 @@ func (s *Snapshot) ForEachEventInRevisionRangeFilteredAfter(ctx context.Context,
 		}
 	}
 	query += " ORDER BY e.revision, e.event_id"
-	if limit > 0 {
-		query += fmt.Sprintf(" LIMIT %d", limit)
-	}
+	query, args = limitHistorySQL(query, args, limit)
 
 	rows, err := s.tx.Query(ctx, query, args...)
 	if err != nil {
@@ -399,6 +399,54 @@ func (s *Snapshot) ForEachEventInRevisionRangeFilteredAfter(ctx context.Context,
 	// Early callback stops can surface terminal errors only while closing rows.
 	rows.Close()
 	return rows.Err()
+}
+
+// historyLimitBucketMax bounds the limits historyLimitBucket rounds. Larger
+// ones, such as the watch tailer's constant scan limit (default 5000), are
+// used exactly; history pages, sized by free watcher channel capacity (512
+// shipped, 2048 by default), stay below it.
+const historyLimitBucketMax = 4096
+
+// historyLimitBucket rounds limit up to 2^k or 3*2^(k-1). Limits of at most 4
+// and of at least historyLimitBucketMax are returned as they are.
+func historyLimitBucket(limit int) int {
+	if limit <= 4 || limit >= historyLimitBucketMax {
+		return limit
+	}
+	p := 1 << (bits.Len(uint(limit)) - 1)
+	switch {
+	case limit == p:
+		return p
+	case limit <= p+p/2:
+		return p + p/2
+	default:
+		return 2 * p
+	}
+}
+
+// limitHistorySQL limits an ordered history query to limit rows (none if limit
+// is not positive), appending to args any parameter it needs.
+//
+// Each distinct SQL text is its own cached prepared statement, and history
+// pages are sized by free watcher channel capacity, so a literal LIMIT of
+// every size churned the statement cache. A limit that is not its own
+// historyLimitBucket is read through a materialized CTE whose literal LIMIT
+// is the bucket, bounding the distinct statements. The CTE is planned on its
+// own for that LIMIT, as a plain LIMIT of the bucket would be; a LIMIT $n
+// would be planned for a tenth of the rows, which walks revision order across
+// a selective key range. The outer LIMIT $n returns exactly limit rows: the
+// CTE runs only as far as they are read, so later rows are neither produced
+// nor sent, and its scan returns them in the CTE's order.
+func limitHistorySQL(query string, args []any, limit int) (string, []any) {
+	if limit <= 0 {
+		return query, args
+	}
+	bucket := historyLimitBucket(limit)
+	if bucket == limit {
+		return query + " LIMIT " + strconv.Itoa(limit), args
+	}
+	args = append(args, limit)
+	return "WITH h AS MATERIALIZED (" + query + " LIMIT " + strconv.Itoa(bucket) + ") SELECT * FROM h LIMIT $" + strconv.Itoa(len(args)), args
 }
 
 // GetLeaseNew retrieves lease information.
