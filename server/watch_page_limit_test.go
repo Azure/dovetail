@@ -15,59 +15,120 @@ import (
 	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
-func TestWatchPageLimit(t *testing.T) {
+func TestWatchQueryLimit(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name            string
-		scanLimit, free int
+		scanLimit, page int
 		want            int
 	}{
-		{name: "no capacity", scanLimit: 5000, free: 0, want: 0},
-		{name: "negative capacity", scanLimit: 5000, free: -1, want: -1},
-		{name: "one slot", scanLimit: 5000, free: 1, want: 1},
-		{name: "power of two kept", scanLimit: 5000, free: 1024, want: 1024},
-		{name: "rounded down to 3*2^k", scanLimit: 5000, free: 1600, want: 1536},
-		{name: "rounded down to 2^k", scanLimit: 5000, free: 1500, want: 1024},
-		{name: "small capacities exact", scanLimit: 5000, free: 3, want: 3},
-		{name: "five rounds to four", scanLimit: 5000, free: 5, want: 4},
-		{name: "seven rounds to six", scanLimit: 5000, free: 7, want: 6},
-		{name: "just below power", scanLimit: 5000, free: 2047, want: 1536},
-		{name: "capacity above scan limit uses scan limit exactly", scanLimit: 5000, free: 9000, want: 5000},
-		{name: "capacity equal to scan limit", scanLimit: 5000, free: 5000, want: 5000},
-		{name: "non power of two scan limit not reached", scanLimit: 3000, free: 2999, want: 2048},
-		{name: "default buffer full", scanLimit: 5000, free: 2048, want: 2048},
+		{name: "no page", scanLimit: 5000, page: 0, want: 0},
+		{name: "negative page", scanLimit: 5000, page: -1, want: -1},
+		{name: "one row", scanLimit: 5000, page: 1, want: 1},
+		{name: "small pages exact", scanLimit: 5000, page: 3, want: 3},
+		{name: "five rounds to six", scanLimit: 5000, page: 5, want: 6},
+		{name: "seven rounds to eight", scanLimit: 5000, page: 7, want: 8},
+		{name: "power of two kept", scanLimit: 5000, page: 1024, want: 1024},
+		{name: "3*2^k kept", scanLimit: 5000, page: 384, want: 384},
+		{name: "rounded up to 3*2^k", scanLimit: 5000, page: 1025, want: 1536},
+		{name: "rounded up to 2^k", scanLimit: 5000, page: 1537, want: 2048},
+		{name: "one below shipped buffer", scanLimit: 5000, page: 511, want: 512},
+		{name: "scan limit exact", scanLimit: 5000, page: 5000, want: 5000},
+		{name: "rounding capped by scan limit", scanLimit: 5000, page: 4097, want: 5000},
+		{name: "power of two below scan limit", scanLimit: 5000, page: 4000, want: 4096},
+		{name: "3*2^k capped by scan limit", scanLimit: 3000, page: 2999, want: 3000},
+		{name: "3*2^k below odd scan limit", scanLimit: 7, page: 6, want: 6},
+		{name: "2^k at even scan limit", scanLimit: 8, page: 7, want: 8},
+		{name: "2^k above odd scan limit", scanLimit: 15, page: 13, want: 15},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tt.want, watchPageLimit(tt.scanLimit, tt.free))
+			require.Equal(t, tt.want, watchQueryLimit(tt.scanLimit, tt.page))
 		})
 	}
 }
 
-func TestWatchPageLimitInvariants(t *testing.T) {
+func TestWatchQueryLimitInvariants(t *testing.T) {
 	t.Parallel()
-	for _, scanLimit := range []int{1, 2, 7, 500, 5000} {
+	for _, scanLimit := range []int{1, 2, 7, 15, 500, 5000} {
 		distinct := map[int]struct{}{}
-		for free := 1; free <= 2*scanLimit+3; free++ {
-			got := watchPageLimit(scanLimit, free)
-			bound := min(scanLimit, free)
-			require.LessOrEqual(t, got, bound, "never exceeds free capacity or the scan limit")
-			require.GreaterOrEqual(t, 3*got, 2*bound, "at least 2/3 of the usable capacity")
-			require.GreaterOrEqual(t, got, 1)
+		for page := 1; page <= scanLimit; page++ {
+			got := watchQueryLimit(scanLimit, page)
+			require.GreaterOrEqual(t, got, page, "the query reads the whole page")
+			require.LessOrEqual(t, got, scanLimit, "never exceeds the scan limit")
+			require.Less(t, 2*(got-page), page, "reads less than page/2 extra rows")
 			distinct[got] = struct{}{}
 		}
 		require.LessOrEqual(t, len(distinct), 26, "scan limit %d: few distinct LIMITs", scanLimit)
 	}
 }
 
-func TestHistoryPageLimitRoundsOnlyCursorScans(t *testing.T) {
+func TestHistoryQueryLimitRoundsOnlyCursorScans(t *testing.T) {
 	t.Parallel()
 	cursor := NewSnapshot(&replayCursorSnapshot{&replayLegacySnapshot{}})
 	legacy := NewSnapshot(&replayLegacySnapshot{})
-	require.Equal(t, 384, cursor.historyPageLimit(5000, 500))
-	require.Equal(t, 5000, cursor.historyPageLimit(5000, 5000))
-	require.Equal(t, 500, legacy.historyPageLimit(5000, 500), "legacy pages are not rounded")
+	require.Equal(t, 512, cursor.historyQueryLimit(5000, 500))
+	require.Equal(t, 5000, cursor.historyQueryLimit(5000, 5000))
+	require.Equal(t, 500, legacy.historyQueryLimit(5000, 500), "legacy limits are not rounded")
+}
+
+// TestDeliverHistoryRoundedQueryReadsWholePage catches up into a 512-slot
+// channel already holding one event. The query's LIMIT is rounded up, so one
+// read fills the 511 free slots, as a LIMIT of the free capacity would.
+func TestDeliverHistoryRoundedQueryReadsWholePage(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name     string
+		rows     int
+		wantDone bool
+	}{
+		{name: "history fits", rows: 510, wantDone: true},
+		{name: "history exactly fills", rows: 511, wantDone: false},
+		{name: "history exceeds free capacity", rows: 600, wantDone: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			events := replayCursorEvents(tt.rows)
+			w := NewWatcherInfo(1, 10, nil, nil, false, false, nil)
+			defer w.Cancel()
+			w.ch = make(chan watchEvent, 512)
+			w.ch <- watchEvent{}
+			var pages []pageRead
+			store := &mockBroadcasterStorer{snapshotFn: func(context.Context) (*Snapshot, error) {
+				return NewSnapshot(&pageRecordingSnapshot{&replayCursorSnapshot{&replayLegacySnapshot{events: events}}, w, &pages}), nil
+			}}
+			b := NewBroadcaster(store).(*DefaultBroadcaster)
+			done, err := b.deliverHistory(t.Context(), w, 10)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantDone, done)
+			require.Equal(t, []pageRead{{limit: 512, free: 511, rows: min(tt.rows, 511)}}, pages)
+			require.Len(t, w.ch, 1+min(tt.rows, 511))
+		})
+	}
+}
+
+// TestSendHistoricalEventsRoundedQueryReadsWholePage replays 510 events into
+// a 512-slot channel already holding one: one page, read by one query.
+func TestSendHistoricalEventsRoundedQueryReadsWholePage(t *testing.T) {
+	t.Parallel()
+	events := replayCursorEvents(510)
+	w := NewWatcherInfo(1, 10, nil, nil, false, false, nil)
+	defer w.Cancel()
+	w.ch = make(chan watchEvent, 512)
+	w.ch <- watchEvent{}
+	var pages []pageRead
+	store := &mockBroadcasterStorer{
+		revisionFn:     func() int64 { return 10 },
+		safeRevisionFn: func() int64 { return 10 },
+		snapshotFn: func(context.Context) (*Snapshot, error) {
+			return NewSnapshot(&pageRecordingSnapshot{&replayCursorSnapshot{&replayLegacySnapshot{events: events}}, w, &pages}), nil
+		},
+	}
+	b := NewBroadcaster(store).(*DefaultBroadcaster)
+	require.NoError(t, b.sendHistoricalEvents(t.Context(), w))
+	require.Equal(t, []pageRead{{limit: 512, free: 511, rows: 510}}, pages)
+	require.Len(t, w.ch, 511)
 }
 
 // TestDeliverHistoryLegacyRevisionFitsPage catches up 400 events of one
@@ -258,9 +319,9 @@ func pagedHistoryWatcher(key, rangeEnd []byte, deletesOnly bool, capacity int) (
 	return w, want
 }
 
-// pageRead is one cursor scan's limit and the free channel capacity of the
-// watcher it was read for.
-type pageRead struct{ limit, free int }
+// pageRead is one cursor scan's limit, the free channel capacity of the
+// watcher it was read for, and the rows it passed to its callback.
+type pageRead struct{ limit, free, rows int }
 
 // pageRecordingSnapshot records each cursor scan's pageRead.
 type pageRecordingSnapshot struct {
@@ -270,23 +331,31 @@ type pageRecordingSnapshot struct {
 }
 
 func (s *pageRecordingSnapshot) ForEachEventInRevisionRangeFilteredAfter(ctx context.Context, min, max, after int64, limit int, key, rangeEnd []byte, fn func(*backend.Event) bool) error {
-	*s.pages = append(*s.pages, pageRead{limit: limit, free: cap(s.w.ch) - len(s.w.ch)})
-	return s.replayCursorSnapshot.ForEachEventInRevisionRangeFilteredAfter(ctx, min, max, after, limit, key, rangeEnd, fn)
+	read := pageRead{limit: limit, free: cap(s.w.ch) - len(s.w.ch)}
+	err := s.replayCursorSnapshot.ForEachEventInRevisionRangeFilteredAfter(ctx, min, max, after, limit, key, rangeEnd, func(e *backend.Event) bool {
+		read.rows++
+		return fn(e)
+	})
+	*s.pages = append(*s.pages, read)
+	return err
 }
 
-// requireRoundedPages checks that every cursor scan used its rounded page
-// size and that some left free capacity unused, so continuation after
-// rounded pages was exercised.
+// requireRoundedPages checks that every cursor scan used the rounded query
+// limit of its page, the free capacity up to the scan limit, read no more rows
+// than the page, and that some stopped at a page short of their limit, so
+// pages ending before the rows their query returned were exercised.
 func requireRoundedPages(t *testing.T, pages []pageRead, scanLimit int) {
 	t.Helper()
-	short := 0
+	stopped := 0
 	for _, p := range pages {
-		require.Equal(t, watchPageLimit(scanLimit, p.free), p.limit, "page read with %d free", p.free)
-		if p.limit < p.free {
-			short++
+		page := min(scanLimit, p.free)
+		require.Equal(t, watchQueryLimit(scanLimit, page), p.limit, "page read with %d free", p.free)
+		require.LessOrEqual(t, p.rows, page, "page read with %d free", p.free)
+		if p.rows == page && p.limit > page {
+			stopped++
 		}
 	}
-	require.Positive(t, short, "some pages were rounded below free capacity")
+	require.Positive(t, stopped, "some pages stopped short of their query limit")
 }
 
 // drainUpTo takes at most n events buffered for w.
@@ -304,9 +373,10 @@ func drainUpTo(w *WatcherInfo, n int) []delivered {
 
 // TestDeliverHistoryPagesDeliverEachEventOnce catches up watchers over
 // revisions of one to five events, draining a varying number of events
-// between reads so each read sees different free capacity. Cursor scans round
-// those reads down, ending pages mid-revision with capacity left unused;
-// every matching event must still arrive exactly once, in order.
+// between reads so each read sees different free capacity. Cursor scans
+// round their query limits up, ending pages mid-revision before the rows
+// their queries returned; every matching event must still arrive exactly
+// once, in order.
 func TestDeliverHistoryPagesDeliverEachEventOnce(t *testing.T) {
 	t.Parallel()
 	const capacity, scanLimit, through = 37, 50, 129
@@ -358,8 +428,9 @@ func TestDeliverHistoryPagesDeliverEachEventOnce(t *testing.T) {
 
 // TestSendHistoricalEventsPagesDeliverEachEventOnce replays the same history
 // while the consumer drains a varying number of events after each
-// publication, so each admitted page sees different free capacity and is
-// rounded down. Every matching event must arrive exactly once, in order.
+// publication, so each admitted page sees different free capacity and its
+// query limit is rounded up. Every matching event must arrive exactly once,
+// in order.
 func TestSendHistoricalEventsPagesDeliverEachEventOnce(t *testing.T) {
 	t.Parallel()
 	const capacity, scanLimit, high = 37, 50, 129

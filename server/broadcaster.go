@@ -1486,7 +1486,7 @@ func (b *DefaultBroadcaster) scanPublishReplayPage(ctx context.Context, w *Watch
 		snap.Close()
 		return 0, 0, false, err
 	}
-	pageLimit = snap.historyPageLimit(b.watchIndexScanLimit, pageLimit)
+	queryLimit := snap.historyQueryLimit(b.watchIndexScanLimit, pageLimit)
 
 	// Scan one page of events.
 	// Arena pools byte copies for this page, reducing per-event heap
@@ -1512,7 +1512,7 @@ func (b *DefaultBroadcaster) scanPublishReplayPage(ctx context.Context, w *Watch
 	// network partition). If triggered, pgx will destroy the connection
 	// (acceptable — this is an exceptional path).
 	pageCtx, pageCancel := context.WithTimeout(ctx, historicalEventsPageTimeout)
-	scanErr := snap.RevisionsFilteredAfter(pageCtx, pageFrom, safeRev, cursorEventID, pageLimit, w.Key(), w.RangeEnd(), func(key []byte, entry PackedRevisionEntry) (bool, error) {
+	scanErr := snap.RevisionsFilteredAfter(pageCtx, pageFrom, safeRev, cursorEventID, queryLimit, w.Key(), w.RangeEnd(), func(key []byte, entry PackedRevisionEntry) (bool, error) {
 		scannedCount++
 		lastScannedRev = entry.Revision()
 		lastScannedEID = entry.EventID()
