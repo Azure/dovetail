@@ -6,7 +6,10 @@
 # Usage (from the workspace root):
 #   KUBECONFIG=./kubeconfig/config KUBERNETES_VERSION=v1.37.0 \
 #     ./scripts/verify-kubernetes-etcd-behavior.sh
-# Requires bash, kubectl, jq, Docker Compose v2, and GNU timeout.
+# For the explicit gate checks, start Compose with KUBERNETES_FEATURE_GATES=EtcdRangeStream=true
+# (or false) and KUBERNETES_WATCH_CACHE_SIZES='configmaps#0', and run this script
+# with KUBERNETES_ETCD_RANGE_STREAM set to the expected true/false value.
+# Requires bash, kubectl, jq, awk, Docker Compose v2, and GNU timeout.
 # Restarts only kube-apiserver; leaves the cluster and all volumes for the caller.
 # Kubernetes coordination Lease objects are NOT etcd TTL leases.
 
@@ -25,10 +28,16 @@ KUBERNETES_VERSION="${KUBERNETES_VERSION:-v1.37.0}"
 log() { printf '[verify-kubernetes] %s\n' "$*"; }
 fail() { printf '[verify-kubernetes] ERROR: %s\n' "$*" >&2; exit 1; }
 
-for tool in kubectl docker timeout mktemp jq; do
+for tool in kubectl docker timeout mktemp jq awk; do
     command -v "$tool" >/dev/null 2>&1 || fail "missing required tool: $tool"
 done
 [[ -r "$KUBECONFIG" ]] || fail "cannot read KUBECONFIG: $KUBECONFIG"
+range_stream="${KUBERNETES_ETCD_RANGE_STREAM:-}"
+case "$range_stream" in
+    true|false) [[ "$KUBERNETES_VERSION" == v1.37.0 ]] || fail 'RangeStream metrics check is pinned to v1.37.0' ;;
+    '') ;; # Older compatibility rows (or a local run without explicit gate checks).
+    *) fail 'KUBERNETES_ETCD_RANGE_STREAM must be true, false, or empty' ;;
+esac
 
 # The outer timeout also bounds discovery, retries, and credential plugins.
 KUBECTL=(kubectl --kubeconfig="$KUBECONFIG" --request-timeout=10s)
@@ -95,6 +104,57 @@ wait_ready() {
     fail 'API server did not become ready'
 }
 
+# Kubernetes v1.37.0: etcd3/store.go records listStream and list separately;
+# etcd3/metrics/metrics.go defines etcd_requests_total and
+# etcd_request_errors_total with operation, group, and resource labels.
+# Totals alone include failed RPCs.
+range_stream_metrics() {
+    kube get --raw=/metrics | awk '
+        $1 ~ /^kubernetes_feature_enabled\{/ &&
+            $1 ~ /[{,]name="EtcdRangeStream"[,}]/ && $1 ~ /[{,]stage="BETA"[,}]/ { gate = $2 }
+        $1 ~ /^etcd_request(s|_errors)_total\{/ &&
+            $1 ~ /[{,]group=""[,}]/ && $1 ~ /[{,]resource="configmaps"[,}]/ {
+            errors = ($1 ~ /^etcd_request_errors_total\{/)
+            if ($1 ~ /[{,]operation="listStream"[,}]/) stream[errors] = $2
+            if ($1 ~ /[{,]operation="list"[,}]/) unary[errors] = $2
+        }
+        END {
+            if (gate != "0" && gate != "1") exit 1
+            printf "%s %.0f %.0f %.0f %.0f\n", gate, stream[0], stream[1], unary[0], unary[1]
+        }
+    '
+}
+
+verify_range_stream_list() {
+    [[ -n "$range_stream" ]] || return 0
+    local value="$1" before after expected_gate=0
+    local gate0 stream0 stream_err0 unary0 unary_err0 gate1 stream1 stream_err1 unary1 unary_err1
+    [[ "$range_stream" != true ]] || expected_gate=1
+    before="$(range_stream_metrics)" || fail 'cannot read EtcdRangeStream gate and storage metrics from /metrics'
+    read -r gate0 stream0 stream_err0 unary0 unary_err0 <<< "$before"
+    [[ "$gate0" == "$expected_gate" ]] || fail "EtcdRangeStream gate metric is $gate0, expected $expected_gate"
+
+    # No selector: exercise a recursive LIST eligible for RangeStream. The matrix
+    # disables the ConfigMap watch cache so this list must reach storage.
+    kube get --raw="/api/v1/namespaces/$namespace/configmaps" | jq -e --arg uid "$uid" --arg value "$value" \
+        'any(.items[]; .metadata.name == "behavior" and .metadata.uid == $uid and .data.value == $value)' \
+        >/dev/null || fail 'storage-backed ConfigMap LIST did not return the expected object'
+
+    after="$(range_stream_metrics)" || fail 'cannot read storage metrics after ConfigMap LIST'
+    read -r gate1 stream1 stream_err1 unary1 unary_err1 <<< "$after"
+    [[ "$gate1" == "$expected_gate" ]] || fail "EtcdRangeStream gate metric changed to $gate1 during LIST"
+    (( stream1 >= stream0 && stream_err1 >= stream_err0 && unary1 >= unary0 && unary_err1 >= unary_err0 )) || \
+        fail "storage counters reset during LIST: $before -> $after"
+    if [[ "$range_stream" == true ]]; then
+        (( stream1 - stream0 > stream_err1 - stream_err0 )) || \
+            fail "ConfigMap LIST showed no successful listStream RPC: $stream0/$stream_err0 -> $stream1/$stream_err1 (total/errors)"
+    else
+        (( stream0 == 0 && stream1 == 0 && unary1 - unary0 > unary_err1 - unary_err0 )) || \
+            fail "expected no listStream and a successful unary list: stream=$stream0->$stream1, unary=$unary0/$unary_err0 -> $unary1/$unary_err1 (total/errors)"
+    fi
+    log "Verified successful storage-backed ConfigMap LIST with EtcdRangeStream=$range_stream"
+}
+
 wait_ready
 identity="$(kube auth whoami -o jsonpath='{.status.userInfo.username}')"
 [[ -n "$identity" && "$identity" != system:anonymous ]] || fail 'API requests are not authenticated'
@@ -121,6 +181,7 @@ snapshot="$(kube -n "$namespace" get configmap behavior -o jsonpath='{.metadata.
 listed="$(kube -n "$namespace" get configmaps --field-selector=metadata.name=behavior \
     -o jsonpath='{range .items[*]}{.metadata.uid}{"|"}{.data.value}{"\n"}{end}')"
 [[ "$listed" == "$uid|before" ]] || fail 'ConfigMap LIST did not match create'
+verify_range_stream_list before
 
 # Start at the captured revision so an update cannot race watch establishment.
 # No pipeline/subshell: $! tracks timeout, which owns and terminates kubectl.
@@ -180,6 +241,7 @@ wait_ready
 snapshot="$(kube -n "$namespace" get configmap behavior -o jsonpath='{.metadata.uid}{"|"}{.data.value}')"
 [[ "$snapshot" == "$uid|after" ]] || fail 'ConfigMap UID/data did not persist across API server restart'
 log 'Original ConfigMap UID and updated data persisted across API server restart'
+verify_range_stream_list after
 
 kube -n "$namespace" delete configmap behavior --wait=false
 deadline=$((SECONDS + 45))

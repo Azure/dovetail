@@ -201,6 +201,9 @@ services:
       - --anonymous-auth=false
       - --external-hostname=localhost
       - --bind-address=0.0.0.0
+      - --feature-gates=${KUBERNETES_FEATURE_GATES:-}
+      # The 1.37 compatibility checks disable only the ConfigMap watch cache so LIST reaches etcd.
+      - --watch-cache-sizes=${KUBERNETES_WATCH_CACHE_SIZES:-}
     volumes:
       - k8s-certs:/etc/kubernetes/pki
       - k8s-config:/etc/kubernetes
