@@ -57,6 +57,8 @@ func TestRevisionService_LeaderFollowerIntegration(t *testing.T) {
 
 	// Create a revision sequencer for the leader
 	leaderSequencer := server.NewRevisionSequencerForTest(pg.Pool(), "leader-instance")
+	// Join the broadcaster before releasing testMutex; it shares the next test's notification channel.
+	defer leaderSequencer.Stop()
 	leaderSequencer.SetInitialState(0, 100000) // Start at 0 with 100k upper bound
 
 	// Create revision service on leader
@@ -137,6 +139,7 @@ func TestRevisionService_LocalClientIntegration(t *testing.T) {
 
 	// Create a revision sequencer
 	sequencer := server.NewRevisionSequencerForTest(pg.Pool(), "test-instance")
+	defer sequencer.Stop()
 	sequencer.SetInitialState(0, 100000)
 
 	// Create local client
@@ -186,11 +189,12 @@ func TestWatermarkBroadcasting(t *testing.T) {
 
 	// Create leader sequencer with real pool (in leader mode)
 	leaderSequencer := server.NewRevisionSequencerForTest(pg.Pool(), "leader-instance")
+	defer leaderSequencer.Stop()
 	leaderSequencer.SetInitialState(0, 100000)
-	// NewRevisionSequencerForTest already starts leader workers
 
 	// Create follower sequencer with real pool (in follower mode)
 	followerSequencer := server.NewRevisionSequencerForTest(pg.Pool(), "follower-instance")
+	defer followerSequencer.Stop()
 	followerSequencer.SetInitialState(0, 100000) // Same initial state
 	followerSequencer.StopLeaderWorkers()        // Switch to follower mode
 
@@ -200,6 +204,7 @@ func TestWatermarkBroadcasting(t *testing.T) {
 
 	// Give listener time to connect and subscribe
 	time.Sleep(200 * time.Millisecond)
+	require.Zero(t, followerSequencer.GetVisibleRevision(), "watermark advanced before the test leader completed any revisions")
 
 	// Subscribe to follower's watermark updates
 	followerWatermarkCh := followerSequencer.Subscribe()
@@ -237,5 +242,6 @@ func TestWatermarkBroadcasting(t *testing.T) {
 done:
 
 	// Verify follower's local watermark is updated
-	require.GreaterOrEqual(t, followerSequencer.GetVisibleRevision(), int64(5))
+	require.Equal(t, int64(5), lastWatermark)
+	require.Equal(t, int64(5), followerSequencer.GetVisibleRevision())
 }
