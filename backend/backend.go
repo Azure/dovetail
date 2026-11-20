@@ -8,7 +8,10 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	"github.com/Azure/dovetail/proto/etcd/mvccpb"
 )
 
 // ============================================================
@@ -539,6 +542,27 @@ type Snapshot interface {
 // that the server layer can use via type assertion. This keeps the
 // base Backend interface simple while allowing postgres-specific
 // optimizations when available.
+
+// ErrRangeStreamKVTooLarge means the first matching KV in a page exceeds the
+// hard byte limit on its own.
+var ErrRangeStreamKVTooLarge = errors.New("range stream KV exceeds the byte limit")
+
+// RangeStreamSnapshot is an optional snapshot capability for keyset range pages.
+type RangeStreamSnapshot interface {
+	// RangeStreamPage returns live KVs as of revision in ascending key order
+	// within [opts.StartKey, opts.EndKey), with an empty EndKey meaning no upper
+	// bound. Only key order without revision filters is supported. KeysOnly
+	// omits values. The caller must check compaction on the same snapshot.
+	//
+	// opts.Limit, targetBytes, and maxBytes must be positive, with targetBytes
+	// <= maxBytes. Both byte limits cover encoded repeated KV fields, not the
+	// response envelope. A single KV exceeding the target is returned alone
+	// unless it exceeds maxBytes, in which case ErrRangeStreamKVTooLarge is
+	// returned without loading its payload. More means another matching KV
+	// exists; it may itself exceed maxBytes. Continue from the last returned
+	// key with a zero byte appended as the next StartKey. No count is run.
+	RangeStreamPage(ctx context.Context, revision int64, opts *RangeQueryOptions, targetBytes, maxBytes int) (kvs []*mvccpb.KeyValue, more bool, err error)
+}
 
 // EventCursorSnapshot is an optional snapshot capability for paginated event replay.
 type EventCursorSnapshot interface {
