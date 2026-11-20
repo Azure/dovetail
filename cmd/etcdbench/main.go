@@ -120,18 +120,18 @@ func main() {
 	// Micro flags (--mode=micro)
 	var micro MicroConfig
 	var microConcurrency string
-	flag.StringVar(&micro.Workload, "micro-workload", "cas", "micro: workload (cas, get, paginate, watchlat, watchcreate)")
-	flag.StringVar(&microConcurrency, "micro-concurrency", "1,16,64,256", "micro: CSV concurrency sweep (cas, get)")
+	flag.StringVar(&micro.Workload, "micro-workload", "cas", "micro: workload (cas, get, paginate, rangecompare, watchlat, watchcreate)")
+	flag.StringVar(&microConcurrency, "micro-concurrency", "1,16,64,256", "micro: CSV concurrency sweep (cas, get, rangecompare)")
 	flag.DurationVar(&micro.StepDuration, "micro-step-duration", 20*time.Second, "micro: measured duration per step")
 	flag.DurationVar(&micro.Warmup, "micro-warmup", 3*time.Second, "micro: unmeasured warm-up per step")
-	flag.IntVar(&micro.Keys, "micro-keys", 10000, "micro: working-set keys (cas, get, paginate)")
+	flag.IntVar(&micro.Keys, "micro-keys", 10000, "micro: working-set keys (cas, get, paginate, rangecompare)")
 	flag.IntVar(&micro.ValueSize, "micro-value-size", 1024, "micro: value size in bytes")
 	flag.StringVar(&micro.Prefix, "micro-prefix", "/registry/micro/", "micro: benchmark-owned key prefix")
 	flag.BoolVar(&micro.Serializable, "micro-serializable", false, "micro/get: serializable instead of linearizable reads")
 	flag.IntVar(&micro.PreloadRevs, "micro-preload-revisions", 0, "micro/cas: revisions to write before measuring")
 	flag.IntVar(&micro.CASWatches, "micro-cas-watches", 0, "micro/cas: nested prefix watches matching every written key (opened by shard 0 only)")
-	flag.IntVar(&micro.PageLimit, "micro-page-limit", 500, "micro/paginate: page size")
-	flag.IntVar(&micro.Iterations, "micro-iterations", 20, "micro: full lists (paginate) or creates (watchcreate)")
+	flag.IntVar(&micro.PageLimit, "micro-page-limit", 500, "micro/paginate and rangecompare: page size")
+	flag.IntVar(&micro.Iterations, "micro-iterations", 20, "micro: full lists per step (paginate, rangecompare) or creates (watchcreate)")
 	flag.IntVar(&micro.IdlePrefixes, "micro-idle-prefixes", 100, "micro/watchlat: watched prefixes receiving no writes")
 	flag.IntVar(&micro.WriteQPS, "micro-write-qps", 50, "micro/watchlat: writes per second on the active prefix")
 	flag.IntVar(&micro.Stalled, "micro-stalled-watchers", 0, "micro/watchlat: watchers on the active prefix that stop reading during measurement")
@@ -145,6 +145,13 @@ func main() {
 	flag.StringVar(&microShard, "micro-shard", "", "micro: i/n to run shard i of a run split across n etcdbench processes; concurrency is per process (cas, get)")
 	flag.Int64Var(&microStartAt, "micro-start-at", 0, "micro: unix time in seconds to start measuring, so sharded processes run in step (0: at once)")
 	flag.BoolVar(&micro.Histogram, "micro-histogram", false, "micro: include latency histograms in --micro-json results for merging across processes")
+	var rangeCompare rangeCompareConfig
+	flag.StringVar(&rangeCompare.mode, "micro-range-mode", "unary", "micro/rangecompare: unary, paginated, stream, or stream-merge")
+	flag.StringVar(&rangeCompare.profile, "micro-range-profile", "full", "micro/rangecompare: full, keys-only, or count-only")
+	flag.Int64Var(&rangeCompare.limit, "micro-range-limit", 0, "micro/rangecompare: total returned key limit (0 = unbounded; not for count-only)")
+	flag.Int64Var(&rangeCompare.revision, "micro-range-revision", 0, "micro/rangecompare: fixed read revision (0 = latest; positive requires --micro-skip-seed)")
+	flag.IntVar(&rangeCompare.maxRecv, "micro-range-max-recv-bytes", 64<<20, "micro/rangecompare: per-message gRPC receive limit for every mode")
+	flag.DurationVar(&rangeCompare.timeout, "micro-range-timeout", 30*time.Second, "micro/rangecompare: deadline for one complete list")
 	var crash CrashConfig
 	flag.StringVar(&crash.Log, "crash-log", "", "crash-write/crash-verify: log of attempted and acknowledged writes")
 	flag.StringVar(&crash.Prefix, "crash-prefix", "/registry/crash/", "crash-write: key prefix")
@@ -190,7 +197,7 @@ func main() {
 		if microStartAt != 0 {
 			micro.StartAt = time.Unix(microStartAt, 0)
 		}
-		if micro.Keys <= 0 || micro.PageLimit <= 0 || micro.Iterations <= 0 || micro.WriteQPS <= 0 || micro.StepDuration <= 0 {
+		if micro.Workload != "rangecompare" && (micro.Keys <= 0 || micro.PageLimit <= 0 || micro.Iterations <= 0 || micro.WriteQPS <= 0 || micro.StepDuration <= 0) {
 			fmt.Fprintln(os.Stderr, "micro: keys, page-limit, iterations, write-qps and step-duration must be positive")
 			os.Exit(2)
 		}
@@ -198,6 +205,19 @@ func main() {
 
 	// Resolve endpoints
 	cfg.Endpoints = strings.Split(endpoints, ",")
+	if mode == "micro" && micro.Workload == "rangecompare" {
+		if err := rangeCompare.validate(micro, cfg.Endpoints); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer cancel()
+		if err := rangeCompare.run(ctx, cfg, micro, numClients); err != nil && !errors.Is(err, context.Canceled) {
+			fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	// Apply delete-mode defaults for flags the user didn't explicitly set.
 	if mode == "delete" {
