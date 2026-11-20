@@ -5,7 +5,7 @@ title: "etcd API Reference"
 
 # etcd API Reference
 
-Dovetail implements the **Kubernetes-required subset of the etcd v3.6 gRPC API** on port 3379 by default (configurable via `--port`). It is not a complete implementation of etcd's administrative APIs. Standard etcd clients and `etcdctl` can use the supported operations described below. gRPC and HTTP are multiplexed on the same port.
+Dovetail implements the **Kubernetes-required subset of the etcd v3.6 gRPC API**, plus the v3.7 `KV.RangeStream` RPC, on port 3379 by default (configurable via `--port`). It is not a complete implementation of etcd's administrative APIs. Standard etcd clients and `etcdctl` can use the supported operations described below. gRPC and HTTP are multiplexed on the same port.
 
 ## Compatibility Contract
 
@@ -15,11 +15,11 @@ Dovetail implements the **Kubernetes-required subset of the etcd v3.6 gRPC API**
 | Additional tooling APIs | Snapshot export, lease inspection/listing, and single-member `MemberList` reporting; these are not all Kubernetes requirements |
 | Stub behavior | `Alarm` returns an empty list; it does not provide etcd alarm management |
 | Unsupported administrative APIs | Auth, cluster membership mutation, and the Maintenance operations listed below |
-| Deferred etcd v3.7 functionality | `KV.RangeStream`; calls return gRPC `Unimplemented` |
+| Additional etcd v3.7 capability | `KV.RangeStream` for server-streaming KV reads; see limits below |
 
-The gRPC `Maintenance.Status` response advertises `3.6.12`. Updating upstream etcd Go dependencies does not change this server contract or automatically implement new RPCs. etcd 3.6 and 3.7 clients can use the supported v3.6 operations; a 3.7 client must not assume that `RangeStream` is available. Implementing streaming Range and advertising v3.7 support are separate future work.
+The gRPC `Maintenance.Status` response still advertises `3.6.12`. That version does not hide or disable `KV.RangeStream`, nor does supporting `RangeStream` imply general etcd v3.7 support. etcd 3.6 and 3.7 clients can use the supported v3.6 operations, including unary `KV.Range`; clients with the v3.7 API can also call `KV.RangeStream` on the same gRPC connection.
 
-The Kubernetes compatibility target is the upstream-supported minor-release window: the current release and the previous two (N through N-2). The pinned compatibility matrix currently exercises **v1.35.8, v1.36.4, and v1.37.0** using authenticated ConfigMap CRUD/watch, coordination Lease renewal, and persistence across API-server restart. Kubernetes coordination Lease objects are not etcd TTL leases. These checks cover the tested storage behavior, not every etcd API or Kubernetes deployment configuration.
+The Kubernetes compatibility target is the upstream-supported minor-release window: the current release and the previous two (N through N-2). The pinned compatibility matrix is configured for **v1.35.8, v1.36.4, and v1.37.0**, with authenticated ConfigMap CRUD/watch, coordination Lease renewal, and persistence across API-server restart. On v1.37.0 it runs with `EtcdRangeStream` explicitly enabled and disabled. A storage-backed ConfigMap list must succeed and the API server's etcd request metrics must show the expected streaming or unary path both before and after restart. Kubernetes coordination Lease objects are not etcd TTL leases. These checks cover the tested storage behavior, not every etcd API or Kubernetes deployment configuration.
 
 :::note CLI protobuf workaround
 `dovetail-ctl` links both local and upstream etcd protobuf definitions. It currently requires `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` to avoid a duplicate-registration startup panic. This is a CLI limitation, not a requirement for the main Dovetail server or standalone etcd clients. Snapshot save/status/verify are tested with the CLI workaround; the CLI is not claimed to work without it. Its gRPC snapshot-save command currently has no TLS credential flags, so it cannot authenticate directly to an mTLS endpoint.
@@ -38,6 +38,13 @@ Create or update a key-value pair.
 Retrieve keys and their associated values.
 * **Parameters**: `key`, `range_end`, `limit`, `revision`, `sort_order`, `sort_target`, `serializable`, `keys_only`, `count_only`, `min_mod_revision`, `max_mod_revision`, `min_create_revision`, `max_create_revision`
 * **Response size limit**: set `--max-range-response-bytes` to cap the size of a Range response. The default is `0`, which means no limit. A response over the limit fails with `ResourceExhausted`.
+
+### RangeStream
+Reads a key or range as a stream of responses in ascending key order. It supports point and interval reads, `revision` (including historical reads), `limit`, `serializable`, `keys_only`, and `count_only`. Use unary `KV.Range` for custom sorts or nonzero min/max modification or creation revision filters; `RangeStream` returns `Unimplemented` for those options. A non-key sort target is a custom sort even with `sort_order=NONE`: etcd v3.7.3 accepts that combination but can reorder rows within a page, which is unsafe for a key-based continuation cursor and can cause dropped or duplicate results.
+
+* **Completion**: the final response carries the header, count, and `more` flag. Clients should read through successful EOF; a stream can fail after delivering some rows.
+* **Size and concurrency**: Dovetail targets 1 MiB per frame and enforces a 16 MiB hard maximum per frame. The initial limit is 32 concurrent streams per Dovetail instance. There is no aggregate stream response size cap, and the unary `--max-range-response-bytes` setting does not cap `RangeStream`.
+* **Database reads**: each page uses its own database read timeout, not a timeout for the whole stream. The stream still observes client cancellation and deadlines. Dovetail reads pages at the same logical revision but never holds a PostgreSQL snapshot across a gRPC send. If compaction removes the pinned revision before a later page can read it, the stream fails.
 
 ### DeleteRange
 Delete keys matching a key or range.
