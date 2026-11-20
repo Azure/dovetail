@@ -59,6 +59,8 @@ func TestPostgresKVEventsPartitionTopology(t *testing.T) {
 	assertKVEventsStorageReloptions(t, ctx, pg.Pool(), partitions)
 }
 
+const partitionFixtureDatabase = "dovetail_partitions32"
+
 // TestPostgresKVEventsKeepsExistingPartitionCount starts a backend on a
 // database whose kv_events was created with 32 hash partitions, as earlier
 // releases did, and requires the 32-partition layout to be kept as is.
@@ -77,15 +79,14 @@ func TestPostgresKVEventsKeepsExistingPartitionCount(t *testing.T) {
 	ctx := context.Background()
 	pg := GetSharedPostgres(ctx)
 
-	const name = "dovetail_partitions32"
+	const name = partitionFixtureDatabase
 	_, _ = pg.Pool().Exec(ctx, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
 	_, err := pg.Pool().Exec(ctx, "CREATE DATABASE "+name)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		_, _ = pg.Pool().Exec(context.Background(), "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
 	})
-	dsn := strings.Replace(pg.DSN(), "dbname=dovetail", "dbname="+name, 1)
-	require.NotEqual(t, pg.DSN(), dsn)
+	dsn := partitionFixtureDSN(pg.DSN())
 
 	conn, err := pgx.Connect(ctx, dsn)
 	require.NoError(t, err)
@@ -127,6 +128,48 @@ func TestPostgresKVEventsKeepsExistingPartitionCount(t *testing.T) {
 	require.NoError(t, err)
 	backend.Close()
 	assertKVEventsPartitionTopology(t, ctx, pool, 32)
+}
+
+// Override only the database. pgx uses the last occurrence in both keyword
+// connection strings and URL query options; a URL option also overrides its path.
+func partitionFixtureDSN(dsn string) string {
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		separator := "?"
+		if _, query, ok := strings.Cut(dsn, "?"); ok {
+			separator = ""
+			if query != "" && !strings.HasSuffix(query, "&") {
+				separator = "&"
+			}
+		}
+		return dsn + separator + "dbname=" + partitionFixtureDatabase
+	}
+	return dsn + " dbname=" + partitionFixtureDatabase
+}
+
+func TestPartitionFixtureDSN(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		dsn  string
+	}{
+		{name: "keyword", dsn: "host=localhost user=tester password='secret dbname=dovetail' dbname=dovetail sslmode=disable"},
+		{name: "URI", dsn: "postgres://tester:secret@localhost:5433/dovetail"},
+		{name: "URI with options", dsn: "postgresql://tester:secret@localhost:5433/alt?dbname=dovetail&sslmode=disable"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			before, err := pgx.ParseConfig(tt.dsn)
+			require.NoError(t, err)
+			after, err := pgx.ParseConfig(partitionFixtureDSN(tt.dsn))
+			require.NoError(t, err)
+			require.Equal(t, "dovetail_partitions32", after.Database)
+			require.Equal(t, before.Host, after.Host)
+			require.Equal(t, before.Port, after.Port)
+			require.Equal(t, before.User, after.User)
+			require.Equal(t, before.Password, after.Password)
+			require.Equal(t, before.TLSConfig == nil, after.TLSConfig == nil)
+		})
+	}
 }
 
 // kvEventsPartitionStrategy returns pg_partitioned_table.partstrat of
