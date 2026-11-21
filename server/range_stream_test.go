@@ -163,7 +163,7 @@ func TestRangeStreamPinsRevisionAndReleasesSnapshotBeforeSend(t *testing.T) {
 	}
 }
 
-func TestRangeStreamRejectsOverloadedAndInvalidRequests(t *testing.T) {
+func TestRangeStreamRejectsInvalidRequestsBeforeReading(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
 		name string
@@ -173,12 +173,13 @@ func TestRangeStreamRejectsOverloadedAndInvalidRequests(t *testing.T) {
 		{name: "invalid before admission", req: &pb.RangeRequest{}, code: codes.InvalidArgument},
 		{name: "unsupported before admission", req: &pb.RangeRequest{Key: []byte("x"), MinCreateRevision: 1}, code: codes.Unimplemented},
 		{name: "implicit custom sort", req: &pb.RangeRequest{Key: []byte("x"), SortTarget: pb.RangeRequest_VALUE}, code: codes.Unimplemented},
-		{name: "overloaded", req: &pb.RangeRequest{Key: []byte("x")}, code: codes.ResourceExhausted},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			s := &Server{rangeStreamInflightSem: make(chan struct{}, 1)}
-			s.rangeStreamInflightSem <- struct{}{}
+			s := &Server{store: &rangeStreamTestStore{acquire: func(bool) (int64, error) {
+				t.Fatal("an invalid request must not start a read")
+				return 0, nil
+			}}}
 			err := s.RangeStream(tt.req, &rangeStreamTestSender{ctx: t.Context()})
 			require.Equal(t, tt.code, status.Code(err), "%v", err)
 		})
@@ -214,10 +215,9 @@ func TestRangeStreamAdmissionAndReadFailures(t *testing.T) {
 				},
 			}
 			s := &Server{
-				opts:                   &Options{RangeRequestTimeout: time.Second},
-				store:                  store,
-				rangeInflightSem:       make(chan struct{}, 1),
-				rangeStreamInflightSem: make(chan struct{}, 1),
+				opts:             &Options{RangeRequestTimeout: time.Second},
+				store:            store,
+				rangeInflightSem: make(chan struct{}, 1),
 			}
 			if tt.blockPage {
 				s.opts.RangeRequestMaxTimeout = 10 * time.Millisecond
@@ -239,7 +239,6 @@ func TestRangeStreamAdmissionAndReadFailures(t *testing.T) {
 			require.Equal(t, opened, closed)
 			require.Equal(t, tt.rev == 0, sent)
 			require.Empty(t, s.rangeInflightSem)
-			require.Empty(t, s.rangeStreamInflightSem)
 		})
 	}
 }

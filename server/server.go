@@ -256,8 +256,6 @@ type Server struct {
 	// at once, exploding the live heap and making the server GC-bound. nil =
 	// unbounded (default). Set via Options.RangeMaxInflight.
 	rangeInflightSem chan struct{}
-	// rangeStreamInflightSem bounds active streams independently of page queries.
-	rangeStreamInflightSem chan struct{}
 	// rangeCountInflightSem separately bounds count-only ranges. They use little
 	// Go heap but can still saturate PostgreSQL CPU and I/O under a request storm.
 	rangeCountInflightSem chan struct{}
@@ -399,7 +397,6 @@ func NewServer(opts *Options) (*Server, error) {
 		clusterInfo:               info,
 		store:                     store,
 		instanceID:                instanceID,
-		rangeStreamInflightSem:    make(chan struct{}, rangeStreamMaxInflight),
 		rangeBinaryLoggingEnabled: binaryLoggingConfigured(opts),
 
 		maintenanceHandler: &maintenanceHandler{

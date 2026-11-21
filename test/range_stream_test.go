@@ -18,6 +18,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -179,6 +180,70 @@ func TestRangeStreamAggregateExceedsMessageLimit(t *testing.T) {
 		require.Equal(t, fmt.Sprintf("/large/%03d", i), string(kv.Key))
 		require.Equal(t, value, kv.Value)
 	}
+}
+
+func TestRangeStreamProgressWithStalledReaders(t *testing.T) {
+	cli := mustSetup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	endpoint := cli.Endpoints()[0]
+	probeConn, err := cli.Dial(endpoint)
+	require.NoError(t, err)
+	defer probeConn.Close()
+	probe := pb.NewKVClient(probeConn)
+
+	var slowConn *grpc.ClientConn
+	if testMTLSEnabled() && len(cli.Endpoints()) > 1 {
+		// Reuse the fixture's TLS credentials. The large result below also
+		// exceeds grpc-go's adaptive flow-control window on this connection.
+		slowConn, err = cli.Dial(endpoint)
+	} else {
+		slowConn, err = grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithStaticStreamWindowSize(64<<10), grpc.WithStaticConnWindowSize(64<<10))
+	}
+	require.NoError(t, err)
+	defer slowConn.Close()
+	slow := pb.NewKVClient(slowConn)
+
+	// Each result is 24 MiB. Keep writes below etcd's per-request limit.
+	const keys, valueSize, writeBatch, stalled = 384, 64 << 10, 12, 32
+	value := []byte(strings.Repeat("v", valueSize))
+	for start := 0; start < keys; start += writeBatch {
+		ops := make([]*pb.RequestOp, 0, writeBatch)
+		for i := start; i < start+writeBatch; i++ {
+			ops = append(ops, &pb.RequestOp{Request: &pb.RequestOp_RequestPut{
+				RequestPut: &pb.PutRequest{Key: fmt.Appendf(nil, "/range-stream-stalled/%03d", i), Value: value},
+			}})
+		}
+		_, err := probe.Txn(ctx, &pb.TxnRequest{Success: ops})
+		require.NoError(t, err)
+	}
+	point := &pb.RangeRequest{Key: []byte("/range-stream-probe")}
+	_, err = probe.Put(ctx, &pb.PutRequest{Key: point.Key, Value: []byte("healthy")})
+	require.NoError(t, err)
+	want, err := probe.Range(ctx, point)
+	require.NoError(t, err)
+	require.Len(t, want.Kvs, 1)
+
+	stalledCtx, stopStalled := context.WithCancel(ctx)
+	defer stopStalled()
+	request := &pb.RangeRequest{Key: []byte("/range-stream-stalled/"), RangeEnd: []byte("/range-stream-stalled0")}
+	for i := range stalled {
+		stream, err := slow.RangeStream(stalledCtx, request)
+		require.NoError(t, err, "open slow stream %d", i)
+		first, err := stream.Recv()
+		require.NoError(t, err, "receive first chunk of slow stream %d", i)
+		require.NotEmpty(t, first.GetRangeResponse().GetKvs())
+		require.Nil(t, first.GetRangeResponse().GetHeader(), "slow stream must have remaining data")
+		// Leave the call open without consuming any further flow-control credit.
+	}
+
+	// The deadline bounds the test only. On the same server but a different
+	// connection, this read must complete before we cancel the 32 slow calls.
+	probeCtx, stopProbe := context.WithTimeout(ctx, 5*time.Second)
+	defer stopProbe()
+	got, _ := collectRangeStream(t, probeCtx, probe, point)
+	require.True(t, proto.Equal(want, got), "point stream must match unary Range")
 }
 
 func TestRangeStreamCompactionAfterPartialDelivery(t *testing.T) {

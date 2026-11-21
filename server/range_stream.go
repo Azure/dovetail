@@ -20,7 +20,6 @@ import (
 )
 
 const (
-	rangeStreamMaxInflight  = 32
 	rangeStreamInitialRows  = 10
 	rangeStreamMaxRows      = 1024
 	rangeStreamTargetBytes  = 1 << 20
@@ -41,14 +40,6 @@ func (s *Server) RangeStream(req *pb.RangeRequest, stream pb.KV_RangeStreamServe
 	ctx := stream.Context()
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if s.rangeStreamInflightSem != nil {
-		select {
-		case s.rangeStreamInflightSem <- struct{}{}:
-			defer func() { <-s.rangeStreamInflightSem }()
-		default:
-			return etcderrors.ErrTooManyRequests
-		}
 	}
 	store, ok := s.store.(rangeStreamStore)
 	if !ok {
