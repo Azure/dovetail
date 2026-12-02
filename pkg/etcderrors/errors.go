@@ -12,6 +12,10 @@ import (
 )
 
 var (
+	// ErrGRPCEmptyKey is returned when a request does not provide a key.
+	ErrGRPCEmptyKey = status.Error(codes.InvalidArgument, "etcdserver: key is not provided")
+	// ErrGRPCInvalidSortOption is returned for an unknown Range sort enum value.
+	ErrGRPCInvalidSortOption = status.Error(codes.InvalidArgument, "etcdserver: invalid sort option")
 	// ErrGRPCCompacted is returned when the requested revision has been compacted.
 	ErrGRPCCompacted = status.Error(codes.OutOfRange, "etcdserver: mvcc: required revision has been compacted")
 	// ErrGRPCFutureRev is returned when the requested revision has not yet been committed.

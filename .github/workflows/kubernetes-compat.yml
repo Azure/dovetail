@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   kubeadm:
-    name: Kubernetes Compatibility / kubeadm ${{ matrix.minor }}
+    name: Kubernetes Compatibility / kubeadm ${{ matrix.minor }}${{ matrix.range_stream && format(' / EtcdRangeStream={0}', matrix.range_stream) || '' }}
     if: >-
       github.event_name == 'workflow_dispatch' ||
       contains(github.event.pull_request.labels.*.name, 'run-k8s-compat')
@@ -34,10 +34,18 @@ jobs:
           - version: v1.37.0
             minor: v1.37
             package: 1.37.0-1.1
+            range_stream: 'true'
+          - version: v1.37.0
+            minor: v1.37
+            package: 1.37.0-1.1
+            range_stream: 'false'
     env:
       KUBERNETES_VERSION: ${{ matrix.version }}
       KUBERNETES_MINOR: ${{ matrix.minor }}
       KUBEADM_PACKAGE_VERSION: ${{ matrix.package }}
+      KUBERNETES_ETCD_RANGE_STREAM: ${{ matrix.range_stream }}
+      KUBERNETES_FEATURE_GATES: ${{ matrix.range_stream && format('EtcdRangeStream={0}', matrix.range_stream) || '' }}
+      KUBERNETES_WATCH_CACHE_SIZES: ${{ matrix.range_stream && 'configmaps#0' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,7 +64,12 @@ jobs:
           chmod +x bin/kubectl
           echo "$PWD/bin" >> "$GITHUB_PATH"
       - name: Validate Compose configuration
-        run: docker compose -f docker-compose.k8s.yml config --quiet
+        run: |
+          docker compose -f docker-compose.k8s.yml config --format json |
+            jq -e --arg gates "$KUBERNETES_FEATURE_GATES" --arg cache "$KUBERNETES_WATCH_CACHE_SIZES" '
+              .services["kube-apiserver"].command |
+              map(select(startswith("--feature-gates=") or startswith("--watch-cache-sizes="))) ==
+              ["--feature-gates=\($gates)", "--watch-cache-sizes=\($cache)"]'
       - name: Verify Kubernetes storage compatibility
         run: make e2e-kubernetes-compat
       - name: Collect failure logs
