@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
 """Summarize throughput next to resource use for run-remote.sh results.
 
 Usage:

@@ -1,3 +1,8 @@
+/*
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License.
+ */
+
 /* Chart colors: categorical slots 1-5 of the validated reference palette,
    stepped separately for the dark theme. Light-mode slots 3-5 are below 3:1
    contrast on white, so every chart has direct labels and a data table. */

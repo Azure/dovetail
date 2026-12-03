@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
 # Run the micro-benchmark suite with Dovetail and etcdbench on one host and
 # PostgreSQL on another, over a real network.
 #

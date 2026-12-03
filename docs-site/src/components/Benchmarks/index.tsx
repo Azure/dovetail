@@ -1,3 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 import React, {useState, type ReactNode} from 'react';
 import styles from './styles.module.css';
 

@@ -56,7 +56,8 @@ archives:
       - dovetail-ctl
     files:
       - README.md
-      - LICENSE
+      - LICENSE.txt
+      - NOTICE
 
 nfpms:
   - id: packages
