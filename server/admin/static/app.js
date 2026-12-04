@@ -1,3 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 // Dovetail Admin Dashboard — Main application logic
 // Polls /admin/api/metrics every 5s, updates DOM and ECharts instances.
 

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
 # Run the micro-benchmark suite against a fresh Dovetail + PostgreSQL stack.
 #
 # Usage:

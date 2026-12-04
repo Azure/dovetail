@@ -15,7 +15,7 @@
   <a href="https://github.com/Azure/dovetail/releases"><img src="https://img.shields.io/github/v/release/Azure/dovetail" alt="Release"></a>
   <a href="https://img.shields.io/github/go-mod/go-version/Azure/dovetail"><img src="https://img.shields.io/github/go-mod/go-version/Azure/dovetail" alt="Go"></a>
   <a href="https://goreportcard.com/report/github.com/Azure/dovetail"><img src="https://goreportcard.com/badge/github.com/Azure/dovetail" alt="Go Report Card"></a>
-  <a href="https://github.com/Azure/dovetail/blob/main/LICENSE"><img src="https://img.shields.io/github/license/Azure/dovetail" alt="License"></a>
+  <a href="https://github.com/Azure/dovetail/blob/main/LICENSE.txt"><img src="https://img.shields.io/github/license/Azure/dovetail" alt="License"></a>
 </p>
 
 ---
@@ -160,7 +160,19 @@ contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with any additio
 
 For internal design documentation, see [`design/`](design/).
 
-Dovetail is licensed under the [MIT License](LICENSE).
+Dovetail is licensed under the [MIT License](LICENSE.txt).
+
+## Third-Party Code
+
+This repository includes the following third-party code. Full license and copyright
+notices for it, and for the Go modules Dovetail depends on, are in [NOTICE](NOTICE).
+
+- `proto/etcd/` — etcd v3 API protobuf definitions derived from
+  [etcd](https://github.com/etcd-io/etcd) and [etcd raft](https://github.com/etcd-io/raft)
+  (Apache License 2.0), modified for Dovetail. The generated `*.pb.go` files in that
+  directory are produced from these definitions.
+- `server/admin/static/echarts.min.js` — [Apache ECharts](https://echarts.apache.org/) 5.6.0
+  (Apache License 2.0), which bundles zrender and portions of d3.js (BSD 3-Clause).
 
 ## Trademarks
 

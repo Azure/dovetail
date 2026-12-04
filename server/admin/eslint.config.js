@@ -1,3 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 // ESLint flat config for the Dovetail admin dashboard (optional component).
 //
 // Intentionally minimal: correctness/hygiene rules only, no formatting rules

@@ -3095,6 +3095,9 @@ func TestDefaultBroadcaster_WatcherHealthStats(t *testing.T) {
 	require.NotNil(t, w1)
 	w1.RecordDrain()
 	w1.RecordSend(15*time.Millisecond, 7)
+	// Wall-clock reads can be coarse (1µs on macOS), so let measurable time
+	// pass before sampling; otherwise LastDrainAgo can legitimately be 0.
+	time.Sleep(time.Millisecond)
 
 	snaps = b.WatcherHealthStats()
 	byID = make(map[int64]WatcherHealthSnap)
@@ -3104,7 +3107,7 @@ func TestDefaultBroadcaster_WatcherHealthStats(t *testing.T) {
 
 	s1Updated := byID[id1]
 	assert.Equal(t, int64(7), s1Updated.EventsDelivered)
-	assert.Greater(t, s1Updated.LastDrainAgo, time.Duration(0), "LastDrainAgo should be positive after RecordDrain")
+	assert.GreaterOrEqual(t, s1Updated.LastDrainAgo, time.Millisecond, "LastDrainAgo should reflect time elapsed since RecordDrain")
 	assert.Equal(t, 15*time.Millisecond, s1Updated.LastSendDuration)
 
 	// Verify SetClientAddr is reflected in subsequent health stats.
