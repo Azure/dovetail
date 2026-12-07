@@ -99,7 +99,7 @@ services:
 
   # Kubeconfig setup service to modify the generated kubeconfig for external access
   kubeconfig-setup:
-    image: alpine:3.24
+    image: alpine:3.25
     container_name: dovetail-kubeconfig-setup
     volumes:
       - ./kubeconfig:/kubeconfig
