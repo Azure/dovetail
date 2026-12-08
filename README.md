@@ -15,7 +15,7 @@
   <a href="https://github.com/Azure/dovetail/releases"><img src="https://img.shields.io/github/v/release/Azure/dovetail" alt="Release"></a>
   <a href="https://img.shields.io/github/go-mod/go-version/Azure/dovetail"><img src="https://img.shields.io/github/go-mod/go-version/Azure/dovetail" alt="Go"></a>
   <a href="https://goreportcard.com/report/github.com/Azure/dovetail"><img src="https://goreportcard.com/badge/github.com/Azure/dovetail" alt="Go Report Card"></a>
-  <a href="https://github.com/Azure/dovetail/blob/main/LICENSE.txt"><img src="https://img.shields.io/github/license/Azure/dovetail" alt="License"></a>
+  <a href="https://github.com/Azure/dovetail/blob/main/LICENSE.txt"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
 ---
