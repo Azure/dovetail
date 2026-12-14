@@ -19,7 +19,7 @@ Dovetail implements the **Kubernetes-required subset of the etcd v3.6 gRPC API**
 
 The gRPC `Maintenance.Status` response still advertises `3.6.12`. That version does not hide or disable `KV.RangeStream`, nor does supporting `RangeStream` imply general etcd v3.7 support. etcd 3.6 and 3.7 clients can use the supported v3.6 operations, including unary `KV.Range`; clients with the v3.7 API can also call `KV.RangeStream` on the same gRPC connection.
 
-The Kubernetes compatibility target is the upstream-supported minor-release window: the current release and the previous two (N through N-2). The pinned compatibility matrix is configured for **v1.35.8, v1.36.4, and v1.37.0**, with authenticated ConfigMap CRUD/watch, coordination Lease renewal, and persistence across API-server restart. On v1.37.0 it runs with `EtcdRangeStream` explicitly enabled and disabled. A storage-backed ConfigMap list must succeed and the API server's etcd request metrics must show the expected streaming or unary path both before and after restart. Kubernetes coordination Lease objects are not etcd TTL leases. These checks cover the tested storage behavior, not every etcd API or Kubernetes deployment configuration.
+The [Kubernetes compatibility workflow](https://github.com/Azure/dovetail/blob/main/.github/workflows/kubernetes-compat.yml) is configured for **v1.35.8, v1.36.4, and v1.37.0**, with authenticated ConfigMap CRUD/watch, coordination Lease renewal, and persistence across API-server restart. On v1.37.0 it runs with `EtcdRangeStream` explicitly enabled and disabled. A storage-backed ConfigMap list must succeed and the API server's etcd request metrics must show the expected streaming or unary path both before and after restart. Kubernetes coordination Lease objects are not etcd TTL leases. These checks cover the tested storage behavior, not every etcd API or Kubernetes deployment configuration.
 
 :::note CLI protobuf workaround
 `dovetail-ctl` links both local and upstream etcd protobuf definitions. It currently requires `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` to avoid a duplicate-registration startup panic. This is a CLI limitation, not a requirement for the main Dovetail server or standalone etcd clients. Snapshot save/status/verify are tested with the CLI workaround; the CLI is not claimed to work without it. Its gRPC snapshot-save command currently has no TLS credential flags, so it cannot authenticate directly to an mTLS endpoint.
@@ -31,12 +31,16 @@ The KV API provides operations to manage key-value pairs stored in Dovetail.
 
 ### Put
 Create or update a key-value pair.
-* **Parameters**: `key`, `value`, `lease`, `prev_kv`, `ignore_value`, `ignore_lease`
+* **Parameters**: `key`, `value`, `lease`, `prev_kv`, `ignore_lease`. To preserve an existing lease, set `ignore_lease` and omit `lease`.
+* **Lease validation**: attaching a nonexistent or revoked lease fails with `NotFound`, including in a transaction.
+* **Compatibility limit**: `ignore_value` rejects a supplied nonempty value but does **not** preserve the stored value when the request value is empty. Send the intended value explicitly.
 * **Size limit**: the key plus value can be at most `--max-request-bytes` (default 1.5 MiB). Larger requests fail with `InvalidArgument` ("request is too large").
 
 ### Range (Get)
 Retrieve keys and their associated values.
 * **Parameters**: `key`, `range_end`, `limit`, `revision`, `sort_order`, `sort_target`, `serializable`, `keys_only`, `count_only`, `min_mod_revision`, `max_mod_revision`, `min_create_revision`, `max_create_revision`
+* **Revision**: nonpositive means latest. A historical read selects data at the requested revision, but its response header reports the acquired read revision. A positive revision below the compaction point returns `ErrCompacted`; one above the acquired revision returns `ErrFutureRev`.
+* **Freshness**: default reads refresh the durable visible revision on leaders and followers. `serializable=true` permits a locally cached revision that can lag recent writes.
 * **Response size limit**: set `--max-range-response-bytes` to cap the size of a Range response. The default is `0`, which means no limit. A response over the limit fails with `ResourceExhausted`.
 
 ### RangeStream
@@ -55,7 +59,7 @@ Delete keys matching a key or range.
 Remove historical data below a specific revision.
 * **Parameters**: `revision`, `physical` (accepted but has no effect)
 
-The call returns once the new compaction point is saved. Old events are deleted later in the background. See [Compaction](/concepts/compaction).
+After saving the marker, Dovetail waits for live peers to acknowledge applying it. A wait failure can leave the marker committed. Row deletion runs separately in the background. See [Compaction](/concepts/compaction#manual-compaction).
 
 ## Watch API
 
@@ -65,9 +69,10 @@ The Watch API allows clients to monitor changes to keys via a bidirectional gRPC
 Start watching a key or range.
 * **Parameters**: `key`, `range_end`, `start_revision`, `progress_notify`, `filters`, `prev_kv`, `fragment`
 * Leave `watch_id` at `0` so the server picks the ID. A create request with a non-zero `watch_id` gets no response.
+* Zero `start_revision` starts after the higher of the local safe revision and a cross-instance revision fence. Positive starts are inclusive. `Created` can precede replay or a compaction cancellation. See [Watches](/concepts/watches#start-revision-and-replay) for checkpoint and fragmentation rules.
 
 ### WatchCancel
-Stop an existing watch stream.
+Stop the subscription identified by `watch_id` on the stream.
 
 ### WatchProgress
 Request a progress notification on the watch stream.
@@ -81,16 +86,16 @@ Request a progress notification on the watch stream.
 The Lease API handles temporary key ownership with a Time-To-Live (TTL).
 
 ### LeaseGrant
-Create a new lease with a specific TTL. The server always picks the lease ID. An ID set in the request is ignored.
+Create a lease with a TTL in seconds. The server assigns the ID and ignores a requested ID. TTLs above `--max-lease-ttl` return `OutOfRange`.
 
 ### LeaseRevoke
-Delete a lease and all keys attached to it.
+Delete a lease and all keys still attached to it. The response header reports their shared deletion revision, or the current revision if no keys were deleted.
 
 ### LeaseKeepAlive
 Refresh the TTL of an active lease (bidirectional stream).
 
 ### LeaseTimeToLive
-Query the remaining TTL for a lease and optionally list attached keys.
+Query the remaining TTL for a lease and optionally list attached keys. Missing or expired leases report TTL `-1`.
 
 ### LeaseLeases
 List all active leases.
@@ -104,14 +109,15 @@ Performs an atomic if/then/else operation.
 * **Compare targets**: `VERSION`, `CREATE`, `MOD`, `VALUE`, `LEASE`
 * **Compare operators**: `EQUAL`, `NOT_EQUAL`, `GREATER`, `LESS`
 * Each compare checks only its single `key`. A `range_end` on a compare is ignored.
-* The Put operations in both branches count toward `--max-request-bytes` together (key plus value sizes).
+* The request-size check sums key and value bytes of direct `Put` operations in both top-level branches. It does not recursively count nested puts.
+* Writes in the selected branch share one revision. A put cannot overlap another put or delete on the same execution path. See [Transactions](/concepts/transactions).
 
 ## Maintenance API
 
 Administrative operations for querying the Dovetail instance.
 
 ### Status
-Returns server information including the current revision, database size, and leader/member IDs.
+Returns the current revision and database size (fallback `1` if the size lookup fails). The leader field is the responding member's ID and both Raft indexes use the revision. These compatibility fields do not identify the revision allocator or describe a Raft cluster.
 The reported compatibility version is `3.6.12`, independently of the upstream Go client dependency version.
 
 ### Alarm
@@ -148,6 +154,8 @@ Dovetail provides HTTP endpoints on the same port as gRPC for health and version
 ### Health
 `GET /health`
 * **Response**: `{"health":"true"}`
+
+This is a static HTTP response. It does not check database connectivity or storage readiness.
 
 ### Version
 `GET /version`

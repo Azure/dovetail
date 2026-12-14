@@ -5,22 +5,30 @@ title: "Client Libraries"
 
 # Client Libraries
 
-Dovetail implements the standard etcd v3 gRPC API, which means that any etcd v3-compatible client library will work with it. You can easily integrate Dovetail into your existing applications without rewriting your code.
+Dovetail supports a [subset of the etcd v3 gRPC API](/developer-guide/etcd-api). Use a client that calls these RPCs directly. The public HTTP endpoints provide health and version information, not an etcd JSON gateway.
 
 ## Overview
 
-Any etcd v3 client library can connect to Dovetail. The primary difference from a standard etcd setup is the default port, which is `3379` in Dovetail.
+Configure endpoints explicitly (port `3379` by default). Disable member-based discovery: `MemberList` advertises only `http://localhost:<port>`, which can replace the address and scheme you configured. In Go, leave `AutoSyncInterval` unset and don't call `cli.Sync(ctx)`.
 
 ## Go (official etcd client)
 
-The official etcd client for Go is `go.etcd.io/etcd/client/v3`.
+The repository's standalone compatibility checks use `go.etcd.io/etcd/client/v3` versions `v3.6.14` and `v3.7.1` over mTLS. Both can use unary `Range`; the v3.7 API also provides [RangeStream](/developer-guide/etcd-api#rangestream).
 
-### Initialization
+### Put, get and delete
+
+For a local plaintext server, save this as `main.go` in a Go module with the client dependency installed. For mTLS, use the configuration below.
+
 ```go
+package main
+
 import (
     "context"
+    "fmt"
+    "log"
     "time"
-    "go.etcd.io/etcd/client/v3"
+
+    clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 func main() {
@@ -29,103 +37,103 @@ func main() {
         DialTimeout: 5 * time.Second,
     })
     if err != nil {
-        // Handle error
+        log.Fatal(err)
     }
     defer cli.Close()
+
+    ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+    defer cancel()
+    const key = "/example/client"
+    if _, err := cli.Put(ctx, key, "value"); err != nil {
+        log.Print(err)
+        return
+    }
+    resp, err := cli.Get(ctx, key)
+    if err != nil {
+        log.Print(err)
+        return
+    }
+    for _, kv := range resp.Kvs {
+        fmt.Printf("%s: %s (revision %d)\n", kv.Key, kv.Value, kv.ModRevision)
+    }
+    if _, err := cli.Delete(ctx, key); err != nil {
+        log.Print(err)
+    }
 }
 ```
 
-Leave `AutoSyncInterval` unset (`0`) and don't call `cli.Sync()`. Dovetail's `MemberList` always reports `http://localhost:<port>` as the client URL, so syncing would replace your endpoints with `localhost`. The same applies to any client library that syncs endpoints from the member list.
-
-### Put/Get/Delete Examples
-```go
-ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-defer cancel()
-
-// Put
-cli.Put(ctx, "/key", "value")
-
-// Get
-resp, err := cli.Get(ctx, "/key")
-
-// Delete
-cli.Delete(ctx, "/key")
-```
-
 ### Watch Example
+
+Use a long-lived, cancelable `ctx` and an initialized `cli`. After processing a current read, watch from the next revision to include changes made while the watch was opening. On compaction, [re-list and restart](/concepts/watches#resuming-watches).
+
 ```go
-rch := cli.Watch(context.Background(), "/key")
-for wresp := range rch {
-    for _, ev := range wresp.Events {
-        // Handle events
+func watch(ctx context.Context, cli *clientv3.Client) error {
+    resp, err := cli.Get(ctx, "/key")
+    if err != nil {
+        return err
     }
+    for _, kv := range resp.Kvs {
+        fmt.Printf("initial: %s\n", kv.Value)
+    }
+    for wr := range cli.Watch(ctx, "/key", clientv3.WithRev(resp.Header.Revision+1)) {
+        if err := wr.Err(); err != nil {
+            return err
+        }
+        for _, ev := range wr.Events {
+            fmt.Printf("%s %s at %d\n", ev.Type, ev.Kv.Key, ev.Kv.ModRevision)
+        }
+    }
+    return ctx.Err()
 }
 ```
 
 ### Transaction Example
 ```go
-_, err := cli.Txn(ctx).
+result, err := cli.Txn(ctx).
     If(clientv3.Compare(clientv3.Value("/key"), "=", "expected_value")).
     Then(clientv3.OpPut("/key", "new_value")).
     Else(clientv3.OpGet("/key")).
     Commit()
+if err != nil {
+    log.Print(err)
+} else {
+    fmt.Println("comparison matched:", result.Succeeded)
+}
 ```
-
-## Python (etcd3 package)
-
-The `etcd3` library is a popular choice for Python developers.
-
-### Installation
-```bash
-pip install etcd3
-```
-
-### Basic Usage
-```python
-import etcd3
-
-# Connect to Dovetail
-etcd = etcd3.client(host='localhost', port=3379)
-
-# Put and Get
-etcd.put('/key', 'value')
-value, metadata = etcd.get('/key')
-print(value)
-```
-
-## Java/Spring
-
-Java applications typically use the `jetcd` library. It is compatible with Spring Boot through various community-supported starters.
-
-*   **Library**: [jetcd](https://github.com/etcd-io/jetcd)
-*   **Maven**: `io.etcd:jetcd-core:0.8.0`
-
-## JavaScript/Node.js
-
-Node.js developers can use the `etcd3` npm package, which provides a high-level API for interacting with the etcd v3 protocol.
-
-*   **Package**: `etcd3`
-*   **Install**: `npm install etcd3`
 
 ## TLS Configuration
 
 For production environments, you should use TLS to secure communication between your application and Dovetail.
 
-### Go Example with TLS
+### Go Example with mTLS
+
+Use `cli, err := connectWithTLS()` in place of the plaintext `clientv3.New` call. This helper uses the repository's certificate paths relative to the working directory.
+
 ```go
 import (
     "crypto/tls"
     "crypto/x509"
-    "io/ioutil"
-    "go.etcd.io/etcd/client/v3"
+    "fmt"
+    "os"
+    "time"
+
+    clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 func connectWithTLS() (*clientv3.Client, error) {
-    caCert, _ := ioutil.ReadFile("ca.crt")
+    caCert, err := os.ReadFile("certs/ca.crt")
+    if err != nil {
+        return nil, err
+    }
     caCertPool := x509.NewCertPool()
-    caCertPool.AppendCertsFromPEM(caCert)
+    if !caCertPool.AppendCertsFromPEM(caCert) {
+        return nil, fmt.Errorf("no CA certificates in certs/ca.crt")
+    }
 
-    cert, _ := tls.LoadX509KeyPair("client.crt", "client.key")
+    cert, err := tls.LoadX509KeyPair("certs/client.crt", "certs/client.key")
+    if err != nil {
+        return nil, err
+    }
 
     tlsConfig := &tls.Config{
         RootCAs:      caCertPool,
@@ -133,12 +141,9 @@ func connectWithTLS() (*clientv3.Client, error) {
     }
 
     return clientv3.New(clientv3.Config{
-        Endpoints: []string{"localhost:3379"},
-        TLS:       tlsConfig,
+        Endpoints:   []string{"https://localhost:3379"},
+        DialTimeout: 5 * time.Second,
+        TLS:         tlsConfig,
     })
 }
 ```
-
-## Connection to Dovetail
-
-By default, Dovetail listens on port `3379`, which is different from the standard etcd port of `2379`. Make sure to update your connection strings to reflect this when switching to Dovetail.

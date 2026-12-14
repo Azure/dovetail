@@ -9,34 +9,33 @@ PostgreSQL is the durable storage engine for Dovetail. This guide covers setup, 
 
 ## Overview
 
-PostgreSQL is Dovetail's first-class, tier-1 backend. Both self-hosted PostgreSQL 16+ and managed offerings (Amazon RDS for PostgreSQL, Google Cloud SQL for PostgreSQL, Azure Database for PostgreSQL Flexible Server) are equally supported and recommended for production deployments. Managed PostgreSQL is typically the lowest-friction production path.
-
-Other Postgres-wire-compatible engines (CockroachDB, YugabyteDB, Citus, etc.) can be used for development or as tier-2 backends with feature gaps that are documented under [Distributed PostgreSQL Compatibility](#distributed-postgresql-compatibility). For horizontal scale-out, Dovetail's recommended path is single-coordinator PostgreSQL with [Citus schema-based sharding](https://docs.citusdata.com/en/stable/get_started/concepts.html#schema-based-sharding), which composes cleanly with Dovetail's per-namespace schema model.
+Use `--backend=postgres` (the default) and point Dovetail at a writable PostgreSQL endpoint. On a managed service, check schema ownership, connection limits, available extensions, and failover behavior. Dovetail detects several [PostgreSQL flavors](#distributed-postgresql-compatibility) and adjusts some queries and schema choices. Wire compatibility alone does not establish that an engine can run Dovetail.
 
 ## Running on Kubernetes
 
-For Kubernetes-native deployments, Dovetail integrates with two supported components:
-
-- **[CloudNativePG](https://cloudnative-pg.io/)** is the recommended operator for managing PostgreSQL on Kubernetes. It handles primary/replica topology, streaming replication, failover, backups, and point-in-time recovery, and produces standard PostgreSQL clusters that Dovetail consumes via a plain DSN.
-- **[dovetail-operator](https://github.com/Azure/dovetail-operator)** is the recommended way to manage one or more Dovetail instances on Kubernetes. It uses CloudNativePG internally to provision the PostgreSQL backend, so a single operator covers the full Dovetail-plus-Postgres lifecycle without requiring separate database tooling.
-
-If you are running Dovetail on Kubernetes, the dovetail-operator + CloudNativePG combination is the most direct supported path.
+For operator-managed PostgreSQL, such as [CloudNativePG](https://cloudnative-pg.io/), use the read/write Service in the DSN. Mount the DSN from a Secret and pass its path with `--postgres-dsn-file`. Complete [offline initialization](#schema-creation) before starting server replicas.
 
 ## Version Requirements
 
-*   **Minimum**: PostgreSQL 13
-*   **Recommended**: PostgreSQL 16 or newer
+The repository's integration setup uses PostgreSQL 16. Version 16 is the cutoff for automatic revision-range partitioning on vanilla PostgreSQL, not a general minimum-version check. New databases use these `kv_events` layouts:
 
-On PostgreSQL 16 or newer, a new database stores `kv_events` in partitions by revision. Compaction can then drop whole old partitions instead of deleting rows one at a time. Older versions get a hash-partitioned table that compaction cleans up with row deletes. A database keeps the layout it was created with, even after you upgrade PostgreSQL. See [Maintenance > Compaction Management](maintenance.md#compaction-management).
+| Detected flavor | Default layout | Unary Range SQL timeout and compaction selection settings |
+| --- | --- | --- |
+| Vanilla PostgreSQL 16+ | Live tier and revision-range partitions | Applied |
+| Earlier vanilla PostgreSQL | Hash partitions by `event_id` | Applied |
+| Citus | Hash partitions by `event_id` | Applied |
+| CockroachDB, YugabyteDB, unknown | Plain table | Skipped |
+
+The range layout lets compaction retain needed events and drop whole old partitions. Other layouts use row deletes. An existing table keeps its layout across upgrades. See [Maintenance > Compaction Management](maintenance.md#compaction-management).
 
 ## Required PostgreSQL Features
 
-Dovetail relies on the following SQL surface. Any wire-compatible backend that supports all of these features is suitable as a drop-in replacement:
+Dovetail uses the following PostgreSQL features, among others. The revision protocol also depends on durable transactions, row locking, and consistent visibility across sessions.
 
 | Feature | Used For |
 | --- | --- |
 | `GENERATED ALWAYS AS IDENTITY` columns | Event IDs in the event log (`kv_events`) |
-| `CREATE SEQUENCE` with monotonic `nextval` / `setval` | Revision allocation; **must be monotonic per-allocator** |
+| `CREATE SEQUENCE` | Schema setup includes `revision_seq`. The fenced writer reserves revisions through durable epoch metadata. |
 | `INSERT ... ON CONFLICT DO UPDATE` / `DO NOTHING` | Upsert semantics for KV, leases, compaction acknowledgements |
 | `RETURNING` clause | Returning generated revisions and event IDs |
 | Extended-query protocol with server-side prepared statements | Connection pool runs in `QueryExecModeCacheStatement` mode |
@@ -48,187 +47,66 @@ Dovetail relies on the following SQL surface. Any wire-compatible backend that s
 
 ## Optional Features and Fallbacks
 
-Dovetail uses Postgres `LISTEN` / `NOTIFY` on four channels to propagate cross-instance wake-up signals:
+Dovetail can use PostgreSQL `LISTEN` / `NOTIFY` for these cross-instance wake-ups:
 
 | Channel | Purpose |
 | --- | --- |
-| `leader_change` | Leader election transitions |
-| `watermark_advance` | Revision watermark advances |
+| `revision_watermark` | Payload-free hint to refresh the fenced revision observer |
 | `watch_pattern_changed` | Compaction acknowledgement wake-ups (`ack:` payloads; the channel name is kept for compatibility) |
 | `compaction_advance` | Compaction revision advances |
 
-In single-instance deployments these signals are propagated in-process and `LISTEN` / `NOTIFY` is not on the critical path. In multi-instance deployments they reduce cross-instance propagation latency by avoiding short polling intervals.
-
-When Dovetail starts it probes the backend with a `LISTEN` / `pg_notify` round-trip. If the probe fails (for example, on CockroachDB or YugabyteDB, which do not implement `LISTEN` / `NOTIFY`), Dovetail transparently falls back to a polling loop on the durable rows that back each channel: correctness is preserved, but follower watermark lag and compaction acknowledgement latency increase to the configured poll interval.
+Notifications are hints. The observer checks durable revision metadata even when notifications are enabled. The fenced controller handles leadership independently. In automatic mode a failed startup `LISTEN` / `pg_notify` probe selects polling; check the `Notify transport selected` startup log for the result.
 
 The probe and the resulting transport choice are controlled by `--notify-mode` (env `DOVETAIL_NOTIFY_MODE`):
 
 | Value | Behaviour |
 | --- | --- |
 | `auto` *(default)* | Probe at startup; use `LISTEN` / `NOTIFY` when supported, otherwise poll. |
-| `notify` | Force `LISTEN` / `NOTIFY`. Useful when probing is undesirable; will warn (but not fail) if the backend does not actually support it. |
-| `poll` | Force polling. Use this on CockroachDB, YugabyteDB, or other backends that lack `LISTEN` / `NOTIFY` to suppress repeated connection-error log noise. |
+| `notify` | Skip the probe and force `LISTEN` / `NOTIFY`. Listener failures are retried without automatically switching modes. |
+| `poll` | Skip the probe and use polling, for example when the database or proxy lacks session notifications. |
 
-The poll cadences are individually tunable via `--notify-poll-leader-interval`, `--notify-poll-watermark-interval`, `--notify-poll-pattern-interval`, `--notify-poll-ack-interval`, and `--notify-poll-compaction-interval`. See [Configuration](configuration.md#postgresql-notification-mode) for the full flag/env table.
+`--watermark-sync-interval` controls durable discovery (default `20ms`). In poll mode `--notify-poll-watermark-interval` supplies the compaction listener tick (`250ms`), and `--notify-poll-ack-interval` controls the peer acknowledgement watcher (`500ms`). The separate leader, pattern, and compaction poll flags are parsed but unused. See [Configuration](configuration.md#postgresql-notification-mode).
 
 ## Distributed PostgreSQL Compatibility
 
-Distributed Postgres-wire engines are attractive for global replication, multi-region active-active deployments, and horizontal scale-out. Dovetail's E2E test harness ships docker-compose files for CockroachDB, YugabyteDB, and Citus (`docker-compose.dovetail-cockroach.yml`, `docker-compose.dovetail-yugabyte.yml`, `docker-compose.dovetail-citus.yml`) so you can check startup, schema bootstrap, and kube-apiserver readiness against any of them.
-
-These backends are **tier-2**: schema bootstrap and basic kube-apiserver readiness work, but performance is degraded, some Postgres-specific tuning is silently ignored, and they have not been certified under production load.
+The repository includes Compose examples and kubeadm/k3s E2E targets for these flavors. They exercise specific topologies, not production failover, multi-region operation, or arbitrary versions. Verify that the chosen engine supports the maintenance SQL and monitoring views you need. The leader's maintenance worker is enabled by default; use `--pg-maintenance-enabled=false` where those commands are unavailable.
 
 ### CockroachDB
 
-:::danger
-Multi-node CockroachDB is **not supported** as a Dovetail production backend. CockroachDB sequences are cached per-node and are **not guaranteed to be monotonic across nodes**, which violates Dovetail's etcd-revision invariant. Single-node CockroachDB is acceptable for development and the E2E test harness only.
-:::
-
-Operational notes:
-
-- `LISTEN` / `NOTIFY` is not implemented. With `--notify-mode=auto` Dovetail's probe detects this and engages the polling fallback automatically. Use `--notify-mode=poll` to skip the probe and suppress all related log noise.
-- `REPEATABLE READ` is transparently upgraded to `SERIALIZABLE`, which can increase `40001` serialisation-failure retries under contention.
-- Aggressive autovacuum / `lock_timeout` `ALTER TABLE` settings are accepted as no-ops; they don't break startup but they don't take effect either.
+`docker-compose.dovetail-cockroach.yml` runs an insecure single-node development database. It does not establish multi-node support. Dovetail avoids PostgreSQL hash partition syntax and uses separate tombstone-order probes during compaction.
 
 ### YugabyteDB
 
-YugabyteDB's YSQL is wire-compatible with PostgreSQL but, like CockroachDB, ships sequences that are cached-and-monotonic per-node rather than per-cluster. Cross-tablet HA of Dovetail's sequence allocator has not been tested; **treat multi-node YugabyteDB as you would multi-node CockroachDB until proven otherwise**.
-
-Operational notes:
-
-- `LISTEN` / `NOTIFY` is not implemented. Use `--notify-mode=poll` (or rely on the auto-probe) to suppress repeated `pgNotifier: failed to LISTEN` warnings.
-- YSQL binds only to `advertise_address`; intra-cluster healthchecks must use that hostname rather than `127.0.0.1`.
+`docker-compose.dovetail-yugabyte.yml` connects to YSQL on `yugabyte:5433`. Dovetail uses a plain event table to avoid creating many distributed child tables and uses separate tombstone-order probes. The example does not demonstrate multi-node HA.
 
 ### Citus
 
-Citus is Postgres with a coordinator + worker topology. Because Citus runs full Postgres on the coordinator, `pg_notify` works end-to-end **when Dovetail's connection pool terminates at a single coordinator endpoint**. Cross-coordinator routing of `LISTEN` / `NOTIFY` traffic is not supported.
-
-Operational notes:
-
-- Dovetail's tables are **not distributed** by Citus; the extension is loaded but Dovetail's tables remain colocated on the coordinator.
-- For horizontal scale across workers, use [schema-level sharding](namespace-management.md) by calling `citus_schema_distribute('tenant_<namespace>')` per Dovetail namespace. This uses Dovetail's existing per-namespace schema model rather than distributing individual tables. See the Citus documentation on [schema-based sharding](https://docs.citusdata.com/en/stable/get_started/concepts.html#schema-based-sharding) for the underlying model.
-- Schema-level sharding via `citus_schema_distribute` has not been load-tested by the Dovetail project. Treat it as exploratory.
+`docker-compose.dovetail-citus.yml` registers a worker and points Dovetail at one coordinator. Dovetail does not distribute its tables or schemas to the worker. The example does not establish support for distributed tables, schema sharding, or cross-coordinator notification delivery.
 
 ## Database Setup
 
 ### Create Database and User
 
-Run these SQL commands to prepare your environment. For multi-tenancy, create a separate schema and user per namespace (see [Namespace Management](namespace-management.md)).
-
-```sql
--- Create database
-CREATE DATABASE dovetail;
-
--- Create a user for a namespace
-CREATE USER dovetail_default WITH PASSWORD 'your-secure-password';
-
--- Connect to database
-\c dovetail
-
--- Create a schema for the namespace
-CREATE SCHEMA tenant_default;
-
--- Grant privileges
-GRANT USAGE, CREATE ON SCHEMA tenant_default TO dovetail_default;
-ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_default
-  GRANT ALL PRIVILEGES ON TABLES TO dovetail_default;
-ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_default
-  GRANT ALL PRIVILEGES ON SEQUENCES TO dovetail_default;
-
--- Set the user's default search_path
-ALTER ROLE dovetail_default SET search_path TO tenant_default;
-```
+Create a database and role with permission to create and alter tables in `public`. For independent stores, use separate databases, roles and endpoints. The [data isolation guide](namespace-management.md#setting-up-a-tenant) includes the `psql` commands and explains why a separate `search_path` is not an access boundary.
 
 ### Schema Creation
 
-Dovetail manages its own tables in the user's default schema. Before the first start, set up the database with `fencing-init`. This creates the tables and the revision fencing metadata. Dovetail will not start until this has been done, even on an empty database.
+Stop all Dovetail instances and other writers, then run [offline initialization](../operations/revision-fencing.md#offline-initialization) with the server's DSN. This creates the tables and revision fencing metadata. Even an empty database needs initialization before startup.
 
-```bash
-GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl db fencing-init \
-  --dsn="postgres://dovetail_default:your-secure-password@localhost:5432/dovetail" --confirm-offline
-```
-
-Run it while no Dovetail instance is running. See [Revision Fencing](../operations/revision-fencing.md#offline-initialization).
-
-## Recommended Settings
-
-### For Development and Testing
-
-```ini
-max_connections = 100
-shared_buffers = 256MB
-work_mem = 16MB
-```
-
-### For Production
-
-These settings assume a dedicated database server with 32GB of RAM and SSD storage.
-
-```ini
-# Connection settings
-max_connections = 500
-
-# Memory settings
-shared_buffers = 8GB              # 25% of system memory
-effective_cache_size = 24GB       # 75% of system memory
-work_mem = 64MB                   # Per-operation memory
-maintenance_work_mem = 2GB        # For vacuum and index creation
-
-# Write-ahead log
-wal_compression = lz4             # Compress full-page images (see Performance Tuning)
-wal_buffers = 64MB
-max_wal_size = 8GB
-min_wal_size = 2GB
-checkpoint_completion_target = 0.9
-
-# Query planning for SSDs
-random_page_cost = 1.1
-effective_io_concurrency = 200
-
-# Parallelism
-max_worker_processes = 8
-max_parallel_workers_per_gather = 4
-max_parallel_workers = 8
-```
-
-### Docker Compose Example
-
-```yaml
-services:
-  postgres:
-    image: postgres:16
-    environment:
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: dovetail
-    command: >
-      postgres
-      -c max_connections=500
-      -c shared_buffers=256MB
-      -c work_mem=16MB
-      -c wal_buffers=16MB
-      -c checkpoint_completion_target=0.9
-    volumes:
-      - postgres-data:/var/lib/postgresql/data
-```
+For a local PostgreSQL configuration see the [Docker Compose example](deployment.md#docker-compose). For settings used in a specific measured environment, see [Benchmarks](../benchmarks.mdx#environment). Check peak concurrency before increasing `work_mem`: multiple operations per query and multiple sessions can each use that amount.
 
 ## Connection Pooling
 
 ### PgBouncer
 
-If you use PgBouncer, you must use **session pooling mode**. Dovetail uses prepared statements and specific transaction isolation settings that aren't compatible with transaction pooling.
-
-```ini
-[pgbouncer]
-pool_mode = session
-max_client_conn = 1000
-default_pool_size = 50
-```
+If you put PgBouncer in front of Dovetail, use **session pooling** to preserve `LISTEN` registrations and session settings. Check prepared statement behavior and ensure the proxy has enough server connections for long-lived clients.
 
 ### Connection Pool Sizing
 
-Use `--postgres-max-connections` (or `DOVETAIL_POSTGRES_MAX_CONNECTIONS`) to give each Dovetail instance its usable connection budget. Two of those connections go to a small control pool used for revision fencing. Dovetail divides the rest among its write, read, watch, and lease pools. For example, if PostgreSQL can spare 270 connections for three Dovetail instances, configure each instance with 90:
+Use `--postgres-max-connections` (or `DOVETAIL_POSTGRES_MAX_CONNECTIONS`) to size each instance's pools. Two connections in the budget go to revision control. Dovetail divides the rest among its write, read, watch, and lease pools. Range-partitioned databases also have a **separate pool of up to two connections per instance** for partition creation. For example, with 270 spare connections and three instances on this layout, reserve six for partition maintenance and divide the remaining 264 by three:
 
 ```bash
-dovetail --postgres-max-connections=90
+dovetail --postgres-max-connections=88
 ```
 
 Reserve PostgreSQL capacity for administrative access, other applications, and reserved connection classes before dividing the remainder among instances. Do not give every instance the server-wide `max_connections` value.
@@ -241,13 +119,15 @@ When the setting is zero, Dovetail detects PostgreSQL's limit and subtracts rese
 
 ### Streaming Replication
 
-Configure streaming replication for a primary and at least one synchronous standby.
+For synchronous replication, configure a standby and include its replication `application_name` in `synchronous_standby_names`. The example assumes a standby named `standby1`. Commits that require synchronous replication can wait if no eligible standby is available.
 
 **Primary settings:**
 ```ini
 wal_level = replica
 max_wal_senders = 5
 wal_keep_size = 1GB
+synchronous_standby_names = 'FIRST 1 (standby1)'
+synchronous_commit = on
 ```
 
 **Standby settings:**
@@ -257,65 +137,36 @@ hot_standby = on
 
 ### Managed Services
 
-Dovetail works well with managed offerings:
-*   **AWS RDS**: Use Multi-AZ for high availability.
-*   **Google Cloud SQL**: Use regional instances with HA enabled.
-*   **Azure Database**: Use Flexible Server with zone redundancy.
-
-During a failover, Dovetail connections will drop briefly. Dovetail will automatically reconnect once the database is available again.
+Point the DSN at the provider's writable endpoint. Failover can interrupt in-flight requests and leadership renewal. Verify endpoint resolution, reconnection, and revision continuity under failover before relying on a recovery time.
 
 ## Storage Requirements
 
 ### Estimating Storage
 
-Storage usage depends on your key count, average value size, and revision history depth.
-
-**Rough formula:**
-`storage = keys × (avg_key_size + avg_value_size + 100 bytes) × history_depth`
-
-Indexes typically add another 50% overhead to this total.
+Estimate the event payload from the number of retained events times their average key and value size. Add space for `kv_latest` metadata, indexes, WAL, dead tuples, and maintenance operations. Revision history depends on write rate, compaction, and retained live versions; key count alone is a poor predictor.
 
 ### Recommendations
 
-| Workload | Recommended Storage |
-|:---|:---|
-| Small (\<100K keys) | 10 GB |
-| Medium (100K-1M keys) | 50 GB |
-| Large (1M-10M keys) | 200 GB |
-| Very Large (\>10M keys) | 500+ GB |
+Measure growth over several compaction and checkpoint cycles with representative writes. Include child partitions when measuring table sizes. Reserve additional space for replication lag, backups, and index rebuilds.
 
 ## Performance Tuning
 
 ### Write-Ahead Log with a Synchronous Standby
 
-On layouts where compaction deletes rows (hash-partitioned or plain `kv_events`), it deletes old
-rows at roughly the write rate. On the PostgreSQL 16+ layout it moves the rows it keeps and drops
-whole partitions instead. Either way, after every checkpoint,
-the first change to each page writes a full-page image to the WAL; with data checksums on (the
-default from PostgreSQL 18), so do hint-bit updates made by reads. A synchronous standby must
-receive all of it before each commit returns. With the default `max_wal_size = 1GB`, checkpoints come often, and that WAL
-volume costs write throughput.
+Row cleanup and partition retirement generate WAL. With `full_page_writes` enabled, the first change to a page after a checkpoint can add a full-page image. With synchronous replication and `synchronous_commit=on`, commits wait for standby WAL flush.
 
-```ini
-wal_compression = lz4
-max_wal_size = 8GB      # or more; larger values mean fewer checkpoints and longer crash recovery
-```
+`--sync-commit` sets a session default, not the durability policy for fenced transactions. Even though the dedicated lease pool defaults to `off`, fenced leases require `on`, as do revision control and guarded metadata. Prepared revision writes use `off` locally, then wait for synchronous watermark publication before acknowledgement. PostgreSQL flushes WAL in order, so the publication flush covers the preceding writes.
 
-Measured on a 64-core Dovetail host with PostgreSQL 18 and a synchronous standby: with the default
-WAL settings, compacting every second cost 2–10% of write throughput against compacting hourly.
-With `wal_compression = lz4` and `max_wal_size = 8GB`, compaction kept up with writes up to 32,768
-clients, and throughput with compaction every second was 7–13% above compacting hourly on the
-default settings. Both settings take effect on reload.
+When tuning `wal_compression` or `max_wal_size`, compare WAL volume, checkpoint frequency and commit latency before and after the change.
 
 ### Autovacuum
 
-Tune autovacuum for the high-update `kv_latest` table to prevent bloat.
+Schema setup attempts to set the following scale factors on the high-update `kv_latest` table. Check the actual settings before tuning them further.
 
 ```sql
 ALTER TABLE kv_latest SET (
     autovacuum_vacuum_scale_factor = 0.01,
-    autovacuum_analyze_scale_factor = 0.005,
-    autovacuum_vacuum_cost_limit = 1000
+    autovacuum_analyze_scale_factor = 0.005
 );
 ```
 
@@ -356,12 +207,7 @@ are preserved, even if the deadline races with completion.
 
 ### Key Metrics
 
-| Metric | Description | Threshold |
-|:---|:---|:---|
-| Connection count | Active connections | \< 80% of max |
-| Buffer hit ratio | Cache effectiveness | \> 99% |
-| Replication lag | Standby delay | \< 1 second |
-| Deadlock count | Conflicts | 0 |
+Track connections relative to the available budget, buffer hit ratio, replication lag and changes in cumulative counters such as deadlocks. Compare them with the workload's normal range and latency requirements.
 
 ### Useful Queries
 
@@ -369,9 +215,10 @@ are preserved, even if the deadline races with completion.
 -- Check connection count
 SELECT count(*) FROM pg_stat_activity WHERE datname = 'dovetail';
 
--- Check table sizes (run as the namespace user to see only that namespace's tables)
+-- Check table and partition sizes in the active namespace
 SELECT relname, pg_size_pretty(pg_total_relation_size(relid))
 FROM pg_stat_user_tables
+WHERE schemaname = current_schema()
 ORDER BY pg_total_relation_size(relid) DESC;
 
 -- Check long-running queries
@@ -388,13 +235,9 @@ WHERE state != 'idle' AND query_start < now() - interval '1 minute';
 
 ## Maintenance
 
-| Task | Frequency | Command |
-|:---|:---|:---|
-| Analyze tables | Daily | `ANALYZE;` |
-| Vacuum tables | As needed | `VACUUM;` |
-| Reindex database | Weekly | `REINDEX DATABASE dovetail;` |
+The leader evaluates `VACUUM`, `ANALYZE`, and `REINDEX` actions every five minutes by default. Review [maintenance thresholds and cooldowns](configuration.md#postgresql-maintenance-flags) before scheduling additional work. PostgreSQL autovacuum runs independently.
 
-Dovetail compacts `kv_events` in the background. How it removes old events depends on the table layout: on new PostgreSQL 16+ databases it drops old partitions, and on other layouts it deletes rows in batches. See [Maintenance > Compaction Management](maintenance.md#compaction-management). Autovacuum is tuned aggressively on `kv_events` and `kv_latest` to reclaim space after row deletes. You can monitor the compaction point with:
+Dovetail compacts `kv_events` in the background, retiring old partitions on the range layout and deleting rows in batches on other layouts. See [Maintenance > Compaction Management](maintenance.md#compaction-management). Monitor the logical compaction point with:
 
 ```sql
 SELECT compacted_revision, updated_at FROM kv_compaction;

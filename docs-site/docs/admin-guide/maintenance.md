@@ -5,165 +5,93 @@ title: Maintenance
 
 # Maintenance Guide
 
-This guide describes routine maintenance tasks to keep Dovetail running smoothly.
-
 ## Compaction
 
-Compaction removes old revisions from the database to reclaim storage space. Dovetail does this on its own. You don't need to schedule it.
+The leader checks whether to advance the compaction point every `--compaction-interval` (default `1s`). It targets the current revision minus `--compaction-gap` (default `100000`). Size the gap for the history your clients need to reconnect. A revision gap is not a time interval or a count of stored rows.
 
-### How Compaction Works
+Once history is compacted, clients requesting unavailable revisions must read the current state and restart their watches. Physical cleanup follows separately. It preserves events needed for current values and previous values referenced by retained events.
 
-A background worker runs every `--compaction-interval` (default `1s`). Each time, it moves the compaction point forward so that the most recent `--compaction-gap` revisions (default `100000`) are kept. Revisions older than that are no longer readable, and the rows are deleted in small batches in the background.
-
-For each key, compaction keeps the current value and the value just before it, so watches and requests that ask for `prev_kv` still get the previous value.
-
-Set `--compaction-interval` to a negative value to turn the background worker off. Only do this while you investigate a problem; without it, old revisions pile up.
+A negative interval, such as `--compaction-interval=-1s`, disables the background compaction worker. Monitor storage growth if you disable it.
 
 ### Manual Compaction
 
-Manual compaction is optional. Use it if you want to drop history sooner than the background worker would. Use `etcdctl` to trigger a compaction.
+Use `etcdctl` if you need to discard history sooner. Check the current revision and the existing compaction point first. For a local plaintext server and a PostgreSQL session using Dovetail's schema:
 
 ```bash
-# Get the current revision
-current=$(etcdctl endpoint status --write-out=json | jq '.[0].Status.header.revision')
-
-# Compact to current revision minus 10,000 to keep some history
-compact_to=$((current - 10000))
-etcdctl compact $compact_to
+etcdctl --endpoints=http://localhost:3379 endpoint status --write-out=table
 ```
-
-### Best Practices
-
-| Setting | Recommendation |
-|:---|:---|
-| **Retention** | Set `--compaction-gap` so you keep enough history for clients to reconnect after a short disconnect. The default keeps 100,000 revisions. |
-| **Manual compaction** | Not needed for normal operation. If you run it, do it during low-traffic periods. |
-
-### Storage Reclamation
-
-Compaction marks data for deletion, but PostgreSQL reclaims the disk space later. Autovacuum usually handles this automatically. If you need to free space immediately, you can run a manual vacuum.
 
 ```sql
--- Reclaim space for the events table
-VACUUM FULL kv_events;
+SELECT compacted_revision, updated_at FROM kv_compaction WHERE id = 1;
 ```
 
-**Note**: `VACUUM FULL` locks the table. Don't run this on a live production instance if you need 100% availability.
+Set `COMPACT_TO` to a revision above the existing compaction point and no higher than the current revision. For example, if the current revision is 75000 and you want to retain the last 10000 revisions, use 65000 if it advances the point.
+
+```bash
+etcdctl --endpoints=http://localhost:3379 compact "${COMPACT_TO:?}"
+```
+
+Increasing the configured gap later cannot recover discarded history.
+
+### Compaction Management
+
+The layout of `kv_events` determines how Dovetail removes old events:
+
+| New database | Layout | Cleanup |
+|:---|:---|:---|
+| Vanilla PostgreSQL 16 or newer | Revision ranges with live and retained tiers | Preserve required events and retire old partitions. |
+| Earlier PostgreSQL versions and Citus | Hash partitions | Delete rows in batches. |
+| CockroachDB and YugabyteDB | Plain table | Delete rows in batches. |
+
+Upgrading PostgreSQL does not convert an existing table. To change layouts, provision a new database and plan a [snapshot migration](backup-recovery.md#restoring-a-snapshot).
 
 ## Automated PostgreSQL Maintenance
 
-Dovetail includes a built-in maintenance worker that automatically runs VACUUM, ANALYZE, and REINDEX based on table statistics. It is on by default. To turn it off:
+The leader runs PostgreSQL maintenance by default. Set `--pg-maintenance-enabled=false` to disable it. The default evaluation interval is `5m` and the action budget is `60s` per cycle. Set `--pg-maintenance-window=02:00-06:00` to restrict cycle starts to that UTC window. An empty or unparseable window allows maintenance at any time.
+
+| Action | Default criteria | Cooldown |
+|:---|:---|:---|
+| `VACUUM` | At least 10000 dead tuples **and** a dead/live ratio of at least 0.05 | 30 minutes per table |
+| `ANALYZE` | Neither manual nor automatic analysis in the last two cooldown periods | 1 hour per table |
+| `REINDEX INDEX CONCURRENTLY` | Invalid index or estimated bloat of at least 0.3 on two consecutive checks | 24 hours per index |
+
+Index discovery targets `public`. Check indexes in other schemas separately. Dovetail can recommend `pg_repack` but does not run it. If you need optional extensions such as `pgstattuple` or `pg_repack`, provision them during offline maintenance. Feature discovery does not install them.
+
+### Checking Maintenance Status
+
+With the admin UI enabled and the pprof/admin listener reachable, query its HTTP endpoint, which defaults to loopback port 6060:
 
 ```bash
-dovetail --pg-maintenance-enabled=false ...
+GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl maintenance status \
+  --endpoints=http://localhost:6060
 ```
 
-The worker evaluates tables on a configurable interval (`--pg-maintenance-interval`, default 5m) and takes action when thresholds are exceeded:
+The admin endpoint can return `{"enabled":false}` when it has no worker status, even when the fenced leader is running maintenance. Check the leader's logs for completed or failed actions and consult PostgreSQL statistics:
 
-- **VACUUM** fires when dead tuples exceed `--pg-dead-tuple-threshold` (default 10,000) **and** the dead/live ratio exceeds `--pg-dead-tuple-ratio` (default 0.05), respecting `--pg-vacuum-cooldown` (default 30m).
-- **ANALYZE** fires when table statistics are stale, respecting `--pg-analyze-cooldown` (default 1h).
-- **REINDEX** fires when estimated index bloat exceeds `--pg-index-bloat-threshold` (default 0.3), respecting `--pg-reindex-cooldown` (default 24h).
-
-Each action type has a cooldown to prevent repeated operations on the same table or index. A time budget (`--pg-maintenance-time-budget`, default 60s) caps how long a single cycle can run.
-
-To restrict maintenance to off-peak hours, set a maintenance window:
-
-```bash
---pg-maintenance-window="02:00-06:00"
+```sql
+SELECT schemaname, relname, n_live_tup, n_dead_tup,
+       last_vacuum, last_autovacuum, last_analyze, last_autoanalyze
+FROM pg_stat_user_tables
+WHERE schemaname = current_schema() AND relname LIKE 'kv%';
 ```
 
-Times are in UTC. An empty value (default) means maintenance can run at any time.
-
-Monitor maintenance status with `dovetail-ctl`:
-
-```bash
-GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl maintenance status
-```
-
-See the [Configuration Reference](configuration.md#postgresql-maintenance-flags) for the full list of flags.
+See the [Configuration Reference](configuration.md#postgresql-maintenance-flags) for thresholds and cooldown flags.
 
 ## Database Maintenance
 
-### Vacuuming and Analyzing
-PostgreSQL needs regular maintenance to optimize query plans and clean up "dead" rows.
+Ordinary vacuuming makes space left by deleted rows available for reuse in PostgreSQL. If autovacuum falls behind, run a targeted vacuum outside a transaction using a role with maintenance privileges:
 
 ```sql
--- Update statistics for the query planner
-ANALYZE;
-
--- Clean up dead rows
-VACUUM;
+VACUUM (ANALYZE) kv_latest;
 ```
 
-### Reindexing
-Rebuilding indexes can improve performance if they become bloated.
-
-```sql
--- Reindex the entire database
-REINDEX DATABASE dovetail;
-```
-
-On PostgreSQL 12 and newer, use `CONCURRENTLY` to avoid locking the table.
-
-### Compaction Management
-How `kv_events` is stored depends on the database it was created on:
-
-| Database | `kv_events` layout | How compaction removes old events |
-|:---|:---|:---|
-| PostgreSQL 16 or newer (new databases) | Partitioned by revision, with a live tier and a retained tier | Events that must be kept move to the retained tier. Old partitions are then detached and dropped, instead of deleting rows one by one. |
-| PostgreSQL older than 16, and Citus | Hash partitions (8 on new databases; databases created by older versions keep their count, such as 32) | Background row deletes in batches |
-| CockroachDB, YugabyteDB, and other compatible databases | Plain table | Background row deletes in batches |
-
-A database keeps the layout it was created with. Upgrading PostgreSQL does not change it, and there is no migration from one layout to another. To get the partitioned-by-revision layout, start with a new database on PostgreSQL 16 or newer.
-
-Autovacuum is tuned aggressively on `kv_events` and `kv_latest` to reclaim space after row deletes. You can monitor compaction progress with:
-
-```sql
-SELECT compacted_revision, updated_at FROM kv_compaction;
-```
-
-## Log Management
-
-### Log Rotation
-Configure `logrotate` to prevent logs from filling up your disk.
-
-```bash
-/var/log/dovetail/*.log {
-    daily
-    rotate 7
-    compress
-    notifempty
-    create 640 dovetail dovetail
-}
-```
-
-### Retention
-We recommend keeping application logs for at least 7 days and audit logs for 1 year, depending on your compliance needs.
+`VACUUM FULL` rewrites the table, requires additional disk space and takes an exclusive lock. Schedule downtime if you need that operation. Review index size and validity before deciding to rebuild indexes.
 
 ## Upgrades
 
-### Dovetail Upgrades
-1.  **Backup**: Always perform a database backup before upgrading.
-2.  **Check if the upgrade needs fencing setup**: Revision fencing is not set up automatically. If the new version needs it (for example, when upgrading from a version without revision fencing), plan downtime:
-    1.  Stop all Dovetail instances, including any running the old version.
-    2.  Run `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl db fencing-init --dsn="..." --confirm-offline`.
-    3.  Start the new version.
+1. Take a [backup](backup-recovery.md) and confirm you can recover it. Check the target database, role and `search_path`.
+2. When upgrading from a release without fencing or one that uses the legacy watch index, disable automatic restarts and stop all old instances and other writers **before opening the database with the new binaries**, including direct CLI commands. Schema setup can drop `kv_watch_index`, `kv_watch_sequences`, `kv_watch_registry` and `watch_registry_version`. `watch_registry_ack` is still used for compaction acknowledgments.
+3. If fencing is not initialized, follow [Offline Initialization](../operations/revision-fencing.md#offline-initialization) while all writers remain stopped. Do not mix older, unfenced binaries with the new release.
+4. Start the upgraded instances, check endpoint status and logs, then resume traffic and automatic restarts. Verify compaction progress and backup completion after the upgrade.
 
-    Don't run old and new binaries against the same database at the same time. See [Revision Fencing](../operations/revision-fencing.md#offline-initialization).
-3.  **Table layout**: An upgrade does not change the `kv_events` layout. A database keeps the layout it was created with (see [Compaction Management](#compaction-management)).
-
-#### Upgrading to a version without the watch index
-
-Versions that deliver live watches only by tailing `kv_events` drop the legacy watch-index tables (`kv_watch_index`, `kv_watch_sequences`, `kv_watch_registry`, and `watch_registry_version`) when they start. Older versions still use those tables, so this upgrade cannot be a mixed-version rolling upgrade: stop all instances of the older version before starting any instance of the new version. The `watch_registry_ack` table is kept and is still used to acknowledge compactions across instances. The drop is bounded by a short lock timeout; if it cannot take the lock (for example because an older instance is still running), startup continues and the next start retries it.
-
-## Maintenance Schedule
-
-| Task | Frequency |
-|:---|:---|
-| Review error logs | Daily |
-| Check backup completion | Daily |
-| Test backup restore | Weekly |
-| Reindex database | Monthly |
-| Disaster recovery test | Quarterly |
-
-For namespace management, see the [Namespace Management](namespace-management.md) guide. For certificate rotation, see the [TLS & Security](tls-security.md) guide.
+See also [Namespace Management](namespace-management.md) and [TLS & Security](tls-security.md).

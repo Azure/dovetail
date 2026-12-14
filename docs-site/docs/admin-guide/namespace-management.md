@@ -5,66 +5,57 @@ title: Data Isolation & Multi-Tenancy
 
 # Data Isolation & Multi-Tenancy
 
-Dovetail supports multi-tenancy through PostgreSQL schema-level isolation. Each tenant maps to a separate PostgreSQL schema and database user, giving you strong data isolation while sharing the same database server.
+Use a separate PostgreSQL database, login and Dovetail endpoint for each independent store. This example creates `dovetail_prod` on a PostgreSQL server that can also host a staging database. Clients select a store by connecting to its endpoint. A key prefix or Kubernetes namespace does not restrict access to that endpoint.
 
 ## How It Works
 
-Data isolation is enforced at the PostgreSQL level: each tenant uses a dedicated database user whose `search_path` points to its own schema. This means all tables (kv_events, kv_latest, kv_leases, etc.) exist independently in each schema.
+Each Dovetail process uses one PostgreSQL DSN. Replicas of the same store share that DSN and coordinate revision ownership. Separate databases keep their tables, revision state and notification channels apart. They still share server resources.
 
-### Isolation Model
-
-*   **Schema isolation**: Each tenant has its own PostgreSQL schema containing a full set of Dovetail tables.
-*   **User isolation**: Each tenant has a dedicated PostgreSQL user with access only to its schema.
-*   **DSN-based configuration**: The `--postgres-dsn` for each Dovetail instance contains the credentials for the tenant's user.
-
-Because each tenant maps to a schema and user, the same model composes with a range of scale-out options — Citus schema-based sharding, separate PostgreSQL databases per tenant, distributed Postgres-compatible engines, and the [dovetail-operator](https://github.com/Azure/dovetail-operator) for Kubernetes-managed lifecycle. See [Data Isolation > Scaling](/concepts/namespaces#scaling) for the full menu, and [PostgreSQL > Distributed PostgreSQL Compatibility](postgresql.md#distributed-postgresql-compatibility) for backend-specific caveats.
+`search_path` controls how PostgreSQL resolves unqualified table names. Revision fencing checks that protected relations resolve to the same schema, but some startup checks inspect `public` explicitly. Use `public` in each database rather than relying on separate schemas in one database for tenant isolation. See [Data Isolation](/concepts/namespaces).
 
 ## Setting Up a Tenant
 
-### 1. Create a Schema and User
+### 1. Create a Database and User
 
-Use standard PostgreSQL tools to create a schema and user for each tenant.
+In `psql`, connect as an administrator with permission to create roles and databases and to set the database owner. Run these statements outside a transaction. The `\password` prompt sets the login password without placing it in the SQL example.
 
 ```sql
--- Create a schema for the tenant
-CREATE SCHEMA tenant_prod;
-
--- Create a dedicated user
-CREATE USER dovetail_prod WITH PASSWORD 'secure-password';
-
--- Grant schema access
-GRANT USAGE ON SCHEMA tenant_prod TO dovetail_prod;
-GRANT CREATE ON SCHEMA tenant_prod TO dovetail_prod;
-GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA tenant_prod TO dovetail_prod;
-GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA tenant_prod TO dovetail_prod;
-ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_prod
-  GRANT ALL PRIVILEGES ON TABLES TO dovetail_prod;
-ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_prod
-  GRANT ALL PRIVILEGES ON SEQUENCES TO dovetail_prod;
-
--- Set the user's default search_path
-ALTER ROLE dovetail_prod SET search_path TO tenant_prod;
+CREATE ROLE dovetail_prod LOGIN;
+\password dovetail_prod
+CREATE DATABASE dovetail_prod OWNER dovetail_prod;
+REVOKE CONNECT ON DATABASE dovetail_prod FROM PUBLIC;
+GRANT CONNECT ON DATABASE dovetail_prod TO dovetail_prod;
+\connect dovetail_prod
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+GRANT USAGE, CREATE ON SCHEMA public TO dovetail_prod;
+ALTER ROLE dovetail_prod IN DATABASE dovetail_prod SET search_path TO public;
 ```
+
+Review inherited role memberships and other grants. `search_path` sets name resolution, not permissions.
 
 ### 2. Set Up the Tenant's Tables
 
-Before the first start, run `fencing-init` with the tenant's DSN. It creates the Dovetail tables in the user's default schema and sets up revision fencing. Dovetail will not start until this has been done.
+Save the DSN in a protected file readable by the service account, for example `/etc/dovetail/prod.dsn`. Replace the host, URL-encoded password and CA path with your own. Both the CLI and server need access to the PostgreSQL CA certificate.
+
+```text
+postgres://dovetail_prod:password@db.example.com:5432/dovetail_prod?sslmode=verify-full&sslrootcert=/etc/dovetail/db-ca.crt
+```
+
+Stop all Dovetail processes and other writers for this database before initializing it. Run once per database, not once per replica:
 
 ```bash
 GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl db fencing-init \
-  --dsn="postgres://dovetail_prod:secure-password@localhost:5432/dovetail?sslmode=require" \
-  --confirm-offline
+  --dsn="$(cat /etc/dovetail/prod.dsn)" --confirm-offline
 ```
 
-Run it while no Dovetail instance is running for this tenant. See [Revision Fencing](../operations/revision-fencing.md#offline-initialization).
+See [Revision Fencing](../operations/revision-fencing.md#offline-initialization) for offline requirements. Restart all instances after a role's search path or schema layout changes.
 
 ### 3. Start a Dovetail Instance
 
-Start a Dovetail instance with the tenant's DSN.
+On an isolated development host, run the following command. For a network deployment, restrict client and peer access and configure [TLS](tls-security.md).
 
 ```bash
-dovetail \
-  --postgres-dsn="postgres://dovetail_prod:secure-password@localhost:5432/dovetail?sslmode=require"
+dovetail --postgres-dsn-file=/etc/dovetail/prod.dsn
 ```
 
 ### 4. Verify
@@ -78,38 +69,14 @@ etcdctl --endpoints=localhost:3379 get /test
 
 ## Managing Multiple Tenants
 
-Each tenant needs its own schema, user, and Dovetail instance(s).
-
-```sql
--- Tenant: staging
-CREATE SCHEMA tenant_staging;
-CREATE USER dovetail_staging WITH PASSWORD 'staging-password';
-GRANT USAGE, CREATE ON SCHEMA tenant_staging TO dovetail_staging;
-ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_staging
-  GRANT ALL PRIVILEGES ON TABLES TO dovetail_staging;
-ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_staging
-  GRANT ALL PRIVILEGES ON SEQUENCES TO dovetail_staging;
-ALTER ROLE dovetail_staging SET search_path TO tenant_staging;
-
--- Tenant: dev
-CREATE SCHEMA tenant_dev;
-CREATE USER dovetail_dev WITH PASSWORD 'dev-password';
-GRANT USAGE, CREATE ON SCHEMA tenant_dev TO dovetail_dev;
-ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_dev
-  GRANT ALL PRIVILEGES ON TABLES TO dovetail_dev;
-ALTER DEFAULT PRIVILEGES IN SCHEMA tenant_dev
-  GRANT ALL PRIVILEGES ON SEQUENCES TO dovetail_dev;
-ALTER ROLE dovetail_dev SET search_path TO tenant_dev;
-```
-
-Run `fencing-init` once for each tenant's DSN, as in step 2 above. Then start separate Dovetail instances for each tenant.
+For staging, repeat steps 1 and 2 with `dovetail_staging` and `/etc/dovetail/staging.dsn`. Stop the example server from step 3 before starting the following two processes in separate terminals. Create writable, separate metrics directories for the service accounts.
 
 If you run more than one instance on the same host, give each one its own ports. Besides `--port`, each instance opens an internal gRPC listener (`--grpc-address`, default `127.0.0.1:50051`) and a pprof/admin listener (`--pprof-port`, default `6060`). If two instances use the same `--grpc-address`, the second one fails to start. If they share `--pprof-port`, the second one starts but logs a `pprof server error` and has no pprof or admin endpoints. Also give each instance its own `--admin-metrics-dir`, or the second one runs without admin metrics.
 
 ```bash
 # Production (port 3379)
 dovetail \
-  --postgres-dsn="postgres://dovetail_prod:secure-password@db:5432/dovetail" \
+  --postgres-dsn-file=/etc/dovetail/prod.dsn \
   --port=3379 \
   --grpc-address=127.0.0.1:50051 \
   --pprof-port=6060 \
@@ -117,7 +84,7 @@ dovetail \
 
 # Staging (port 3380)
 dovetail \
-  --postgres-dsn="postgres://dovetail_staging:staging-password@db:5432/dovetail" \
+  --postgres-dsn-file=/etc/dovetail/staging.dsn \
   --port=3380 \
   --grpc-address=127.0.0.1:50052 \
   --pprof-port=6061 \
@@ -126,30 +93,19 @@ dovetail \
 
 ## Listing Tenants
 
-You can query PostgreSQL directly to see what schemas exist.
+List databases that follow the example naming convention. This is a PostgreSQL catalog query, not a tenant registry.
 
 ```sql
-SELECT schema_name
-FROM information_schema.schemata
-WHERE schema_name LIKE 'tenant_%';
+SELECT datname FROM pg_database WHERE starts_with(datname, 'dovetail_');
 ```
 
 ## Deleting a Tenant
 
-Deleting a tenant is a destructive operation. Use standard PostgreSQL tools to drop the schema and user.
-
-1.  **Stop all Dovetail instances** serving the tenant.
-2.  **Back up the database** if needed.
-3.  **Drop the schema and user**.
+Stop all instances and other connections to the tenant database. Verify the target and back up the database first. Dropping it permanently removes the keys, revision history and leases. As an administrator connected to a different database, run outside a transaction:
 
 ```sql
-DROP SCHEMA tenant_old CASCADE;
-DROP USER dovetail_old;
+DROP DATABASE dovetail_old;
+DROP ROLE dovetail_old;
 ```
 
-**Warning**: This permanently removes all key-value data, revision history, and leases for the tenant. The data cannot be recovered without a database backup.
-
-## Isolation Properties
-
-*   **Isolation**: One tenant cannot see or modify data in another, enforced by PostgreSQL schema and user ACLs.
-*   **Performance**: Each tenant has its own tables, so table size and vacuum work are per tenant. Tenants on the same PostgreSQL server still share its CPU, memory, disk, and connections.
+Drop the role only if it is dedicated to this database and has no remaining dependencies.

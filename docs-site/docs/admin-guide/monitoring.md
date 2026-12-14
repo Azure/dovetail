@@ -24,11 +24,11 @@ curl http://localhost:3379/health
 # {"health":"true"}
 ```
 
-The response is always the same. It does not check PostgreSQL or whether the instance can serve requests. It only tells you the process is up and answering HTTP. Use it for liveness checks. To check the database, use `/admin/api/pg/health` (see [Admin API](#admin-api)).
+The response is always the same. Use it for liveness. For readiness, issue a bounded, linearizable etcd read through the client endpoint. The [Admin API](#admin-api) provides stored PostgreSQL observations rather than a live readiness check. These examples use plaintext; for TLS listeners use HTTPS with `curl --http1.1` and the required certificates.
 
 ### Version Endpoint
 
-Get version information in JSON format.
+Get the fixed etcd API compatibility versions. Use `dovetail --version` for the installed binary's build information.
 
 ```
 GET /version
@@ -75,7 +75,7 @@ endpoints restricted to trusted access.
 ## Logging
 
 ### Log Levels
-Set the log level using the `LOG_LEVEL` environment variable. Supported levels are `DEBUG`, `INFO`, `WARN`, and `ERROR`.
+Set `DOVETAIL_LOG_LEVEL`, `LOG_LEVEL`, or `--log-level`, in that order of precedence. Supported levels are `DEBUG`, `INFO` (default), `WARN`, and `ERROR`.
 
 ### Log Format
 By default, Dovetail outputs human-readable structured logs. Use `--json-logs` to switch to JSON format.
@@ -87,7 +87,7 @@ By default, Dovetail outputs human-readable structured logs. Use `--json-logs` t
 Each line has `level` (lowercase: `debug`, `info`, `warn`, `error`), `time`, and `message`, plus the key/value fields for that message.
 
 ### Runtime Level Changes
-You can toggle the log level between INFO and DEBUG without restarting the process.
+`SIGUSR1` changes INFO to DEBUG and any other level to INFO.
 
 ```bash
 # Toggle between INFO and DEBUG
@@ -101,27 +101,32 @@ Monitor these indicators to track Dovetail's health.
 
 | Metric | Source |
 |:---|:---|
-| Request Latency | Logs (WARN lines such as `Range (sampled 1/100)`, see [Slow Operations](#slow-operations)) |
-| Active Connections | Process inspection |
+| Request Latency | Admin `rpc` snapshot and [sampled slow operations](#slow-operations) |
+| Active public gRPC connections | Admin `grpcconn.active_conns` |
+| PostgreSQL pool pressure | Admin `pool` snapshot: compare `acquired_conns`, `idle_conns`, and `total_conns` per pool |
 | Goroutine Count | pprof endpoint |
-| Watch Subscriptions | Application state |
+| Watch Subscriptions | Admin `watch.active_watchers` |
 
 ### Admin API
 
-The admin dashboard and its JSON API run on the pprof port (default 6060). They are on by default; turn them off with `--admin-ui=false`.
+The admin dashboard and JSON API use the separate plain HTTP pprof listener (default `localhost:6060`). `--admin-ui=false` disables the dashboard, API, and collectors. `--pprof-port=` disables the entire HTTP listener, but does not itself stop collection. Keep this listener on a trusted interface.
 
 | Endpoint | Description |
 |:---|:---|
 | `/admin/` | Admin dashboard (web UI) |
 | `/admin/api/metrics` | Current metrics snapshot |
-| `/admin/api/metrics/history` | Recent metrics history |
-| `/admin/api/pg/health` | PostgreSQL health |
-| `/admin/api/maintenance/status` | Status of the PostgreSQL maintenance worker |
-| `/admin/api/compaction/pending-count` | Number of events waiting for compaction |
+| `/admin/api/metrics/history?category=rpc&duration=5m` | Recent snapshots. `category` is required; `duration` defaults to 5 minutes and is capped at 24 hours. |
+| `/admin/api/pg/health` | Latest stored PostgreSQL snapshots by category |
+| `/admin/api/maintenance/status` | Returns `{"enabled":false}` when no worker status is exposed. The fenced leader starts a worker separately, so this response does not prove maintenance is disabled. |
+| `/admin/api/compaction/pending-count` | On-demand count of `kv_events` rows below the local compacted revision, with a five-second query timeout. Includes retained rows that cannot yet be removed. |
 
 ```bash
 curl http://localhost:6060/admin/api/pg/health
 ```
+
+Both snapshot APIs depend on the admin store opening successfully in `--admin-metrics-dir`. Missing categories are omitted; HTTP 200 with `{}` is possible. PostgreSQL collection also requires `--pg-health-enabled=true` (default). Categories refresh at different rates (5 or 30 seconds, with features detected at startup). Check sample timestamps (`ts`) for freshness.
+
+Check `pg_features` when database metrics are missing. Slow-query statistics depend on `pg_stat_statements`, host statistics require `--pg-host-metrics-enabled=true` and `system_stats`, and detailed bloat measurements depend on access to `pgstatindex` and `pgstattuple_approx`. For maintenance activity, check the leader's `maintenance cycle starting` and action completion or failure logs.
 
 Dovetail does not have a built-in Prometheus `/metrics` endpoint. Use the admin API, logs, and external exporters instead.
 
@@ -142,7 +147,7 @@ acknowledgements that a client application received or processed events.
 | `delivery_stalls` | Broadcaster-lifetime cumulative terminal live-delivery stalls, counted once per watch whose stall signal wins. Not failed streams, blocked episodes, or client reconnects. |
 | `stream_failure_delivery_stall` | Server-lifetime cumulative RPC failures whose winning terminal cause was a live delivery stall. |
 | `stream_failure_send_timeout` | Server-lifetime cumulative RPC failures whose winning terminal cause was the send watchdog deadline. |
-| `stream_failure_send_error` | Server-lifetime cumulative RPC failures whose winning terminal cause was a `SendMsg` error, including transport cancellation. |
+| `stream_failure_send_error` | Server-lifetime cumulative RPC failures attributed to the send-error path, including `SendMsg` errors, transport cancellation during send, and request backlog during fragmentation. |
 | `replay_errors` | Broadcaster-lifetime cumulative non-timeout historical replay failures. |
 | `replay_delivery_timeouts` | Broadcaster-lifetime cumulative stalled historical replay deliveries. |
 | `events_delivered` | Sum of successful send event counts for currently registered watches, not client receipt. |
@@ -251,7 +256,7 @@ seeding and watch attachment. It leaves the lease count unchanged while explicit
 selecting a 60-second lease TTL and a five-minute watch startup deadline.
 
 ```bash
-etcdbench --mode=full --endpoints=localhost:2379 \
+etcdbench --mode=full --endpoints=localhost:3379 \
   --keys=150000 --namespaces=100 --value-size=2048 \
   --watches=10000 --clients=10 --concurrency=500 \
   --watch-stream-mode=multiplexed --watch-scope=namespace \
@@ -278,8 +283,8 @@ Database health is critical for Dovetail performance.
 | Metric | Query |
 |:---|:---|
 | Connection Count | `SELECT count(*) FROM pg_stat_activity` |
-| Transaction Rate | `pg_stat_database.xact_commit` |
-| Table Size | `pg_total_relation_size()` |
+| Committed transactions | `SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()` (calculate the change per second) |
+| Table size including indexes | `SELECT pg_total_relation_size('kv_latest')` |
 
 ## Monitoring Stack
 
@@ -303,7 +308,7 @@ Send your logs to a central system like ELK or Loki.
     # Use --json-logs so each line is JSON.
 
 [OUTPUT]
-    Name              elasticsearch
+    Name              es
     Host              elasticsearch
     Index             dovetail
 ```
@@ -336,7 +341,7 @@ backend dovetail
 
 ### Critical Alerts
 *   **Health check failing**: Server is unresponsive.
-*   **PostgreSQL connection error**: Database is unavailable.
+*   **Sustained PostgreSQL connection errors**: Check database availability, network reachability, credentials, and connection limits.
 *   **High error rate**: Sudden spike in failed requests.
 *   **Out of memory**: Process is approaching memory limits.
 
@@ -348,9 +353,9 @@ backend dovetail
 ## Debugging
 
 ### Slow Operations
-When a request takes longer than `--slow-operation-threshold` (default `250ms`), Dovetail can log it at WARN. To keep log volume down, it logs only 1 in every `--slow-request-log-rate` slow requests (default `100`). The message is the RPC name plus the sample rate, such as `Range (sampled 1/100)` or `Put (sampled 1/100)`. The line also has fields such as `key`, `duration`, `status`, and `client`.
+Server handlers such as Put can emit WARN messages like `Put (sampled 1/100)` when they take longer than `--slow-operation-threshold` (default `250ms`). Range and Txn install this handler logger only at DEBUG. Slow successful non-Watch streams have a separate `gRPC slow stream request` warning.
 
-Set `--slow-request-log-rate=1` to log every slow request.
+The handler sampler uses a shared counter and logs when the remainder after division by `--slow-request-log-rate` is 1. The default is `100`; use `2` for more frequent samples. **Setting `1` suppresses these warnings** because the remainder is always zero. Nonpositive values fall back to `100`.
 
 ### Memory Analysis
 If memory usage is high, capture a heap profile and analyze it with `pprof`.
