@@ -4,7 +4,7 @@ Internal design documents for Dovetail. These describe the architecture and key 
 
 | Document | Description |
 |----------|-------------|
-| [Overview](overview.md) | High-level architecture and how Dovetail replaces etcd |
+| [Overview](overview.md) | Public interfaces, request routing, and shared storage |
 | [Server Internals](server.md) | Write path, read path, watch delivery, and request flow |
-| [Data Model](data-model.md) | PostgreSQL schema, revision sequence, and binary encoding |
-| [Consistency](consistency.md) | Watermark protocol and multi-instance coordination |
+| [Data Model](data-model.md) | PostgreSQL tables, revision metadata, and retention |
+| [Consistency](consistency.md) | Epoch fencing, visibility, and recovery |
