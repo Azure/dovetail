@@ -179,7 +179,7 @@ export function BenchChart(props: ChartProps): ReactNode {
   const series: Series[] = (
     lines
       ? lines.map((ln) => ({
-          key: `${ln.workload}/${ln.value}`,
+          key: `${ln.workload}/${ln.metric ?? ''}/${ln.value}`,
           name: ln.name,
           short: ln.short ?? ln.name,
           rows: data.sizes.map((s) => rowOf(s, ln.workload, ln.metric)),
@@ -225,7 +225,7 @@ export function BenchChart(props: ChartProps): ReactNode {
         ))}
       </div>
       <div className={styles.plot}>
-        <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${title}: operations per second by server size`}>
+        <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${title}: ${unit} by server size`}>
           {ticks.map((t) => (
             <g key={t}>
               <line className={styles.grid} x1={L} x2={W - R} y1={y(t)} y2={y(t)} />
@@ -347,7 +347,7 @@ export function BenchTable(props: Selection): ReactNode {
                   </td>
                   {props.labels && <td>{name}</td>}
                   <td>{r.concurrency.toLocaleString('en-US')}</td>
-                  <td>{fmt(r.throughput)}</td>
+                  <td>{fmt(r.throughput, r.throughput != null && r.throughput < 10 ? 2 : 0)}</td>
                   <td>{fmt(r.p50_ms, 2)}</td>
                   <td>{fmt(r.p99_ms, 2)}</td>
                   <td>{r.throughput_spread == null ? '–' : `${fmt(r.throughput_spread * 100, 1)}%`}</td>
@@ -442,8 +442,8 @@ export function BenchResources(props: Selection): ReactNode {
             <th>ops/s</th>
             <th>Dovetail CPU (cores)</th>
             <th>PostgreSQL CPU (cores)</th>
-            <th>Dovetail memory (GiB)</th>
-            <th>PostgreSQL memory (GiB)</th>
+            <th>Dovetail container memory (GiB)</th>
+            <th>PostgreSQL private memory (GiB)</th>
             <th>Host memory used (GiB)</th>
             <th>Disk writes/s</th>
             <th>Disk write MB/s</th>
@@ -494,7 +494,7 @@ export function BenchEnvironment({data}: {data: BenchData}): ReactNode {
     ['Server CPU', (s) => host(s, 'app').cpu],
     ['Standby VM', (s) => host(s, 'standby').azure?.vmSize ?? '–'],
     ['Bench VMs', (s) => `${benches(s).length} × ${benches(s)[0]?.azure?.vmSize ?? '–'}`],
-    ['gRPC connections per bench VM', (s) => s.manifest?.bench?.grpc_clients_per_host],
+    ['Default gRPC clients per bench VM', (s) => s.manifest?.bench?.grpc_clients_per_host],
     ['Region', (s) => host(s, 'app').azure?.location ?? '–'],
     ['Zone: primary and bench VMs / standby', (s) => `${host(s, 'app').azure?.zone ?? '–'} / ${host(s, 'standby').azure?.zone ?? '–'}`],
     ['OS / kernel', (s) => `${host(s, 'app').os} / ${host(s, 'app').kernel}`],
@@ -504,7 +504,7 @@ export function BenchEnvironment({data}: {data: BenchData}): ReactNode {
     ['PostgreSQL connection', (s) => s.manifest?.postgres_connection],
     ['Synchronous standbys', (s) => (s.manifest?.standbys ?? []).map((x: any) => `${x.application_name} (${x.sync_state})`).join(', ')],
     ['Dovetail commit', (s) => <code>{s.manifest?.dovetail?.commit}</code>],
-    ['Measured step / reps', (s) => `${s.manifest?.step} / ${s.manifest?.reps}`],
+    ['Timed step / reps', (s) => `${s.manifest?.step} / ${s.manifest?.reps}`],
   ];
   return (
     <div className={styles.tableWrap}>

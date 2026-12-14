@@ -6,7 +6,7 @@
 <h1 align="center">Dovetail</h1>
 
 <p align="center">
-  <strong>Scalable etcd-compatible key-value store built on PostgreSQL</strong>
+  <strong>etcd-compatible key-value store built on PostgreSQL</strong>
 </p>
 
 <p align="center">
@@ -22,26 +22,27 @@
 
 ## What is Dovetail?
 
-Dovetail is a drop-in replacement for etcd built on PostgreSQL. It serves the full etcd v3 API — so `etcdctl`, Kubernetes, and K3s work without modification — and you keep PostgreSQL's reliability, tooling, and familiar operations.
+Dovetail stores keys and revision history in PostgreSQL and serves the subset of the etcd v3 API used for Kubernetes storage. Clients such as `etcdctl` can read, write and watch keys. Dovetail does not implement etcd Auth or membership changes. See the [API reference](https://azure.github.io/dovetail/developer-guide/etcd-api) for supported operations and limits.
 
 ## Features
 
-- **etcd v3 API Compatible** — Works with `etcdctl`, Kubernetes, and K3s out of the box.
-- **PostgreSQL Powered** — ACID transactions, familiar tooling, and battle-tested reliability.
-- **Scalable Architecture** — Supports 1000+ concurrent clients, 8 GB+ databases, and 100k+ node clusters.
-- **Multi-Tenant** — Run multiple isolated namespaces in a single PostgreSQL database.
+- **Key-value operations** — Conditional transactions, historical reads, watches, leases and compaction.
+- **Multi-instance operation** — Instances share PostgreSQL state and coordinate revisions through a fenced leader.
+- **Data isolation** — Run independent stores with separate databases, roles and endpoints on one PostgreSQL server.
+
+For measurements from specific workloads and configurations, see [Benchmarks](https://azure.github.io/dovetail/benchmarks).
 
 ## Quick Start
 
 **Prerequisites:** [Docker Compose v2](https://docs.docker.com/compose/install/) and [etcdctl](https://github.com/etcd-io/etcd/releases)
 
-**Start Dovetail:**
+**Start Dovetail** in an empty directory using a fresh local database. The example publishes ports 3379 and 6060 and uses development credentials.
 
 ```bash
 # Download the compose file and start PostgreSQL
-curl -sL https://raw.githubusercontent.com/Azure/dovetail/main/docker-compose.quickstart.yml \
+curl -fsSL https://raw.githubusercontent.com/Azure/dovetail/main/docker-compose.quickstart.yml \
   -o docker-compose.yml
-docker compose up -d postgres
+docker compose up -d --wait postgres
 
 # Set up the new database once (Dovetail will not start without this)
 docker compose run --rm -e GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn \
@@ -49,7 +50,7 @@ docker compose run --rm -e GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn \
   --dsn="postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable"
 
 # Start Dovetail
-docker compose up -d
+docker compose up -d dovetail
 ```
 
 Dovetail is available at `localhost:3379` once it starts. The `fencing-init` step is only needed once per new database. See [Revision Fencing](https://azure.github.io/dovetail/operations/revision-fencing) for details.
@@ -67,6 +68,8 @@ etcdctl --endpoints=localhost:3379 get /hello
 docker compose down
 ```
 
+The quickstart does not configure a named data volume. Repeat initialization when starting with a new database.
+
 ## Kubernetes
 
 Dovetail can replace etcd as the backing datastore for Kubernetes and K3s clusters. See the [Kubernetes Integration Guide](https://azure.github.io/dovetail/admin-guide/kubernetes) for setup instructions.
@@ -75,74 +78,24 @@ Dovetail can replace etcd as the backing datastore for Kubernetes and K3s cluste
 
 Dovetail ships with an embedded admin dashboard served on the pprof port and
 enabled by default (`--admin-ui=true`, `DOVETAIL_ADMIN_UI`). The dashboard
-exposes RPC, watch, cache, keyspace, and Postgres health metrics.
+shows RPC and watch activity, connection pools, and PostgreSQL health.
+Open `http://localhost:6060/admin/` with the quickstart configuration.
 
-### Database tab (Postgres health)
-
-The Database tab is powered by the PG health collector and shows:
-
-- Server version and detected flavor (vanilla, Citus, Cockroach, Yugabyte)
-- Sizes & growth, vacuum & bloat, connections & activity
-- Buffer cache hit ratio (with the standard 99% target)
-- Top 10 slow queries from `pg_stat_statements`
-- Database I/O: cumulative blocks hit/read, temp bytes, WAL bytes/sync time,
-  and on PG16+ a per-backend-type breakdown from `pg_stat_io`
-- Host Resources and Host I/O: CPU, memory, swap, load averages, disk
-  throughput + IOPS, and network throughput (requires `system_stats`)
-- BGWriter / checkpoint / WAL counters and replication lag (if any)
-- Rule-based recommendations (suppressed on non-vanilla flavors)
-
-Slow queries require the `pg_stat_statements` extension. Add it to
-`shared_preload_libraries` in `postgresql.conf` and run
-`CREATE EXTENSION pg_stat_statements;` in the Dovetail database. When the
-extension is missing the Slow Queries panel renders a hint instead of data;
-all other panels continue to work. The Dovetail role needs `pg_read_all_stats`
-(or superuser) to read system catalogs and pg_stat_statements.
-
-#### Host-level metrics (Layer 2)
-
-The Host Resources and Host I/O panels read from EnterpriseDB's
-[`system_stats`](https://github.com/EnterpriseDB/system_stats) extension.
-It is not packaged by PGDG and must be built from source against the
-matching PostgreSQL server-dev headers, then enabled with:
-
-```
-shared_preload_libraries = 'pg_stat_statements,system_stats'
-CREATE EXTENSION system_stats;
-```
-
-When `system_stats` is absent the host panels are hidden and a banner
-explains how to enable them. Layer 1 metrics (`pg_io`) require no extra
-extension and work out of the box. A Prometheus node-exporter scrape
-path (Layer 3) is not yet implemented.
-
-Flags:
-
-| Flag | Env | Default | Description |
-| --- | --- | --- | --- |
-| `--admin-ui` | `DOVETAIL_ADMIN_UI` | `true` | Enable the embedded dashboard |
-| `--admin-metrics-dir` | `DOVETAIL_ADMIN_METRICS_DIR` | `/tmp/dovetail-admin-metrics` | Metrics store directory |
-| `--admin-metrics-max-disk` | `DOVETAIL_ADMIN_METRICS_MAX_DISK` | `64MB` | Metrics store disk cap |
-| `--pg-health-enabled` | `DOVETAIL_PG_HEALTH_ENABLED` | `true` | Enable the Postgres health collector |
-| `--pg-host-metrics-enabled` | `DOVETAIL_PG_HOST_METRICS_ENABLED` | `true` | Enable Layer-2 host metrics via `system_stats` |
-
-### Migration note
-
-The internal admin metrics categories `database` and `database:indexes` have
-been removed. Postgres metrics are now exposed under the `pg_*` namespace
-(`pg_overview`, `pg_locks`, `pg_sizes`, `pg_vacuum`, `pg_indexes`,
-`pg_slow_queries`, `pg_bgwriter_wal`, `pg_replication`, `pg_features`,
-`pg_recommendations`) and via the new composite endpoint
-`GET /admin/api/pg/health`. The maintenance worker still performs
-VACUUM/ANALYZE/REINDEX and reports via `GET /admin/api/maintenance/status`.
+The database view uses `/admin/api/pg/health`. Slow-query statistics require
+`pg_stat_statements`; host resource metrics require `system_stats`. Dovetail
+does not install these extensions. See [Monitoring](https://azure.github.io/dovetail/admin-guide/monitoring)
+for available metrics and [Configuration](https://azure.github.io/dovetail/admin-guide/configuration)
+for dashboard and collector settings.
 
 ## Documentation
+
+For internal design documentation, see [`design/`](design/).
 
 Full documentation is available at **[azure.github.io/dovetail](https://azure.github.io/dovetail/)**.
 
 ## Contributing
 
-For details on contributing to this repository, see the [contributing guide](AGENTS.md).
+For details on contributing to this repository, see the [contributing guide](CONTRIBUTING.md).
 
 This project welcomes contributions and suggestions. Most contributions require you to agree to a
 Contributor License Agreement (CLA) declaring that you have the right to, and actually do, grant us
@@ -157,8 +110,6 @@ For more information see the [Code of Conduct FAQ](https://opensource.microsoft.
 contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with any additional questions or comments.
 
 ## License
-
-For internal design documentation, see [`design/`](design/).
 
 Dovetail is licensed under the [MIT License](LICENSE.txt).
 

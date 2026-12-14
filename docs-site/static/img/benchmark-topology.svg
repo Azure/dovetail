@@ -17,8 +17,8 @@
   <text x="74" y="114" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" fill="#334155">etcdbench</text>
   <text x="74" y="132" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" fill="#334155">2–4 VMs</text>
   <line x1="42" y1="146" x2="106" y2="146" stroke="#e2e8f0" stroke-width="0.5"/>
-  <text x="74" y="168" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">Load split</text>
-  <text x="74" y="183" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">evenly</text>
+  <text x="74" y="168" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">Sharded runs:</text>
+  <text x="74" y="183" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">even split</text>
   <text x="74" y="203" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">Synchronized</text>
   <text x="74" y="218" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">start</text>
 

@@ -16,33 +16,21 @@ import {
 
 # Benchmarks
 
-These results measure Dovetail in its highest-performance deployment:
-Dovetail and PostgreSQL on the same VM, connected over a unix domain socket, with PostgreSQL's data on
-the VM's local NVMe and a **synchronous standby** on a second VM in another
-availability zone. Every acknowledged write is in two zones before the client
-sees it, as in a production deployment that survives a zone outage.
+On November 19, 2026, the Azure suite measured seven VM sizes (4–96 vCPU) in
+West US 3. Each primary VM ran one Dovetail instance alongside PostgreSQL 18.7. Clients sent
+all requests to the primary VM. PostgreSQL used local NVMe storage and a
+synchronous standby in another availability zone.
 
-This is a primary/standby setup. Every benchmark operation goes to the
-Dovetail instance on the primary VM, colocated with the PostgreSQL primary;
-the standby VM runs only PostgreSQL, replicating, and serves no requests. No
-backups are taken during the runs: nothing is copied to blob storage or
-elsewhere, and WAL archiving is off.
-
-Server sizes run from 4 to 96 vCPU. Several separate client VMs generate load
-so the clients are never the bottleneck; every result below records the
-busiest client's CPU, and any measurement where it exceeded
-{data.client_cpu_limit_pct}% is flagged.
-
-Everything needed to reproduce the numbers is on this page: the
-[environment](#environment) as read from the hosts during the run, the exact
-[PostgreSQL settings](#postgresql-settings), the
-[benchmark commands](#workload-commands), and the
-[scripts that build the environment and run the suite](#reproducing-these-results).
+The charts and tables use the [published Azure dataset](/benchmarks/azure-colocated.json).
+Its [environment manifests](#environment) record Dovetail commit `998ec03`.
+The [RangeStream comparison procedure](#range-versus-rangestream-opt-in) is not part of the Azure results. These synthetic workloads measure individual operations, not a
+mixed Kubernetes workload, failover, or recovery after a zone outage.
 
 ## Summary
 
-The highest throughput measured on each server size, and the p99 latency at
-that concurrency.
+Each cell shows the highest median throughput among the tested concurrency
+levels (`c`) and the median p99 latency at that concurrency. Each metric is
+summarized independently across three repetitions.
 
 <BenchSummary
   data={data}
@@ -53,25 +41,16 @@ that concurrency.
   ]}
 />
 
-What the results show:
-
-- **Writes scale with the server.** With 16,384 concurrent writers, writes
-  replicated synchronously to another zone go from 27,000/s on 4 vCPU to
-  111,000/s on 16 vCPU and 251,000/s on 96 vCPU.
-- **No size reached its write ceiling.** At every size, going from 4,096 to
-  16,384 concurrent writers still raised write throughput by 32–42%, while
-  server CPU stayed level and the NVMe was at most 8% busy. Writes are bound
-  by commit latency, which includes the cross-zone round trip, so the write
-  figures are throughput at that concurrency, not capacity.
-- **Reads level off between 1,024 and 4,096 concurrent requests**, at
-  16,600 linearizable reads/s on 4 vCPU up to 317,000/s on 96 vCPU.
-- **A single write takes 1.4–2.2 ms** (p50), including the round trip to the
-  standby in another zone, and a watch receives it 0.6–0.9 ms after the write
-  returns.
-- **Dovetail uses about half of the CPU** (47–63% of the busy CPU);
-  PostgreSQL and the operating system use the rest. Dovetail needed at most
-  3.3 GiB of memory and PostgreSQL's processes at most 1.2 GiB besides
-  `shared_buffers`.
+- **Writes:** At 16,384 concurrent writers, the suite recorded about 27,000
+  transactions/s on 4 vCPU, 111,000/s on 16 vCPU and 251,000/s on 96 vCPU.
+  Serial write p50 ranged from 1.36 to 2.15 ms across sizes.
+- **Reads:** The highest measured linearizable read rates occurred at 1,024 or
+  4,096 concurrent requests, ranging from about 16,600/s on 4 vCPU to
+  317,000/s on 96 vCPU.
+- **Memory:** The highest reported Dovetail container memory use was
+  45.2 GiB (96 vCPU, 1,024 writers and 10 matching watches). PostgreSQL
+  private memory reached 1.2 GiB, excluding `shared_buffers`. These are
+  [medians of run averages](#resource-use), not instantaneous peaks.
 
 ## Topology
 
@@ -86,31 +65,31 @@ What the results show:
   `/var/run/postgresql`, not TCP.
 - **Standby VM**: same size, in a different availability zone, streaming
   replication, named `standby` in
-  `synchronous_standby_names = 'FIRST 1 (standby)'`. Commits wait for it to
-  flush the WAL, so every write pays the cross-zone round trip.
+  `synchronous_standby_names = 'FIRST 1 (standby)'`. With `synchronous_commit = on`,
+  PostgreSQL waits for the synchronous standby to flush the WAL at commit.
 - **Bench VMs**: run [etcdbench](https://github.com/Azure/dovetail/tree/main/cmd/etcdbench)
-  over mutual TLS, in the primary's zone and proximity placement group so the
-  client network adds as little as possible. Each workload's concurrency is
-  split evenly across them, and they start measuring at the same moment.
+  over mutual TLS in the primary's zone. The provisioning script places them
+  in the primary's proximity placement group. Concurrent write and read sweeps
+  use two or four client VMs; serial writes, watch latency and pagination use one.
 - **Disks**: each server VM's local NVMe disks are combined (RAID 0 when there
   are several) into one XFS filesystem mounted at `/mnt` with `noatime`, and
-  PGDATA lives there. Local NVMe is erased when a VM is deallocated or resized;
-  in this topology the standby, not the disk, provides durability.
+  PGDATA lives there. Local NVMe storage is temporary and can lose its data
+  when a VM is deallocated or resized.
 
 ## Write throughput
 
 Kubernetes-style optimistic updates: `Txn(If ModRevision(key) == rev).Then(Put).Else(Get)`
-on 1 KiB values. Each client worker owns its own keys, so compares normally
-succeed and every operation is a write.
+on 1 KiB values. Workers update disjoint keys. The benchmark counts completed
+transactions and does not separately report how often the compare succeeded.
 
 <BenchChart data={data} title="Compare-and-swap writes" workloads={['cas-c64', 'cas-c256', 'cas-c1024', 'cas-c4096', 'cas-c16384']} metric="txn" />
 <BenchTable data={data} workloads={['cas-c64', 'cas-c256', 'cas-c1024', 'cas-c4096', 'cas-c16384']} metric="txn" />
 
-Throughput grows with concurrency at every size while server CPU stays about
-the same and the disk is nearly idle (see [resource use](#resource-use)), so
-writes are bound by commit latency rather than CPU or disk. The extra
-throughput costs latency: with 16,384 writers p99 is 1,036 ms on 4 vCPU and
-121 ms on 96 vCPU.
+At every size, throughput was 32–42% higher with 16,384 writers than with
+4,096. Over the same interval, p99 rose from 387 to 1,036 ms on 4 vCPU and
+from 45 to 121 ms on 96 vCPU. The [resource samples](#resource-use) show
+under 8% disk busy at both concurrency levels, but do not isolate the limiting
+factor or establish maximum throughput.
 
 ## Read throughput
 
@@ -119,28 +98,28 @@ Linearizable single-key `Get` on random keys from a 10,000-key working set.
 <BenchChart data={data} title="Linearizable reads" workloads={['get-c256', 'get-c1024', 'get-c4096', 'get-c16384']} metric="get_linearizable" />
 <BenchTable data={data} workloads={['get-c256', 'get-c1024', 'get-c4096', 'get-c16384']} metric="get_linearizable" />
 
-Throughput stays within 8% from 1,024 to 16,384 concurrent reads at every
-size, so that is each size's read capacity; more concurrency only adds
-queueing latency.
+At every size, throughput at 16,384 concurrent reads was within 7% of the
+rate at 1,024. On 96 vCPU, p99 rose from 10.76 to 265.05 ms between those runs.
 
 ## Larger key sets
 
-The write workloads above give each writer one key, and the reads use 10,000
-keys. These repeat writes at 4,096 concurrency and reads at 1,024 over
-**1,000,000 keys** of 1 KiB each; each writer updates its own 244 or 245 keys
-in turn.
+These runs compare the default working set with **1,000,000 keys** at 4,096
+concurrent writers or 1,024 concurrent readers. Values are 1 KiB. The baseline
+write command specifies 4,096 workers across all clients and leaves the key
+count at the benchmark default. In the current `etcdbench`, that means 10,000
+keys at this concurrency.
 
 <BenchChart
   data={data}
-  title="Writes, 4,096 vs 1,000,000 keys (concurrency 4,096)"
+  title="Writes, default vs 1,000,000 keys (concurrency 4,096)"
   workloads={['cas-c4096', 'cas-c4096-k1m']}
-  labels={{'cas-c4096': '4,096 keys', 'cas-c4096-k1m': '1M keys'}}
+  labels={{'cas-c4096': 'Default', 'cas-c4096-k1m': '1M keys'}}
   metric="txn"
 />
 <BenchTable
   data={data}
   workloads={['cas-c4096', 'cas-c4096-k1m']}
-  labels={{'cas-c4096': '4,096 keys', 'cas-c4096-k1m': '1M keys'}}
+  labels={{'cas-c4096': 'Default', 'cas-c4096-k1m': '1M keys'}}
   metric="txn"
 />
 
@@ -158,10 +137,10 @@ in turn.
   metric="get_linearizable"
 />
 
-With a million keys, writes are 27–30% slower on 4 to 16 vCPU, 15% on 32,
-and within 8% on 48 vCPU and larger; reads are 5–11% slower at every size.
-The NVMe served no reads in these runs: the million keys stay in memory even
-on 4 vCPU.
+With a million keys, write throughput was 27–30% lower on 4 to 16 vCPU,
+15% lower on 32 vCPU and within 9% of baseline on larger VMs. Read throughput
+was 5–11% lower. Both million-key workloads reported zero median disk reads/s
+on every size.
 
 ## Writes with watch fan-out
 
@@ -171,16 +150,15 @@ when several controllers and the API server's cache watch the same resources.
 <BenchChart data={data} title="Writes with 10 matching watches" workloads={['cw10-c256', 'cw10-c1024']} metric="txn" />
 <BenchTable data={data} workloads={['cw10-c256', 'cw10-c1024']} metric="txn" />
 
-Each write is delivered to 10 watchers. Compared with the same writes and no
-watchers, at 1,024 concurrent writers this costs 54% of write throughput on 4
-vCPU, falling to 12% on 96 vCPU; at 256 writers, 15% on 4 vCPU and at most 4%
-from 32 vCPU up.
+At 1,024 concurrent writers, median transaction throughput with watches was
+54% lower on 4 vCPU and 12% lower on 96 vCPU than without watches. At 256
+writers it was 15% lower on 4 vCPU and within 4% on sizes of 32 vCPU and up.
+This workload measures transactions, not the number of events received.
 
 ## Serial write latency
 
-One client issuing one write at a time: the latency floor of a write,
-including the round trip to the synchronous standby in another zone. It has
-no trend with size from 8 vCPU up.
+One client worker issued one compare-and-swap transaction at a time with
+synchronous replication enabled.
 
 <BenchChart
   data={data}
@@ -196,10 +174,10 @@ no trend with size from 8 vCPU up.
 
 ## Watch delivery latency
 
-Time from sending a write to its event arriving on a watch (both measured in
-the same client process), with 50 writes per second on the watched prefix and
-100 other watched prefixes idle. It includes the write's own commit, so it is
-at least the serial write latency.
+The client timed both the `Put` response and the watch event from the start
+of the write, targeting 50 writes/s on one prefix with 100 idle watched
+prefixes. Delivery p50 ranged from 2.97 to 3.74 ms. Subtracting the two p50s
+does not give the median delay between the response and the event.
 
 <BenchChart
   data={data}
@@ -230,8 +208,8 @@ a large resource.
 />
 <BenchTable data={data} workloads={['paginate']} metric="full_list" />
 
-The first page of each list, which uses a different query from the pages
-after it:
+The client reads the first page at the latest revision and requests subsequent
+pages at the revision returned by the first page.
 
 <BenchChart
   data={data}
@@ -246,32 +224,6 @@ after it:
 <BenchTable data={data} workloads={['paginate']} metric="first_page" />
 
 ### Range versus RangeStream (opt-in)
-
-A local smoke run on PostgreSQL 16.15 (single instance, loopback, 4,096 keys
-with 1 KiB values, 16 lists per mode, concurrency 1) returned the same ordered
-key/value digest in all four modes. The observed medians and largest decoded
-messages were:
-
-| Mode | First usable | Completion | Largest message |
-|---|---:|---:|---:|
-| Unary Range | 22.4 ms | 24.8 ms | 4.17 MiB |
-| Paginated Range (500 rows) | 12.4 ms | 45.0 ms | 0.51 MiB |
-| Incremental RangeStream | 1.2 ms | 35.9 ms | 1.00 MiB |
-| RangeStream with merge | 28.9 ms | 31.3 ms | 1.00 MiB |
-
-With a 2 MiB receive limit, unary failed with `ResourceExhausted` while both
-streaming modes and paginated Range still succeeded. This short run illustrates
-the trade-off between first-result latency and full-list completion; it is not
-a capacity or latency guarantee.
-
-A separate local run used 16,000 keys with 2 KiB values, 32 lists per mode,
-four concurrent readers, a 128 MiB receive limit, and Dovetail's direct unary
-encoder enabled. Observed peak **client** RSS (20 ms sampling) was 718 MiB for
-unary, 44 MiB for paginated Range, 45 MiB for incremental RangeStream, and
-312 MiB for RangeStream with merge. Incremental streaming's median first usable
-result was 1.5 ms versus 182.5 ms for unary, but median completion was 229.6 ms
-versus 205.3 ms. Post-seed server RSS was already high and did not rise past
-its baseline in this run, so these samples do not establish a server RSS win.
 
 `etcdbench --mode=micro --micro-workload=rangecompare` compares four ways to
 read a prefix. By default it reads all keys and values. It uses the same upstream etcd 3.7.3
@@ -367,11 +319,7 @@ dataset and page size fixed and sweep the same client limit for every mode
 around each mode's observed `max_message_proto_bytes`. Check the status
 and error text: gRPC's receive-limit `ResourceExhausted` is not the same
 as a deadline or a server-side limit. Streaming can also exceed the client
-ceiling if a server-selected chunk is too large. For example, on local etcd
-3.7.3 with the dataset above, the largest messages were about 4.17 MiB
-(unary), 0.51 MiB (paginated), and 1.30 MiB (both stream variants); at a
-2 MiB limit only unary failed. This checks sizing on one dataset, not a
-guarantee about other datasets, servers, or stream chunk sizes.
+ceiling if a server-selected chunk is too large.
 
 For memory and allocations, run a separate profiling pass for each mode and
 concurrency with `--micro-skip-seed`, enough iterations to sustain a sampling
@@ -393,15 +341,14 @@ of the published Azure suite or timing assertions in CI.
 
 ## Resource use
 
-What the server VM spent during the measurements: CPU and memory of Dovetail
-and of PostgreSQL, and the I/O of the local NVMe under PGDATA. Each value is
-the median across repetitions of the mean over the measured window.
-PostgreSQL memory is the private memory of all its processes; it does not
-include `shared_buffers` (25% of the VM's memory, allocated up front in huge
-pages) or the operating system's file cache. Disk busy is the busiest NVMe
-disk's utilization. The local NVMe reports a write-through cache, so
-PostgreSQL's fsyncs complete without cache flushes. Host memory used includes
-the `shared_buffers` huge pages, which are reserved whether used or not.
+These measurements cover the primary VM. Each value is the median of the
+three repetition means, not a peak or a sizing recommendation.
+
+- **Dovetail memory** is the container's cgroup `memory.current`, not process RSS.
+- **PostgreSQL memory** is anonymous memory in its service cgroup. It excludes
+  the file cache and `shared_buffers`, which uses huge pages. Host memory
+  includes the reserved huge pages.
+- **Disk busy** reports utilization of the busiest NVMe device under PGDATA.
 
 ### CPU
 
@@ -443,7 +390,7 @@ the `shared_buffers` huge pages, which are reserved whether used or not.
 
 <BenchChart
   data={data}
-  title="Memory by process"
+  title="Dovetail container and PostgreSQL private memory"
   unit="GiB"
   digits={2}
   lines={[
@@ -491,7 +438,7 @@ the `shared_buffers` huge pages, which are reserved whether used or not.
   ]}
 />
 
-### All resource measurements
+### Resource measurements for selected workloads
 
 <BenchResources
   data={data}
@@ -508,34 +455,23 @@ the `shared_buffers` huge pages, which are reserved whether used or not.
 
 ## Methodology
 
-- **Fresh state per measurement.** Every repetition of every workload drops
-  and recreates the benchmark database, initializes revision fencing, starts
-  Dovetail, and seeds the workload's keys before measuring. No measurement
-  sees another's data, caches, or statistics.
-- **Warm-up, then a fixed window.** Each step runs 3 seconds of unmeasured
-  warm-up, then measures for the step duration in the
-  [environment table](#environment). Reported values are the median of the
-  repetitions; *spread* is (max − min) / median of their throughput.
-- **Clients are not the bottleneck.** Load comes from several bench VMs. Each
-  runs a slice of the workers (`--micro-shard i/n`) on its own keys, and all
-  start their measured window at the same wall-clock second
-  (`--micro-start-at`). Latencies are merged from per-client histograms with
-  1% buckets, so a merged percentile is at most 1% above the exact value. The
-  busiest bench VM's CPU is recorded for every measurement. Each bench VM
-  opens enough gRPC connections that none carries more than 256 concurrent
-  requests, Dovetail's default limit per connection.
-- **Writers know their keys' revisions.** Before the measured window, each
-  bench VM lists the revisions of all the workload's keys (keys only, in
-  pages of 10,000), as a Kubernetes client knows them from its informer
-  cache, so every measured operation is a compare-and-swap.
-- **The standby is really synchronous.** Before and after every measurement
-  the harness checks `pg_stat_replication` for a standby in `sync` state and
-  fails the run without one. The benchmark database keeps
-  `synchronous_commit = on`.
-- **Recorded, not assumed.** The environment tables below are read from the
-  VMs at the start of each run (Azure instance metadata, kernel, filesystem
-  and block devices under PGDATA, PostgreSQL's non-default settings), not
-  copied from the provisioning scripts.
+- **Setup.** The harness recreates the benchmark database, starts Dovetail
+  and seeds the workload before each repetition. This does not reset host caches.
+- **Timing.** Timed workloads use a 3-second warm-up and a 60-second step.
+  Pagination runs 10 full lists per repetition instead. *Spread* is the
+  difference between the highest and lowest throughput divided by the median.
+- **Distributed load.** For sharded workloads, the harness divides workers
+  among clients (`--micro-shard`), schedules a common start (`--micro-start-at`)
+  and merges latency histograms. The tables show total concurrency. The
+  commands show concurrency per client VM and can override the default
+  `--clients` setting for larger runs.
+- **Client CPU.** The tables report the highest client VM mean CPU across
+  repetitions. The largest value was 35.9%, below the publisher's
+  {data.client_cpu_limit_pct}% flagging threshold. CPU alone cannot rule out
+  client-side limits.
+- **Replication and errors.** All published rows report zero benchmark errors
+  and successful synchronous standby checks. The harness samples
+  `pg_stat_replication` before and after measurement, not continuously.
 
 ## Environment
 
@@ -543,18 +479,18 @@ the `shared_buffers` huge pages, which are reserved whether used or not.
 
 ### PostgreSQL settings
 
-Every setting that differs from PostgreSQL's defaults, as reported by
-`pg_settings` during the run. Memory settings scale with the VM:
-`shared_buffers` is 25% of RAM, in huge pages, and `effective_cache_size` 75%.
-The source is
+The manifests record these primary server settings from `pg_settings`.
+The provisioning template sets `shared_buffers` to about 25% of RAM and
+`effective_cache_size` to about 75%. See
 [`scripts/perf/colocated/postgresql.conf`](https://github.com/Azure/dovetail/blob/main/scripts/perf/colocated/postgresql.conf).
 
 <BenchPostgresSettings data={data} />
 
 ### Workload commands
 
-The Dovetail flags and the etcdbench command lines of each workload, from the
-smallest server size. Concurrency in a command is per bench VM.
+These examples show Dovetail flags and first-repetition `etcdbench` commands
+from the 4-vCPU run. The publisher replaces addresses and start times with
+placeholders.
 
 <details>
 <summary>Write throughput (<code>cas-c1024</code>)</summary>
@@ -598,15 +534,19 @@ smallest server size. Concurrency in a command is per bench VM.
 You need an Azure subscription with quota for two server VMs of each size
 and the bench VMs (all Ddsv6, which has local NVMe; about 1,100 vCPU to run
 every size at once), the Azure CLI, Docker,
-Go, and Python 3 on the machine you run from. `run-remote.sh` builds Dovetail
-from the checkout it runs in; to measure the same Dovetail as this page, set
-`PERF_SRC` to a checkout of the commit in the
-[environment table](#environment).
+Go, and Python 3 on the machine you run from.
 
-Each size ran in its own resource group, all at the same time. For one size:
+`run-remote.sh` builds Dovetail from `PERF_SRC` (default: the harness checkout).
+To target the recorded server revision, set `PERF_SRC` to a clean checkout of
+`998ec03` if available. The script builds `etcdbench` and `dovetail-ctl` from
+the harness checkout. The dataset does not pin that checkout separately, so
+record both revisions when comparing a new run with these results.
+
+Use a dedicated resource group for each size. The final `down` command deletes
+that group. For one size:
 
 ```bash
-export AZ_SUBSCRIPTION=<subscription-id>
+export AZ_SUBSCRIPTION='<subscription-id>'
 # One resource group per size; bench VM size and count per server size are in
 # the environment table (here: 16 vCPU, two D16ds_v6 bench VMs). The standby
 # goes to the zone after AZ_ZONE (AZ_STANDBY_ZONE to choose).
@@ -627,10 +567,10 @@ PERF_WORKLOADS="cas-serial cas-c64 cas-c256 cas-c1024 cas-c4096 cas-c16384 get-c
 scripts/perf/azure-colocated-env.sh down
 ```
 
-Then build this page's dataset from every size's results:
+After collecting all seven sizes, publish the results to a new JSON file:
 
 ```bash
-scripts/perf/publish.py docs-site/static/benchmarks/azure-colocated.json \
+scripts/perf/publish.py ~/dovetail-bench-results/azure-colocated.json \
   ~/dovetail-bench-results/d4/d4 ~/dovetail-bench-results/d8/d8 \
   ~/dovetail-bench-results/d16/d16 ~/dovetail-bench-results/d32/d32 \
   ~/dovetail-bench-results/d48/d48 ~/dovetail-bench-results/d64/d64 \
@@ -641,16 +581,15 @@ To measure sizes one after another on a single environment instead,
 `azure-colocated-env.sh scale` resizes its VMs and rebuilds PostgreSQL
 (resizing erases local NVMe). `publish.py` warns about any measurement
 where a bench VM was over {data.client_cpu_limit_pct}% CPU or the standby was
-not in sync; rerun those with more or larger bench VMs.
+not in sync. Check the flagged client or replication issue before rerunning.
 
 ## Caveats
 
 - These are synthetic workloads that each isolate one operation; a real
   Kubernetes control plane mixes them. Use the results to compare sizes and
   configurations, not as a capacity promise.
-- The bench VMs are in the primary's zone. Kubernetes API servers in other
-  zones would add their own cross-zone round trip to every request.
-- One region and one VM family, measured at one point in time. Cross-zone
-  latency varies over time: in a few measurements one of the three
-  repetitions was markedly slower (spread up to 43%), and the tables report
-  the median. The spread column shows each measurement's variation.
+- The suite covers one region and VM family, with clients in the primary's
+  zone. It does not measure requests from clients in other zones.
+- Throughput spread reached 43% across three repetitions. The summary shows
+  medians; check the detailed tables for variation before comparing small
+  differences. The dataset does not identify the cause of that variation.

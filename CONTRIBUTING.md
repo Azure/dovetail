@@ -26,6 +26,10 @@ make test-race
 make vet
 ```
 
+The Makefile and CI set `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` for tests
+that link both local and upstream etcd protobuf definitions. Use the same
+setting when running those packages directly with `go test`.
+
 Release binaries are built with `CGO_ENABLED=0`. Race tests require a C compiler
 and enable cgo through `make test-race`.
 
