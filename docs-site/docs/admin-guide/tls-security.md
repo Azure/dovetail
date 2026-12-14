@@ -9,7 +9,7 @@ Dovetail supports industry-standard TLS to encrypt traffic between clients and t
 
 ## TLS Configuration Flags
 
-Use these flags to configure TLS on the Dovetail server.
+The client listener uses TLS 1.2 or later when **both** `--cert-file` and `--key-file` are supplied. If either is absent, the listener does not enable TLS. For mTLS also set `--trusted-ca-file` and `--client-cert-auth`.
 
 | Flag | Default | Description |
 |:---|:---|:---|
@@ -22,15 +22,17 @@ Use these flags to configure TLS on the Dovetail server.
 
 ## Deployment Modes
 
+These examples assume an [initialized database](deployment.md#initialize-the-database) with its DSN in `/etc/dovetail/dsn`. The server certificate must cover the hostname clients use (`dovetail` here).
+
 ### Server TLS Only
 
 This mode encrypts the connection but doesn't require client certificates.
 
 ```bash
 dovetail \
-  --postgres-dsn="..." \
-  --cert-file=/etc/dovetail/server.crt \
-  --key-file=/etc/dovetail/server.key
+  --postgres-dsn-file=/etc/dovetail/dsn \
+  --cert-file=/etc/dovetail/pki/server.crt \
+  --key-file=/etc/dovetail/pki/server.key
 ```
 
 Clients connect using the CA certificate to verify the server.
@@ -45,10 +47,10 @@ This mode requires both the server and the client to present certificates signed
 
 ```bash
 dovetail \
-  --postgres-dsn="..." \
-  --cert-file=/etc/dovetail/server.crt \
-  --key-file=/etc/dovetail/server.key \
-  --trusted-ca-file=/etc/dovetail/ca.crt \
+  --postgres-dsn-file=/etc/dovetail/dsn \
+  --cert-file=/etc/dovetail/pki/server.crt \
+  --key-file=/etc/dovetail/pki/server.key \
+  --trusted-ca-file=/etc/dovetail/pki/ca.crt \
   --client-cert-auth
 ```
 
@@ -70,10 +72,10 @@ To admit only clients with a specific URI identity, set
 
 ```bash
 dovetail \
-  --postgres-dsn="..." \
-  --cert-file=/etc/dovetail/server.crt \
-  --key-file=/etc/dovetail/server.key \
-  --trusted-ca-file=/etc/dovetail/ca.crt \
+  --postgres-dsn-file=/etc/dovetail/dsn \
+  --cert-file=/etc/dovetail/pki/server.crt \
+  --key-file=/etc/dovetail/pki/server.key \
+  --trusted-ca-file=/etc/dovetail/pki/ca.crt \
   --client-cert-auth \
   --client-cert-expected-uri-san=spiffe://example.org/ns/default/sa/dovetail
 ```
@@ -94,8 +96,7 @@ client certificate issued by an external PKI when enabling this restriction.
 The `--grpc-address` flag sets the internal listener between Dovetail
 instances. Followers send writes to the leader on this address. Besides the
 internal revision service, this listener also serves the etcd KV, Lease, and
-Watch APIs. It defaults to `127.0.0.1:50051`, which only works for a single
-instance. With more than one instance, set it on each one to a `host:port`
+Watch APIs. It defaults to `127.0.0.1:50051`, reachable only within the same network namespace. With more than one instance, set it on each one to a unique `host:port`
 the other instances can reach.
 
 This listener uses mutual TLS only when both `--client-cert-auth` and
@@ -105,25 +106,36 @@ instance. In every other case the listener is plain text with no
 authentication, even if `--cert-file` and `--key-file` are set.
 
 `--client-cert-expected-uri-san` is checked only on the client port
-(`--port`). The internal listener accepts any certificate signed by the
-trusted CA.
+(`--port`). Peer mTLS verifies client certificates against the trusted CA without requiring a specific URI.
 
 Because of this, only let other Dovetail instances reach port 50051. Block it
 from everything else with a firewall or Kubernetes network policy.
 
-The shipped `docker-compose.dovetail.yml` and `docker-compose.multi.yml`
-stacks are configured to require mTLS end-to-end. Generate the required
-material with `dovetail-ctl tls create-ca` / `create-server-cert` /
-`create-client-cert` into a local `./certs` directory before bringing them
-up; both compose files mount that directory read-only into the containers.
+### Local Compose stacks
+
+`docker-compose.dovetail.yml` and `docker-compose.multi.yml` require mTLS on the client and peer ports. Their PostgreSQL DSNs use `sslmode=disable`. Both mount `./certs` read-only, including the CA private key for peer issuance. From a repository checkout with Make and Go 1.27.2 or later, run `make _e2e-certs` or use the [local certificate commands](security.md#mutual-tls-mtls). The Make target skips generation if `ca.crt` exists. Include `dovetail-server` for the single instance and `dovetail-1,dovetail-2` for the two-instance stack in the server DNS SANs.
+
+The single-instance stack includes a `fencing-init` service. The multi-instance stack requires an explicit offline initialization for a new database. Run only one stack at a time. With both Dovetail instances and all other writers stopped:
+
+```bash
+docker compose -f docker-compose.multi.yml up -d --wait postgres
+docker compose -f docker-compose.multi.yml run --rm --build \
+  -e GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn --entrypoint /dovetail-ctl \
+  dovetail-1 db fencing-init --confirm-offline \
+  --dsn="postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable"
+docker compose -f docker-compose.multi.yml up -d --build
+```
 
 ## Generating Certificates
 
-You can use `dovetail-ctl` to manage your Public Key Infrastructure (PKI).
+Run these commands on a trusted machine with write access to a new output directory. Protect `ca.key`; clients need only their own key, certificate and the CA certificate. The environment variable works around the [CLI registration conflict](../developer-guide/dovetail-ctl.md#installation).
 
 ### 1. Generate a CA
 
 ```bash
+umask 077
+mkdir -p /etc/dovetail/pki
+export GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
 dovetail-ctl tls create-ca --output-dir=/etc/dovetail/pki
 ```
 
@@ -143,7 +155,7 @@ dovetail-ctl tls create-server-cert \
   --ca-file=/etc/dovetail/pki/ca.crt \
   --ca-key-file=/etc/dovetail/pki/ca.key \
   --output-dir=/etc/dovetail/pki \
-  --hostnames=dovetail.example.com,localhost
+  --hostnames=dovetail,dovetail.example.com,localhost
 ```
 
 Additional options:
@@ -162,7 +174,7 @@ dovetail-ctl tls create-client-cert \
   --ca-file=/etc/dovetail/pki/ca.crt \
   --ca-key-file=/etc/dovetail/pki/ca.key \
   --output-dir=/etc/dovetail/pki \
-  --client-name=my-client
+  --client-name=client
 ```
 
 Additional options:
@@ -175,22 +187,9 @@ Additional options:
 
 ## Certificate Rotation
 
-### Standard Rotation Process
+For leaf certificates, issue replacements with the existing CA, install the new files and restart Dovetail to load the server certificate. Update mTLS clients before their certificates expire. Plan for reconnects during restarts.
 
-1.  **Generate new certificates** using the existing CA.
-2.  **Deploy the certificates** to your Dovetail instances.
-3.  **Perform a rolling restart** of the Dovetail instances.
-4.  **Update clients** if you're using mTLS.
-
-### Zero-Downtime Rotation
-
-Follow these steps to rotate certificates without dropping mTLS connections.
-
-1.  **Update the CA**: Add the new CA certificate to the `--trusted-ca-file` so Dovetail accepts both old and new certificates.
-2.  **Restart Dovetail**: Perform a rolling restart of all instances.
-3.  **Update Clients**: Switch your clients to use certificates signed by the new CA.
-4.  **Cleanup**: Once all clients are updated, remove the old CA certificate from `--trusted-ca-file`.
-5.  **Final Restart**: Perform another rolling restart of Dovetail instances.
+For a CA change, coordinate server and client trust updates. The client-facing listener can load multiple CA certificates from a PEM bundle, but the peer issuer reads the **first** certificate from `--trusted-ca-file` and needs its matching PKCS8 key. Do not assume that adding a second CA to the bundle is sufficient for a rolling peer CA change.
 
 ## PostgreSQL Security
 

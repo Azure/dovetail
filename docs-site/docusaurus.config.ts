@@ -9,7 +9,7 @@ import type * as Preset from '@docusaurus/preset-classic';
 
 const config: Config = {
   title: 'Dovetail',
-  tagline: 'Scalable etcd on PostgreSQL',
+  tagline: 'An etcd-compatible store on PostgreSQL',
   favicon: 'img/favicon.ico',
 
   // Set the production url of your site here

@@ -5,7 +5,7 @@ sidebar_position: 5
 
 # Transactions
 
-Transactions provide atomic compare-and-swap (CAS) operations. A transaction evaluates a set of conditions and executes one of two operation sets based on the result — all at a single [revision](/concepts/revisions). This is the same model as [etcd transactions](https://etcd.io/docs/v3.5/learning/api/#transaction).
+Transactions provide atomic compare-and-swap (CAS) operations. All writes in the selected branch, including nested writes, share one [revision](/concepts/revisions). A failed comparison selects the failure branch, which can itself write data.
 
 <img src="/img/transaction.svg" alt="Transaction Structure" style={{maxWidth: '100%', margin: '24px 0'}} />
 
@@ -17,19 +17,19 @@ A transaction has three parts:
 2. **Success** — Operations to execute if all comparisons pass.
 3. **Failure** — Operations to execute if any comparison fails.
 
-Both success and failure branches can contain any combination of `Put`, `Range`, `DeleteRange`, and nested `Txn` operations.
+Both branches can contain `Put`, `Range`, `DeleteRange`, and nested `Txn` operations. Dovetail validates both branches before execution. A put cannot overlap another put or a delete on the same execution path. Mutually exclusive branches may put the same key. Deletes may overlap; each counts only keys it actually removes.
 
 ## Compare Targets
 
 | Target | Compares Against |
 |--------|-----------------|
 | **VALUE** | The byte content of the key. |
-| **VERSION** | The number of modifications since the key was created. |
+| **VERSION** | The key's version, starting at 1 on creation or re-creation. |
 | **CREATE** | The [CreateRevision](/concepts/revisions) of the key. |
 | **MOD** | The [ModRevision](/concepts/revisions) of the key. |
 | **LEASE** | The [lease](/concepts/leases) ID attached to the key. |
 
-Each compare checks a single key. If a compare sets `range_end`, it is ignored.
+Each compare checks a single key. If a compare sets `range_end`, it is ignored. For a missing key the numeric targets are zero and `VALUE` comparisons always fail, even `NOT_EQUAL`. Use `VERSION = 0` to check for absence.
 
 ## Compare Operators
 
@@ -42,22 +42,20 @@ Each compare checks a single key. If a compare sets `range_end`, it is ignored.
 
 ## Example: Atomic Update
 
-A common pattern is read-modify-write with optimistic concurrency. The transaction only succeeds if the key hasn't been modified since it was read:
+Suppose the read below returns `42` with `mod_revision` 15. Substitute the key's actual `mod_revision` (not the response header revision) and desired value. The blank lines separate and terminate the three input sections for `etcdctl txn`.
 
 ```bash
 # Read the current value and its mod revision
 etcdctl --endpoints=localhost:3379 get /counter -w json
 
 # Atomically update only if mod revision hasn't changed
-etcdctl --endpoints=localhost:3379 txn <<EOF
-compares:
-  mod("/counter") = "15"
+etcdctl --endpoints=localhost:3379 txn <<'EOF'
+mod("/counter") = "15"
 
-success requests:
-  put /counter "43"
+put /counter 43
 
-failure requests:
-  get /counter
+get /counter
+
 EOF
 ```
 

@@ -30,9 +30,11 @@ const sidebars: SidebarsConfig = {
       label: 'Admin Guide',
       items: [
         'admin-guide/deployment',
+        'operations/revision-fencing',
         'admin-guide/configuration',
         'admin-guide/kubernetes',
         'admin-guide/tls-security',
+        'admin-guide/security',
         'admin-guide/namespace-management',
         'admin-guide/postgresql',
         'admin-guide/monitoring',

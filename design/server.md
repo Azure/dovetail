@@ -1,57 +1,80 @@
-# Server Internals
+# Server internals
 
-This document describes how requests flow through the Dovetail server — from gRPC entry point through the write and read paths to watch delivery.
+## Request routing
 
-```
-  gRPC Request
-       │
-       ├──── Read (Range) ──────► Store ──► Cache ──► PostgreSQL
-       │
-       ├──── Write (Put/Txn) ──► Command Queue ──► Executor ──► PostgreSQL
-       │                                                  │
-       │                                                  ▼
-       └──── Watch ─────────────► Broadcaster ◄── Committed Events
-                                      │
-                                      ▼
-                                  Watchers
-```
+The [public server](../server/server.go) registers KV, Watch, Lease, Cluster
+and Maintenance handlers. These are not all complete etcd services; see the
+[API reference](../docs-site/docs/developer-guide/etcd-api.md) for limits.
 
-## Connection Pooling
+The [unary forwarding interceptor](../server/leader_forward.go) applies these
+rules on a follower:
 
-Dovetail maintains several isolated PostgreSQL connection pools, each sized for its workload — separate pools for writes, reads, watch polling, and lease operations. This isolation prevents one workload from starving another; a burst of watch activity cannot exhaust connections needed for client reads.
+| Request | Destination |
+| --- | --- |
+| `Put`, `DeleteRange`, `Txn`, `LeaseGrant`, `LeaseRevoke` | Ready leader, including a `Txn` whose selected branch only reads |
+| Unary `Range` at revision zero matching a canonical Kubernetes prefix, with `count_only` or a positive limit | Ready leader, where the prefix count optimization is available |
+| Other unary requests | Local handler |
 
-Within each pool, Dovetail aggressively multiplexes many concurrent requests onto a small number of connections through query batching. A fixed set of worker goroutines each hold a long-lived connection and accumulate incoming requests into a `pgx.Batch`, which sends multiple SQL statements to PostgreSQL in a single network round-trip. For example, range queries from many concurrent clients are funneled into a small number of multiplexer workers that batch them together, and individual key lookups are combined into `WHERE key = ANY(...)` queries. Write transactions use the same approach — the command queue batches multiple mutations into a single pipelined transaction.
+A forwarded request that reaches another follower fails with `Unavailable`
+rather than looping. `RangeStream`, `Watch` and `LeaseKeepAlive` are streaming
+calls, not forwarded by this unary interceptor.
 
-This design means that hundreds of concurrent gRPC requests translate into a modest number of active PostgreSQL connections, each doing useful work on every round-trip. Connection acquire/release overhead is eliminated because workers hold their connections permanently, and per-query network latency is amortized across the batch.
+## Writes and transactions
 
-## The Write Path
+The [command queue](../server/command.go) distributes work across executors.
+A queue batch is not necessarily one PostgreSQL transaction. The
+[fenced batch path](../server/revision_commands.go) divides it into segments
+based on command footprints and completion limits. For example, a range delete
+is isolated. A transaction using only eligible point operations can share a
+segment if other commands do not touch its keys. A command error that aborts a
+shared segment can lead to retrying the commands individually.
 
-All mutations — puts, deletes, and compare-and-swap transactions — enter through the command queue. The queue hashes each key to one of several parallel executors, ensuring that writes to the same key are serialized while writes to different keys proceed concurrently.
+A `Put` creates a new key version. `DeleteRange` selects matching keys within
+the configured limit and records tombstones. A [Txn](../server/txn_handlers.go)
+evaluates comparisons and executes the selected branch; nested operations reuse
+the enclosing transaction and revision. The backend writes events, latest-key
+metadata and affected lease mappings together. After commit and completion,
+the executor can release key ownership and its in-flight slot while waiting for
+[revision visibility](consistency.md) before replying.
 
-Each executor accumulates a batch of pending writes and then executes them in a single PostgreSQL transaction. Within that transaction, the executor requests revisions from the leader's sequencer, persists events to the append-only event table, updates the latest-value index, and commits. After commit, the executor marks the revisions as complete so the leader can advance the watermark. If PostgreSQL reports a serialization conflict, the executor retries the entire batch transparently.
+[Lease handlers](../server/lease.go) use a separate batcher for grants and
+renewals. [Revocation and expiry](../server/revision_leases.go) coordinate
+ownership of attached keys and issue deletions under the revision protocol.
+Lease expiration is worker-driven, not a synchronous callback at the TTL boundary.
 
-After a successful commit, the executor notifies the cache and broadcaster so that new data is immediately available for reads and watch delivery. This post-commit fanout is asynchronous — the client receives its response as soon as the transaction commits.
+## Reads and connection pools
 
-## The Read Path
+The [PostgreSQL backend](../backend/postgres/backend.go) budgets connections
+for reads, writes, watches, leases and revision control. The read pool can be
+sharded. Pool capacity and query admission limit concurrency; unrelated clients'
+range requests are not combined into one SQL batch.
 
-Latest-revision reads (the common case) — single-key `Get` and latest `Range`/`List` — are served in a single index lookup on the `kv_latest` table, which stores each key's current value inline alongside its metadata. There is no application-side cache; PostgreSQL's shared buffers keep the hot working set in memory. Historical (point-in-time) range queries take a snapshot defined by a revision number and materialize older versions from the append-only `kv_events` table.
+A [unary range](../server/kv_handlers.go) uses a request-scoped read boundary.
+The query depends on the key interval, revision, count, projection, filters and
+ordering. Latest metadata comes from `kv_latest`; values come from `kv_events`.
+For example, if a [point lookup](../server/range_query.go) finds a committed
+version ahead of the visible boundary, it asks for the event at the boundary
+instead. A missing event or tombstone there means the key is absent.
+The backend also has [direct range paths](../backend/postgres/range_direct.go)
+that can encode results without constructing a full response object per row.
 
-For latest-revision reads (the common case), the store uses the current watermark — the highest revision the leader has confirmed as fully committed. This ensures clients never read a revision that is still in the process of being written.
+[RangeStream](../server/range_stream.go) reads pages at one logical revision
+in ascending key order. It releases database resources between pages rather
+than holding a snapshot across a network send. Cancellation, deadlines or
+compaction can interrupt a stream after the client has received rows.
 
-## Watch Delivery
+## Watch delivery and compaction
 
-The watch API lets clients subscribe to changes on a key or prefix starting from a given revision. Dovetail handles this in two phases.
+[Watch creation](../server/watch.go) establishes a start boundary and registers
+the watch. A default start allocates a fence and delivers changes after the
+start boundary. A positive start revision is inclusive. Historical replay reads
+matching events from PostgreSQL. A shared [tailer](../server/watch_tailer.go)
+scans visible events in `(revision, event_id)` order for live delivery. A slow
+watch can require separate catch-up reads. Multiple events can share a revision;
+a cursor must not skip the rest of a revision at a page boundary.
 
-First, if the requested start revision is in the past, the server replays historical events from the cache or database. Once replay catches up to the present, the watcher is handed off to the broadcaster.
-
-The broadcaster runs a single tailer per instance. The tailer wakes on a watermark advance or a short timer fallback, reads every new event from `kv_events` once, in revision order, and fans each event out to the matching watchers entirely in memory. A watcher that falls behind leaves the tailer and catches up from history on its own, so a slow client never holds back the others.
-
-This architecture completely decouples watcher count from database load. Any number of watchers result in one database query per tailer read, with the fan-out to individual watchers happening through in-memory channel writes. Adding more watchers increases CPU work for event matching and delivery, but adds zero additional PostgreSQL connections or queries. Because delivery reads the event log itself, a write made on one instance reaches matching watchers on every instance without any write-time coordination.
-
-## Compaction Acknowledgement
-
-In a multi-instance deployment, each instance heartbeats a row in `watch_registry_ack` and records the compacted revision it has applied. A compaction does not return until every instance with a fresh heartbeat has acknowledged it. A TTL-based cleanup removes rows of instances that have stopped heartbeating.
-
-## Compare-and-Swap Transactions
-
-etcd's transaction API (`Txn`) supports atomic compare-and-swap operations: a set of conditions are evaluated, and either the success or failure branch is executed atomically. Dovetail implements this within the command queue's batch transaction — conditions are checked and mutations applied inside the same PostgreSQL transaction, providing true atomicity without additional locking.
+[Compaction](../server/store.go) persists the new boundary and broadcasts it.
+When peer acknowledgement is enabled, the caller waits for live peers to apply
+the boundary and can receive an error after persistence. Physical cleanup is
+[separate](../server/compact.go). Automatic advances account for local watch
+bounds; an explicit `Compact` request is not capped by those watches.

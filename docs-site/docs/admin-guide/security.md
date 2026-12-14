@@ -5,36 +5,40 @@ deployments.
 
 ## Mutual TLS (mTLS)
 
-Enable mutual TLS to authenticate all clients (including Kubernetes
-control-plane components) connecting to Dovetail's etcd-compatible API:
+First [initialize the database](deployment.md#initialize-the-database) and put its DSN in `/etc/dovetail/dsn`. Enable mutual TLS for clients of the etcd-compatible API, including Kubernetes control-plane components:
 
 ```bash
 dovetail \
+  --postgres-dsn-file=/etc/dovetail/dsn \
   --cert-file=/etc/dovetail/certs/server.crt \
   --key-file=/etc/dovetail/certs/server.key \
   --trusted-ca-file=/etc/dovetail/certs/ca.crt \
   --client-cert-auth
 ```
 
-When `--client-cert-auth` is enabled:
+With all four TLS options set:
 
 - The TLS listener requires clients to present a certificate signed by the
   trusted CA.
 - A gRPC interceptor rejects requests that lack a verified peer certificate
   (defense-in-depth).
-- A startup warning is emitted if the flag is **not** set.
+
+Dovetail warns at startup if `--client-cert-auth` is disabled. Supply both server certificate and key: the flag alone does not enable a TLS listener.
 
 These checks apply to the client port (`--port`). The internal listener
 between instances works differently; see below.
 
-Generate certificates using `dovetail-ctl`:
+For a local Compose environment, generate certificates in a fresh directory using `dovetail-ctl`. The command above instead expects the files installed under `/etc/dovetail/certs`.
 
 ```bash
+umask 077
+mkdir -p ./certs
+export GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
 dovetail-ctl tls create-ca --output-dir=./certs
 dovetail-ctl tls create-server-cert --output-dir=./certs \
   --ca-file=./certs/ca.crt --ca-key-file=./certs/ca.key \
-  --hostnames=localhost,dovetail-server
-dovetail-ctl tls create-client-cert --output-dir=./certs \
+  --hostnames=localhost,dovetail,dovetail-server,dovetail-1,dovetail-2
+dovetail-ctl tls create-client-cert --client-name=client --output-dir=./certs \
   --ca-file=./certs/ca.crt --ca-key-file=./certs/ca.key
 ```
 
@@ -53,8 +57,7 @@ APIs.
   peer certificate (RSA-2048, 24-hour lifetime, renewed automatically), so no
   per-node certificates are needed.
 - Otherwise it is plain text with no authentication.
-- `--client-cert-expected-uri-san` is not checked here. Any certificate signed
-  by the trusted CA is accepted.
+- `--client-cert-expected-uri-san` is not checked here. It verifies the client certificate against the trusted CA without requiring a particular peer identity.
 
 Only let other Dovetail instances reach this port. Block it from everything
 else with a firewall or network policy.
@@ -63,11 +66,11 @@ else with a firewall or network policy.
 
 The running server rejects online restore requests with `revision-fenced
 restore requires offline maintenance with all writers stopped`. Restores are
-offline only. Stop every Dovetail process, then run:
+offline only. Stop every Dovetail process and all other writers. Set `DOVETAIL_POSTGRES_DSN` to the target database. Use `--force` only when replacing existing data:
 
 ```bash
 GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn \
-  dovetail-ctl snapshot restore snapshot.db --dsn="postgres://..." --force --confirm-offline
+  dovetail-ctl snapshot restore snapshot.db --dsn="$DOVETAIL_POSTGRES_DSN" --force --confirm-offline
 ```
 
 See [Revision Fencing](../operations/revision-fencing.md) for why `dovetail-ctl` needs that environment variable.
@@ -82,7 +85,7 @@ address is non-loopback.
 
 - Never expose pprof or admin endpoints to untrusted networks.
 - In container deployments, bind host ports to `127.0.0.1` (e.g.,
-  `127.0.0.1:6060:6060`).
+  `127.0.0.1:6060:6060`) and restrict access on the container network. The quickstart publishes `6060:6060` on all host interfaces by default.
 - The admin API (`/admin/api/*`) does not require authentication; restrict
   access at the network level.
 
@@ -113,10 +116,9 @@ examples.
 └─────────────────┘                    └─────────────────┘
 ```
 
-## Future Considerations
+## Access control limits
 
-- **Separate intra-cluster CA**: currently the same CA signs both client and
-  peer certificates. A dedicated peer CA can further limit blast radius.
+- **Peer certificates**: the peer issuer uses the client trust configuration. Protect the signing key on every instance that uses it.
 - **CRL / OCSP**: certificate revocation checking is not yet implemented.
 - **etcd Auth API**: the etcd authentication and authorization RPCs are not
-  implemented; access control relies entirely on mTLS identity.
+  registered. mTLS authenticates clients but does not grant per-key permissions. Restrict network access and separate independent stores.

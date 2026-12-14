@@ -36,7 +36,7 @@
   <rect x="52" y="176" width="160" height="38" rx="6" fill="#f1f5f9"/>
   <text x="132" y="200" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="12" font-weight="600" fill="#334155">etcdctl</text>
 
-  <text x="132" y="234" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">Any etcd v3 client</text>
+  <text x="132" y="234" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">etcd v3 clients</text>
 
   <!-- ─── gRPC Connection ─── -->
   <line x1="232" y1="140" x2="310" y2="140" stroke="#0066ff" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arrowRight)"/>
@@ -50,7 +50,7 @@
 
   <!-- Dovetail internal layers -->
   <rect x="336" y="84" width="168" height="34" rx="6" fill="rgba(255,255,255,0.15)"/>
-  <text x="420" y="106" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="12" font-weight="600" fill="#ffffff">etcd v3 API Layer</text>
+  <text x="420" y="106" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="12" font-weight="600" fill="#ffffff">etcd v3 storage APIs</text>
 
   <rect x="336" y="126" width="168" height="34" rx="6" fill="rgba(255,255,255,0.15)"/>
   <text x="420" y="148" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="12" font-weight="600" fill="#ffffff">Watch &amp; Lease Engine</text>
@@ -58,7 +58,7 @@
   <rect x="336" y="168" width="168" height="34" rx="6" fill="rgba(255,255,255,0.15)"/>
   <text x="420" y="190" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="12" font-weight="600" fill="#ffffff">Transaction Pipeline</text>
 
-  <text x="420" y="228" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="rgba(255,255,255,0.7)">Stateless &#xB7; Horizontally scalable</text>
+  <text x="420" y="228" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="rgba(255,255,255,0.7)">Fenced revision leader</text>
 
   <!-- ─── SQL Connection ─── -->
   <line x1="524" y1="140" x2="602" y2="140" stroke="#0066ff" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arrowRight)"/>
@@ -76,13 +76,13 @@
   <text x="708" y="104" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="600" fill="#166534">ACID Transactions</text>
 
   <rect x="628" y="120" width="160" height="30" rx="6" fill="#f0fdf4"/>
-  <text x="708" y="140" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="600" fill="#166534">Replication &amp; HA</text>
+  <text x="708" y="140" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="600" fill="#166534">Key history</text>
 
   <rect x="628" y="156" width="160" height="30" rx="6" fill="#f0fdf4"/>
-  <text x="708" y="176" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="600" fill="#166534">Backup &amp; Restore</text>
+  <text x="708" y="176" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="600" fill="#166534">Latest-key index</text>
 
   <rect x="628" y="192" width="160" height="30" rx="6" fill="#f0fdf4"/>
-  <text x="708" y="212" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="600" fill="#166534">Managed Services</text>
+  <text x="708" y="212" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="600" fill="#166534">Revision metadata</text>
 
-  <text x="708" y="240" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">Azure, Citus, CockroachDB, ...</text>
+  <text x="708" y="240" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">Epoch, owner, watermark</text>
 </svg>

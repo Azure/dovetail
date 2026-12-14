@@ -20,9 +20,8 @@ function HomepageHeader() {
         <div>
           <h1 className={styles.heroTitle}>{siteConfig.tagline}</h1>
           <p className={styles.heroSubtitle}>
-            Dovetail is an etcd-compatible key-value store that makes scaling
-            Kubernetes easier. Scale beyond single cluster storage limits,
-            eliminate sharding complexity, and simplify operations with PostgreSQL.
+            Use PostgreSQL as the backing store for Kubernetes. Dovetail serves
+            key-value requests, transactions, watches and leases over gRPC.
           </p>
           <div className={styles.buttons}>
             <Link className="button button--primary button--lg" to="/getting-started">
@@ -54,15 +53,15 @@ function Features() {
   const features = [
     {
       icon: '\uD83D\uDD13',
-      title: 'Scale Beyond Storage Limits',
+      title: 'Read Key History',
       description:
-        'PostgreSQL grows with your cluster \u2014 from gigabytes to hundreds of gigabytes \u2014 so your datastore is never the bottleneck.',
+        'Read the state of a key or range at a revision that is still available after compaction.',
     },
     {
       icon: '\u26A1',
-      title: 'Eliminate Sharding Complexity',
+      title: 'Watch Changes',
       description:
-        'No need to split events, resources, or namespaces across multiple clusters. One Dovetail instance handles it all.',
+        'Subscribe to a key or prefix and replay retained events after reconnecting.',
     },
     {
       icon: '\u2705',
@@ -100,15 +99,15 @@ function BuiltForOps() {
   const highlights = [
     {
       icon: '\uD83D\uDD0C',
-      title: 'etcd API Compatible',
+      title: 'etcd Storage APIs',
       description:
-        'Full etcd v3 API support. Works with etcdctl, Kubernetes, and K3s without any client changes.',
+        'Use the etcd v3 storage APIs with etcdctl or Kubernetes. Auth and membership changes are not implemented.',
     },
     {
       icon: '\uD83D\uDC18',
-      title: 'PostgreSQL Compatible',
+      title: 'PostgreSQL Storage',
       description:
-        'Runs on any PostgreSQL-compatible database \u2014 Azure Database for PostgreSQL, Citus, CockroachDB, YugabyteDB, and more.',
+        'PostgreSQL stores key versions, lease state and revision metadata in the configured schema.',
     },
     {
       icon: '\uD83D\uDCCA',
@@ -120,7 +119,7 @@ function BuiltForOps() {
       icon: '\uD83C\uDFE2',
       title: 'Multi-Tenancy',
       description:
-        'Run multiple isolated namespaces in a single database. Share infrastructure across teams and environments.',
+        'Use separate databases, roles and endpoints for independent stores on one PostgreSQL server.',
     },
   ];
 
@@ -145,10 +144,9 @@ function HowItWorks() {
       <div className="container">
         <h2 className={styles.sectionTitle}>How It Works</h2>
         <p className={styles.howItWorksText}>
-          Dovetail implements the etcd gRPC API backed by PostgreSQL. Your existing
-          etcd clients — including Kubernetes API servers — connect directly to
-          Dovetail with zero changes. PostgreSQL handles storage, durability, and
-          replication.
+          Clients connect to Dovetail over gRPC. Instances share PostgreSQL
+          tables and forward key-value writes to the ready leader. Each instance
+          reads the event log to deliver updates to its watchers.
         </p>
         <div className={styles.archDiagram}>
           <img
@@ -164,25 +162,19 @@ function HowItWorks() {
 }
 
 function Quickstart() {
-  const code = `# Start Dovetail + PostgreSQL
-curl -sL https://raw.githubusercontent.com/Azure/dovetail/main/docker-compose.quickstart.yml \\
-  -o docker-compose.yml && docker compose up -d
-
-# Write and read a key
+  const code = `# With a local instance running on port 3379
 etcdctl --endpoints=localhost:3379 put /hello world
 etcdctl --endpoints=localhost:3379 get /hello`;
 
   return (
     <section className={styles.quickstart}>
       <div className="container">
-        <h2 className={styles.sectionTitle}>Get Running in 60 Seconds</h2>
+        <h2 className={styles.sectionTitle}>Try Dovetail</h2>
+        <p>
+          <Link to="/getting-started">Initialize the database and start Dovetail</Link> before running these commands.
+        </p>
         <div className={styles.quickstartCode}>
           <CodeBlock language="bash">{code}</CodeBlock>
-        </div>
-        <div className={styles.quickstartCta}>
-          <Link className="button button--primary button--lg" to="/getting-started">
-            Full Getting Started Guide
-          </Link>
         </div>
       </div>
     </section>
@@ -205,7 +197,7 @@ function QuickNav() {
   const navs = [
     {
       title: 'Getting Started',
-      description: 'Install and run Dovetail in minutes',
+      description: 'Initialize PostgreSQL and start Dovetail',
       to: '/getting-started',
     },
     {
@@ -261,7 +253,7 @@ export default function Home(): React.JSX.Element {
   return (
     <Layout
       title={`${siteConfig.title} - ${siteConfig.tagline}`}
-      description="Scalable etcd-compatible key-value store built on PostgreSQL. Designed to make scaling Kubernetes easier.">
+      description="An etcd-compatible key-value store built on PostgreSQL for Kubernetes.">
       <HomepageHeader />
       <main>
         <Features />

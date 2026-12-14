@@ -319,9 +319,9 @@ The session-visibility unit also asserts the exact query constant used by the
 live collector, including `ALL`; this protects query text, not live server behavior.
 
 ```bash
-PATH=/tmp/opencode/go1.26.6/bin:$PATH CGO_ENABLED=0 go test ./test/revisionfence -short -count=1 -timeout=10m
-PATH=/tmp/opencode/go1.26.6/bin:$PATH CGO_ENABLED=0 go vet ./test/revisionfence
-PATH=/tmp/opencode/go1.26.6/bin:$PATH CGO_ENABLED=1 go test -race ./test/revisionfence -short -run '^TestRevisionFenceRecovery(Context|TakeoverPhases|TerminalProof|SessionVisibility)$' -count=1 -timeout=2m
+CGO_ENABLED=0 go test ./test/revisionfence -short -count=1 -timeout=10m
+CGO_ENABLED=0 go vet ./test/revisionfence
+CGO_ENABLED=1 go test -race ./test/revisionfence -short -run '^TestRevisionFenceRecovery(Context|TakeoverPhases|TerminalProof|SessionVisibility)$' -count=1 -timeout=2m
 ```
 
 All live cases retain a 60-second case context and bounded operations/cleanup.
@@ -349,7 +349,7 @@ The parent runs this command once per provisioned engine with the existing
 credentials and engine selector already supplied:
 
 ```bash
-PATH=/tmp/opencode/go1.26.6/bin:$PATH CGO_ENABLED=0 go test ./test/revisionfence -run '^TestRevisionFenceTransactionLifetime$' -v -count=1 -timeout=10m
+CGO_ENABLED=0 go test ./test/revisionfence -run '^TestRevisionFenceTransactionLifetime$' -v -count=1 -timeout=10m
 ```
 
 ### Settings and Schedule
@@ -476,9 +476,9 @@ present/absent session controls and invalid visibility, and positive/negative ac
 operation sequencing, including forbidden cleanup and duplicate old Commit.
 
 ```bash
-PATH=/tmp/opencode/go1.26.6/bin:$PATH CGO_ENABLED=0 go test ./test/revisionfence -short -count=1 -timeout=10m
-PATH=/tmp/opencode/go1.26.6/bin:$PATH CGO_ENABLED=0 go vet ./test/revisionfence
-PATH=/tmp/opencode/go1.26.6/bin:$PATH CGO_ENABLED=1 go test -race ./test/revisionfence -short -run '^TestRevisionFenceLifetime(Bounds|Receipt|Proof|Cause|Visibility|Trace)$' -count=20 -timeout=2m
+CGO_ENABLED=0 go test ./test/revisionfence -short -count=1 -timeout=10m
+CGO_ENABLED=0 go vet ./test/revisionfence
+CGO_ENABLED=1 go test -race ./test/revisionfence -short -run '^TestRevisionFenceLifetime(Bounds|Receipt|Proof|Cause|Visibility|Trace)$' -count=20 -timeout=2m
 ```
 
 ## Finite Protocol
@@ -634,9 +634,9 @@ live database cases remain serial with no added workers or global mutable state.
 Local validation, without database operations:
 
 ```bash
-PATH=/tmp/opencode/go1.26.6/bin:$PATH CGO_ENABLED=0 go test ./test/revisionfence -short -count=1 -timeout=10m
-PATH=/tmp/opencode/go1.26.6/bin:$PATH CGO_ENABLED=0 go vet ./test/revisionfence
-PATH=/tmp/opencode/go1.26.6/bin:$PATH CGO_ENABLED=1 go test -race ./test/revisionfence -short -run '^TestRevisionFenceFinite(Trace|Context|OptionalTotal|Receipt|Proof)$' -count=20 -timeout=2m
+CGO_ENABLED=0 go test ./test/revisionfence -short -count=1 -timeout=10m
+CGO_ENABLED=0 go vet ./test/revisionfence
+CGO_ENABLED=1 go test -race ./test/revisionfence -short -run '^TestRevisionFenceFinite(Trace|Context|OptionalTotal|Receipt|Proof)$' -count=20 -timeout=2m
 ```
 
 After review, the parent runner owns live execution once per provisioned engine
@@ -644,5 +644,5 @@ with DSN and engine selector supplied externally. No live results are implied by
 short/vet/race success:
 
 ```bash
-PATH=/tmp/opencode/go1.26.6/bin:$PATH CGO_ENABLED=0 go test ./test/revisionfence -run '^TestRevisionFenceFiniteProtocol$' -v -count=1 -timeout=10m
+CGO_ENABLED=0 go test ./test/revisionfence -run '^TestRevisionFenceFiniteProtocol$' -v -count=1 -timeout=10m
 ```

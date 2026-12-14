@@ -5,24 +5,25 @@ title: Deployment
 
 # Deployment Guide
 
-This guide covers **non-Kubernetes** deployment patterns for Dovetail — Docker, Docker Compose, systemd, and bare-metal load balancers. Dovetail is an API layer that translates etcd requests into PostgreSQL queries. All data lives in PostgreSQL.
+This guide covers **non-Kubernetes** deployment patterns for Dovetail — Docker, Docker Compose, systemd, and bare-metal load balancers. Dovetail is an API layer that translates etcd requests into PostgreSQL queries. PostgreSQL stores the keyspace and revision state.
 
 :::tip Running on Kubernetes?
-For Kubernetes, the [dovetail-operator](https://github.com/Azure/dovetail-operator) with [CloudNativePG](https://cloudnative-pg.io/) is the most direct supported path. See the [Kubernetes Integration](kubernetes.md) guide.
+See [Kubernetes Integration](kubernetes.md) for control-plane flags, example manifests and local verification.
 :::
 
 ## Single Instance Deployment
 
-A simple deployment with one Dovetail instance. This works well for development, testing, or small workloads.
+Start one Dovetail instance against an initialized PostgreSQL database.
 
 ### Initialize the Database
+
+Create a PostgreSQL database and a login with permission to create and alter objects in `public`. Replace the example credentials and host below with your own. Use `sslmode=disable` only for isolated development; see [PostgreSQL Security](tls-security.md#postgresql-security).
 
 A new database must be set up once before Dovetail will start. Without this
 step Dovetail exits with `revision fencing startup requires offline
 initialization with dovetail-ctl db fencing-init --confirm-offline`. The
 command also creates the schema. Run it while no Dovetail processes are
-running. Running it again on a database that is already set up is safe; it
-only checks the state.
+running and all other writers are stopped. `--confirm-offline` attests to this; it does not stop writers. On an initialized database, the command validates existing fencing metadata without resetting it.
 
 ```bash
 GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl db fencing-init \
@@ -38,8 +39,8 @@ docker run --rm -e GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn \
 ```
 
 `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` works around a known issue in
-`dovetail-ctl`. See [Revision Fencing](../operations/revision-fencing.md) for
-details.
+`dovetail-ctl`. See the [CLI reference](../developer-guide/dovetail-ctl.md#installation)
+for details and [Revision Fencing](../operations/revision-fencing.md) for offline requirements.
 
 ### Docker
 
@@ -50,24 +51,24 @@ so do not reference shell variables in the container arguments.
 ```bash
 docker run -d \
   --name dovetail \
-  -p 3379:3379 \
+  -p 127.0.0.1:3379:3379 \
   -e DOVETAIL_POSTGRES_DSN="postgres://user:pass@host:5432/dovetail?sslmode=disable" \
   ghcr.io/azure/dovetail:latest
 ```
 
 ### Docker Compose
 
-Use this configuration to start both PostgreSQL and Dovetail together.
+Save this local example as `compose.yaml` in an empty directory. Use Docker Compose v2 with `--wait` support.
 
 ```yaml
 services:
   postgres:
-    image: postgres:15
+    image: postgres:19
     environment:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: dovetail
     volumes:
-      - postgres-data:/var/lib/postgresql/data
+      - postgres-data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
@@ -77,7 +78,7 @@ services:
   dovetail:
     image: ghcr.io/azure/dovetail:latest
     ports:
-      - "3379:3379"
+      - "127.0.0.1:3379:3379"
     command:
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
     depends_on:
@@ -92,7 +93,7 @@ On the first run, start PostgreSQL, initialize the database, then start
 Dovetail:
 
 ```bash
-docker compose up -d postgres
+docker compose up -d --wait postgres
 docker compose run --rm -e GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn \
   --entrypoint /dovetail-ctl dovetail db fencing-init --confirm-offline \
   --dsn="postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable"
@@ -101,7 +102,7 @@ docker compose up -d
 
 ### Systemd Service
 
-Create `/etc/systemd/system/dovetail.service` for a native Linux deployment.
+Install `/usr/local/bin/dovetail`, create the `dovetail` system user and group, and put the DSN of the initialized local database in `/etc/dovetail/dsn`, readable only by the service account and root. This example assumes a local `postgresql.service`. Restrict access to the plaintext client port or add [mTLS](tls-security.md#mutual-tls-mtls). Create `/etc/systemd/system/dovetail.service`:
 
 ```ini
 [Unit]
@@ -114,7 +115,8 @@ Type=simple
 User=dovetail
 Group=dovetail
 ExecStart=/usr/local/bin/dovetail \
-    --postgres-dsn=postgres://dovetail:password@localhost:5432/dovetail?sslmode=disable
+    --postgres-dsn-file=/etc/dovetail/dsn
+KillSignal=SIGINT
 Restart=always
 RestartSec=5
 LimitNOFILE=65536
@@ -136,20 +138,25 @@ sudo systemctl start dovetail
 ## Multi-Instance Deployment
 
 When several Dovetail instances share one database, one of them is the leader
-for revisions. Every instance serves reads. Followers forward writes to the
-leader over the internal `--grpc-address` listener. For this to work:
+for revisions. Followers forward `Put`, `DeleteRange`, `Txn`, `LeaseGrant`
+and `LeaseRevoke` to the leader over the internal `--grpc-address` listener.
+For canonical Kubernetes prefixes, they also forward unary `Range` requests
+when the revision is zero and either `count_only` is set or the limit is
+positive. Other range reads and watches can run locally.
+For this to work:
 
 - Initialize the database once with `dovetail-ctl db fencing-init` before
   starting any instance (see [Initialize the Database](#initialize-the-database)).
 - Set `--grpc-address` on each instance to an address the other instances can
-  reach, such as its host IP plus `:50051`. The default `127.0.0.1:50051` only
-  works for a single instance.
-- Open that port between Dovetail instances, and only between them. This
+  reach, such as its host IP plus `:50051`. The default `127.0.0.1:50051`
+  works only within the same network namespace.
+- Budget PostgreSQL connections across all replicas. Set `--postgres-max-connections` to the share available to each process, leaving room for administration and other database clients.
+- Open the internal gRPC port only between Dovetail instances. This
   listener has no authentication unless `--client-cert-auth` and
   `--trusted-ca-key` are both set. See
   [TLS & Security](tls-security.md#intra-cluster-tls).
 - If you run two instances on the same host, give them different
-  `--grpc-address` ports and different `--pprof-port` values.
+  `--port`, `--grpc-address`, `--pprof-port` and `--admin-metrics-dir` values.
 
 ```bash
 dovetail --postgres-dsn-file=/etc/dovetail/dsn --grpc-address=10.0.0.1:50051
@@ -157,7 +164,7 @@ dovetail --postgres-dsn-file=/etc/dovetail/dsn --grpc-address=10.0.0.1:50051
 
 ### Load Balancer Configuration
 
-Dovetail uses gRPC, so it needs Layer 4 (TCP) load balancing. Multiple Dovetail instances can sit behind a load balancer on the client port. Any instance can accept any request; writes that reach a follower are forwarded to the leader.
+A TCP load balancer can distribute gRPC connections across client ports. Long-lived connections stay on the selected instance. Followers forward operations such as Put, DeleteRange and Txn to the leader.
 
 #### HAProxy Example
 
@@ -211,7 +218,7 @@ use HTTPS. With `--client-cert-auth`, the check must also present a client
 certificate:
 
 ```bash
-curl -f --cacert ca.crt --cert client.crt --key client.key https://dovetail:3379/health
+curl -f --http1.1 --cacert ca.crt --cert client.crt --key client.key https://dovetail:3379/health
 ```
 
 If your health checker cannot send a client certificate, use a plain TCP
@@ -221,13 +228,7 @@ For Kubernetes deployments, see the [Kubernetes Integration](kubernetes.md) guid
 
 ## Container Configuration
 
-### Resource Recommendations
-
-| Workload | CPU | Memory |
-|:---|:---|:---|
-| Light | 0.5 | 512 MB |
-| Medium | 1-2 | 1-2 GB |
-| Heavy | 2-4 | 2-4 GB |
+### Memory sizing
 
 Dovetail runs with `GOGC=800` by default and sets its own Go memory limit
 (`--mem-limit`). The automatic limit is never lower than 6 GiB, even in a
@@ -246,33 +247,19 @@ on the same host, see [Benchmarks](../benchmarks.mdx).
 |:---|:---|
 | `DOVETAIL_WRITE_EXECUTORS` | Number of write executors (default: 8) |
 | `DOVETAIL_PROGRESS_INTERVAL` | Interval for watch progress notifications (default: 5s) |
-| `LOG_LEVEL` | Logging level (DEBUG, INFO, WARN, ERROR) |
+| `DOVETAIL_LOG_LEVEL` | Logging level (DEBUG, INFO, WARN, ERROR) |
 
 ## High Availability
 
 ### PostgreSQL HA
 
-Dovetail depends on PostgreSQL for data durability. For most non-Kubernetes deployments, **managed PostgreSQL** ([Azure Database for PostgreSQL Flexible Server](https://learn.microsoft.com/en-us/azure/postgresql/), AWS RDS Multi-AZ, or Google Cloud SQL HA) is the simplest path to a highly-available backend. If you self-host, use one of these patterns:
-
-*   **Streaming Replication**: Use a primary with a synchronous standby.
-*   **Patroni**: Automate failover management.
-*   **Managed Services**: Use [Azure Database for PostgreSQL](https://learn.microsoft.com/en-us/azure/postgresql/), AWS RDS Multi-AZ, or Google Cloud SQL HA.
-
-For backend-specific compatibility notes (CockroachDB, YugabyteDB, Citus), see [PostgreSQL > Distributed PostgreSQL Compatibility](postgresql.md#distributed-postgresql-compatibility). For more database details, see the [PostgreSQL guide](postgresql.md).
+Dovetail depends on the writable PostgreSQL primary. Plan replication and failover separately, for example with a synchronous standby and a failover manager or a managed PostgreSQL service. Configure all instances to reach the current primary after failover. See the [PostgreSQL guide](postgresql.md).
 
 ### Dovetail HA
 
 Deploy multiple Dovetail instances for redundancy. Every instance serves reads, and followers forward writes to the leader. Follow the setup in [Multi-Instance Deployment](#multi-instance-deployment), including `--grpc-address`.
 
-A load balancer is **not required** but can be used. In Kubernetes, the API server maintains long-lived gRPC connections to etcd, and the total connection count is relatively low compared to the number of clients connecting to the API server itself.
-
-### Failure Scenarios
-
-| Failure | Impact | Recovery |
-|:---|:---|:---|
-| Single Dovetail instance | Minimal (other instances take over). If it was the leader, writes pause until another instance becomes leader. | Automatic |
-| All Dovetail instances | Service unavailable | Restart instances |
-| PostgreSQL primary | Service unavailable | PostgreSQL failover |
+Provide clients with multiple reachable endpoints or a load balancer. If an instance fails, its clients must reconnect. If the leader fails, writes can be unavailable until another instance takes leadership. If all instances fail, restart them. If PostgreSQL fails, restore access to the writable database before relying on Dovetail again.
 
 ## Security
 
@@ -280,6 +267,4 @@ Secure your deployment with TLS. Dovetail supports both server-side TLS and mutu
 
 ## Multi-Tenancy
 
-Dovetail supports multi-tenancy through PostgreSQL schema-level isolation: each tenant gets a dedicated schema, database user, and its own set of Dovetail instances pointed at the appropriate `--postgres-dsn`. Tenants can share a PostgreSQL server or use dedicated databases for stronger isolation.
-
-For the model, see [Data Isolation](/concepts/namespaces) (including [Scaling](/concepts/namespaces#scaling) for the full menu of scale-out options). For the operational how-to, see [Namespace Management](namespace-management.md).
+Use separate databases, credentials and client endpoints for independent stores. All replicas of one store must share its database. See [Data Isolation](/concepts/namespaces) and [Namespace Management](namespace-management.md) for setup and the limitations of schema-based separation.

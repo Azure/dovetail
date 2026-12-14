@@ -3,29 +3,29 @@
   <rect x="1" y="1" width="558" height="278" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
   <!-- PostgreSQL outer box -->
   <rect x="20" y="16" width="520" height="156" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
-  <text x="280" y="36" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12" font-weight="700" fill="#3b82f6" letter-spacing="0.5">POSTGRESQL DATABASE</text>
-  <!-- schema: prod -->
+  <text x="280" y="36" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12" font-weight="700" fill="#3b82f6" letter-spacing="0.5">POSTGRESQL SERVER</text>
+  <!-- database: prod -->
   <rect x="40" y="48" width="148" height="112" rx="6" fill="#dbeafe" stroke="#93c5fd" stroke-width="1"/>
   <text x="114" y="66" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#1e40af">prod</text>
-  <text x="56" y="82" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">schema: prod</text>
+  <text x="56" y="82" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">schema: public</text>
   <text x="56" y="94" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">user: prod_user</text>
   <line x1="52" y1="102" x2="176" y2="102" stroke="#93c5fd" stroke-width="0.5"/>
   <text x="56" y="118" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/foo = a</text>
   <text x="56" y="134" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/bar = b</text>
   <text x="56" y="150" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/baz = c</text>
-  <!-- schema: staging -->
+  <!-- database: staging -->
   <rect x="206" y="48" width="148" height="112" rx="6" fill="#e0e7ff" stroke="#a5b4fc" stroke-width="1"/>
   <text x="280" y="66" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#4338ca">staging</text>
-  <text x="222" y="82" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">schema: staging</text>
+  <text x="222" y="82" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">schema: public</text>
   <text x="222" y="94" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">user: staging_user</text>
   <line x1="218" y1="102" x2="342" y2="102" stroke="#a5b4fc" stroke-width="0.5"/>
   <text x="222" y="118" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/foo = x</text>
   <text x="222" y="134" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/bar = y</text>
   <text x="222" y="150" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/baz = z</text>
-  <!-- schema: dev -->
+  <!-- database: dev -->
   <rect x="372" y="48" width="148" height="112" rx="6" fill="#ede9fe" stroke="#c4b5fd" stroke-width="1"/>
   <text x="446" y="66" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#6d28d9">dev</text>
-  <text x="388" y="82" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">schema: dev</text>
+  <text x="388" y="82" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">schema: public</text>
   <text x="388" y="94" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">user: dev_user</text>
   <line x1="384" y1="102" x2="508" y2="102" stroke="#c4b5fd" stroke-width="0.5"/>
   <text x="388" y="118" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/foo = 1</text>
@@ -33,11 +33,11 @@
   <text x="388" y="150" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/baz = 3</text>
   <!-- Dovetail instances -->
   <rect x="40" y="194" width="148" height="32" rx="6" fill="#ffffff" stroke="#3b82f6" stroke-width="1"/>
-  <text x="114" y="214" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e293b">--namespace=prod</text>
+  <text x="114" y="214" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e293b">database: prod</text>
   <rect x="206" y="194" width="148" height="32" rx="6" fill="#ffffff" stroke="#3b82f6" stroke-width="1"/>
-  <text x="280" y="214" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e293b">--namespace=staging</text>
+  <text x="280" y="214" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e293b">database: staging</text>
   <rect x="372" y="194" width="148" height="32" rx="6" fill="#ffffff" stroke="#3b82f6" stroke-width="1"/>
-  <text x="446" y="214" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e293b">--namespace=dev</text>
+  <text x="446" y="214" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e293b">database: dev</text>
   <!-- connectors -->
   <line x1="114" y1="160" x2="114" y2="194" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4,3"/>
   <line x1="280" y1="160" x2="280" y2="194" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4,3"/>
@@ -47,5 +47,5 @@
   <text x="280" y="244" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">Dovetail Instance</text>
   <text x="446" y="244" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">Dovetail Instance</text>
   <!-- footer -->
-  <text x="280" y="270" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">Separate schema + user per namespace  |  Strong tenant isolation  |  One namespace per instance</text>
+  <text x="280" y="270" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">Separate database, login and endpoint per store</text>
 </svg>

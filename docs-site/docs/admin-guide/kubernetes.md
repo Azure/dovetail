@@ -5,110 +5,31 @@ title: Kubernetes Integration
 
 # Kubernetes Integration
 
-Dovetail is designed to act as the etcd-compatible backend for Kubernetes clusters. On Kubernetes, the recommended path is the [dovetail-operator](https://github.com/Azure/dovetail-operator) running against a PostgreSQL backend &mdash; either a managed service or a [CloudNativePG](https://cloudnative-pg.io/) cluster in the same Kubernetes cluster. This is the most direct supported path for production.
-
-A hand-rolled `Deployment` is also supported and is documented as an advanced fallback at the end of this page.
-
-## Overview
-
-The operator-first model is built around two custom resources:
-
-- **`DovetailCluster`** &mdash; one per tenant. Each tenant gets its own set of Dovetail pods and (optionally) its own schema/user on a shared PostgreSQL backend.
-- **`PostgresInstance`** &mdash; a reference to an existing PostgreSQL endpoint (for example, a CloudNativePG `Cluster` Service, or a managed Postgres server) that one or more `DovetailCluster`s can share.
-
-For backend choice and trade-offs (managed Postgres, CloudNativePG, distributed Postgres-wire engines), see [PostgreSQL > Overview](/admin-guide/postgresql) and [PostgreSQL > Distributed PostgreSQL Compatibility](/admin-guide/postgresql#distributed-postgresql-compatibility).
-
-## Prerequisites
-
-- A Kubernetes cluster (any conformant distribution).
-- `cert-manager` installed, if you want the operator to issue TLS certificates automatically.
-- A PostgreSQL backend reachable from the cluster. The simplest options are:
-  - **Managed PostgreSQL** &mdash; Azure Database for PostgreSQL Flexible Server, AWS RDS, or Google Cloud SQL.
-  - **CloudNativePG** &mdash; a Kubernetes-native PostgreSQL operator.
-
-## Installing CloudNativePG (optional)
-
-If you do not have a managed Postgres backend, install CloudNativePG and create a `Cluster` resource. See the [CloudNativePG documentation](https://cloudnative-pg.io/documentation/) for the canonical install and `Cluster` examples. The resulting Service (typically `<cluster>-rw.<ns>.svc`) is what `DovetailCluster` will connect to.
-
-## Installing dovetail-operator
-
-Follow the install instructions in the [dovetail-operator README](https://github.com/Azure/dovetail-operator#installation). Once the operator is running, you can create `PostgresInstance` and `DovetailCluster` resources.
-
-## Skeleton Manifests
-
-The samples below are illustrative only &mdash; refer to the operator's [`config/samples/`](https://github.com/Azure/dovetail-operator/tree/main/config/samples) directory for the authoritative, up-to-date schema and additional fields.
-
-### Shared PostgresInstance
-
-Define a reusable backend that multiple tenants can share. The admin secret lives in the operator namespace (default `dovetail-system`).
-
-```yaml
-apiVersion: dovetail.azure.com/v1alpha1
-kind: PostgresInstance
-metadata:
-  name: shared-pg
-spec:
-  host: my-pg-cluster-rw.cnpg.svc   # CNPG Service or managed-PG hostname
-  port: 5432
-  sslMode: require
-  adminCredentialsRef: shared-pg-admin-creds
-  defaultDatabase: postgres
-```
-
-### Per-tenant DovetailCluster (shared backend)
-
-One `DovetailCluster` per tenant; the operator provisions the per-tenant schema and user on the shared `PostgresInstance`.
-
-```yaml
-apiVersion: dovetail.azure.com/v1alpha1
-kind: DovetailCluster
-metadata:
-  name: tenant-acme
-  namespace: dovetail
-spec:
-  image: ghcr.io/azure/dovetail:latest
-  postgres:
-    provider: shared
-    shared:
-      instanceRef: shared-pg
-  tls:
-    mode: auto
-  expose:
-    serviceType: ClusterIP
-```
-
-### Per-tenant DovetailCluster (external/dedicated backend)
-
-For strongest blast-radius isolation, give a tenant its own backend (managed PG, dedicated CNPG cluster, etc.) via `provider: external`. See the [external sample](https://github.com/Azure/dovetail-operator/blob/main/config/samples/dovetailcluster_sample.yaml) for the full spec.
-
-## Per-Tenant Isolation Patterns
-
-Dovetail's per-namespace schema model (see [Data Isolation](/concepts/namespaces)) composes naturally with `DovetailCluster`:
-
-- **Shared backend, schema-per-tenant** &mdash; one `PostgresInstance`, one `DovetailCluster` per tenant. Lowest cost, light isolation. The operator owns schema/user lifecycle.
-- **Dedicated backend per tenant** &mdash; one `PostgresInstance` (or `provider: external`) per tenant. Strongest blast-radius isolation; appropriate for noisy-neighbor-sensitive or regulated tenants.
-- **Schema-based sharding** &mdash; for very large tenants, see [Data Isolation > Scaling](/concepts/namespaces#scaling) and the Citus notes in [Distributed PostgreSQL Compatibility](/admin-guide/postgresql#distributed-postgresql-compatibility).
+Use Dovetail as an external etcd-compatible endpoint for kube-apiserver or K3s. The repository's `docker-compose.k8s.yml` and `docker-compose.k3s.yml` show how each control plane connects over mTLS. The [local verification](#local-verification) steps run these stacks with PostgreSQL.
 
 ## Pointing kube-apiserver and K3s at Dovetail
 
-The operator exposes each `DovetailCluster` via a Service. Point your Kubernetes control plane at that Service on port `3379`.
+Start PostgreSQL and Dovetail before the control plane. The endpoint must be reachable and resolvable during bootstrap, before the new cluster has DNS or Service routing. The Compose examples use `dovetail-server` on the shared Docker network. Elsewhere, substitute a reachable address covered by the server certificate and mount the CA certificate, client certificate and client key in the control-plane container.
 
-**kubeadm:**
+Add these arguments to **kube-apiserver**:
 
-```bash
-kube-apiserver \
-  --etcd-servers="http://<dovetailcluster-service>.<namespace>.svc:3379" \
-  ...
+```text
+--etcd-servers=https://dovetail-server:3379
+--etcd-cafile=/etc/dovetail/certs/ca.crt
+--etcd-certfile=/etc/dovetail/certs/client.crt
+--etcd-keyfile=/etc/dovetail/certs/client.key
 ```
 
-**K3s:**
+For **K3s**, add these arguments to `k3s server`:
 
-```bash
-curl -sfL https://get.k3s.io | sh -s - server \
-  --datastore-endpoint="http://<dovetailcluster-service>.<namespace>.svc:3379"
+```text
+--datastore-endpoint=https://dovetail-server:3379
+--datastore-cafile=/etc/dovetail/certs/ca.crt
+--datastore-certfile=/etc/dovetail/certs/client.crt
+--datastore-keyfile=/etc/dovetail/certs/client.key
 ```
 
-For TLS, configure the appropriate `--etcd-cafile`/`--etcd-certfile`/`--etcd-keyfile` flags (kubeadm) using the certs issued by the operator. See [TLS & Security](/admin-guide/tls-security).
+See [TLS & Security](tls-security.md) for server configuration. Use an independent store for each Kubernetes cluster.
 
 ## Kubernetes Probes
 
@@ -138,13 +59,17 @@ readinessProbe:
   periodSeconds: 5
 ```
 
-The operator wires these probes into the managed Pods automatically.
+Neither probe establishes database readiness. Check actual API operations separately.
 
-## Manual Deployment (advanced)
+## Manual Deployment
 
-If you cannot run the operator &mdash; for example, restricted-cluster environments or air-gapped clusters &mdash; you can deploy Dovetail with plain manifests. This path is supported but is not the recommended production posture: you are responsible for schema bootstrap, tenant lifecycle, and certificate rotation.
+These example manifests run Dovetail in an **existing** hosting cluster. Use `kubectl` with permission to create the resources in one namespace. Provide a reachable PostgreSQL database, a role with DDL privileges in `public`, and an image containing both `/dovetail` and `/dovetail-ctl`. Pin the same image version for the Job and Deployment.
+
+The example uses plaintext client and peer listeners on an isolated IPv4 network. Restrict access to both ports before deploying. To use the HTTPS control-plane flags above, mount certificates, add the [mTLS flags](tls-security.md#mutual-tls-mtls), and switch to the TCP probes above. A `ClusterIP` is reachable only where the hosting cluster's Service network is routed.
 
 ### Secret for PostgreSQL DSN
+
+Replace the connection details and apply this Secret first. The example requires PostgreSQL to accept TLS connections.
 
 ```yaml
 apiVersion: v1
@@ -160,8 +85,7 @@ stringData:
 
 A new database must be set up once before Dovetail will start. Run
 `dovetail-ctl db fencing-init` as a one-off Job before the first deploy. Do
-not run it as an initContainer: it must run while no Dovetail pods are
-running. Running it again on a database that is already set up is safe. See
+not run it as an initContainer: it must run with every Dovetail process and other writer stopped. `--confirm-offline` is your confirmation, not a check. Existing fencing metadata is validated rather than reset. See
 [Revision Fencing](../operations/revision-fencing.md) for details.
 
 ```yaml
@@ -170,7 +94,7 @@ kind: Job
 metadata:
   name: dovetail-fencing-init
 spec:
-  backoffLimit: 2
+  backoffLimit: 0
   template:
     spec:
       restartPolicy: Never
@@ -182,18 +106,22 @@ spec:
           - db
           - fencing-init
           - --confirm-offline
-          - --dsn=$(POSTGRES_DSN)
+          - --dsn=$(DOVETAIL_POSTGRES_DSN)
         env:
         - name: GOLANG_PROTOBUF_REGISTRATION_CONFLICT
           value: warn
-        - name: POSTGRES_DSN
+        - name: DOVETAIL_POSTGRES_DSN
           valueFrom:
             secretKeyRef:
               name: dovetail-secrets
               key: postgres-dsn
 ```
 
-Wait for the Job to finish before you create the Deployment.
+Apply the Job, then wait for successful completion before creating the Deployment:
+
+```bash
+kubectl wait --for=condition=complete job/dovetail-fencing-init --timeout=5m
+```
 
 ### Deployment
 
@@ -218,7 +146,6 @@ spec:
       - name: dovetail
         image: ghcr.io/azure/dovetail:latest
         args:
-          - --postgres-dsn=$(POSTGRES_DSN)
           - --grpc-address=$(POD_IP):50051
           - --mem-limit=858993459   # about 80% of the 1Gi memory limit
         ports:
@@ -231,7 +158,7 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: status.podIP
-        - name: POSTGRES_DSN
+        - name: DOVETAIL_POSTGRES_DSN
           valueFrom:
             secretKeyRef:
               name: dovetail-secrets
@@ -251,7 +178,8 @@ spec:
 
 Notes on this manifest:
 
-- With more than one replica, one pod is the leader for revisions and the others forward writes to it on `--grpc-address`. Each pod must set it to its own pod IP, as shown. The default `127.0.0.1:50051` only works for a single instance.
+- With more than one replica, one pod is the leader for revisions and the others forward writes to it on `--grpc-address`. Each pod uses its own IP because the default `127.0.0.1:50051` is unreachable from other pods.
+- Set `--postgres-max-connections` per pod to fit the database connection budget, including extra pods during a rolling update.
 - Port 50051 has no authentication unless both `--client-cert-auth` and `--trusted-ca-key` are set. Use a NetworkPolicy so only Dovetail pods can reach it. See [TLS & Security](/admin-guide/tls-security#intra-cluster-tls).
 - The automatic Go memory limit is never lower than 6 GiB. In a smaller container, set `--mem-limit` to about 80% of the container memory limit, as shown. Otherwise the pod can be OOM-killed.
 - The probes above are for a server without TLS. See [Kubernetes Probes](#kubernetes-probes) for TLS.
@@ -273,36 +201,47 @@ spec:
   type: ClusterIP
 ```
 
-For multi-tenant manual setups, deploy one such `Deployment`+`Service` per tenant with a tenant-specific `--postgres-dsn`, and provision the schema/user manually following [Namespace Management](/admin-guide/namespace-management).
+For separate stores, give each its own database, Secret, Job, Deployment and Service. Use distinct namespaces or unique names and selectors. See [Namespace Management](namespace-management.md).
 
 ## Local Verification
 
-You can test these integrations locally using the provided Docker Compose files. **Pick one** Kubernetes flavor &mdash; only K3s _or_ kubeadm may run against Dovetail at a time, since both publish a control plane on the same shared `dovetail-net` network.
+From a repository checkout, use a disposable Linux Docker environment with Compose v2 (`--wait`), Make, Go 1.27.2 or later to build `dovetail-ctl`, curl and standard shell tools. K3s requires privileged containers. Install `kubectl` for the manual checks. Free host ports `3379`, `50051`, `5432`, `6060` and the control-plane ports (`6444` for kubeadm or `6443` and `6444` for K3s). Run only one control plane against the database at a time.
 
-The quickest path is `make e2e-kubeadm` or `make e2e-k3s`, which create the certificates, start everything, check the cluster, and tear it down. To run the steps by hand:
+Run `make e2e-kubeadm` or `make e2e-k3s` to generate certificates, build the image, start the stacks, check the API and tear down. These targets remove test volumes. The separate `.github/workflows/kubernetes-compat.yml` matrix targets kubeadm v1.35.8, v1.36.4 and v1.37.0, with `EtcdRangeStream` both enabled and disabled on v1.37.0.
 
-1.  **Create certificates**: `docker-compose.dovetail.yml` mounts `./certs` and needs `ca.crt`, `ca.key`, `server.crt`, and `server.key` there. Run `make _e2e-certs` to create them (it does nothing if `./certs/ca.crt` already exists).
-2.  **Start Dovetail**: `docker compose -f docker-compose.dovetail.yml up -d`
-3.  **Start Kubernetes (choose one)**:
-    - K3s: `docker compose -f docker-compose.k3s.yml up -d`
-    - kubeadm: `docker compose -f docker-compose.k8s.yml up -d`
-
-Once started, use the generated kubeconfig to access your cluster.
+To leave the cluster running for inspection, start with fresh test volumes:
 
 ```bash
-export KUBECONFIG=$(pwd)/kubeconfig/config
-kubectl get nodes
+mkdir -p kubeconfig
+make _e2e-certs
+docker compose -f docker-compose.dovetail.yml up -d --build --wait
+curl -fsS --http1.1 --cacert ./certs/ca.crt --cert ./certs/client.crt \
+  --key ./certs/client.key https://localhost:3379/health
 ```
 
-Tear down with `docker compose -f <file> down -v` (always pass `-v` to remove volumes) before switching flavors or re-running.
+`make _e2e-certs` skips generation if `./certs/ca.crt` exists. Check for matching `ca`, `server` and `client` certificate/key pairs. The Dovetail stack runs the offline `fencing-init` service before starting the server.
+
+Choose one file, start the control plane and wait for `./kubeconfig/config` to be written and the API to respond:
+
+```bash
+stack=docker-compose.k8s.yml  # or docker-compose.k3s.yml
+docker compose -f "$stack" up -d
+kubectl --kubeconfig=./kubeconfig/config get ns default
+```
+
+The kubeadm stack runs control-plane components without worker nodes. For K3s, also run `kubectl --kubeconfig=./kubeconfig/config get nodes`. Before switching flavors or repeating the run, remove both stacks and their test data:
+
+```bash
+docker compose -f "$stack" down -v
+docker compose -f docker-compose.dovetail.yml down -v
+```
 
 ## Diagnosing gRPC connection-age NotReady
 
-Dovetail gracefully retires each client gRPC connection after
-`--grpc-max-connection-age` (default `1h`, see
-[Configuration](/admin-guide/configuration)). When the `kube-apiserver` etcd
-client's connection is rotated, its watches are re-established. If that
-reconnection misbehaves at scale, nodes can drift to `NotReady`.
+Dovetail configures gRPC connection rotation with `--grpc-max-connection-age`
+(default `1h`) and `--grpc-max-connection-age-grace` (default `5m`; see
+[Configuration](/admin-guide/configuration)). The diagnostic below checks
+whether watches recover and nodes stay ready across rotations.
 
 To reproduce and investigate this locally, a **manual, opt-in** diagnostic boots
 a real kubeadm control plane plus three worker kubelets backed by Dovetail with a

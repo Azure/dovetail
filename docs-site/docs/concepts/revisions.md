@@ -5,17 +5,17 @@ sidebar_position: 2
 
 # Revisions
 
-Every mutation in Dovetail receives a globally unique, monotonically increasing **revision number**. Revisions are the foundation for consistent reads, historical queries, and [watch](/concepts/watches) streams. This model follows [etcd's revision system](https://etcd.io/docs/v3.5/learning/data_model/), with one difference: revisions always increase, but they can skip numbers. Gaps appear when a new leader takes over revision allocation, or when an allocation fails. Don't assume revision N+1 exists.
+A **revision** identifies a point in the history of a store. A transaction can change several keys at one revision. Revisions increase, but not every number has an event: a write can abort, a watch can allocate a start fence, or a new leader can retire unused numbers from a reservation. On a fresh database the initial revision is 1 and the first allocation starts at 2.
 
 <img src="/img/revision-timeline.svg" alt="Revision Timeline" style={{maxWidth: '100%', margin: '24px 0'}} />
 
 ## Revision Fields
 
-Every key-value pair carries metadata that tracks its lifecycle through revisions:
+A range response has a header revision. Each key has its own creation and modification revisions, which can be older than that header.
 
 | Field | Description |
 |-------|-------------|
-| **Revision** | The global store revision at which a specific event occurred. |
+| **Header.Revision** | For a unary range read, the acquired store revision, even when the request asks for older data. |
 | **CreateRevision** | The revision when this key was created (resets if the key is deleted and re-created). |
 | **ModRevision** | The revision of the most recent modification to this key. |
 | **Version** | A per-key counter that starts at 1 on creation and increments with each update. Resets to 1 if the key is deleted and re-created. |
@@ -23,11 +23,11 @@ Every key-value pair carries metadata that tracks its lifecycle through revision
 ## Example
 
 ```text
-Put /foo = "a"  (rev 1)
-  → CreateRevision=1, ModRevision=1, Version=1
+Put /foo = "a"  (rev 2)
+  → CreateRevision=2, ModRevision=2, Version=1
 
 Put /foo = "b"  (rev 5)
-  → CreateRevision=1, ModRevision=5, Version=2
+  → CreateRevision=2, ModRevision=5, Version=2
 
 Delete /foo     (rev 8)
   → key removed
@@ -48,11 +48,9 @@ etcdctl --endpoints=localhost:3379 get /foo
 etcdctl --endpoints=localhost:3379 get /foo --rev=5
 ```
 
-This matters for distributed systems that need consistent, point-in-time snapshots — for example, Kubernetes uses revision-based reads to implement its watch cache and list operations.
-
 ## Revisions and Watches
 
-[Watches](/concepts/watches) use revisions as cursors. A client can start watching from a specific revision to receive all events that occurred after that point. If a client disconnects, it can resume from its last seen revision without missing events.
+[Watches](/concepts/watches) use revisions as cursors. A positive start revision is **inclusive**: starting at 5 includes matching events at 5. After fully processing revision 5, resume at 6. If you processed only part of revision 5, restarting at 6 could skip events. If the required history is no longer available, take a fresh snapshot and start watching from the snapshot revision plus one.
 
 ```bash
 # Watch all changes from revision 5 onward
@@ -61,6 +59,6 @@ etcdctl --endpoints=localhost:3379 watch /foo --rev=5
 
 ## Revisions and Compaction
 
-Over time, the revision history grows. [Compaction](/concepts/compaction) removes superseded revisions up to a specified point to reclaim storage. After compaction, historical reads at revisions before the compacted revision will fail.
+Over time, the revision history grows. [Compaction](/concepts/compaction) sets a lower bound on history. Reads below the compacted revision fail; reads at the boundary are still allowed.
 
 See the [etcd revisions documentation](https://etcd.io/docs/v3.5/learning/data_model/) for more details on the revision model.

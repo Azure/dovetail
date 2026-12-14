@@ -5,27 +5,25 @@ sidebar_position: 7
 
 # Data Isolation
 
-Dovetail provides data isolation at the PostgreSQL level using schemas and database users. Each tenant or environment gets its own PostgreSQL schema and dedicated database user, giving it an isolated key-value store, revision history, leases, and watches within a shared PostgreSQL cluster.
+A Dovetail endpoint serves one keyspace backed by the PostgreSQL database selected by its DSN. Use separate stores for independent Kubernetes clusters, environments or teams. Keys such as `/prod/app` and `/dev/app` in one store share revision history and are accessible through the same API.
 
 ## How Data Isolation Works
 
-- **Schema-level isolation** — Each tenant uses a dedicated PostgreSQL schema. Tables, indexes, and data are completely separate from other tenants.
-- **Separate database user** — Each tenant is configured with its own PostgreSQL user, providing access control at the database level. A tenant's user can only access its own schema.
-- **DSN-based configuration** — Each Dovetail instance connects using a tenant-specific PostgreSQL DSN, which contains the credentials for that tenant's database user.
-- **Shared PostgreSQL cluster** — All tenants run on the same PostgreSQL cluster, sharing compute and storage resources while maintaining strong isolation through schemas and users.
+- **Database** — Give each store its own database with Dovetail tables in `public`. Its keys, leases and revision state are independent of other databases.
+- **Login** — Give each store a separate PostgreSQL role and restrict database connection and object privileges. A role's `search_path` selects where unqualified names resolve; it does not enforce access control.
+- **Endpoint** — Run a separate set of Dovetail instances for each store. Route clients only to their intended set and restrict access with network policy and [mTLS](/admin-guide/tls-security). Dovetail does not implement etcd per-key authorization.
+
+Revision fencing checks that protected tables resolve to a single schema. Some startup checks query the `public` schema explicitly, and PostgreSQL notification channels are database-wide. Separate schemas in one database should not be treated as independent tenant boundaries.
+
+<img src="/img/namespaces.svg" alt="Production, staging and development use separate databases, roles and Dovetail instances on one PostgreSQL server" />
 
 ## Scaling
 
-- **Scale out** — Add more Dovetail instances to support more tenants. Since each tenant uses a separate schema, this scales naturally without contention.
-- **Scale up** — Increase Dovetail or PostgreSQL resources (CPU, memory, IOPS) to improve performance.
-- **Multiple PostgreSQL databases** — Tenants can also be spread across separate PostgreSQL databases or servers for stronger resource isolation.
-- **Distributed SQL** — Compatible with PostgreSQL-wire-compatible distributed engines such as [Citus](https://www.citusdata.com/), [CockroachDB](https://www.cockroachlabs.com/), [YugabyteDB](https://www.yugabyte.com/), and other Postgres-compatible backends. See [PostgreSQL > Distributed PostgreSQL Compatibility](/admin-guide/postgresql#distributed-postgresql-compatibility) for backend-specific caveats and [PostgreSQL > Required Features](/admin-guide/postgresql#required-postgresql-features) for the feature set Dovetail relies on.
-- **Kubernetes operator** — The [dovetail-operator](https://github.com/Azure/dovetail-operator) automates tenant provisioning, schema creation, and lifecycle management on Kubernetes.
+- Add Dovetail replicas using the same database for redundancy within one store. Followers forward writes to the revision leader. See [Multi-Instance Deployment](/admin-guide/deployment#multi-instance-deployment).
+- Size PostgreSQL for the aggregate workload. Databases on the same server share CPU, memory, I/O and connection capacity. Move busy stores to separate servers when they need independent resources.
 
 ## Use Cases
 
-- **Multi-cluster Kubernetes** — Each Kubernetes cluster uses its own schema, all backed by the same PostgreSQL cluster. Schema isolation ensures one cluster's data never leaks into another.
-- **Environment isolation** — Separate `prod`, `staging`, and `dev` environments with strong isolation guarantees, without provisioning separate databases.
-- **Multi-tenant services** — Provide independent etcd-compatible stores to different teams or applications with database-level access control per tenant.
+For example, run production and staging Kubernetes control planes against different Dovetail endpoints and databases. Each can use the same `/registry/` key prefix without overwriting the other's objects. The same pattern applies to teams that need independent etcd-compatible stores.
 
-For setup details, see the [Configuration](/admin-guide/configuration) and [Namespace Management](/admin-guide/namespace-management) guides.
+For setup details, see [Configuration](/admin-guide/configuration) and [Namespace Management](/admin-guide/namespace-management).
