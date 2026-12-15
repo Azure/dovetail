@@ -9,16 +9,19 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/Azure/dovetail/pkg/logger"
-
 	gopsnet "github.com/shirou/gopsutil/v4/net"
 	"github.com/shirou/gopsutil/v4/process"
+
+	"github.com/Azure/dovetail/pkg/logger"
 )
 
 const categoryProcess = "process"
 
 // ProcessSnapshot is the JSON-serializable process-level resource metrics.
 type ProcessSnapshot struct {
+	// Omit unavailable OS measurements from Prometheus without changing the JSON API.
+	rssAvailable, cpuAvailable, diskAvailable, networkAvailable bool
+
 	Timestamp time.Time `json:"ts"`
 
 	// CPU
@@ -90,13 +93,16 @@ func (c *AdminCollector) collectProcessStats() {
 	// --- gopsutil process stats (RSS, CPU, disk I/O) ---
 	if c.proc != nil {
 		if rss, err := c.proc.MemoryInfo(); err == nil && rss != nil {
+			snap.rssAvailable = true
 			snap.RSSB = rss.RSS
 		}
 		// Zero-sleep interval: reads /proc/self/stat cheaply.
 		if pct, err := c.proc.Percent(0); err == nil {
+			snap.cpuAvailable = true
 			snap.CPUPercent = pct
 		}
 		if io, err := c.proc.IOCounters(); err == nil && io != nil {
+			snap.diskAvailable = true
 			snap.DiskReadBytes = io.ReadBytes
 			snap.DiskWriteBytes = io.WriteBytes
 		}
@@ -105,6 +111,7 @@ func (c *AdminCollector) collectProcessStats() {
 	// --- gopsutil system-wide network I/O ---
 	// false = aggregate across all interfaces
 	if counters, err := gopsnet.IOCounters(false); err == nil && len(counters) > 0 {
+		snap.networkAvailable = true
 		snap.NetSentBytes = counters[0].BytesSent
 		snap.NetRecvBytes = counters[0].BytesRecv
 	}
@@ -113,6 +120,7 @@ func (c *AdminCollector) collectProcessStats() {
 	if err != nil {
 		return
 	}
+	c.metrics.publish(categoryProcess, snap.Timestamp, snap)
 	if err := c.store.WriteSnapshot(categoryProcess, data); err != nil {
 		logger.Debug("admin collector: failed to write process stats", "error", err)
 	}

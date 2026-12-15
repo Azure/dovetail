@@ -30,7 +30,7 @@ Supply exactly one source. Each empty DSN flag falls back to its own environment
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
 | `--port` | `DOVETAIL_PORT` | `3379` | Public gRPC/HTTP port. The CLI listens on all interfaces (`:port`). |
-| `--pprof-port` | `DOVETAIL_PPROF_PORT` | `6060` | HTTP port for pprof and admin. Use `--pprof-port=` to disable this listener; an empty environment variable is ignored. |
+| `--pprof-port` | `DOVETAIL_PPROF_PORT` | `6060` | HTTP port for pprof, admin and `/metrics`. Use `--pprof-port=` to disable this listener; an empty environment variable is ignored. |
 | `--pprof-address` | `DOVETAIL_PPROF_ADDRESS` | `localhost` | Address for pprof/admin server to bind to. |
 
 ### Backend Flags
@@ -58,8 +58,8 @@ Supply both `--cert-file` and `--key-file` to enable public TLS. If either is mi
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--admin-ui` | `DOVETAIL_ADMIN_UI` | `true` | Enable the embedded admin dashboard on the pprof port. |
-| `--pg-health-enabled` | `DOVETAIL_PG_HEALTH_ENABLED` | `true` | Collect PostgreSQL health data for the admin Database tab. |
+| `--admin-ui` | `DOVETAIL_ADMIN_UI` | `true` | Enable admin collection, the dashboard and the [Prometheus endpoint](monitoring.md#prometheus-and-grafana) on the pprof port. |
+| `--pg-health-enabled` | `DOVETAIL_PG_HEALTH_ENABLED` | `true` | Collect PostgreSQL health data for the dashboard and `/metrics`. |
 | `--pg-host-metrics-enabled` | `DOVETAIL_PG_HOST_METRICS_ENABLED` | `true` | Collect host CPU, memory, disk, and network metrics through the PostgreSQL `system_stats` extension. Ignored when `--pg-health-enabled=false`. |
 | `--admin-metrics-dir` | `DOVETAIL_ADMIN_METRICS_DIR` | `/tmp/dovetail-admin-metrics` | Directory for admin metrics storage. |
 | `--admin-metrics-max-disk` | `DOVETAIL_ADMIN_METRICS_MAX_DISK` | `67108864` | Maximum disk for admin metrics store in bytes (64 MB). |

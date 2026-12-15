@@ -1405,27 +1405,8 @@ func runServer(cmd *cobra.Command, args []string) error {
 	// Flag values already include env-var overrides from PersistentPreRunE.
 	var pprofServer *http.Server
 	if pprofPort != "" {
-		mux := http.NewServeMux()
-
-		// Register pprof handlers (normally on DefaultServeMux via net/http/pprof init)
-		mux.HandleFunc("/debug/pprof/", http.DefaultServeMux.ServeHTTP)
-
-		// Register admin dashboard handler if enabled
+		mux := newAdminMux(server, opts.AdminEnabled)
 		if opts.AdminEnabled {
-			adminHandler := admin.NewHandler(server.GetAdminStore())
-			adminHandler.SetMaintenanceStatusFunc(server.GetMaintenanceStatus)
-			adminHandler.SetPendingCompactionCountFunc(func(ctx context.Context) (any, error) {
-				return server.CountPendingCompactionRows(ctx)
-			})
-			mux.Handle("/admin/", adminHandler)
-			// Redirect root to admin dashboard for convenience
-			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/" {
-					http.Redirect(w, r, "/admin/", http.StatusFound)
-					return
-				}
-				http.NotFound(w, r)
-			})
 			logger.Info("Admin dashboard enabled", "url", fmt.Sprintf("http://%s:%s/admin/", pprofAddress, pprofPort))
 		}
 
@@ -1468,6 +1449,33 @@ func runServer(cmd *cobra.Command, args []string) error {
 	}
 	logger.Info("Server shutdown complete")
 	return nil
+}
+
+func newAdminMux(s *server.Server, enabled bool) *http.ServeMux {
+	mux := http.NewServeMux()
+
+	// Register pprof handlers (normally on DefaultServeMux via net/http/pprof init)
+	mux.HandleFunc("/debug/pprof/", http.DefaultServeMux.ServeHTTP)
+
+	// Register admin dashboard handler if enabled
+	if enabled {
+		adminHandler := admin.NewHandler(s.GetAdminStore())
+		adminHandler.SetMaintenanceStatusFunc(s.GetMaintenanceStatus)
+		adminHandler.SetPendingCompactionCountFunc(func(ctx context.Context) (any, error) {
+			return s.CountPendingCompactionRows(ctx)
+		})
+		mux.Handle("/admin/", adminHandler)
+		mux.HandleFunc("/metrics", s.ServeMetrics)
+		// Redirect root to admin dashboard for convenience
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				http.Redirect(w, r, "/admin/", http.StatusFound)
+				return
+			}
+			http.NotFound(w, r)
+		})
+	}
+	return mux
 }
 
 func validateLatestDirectRangeEncodingConfig() error {

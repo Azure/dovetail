@@ -97,15 +97,18 @@ kill -USR1 $(pidof dovetail)
 ## Key Metrics
 
 ### Application Metrics
-Monitor these indicators to track Dovetail's health.
+`GET /metrics` on the admin port returns [Prometheus text](#prometheus-and-grafana).
+The dashboard and Prometheus use the same samples.
 
-| Metric | Source |
-|:---|:---|
-| Request Latency | Admin `rpc` snapshot and [sampled slow operations](#slow-operations) |
-| Active public gRPC connections | Admin `grpcconn.active_conns` |
-| PostgreSQL pool pressure | Admin `pool` snapshot: compare `acquired_conns`, `idle_conns`, and `total_conns` per pool |
-| Goroutine Count | pprof endpoint |
-| Watch Subscriptions | Admin `watch.active_watchers` |
+| Measurement | Prometheus | Admin JSON |
+|:---|:---|:---|
+| RPC latency by method | `dovetail_rpc_duration_seconds{method="Range",quantile="0.99"}` | `rpc.methods[].p99_ms` (milliseconds) |
+| Completed RPCs and errors | `dovetail_rpc_requests_total`, `dovetail_rpc_errors_total` | `rpc.methods[].count`, `rpc.methods[].errors` |
+| Public gRPC connections | `dovetail_grpc_active_connections` | `grpcconn.active_conns` |
+| Acquired read connections | `dovetail_pool_connections{pool="read",state="acquired"}` | `pool.read.acquired_conns` |
+| Goroutines | `dovetail_process_goroutines` | `process.goroutines` |
+| Watch subscriptions | `dovetail_watch_active_watchers` | `watch.active_watchers` |
+| Blocked subscriptions | `dovetail_watch_blocked_watchers` | `watch.blocked_watchers` |
 
 ### Admin API
 
@@ -113,6 +116,7 @@ The admin dashboard and JSON API use the separate plain HTTP pprof listener (def
 
 | Endpoint | Description |
 |:---|:---|
+| `/metrics` | Latest samples in Prometheus text format 0.0.4 |
 | `/admin/` | Admin dashboard (web UI) |
 | `/admin/api/metrics` | Current metrics snapshot |
 | `/admin/api/metrics/history?category=rpc&duration=5m` | Recent snapshots. `category` is required; `duration` defaults to 5 minutes and is capped at 24 hours. |
@@ -127,8 +131,6 @@ curl http://localhost:6060/admin/api/pg/health
 Both snapshot APIs depend on the admin store opening successfully in `--admin-metrics-dir`. Missing categories are omitted; HTTP 200 with `{}` is possible. PostgreSQL collection also requires `--pg-health-enabled=true` (default). Categories refresh at different rates (5 or 30 seconds, with features detected at startup). Check sample timestamps (`ts`) for freshness.
 
 Check `pg_features` when database metrics are missing. Slow-query statistics depend on `pg_stat_statements`, host statistics require `--pg-host-metrics-enabled=true` and `system_stats`, and detailed bloat measurements depend on access to `pgstatindex` and `pgstattuple_approx`. For maintenance activity, check the leader's `maintenance cycle starting` and action completion or failure logs.
-
-Dovetail does not have a built-in Prometheus `/metrics` endpoint. Use the admin API, logs, and external exporters instead.
 
 ### Watch Metrics
 
@@ -278,22 +280,71 @@ Custom resource mixes, namespace skew, failed writes, or different rates change
 the estimate. No write-QPS, churn, read, or lease defaults are changed by watch scope.
 
 ### PostgreSQL Metrics
-Database health is critical for Dovetail performance.
+The PostgreSQL health collector supplies these metrics when `--pg-health-enabled=true`.
 
-| Metric | Query |
-|:---|:---|
-| Connection Count | `SELECT count(*) FROM pg_stat_activity` |
-| Committed transactions | `SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()` (calculate the change per second) |
-| Table size including indexes | `SELECT pg_total_relation_size('kv_latest')` |
+| Measurement | Prometheus | Source |
+|:---|:---|:---|
+| Connections to the current database | `dovetail_postgres_connections` | `pg_stat_activity` filtered by database |
+| Committed transactions | `dovetail_postgres_transactions_committed_total` | `pg_stat_database.xact_commit` for the current database |
+| Database size | `dovetail_postgres_database_size_bytes` | `pg_database_size(current_database())` |
+| Table size including indexes | `dovetail_postgres_table_size_bytes{table="kv_latest"}` | `pg_total_relation_size` summed over leaf relations |
+
+Dovetail replicas using the same database can report the same PostgreSQL counters.
+Use one target per database for these queries rather than summing across replicas.
+WAL and checkpoint counters apply to the PostgreSQL server as a whole.
 
 ## Monitoring Stack
 
 ### Prometheus and Grafana
-Dovetail does not export Prometheus metrics itself. We recommend using exporters to feed data into Prometheus.
 
-1.  **PostgreSQL Exporter**: Monitor database performance.
-2.  **Process Exporter**: Track CPU and memory for the Dovetail process.
-3.  **Blackbox Exporter**: Probe the `/health` endpoint to check that the process is up.
+```bash
+curl -fsS http://localhost:6060/metrics
+```
+
+For Prometheus running on the same host:
+
+```yaml
+scrape_configs:
+  - job_name: dovetail
+    scrape_interval: 15s
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['localhost:6060']
+```
+
+The endpoint shares the unauthenticated HTTP listener with pprof and the dashboard.
+For remote scraping, restrict access to that listener. It is not the etcd client port.
+`--admin-ui=false` removes the route. If the admin store cannot open, requests
+return HTTP 503. On startup the first scrape may have no samples yet.
+
+The collectors format the latest samples in memory. Scraping does not run SQL,
+read the admin store or reset the RPC sampling window. Most application statistics
+and PostgreSQL activity refresh every five seconds. Keyspace scans and table sizes
+run every 30 seconds. A slow query can delay the next update. The timestamp gauge
+reports when each category was sampled, not the time of the HTTP request.
+
+| PromQL | Meaning |
+|:---|:---|
+| `rate(dovetail_rpc_requests_total[5m])` | Completed RPCs per second by method and instance |
+| `dovetail_pool_connections{state="acquired"} / ignoring(state) dovetail_pool_max_connections` | Fraction of each pool's connection limit in use |
+| `rate(dovetail_watch_stream_failures_total[5m])` | Failed watch streams per second by reason |
+| `time() - dovetail_metrics_snapshot_timestamp_seconds{category="watch"}` | Age of the watch sample in seconds |
+
+**Latency:** The collector calculates the mean and p50, p95 and p99 from at most
+1,024 new observations per method per collection. These are gauges in seconds,
+not cumulative histogram buckets. Idle methods omit latency samples. Do not use
+`histogram_quantile()` or average percentiles across replicas. Scraping less often
+than collection can miss individual windows.
+
+**Counters and gauges:** Use `rate()` on counters ending in `_total`. RPC counts
+can resume from a stored snapshot after restart. Counts for currently registered
+watches, such as `dovetail_watch_events_delivered`, can decrease when watches close.
+See [Watch Metrics](#watch-metrics) for their meaning.
+
+The endpoint also reports command queue, revision, compaction, partition, range,
+keyspace, process and PostgreSQL health statistics. The `HELP` and `TYPE` lines
+describe each metric. Labels do not contain keys, SQL, client addresses, individual
+partition names or watch IDs. Use the dashboard for those details.
 
 ### Log Aggregation
 Send your logs to a central system like ELK or Loki.

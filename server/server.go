@@ -835,6 +835,7 @@ func (s *Server) Open(ctx context.Context) (openErr error) {
 				if concreteStore, ok := s.store.(*Store); ok {
 					if pgBackend, ok := concreteStore.backend.(*postgres.Backend); ok {
 						s.pgHealthCollector = NewPGHealthCollector(store, pgBackend)
+						s.pgHealthCollector.metrics = &s.adminCollector.metrics
 						s.pgHealthCollector.SetHostMetricsEnabled(s.opts.PGHostMetricsEnabled)
 						s.pgHealthCollector.Start(ctx)
 					}

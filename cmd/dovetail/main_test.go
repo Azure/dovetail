@@ -5,6 +5,8 @@ package main
 
 import (
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -992,4 +994,26 @@ func TestResolvePostgresDSN_ConflictDSNEnvAndFileFlag(t *testing.T) {
 // undisturbed.
 func TestDefaultWatcherEventBufferSize_Is512(t *testing.T) {
 	require.Equal(t, 512, defaultWatcherEventBufferSize)
+}
+
+func TestAdminMetricsRoute(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name    string
+		enabled bool
+		path    string
+		want    int
+	}{
+		{"disabled", false, "/metrics", http.StatusNotFound},
+		{"store unavailable", true, "/metrics", http.StatusServiceUnavailable},
+		{"exact path", true, "/metrics/", http.StatusNotFound},
+		{"existing JSON endpoint", true, "/admin/api/metrics", http.StatusOK},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			w := httptest.NewRecorder()
+			newAdminMux(&server.Server{}, tt.enabled).ServeHTTP(w, httptest.NewRequest(http.MethodGet, tt.path, nil))
+			require.Equal(t, tt.want, w.Code)
+		})
+	}
 }

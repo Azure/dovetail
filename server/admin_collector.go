@@ -42,6 +42,7 @@ const (
 // compaction, key space) and writes them to the adminstore for consumption by
 // the admin dashboard.
 type AdminCollector struct {
+	metrics  prometheusSnapshots
 	store    *adminstore.Store
 	server   *Server
 	recorder *MetricsRecorder
@@ -157,6 +158,7 @@ func (c *AdminCollector) collectRPCMetrics() {
 		return
 	}
 
+	c.metrics.publish(categoryRPC, snap.Timestamp, snap)
 	if err := c.store.WriteSnapshot(categoryRPC, data); err != nil {
 		logger.Debug("admin collector: failed to write RPC metrics", "error", err)
 	}
@@ -197,6 +199,7 @@ func (c *AdminCollector) collectCommandQueueMetrics() {
 		return
 	}
 
+	c.metrics.publish(categoryCommandQ, snap.Timestamp, snap)
 	if err := c.store.WriteSnapshot(categoryCommandQ, data); err != nil {
 		logger.Debug("admin collector: failed to write command queue metrics", "error", err)
 	}
@@ -294,6 +297,7 @@ func (c *AdminCollector) collectPoolStats() {
 		return
 	}
 
+	c.metrics.publish(categoryPool, snap.Timestamp, snap)
 	if err := c.store.WriteSnapshot(categoryPool, data); err != nil {
 		logger.Debug("admin collector: failed to write pool stats", "error", err)
 	}
@@ -392,6 +396,7 @@ func (c *AdminCollector) collectWatchStats() {
 		return
 	}
 
+	c.metrics.publish(categoryWatch, snap.Timestamp, snap)
 	if err := c.store.WriteSnapshot(categoryWatch, data); err != nil {
 		logger.Debug("admin collector: failed to write watch stats", "error", err)
 	}
@@ -538,6 +543,7 @@ func (c *AdminCollector) collectReadPipelineStats() {
 	if err != nil {
 		return
 	}
+	c.metrics.publish(categoryReadPipeline, snap.Timestamp, snap)
 	if err := c.store.WriteSnapshot(categoryReadPipeline, data); err != nil {
 		logger.Debug("admin collector: failed to write read pipeline stats", "error", err)
 	}
@@ -547,6 +553,8 @@ func (c *AdminCollector) collectReadPipelineStats() {
 
 // RevisionSnapshot is the JSON-serializable revision metrics.
 type RevisionSnapshot struct {
+	rangePartitioned     bool
+	watcherCapPresent    bool
 	Timestamp            time.Time `json:"ts"`
 	Revision             int64     `json:"revision"`
 	CompactedRevision    int64     `json:"compacted_revision"`
@@ -636,6 +644,9 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 
 	// Populate compaction fields from concrete Store.
 	if concreteStore, ok := c.server.store.(*Store); ok {
+		if pg, ok := concreteStore.backend.(*postgres.Backend); ok {
+			snap.rangePartitioned = pg.KVEventsRangePartitioned()
+		}
 		lastCleaned := concreteStore.lastCleanedRevision.Load()
 		snap.LastCleanedRevision = lastCleaned
 		snap.CompactionPending = max(snap.CompactedRevision-lastCleaned, 0)
@@ -665,6 +676,7 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 		snap.KVEventsMoveChunkKeys = retirement.chunkKeys.Load()
 		snap.KVEventsMoveTimeouts = retirement.chunkTimeouts.Load()
 		if bound, present := concreteStore.activeCompactionBound(); present {
+			snap.watcherCapPresent = true
 			snap.WatcherCapRevision = bound
 		}
 	}
@@ -674,6 +686,7 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 		return
 	}
 
+	c.metrics.publish(categoryRevision, snap.Timestamp, snap)
 	if err := c.store.WriteSnapshot(categoryRevision, data); err != nil {
 		logger.Debug("admin collector: failed to write revision stats", "error", err)
 	}
@@ -683,9 +696,11 @@ func (c *AdminCollector) collectRevisionStats(_ context.Context) {
 
 // KeySpaceSnapshot is the JSON-serializable key space breakdown.
 type KeySpaceSnapshot struct {
-	Timestamp     time.Time          `json:"ts"`
-	TotalKeys     int64              `json:"total_keys"`
-	ResourceTypes []ResourceTypeInfo `json:"resource_types"`
+	estimatedEvents int64
+	eventsAvailable bool
+	Timestamp       time.Time          `json:"ts"`
+	TotalKeys       int64              `json:"total_keys"`
+	ResourceTypes   []ResourceTypeInfo `json:"resource_types"`
 }
 
 // ResourceTypeInfo represents a Kubernetes resource type in the key space.
@@ -788,9 +803,11 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 	c.storageMu.Unlock()
 
 	snap := KeySpaceSnapshot{
-		Timestamp:     time.Now(),
-		TotalKeys:     totalKeys,
-		ResourceTypes: types,
+		Timestamp:       time.Now(),
+		TotalKeys:       totalKeys,
+		estimatedEvents: totalRevisions,
+		eventsAvailable: countErr == nil,
+		ResourceTypes:   types,
 	}
 
 	data, err := json.Marshal(snap)
@@ -798,6 +815,7 @@ func (c *AdminCollector) collectKeySpace(ctx context.Context) {
 		return
 	}
 
+	c.metrics.publish(categoryKeySpace, snap.Timestamp, snap)
 	if err := c.store.WriteSnapshot(categoryKeySpace, data); err != nil {
 		logger.Debug("admin collector: failed to write key space metrics", "error", err)
 	}
@@ -832,6 +850,7 @@ func (c *AdminCollector) collectGRPCConnStats() {
 		return
 	}
 
+	c.metrics.publish(categoryGRPCConn, snap.Timestamp, snap)
 	if err := c.store.WriteSnapshot(categoryGRPCConn, data); err != nil {
 		logger.Debug("admin collector: failed to write gRPC conn stats", "error", err)
 	}

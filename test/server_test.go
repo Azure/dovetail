@@ -2762,6 +2762,12 @@ func mustSetupPostgres(t *testing.T) *clientv3.Client {
 // changed by mutate, when it is not nil, before the server is created.
 func mustSetupPostgresWithOptions(t *testing.T, mutate func(*server.Options)) *clientv3.Client {
 	t.Helper()
+	cli, _ := mustSetupPostgresWithServer(t, mutate)
+	return cli
+}
+
+func mustSetupPostgresWithServer(t *testing.T, mutate func(*server.Options)) (*clientv3.Client, *server.Server) {
+	t.Helper()
 
 	// Acquire the test lock to prevent parallel execution
 	testMutex.Lock()
@@ -2828,7 +2834,7 @@ func mustSetupPostgresWithOptions(t *testing.T, mutate func(*server.Options)) *c
 	// Reduced safety check: 50ms instead of 100ms
 	time.Sleep(50 * time.Millisecond)
 
-	return cli
+	return cli, s
 }
 
 // mustSetupMultiPostgres spins up N dovetail server instances sharing one PostgreSQL
