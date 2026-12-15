@@ -418,7 +418,7 @@ func (s *Store) moveChunk(ctx context.Context, p postgres.KVEventsPartition, com
 		var res postgres.KVEventsMoveChunkResult
 		// Four statements: the move, and reading, lowering and restoring
 		// statement_timeout around it.
-		err := s.withSharedRevisionMetadata(ctx, 4, func(tx postgres.RevisionMetadataSQL) error {
+		err := s.withSharedRevisionMetadata(ctx, "move_partition_survivors", 4, func(tx postgres.RevisionMetadataSQL) error {
 			var err error
 			res, err = postgres.KVEventsMoveChunk(ctx, tx, postgres.KVEventsSurvivorMoveSQL, p, compacted, after, limit, timeout)
 			return err

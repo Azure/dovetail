@@ -448,11 +448,12 @@ func TestFencedTombstoneDeleteSkipsRevivedKey(t *testing.T) {
 	tests := []struct {
 		name     string
 		query    string
+		arg      any
 		blocks   bool
 		wantLive int
 	}{
-		{"production", fencedTombstoneDeleteQuery, false, 1},
-		{"key IN subquery", `DELETE FROM kv_latest WHERE key IN (SELECT key FROM kv_latest WHERE event_type=1 AND revision<$1 ORDER BY key LIMIT $2)`, true, 0},
+		{"production", fencedTombstoneDeleteQuery, [][]byte{[]byte("A"), []byte("B")}, false, 1},
+		{"key IN subquery", `DELETE FROM kv_latest WHERE key IN (SELECT key FROM kv_latest WHERE event_type=1 AND revision<$1 ORDER BY key LIMIT $2)`, 10, true, 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -472,7 +473,7 @@ func TestFencedTombstoneDeleteSkipsRevivedKey(t *testing.T) {
 			deleted := make(chan error, 1)
 			var rows int64
 			go func() { // Shutdown: the writer commits below, unblocking a waiting delete.
-				tag, err := compactor.Exec(ctx, tc.query, int64(10), 10)
+				tag, err := compactor.Exec(ctx, tc.query, int64(10), tc.arg)
 				rows = tag.RowsAffected()
 				deleted <- err
 			}()
@@ -499,16 +500,17 @@ func TestFencedTombstoneDeleteSkipsRevivedKey(t *testing.T) {
 
 // A writer that commits after the delete's snapshot but before the delete
 // reaches the row: the delete must re-check the row it deletes, not the
-// snapshot's tombstone. The production query does, through its ctid join
+// snapshot's tombstone. The production query does, through its key join
 // and FOR UPDATE; the earlier key IN (subquery) form deleted the revived row.
 func TestFencedTombstoneDeleteRechecksCommittedRevival(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name, query, pauseAt string
+		arg                  any
 		wantLive             int
 	}{
-		{"production", fencedTombstoneDeleteQuery, "WHERE event_type = 1", 1},
-		{"key IN subquery", `DELETE FROM kv_latest WHERE key IN (SELECT key FROM kv_latest WHERE event_type=1 AND revision<$1 ORDER BY key LIMIT $2)`, "WHERE event_type=1", 0},
+		{"production", fencedTombstoneDeleteQuery, "WHERE event_type = 1", [][]byte{[]byte("A"), []byte("B")}, 1},
+		{"key IN subquery", `DELETE FROM kv_latest WHERE key IN (SELECT key FROM kv_latest WHERE event_type=1 AND revision<$1 ORDER BY key LIMIT $2)`, "WHERE event_type=1", 10, 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -537,7 +539,7 @@ func TestFencedTombstoneDeleteRechecksCommittedRevival(t *testing.T) {
 			deleted := make(chan error, 1)
 			var rows int64
 			go func() { // Shutdown: the barrier is released below.
-				tag, err := compactor.Exec(ctx, paused, int64(10), 10)
+				tag, err := compactor.Exec(ctx, paused, int64(10), tc.arg)
 				rows = tag.RowsAffected()
 				deleted <- err
 			}()

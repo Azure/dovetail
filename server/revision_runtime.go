@@ -536,7 +536,7 @@ func completeRevisionAttempt(h RevisionRuntimeHandle, txn *Transaction, revision
 }
 
 func (s *Store) withRevisionMetadata(ctx context.Context, statements int, fn func(postgres.RevisionMetadataSQL) error) error {
-	return s.runRevisionMetadata(ctx, statements, false, fn)
+	return s.runRevisionMetadata(ctx, "remove_compaction_ack", statements, false, fn)
 }
 
 // withSharedRevisionMetadata is withRevisionMetadata under the shared epoch
@@ -546,29 +546,34 @@ func (s *Store) withRevisionMetadata(ctx context.Context, statements int, fn fun
 // exclusive guard waits until every in-flight batch drains, and then holds
 // every writer for its whole transaction. fn's statements must be correct
 // against concurrent writers without that serialization.
-func (s *Store) withSharedRevisionMetadata(ctx context.Context, statements int, fn func(postgres.RevisionMetadataSQL) error) error {
-	return s.runRevisionMetadata(ctx, statements, true, fn)
+func (s *Store) withSharedRevisionMetadata(ctx context.Context, operation string, statements int, fn func(postgres.RevisionMetadataSQL) error) error {
+	return s.runRevisionMetadata(ctx, operation, statements, true, fn)
 }
 
-func (s *Store) runRevisionMetadata(ctx context.Context, statements int, shared bool, fn func(postgres.RevisionMetadataSQL) error) error {
-	return s.withRevisionMetadataOperation(ctx, func(ctx context.Context, token backend.RevisionToken) error {
-		return s.backend.(*postgres.Backend).RunRevisionMetadata(ctx, token, backend.RevisionExecutionLimits{
+func (s *Store) runRevisionMetadata(ctx context.Context, operation string, statements int, shared bool, fn func(postgres.RevisionMetadataSQL) error) error {
+	return s.withRevisionMetadataOperation(ctx, operation, func(ctx context.Context, token backend.RevisionToken) error {
+		be := s.backend.(*postgres.Backend)
+		run := be.RunRevisionMetadata
+		if shared {
+			run = be.RunRevisionCleanup
+		}
+		return run(ctx, token, backend.RevisionExecutionLimits{
 			MaxStatements: 10 + statements, StatementTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, SharedGuard: shared,
 		}, fn)
 	})
 }
 
 func (s *Store) withGuardedMetadata(ctx context.Context, statements int, lease bool, fn func(context.Context, backend.Txn) error) error {
-	return s.runGuardedMetadata(ctx, statements, lease, false, fn)
+	return s.runGuardedMetadata(ctx, "lease_batch", statements, lease, false, fn)
 }
 
 // withSharedGuardedMetadata is withGuardedMetadata under the shared epoch
 // guard; see withSharedRevisionMetadata.
-func (s *Store) withSharedGuardedMetadata(ctx context.Context, statements int, fn func(context.Context, backend.Txn) error) error {
-	return s.runGuardedMetadata(ctx, statements, false, true, fn)
+func (s *Store) withSharedGuardedMetadata(ctx context.Context, operation string, statements int, fn func(context.Context, backend.Txn) error) error {
+	return s.runGuardedMetadata(ctx, operation, statements, false, true, fn)
 }
 
-func (s *Store) runGuardedMetadata(ctx context.Context, statements int, lease, shared bool, fn func(context.Context, backend.Txn) error) error {
+func (s *Store) runGuardedMetadata(ctx context.Context, operation string, statements int, lease, shared bool, fn func(context.Context, backend.Txn) error) error {
 	if s.revisionController == nil {
 		if _, production := s.backend.(backend.RevisionBackend); production {
 			return backend.ErrRevisionFencingRequired
@@ -583,14 +588,14 @@ func (s *Store) runGuardedMetadata(ctx context.Context, statements int, lease, s
 		}
 		return tx.Commit(ctx)
 	}
-	return s.withRevisionMetadataOperation(ctx, func(ctx context.Context, token backend.RevisionToken) error {
+	return s.withRevisionMetadataOperation(ctx, operation, func(ctx context.Context, token backend.RevisionToken) error {
 		return s.backend.(*postgres.Backend).RunRevisionMetadataTxn(ctx, token, backend.RevisionExecutionLimits{
 			MaxStatements: statements, StatementTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, SharedGuard: shared,
 		}, lease, fn)
 	})
 }
 
-func (s *Store) withRevisionMetadataOperation(ctx context.Context, run func(context.Context, backend.RevisionToken) error) error {
+func (s *Store) withRevisionMetadataOperation(ctx context.Context, operation string, run func(context.Context, backend.RevisionToken) error) error {
 	ctx, release, admissionErr := s.acquireRevisionOperation(ctx)
 	if admissionErr != nil {
 		return admissionErr
@@ -624,10 +629,10 @@ func (s *Store) withRevisionMetadataOperation(ctx context.Context, run func(cont
 	}
 	err := run(ctx, token)
 	if err != nil {
-		logRevisionFailure(err, "metadata", backend.RevisionOutcomePending, started)
+		logRevisionFailure(err, operation, "metadata", backend.RevisionOutcomePending, started)
 	}
 	if outcome, ok := errors.AsType[*backend.RevisionOutcomeError](err); ok && outcome.Outcome == backend.RevisionOutcomeUnknown {
-		logger.Warn("revision metadata outcome unknown", "phase", "metadata", "instance", s.instanceID, "epoch", token.Epoch, "owner", token.Owner, "draining", s.revisionOperationsStopping(), "outcome", outcome.Outcome)
+		logger.Warn("revision metadata outcome unknown", "operation", operation, "phase", "metadata", "instance", s.instanceID, "epoch", token.Epoch, "owner", token.Owner, "draining", s.revisionOperationsStopping(), "outcome", outcome.Outcome)
 		if h, ok := ctx.Value(revisionRuntimeContextKey{}).(RevisionRuntimeHandle); ok && h.Client != nil {
 			retireRevisionRuntime(h)
 		} else if s.retireMetadataToken != nil {
@@ -636,30 +641,6 @@ func (s *Store) withRevisionMetadataOperation(ctx context.Context, run func(cont
 	}
 	return err
 }
-
-// fencedTombstoneDeleteQuery deletes up to $2 kv_latest tombstones below
-// compacted revision $1. It runs under the shared epoch guard, so writers may
-// hold or update these rows concurrently:
-//   - SKIP LOCKED never waits for a row a writer holds, so the delete cannot
-//     deadlock with a batch that updates several keys; skipped tombstones are
-//     retried by a later pass.
-//   - A row a writer updated and committed after the statement's snapshot is
-//     not deleted: FOR UPDATE locks the current version of each candidate
-//     and re-checks the tombstone predicate on it, and the DELETE re-checks
-//     the same predicate on the row it deletes.
-//
-// Candidates are matched by key, not ctid, which CockroachDB and YugabyteDB
-// do not expose. The plain key IN (subquery) delete used under the exclusive
-// guard did neither of the above: it waited for the writer and then
-// re-checked only the key, deleting the writer's new live row.
-const fencedTombstoneDeleteQuery = `WITH candidates AS MATERIALIZED (
-		SELECT key FROM kv_latest
-		WHERE event_type = 1 AND revision < $1
-		ORDER BY key LIMIT $2
-		FOR UPDATE SKIP LOCKED
-	)
-	DELETE FROM kv_latest AS l USING candidates AS c
-	WHERE l.key = c.key AND l.event_type = 1 AND l.revision < $1`
 
 // compactFencedRows deletes one bounded batch of kv_latest tombstones and of
 // kv_events rows below the compacted revision.
@@ -694,15 +675,21 @@ func (s *Store) compactFencedRows(ctx context.Context) error {
 	if batchSize <= 0 {
 		batchSize = defaultCompactionBatchSize
 	}
-	if err := s.withSharedRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
-		_, err := tx.Exec(ctx, fencedTombstoneDeleteQuery, compacted, batchSize)
-		return err
-	}); err != nil {
-		return err
-	}
-	// Candidate pagination revisits protected events after references disappear.
 	s.orphanSweepMu.Lock()
 	defer s.orphanSweepMu.Unlock()
+	var next tombstoneCursor
+	err := s.withSharedRevisionMetadata(ctx, "compact_latest_tombstones", 2, func(tx postgres.RevisionMetadataSQL) error {
+		var err error
+		next, err = s.tombstones.sweep(ctx, tx, compacted, batchSize)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	// Publish progress only after the guarded transaction commits. Retries
+	// and failed attempts must start from the same committed cursor.
+	s.tombstones = next
+	// Candidate pagination revisits protected events after references disappear.
 	pgBackend, ok := s.backend.(*postgres.Backend)
 	if !ok {
 		return nil
@@ -1033,7 +1020,7 @@ func (s *Store) compactFencedBatch(ctx context.Context, pgBackend *postgres.Back
 			err = s.fencedBatchHook(stream, "delete")
 		}
 		if err == nil {
-			err = s.withSharedRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
+			err = s.withSharedRevisionMetadata(ctx, "compact_events", 1, func(tx postgres.RevisionMetadataSQL) error {
 				tag, err := tx.Exec(ctx, buildEventSweepDeleteQuery(stream.tables), revisions, eventIDs)
 				deleted = tag.RowsAffected()
 				return err

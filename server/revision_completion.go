@@ -7,11 +7,13 @@ import (
 	"errors"
 	"time"
 
-	"github.com/Azure/dovetail/backend"
-	"github.com/Azure/dovetail/pkg/logger"
 	"github.com/jackc/pgx/v5/pgconn"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/Azure/dovetail/backend"
+	"github.com/Azure/dovetail/backend/postgres"
+	"github.com/Azure/dovetail/pkg/logger"
 )
 
 // CompletionError separates application durability from publication failure.
@@ -65,11 +67,11 @@ func revisionApplicationRetryable(err error) bool {
 
 func completionFailure(outcome backend.TransactionOutcome, cause error, phase string, started time.Time) *CompletionError {
 	err := &CompletionError{ApplicationOutcome: outcome, PublicationCause: cause, Phase: phase}
-	logRevisionFailure(cause, phase, outcome, started)
+	logRevisionFailure(cause, "complete_revision", phase, outcome, started)
 	return err
 }
 
-func logRevisionFailure(cause error, phase string, outcome backend.TransactionOutcome, started time.Time) {
+func logRevisionFailure(cause error, operation, phase string, outcome backend.TransactionOutcome, started time.Time) {
 	code := ""
 	if pgErr, ok := errors.AsType[*pgconn.PgError](cause); ok {
 		code = pgErr.Code
@@ -86,5 +88,13 @@ func logRevisionFailure(cause error, phase string, outcome backend.TransactionOu
 		deadline = retry.Deadline
 		firstCode, firstPhase = retry.FirstSQLState, retry.FirstPhase
 	}
-	logger.Warn("revision operation failed", "phase", phase, "application_outcome", outcome, "operation_outcome", publicationOutcome, "sqlstate", code, "first_sqlstate", firstCode, "first_phase", firstPhase, "elapsed", time.Since(started), "attempts", attempts, "retry_deadline", deadline)
+	stage := ""
+	var stageElapsed time.Duration
+	if metadata, ok := errors.AsType[*postgres.MetadataStageError](cause); ok {
+		stage, stageElapsed = metadata.Stage, metadata.Elapsed
+	}
+	logger.Warn("revision operation failed", "operation", operation, "phase", phase,
+		"stage", stage, "stage_elapsed", stageElapsed, "elapsed", time.Since(started),
+		"application_outcome", outcome, "operation_outcome", publicationOutcome, "sqlstate", code,
+		"first_sqlstate", firstCode, "first_phase", firstPhase, "attempts", attempts, "retry_deadline", deadline)
 }

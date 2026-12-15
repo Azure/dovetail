@@ -215,7 +215,7 @@ func (a *compactionAcker) ackCompactedRevision(ctx context.Context, compacted in
 
 	// Only this instance writes its row and the update keeps the greater
 	// revision, so the shared guard is enough.
-	if err := a.store.withSharedGuardedMetadata(ctx, 11, func(ctx context.Context, txn backend.Txn) error {
+	if err := a.store.withSharedGuardedMetadata(ctx, "ack_compaction", 11, func(ctx context.Context, txn backend.Txn) error {
 		// acked_version is a legacy column; zero preserves its GREATEST.
 		return txn.UpdateWatchRegistryAck(ctx, a.instanceID, 0, a.startupEpoch, compacted)
 	}); err != nil {
@@ -511,7 +511,7 @@ func (a *compactionAcker) cleanupStaleAcks() {
 	}
 	olderThan := time.Now().Add(-a.ttl)
 	var deleted int64
-	err := a.store.withSharedGuardedMetadata(a.ctx, 11, func(ctx context.Context, txn backend.Txn) error {
+	err := a.store.withSharedGuardedMetadata(a.ctx, "cleanup_stale_acks", 11, func(ctx context.Context, txn backend.Txn) error {
 		var err error
 		deleted, err = txn.CleanupStaleWatchRegistryAcks(ctx, olderThan)
 		return err
