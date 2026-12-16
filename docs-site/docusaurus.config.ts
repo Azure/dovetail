@@ -9,7 +9,7 @@ import type * as Preset from '@docusaurus/preset-classic';
 
 const config: Config = {
   title: 'Dovetail',
-  tagline: 'An etcd-compatible store on PostgreSQL',
+  tagline: 'Scale Kubernetes with PostgreSQL.',
   favicon: 'img/favicon.ico',
 
   // Set the production url of your site here
@@ -93,6 +93,7 @@ const config: Config = {
           position: 'left',
           label: 'Documentation',
         },
+        {to: '/benchmarks', label: 'Benchmarks', position: 'left'},
         {
           href: 'https://github.com/Azure/dovetail',
           label: 'GitHub',
@@ -102,27 +103,51 @@ const config: Config = {
     },
     footer: {
       style: 'dark',
+      logo: {
+        src: 'img/logo.png',
+        alt: '',
+        width: 44,
+        height: 44,
+      },
       links: [
         {
-          title: 'Docs',
+          title: 'Explore',
           items: [
-            {
-              label: 'Introduction',
-              to: '/',
-            },
+            {label: 'Introduction', to: '/intro'},
+            {label: 'Why Dovetail?', to: '/why-dovetail'},
+            {label: 'Getting Started', to: '/getting-started'},
+            {label: 'Benchmarks', to: '/benchmarks'},
           ],
         },
         {
-          title: 'Community',
+          title: 'Operations',
           items: [
-            {
-              label: 'GitHub',
-              href: 'https://github.com/Azure/dovetail',
-            },
+            {label: 'Deployment', to: '/admin-guide/deployment'},
+            {label: 'Kubernetes', to: '/admin-guide/kubernetes'},
+            {label: 'Monitoring', to: '/admin-guide/monitoring'},
+            {label: 'Backup & Recovery', to: '/admin-guide/backup-recovery'},
+          ],
+        },
+        {
+          title: 'Developers',
+          items: [
+            {label: 'etcd API Reference', to: '/developer-guide/etcd-api'},
+            {label: 'Client Libraries', to: '/developer-guide/client-libraries'},
+            {label: 'etcdctl', to: '/developer-guide/etcdctl'},
+            {label: 'dovetail-ctl', to: '/developer-guide/dovetail-ctl'},
+          ],
+        },
+        {
+          title: 'Project',
+          items: [
+            {label: 'GitHub', href: 'https://github.com/Azure/dovetail'},
+            {label: 'Releases', href: 'https://github.com/Azure/dovetail/releases'},
+            {label: 'Report an Issue', href: 'https://github.com/Azure/dovetail/issues'},
+            {label: 'Contributing', href: 'https://github.com/Azure/dovetail/blob/main/CONTRIBUTING.md'},
           ],
         },
       ],
-      copyright: `Copyright © ${new Date().getFullYear()} Microsoft. Built with Docusaurus.`,
+      copyright: `Copyright © ${new Date().getFullYear()} Microsoft Corporation.`,
     },
     prism: {
       theme: prismThemes.github,

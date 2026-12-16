@@ -33,15 +33,17 @@ See [TLS & Security](tls-security.md) for server configuration. Use an independe
 
 ## Kubernetes Probes
 
-Dovetail exposes a `/health` HTTP endpoint on the same port as gRPC (multiplexed). It always returns `{"health":"true"}` and does not check PostgreSQL, so it only shows that the process is up. The example below is for a server without TLS.
+Use `/livez` for process liveness. For [leader-only routing](/admin-guide/deployment#load-balancer-configuration), have the load balancer probe `/readyz` on each pod directly. A healthy follower returns 503 on `/readyz`. Using it as Pod readiness in a two-replica Deployment leaves one replica NotReady and can stall rolling updates.
+
+The plaintext example below uses listener availability for Pod readiness so the Service can route to both replicas. Followers forward writes to the leader.
 
 ```yaml
 livenessProbe:
-  httpGet: { path: /health, port: 3379 }
+  httpGet: { path: /livez, port: 3379 }
   initialDelaySeconds: 10
   periodSeconds: 10
 readinessProbe:
-  httpGet: { path: /health, port: 3379 }
+  httpGet: { path: /livez, port: 3379 }
   initialDelaySeconds: 5
   periodSeconds: 5
 ```
@@ -133,7 +135,7 @@ metadata:
   labels:
     app: dovetail
 spec:
-  replicas: 3
+  replicas: 2
   selector:
     matchLabels:
       app: dovetail
@@ -164,11 +166,11 @@ spec:
               name: dovetail-secrets
               key: postgres-dsn
         livenessProbe:
-          httpGet: { path: /health, port: 3379 }
+          httpGet: { path: /livez, port: 3379 }
           initialDelaySeconds: 10
           periodSeconds: 10
         readinessProbe:
-          httpGet: { path: /health, port: 3379 }
+          httpGet: { path: /livez, port: 3379 }
           initialDelaySeconds: 5
           periodSeconds: 5
         resources:
@@ -178,7 +180,7 @@ spec:
 
 Notes on this manifest:
 
-- With more than one replica, one pod is the leader for revisions and the others forward writes to it on `--grpc-address`. Each pod uses its own IP because the default `127.0.0.1:50051` is unreachable from other pods.
+- The two replicas provide redundancy, not independent write capacity. Plan [PostgreSQL availability](/admin-guide/postgresql#high-availability) separately. One pod is the leader for revisions and the other forwards KV writes to it on `--grpc-address`. Each pod uses its own IP because the default `127.0.0.1:50051` is unreachable from other pods.
 - Set `--postgres-max-connections` per pod to fit the database connection budget, including extra pods during a rolling update.
 - Port 50051 has no authentication unless both `--client-cert-auth` and `--trusted-ca-key` are set. Use a NetworkPolicy so only Dovetail pods can reach it. See [TLS & Security](/admin-guide/tls-security#intra-cluster-tls).
 - The automatic Go memory limit is never lower than 6 GiB. In a smaller container, set `--mem-limit` to about 80% of the container memory limit, as shown. Otherwise the pod can be OOM-killed.

@@ -1,51 +1,74 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 200" width="620" height="200" fill="none">
-  <!-- background -->
-  <rect x="1" y="1" width="618" height="198" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
-
-  <!-- etcd Clients box -->
-  <rect x="24" y="32" width="150" height="136" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
-  <text x="99" y="52" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="11" font-weight="700" fill="#475569" letter-spacing="0.5">ETCD CLIENTS</text>
-  <line x1="36" y1="60" x2="162" y2="60" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="99" y="82" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" fill="#334155">Kubernetes</text>
-  <text x="99" y="100" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" fill="#334155">API Server</text>
-  <line x1="56" y1="110" x2="142" y2="110" stroke="#e2e8f0" stroke-width="0.5"/>
-  <text x="99" y="128" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" fill="#334155">K3s</text>
-  <line x1="56" y1="136" x2="142" y2="136" stroke="#e2e8f0" stroke-width="0.5"/>
-  <text x="99" y="154" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" fill="#334155">etcdctl</text>
-
-  <!-- gRPC arrow -->
-  <line x1="174" y1="100" x2="226" y2="100" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
-  <text x="200" y="90" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="9" fill="#3b82f6">gRPC</text>
-
-  <!-- Dovetail box -->
-  <rect x="228" y="32" width="164" height="136" rx="8" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.5"/>
-  <text x="310" y="52" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="11" font-weight="700" fill="#1e40af" letter-spacing="0.5">DOVETAIL</text>
-  <line x1="240" y1="60" x2="380" y2="60" stroke="#93c5fd" stroke-width="1"/>
-  <text x="310" y="82" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" fill="#1e3a5f">etcd v3 storage APIs</text>
-  <text x="310" y="100" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" fill="#1e3a5f">Request routing</text>
-  <line x1="252" y1="112" x2="368" y2="112" stroke="#93c5fd" stroke-width="0.5"/>
-  <text x="310" y="132" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">Revision fencing</text>
-  <text x="310" y="148" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">Leader forwarding</text>
-
-  <!-- SQL arrow -->
-  <line x1="392" y1="100" x2="444" y2="100" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
-  <text x="418" y="90" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="9" fill="#3b82f6">SQL</text>
-
-  <!-- PostgreSQL box -->
-  <rect x="446" y="32" width="150" height="136" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
-  <text x="521" y="52" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="11" font-weight="700" fill="#3b82f6" letter-spacing="0.5">POSTGRESQL</text>
-  <line x1="458" y1="60" x2="584" y2="60" stroke="#93c5fd" stroke-width="1"/>
-  <text x="521" y="82" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" fill="#334155">Durable Storage</text>
-  <line x1="468" y1="94" x2="574" y2="94" stroke="#e2e8f0" stroke-width="0.5"/>
-  <text x="521" y="112" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">ACID transactions</text>
-  <text x="521" y="128" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">Key history</text>
-  <text x="521" y="144" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">Latest-key index</text>
-  <text x="521" y="160" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">Revision metadata</text>
-
-  <!-- arrow marker -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 600" width="640" height="600" fill="none" role="img" aria-labelledby="title desc">
+  <title id="title">Dovetail with highly available PostgreSQL</title>
+  <desc id="desc">The load balancer probes both Dovetail instances and sends Kubernetes API server traffic only to the leader. Both use the PostgreSQL primary, which replicates synchronously to a standby. A backup process on the standby archives backups to blob storage.</desc>
+  <style>
+    :root { --panel:#f4f8ff; --card:#fff; --line:#c9dbef; --ink:#142b49; --muted:#465f7c; --blue:#145dce; --tint:#e4efff; --archive:#087663; }
+    @media (prefers-color-scheme:dark) {
+      :root { --panel:#131f32; --card:#1b2c43; --line:#455d7b; --ink:#eef6ff; --muted:#bbcee2; --blue:#91c5ff; --tint:#203e67; --archive:#5ee4c4; }
+    }
+    text { font: 600 18px system-ui,sans-serif; fill:var(--ink); text-anchor:middle; letter-spacing:-.4px }
+    .card { fill:var(--card); stroke:var(--line); stroke-width:1.5 }
+    .link, .icon { stroke:var(--blue); stroke-linecap:round; stroke-linejoin:round; stroke-width:2 }
+    .label { font-size:16px; fill:var(--blue) }
+    .role { font-size:16px; fill:var(--muted); font-weight:500 }
+    .instance { fill:#fff; font-size:20px }
+    .instanceRole { fill:#e2f4ff; font-weight:500; font-size:16px }
+    .archive { stroke:var(--archive) }
+  </style>
   <defs>
-    <marker id="arrowBlue" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
-      <path d="M0,0 L8,3 L0,6" fill="#3b82f6"/>
-    </marker>
+    <linearGradient id="blue" x2=".8" y2="1"><stop stop-color="#2179f0"/><stop offset="1" stop-color="#123ea7"/></linearGradient>
+    <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r="1" fill="var(--blue)" opacity=".1"/></pattern>
+    <g id="database" class="icon">
+      <ellipse cy="-9" rx="13" ry="5"/>
+      <path d="M-13-9V9a13 5 0 0 0 26 0V-9M-13 0a13 5 0 0 0 26 0"/>
+    </g>
   </defs>
+  <rect x="1" y="1" width="638" height="598" rx="18" fill="var(--panel)" stroke="var(--line)"/>
+  <rect width="640" height="600" rx="18" fill="url(#dots)"/>
+
+  <!-- The solid client path follows the elected leader. -->
+  <rect class="card" x="175" y="22" width="290" height="50" rx="12"/>
+  <text x="320" y="53">Kubernetes API server</text>
+  <path class="link" d="M320 72V98m-6-6 6 6 6-6"/>
+  <rect class="card" x="82" y="100" width="476" height="52" rx="12"/>
+  <text x="320" y="133">Load balancer</text>
+  <path class="link" d="M118 152V230m-6-6 6 6 6-6"/>
+  <text class="label" x="77" y="186">Client</text>
+  <text class="label" x="77" y="205">traffic</text>
+  <path class="link archive" stroke-dasharray="5 5" d="M208 152V230M432 152V230"/>
+  <path class="link archive" d="M202 224l6 6 6-6M426 224l6 6 6-6"/>
+  <text class="label" x="320" y="196" style="fill:var(--archive)">Leader health probes</text>
+  <g transform="translate(0 110)">
+  <rect x="42" y="122" width="208" height="78" rx="14" fill="url(#blue)"/>
+  <text class="instance" x="146" y="155">Dovetail</text>
+  <text class="instanceRole" x="146" y="181">Leader</text>
+  <rect x="390" y="122" width="208" height="78" rx="14" fill="url(#blue)"/>
+  <text class="instance" x="494" y="155">Dovetail</text>
+  <text class="instanceRole" x="494" y="181">Follower</text>
+
+  <!-- Both instances use the writable primary, never the standby. -->
+  <path class="link" d="M146 200v80m-6-6 6 6 6-6M494 200v20q0 10-10 10H146"/>
+  <circle cx="146" cy="230" r="4" fill="var(--blue)"/>
+  <rect class="card" x="42" y="282" width="208" height="76" rx="13"/>
+  <use href="#database" x="78" y="320"/>
+  <text x="164" y="315">PostgreSQL</text>
+  <text class="role" x="164" y="339">Primary</text>
+  <text class="label" x="320" y="293">Synchronous</text>
+  <text class="label" x="320" y="314">replication</text>
+  <path class="link" d="M250 328H387m-6-6 6 6-6 6"/>
+
+  <!-- The standby hosts the backup process. -->
+  <rect class="card" x="390" y="282" width="208" height="176" rx="13"/>
+  <use href="#database" x="426" y="320"/>
+  <text x="512" y="315">PostgreSQL</text>
+  <text class="role" x="512" y="339">Standby</text>
+  <path class="link archive" d="M494 355v31m-6-6 6 6 6-6"/>
+  <rect x="402" y="389" width="184" height="56" rx="10" fill="var(--tint)"/>
+  <text x="494" y="423">Backup process</text>
+  <path class="link archive" d="M402 417H253m6-6-6 6 6 6"/>
+  <text x="320" y="403" class="label" style="fill:var(--archive)">Archive</text>
+  <rect class="card" x="42" y="387" width="208" height="60" rx="13"/>
+  <path class="icon archive" d="M70 425a7 7 0 0 1-1-14 11 11 0 0 1 21 2 6 6 0 0 1 0 12Z"/>
+  <text x="170" y="423">Blob storage</text>
+  </g>
 </svg>

@@ -1,35 +1,47 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 260" width="520" height="260" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 388" width="600" height="388" fill="none">
+  <title>Lease lifecycle</title>
+  <style>
+    :root { --panel:#f4f8ff; --card:#fff; --line:#d5e2f3; --ink:#142b49; --muted:#465f7c; --blue:#145dce; --tint:#e1edff; --green:#02715e; --red:#bd3950; }
+    @media (prefers-color-scheme:dark) {
+      :root { --panel:#131f32; --card:#1b2c43; --line:#344c68; --ink:#eef6ff; --muted:#b5c9df; --blue:#91c5ff; --tint:#203e67; --green:#5ee4c4; --red:#ffa0ad; }
+    }
+    text { font:14px system-ui,sans-serif; fill:var(--ink); text-anchor:middle }
+    .label { font-size:12px; font-weight:700; letter-spacing:1px; fill:var(--blue) }
+    .title { font-size:17px; font-weight:700; letter-spacing:-.5px }
+    .code { font:14px ui-monospace,Consolas,monospace }
+    .note { font-size:13px; fill:var(--muted) }
+  </style>
   <defs>
-    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-auto">
-      <path d="M 0 1 L 10 5 L 0 9" fill="#94a3b8"/>
-    </marker>
+    <linearGradient id="blue" x2=".8" y2="1"><stop stop-color="#2179f0"/><stop offset="1" stop-color="#123ea7"/></linearGradient>
+    <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r="1" fill="var(--blue)" opacity=".1"/></pattern>
   </defs>
-  <!-- background -->
-  <rect x="1" y="1" width="518" height="258" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
-  <!-- Step 1: Grant -->
-  <rect x="24" y="20" width="470" height="44" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
-  <circle cx="46" cy="42" r="12" fill="#3b82f6"/>
-  <text x="46" y="46" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#ffffff">1</text>
-  <text x="68" y="38" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12" font-weight="700" fill="#1e293b">Grant Lease</text>
-  <text x="68" y="54" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#64748b">LeaseGrant(TTL=60s) -> lease_id=123</text>
-  <!-- Step 2: Attach -->
-  <rect x="24" y="74" width="470" height="56" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
-  <circle cx="46" cy="102" r="12" fill="#3b82f6"/>
-  <text x="46" y="106" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#ffffff">2</text>
-  <text x="68" y="92" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12" font-weight="700" fill="#1e293b">Attach Keys</text>
-  <text x="68" y="108" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#64748b">Put /session/a "alive" --lease=123</text>
-  <text x="68" y="122" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#64748b">Put /session/b "alive" --lease=123</text>
-  <!-- Step 3: KeepAlive -->
-  <rect x="24" y="140" width="470" height="44" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
-  <circle cx="46" cy="162" r="12" fill="#3b82f6"/>
-  <text x="46" y="166" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#ffffff">3</text>
-  <text x="68" y="156" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12" font-weight="700" fill="#1e293b">Keep Alive</text>
-  <text x="68" y="172" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#64748b">LeaseKeepAlive(123) -> TTL refreshed</text>
-  <!-- Step 4: Expire -->
-  <rect x="24" y="194" width="470" height="52" rx="8" fill="#fef2f2" stroke="#fecaca" stroke-width="1"/>
-  <circle cx="46" cy="220" r="12" fill="#ef4444"/>
-  <text x="46" y="224" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#ffffff">4</text>
-  <text x="68" y="212" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12" font-weight="700" fill="#dc2626">Lease Expires or Revoked</text>
-  <text x="68" y="228" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#64748b">/session/a and /session/b are deleted</text>
-  <text x="68" y="240" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">Watch streams receive DELETE events for attached keys</text>
+  <rect x="1" y="1" width="598" height="386" rx="18" fill="var(--panel)" stroke="var(--line)"/>
+  <rect width="600" height="388" rx="18" fill="url(#dots)"/>
+  <path d="M54 56V302" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="54" cy="48" r="21" fill="var(--panel)"/>
+  <circle cx="54" cy="48" r="17" fill="url(#blue)"/>
+  <text x="54" y="54" class="title" style="fill:#fff;">1</text>
+  <rect x="92" y="18" width="484" height="70" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="114" y="46" class="title" style="text-anchor:start">Grant Lease</text>
+  <text x="114" y="71" class="code" style="text-anchor:start">LeaseGrant(TTL=60s) → lease_id=123</text>
+  <circle cx="54" cy="130" r="21" fill="var(--panel)"/>
+  <circle cx="54" cy="130" r="17" fill="url(#blue)"/>
+  <text x="54" y="136" class="title" style="fill:#fff;">2</text>
+  <rect x="92" y="100" width="484" height="92" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="114" y="128" class="title" style="text-anchor:start">Attach Keys</text>
+  <text x="114" y="153" class="code" style="text-anchor:start">Put /session/a "alive" --lease=123</text>
+  <text x="114" y="174" class="code" style="text-anchor:start">Put /session/b "alive" --lease=123</text>
+  <circle cx="54" cy="234" r="21" fill="var(--panel)"/>
+  <circle cx="54" cy="234" r="17" fill="url(#blue)"/>
+  <text x="54" y="240" class="title" style="fill:#fff;">3</text>
+  <rect x="92" y="204" width="484" height="70" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="114" y="232" class="title" style="text-anchor:start">Keep Alive</text>
+  <text x="114" y="257" class="code" style="text-anchor:start">LeaseKeepAlive(123) → TTL refreshed</text>
+  <circle cx="54" cy="316" r="21" fill="var(--panel)"/>
+  <circle cx="54" cy="316" r="17" fill="url(#blue)"/>
+  <text x="54" y="322" class="title" style="fill:#fff;">4</text>
+  <rect x="92" y="286" width="484" height="92" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="114" y="314" class="title" style="text-anchor:start">Lease Expires or Revoked</text>
+  <text x="114" y="339" class="note" style="text-anchor:start">/session/a and /session/b are deleted</text>
+  <text x="114" y="360" class="note" style="text-anchor:start">Watch streams receive DELETE events for attached keys</text>
 </svg>

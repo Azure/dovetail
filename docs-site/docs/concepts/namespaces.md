@@ -17,9 +17,9 @@ Revision fencing checks that protected tables resolve to a single schema. Some s
 
 <img src="/img/namespaces.svg" alt="Production, staging and development use separate databases, roles and Dovetail instances on one PostgreSQL server" />
 
-## Scaling
+## Capacity and redundancy
 
-- Add Dovetail replicas using the same database for redundancy within one store. Followers forward writes to the revision leader. See [Multi-Instance Deployment](/admin-guide/deployment#multi-instance-deployment).
+- The intended pair of Dovetail replicas shares one database for redundancy, not as a way to increase throughput. Followers forward writes to the revision leader. See [Multi-Instance Deployment](/admin-guide/deployment#multi-instance-deployment).
 - Size PostgreSQL for the aggregate workload. Databases on the same server share CPU, memory, I/O and connection capacity. Move busy stores to separate servers when they need independent resources.
 
 ## Use Cases

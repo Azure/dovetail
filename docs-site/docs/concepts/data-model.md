@@ -9,6 +9,8 @@ Dovetail stores key history and an index of the latest version separately. For
 example, putting `/foo` twice creates two events but leaves a single index entry
 for `/foo` pointing at the second event.
 
+<img src="/img/storage-growth.svg" alt="Two puts of the same key leave one latest index entry. The event log holds both values until the older version is no longer needed." />
+
 ## Event Log
 
 `kv_events` records puts and deletes. Each event carries the key, value, type,
@@ -22,6 +24,11 @@ the event ID orders events within it.
 key, not the value. Writers update the index and append events in the same
 PostgreSQL transaction. A read can use the index to filter keys and fetch their
 values from `kv_events`. A historical read may need an older version instead.
+
+For a paginated list, use the first response's header revision for subsequent
+pages. If compaction overtakes that revision, discard the partial list and
+start again. For supported queries, [RangeStream](/developer-guide/etcd-api#rangestream)
+lets clients process results incrementally without holding the full list in memory.
 
 ## Revision Allocation
 

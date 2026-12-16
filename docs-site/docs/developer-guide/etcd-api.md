@@ -155,7 +155,9 @@ Dovetail provides HTTP endpoints on the same port as gRPC for health and version
 `GET /health`
 * **Response**: `{"health":"true"}`
 
-This is a static HTTP response. It does not check database connectivity or storage readiness.
+This legacy liveness response is static. `GET /livez` and `GET /healthz` return HTTP 200 with `ok` on both leaders and followers.
+
+`GET /readyz` and `GET /health/leader` return HTTP 200 with `ok` on the active leader and HTTP 503 with `not ready` otherwise. These [probes](/admin-guide/monitoring#health-check) do not query PostgreSQL.
 
 ### Version
 `GET /version`

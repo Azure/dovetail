@@ -216,7 +216,7 @@ Every instance heartbeats a row in `watch_registry_ack`, whether or not it serve
 | `--compaction-interval` | `DOVETAIL_COMPACTION_INTERVAL` | `1s` | Interval for background row cleanup and automatic marker advancement. A negative duration disables this worker. |
 | `--compaction-gap` | `DOVETAIL_COMPACTION_GAP` | `100000` | Target revisions behind current for automatic compaction. Active watches can cap advancement. Explicit compaction can advance further. |
 | `--revision-block-size` | `DOVETAIL_REVISION_BLOCK_SIZE` | `10000` | Schema increment for the legacy `revision_seq` sequence (minimum: 100). Does not size compaction batches or fenced reservations. |
-| `--compaction-batch-size` | `DOVETAIL_COMPACTION_BATCH_SIZE` | `10000` | Maximum rows deleted per compaction batch (minimum: 100). |
+| `--compaction-batch-size` | `DOVETAIL_COMPACTION_BATCH_SIZE` | `10000` | Maximum rows deleted per batch (minimum: 100). For `kv_latest`, this limits keys examined per pass, including live keys. See [tombstone cleanup](maintenance.md#compaction-management). |
 | `--compaction-work-mem` | `DOVETAIL_COMPACTION_WORK_MEM` | `256MB` | Transaction-local `work_mem` for fenced event selection on vanilla PostgreSQL and Citus. |
 | `--compaction-statement-timeout` | `DOVETAIL_COMPACTION_STATEMENT_TIMEOUT` | `60s` | Optional statement bound. Fenced event selection on vanilla PostgreSQL and Citus has a separate 5s ceiling even at `0`; a smaller positive value tightens it. |
 | `--compaction-lock-timeout` | `DOVETAIL_COMPACTION_LOCK_TIMEOUT` | `5s` | Local lock timeout for fenced event selection on vanilla PostgreSQL and Citus; `0` omits the override. |

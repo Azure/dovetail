@@ -5,26 +5,35 @@ title: Monitoring
 
 # Monitoring Guide
 
-This guide covers how to monitor Dovetail for health, performance, and reliability.
+Dovetail serves Prometheus metrics at **`GET /metrics`** on the admin listener
+(default `localhost:6060`), separate from the etcd client port.
+
+```bash
+curl -fsS http://localhost:6060/metrics
+```
+
+See [Key Metrics](#key-metrics) for common measurements and their admin JSON
+fields, or [Prometheus and Grafana](#prometheus-and-grafana) for scrape
+configuration and PromQL examples.
 
 ## Health Endpoints
 
 ### Health Check
 
-Dovetail provides an HTTP health check endpoint on the same port as gRPC (multiplexed).
+Dovetail serves HTTP probes on the gRPC client port, not the admin listener.
 
-```
-GET /health
-```
-
-It returns a JSON response when the server process is running.
+| GET path | HTTP 200 | HTTP 503 |
+| --- | --- | --- |
+| `/livez` or `/healthz` | Process responds (`ok`) | Not role-dependent |
+| `/readyz` or `/health/leader` | Active leader (`ok`) | Follower, no active leadership, or shutdown (`not ready`) |
+| `/health` | Legacy liveness response (`{"health":"true"}`) | Not role-dependent |
 
 ```bash
-curl http://localhost:3379/health
-# {"health":"true"}
+curl -fsS http://localhost:3379/livez
+curl -fsS http://localhost:3379/readyz
 ```
 
-The response is always the same. Use it for liveness. For readiness, issue a bounded, linearizable etcd read through the client endpoint. The [Admin API](#admin-api) provides stored PostgreSQL observations rather than a live readiness check. These examples use plaintext; for TLS listeners use HTTPS with `curl --http1.1` and the required certificates.
+`/readyz` checks local leadership state, not database connectivity. Without leader election, a running instance is considered the leader. For an end-to-end check, issue a bounded, linearizable etcd read. For TLS listeners use HTTPS with `curl --http1.1` and the required certificates.
 
 ### Version Endpoint
 
@@ -297,8 +306,11 @@ WAL and checkpoint counters apply to the PostgreSQL server as a whole.
 
 ### Prometheus and Grafana
 
+To list the names, types and descriptions of the metrics available on a running
+instance, filter the `HELP` and `TYPE` lines:
+
 ```bash
-curl -fsS http://localhost:6060/metrics
+curl -fsS http://localhost:6060/metrics | grep -E '^# (HELP|TYPE) '
 ```
 
 For Prometheus running on the same host:
@@ -367,26 +379,19 @@ Send your logs to a central system like ELK or Loki.
 ## Health Checks
 
 ### Kubernetes Probes
-Use `/health` as a liveness probe. It only shows the process is up. It does not check PostgreSQL, so it does not tell you the instance is ready for traffic.
+Use `/livez` for liveness. Never restart a healthy follower because it returns 503 on `/readyz`. See [Kubernetes probes](/admin-guide/kubernetes#kubernetes-probes) for rollout considerations.
 
 ```yaml
 livenessProbe:
   httpGet:
-    path: /health
+    path: /livez
     port: 3379
   initialDelaySeconds: 10
   periodSeconds: 10
 ```
 
 ### Load Balancer Checks
-Use HTTP checks if possible. Keep in mind that `/health` only shows the process is up. For HAProxy:
-
-```
-backend dovetail
-    option httpchk GET /health
-    http-check expect string true
-    server dovetail1 10.0.0.1:3379 check
-```
+Probe `/readyz` on each instance and route to the one returning 200. See the [HAProxy configuration](/admin-guide/deployment#haproxy-example).
 
 ## Alerting Recommendations
 

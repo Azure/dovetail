@@ -10,17 +10,18 @@ title: Introduction
 
 Dovetail is a PostgreSQL-backed key-value store. It implements the etcd v3 storage operations used by Kubernetes, including conditional transactions, leases and watches. It does not provide every etcd administrative operation. Check the [API reference](/developer-guide/etcd-api) before configuring a client.
 
-<img src="/img/architecture.svg" alt="Architecture: etcd clients connect via gRPC to Dovetail, which stores data in PostgreSQL" width="620" />
+To run a local instance, follow [Getting Started](/getting-started). For a comparison of storage layouts for one Kubernetes cluster or a managed fleet, see [Why Dovetail?](/why-dovetail).
 
 ## How it works
 
-Dovetail records changes as events in PostgreSQL and maintains an index of the latest version of each key. A [revision](/concepts/revisions) identifies a point in this history. A client can read a snapshot and then watch for subsequent changes while that history remains available.
+In this high-availability setup, the Kubernetes API server connects through a load balancer. Both Dovetail instances use the same PostgreSQL primary.
 
-Multiple Dovetail instances can share the same tables. Followers forward key-value writes and certain Kubernetes prefix reads to the leader. Other reads and watch streams can run on the receiving instance. The leader coordinates which revisions clients can see.
+<img src="/img/architecture.svg" alt="The load balancer probes both Dovetail instances and routes client traffic only to the leader. Both use the PostgreSQL primary, which replicates synchronously to a standby that archives backups to blob storage." />
 
-## Sharing PostgreSQL
-
-Independent stores can share a PostgreSQL server. Give each store a separate database, login and Dovetail endpoint. Initialize each database before starting its servers. See [Data Isolation](/concepts/namespaces) for the limits of schema-based separation.
+- **Load balancer:** The load balancer [checks `/readyz`](/admin-guide/deployment#load-balancer-configuration) on both instances and routes new connections only to the leader. After failover, it switches to the new leader when the probe succeeds.
+- **Dovetail:** The leader handles client requests and assigns [revisions](/concepts/revisions). The follower can take over if the leader fails.
+- **PostgreSQL:** The primary [replicates changes synchronously](/admin-guide/postgresql#streaming-replication) to the standby. Before acknowledging a synchronous commit, the primary waits for the standby to write the changes to disk.
+- **Backups:** A separate process on the standby archives database backups to blob storage. The operator configures [backups and recovery](/admin-guide/backup-recovery#postgresql-native-backups) and database failover independently of Dovetail.
 
 ## Next Steps
 
