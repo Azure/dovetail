@@ -1,16 +1,13 @@
 ---
 title: Benchmarks
-description: Throughput, latency, storage and resource use for Dovetail and PostgreSQL on Azure, by dataset size and server size.
+description: Dovetail throughput, latency, storage and resource use by dataset size, server capacity and concurrency.
 ---
 
 import data from '@site/static/benchmarks/azure-colocated.json';
-import bounded from '@site/static/benchmarks/bounded-100m.json';
-import large from '@site/static/benchmarks/azure-canada-large.json';
+import large from '@site/static/benchmarks/large-datasets.json';
 import LargeDatasets from '@site/src/components/Benchmarks/LargeDatasets';
 import {
   BenchChart,
-  BenchCommands,
-  BenchEnvironment,
   BenchPostgresSettings,
   BenchResources,
   BenchSummary,
@@ -19,47 +16,39 @@ import {
 
 # Benchmarks
 
-These benchmarks measure Dovetail throughput, request latency, database size
-and resource use. Each workload runs separately against PostgreSQL on Azure.
+The tests measure how Dovetail throughput, request latency and resource use
+vary with dataset size, server capacity and concurrency. Each workload ran separately.
 
 ## Test matrix {/* #what-the-results-cover */}
 
-| Test | Primary VM | Workloads | Runs per workload |
+| Test | Primary server | Workloads | Runs per workload |
 | --- | --- | --- | ---: |
-| [Large datasets: 1M to 100M keys](#large-datasets) | 8 or 16 vCPUs | Random reads and conditional writes with 1 or 4 KiB values | 3, except 1 at 100M |
+| [Large datasets: 1M to 100M keys](#large-datasets) | 16 vCPUs | Random reads and conditional writes with 1 or 4 KiB values | 3 |
 | [Server scaling](#summary) | 4–96 vCPUs | Reads, writes, watch delivery and paginated lists | 3 |
 
-[Reproduction instructions](#reproducing-these-results) list the required tools,
-settings and commands. [Caveats](#caveats) describe the limits of each comparison.
+See [Methodology](#methodology) for how to read the results and
+[Caveats](#caveats) for the limits of each comparison.
 
 ## Topology
 
 <img
   src="/img/benchmark-topology.svg"
-  alt="Benchmark topology: bench VMs in zone 1 send gRPC over mutual TLS to Dovetail on the primary VM, which reaches PostgreSQL 18 over a unix socket; PostgreSQL replicates synchronously to a standby VM in zone 2. PGDATA is on local NVMe on both servers."
+  alt="Clients send requests to one Dovetail instance colocated with PostgreSQL. The primary replicates synchronously to a standby in another availability zone."
   style={{maxWidth: '100%', margin: '24px 0'}}
 />
 
-- **Primary VM**: Dovetail (one instance, in a container on the host network)
-  and PostgreSQL 18.7. Dovetail connects to PostgreSQL over
-  `/var/run/postgresql`, not TCP.
-- **Standby VM**: same size, in a different availability zone, streaming
-  replication, named `standby` in
-  `synchronous_standby_names = 'FIRST 1 (standby)'`. With `synchronous_commit = on`,
-  PostgreSQL waits for the synchronous standby to flush the WAL at commit.
-- **Bench VMs**: run [etcdbench](https://github.com/Azure/dovetail/tree/main/cmd/etcdbench)
-  over mutual TLS in the primary's zone. The provisioning script places them
-  in the primary's proximity placement group. The dataset tests used two client
-  VMs. The server-size tests used two or four for concurrent reads and writes,
-  and one for serial writes, watch latency and pagination.
-- **Disks**: each server VM's local NVMe disks are combined (RAID 0 when there
-  are several) into one XFS filesystem mounted at `/mnt` with `noatime`, and
-  PGDATA lives there. Local NVMe storage is temporary and can lose its data
-  when a VM is deallocated or resized.
+One Dovetail instance shared a server with the PostgreSQL 18 primary. Both the
+primary and the equally sized standby used local NVMe storage. Synchronous
+commits waited for the standby in another availability zone to flush the
+write-ahead log (WAL) to disk.
+
+Clients ran in the primary's zone and connected over gRPC with mutual TLS.
+The dataset tests used two client machines. The scaling tests used two or four
+for concurrent workloads and one for serial writes, watch latency and pagination.
 
 ## Dataset test methodology {/* #how-we-ran-the-tests */}
 
-Each run started with a fresh database. After loading the keys, two client VMs
+Each run started with a fresh database. After loading the keys, two clients
 started together, warmed up for three seconds and measured requests for 60 seconds.
 The database and operating system caches were not cleared between runs.
 
@@ -90,70 +79,43 @@ The database and operating system caches were not cleared between runs.
 
 ## Large datasets: 1M to 100M keys {/* #large-datasets */}
 
-The 32 completed runs used 1,024 Get workers or 4,096 CAS workers for 60 seconds.
-The table shows the median of three runs per operation, except at 100M keys,
-where each operation ran once. No client requests failed during measurement.
+All six datasets used the same Dovetail build and server configuration:
+16 vCPUs and 64 GiB of RAM on each of the primary and standby servers.
+The tables show medians from three 60-second runs per operation, with 1,024
+concurrent readers or 4,096 concurrent writers. No client requests failed
+during the 36 timed runs.
 
-The 50M tests used a larger VM for its extra disk space. The 100M tests used
-`dbba966` with [bounded tombstone cleanup](/admin-guide/maintenance#compaction-management).
-All other dataset sizes used `548f980`.
+CPU and memory figures are medians of run averages, not peaks. Server CPU
+is the percentage of total capacity in use. Dovetail and PostgreSQL CPU are
+measured in cores. Server RAM includes Dovetail and PostgreSQL and excludes
+memory the operating system reports as available.
 
-<LargeDatasets captures={[large, bounded]} />
+With 1 KiB values, median read throughput fell from 73,226 reads/s at 1M keys
+to 43,382 at 100M keys. Median write throughput was similar at those two
+sizes (61,923 and 61,920 transactions/s) but lower at 10M keys (54,503).
+
+<LargeDatasets data={large} />
 
 ### Data files and test settings
 
-| Server revision | Completed runs | Measurements | Commands and environment |
-| --- | ---: | --- | --- |
-| `548f980` | 30 | [CSV](/benchmarks/azure-canada-large.csv) | [JSON](/benchmarks/azure-canada-large.json) |
-| `dbba966` | 2 | [CSV](/benchmarks/bounded-100m.csv) | [JSON](/benchmarks/bounded-100m.json) |
+Download all 36 measurements as [CSV](/benchmarks/large-datasets.csv) or
+[JSON](/benchmarks/large-datasets.json).
 
 <details>
-<summary>PostgreSQL settings by server size</summary>
+<summary>Memory and PostgreSQL settings</summary>
 <BenchPostgresSettings data={large} />
-</details>
-
-<details>
-<summary>100M keys: server diagnostics</summary>
-
-During the 100M-key tests, the server checked up to 10,000 keys per [tombstone cleanup pass](/admin-guide/maintenance#compaction-management)
-using the existing primary key. Each pass resumed after the last key examined.
-The query times below cover loading, not the 60-second request test.
-
-| Tombstone cleanup during loading | Read server | Write server |
-| --- | ---: | ---: |
-| Page queries | 10,959 | 9,353 |
-| Mean query time | 29.06 ms | 24.47 ms |
-| Longest query | 270.28 ms | 277.72 ms |
-| Timeouts | 0 | 0 |
-
-Partition retirement is a separate task. Before dropping an old partition,
-the worker moves events that must remain available. The table counts failures
-from server startup through the end of each run.
-
-| Server log entry | Read server | Write server |
-| --- | ---: | ---: |
-| Timeouts while moving events | 12 | 5 |
-| Of those, timeouts during the timed interval | 1 | 0 |
-| Failed partition retirement checks | 1 | 1 |
-| Fallbacks to per-batch lookups after a map query timed out | 1 | 0 |
-| Unknown metadata commit outcomes | 0 | 0 |
-| Leader retirements | 0 | 0 |
-
-All 17 timed-out moves aborted before commit. The `strict_pass` field in the
-downloads is `false` for both runs because the log check included maintenance
-timeouts outside the timed interval as well as during it.
-
 </details>
 
 ## Server scaling from 4 to 96 vCPUs {/* #summary */}
 
-The November 19, 2026 server-size tests used Dovetail `998ec03` and PostgreSQL
-18.7 on seven VM sizes. Both processes shared the primary VM, so CPU and memory
-increased for both. [Download the server scaling results (JSON)](/benchmarks/azure-colocated.json).
+Dovetail and PostgreSQL shared the primary server. Across the seven server
+sizes, both CPU and memory increased. The results measure their combined
+effect, not the effect of adding CPU alone.
 
 Each cell shows the highest median throughput among the tested concurrency
-levels (`c`) and the median p99 latency at that concurrency. Each metric is
-summarized independently across three repetitions.
+levels (`c`) and the median p99 latency at that concurrency. Each median
+uses three runs. The concurrency that produced the highest throughput varied
+by workload and server size.
 
 <BenchSummary
   data={data}
@@ -164,12 +126,15 @@ summarized independently across three repetitions.
   ]}
 />
 
-- **Writes:** At 16,384 concurrent writers, the suite recorded about 27,000
-  transactions/s on 4 vCPU, 111,000/s on 16 vCPU and 251,000/s on 96 vCPU.
-  Serial write p50 ranged from 1.36 to 2.15 ms across sizes.
-- **Reads:** The highest measured linearizable read rates occurred at 1,024 or
-  4,096 concurrent requests, ranging from about 16,600/s on 4 vCPU to
-  317,000/s on 96 vCPU.
+- **Writes:** At 16,384 concurrent writers, median throughput rose from 27,483
+  transactions/s on 4 vCPUs to 250,883 on 96 vCPUs. At the same concurrency,
+  p99 latency fell from 1,035.98 ms to 120.76 ms.
+- **Reads:** At 4,096 concurrent readers, median throughput rose from 16,554
+  linearizable reads/s on 4 vCPUs to 317,289 on 96 vCPUs. The corresponding
+  p99 latency fell from 559.02 ms to 55.57 ms.
+- **Writes with watches:** At 1,024 writers and ten matching watches per update,
+  median throughput ranged from 5,497 to 82,685 transactions/s. These rates
+  count transactions, not watch deliveries.
 - **Memory:** The highest reported Dovetail container memory use was
   45.2 GiB (96 vCPU, 1,024 writers and 10 matching watches). PostgreSQL
   private memory reached 1.2 GiB, excluding `shared_buffers`. These are
@@ -182,18 +147,16 @@ summarized independently across three repetitions.
 - **Timing.** Timed workloads use a 3-second warm-up and a 60-second step.
   Pagination runs 10 full lists per repetition instead. *Spread* is the
   difference between the highest and lowest throughput divided by the median.
-- **Distributed load.** For sharded workloads, the harness divides workers
-  among clients (`--micro-shard`), schedules a common start (`--micro-start-at`)
-  and merges latency histograms. The tables show total concurrency. The
-  commands show concurrency per client VM and can override the default
-  `--clients` setting for larger runs.
-- **Client CPU.** The tables report the highest client VM mean CPU across
-  repetitions. The largest value was 35.9%, below the publisher's
-  {data.client_cpu_limit_pct}% flagging threshold. CPU alone cannot rule out
-  client-side limits.
+- **Distributed load.** Clients started together and divided the workers evenly.
+  The tables report total concurrency and percentiles from merged latency histograms.
+- **Client CPU.** The tables report the highest average CPU utilization of any
+  client across repetitions. The largest value was 35.9%. CPU utilization alone
+  cannot rule out client-side limits.
 - **Replication and errors.** All server-size runs reported zero client errors
   and successful synchronous standby checks. The harness samples
   `pg_stat_replication` before and after measurement, not continuously.
+
+[Download the server scaling results (JSON)](/benchmarks/azure-colocated.json).
 
 ## Write throughput
 
@@ -451,144 +414,26 @@ three repetition means, not a peak or a sizing recommendation.
   }}
 />
 
-## Server scaling environment {/* #environment */}
+## Server capacity and database settings {/* #environment */}
 
-<BenchEnvironment data={data} />
+PostgreSQL shared buffers were approximately 25% of server memory. The
+planner's effective cache size estimate was approximately 75%.
 
-### PostgreSQL settings
-
-The manifests record these primary server settings from `pg_settings`.
-The provisioning template sets `shared_buffers` to about 25% of RAM and
-`effective_cache_size` to about 75%. See
-[`scripts/perf/colocated/postgresql.conf`](https://github.com/Azure/dovetail/blob/main/scripts/perf/colocated/postgresql.conf).
-
+<details>
+<summary>Memory and PostgreSQL settings by server size</summary>
 <BenchPostgresSettings data={data} />
-
-### Workload commands
-
-These examples show Dovetail flags and first-repetition `etcdbench` commands
-from the 4-vCPU run. The publisher replaces addresses and start times with
-placeholders.
-
-<details>
-<summary>Write throughput (<code>cas-c1024</code>)</summary>
-<BenchCommands data={data} workload="cas-c1024" />
-</details>
-<details>
-<summary>Write throughput at the highest concurrency (<code>cas-c16384</code>)</summary>
-<BenchCommands data={data} workload="cas-c16384" />
-</details>
-<details>
-<summary>Read throughput (<code>get-c1024</code>)</summary>
-<BenchCommands data={data} workload="get-c1024" />
-</details>
-<details>
-<summary>Writes over 1,000,000 keys (<code>cas-c4096-k1m</code>)</summary>
-<BenchCommands data={data} workload="cas-c4096-k1m" />
-</details>
-<details>
-<summary>Reads over 1,000,000 keys (<code>get-c1024-k1m</code>)</summary>
-<BenchCommands data={data} workload="get-c1024-k1m" />
-</details>
-<details>
-<summary>Writes with watch fan-out (<code>cw10-c1024</code>)</summary>
-<BenchCommands data={data} workload="cw10-c1024" />
-</details>
-<details>
-<summary>Serial write latency (<code>cas-serial</code>)</summary>
-<BenchCommands data={data} workload="cas-serial" />
-</details>
-<details>
-<summary>Watch delivery latency (<code>watchlat</code>)</summary>
-<BenchCommands data={data} workload="watchlat" />
-</details>
-<details>
-<summary>Paginated lists (<code>paginate</code>)</summary>
-<BenchCommands data={data} workload="paginate" />
 </details>
 
 ## Reproducing these results
 
-### Dataset tests
+Use a dedicated test database. The [benchmark harness](https://github.com/Azure/dovetail/tree/main/scripts/perf)
+recreates the database between runs. Match the topology, value size, concurrency,
+replication mode and measurement interval when comparing results. The
+[large dataset guide](https://github.com/Azure/dovetail/blob/main/scripts/perf/large-datasets.md)
+describes how to load keys, run the workloads and collect storage measurements.
 
-1. Use a dedicated database for each run. The benchmark scripts drop and
-   recreate `dovetail_perf`. Match the [topology](#topology) and the server
-   revision in the [large dataset results](#large-datasets). Use two
-   `Standard_D8ds_v6` client VMs and a primary and standby of the same size:
-   `Standard_D8ds_v6` except for the 50-million-key test (`Standard_D16ds_v6`).
-2. Expand the workload under **Individual runs and commands** to get the server
-   flags and client commands. Replace the endpoint, certificate paths and
-   output paths. The commands specify concurrency per client, not the combined
-   count shown in the tables.
-3. Run the `--micro-seed-only` command once. For CAS, allow time for both
-   clients to load key revisions before the timed step. Set `--micro-start-at`
-   to the same future Unix timestamp in seconds on both clients. Use synchronized
-   clocks and run the two `--micro-skip-seed` commands concurrently.
-4. Save both JSON files. Use `scripts/perf/merge_clients.py` to combine their
-   latency histograms and throughput. Check the server logs for maintenance
-   errors separately. Repeat with a fresh database for each run.
-
-**Reproduction limit:** The dataset tests used a modified benchmark client
-based on `548f980`. For CAS above one million keys, `--micro-cas-bounded-preload`
-reads revisions in ranges of up to 10,000 keys. The client in this checkout
-does not have that option. A stock client cannot reproduce that setup exactly.
-The JSON files record the server flags, client arguments and build identifiers.
-
-### Server scaling tests
-
-You need an Azure subscription with quota for two server VMs of each size
-and the bench VMs (all Ddsv6, which has local NVMe; about 1,100 vCPU to run
-every size at once), the Azure CLI, Docker,
-Go, and Python 3 on the machine you run from.
-
-`run-remote.sh` builds Dovetail from `PERF_SRC` (default: the harness checkout).
-To target the recorded server revision, set `PERF_SRC` to a clean checkout of
-`998ec03` if available. The script builds `etcdbench` and `dovetail-ctl` from
-the harness checkout. The dataset does not pin that checkout separately, so
-record both revisions when comparing a new run with these results.
-
-Use a dedicated resource group for each size. The final `down` command deletes
-that group. For one size:
-
-```bash
-export AZ_SUBSCRIPTION='<subscription-id>'
-# One resource group per size; bench VM size and count per server size are in
-# the environment table (here: 16 vCPU, two D16ds_v6 bench VMs). The standby
-# goes to the zone after AZ_ZONE (AZ_STANDBY_ZONE to choose).
-export AZ_RG=dovetail-colo-d16 AZ_PREFIX=dvc16 AZ_ZONE=1 \
-  AZ_SERVER_SIZE=Standard_D16ds_v6 AZ_CLIENT_SIZE=Standard_D16ds_v6 AZ_CLIENTS=2
-
-# 1. Build the environment: primary and bench VMs in zone 1, the standby in
-#    zone 2, PostgreSQL 18 on local NVMe with a synchronous standby.
-scripts/perf/azure-colocated-env.sh up
-
-# 2. Run the suite. `env` prints the variables run-remote.sh needs.
-eval "$(scripts/perf/azure-colocated-env.sh env)"
-PERF_REPS=3 PERF_STEP=60s \
-PERF_WORKLOADS="cas-serial cas-c64 cas-c256 cas-c1024 cas-c4096 cas-c16384 get-c256 get-c1024 get-c4096 get-c16384 cw10-c256 cw10-c1024 paginate watchlat cas-c4096-k1m get-c1024-k1m" \
-  scripts/perf/run-remote.sh d16 ~/dovetail-bench-results/d16
-
-# 3. Delete the size's resource group.
-scripts/perf/azure-colocated-env.sh down
-```
-
-After collecting all seven sizes, publish the results to a new JSON file:
-
-```bash
-scripts/perf/publish.py ~/dovetail-bench-results/azure-colocated.json \
-  ~/dovetail-bench-results/d4/d4 ~/dovetail-bench-results/d8/d8 \
-  ~/dovetail-bench-results/d16/d16 ~/dovetail-bench-results/d32/d32 \
-  ~/dovetail-bench-results/d48/d48 ~/dovetail-bench-results/d64/d64 \
-  ~/dovetail-bench-results/d96/d96
-```
-
-To measure sizes one after another on a single environment instead,
-`azure-colocated-env.sh scale` resizes its VMs and rebuilds PostgreSQL
-(resizing erases local NVMe). `publish.py` warns about any measurement
-where a bench VM was over {data.client_cpu_limit_pct}% CPU or the standby was
-not in sync. Check the flagged client or replication issue before rerunning.
-
-### Range versus RangeStream (opt-in)
+<details>
+<summary>Optional experiment: Range versus RangeStream</summary>
 
 `etcdbench --mode=micro --micro-workload=rangecompare` compares four ways to
 read a prefix. By default it reads all keys and values. It uses the same upstream etcd 3.7.3
@@ -702,27 +547,30 @@ its high-water mark persists across runs unless it is restarted. The existing
 `scripts/perf/sample-resources.sh` can also record host/container and PostgreSQL
 resource use for container-based Dovetail runs (container memory is not process
 RSS). Repeat without profiling for latency comparisons. These runs are not part
-of the published Azure suite or timing assertions in CI.
+of the results reported above.
+
+</details>
 
 ## Caveats
 
-- Four attempts to load 100 million keys on `548f980` stopped before timing
-  began. The JSON for that build lists those attempts under `failed_workloads`.
-  Only completed runs appear in the charts and tables.
-
+- Three loads stopped before measurement began: one at 50M keys and two at
+  100M. Each was retried with a fresh database. The tables exclude those
+  interrupted loads. Server logs also recorded compaction timeouts and
+  fallback lookups, which are separate from client request errors.
 - The workloads measure individual operations. They do not establish a
   Kubernetes node limit, failover time or savings per tenant. No test compared
   two Dovetail replicas with an etcd cluster. See [Database and process sizing](/admin-guide/postgresql#database-and-process-sizing).
-- The 100M-key tests ran once per operation, so they do not measure run-to-run variation.
+- The 50M-key write runs ranged from 25,283 to 36,137 transactions/s, a
+  42% spread relative to the median. The median alone does not show this variation.
 - The 60-second tests do not measure whether background maintenance keeps
   up with sustained writes.
 - The 25M × 4 KiB and 100M × 1 KiB tests each stored 95.37 GiB of values.
-  They differed in key count, bytes per request and server code. The difference
-  in throughput cannot be attributed to compaction alone.
+  Both key count and bytes per request changed, so the comparison does not
+  isolate the effect of either variable.
 - The server-size tests changed the resources available to both Dovetail and
   PostgreSQL. They do not measure the effect of scaling PostgreSQL independently.
-- All clients ran in the primary's zone. The test suites used different Azure
-  regions. The results do not measure cross-zone client latency.
+- All clients ran in the primary's zone. The two suites ran in different regions
+  and did not measure cross-zone client latency.
 - Throughput spread reached 43% in the server-size tests. Compare the spread
   in the detailed tables before drawing conclusions from small differences
   between medians.

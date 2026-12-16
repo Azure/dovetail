@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 import React, {useState} from 'react';
-import {BenchCommands, type BenchData, type BenchRow, type BenchSize} from './index';
+import type {BenchData, BenchRow, BenchSize} from './index';
 import styles from './largeDatasets.module.css';
 
 interface Snapshot {
@@ -23,7 +23,6 @@ interface Storage {
 
 interface Measurement {
   rep: number;
-  started_utc: string;
   verified_payload_bytes: number;
   seconds: number;
   ops: number;
@@ -61,6 +60,14 @@ const throughput: Metric = {label: 'Throughput (ops/s)', digits: 0, read: m => m
 const tail: Metric = {label: 'p99 latency (ms)', read: m => m.p99_ms};
 const footprint: Metric = {label: 'Database before test (GiB)', read: (_, s) => s.before.database_bytes / gib};
 const diskBusy: Metric = {label: 'Disk utilization (%)', read: m => m.resources.disk_util_pct};
+const memoryGiB = (mib: number | null) => mib == null ? null : mib / 1024;
+const resourceMetrics: Metric[] = [
+  {label: 'Server CPU busy (%)', digits: 1, read: m => m.resources.host_busy_pct},
+  {label: 'Server memory in use (GiB)', digits: 1, read: m => memoryGiB(m.resources.host_mem_mib)},
+  {label: 'Dovetail CPU (cores)', digits: 1, read: m => m.resources.dovetail_cores},
+  {label: 'Dovetail memory (GiB)', digits: 1, read: m => memoryGiB(m.resources.dovetail_mib)},
+  {label: 'PostgreSQL CPU (cores)', digits: 1, read: m => m.resources.pg_cores},
+];
 const metrics: Metric[] = [
   throughput,
   {label: 'p50 latency (ms)', read: m => m.p50_ms},
@@ -76,13 +83,9 @@ const metrics: Metric[] = [
   {label: 'Database size / value size before test (×)', read: (_, s) => s.before.database_to_payload_ratio},
   {label: 'Database size / value size after test (×)', read: (_, s) => s.after.database_to_payload_ratio},
   {label: 'WAL generated, including warmup (MiB)', digits: 3, read: (_, s) => s.wal_interval_bytes / 2 ** 20},
-  {label: 'Server CPU busy (%)', read: m => m.resources.host_busy_pct},
+  ...resourceMetrics,
   {label: 'Busiest client CPU (%)', read: m => m.client_cpu_pct},
-  {label: 'Dovetail CPU (cores)', read: m => m.resources.dovetail_cores},
-  {label: 'PostgreSQL CPU (cores)', read: m => m.resources.pg_cores},
-  {label: 'Dovetail memory (MiB)', read: m => m.resources.dovetail_mib},
   {label: 'PostgreSQL private memory (MiB)', read: m => m.resources.pg_mib},
-  {label: 'Host memory in use (MiB)', read: m => m.resources.host_mem_mib},
   diskBusy,
   {label: 'Disk reads (MB/s)', read: m => m.resources.disk_r_mbps},
   {label: 'Disk writes (MB/s)', read: m => m.resources.disk_w_mbps},
@@ -137,64 +140,68 @@ function Bars({rows, metric}: {rows: DatasetRow[]; metric: Metric}) {
   );
 }
 
-export default function LargeDatasets({captures}: {captures: Capture[]}) {
+export default function LargeDatasets({data}: {data: Capture}) {
   const [selected, setSelected] = useState(diskBusy.label);
-  const entries = captures.flatMap(data => data.sizes.flatMap(size =>
+  const entries = data.sizes.flatMap(size =>
     Object.entries(size.workloads).map(([key, [row]]) => ({
-      key, row, size, data, storage: row.storage_by_rep[1],
+      key, row, size, storage: row.storage_by_rep[1],
     })),
-  )).sort((a, b) => a.storage.keys - b.storage.keys ||
+  ).sort((a, b) => a.storage.keys - b.storage.keys ||
     a.storage.value_bytes - b.storage.value_bytes || a.row.metric.localeCompare(b.row.metric));
   const rows = entries.map(entry => entry.row);
-  const extra = metrics.filter(m => ![throughput, tail, footprint].includes(m));
+  const charts = [throughput, tail, footprint, ...resourceMetrics];
+  const extra = metrics.filter(m => !charts.includes(m));
   return (
     <div className={styles.results}>
-      <div className={styles.scroll}>
-        <table aria-label="Read and write results by key count">
-          <thead>
-            <tr>
-              <th>Keys</th><th>Value</th><th>Total<br />GiB</th><th>vCPUs</th><th>Runs</th>
-              <th>Get/s</th><th>CAS/s</th><th>Get p99<br />ms</th><th>CAS p99<br />ms</th>
-            </tr>
-          </thead>
-          <tbody>
-            {entries.filter(({row}) => row.metric === 'get_linearizable').map(({key, row, size, storage}) => {
-              const cas = rows.find(r => r.metric === 'txn' && r.storage_by_rep[1].keys === storage.keys &&
-                r.storage_by_rep[1].value_bytes === storage.value_bytes);
-              return (
-                <tr key={key} id={storage.keys === 100_000_000 ? '100-million-keys' : undefined}>
-                  <th scope="row">{storage.keys / 1e6}M</th>
-                  <td>{storage.value_bytes / 1024} KiB</td>
+      {['get_linearizable', 'txn'].map(operation => (
+        <div className={styles.scroll} key={operation}>
+          <table>
+            <caption>{operation === 'txn' ? 'Conditional writes (CAS)' : 'Linearizable reads (Get)'}</caption>
+            <thead>
+              <tr>
+                <th scope="col">Keys × value</th>
+                <th scope="col">Total<br />GiB</th>
+                <th scope="col">Ops/s</th>
+                <th scope="col">p99<br />ms</th>
+                <th scope="col">Server<br />CPU %</th>
+                <th scope="col">Server<br />RAM GiB</th>
+                <th scope="col">Dovetail<br />CPU cores</th>
+                <th scope="col">Dovetail<br />RAM GiB</th>
+                <th scope="col">PostgreSQL<br />CPU cores</th>
+              </tr>
+            </thead>
+            <tbody>
+              {entries.filter(({row}) => row.metric === operation).map(({key, row, storage}) => (
+                <tr key={key} id={operation === 'get_linearizable' && storage.keys === 100_000_000 ? '100-million-keys' : undefined}>
+                  <th scope="row">{storage.keys / 1e6}M × {storage.value_bytes / 1024} KiB</th>
                   <td>{format(row.measurements[0].verified_payload_bytes / gib)}</td>
-                  <td>{size.cores}</td>
-                  <td>{row.reps}</td>
-                  <td>{format(row.throughput, 0)}</td><td>{format(cas?.throughput, 0)}</td>
-                  <td>{format(row.p99_ms)}</td><td>{format(cas?.p99_ms)}</td>
+                  <td>{format(row.throughput, 0)}</td>
+                  <td>{format(row.p99_ms)}</td>
+                  {resourceMetrics.map(metric => (
+                    <td key={metric.label}>{format(median(row, metric), metric.digits)}</td>
+                  ))}
                 </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-      <Bars rows={rows} metric={throughput} />
-      <Bars rows={rows} metric={tail} />
-      <Bars rows={rows} metric={footprint} />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ))}
+      {charts.map(metric => <Bars key={metric.label} rows={rows} metric={metric} />)}
       <label className={styles.control}>Compare another metric
         <select value={selected} onChange={e => setSelected(e.target.value)}>
           {extra.map(m => <option key={m.label}>{m.label}</option>)}
         </select>
       </label>
       <Bars rows={rows} metric={extra.find(m => m.label === selected)!} />
-      <p><strong>Individual runs and commands</strong> · Expand a workload for all measurements. Times are UTC.</p>
-      {entries.map(({key, row, size, data}) => (
+      <p><strong>Individual runs</strong> · Expand a workload to compare measurements.</p>
+      {entries.map(({key, row, size}) => (
         <details key={key}>
           <summary>{label(row)} · {size.cores} vCPUs · {row.reps} {row.reps === 1 ? 'run' : 'runs'}{row.client_bound && ' · Check client CPU'}</summary>
-          <p>Server revision: <code>{size.manifest.dovetail.production_source_commit?.slice(0, 7) ?? size.manifest.dovetail.commit}</code> · Throughput spread: {row.throughput_spread == null ? 'N/A' : `${format(row.throughput_spread * 100, 1)}%`}</p>
+          {row.throughput_spread != null && <p>Throughput spread: {format(row.throughput_spread * 100, 1)}%</p>}
           <div className={styles.scroll}>
             <table>
               <thead><tr><th>Measurement</th>{row.measurements.map(m => <th key={m.rep}>Run {m.rep}</th>)}</tr></thead>
               <tbody>
-                <tr><th scope="row">{row.reps === 1 ? 'Timed step started' : 'Run started'}</th>{row.measurements.map(m => <td key={m.rep}>{m.started_utc.slice(0, 19).replace('T', ' ')}</td>)}</tr>
                 <tr><th scope="row">Synchronous standby</th>{row.measurements.map(m => <td key={m.rep}>{m.sync_standby == null ? '—' : m.sync_standby ? 'Yes' : 'No'}</td>)}</tr>
                 {metrics.map(metric => <tr key={metric.label}>
                   <th scope="row">{metric.label}</th>
@@ -203,8 +210,6 @@ export default function LargeDatasets({captures}: {captures: Capture[]}) {
               </tbody>
             </table>
           </div>
-          <p>Commands from the first run (addresses and start times omitted):</p>
-          <BenchCommands data={{...data, sizes: [size]}} workload={key} />
         </details>
       ))}
     </div>

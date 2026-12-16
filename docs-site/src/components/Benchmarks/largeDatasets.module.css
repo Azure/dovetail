@@ -2,6 +2,7 @@
 .results { font-variant-numeric: tabular-nums; }
 .scroll { overflow-x: auto; margin-bottom: 1.5rem; }
 .scroll table { margin: 0; display: table; width: 100%; }
+.scroll caption { caption-side: top; text-align: left; font-weight: 650; color: var(--ink); padding-bottom: .65rem; }
 .results .scroll table tr > :is(th, td),
 .results .scroll table tr > :is(th, td):is(:first-child, :last-child) {
   white-space: nowrap;

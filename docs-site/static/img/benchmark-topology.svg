@@ -17,17 +17,17 @@
   </defs>
   <rect x="1" y="1" width="798" height="374" rx="18" fill="var(--panel)" stroke="var(--line)"/>
   <rect width="800" height="376" rx="18" fill="url(#dots)"/>
-  <text x="22" y="34" class="label" style="text-anchor:start">ZONE 1 · PROXIMITY PLACEMENT GROUP</text>
-  <text x="692" y="34" class="label">ZONE 2</text>
+  <text x="22" y="34" class="label" style="text-anchor:start">PRIMARY ZONE</text>
+  <text x="692" y="34" class="label">STANDBY ZONE</text>
   <rect x="16" y="52" width="528" height="306" rx="16" fill="none" stroke="var(--line)"/>
   <rect x="600" y="52" width="184" height="306" rx="16" fill="none" stroke="var(--line)"/>
   <rect x="30" y="70" width="159" height="269" rx="12" fill="var(--card)" stroke="var(--line)"/>
   <g transform="translate(98 93)">
   <path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1" stroke="var(--blue)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
-  <text x="110" y="151" class="label">BENCH VMS</text>
+  <text x="110" y="151" class="label">CLIENTS</text>
   <text x="110" y="185" class="title">etcdbench</text>
-  <text x="110" y="212">2–4 VMs</text>
+  <text x="110" y="212">1–4 machines</text>
   <path d="M46 232H173" stroke="var(--line)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
   <text x="110" y="259" class="note">Sharded runs:</text>
   <text x="110" y="280" class="note">even split</text>
