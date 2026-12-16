@@ -5,61 +5,54 @@ title: Getting Started
 
 # Getting Started
 
-Run a single Dovetail instance with PostgreSQL 19 on a trusted development host. The quickstart publishes the unauthenticated client API (`3379`) and pprof/admin listener (`6060`) on all host interfaces by default. For local-only access, change the port mappings in the downloaded file to `127.0.0.1:3379:3379` and `127.0.0.1:6060:6060` before starting the stack.
+Run a single Dovetail instance with PostgreSQL 19 on a development host. The quickstart binds the unauthenticated client API (`3379`) and admin listener (`6060`) to `127.0.0.1` only.
 
 ## Prerequisites
 
-- **Docker** with [Docker Compose v2](https://docs.docker.com/compose/install/)
-- **curl** to download the file, an empty working directory, and free host ports `3379` and `6060`.
-- **etcdctl** (v3) — for interacting with Dovetail via the CLI. Install it from the [etcd releases page](https://github.com/etcd-io/etcd/releases).
+- **Docker** with a recent [Docker Compose](https://docs.docker.com/compose/install/) that supports Git URLs, and **Git** on your path.
+- Free host ports `3379` and `6060`.
+- [etcdctl v3](https://github.com/etcd-io/etcd/releases) for the client examples.
 
 ## 1. Start Dovetail
 
-Download the compose file and start PostgreSQL:
+Compose fetches the quickstart file from GitHub. You don't need a local checkout or a Go toolchain.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Azure/dovetail/main/docker-compose.quickstart.yml -o docker-compose.yml
-docker compose up -d --wait postgres
+docker compose -f https://github.com/Azure/dovetail.git#main:docker-compose.quickstart.yml up -d
 ```
 
-With all Dovetail instances and other writers stopped, set up the new database. Dovetail will not start until this has run once. It creates the schema and the revision state Dovetail needs:
-
-```bash
-docker compose run --rm -e GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn \
-  --entrypoint /dovetail-ctl dovetail db fencing-init --confirm-offline \
-  --dsn="postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable"
-```
-
-The `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` setting works around a known issue in `dovetail-ctl`. See the [CLI reference](/developer-guide/dovetail-ctl#installation) for the workaround and [Revision Fencing](/operations/revision-fencing) for initialization requirements.
-
-Start Dovetail:
-
-```bash
-docker compose up -d dovetail
-```
-
-Dovetail will be available at `localhost:3379` once it starts.
+Compose downloads the images and waits for PostgreSQL to accept connections. A one-time container initializes [revision fencing](/operations/revision-fencing) before Dovetail starts. Use this example only with a fresh demo database, never with an existing deployment.
 
 ## 2. Try It
 
+Open [http://127.0.0.1:3379/readyz](http://127.0.0.1:3379/readyz) and wait for `ok`. To wait from the terminal with curl 7.71 or later:
+
 ```bash
-# Write a key
-etcdctl --endpoints=localhost:3379 put /hello world
+curl -fsS --retry 30 --retry-all-errors --retry-delay 1 --max-time 2 http://127.0.0.1:3379/readyz
+```
 
-# Read it back
-etcdctl --endpoints=localhost:3379 get /hello
+Write a key and read it back:
 
-# List keys starting with /
-etcdctl --endpoints=localhost:3379 get --prefix /
+```bash
+etcdctl --endpoints=127.0.0.1:3379 put /hello world
+etcdctl --endpoints=127.0.0.1:3379 get /hello
+```
+
+The read prints `/hello` and `world` on separate lines. Open the [admin dashboard](http://127.0.0.1:6060/admin/) to see the requests.
+
+If startup fails, inspect the logs. The initialization container can print [protobuf registration warnings](/developer-guide/dovetail-ctl#installation).
+
+```bash
+docker compose -f https://github.com/Azure/dovetail.git#main:docker-compose.quickstart.yml logs fencing-init dovetail
 ```
 
 ## 3. Stop
 
-```bash
-docker compose down
-```
+Remove the quickstart containers and **delete the demo database**:
 
-The quickstart has no named data volume. After `down`, expect a new database on the next `up` and repeat initialization.
+```bash
+docker compose -f https://github.com/Azure/dovetail.git#main:docker-compose.quickstart.yml down -v
+```
 
 ## Next Steps
 

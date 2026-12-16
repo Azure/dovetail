@@ -85,7 +85,7 @@ address is non-loopback.
 
 - Never expose pprof or admin endpoints to untrusted networks.
 - In container deployments, bind host ports to `127.0.0.1` (e.g.,
-  `127.0.0.1:6060:6060`) and restrict access on the container network. The quickstart publishes `6060:6060` on all host interfaces by default.
+  `127.0.0.1:6060:6060`) and restrict access on the container network. The quickstart binds both published ports to loopback by default.
 - The admin API (`/admin/api/*`) does not require authentication; restrict
   access at the network level.
 
