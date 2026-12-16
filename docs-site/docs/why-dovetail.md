@@ -12,9 +12,11 @@ Dovetail batches writes and executes independent work in parallel. Each Dovetail
 
 ## Store more Kubernetes objects {/* #storage-capacity */}
 
-The often-cited **etcd 8 GB database size limit** is a recommendation, not a hard ceiling. [etcd defaults to a 2 GiB quota and recommends up to 8 GiB](https://etcd.io/docs/v3.6/dev-guide/limit/) for normal deployments. As Kubernetes objects and their history outgrow that range, Dovetail lets you expand PostgreSQL storage to match.
+With Dovetail, **etcd’s database quota doesn’t limit how much Kubernetes state you can store**. Practical capacity depends on PostgreSQL’s storage and throughput and on how quickly the Kubernetes control plane can list, watch and update objects as your cluster grows.
 
-In our [large dataset benchmarks](/benchmarks#large-datasets), a single PostgreSQL database held **100 million keys with 95 GiB of values**. We ran random reads and conditional writes against that dataset.
+The often-cited **etcd 8 GB database size limit** refers to [etcd’s recommendation of up to 8 GiB for normal deployments](https://etcd.io/docs/v3.6/dev-guide/limit/), not a hard ceiling.
+
+Our [large dataset benchmark](/benchmarks#large-datasets) illustrates the difference. Dovetail handled random reads and conditional writes across **100 million keys with 95 GiB of values** in one PostgreSQL database. That was the largest dataset we tested, not a capacity limit.
 
 ## Scale up instead of splitting your cluster {/* #one-store-per-kubernetes-cluster */}
 

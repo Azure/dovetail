@@ -38,15 +38,12 @@ type ResourceCol =
 
 export interface BenchSize {
   label: string;
-  vm_size: string | null;
   cores: number | null;
-  manifest: any;
-  commands: Record<string, {host: string; command: string}[]>;
+  manifest: {hosts: {app: {memory_gib: number; postgres: {settings: Record<string, string>}}}};
   workloads: Record<string, BenchRow[]>;
 }
 
 export interface BenchData {
-  generated_utc: string;
   client_cpu_limit_pct: number;
   sizes: BenchSize[];
 }
@@ -285,10 +282,7 @@ export function BenchChart(props: ChartProps): ReactNode {
               transform: hover < n / 2 ? 'translateX(12px)' : 'translateX(calc(-100% - 12px))',
             }}
             role="status">
-            <strong>
-              {sizeName(data.sizes[hover])}
-              {data.sizes[hover].vm_size && ` · ${data.sizes[hover].vm_size}`}
-            </strong>
+            <strong>{sizeName(data.sizes[hover])}</strong>
             {series.map((sr, k) => {
               const r = sr.rows[hover];
               return (
@@ -342,9 +336,7 @@ export function BenchTable(props: Selection): ReactNode {
               ].filter(Boolean);
               return (
                 <tr key={`${s.label}-${key}`}>
-                  <td>
-                    {sizeName(s)} <span className={styles.muted}>{s.vm_size}</span>
-                  </td>
+                  <td>{sizeName(s)}</td>
                   {props.labels && <td>{name}</td>}
                   <td>{r.concurrency.toLocaleString('en-US')}</td>
                   <td>{fmt(r.throughput, r.throughput != null && r.throughput < 10 ? 2 : 0)}</td>
@@ -385,11 +377,9 @@ export function BenchSummary({
       <table>
         <thead>
           <tr>
-            <th />
+            <th>Workload</th>
             {data.sizes.map((s) => (
-              <th key={s.label}>
-                {sizeName(s)} <span className={styles.muted}>{s.vm_size}</span>
-              </th>
+              <th key={s.label}>{sizeName(s)}</th>
             ))}
           </tr>
         </thead>
@@ -459,9 +449,7 @@ export function BenchResources(props: Selection): ReactNode {
               const util = res(r, 'disk_util_pct');
               return (
                 <tr key={`${s.label}-${key}`}>
-                  <td>
-                    {sizeName(s)} <span className={styles.muted}>{s.vm_size}</span>
-                  </td>
+                  <td>{sizeName(s)}</td>
                   <td>{name}</td>
                   <td>{fmt(r.throughput)}</td>
                   <td>{fmt(r.dovetail_cores, 1)}</td>
@@ -483,59 +471,10 @@ export function BenchResources(props: Selection): ReactNode {
   );
 }
 
-/** The environment of each server size, as read from the hosts. */
-export function BenchEnvironment({data}: {data: BenchData}): ReactNode {
-  const host = (s: BenchSize, role: string) => s.manifest?.hosts?.[role] ?? {};
-  const benches = (s: BenchSize) =>
-    Object.entries(s.manifest?.hosts ?? {}).filter(([k]) => k.startsWith('bench')).map(([, v]) => v as any);
-  const rows: [string, (s: BenchSize) => ReactNode][] = [
-    ['Server VM (Dovetail + PostgreSQL)', (s) => host(s, 'app').azure?.vmSize ?? '–'],
-    ['Server vCPU / memory', (s) => `${host(s, 'app').cores} / ${host(s, 'app').memory_gib} GiB`],
-    ['Server CPU', (s) => host(s, 'app').cpu],
-    ['Standby VM', (s) => host(s, 'standby').azure?.vmSize ?? '–'],
-    ['Bench VMs', (s) => `${benches(s).length} × ${benches(s)[0]?.azure?.vmSize ?? '–'}`],
-    ['Default gRPC clients per bench VM', (s) => s.manifest?.bench?.grpc_clients_per_host],
-    ['Region', (s) => host(s, 'app').azure?.location ?? '–'],
-    ['Zone: primary and bench VMs / standby', (s) => `${host(s, 'app').azure?.zone ?? '–'} / ${host(s, 'standby').azure?.zone ?? '–'}`],
-    ['OS / kernel', (s) => `${host(s, 'app').os} / ${host(s, 'app').kernel}`],
-    ['PGDATA filesystem', (s) => <code>{host(s, 'app').pgdata?.mount}</code>],
-    ['PGDATA devices', (s) => <pre className={styles.pre}>{host(s, 'app').pgdata?.devices}</pre>],
-    ['PostgreSQL', (s) => host(s, 'app').postgres?.version?.split(' on ')[0]],
-    ['PostgreSQL connection', (s) => s.manifest?.postgres_connection],
-    ['Synchronous standbys', (s) => (s.manifest?.standbys ?? []).map((x: any) => `${x.application_name} (${x.sync_state})`).join(', ')],
-    ['Dovetail commit', (s) => <code>{s.manifest?.dovetail?.commit}</code>],
-    ['Timed step / reps', (s) => `${s.manifest?.step} / ${s.manifest?.reps}`],
-  ];
-  return (
-    <div className={styles.tableWrap}>
-      <table>
-        <thead>
-          <tr>
-            <th />
-            {data.sizes.map((s) => (
-              <th key={s.label}>{sizeName(s)}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map(([name, get]) => (
-            <tr key={name}>
-              <th scope="row">{name}</th>
-              {data.sizes.map((s) => (
-                <td key={s.label}>{get(s)}</td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-/** PostgreSQL's non-default settings, one column per server size. */
+/** Capacity and performance settings common to both benchmark suites. */
 export function BenchPostgresSettings({data}: {data: BenchData}): ReactNode {
-  const settings = data.sizes.map((s) => s.manifest?.hosts?.app?.postgres?.settings ?? {});
-  const names = [...new Set(settings.flatMap((s) => Object.keys(s)))].sort();
+  const names = ['shared_buffers', 'effective_cache_size', 'work_mem', 'max_connections',
+    'checkpoint_timeout', 'max_wal_size', 'wal_buffers', 'synchronous_commit'];
   return (
     <div className={styles.tableWrap}>
       <table>
@@ -548,31 +487,23 @@ export function BenchPostgresSettings({data}: {data: BenchData}): ReactNode {
           </tr>
         </thead>
         <tbody>
+          <tr>
+            <th scope="row">Server memory</th>
+            {data.sizes.map(s => <td key={s.label}>{s.manifest.hosts.app.memory_gib} GiB</td>)}
+          </tr>
           {names.map((name) => (
             <tr key={name}>
               <td>
                 <code>{name}</code>
               </td>
-              {settings.map((s, i) => (
-                <td key={i}>{s[name] ?? '–'}</td>
+              {data.sizes.map((s) => (
+                <td key={s.label}>{s.manifest.hosts.app.postgres.settings[name] ?? '–'}</td>
               ))}
             </tr>
           ))}
         </tbody>
       </table>
     </div>
-  );
-}
-
-/** The exact etcdbench command lines a workload ran (first rep, smallest size). */
-export function BenchCommands({data, workload}: {data: BenchData; workload: string}): ReactNode {
-  const cmds = data.sizes.find((s) => s.commands?.[workload])?.commands[workload] ?? [];
-  const flags = data.sizes[0]?.manifest?.dovetail?.flags;
-  return (
-    <pre className={styles.pre}>
-      {flags && `# dovetail ${flags}\n`}
-      {cmds.map((c) => `# ${c.host}\n${c.command}`).join('\n')}
-    </pre>
   );
 }
 

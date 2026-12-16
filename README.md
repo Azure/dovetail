@@ -34,7 +34,7 @@ For clusters growing beyond 5,000 nodes, Dovetail lets you scale up PostgreSQL i
 - **[Built-in monitoring](docs-site/docs/admin-guide/monitoring.md)** — Inspect RPC latency, watch delivery, storage growth and database health in the dashboard or scrape Prometheus metrics without a separate exporter.
 - **[PostgreSQL ecosystem](docs-site/docs/admin-guide/postgresql.md#distributed-postgresql-compatibility)** — Use familiar backup and recovery tools. We recommend PostgreSQL itself because compatible databases differ in partitioning and notification support.
 
-In the [100-million-key benchmark](https://azure.github.io/dovetail/benchmarks#large-datasets), one PostgreSQL database held 95.37 GiB of values on a server with 32 GiB of RAM.
+In the [100-million-key benchmark](https://azure.github.io/dovetail/benchmarks#large-datasets), one PostgreSQL database held 95.37 GiB of values on a server with 16 vCPUs and 64 GiB of RAM.
 
 ## etcd compatibility
 
