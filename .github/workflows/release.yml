@@ -133,7 +133,7 @@ jobs:
     needs: [prepare]
     runs-on: ubuntu-latest
     outputs:
-      hashes: ${{ steps.hash.outputs.hashes }}
+      checksums: ${{ steps.subjects.outputs.checksums }}
     permissions:
       contents: write
       packages: write
@@ -167,7 +167,6 @@ jobs:
         uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
 
       - name: Run GoReleaser
-        id: run-goreleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: "~> v2"
@@ -175,35 +174,43 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Generate subject hashes for SLSA provenance
-        id: hash
-        env:
-          ARTIFACTS: "${{ steps.run-goreleaser.outputs.artifacts }}"
+      - name: Pass the signed release checksums to the provenance job
+        id: subjects
         run: |
           set -euo pipefail
-          hashes=$(echo "$ARTIFACTS" | jq --raw-output \
-            '.[] | {name, "digest": (.extra.Digest // .extra.Checksum)} |
-             select(.digest) | {digest} + {name} |
-             join("  ") | sub("^sha256:";"")'  | base64 -w0)
-          if [ -z "$hashes" ]; then
-            checksum_file=$(echo "$ARTIFACTS" | jq -r \
-              '.[] | select(.type=="Checksum") | .path')
-            hashes=$(cat "$checksum_file" | base64 -w0)
-          fi
-          echo "hashes=$hashes" >> "$GITHUB_OUTPUT"
+          test -s dist/checksums.txt
+          checksums=$(base64 -w0 dist/checksums.txt)
+          echo "checksums=$checksums" >> "$GITHUB_OUTPUT"
 
   provenance:
+    name: Release provenance
     needs: [prepare, goreleaser]
+    runs-on: ubuntu-latest
     permissions:
-      actions: read    # detect GitHub Actions environment
-      id-token: write  # SLSA provenance signing
-      contents: write  # attach provenance to release
-    # NOTE: SLSA reusable workflows must be referenced by tag, not SHA.
-    # This is a framework requirement for establishing trust in the build.
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
-    with:
-      base64-subjects: "${{ needs.goreleaser.outputs.hashes }}"
-      upload-assets: true
-      # The dispatch runs on a branch, not on the tag that prepare creates.
-      upload-tag-name: ${{ needs.prepare.outputs.new_tag }}
-      private-repository: true
+      id-token: write
+      attestations: write
+      contents: write # Attach the signed bundle to the release.
+    steps:
+      - name: Restore release checksums
+        env:
+          CHECKSUMS: ${{ needs.goreleaser.outputs.checksums }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$CHECKSUMS" | base64 --decode > checksums.txt
+          test -s checksums.txt
+
+      - name: Attest SLSA build provenance
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: checksums.txt
+
+      - name: Attach provenance to the published tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.new_tag }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          cp "$BUNDLE" provenance.sigstore.json
+          gh release upload "$RELEASE_TAG" provenance.sigstore.json --repo "$GITHUB_REPOSITORY"

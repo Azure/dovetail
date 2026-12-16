@@ -74,9 +74,6 @@ updates:
       interval: "daily"
       time: "07:00"
       timezone: "Etc/UTC"
-    ignore:
-      # Upgrade manually: the generator requires a full version tag, not a SHA.
-      - dependency-name: "slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml"
     groups:
       actions-minor-patch:
         applies-to: "version-updates"
