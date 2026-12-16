@@ -1,0 +1,412 @@
+{
+ "generated_utc": "2026-12-15T20:13:21+00:00",
+ "client_cpu_limit_pct": 60.0,
+ "sizes": [
+  {
+   "label": "bounded-100m",
+   "vm_size": "Standard_D8ds_v6",
+   "cores": 8,
+   "manifest": {
+    "label": "bounded-100m",
+    "harness_commit": "548f9804ce2dad37a219639277a7852da91087c6-dirty",
+    "dovetail": {
+     "commit": "548f980",
+     "image": "dovetail-perf:bounded-548f980-dirty",
+     "flags": "--backend=postgres --max-range-response-bytes=268435456 --range-max-inflight=8 --latest-direct-range-max-inflight=16 --latest-direct-range-encoded-budget-bytes=536870912",
+     "env": "",
+     "production_source_commit": "dbba9665bb933e98622f23677e0ded63daeb71c9",
+     "image_id": "sha256:439b7a0fc8fb02315a30fc11e5a2936ad37afbb60f2fd9f22b365aaa298ccf0e"
+    },
+    "postgres_connection": "unix socket /var/run/postgresql",
+    "synchronous_commit": "on",
+    "sync_standby_required": true,
+    "standbys": [
+     {
+      "application_name": "standby",
+      "sync_state": "sync"
+     }
+    ],
+    "bench": {
+     "hosts": 2,
+     "grpc_clients_per_host": 8
+    },
+    "step": "60s",
+    "reps": 1,
+    "workloads": [
+     "get-c1024-k100m-v1024",
+     "cas-c4096-k100m-v1024"
+    ],
+    "hosts": {
+     "app": {
+      "azure": {
+       "vmSize": "Standard_D8ds_v6",
+       "location": "CanadaCentral",
+       "zone": "1",
+       "offer": "ubuntu-24_04-lts",
+       "sku": "server",
+       "version": "24.04.202612110",
+       "publisher": "Canonical"
+      },
+      "kernel": "7.0.0-1020-azure",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cores": 8,
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "memory_gib": 31.3,
+      "postgres": {
+       "version": "PostgreSQL 18.7 (Ubuntu 18.7-1.pgdg24.04+5) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+       "settings": {
+        "shared_buffers": "8021MB",
+        "effective_cache_size": "24063MB",
+        "max_connections": "500",
+        "synchronous_commit": "on",
+        "synchronous_standby_names": "FIRST 1 (standby)",
+        "max_wal_size": "32GB",
+        "wal_buffers": "64MB",
+        "huge_pages": "on",
+        "checkpoint_timeout": "15min",
+        "work_mem": "16MB",
+        "track_io_timing": "on"
+       }
+      }
+     },
+     "bench0": {
+      "azure": {
+       "vmSize": "Standard_D8ds_v6",
+       "location": "CanadaCentral",
+       "zone": "1",
+       "offer": "ubuntu-24_04-lts",
+       "sku": "server",
+       "version": "24.04.202612110",
+       "publisher": "Canonical"
+      },
+      "kernel": "7.0.0-1020-azure",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cores": 8,
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "memory_gib": 31.3
+     },
+     "bench1": {
+      "azure": {
+       "vmSize": "Standard_D8ds_v6",
+       "location": "CanadaCentral",
+       "zone": "1",
+       "offer": "ubuntu-24_04-lts",
+       "sku": "server",
+       "version": "24.04.202612110",
+       "publisher": "Canonical"
+      },
+      "kernel": "7.0.0-1020-azure",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cores": 8,
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "memory_gib": 31.3
+     },
+     "standby": {
+      "azure": {
+       "vmSize": "Standard_D8ds_v6",
+       "location": "CanadaCentral",
+       "zone": "2",
+       "offer": "ubuntu-24_04-lts",
+       "sku": "server",
+       "version": "24.04.202612110",
+       "publisher": "Canonical"
+      },
+      "kernel": "7.0.0-1020-azure",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cores": 8,
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "memory_gib": 31.3,
+      "postgres": {
+       "version": "PostgreSQL 18.7 (Ubuntu 18.7-1.pgdg24.04+5) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+       "settings": {
+        "shared_buffers": "8021MB",
+        "effective_cache_size": "24063MB",
+        "max_connections": "500",
+        "synchronous_commit": "on",
+        "synchronous_standby_names": "FIRST 1 (standby)",
+        "max_wal_size": "32GB",
+        "wal_buffers": "64MB",
+        "huge_pages": "on",
+        "checkpoint_timeout": "15min",
+        "work_mem": "16MB",
+        "track_io_timing": "on"
+       }
+      }
+     }
+    }
+   },
+   "commands": {
+    "get-c1024-k100m-v1024": [
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label bounded-r100 --micro-step-duration 60s --micro-workload get --micro-concurrency 512 --micro-keys 100000000 --micro-value-size 1024 --micro-shard 0/2 --micro-seed-only"
+     },
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label bounded-r100 --micro-step-duration 60s --clients 8 --micro-workload get --micro-concurrency 512 --micro-keys 100000000 --micro-value-size 1024 --micro-shard 0/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/get-c1024-k100m-v1024-net-r1.0.json"
+     },
+     {
+      "host": "bench1",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label bounded-r100 --micro-step-duration 60s --clients 8 --micro-workload get --micro-concurrency 512 --micro-keys 100000000 --micro-value-size 1024 --micro-shard 1/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/get-c1024-k100m-v1024-net-r1.1.json"
+     }
+    ],
+    "cas-c4096-k100m-v1024": [
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label bounded-w100 --micro-step-duration 60s --micro-workload cas --micro-concurrency 2048 --micro-keys 100000000 --micro-value-size 1024 --micro-cas-bounded-preload --micro-shard 0/2 --micro-seed-only"
+     },
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label bounded-w100 --micro-step-duration 60s --clients 8 --micro-workload cas --micro-concurrency 2048 --micro-keys 100000000 --micro-value-size 1024 --micro-cas-bounded-preload --micro-shard 0/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/cas-c4096-k100m-v1024-net-r1.0.json"
+     },
+     {
+      "host": "bench1",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label bounded-w100 --micro-step-duration 60s --clients 8 --micro-workload cas --micro-concurrency 2048 --micro-keys 100000000 --micro-value-size 1024 --micro-cas-bounded-preload --micro-shard 1/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/cas-c4096-k100m-v1024-net-r1.1.json"
+     }
+    ]
+   },
+   "workloads": {
+    "get-c1024-k100m-v1024": [
+     {
+      "metric": "get_linearizable",
+      "concurrency": 1024,
+      "reps": 1,
+      "throughput": 17560.64845144289,
+      "throughput_spread": null,
+      "p50_ms": 46.46047924188478,
+      "p90_ms": 102.98965133362394,
+      "p99_ms": 259.8252474997984,
+      "errors": 0,
+      "server_cpu_pct": 92.22692307692307,
+      "dovetail_cores": 2.6342307692307694,
+      "client_cpu_pct": 11.184745762711865,
+      "client_bound": false,
+      "sync_standby": true,
+      "resources": {
+       "dovetail_mib": 708.2115384615385,
+       "pg_cores": 4.5678846153846155,
+       "pg_mib": 1438.1923076923076,
+       "host_mem_mib": 11490.576923076924,
+       "disk_r_iops": 50407.67307692308,
+       "disk_w_iops": 623.2692307692307,
+       "disk_r_mbps": 504.18461538461537,
+       "disk_w_mbps": 58.55576923076923,
+       "disk_flush_ps": 0.0,
+       "disk_util_pct": 97.88846153846154
+      },
+      "storage_by_rep": {
+       "1": {
+        "keys": 100000000,
+        "value_bytes": 1024,
+        "configured_payload_bytes": 102400000000,
+        "wal_interval_bytes": 1431010896,
+        "before": {
+         "database_bytes": 176102684351,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 138843668480,
+           "index_bytes": 12712976384
+          },
+          "kv_latest": {
+           "table_bytes": 17817411584,
+           "index_bytes": 6718496768
+          }
+         },
+         "wal_position_bytes": 268743947072,
+         "visible_revision": 100000002,
+         "compacted_revision": 99900002,
+         "database_to_payload_ratio": 1.7197527768652343
+        },
+        "after": {
+         "database_bytes": 176881522367,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 139561943040,
+           "index_bytes": 12773777408
+          },
+          "kv_latest": {
+           "table_bytes": 17817411584,
+           "index_bytes": 6718496768
+          }
+         },
+         "wal_position_bytes": 270174957968,
+         "visible_revision": 100000002,
+         "compacted_revision": 99900002,
+         "database_to_payload_ratio": 1.7273586168652344
+        }
+       }
+      },
+      "measurements": [
+       {
+        "ops": 1053639,
+        "seconds": 60.000005722,
+        "throughput": 17560.64845144289,
+        "p50_ms": 46.46047924188478,
+        "p90_ms": 102.98965133362394,
+        "p99_ms": 259.8252474997984,
+        "max_ms": 616.304482,
+        "errors": 0,
+        "sync_standby": true,
+        "client_cpu_pct": 11.184745762711865,
+        "strict_pass": false,
+        "timed_start_utc": "2026-12-15T20:05:16+00:00",
+        "move_execution_aborts": 12,
+        "move_aborts_during_timed_step": 1,
+        "retirement_failures": 1,
+        "map_fallbacks": 1,
+        "tombstone_failures": 0,
+        "metadata_unknown": 0,
+        "term_retirements": 0,
+        "seed_page_calls": 10959,
+        "seed_page_mean_exec_time": 29.05693625239522,
+        "seed_page_max_exec_time": 270.277256,
+        "final_page_calls": 96,
+        "final_page_mean_exec_time": 105.84378231250004,
+        "final_page_max_exec_time": 553.32461,
+        "rep": 1,
+        "verified_payload_bytes": 102400000000,
+        "started_utc": "2026-12-15T20:05:16+00:00",
+        "resources": {
+         "dovetail_mib": 708.2115384615385,
+         "pg_cores": 4.5678846153846155,
+         "pg_mib": 1438.1923076923076,
+         "host_mem_mib": 11490.576923076924,
+         "disk_r_iops": 50407.67307692308,
+         "disk_w_iops": 623.2692307692307,
+         "disk_r_mbps": 504.18461538461537,
+         "disk_w_mbps": 58.55576923076923,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 97.88846153846154,
+         "host_busy_pct": 92.22692307692307,
+         "dovetail_cores": 2.6342307692307694
+        }
+       }
+      ]
+     }
+    ],
+    "cas-c4096-k100m-v1024": [
+     {
+      "metric": "txn",
+      "concurrency": 4096,
+      "reps": 1,
+      "throughput": 34608.33681488144,
+      "throughput_spread": null,
+      "p50_ms": 112.63826490248177,
+      "p90_ms": 156.41964169731963,
+      "p99_ms": 217.21840557381284,
+      "errors": 0,
+      "server_cpu_pct": 96.05740740740741,
+      "dovetail_cores": 2.573703703703704,
+      "client_cpu_pct": 20.412068965517243,
+      "client_bound": false,
+      "sync_standby": true,
+      "resources": {
+       "dovetail_mib": 1595.9259259259259,
+       "pg_cores": 4.967222222222222,
+       "pg_mib": 610.6851851851852,
+       "host_mem_mib": 11518.574074074075,
+       "disk_r_iops": 6954.962962962963,
+       "disk_w_iops": 374.5740740740741,
+       "disk_r_mbps": 336.3796296296296,
+       "disk_w_mbps": 78.78148148148148,
+       "disk_flush_ps": 0.0,
+       "disk_util_pct": 37.25
+      },
+      "storage_by_rep": {
+       "1": {
+        "keys": 100000000,
+        "value_bytes": 1024,
+        "configured_payload_bytes": 102400000000,
+        "wal_interval_bytes": 28570967536,
+        "before": {
+         "database_bytes": 178018449087,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 140534579200,
+           "index_bytes": 12927000576
+          },
+          "kv_latest": {
+           "table_bytes": 17816805376,
+           "index_bytes": 6729285632
+          }
+         },
+         "wal_position_bytes": 240609991432,
+         "visible_revision": 100000002,
+         "compacted_revision": 99900002,
+         "database_to_payload_ratio": 1.7384614168652344
+        },
+        "after": {
+         "database_bytes": 177100895935,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 139471601664,
+           "index_bytes": 12813443072
+          },
+          "kv_latest": {
+           "table_bytes": 18029166592,
+           "index_bytes": 6777036800
+          }
+         },
+         "wal_position_bytes": 269180958968,
+         "visible_revision": 102083831,
+         "compacted_revision": 101983831,
+         "database_to_payload_ratio": 1.7295009368652343
+        }
+       }
+      },
+      "measurements": [
+       {
+        "ops": 2076517,
+        "seconds": 60.000506873,
+        "throughput": 34608.33681488144,
+        "p50_ms": 112.63826490248177,
+        "p90_ms": 156.41964169731963,
+        "p99_ms": 217.21840557381284,
+        "max_ms": 5215.963733,
+        "errors": 0,
+        "sync_standby": true,
+        "client_cpu_pct": 20.412068965517243,
+        "strict_pass": false,
+        "timed_start_utc": "2026-12-15T20:11:58+00:00",
+        "move_execution_aborts": 5,
+        "move_aborts_during_timed_step": 0,
+        "retirement_failures": 1,
+        "map_fallbacks": 0,
+        "tombstone_failures": 0,
+        "metadata_unknown": 0,
+        "term_retirements": 0,
+        "seed_page_calls": 9353,
+        "seed_page_mean_exec_time": 24.468722055917933,
+        "seed_page_max_exec_time": 277.71844699999997,
+        "final_page_calls": 2646,
+        "final_page_mean_exec_time": 12.161124526832959,
+        "final_page_max_exec_time": 378.659888,
+        "rep": 1,
+        "verified_payload_bytes": 102400000000,
+        "started_utc": "2026-12-15T20:11:58+00:00",
+        "resources": {
+         "dovetail_mib": 1595.9259259259259,
+         "pg_cores": 4.967222222222222,
+         "pg_mib": 610.6851851851852,
+         "host_mem_mib": 11518.574074074075,
+         "disk_r_iops": 6954.962962962963,
+         "disk_w_iops": 374.5740740740741,
+         "disk_r_mbps": 336.3796296296296,
+         "disk_w_mbps": 78.78148148148148,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 37.25,
+         "host_busy_pct": 96.05740740740741,
+         "dovetail_cores": 2.573703703703704
+        }
+       }
+      ]
+     }
+    ]
+   }
+  }
+ ],
+ "target_repetitions": 1,
+ "remaining": {},
+ "capacity_limits": [],
+ "methodology": "One 60-second run each on separate deployments. The image was built before commit; production source matches production_source_commit. Clients reported no errors but partition maintenance timed out. strict_pass is false for both runs."
+}

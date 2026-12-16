@@ -25,6 +25,10 @@ and whether every rep saw a synchronous standby before and after measuring.
 Each label also carries its manifest (environment as read from the hosts) and
 the etcdbench command lines of its first rep, with bench hosts named by index
 instead of address.
+
+Explicit-size CAS/Get runs also publish each repetition's PostgreSQL footprint
+after seeding and after measurement. WAL deltas cover the whole interval
+(including client preparation and warmup), not just the timed step.
 """
 
 import csv
@@ -55,20 +59,24 @@ def spread(vals):
     return (max(vals) - min(vals)) / m if m else None
 
 
-def mean_col(path, col):
+def mean_col(path, col, window=None):
     """Mean of a resource-sample column over the measured part of a rep."""
     if not path.exists():
         return None
     with path.open() as f:
         rows = list(csv.DictReader(f, delimiter="\t"))
-    rows = rows[SKIP:-1] if len(rows) > SKIP + 2 else rows
+    if window is not None:
+        start, end = window
+        rows = [r for r in rows if start < int(r["ts"]) < end]
+    else:
+        rows = rows[SKIP:-1] if len(rows) > SKIP + 2 else rows
     vals = [float(r[col]) for r in rows if r.get(col) not in (None, "")]
     return statistics.mean(vals) if vals else None
 
 
-def client_cpu(base):
+def client_cpu(base, window=None):
     """Busiest bench host's mean CPU busy % for one rep."""
-    vals = [mean_col(p, "host_busy_pct") for p in sorted(base.parent.glob(base.name + ".bench-res*.tsv"))]
+    vals = [mean_col(p, "host_busy_pct", window) for p in sorted(base.parent.glob(base.name + ".bench-res*.tsv"))]
     vals = [v for v in vals if v is not None]
     return max(vals) if vals else None
 
@@ -117,6 +125,40 @@ def mask_hosts(v):
     return v
 
 
+def measurement_window(base):
+    """Exclude the potentially long CAS revision preload from sharded dataset runs."""
+    commands = base.with_suffix(".cmd").read_text().splitlines()
+    steps = [line.split() for line in commands if "--micro-start-at " in line]
+    if not steps:
+        return None
+    starts = {int(args[args.index("--micro-start-at") + 1]) for args in steps}
+    if len(starts) != 1:
+        raise ValueError(f"inconsistent shard starts: {base}")
+    # run-remote.sh uses the microbenchmark's default three-second warmup.
+    start = starts.pop() + 3
+    result, = json.loads(base.with_suffix(".json").read_text())
+    return start, start + round(result["seconds"], 2)
+
+
+def storage_sample(base):
+    seed = base.with_suffix(".cmd").read_text().splitlines()[0].split()
+    keys = int(seed[seed.index("--micro-keys") + 1])
+    size = int(seed[seed.index("--micro-value-size") + 1])
+    payload = keys * size
+    before, after = [json.loads(base.with_suffix(f".storage.{phase}.json").read_text())
+                     for phase in ("before", "after")]
+    for sample in (before, after):
+        sample["database_to_payload_ratio"] = sample["database_bytes"] / payload
+    return {
+        "keys": keys,
+        "value_bytes": size,
+        "configured_payload_bytes": payload,
+        "wal_interval_bytes": after["wal_position_bytes"] - before["wal_position_bytes"],
+        "before": before,
+        "after": after,
+    }
+
+
 def label_data(d: Path):
     manifest = json.loads((d / "manifest.json").read_text()) if (d / "manifest.json").exists() else {}
     manifest = mask_hosts(manifest)
@@ -137,8 +179,15 @@ def label_data(d: Path):
     for (wl, metric, conc), runs in sorted(steps.items()):
         tput = [r["throughput"] for r, _ in runs]
         bases = [b for _, b in runs]
-        ccpu = [c for c in (client_cpu(b) for b in bases) if c is not None]
+        dataset = bool(re.fullmatch(r"(?:get|cas)-c\d+-k\d+[km]?-v\d+", wl))
+        windows = {b: measurement_window(b) if dataset else None for b in bases}
+        ccpu = [c for c in (client_cpu(b, windows[b]) for b in bases) if c is not None]
         sync = [s for s in (sync_ok(b) for b in bases) if s is not None]
+
+        def app_mean(col):
+            values = (mean_col(b.with_suffix(".res.tsv"), col, windows[b]) for b in bases)
+            return med([v for v in values if v is not None])
+
         row = {
             "metric": metric,
             "concurrency": conc,
@@ -149,16 +198,15 @@ def label_data(d: Path):
             "p90_ms": med([r["p90_ms"] for r, _ in runs]),
             "p99_ms": med([r["p99_ms"] for r, _ in runs]),
             "errors": sum(r["errors"] for r, _ in runs),
-            "server_cpu_pct": med([v for v in (mean_col(b.with_name(b.name + ".res.tsv"), "host_busy_pct") for b in bases) if v is not None]),
-            "dovetail_cores": med([v for v in (mean_col(b.with_name(b.name + ".res.tsv"), "dovetail_cores") for b in bases) if v is not None]),
+            "server_cpu_pct": app_mean("host_busy_pct"),
+            "dovetail_cores": app_mean("dovetail_cores"),
             "client_cpu_pct": max(ccpu) if ccpu else None,
             "client_bound": bool(ccpu) and max(ccpu) > CLIENT_CPU_LIMIT,
             "sync_standby": all(sync) if sync else None,
-            "resources": {
-                col: med([v for v in (mean_col(b.with_name(b.name + ".res.tsv"), col) for b in bases) if v is not None])
-                for col in RESOURCE_COLS
-            },
+            "resources": {col: app_mean(col) for col in RESOURCE_COLS},
         }
+        if dataset:
+            row["storage_by_rep"] = {b.name.rsplit("-net-r", 1)[1]: storage_sample(b) for b in bases}
         workloads[wl].append(row)
     app = manifest.get("hosts", {}).get("app", {})
     return {

@@ -1,80 +1,62 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 270" width="700" height="270" fill="none">
-  <!-- background -->
-  <rect x="1" y="1" width="698" height="268" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
-
-  <!-- zone 1: bench VMs and the primary, one proximity placement group -->
-  <rect x="12" y="34" width="500" height="220" rx="10" fill="none" stroke="#94a3b8" stroke-width="1" stroke-dasharray="5 4"/>
-  <text x="24" y="24" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="10" font-weight="700" fill="#64748b" letter-spacing="0.5">ZONE 1 · PROXIMITY PLACEMENT GROUP</text>
-
-  <!-- zone 2: the standby -->
-  <rect x="574" y="34" width="114" height="220" rx="10" fill="none" stroke="#94a3b8" stroke-width="1" stroke-dasharray="5 4"/>
-  <text x="586" y="24" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="10" font-weight="700" fill="#64748b" letter-spacing="0.5">ZONE 2</text>
-
-  <!-- bench VMs -->
-  <rect x="24" y="62" width="100" height="176" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
-  <text x="74" y="82" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="11" font-weight="700" fill="#475569" letter-spacing="0.5">BENCH VMS</text>
-  <line x1="36" y1="90" x2="112" y2="90" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="74" y="114" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" fill="#334155">etcdbench</text>
-  <text x="74" y="132" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" fill="#334155">2–4 VMs</text>
-  <line x1="42" y1="146" x2="106" y2="146" stroke="#e2e8f0" stroke-width="0.5"/>
-  <text x="74" y="168" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">Sharded runs:</text>
-  <text x="74" y="183" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">even split</text>
-  <text x="74" y="203" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">Synchronized</text>
-  <text x="74" y="218" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">start</text>
-
-  <!-- gRPC arrow: bench VMs to Dovetail -->
-  <line x1="124" y1="150" x2="216" y2="150" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
-  <text x="164" y="138" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1d4ed8">gRPC + mTLS</text>
-
-  <!-- primary VM -->
-  <rect x="204" y="62" width="296" height="176" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
-  <text x="352" y="82" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="11" font-weight="700" fill="#475569" letter-spacing="0.5">PRIMARY VM</text>
-  <line x1="216" y1="90" x2="488" y2="90" stroke="#e2e8f0" stroke-width="1"/>
-
-  <!-- Dovetail on the primary -->
-  <rect x="218" y="106" width="96" height="88" rx="8" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.5"/>
-  <text x="266" y="128" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="11" font-weight="700" fill="#1e40af" letter-spacing="0.5">DOVETAIL</text>
-  <line x1="230" y1="136" x2="302" y2="136" stroke="#93c5fd" stroke-width="1"/>
-  <text x="266" y="158" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#1e3a5f">Container,</text>
-  <text x="266" y="173" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#1e3a5f">host network</text>
-
-  <!-- unix socket arrow -->
-  <line x1="314" y1="150" x2="390" y2="150" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
-  <text x="353" y="138" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1d4ed8">unix socket</text>
-
-  <!-- PostgreSQL primary -->
-  <rect x="392" y="106" width="96" height="88" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
-  <text x="440" y="128" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="11" font-weight="700" fill="#1d4ed8" letter-spacing="0.3">POSTGRESQL</text>
-  <line x1="404" y1="136" x2="476" y2="136" stroke="#93c5fd" stroke-width="1"/>
-  <text x="440" y="158" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" fill="#334155">18, primary</text>
-  <text x="440" y="175" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">PGDATA on</text>
-  <text x="440" y="188" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">local NVMe</text>
-
-  <text x="352" y="222" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">Every request goes to this Dovetail</text>
-
-  <!-- synchronous replication: primary to standby, across zones -->
-  <line x1="488" y1="150" x2="590" y2="150" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
-  <rect x="506" y="111" width="74" height="32" fill="#f8fafc"/>
-  <text x="543" y="124" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1d4ed8">synchronous</text>
-  <text x="543" y="138" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1d4ed8">replication</text>
-
-  <!-- standby VM -->
-  <rect x="584" y="62" width="94" height="176" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
-  <text x="631" y="82" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="11" font-weight="700" fill="#475569" letter-spacing="0.5">STANDBY VM</text>
-  <line x1="594" y1="90" x2="668" y2="90" stroke="#e2e8f0" stroke-width="1"/>
-  <rect x="592" y="106" width="78" height="88" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
-  <text x="631" y="128" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="10" font-weight="700" fill="#1d4ed8" letter-spacing="0.2">POSTGRESQL</text>
-  <line x1="600" y1="136" x2="662" y2="136" stroke="#93c5fd" stroke-width="1"/>
-  <text x="631" y="158" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" fill="#334155">18, standby</text>
-  <text x="631" y="175" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">PGDATA on</text>
-  <text x="631" y="188" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">local NVMe</text>
-  <text x="631" y="222" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">Serves no</text>
-  <text x="631" y="235" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#64748b">requests</text>
-
-  <!-- arrow marker -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 376" width="800" height="376" fill="none">
+  <title>Benchmark topology</title>
+  <style>
+    :root { --panel:#f4f8ff; --card:#fff; --line:#d5e2f3; --ink:#142b49; --muted:#465f7c; --blue:#145dce; --tint:#e1edff; --green:#02715e; --red:#bd3950; }
+    @media (prefers-color-scheme:dark) {
+      :root { --panel:#131f32; --card:#1b2c43; --line:#344c68; --ink:#eef6ff; --muted:#b5c9df; --blue:#91c5ff; --tint:#203e67; --green:#5ee4c4; --red:#ffa0ad; }
+    }
+    text { font:14px system-ui,sans-serif; fill:var(--ink); text-anchor:middle }
+    .label { font-size:12px; font-weight:700; letter-spacing:1px; fill:var(--blue) }
+    .title { font-size:17px; font-weight:700; letter-spacing:-.5px }
+    .code { font:14px ui-monospace,Consolas,monospace }
+    .note { font-size:13px; fill:var(--muted) }
+  </style>
   <defs>
-    <marker id="arrowBlue" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
-      <path d="M0,0 L8,3 L0,6" fill="#3b82f6"/>
-    </marker>
+    <linearGradient id="blue" x2=".8" y2="1"><stop stop-color="#2179f0"/><stop offset="1" stop-color="#123ea7"/></linearGradient>
+    <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r="1" fill="var(--blue)" opacity=".1"/></pattern>
   </defs>
+  <rect x="1" y="1" width="798" height="374" rx="18" fill="var(--panel)" stroke="var(--line)"/>
+  <rect width="800" height="376" rx="18" fill="url(#dots)"/>
+  <text x="22" y="34" class="label" style="text-anchor:start">ZONE 1 · PROXIMITY PLACEMENT GROUP</text>
+  <text x="692" y="34" class="label">ZONE 2</text>
+  <rect x="16" y="52" width="528" height="306" rx="16" fill="none" stroke="var(--line)"/>
+  <rect x="600" y="52" width="184" height="306" rx="16" fill="none" stroke="var(--line)"/>
+  <rect x="30" y="70" width="159" height="269" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <g transform="translate(98 93)">
+  <path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1" stroke="var(--blue)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="110" y="151" class="label">BENCH VMS</text>
+  <text x="110" y="185" class="title">etcdbench</text>
+  <text x="110" y="212">2–4 VMs</text>
+  <path d="M46 232H173" stroke="var(--line)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="110" y="259" class="note">Sharded runs:</text>
+  <text x="110" y="280" class="note">even split</text>
+  <text x="110" y="312" class="note">Synchronized start</text>
+  <path d="M189 174H277m-6 -5  6 5 -6 5" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="233" y="138" class="note" style="fill:var(--blue);">gRPC</text>
+  <text x="233" y="158" class="note" style="fill:var(--blue);">+ mTLS</text>
+  <text x="403" y="85" class="label">PRIMARY VM</text>
+  <rect x="278" y="106" width="250" height="78" rx="12" fill="url(#blue)" stroke="none"/>
+  <text x="403" y="140" class="title" style="fill:#fff;">Dovetail</text>
+  <text x="403" y="164" class="note" style="fill:#fff;">Container, host network</text>
+  <path d="M403 184v36m-5-6 5 6 5-6" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="417" y="206" class="note" style="fill:var(--blue);text-anchor:start">unix socket</text>
+  <rect x="278" y="221" width="250" height="83" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="403" y="249" style="fill:var(--blue);">PostgreSQL 18, primary</text>
+  <text x="403" y="279" class="note">PGDATA on local NVMe</text>
+  <text x="403" y="331" class="note">Every request goes to this Dovetail</text>
+  <path d="M528 262H615m-6 -5  6 5 -6 5" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="514" y="272" width="110" height="44" rx="10" fill="var(--panel)"/>
+  <text x="569" y="289" class="note" style="fill:var(--blue);">synchronous</text>
+  <text x="569" y="307" class="note" style="fill:var(--blue);">replication</text>
+  <rect x="615" y="70" width="154" height="195" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <g transform="translate(680 93)">
+  <path d="M3 6a9 4 0 1 0 18 0 9 4 0 1 0-18 0v12a9 4 0 0 0 18 0V6M3 12a9 4 0 0 0 18 0" stroke="var(--blue)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="692" y="151" class="label">STANDBY VM</text>
+  <text x="692" y="184">PostgreSQL 18,</text>
+  <text x="692" y="204">standby</text>
+  <text x="692" y="230" class="note">PGDATA on</text>
+  <text x="692" y="248" class="note">local NVMe</text>
+  <text x="692" y="331" class="note">Serves no requests</text>
 </svg>

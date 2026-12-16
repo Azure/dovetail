@@ -52,6 +52,8 @@ type MicroConfig struct {
 	StartAt       time.Time     // when to start measuring; zero to start at once
 	Histogram     bool          // include latency histograms in JSON results
 
+	BoundedPreload bool // load only the numbered CAS key ranges
+
 	// revs holds every key's ModRevision under Prefix, loaded before a cas
 	// run starts so workers need not read a key before first updating it.
 	revs map[string]int64
@@ -214,7 +216,13 @@ func runMicro(ctx context.Context, clients, watchClients []*clientv3.Client, mc 
 	}
 	if mc.Workload == "cas" {
 		// Before the start time, so every shard measures the same window.
-		revs, err := loadRevisions(ctx, clients[0], mc.Prefix)
+		var revs map[string]int64
+		var err error
+		if mc.BoundedPreload {
+			revs, err = loadSeededRevisions(ctx, clients[0], mc.Prefix, mc.keyCount())
+		} else {
+			revs, err = loadRevisions(ctx, clients[0], mc.Prefix)
+		}
 		if err != nil {
 			return err
 		}
@@ -275,6 +283,33 @@ func runMicro(ctx context.Context, clients, watchClients []*clientv3.Client, mc 
 		}
 	}
 	return nil
+}
+
+// loadSeededRevisions bounds both ends of each request so Range does not
+// count the entire remaining prefix on each page. The final exclusive bound
+// must not be microKey(prefix, 100000000): that sorts before the last
+// eight-digit key. Only the numbered keys written by seedKeys are in scope.
+func loadSeededRevisions(ctx context.Context, cli *clientv3.Client, prefix string, n int) (map[string]int64, error) {
+	if n < 1 || n > 100_000_000 {
+		return nil, fmt.Errorf("bounded CAS preload requires 1 to 100000000 keys, got %d", n)
+	}
+	const page = 10_000
+	revs := make(map[string]int64, n)
+	for first := 0; first < n; first += page {
+		end := min(first+page, n)
+		resp, err := cli.Get(ctx, microKey(prefix, first), clientv3.WithRange(microKey(prefix, end-1)+"\x00"),
+			clientv3.WithKeysOnly(), clientv3.WithLimit(page))
+		if err != nil {
+			return nil, fmt.Errorf("failed to load CAS revisions [%d,%d): %w", first, end, err)
+		}
+		if resp.More || len(resp.Kvs) != end-first {
+			return nil, fmt.Errorf("incomplete CAS seed [%d,%d): got %d keys, more=%t", first, end, len(resp.Kvs), resp.More)
+		}
+		for _, kv := range resp.Kvs {
+			revs[string(kv.Key)] = kv.ModRevision
+		}
+	}
+	return revs, nil
 }
 
 // loadRevisions returns the ModRevision of every key under prefix, read with

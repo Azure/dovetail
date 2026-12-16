@@ -124,6 +124,7 @@ func main() {
 	flag.StringVar(&microConcurrency, "micro-concurrency", "1,16,64,256", "micro: CSV concurrency sweep (cas, get, rangecompare)")
 	flag.DurationVar(&micro.StepDuration, "micro-step-duration", 20*time.Second, "micro: measured duration per step")
 	flag.DurationVar(&micro.Warmup, "micro-warmup", 3*time.Second, "micro: unmeasured warm-up per step")
+	flag.BoolVar(&micro.BoundedPreload, "micro-cas-bounded-preload", false, "micro/cas: load seeded revisions in bounded key ranges before the timed step")
 	flag.IntVar(&micro.Keys, "micro-keys", 10000, "micro: working-set keys (cas, get, paginate, rangecompare)")
 	flag.IntVar(&micro.ValueSize, "micro-value-size", 1024, "micro: value size in bytes")
 	flag.StringVar(&micro.Prefix, "micro-prefix", "/registry/micro/", "micro: benchmark-owned key prefix")

@@ -95,4 +95,27 @@ func TestLoadRevisions(t *testing.T) {
 	assert.Equal(t, int64(100+n-1), revs[microKey(prefix, n-1)])
 	assert.NotContains(t, revs, "/bench/micro0")
 	assert.Equal(t, 3, upstream.ranges)
+
+	for _, tt := range []struct {
+		name    string
+		keys    int
+		wantErr bool
+	}{
+		{"partial page", n, false},
+		{"exact page", 10000, false},
+		{"missing seed", n + 1, true},
+		{"outside eight digit range", 100_000_001, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := loadSeededRevisions(ctx, cli, prefix, tt.keys)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, got, tt.keys)
+			assert.Equal(t, int64(100), got[microKey(prefix, 0)])
+			assert.Equal(t, int64(100+tt.keys-1), got[microKey(prefix, tt.keys-1)])
+		})
+	}
 }

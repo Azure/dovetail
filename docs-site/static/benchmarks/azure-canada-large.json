@@ -1,0 +1,2938 @@
+{
+ "generated_utc": "2026-12-15T11:43:37+00:00",
+ "client_cpu_limit_pct": 60.0,
+ "sizes": [
+  {
+   "label": "d8",
+   "vm_size": "Standard_D8ds_v6",
+   "cores": 8,
+   "manifest": {
+    "label": "d8",
+    "harness_commit": "548f9804ce2dad37a219639277a7852da91087c6-dirty",
+    "started_utc": "2026-12-15T03:24:18+00:00",
+    "dovetail": {
+     "commit": "548f980",
+     "image": "dovetail-perf:548f980",
+     "flags": "--backend=postgres --max-range-response-bytes=268435456 --range-max-inflight=8 --latest-direct-range-max-inflight=16 --latest-direct-range-encoded-budget-bytes=536870912",
+     "env": ""
+    },
+    "postgres_connection": "unix socket /var/run/postgresql",
+    "synchronous_commit": "on",
+    "sync_standby_required": true,
+    "standbys": [
+     {
+      "application_name": "standby",
+      "sync_state": "sync"
+     }
+    ],
+    "bench": {
+     "hosts": 2,
+     "grpc_clients_per_host": 8
+    },
+    "step": "60s",
+    "reps": 3,
+    "workloads": [
+     "get-c1024-k10m-v1024",
+     "get-c1024-k10m-v4096",
+     "get-c1024-k1m-v1024",
+     "cas-c4096-k1m-v1024",
+     "cas-c4096-k10m-v1024",
+     "cas-c4096-k10m-v4096",
+     "get-c1024-k25m-v4096",
+     "cas-c4096-k25m-v4096"
+    ],
+    "hosts": {
+     "app": {
+      "azure": {
+       "vmSize": "Standard_D8ds_v6",
+       "location": "CanadaCentral",
+       "zone": "1",
+       "offer": "ubuntu-24_04-lts",
+       "sku": "server",
+       "version": "24.04.202612110",
+       "publisher": "Canonical"
+      },
+      "kernel": "7.0.0-1020-azure",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cores": 8,
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "memory_gib": 31.3,
+      "postgres": {
+       "version": "PostgreSQL 18.7 (Ubuntu 18.7-1.pgdg24.04+5) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+       "settings": {
+        "shared_buffers": "8021MB",
+        "effective_cache_size": "24063MB",
+        "max_connections": "500",
+        "synchronous_commit": "on",
+        "synchronous_standby_names": "FIRST 1 (standby)",
+        "max_wal_size": "32GB",
+        "wal_buffers": "64MB",
+        "work_mem": "16MB",
+        "huge_pages": "on",
+        "checkpoint_timeout": "15min",
+        "track_io_timing": "on"
+       }
+      }
+     },
+     "bench0": {
+      "azure": {
+       "vmSize": "Standard_D8ds_v6",
+       "location": "CanadaCentral",
+       "zone": "1",
+       "offer": "ubuntu-24_04-lts",
+       "sku": "server",
+       "version": "24.04.202612110",
+       "publisher": "Canonical"
+      },
+      "kernel": "7.0.0-1020-azure",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cores": 8,
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "memory_gib": 31.3
+     },
+     "bench1": {
+      "azure": {
+       "vmSize": "Standard_D8ds_v6",
+       "location": "CanadaCentral",
+       "zone": "1",
+       "offer": "ubuntu-24_04-lts",
+       "sku": "server",
+       "version": "24.04.202612110",
+       "publisher": "Canonical"
+      },
+      "kernel": "7.0.0-1020-azure",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cores": 8,
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "memory_gib": 31.3
+     },
+     "standby": {
+      "azure": {
+       "vmSize": "Standard_D8ds_v6",
+       "location": "CanadaCentral",
+       "zone": "2",
+       "offer": "ubuntu-24_04-lts",
+       "sku": "server",
+       "version": "24.04.202612110",
+       "publisher": "Canonical"
+      },
+      "kernel": "7.0.0-1020-azure",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cores": 8,
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "memory_gib": 31.3,
+      "postgres": {
+       "version": "PostgreSQL 18.7 (Ubuntu 18.7-1.pgdg24.04+5) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+       "settings": {
+        "shared_buffers": "8021MB",
+        "effective_cache_size": "24063MB",
+        "max_connections": "500",
+        "synchronous_commit": "on",
+        "synchronous_standby_names": "FIRST 1 (standby)",
+        "max_wal_size": "32GB",
+        "wal_buffers": "64MB",
+        "work_mem": "16MB",
+        "huge_pages": "on",
+        "checkpoint_timeout": "15min",
+        "track_io_timing": "on"
+       }
+      }
+     }
+    },
+    "reps_by_workload": {
+     "get-c1024-k10m-v1024": 3,
+     "get-c1024-k10m-v4096": 3,
+     "get-c1024-k1m-v1024": 3,
+     "cas-c4096-k1m-v1024": 3,
+     "cas-c4096-k10m-v1024": 3,
+     "cas-c4096-k10m-v4096": 3,
+     "get-c1024-k25m-v4096": 3,
+     "cas-c4096-k25m-v4096": 3
+    },
+    "source_runs": {
+     "get-c1024-k10m-v1024": [
+      "d8-get-10m-1k",
+      "d8-get-c1024-k10m-v1024-rep2",
+      "d8-get-c1024-k10m-v1024-rep3"
+     ],
+     "get-c1024-k10m-v4096": [
+      "d8-get-10m-4k",
+      "d8-get-c1024-k10m-v4096-rep2",
+      "d8-get-c1024-k10m-v4096-rep3"
+     ],
+     "get-c1024-k1m-v1024": [
+      "d8-get-c1024-k1m-v1024-rep1",
+      "d8-get-c1024-k1m-v1024-rep2",
+      "d8-get-c1024-k1m-v1024-rep3"
+     ],
+     "cas-c4096-k1m-v1024": [
+      "d8-cas-c4096-k1m-v1024-rep1",
+      "d8-cas-c4096-k1m-v1024-rep2",
+      "d8-cas-c4096-k1m-v1024-rep3"
+     ],
+     "cas-c4096-k10m-v1024": [
+      "d8-cas-c4096-k10m-v1024-rep1",
+      "d8-cas-c4096-k10m-v1024-rep2",
+      "d8-cas-c4096-k10m-v1024-rep3"
+     ],
+     "cas-c4096-k10m-v4096": [
+      "d8-cas-c4096-k10m-v4096-rep1",
+      "d8-cas-c4096-k10m-v4096-rep2",
+      "d8-cas-c4096-k10m-v4096-rep3"
+     ],
+     "get-c1024-k25m-v4096": [
+      "d8-get-c1024-k25m-v4096-rep1",
+      "d8-get-c1024-k25m-v4096-rep2",
+      "d8-get-c1024-k25m-v4096-rep3"
+     ],
+     "cas-c4096-k25m-v4096": [
+      "d8-cas-c4096-k25m-v4096-rep1",
+      "d8-cas-c4096-k25m-v4096-rep2",
+      "d8-cas-c4096-k25m-v4096-rep3"
+     ]
+    }
+   },
+   "commands": {
+    "cas-c4096-k10m-v1024": [
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-cas-c4096-k10m-v1024-rep1 --micro-step-duration 60s --micro-workload cas --micro-concurrency 2048 --micro-keys 10000000 --micro-value-size 1024 --micro-cas-bounded-preload --micro-shard 0/2 --micro-seed-only"
+     },
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-cas-c4096-k10m-v1024-rep1 --micro-step-duration 60s --clients 8 --micro-workload cas --micro-concurrency 2048 --micro-keys 10000000 --micro-value-size 1024 --micro-cas-bounded-preload --micro-shard 0/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/cas-c4096-k10m-v1024-net-r1.0.json"
+     },
+     {
+      "host": "bench1",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-cas-c4096-k10m-v1024-rep1 --micro-step-duration 60s --clients 8 --micro-workload cas --micro-concurrency 2048 --micro-keys 10000000 --micro-value-size 1024 --micro-cas-bounded-preload --micro-shard 1/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/cas-c4096-k10m-v1024-net-r1.1.json"
+     }
+    ],
+    "cas-c4096-k10m-v4096": [
+     {
+      "host": "bench2",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-cas-c4096-k10m-v4096-rep1 --micro-step-duration 60s --micro-workload cas --micro-concurrency 2048 --micro-keys 10000000 --micro-value-size 4096 --micro-cas-bounded-preload --micro-shard 0/2 --micro-seed-only"
+     },
+     {
+      "host": "bench2",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-cas-c4096-k10m-v4096-rep1 --micro-step-duration 60s --clients 8 --micro-workload cas --micro-concurrency 2048 --micro-keys 10000000 --micro-value-size 4096 --micro-cas-bounded-preload --micro-shard 0/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/cas-c4096-k10m-v4096-net-r1.0.json"
+     },
+     {
+      "host": "bench3",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-cas-c4096-k10m-v4096-rep1 --micro-step-duration 60s --clients 8 --micro-workload cas --micro-concurrency 2048 --micro-keys 10000000 --micro-value-size 4096 --micro-cas-bounded-preload --micro-shard 1/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/cas-c4096-k10m-v4096-net-r1.1.json"
+     }
+    ],
+    "cas-c4096-k1m-v1024": [
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-cas-c4096-k1m-v1024-rep1 --micro-step-duration 60s --micro-workload cas --micro-concurrency 2048 --micro-keys 1000000 --micro-value-size 1024 --micro-shard 0/2 --micro-seed-only"
+     },
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-cas-c4096-k1m-v1024-rep1 --micro-step-duration 60s --clients 8 --micro-workload cas --micro-concurrency 2048 --micro-keys 1000000 --micro-value-size 1024 --micro-shard 0/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/cas-c4096-k1m-v1024-net-r1.0.json"
+     },
+     {
+      "host": "bench1",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-cas-c4096-k1m-v1024-rep1 --micro-step-duration 60s --clients 8 --micro-workload cas --micro-concurrency 2048 --micro-keys 1000000 --micro-value-size 1024 --micro-shard 1/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/cas-c4096-k1m-v1024-net-r1.1.json"
+     }
+    ],
+    "cas-c4096-k25m-v4096": [
+     {
+      "host": "bench4",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-cas-c4096-k25m-v4096-rep1 --micro-step-duration 60s --micro-workload cas --micro-concurrency 2048 --micro-keys 25000000 --micro-value-size 4096 --micro-cas-bounded-preload --micro-shard 0/2 --micro-seed-only"
+     },
+     {
+      "host": "bench4",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-cas-c4096-k25m-v4096-rep1 --micro-step-duration 60s --clients 8 --micro-workload cas --micro-concurrency 2048 --micro-keys 25000000 --micro-value-size 4096 --micro-cas-bounded-preload --micro-shard 0/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/cas-c4096-k25m-v4096-net-r1.0.json"
+     },
+     {
+      "host": "bench5",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-cas-c4096-k25m-v4096-rep1 --micro-step-duration 60s --clients 8 --micro-workload cas --micro-concurrency 2048 --micro-keys 25000000 --micro-value-size 4096 --micro-cas-bounded-preload --micro-shard 1/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/cas-c4096-k25m-v4096-net-r1.1.json"
+     }
+    ],
+    "get-c1024-k10m-v1024": [
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-get-10m-1k --micro-step-duration 60s --micro-workload get --micro-concurrency 512 --micro-keys 10000000 --micro-value-size 1024 --micro-shard 0/2 --micro-seed-only"
+     },
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-get-10m-1k --micro-step-duration 60s --clients 8 --micro-workload get --micro-concurrency 512 --micro-keys 10000000 --micro-value-size 1024 --micro-shard 0/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/get-c1024-k10m-v1024-net-r1.0.json"
+     },
+     {
+      "host": "bench1",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-get-10m-1k --micro-step-duration 60s --clients 8 --micro-workload get --micro-concurrency 512 --micro-keys 10000000 --micro-value-size 1024 --micro-shard 1/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/get-c1024-k10m-v1024-net-r1.1.json"
+     }
+    ],
+    "get-c1024-k10m-v4096": [
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-get-10m-4k --micro-step-duration 60s --micro-workload get --micro-concurrency 512 --micro-keys 10000000 --micro-value-size 4096 --micro-shard 0/2 --micro-seed-only"
+     },
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-get-10m-4k --micro-step-duration 60s --clients 8 --micro-workload get --micro-concurrency 512 --micro-keys 10000000 --micro-value-size 4096 --micro-shard 0/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/get-c1024-k10m-v4096-net-r1.0.json"
+     },
+     {
+      "host": "bench1",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-get-10m-4k --micro-step-duration 60s --clients 8 --micro-workload get --micro-concurrency 512 --micro-keys 10000000 --micro-value-size 4096 --micro-shard 1/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/get-c1024-k10m-v4096-net-r1.1.json"
+     }
+    ],
+    "get-c1024-k1m-v1024": [
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-get-c1024-k1m-v1024-rep1 --micro-step-duration 60s --micro-workload get --micro-concurrency 512 --micro-keys 1000000 --micro-value-size 1024 --micro-shard 0/2 --micro-seed-only"
+     },
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-get-c1024-k1m-v1024-rep1 --micro-step-duration 60s --clients 8 --micro-workload get --micro-concurrency 512 --micro-keys 1000000 --micro-value-size 1024 --micro-shard 0/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/get-c1024-k1m-v1024-net-r1.0.json"
+     },
+     {
+      "host": "bench1",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-get-c1024-k1m-v1024-rep1 --micro-step-duration 60s --clients 8 --micro-workload get --micro-concurrency 512 --micro-keys 1000000 --micro-value-size 1024 --micro-shard 1/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/get-c1024-k1m-v1024-net-r1.1.json"
+     }
+    ],
+    "get-c1024-k25m-v4096": [
+     {
+      "host": "bench6",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-get-c1024-k25m-v4096-rep1 --micro-step-duration 60s --micro-workload get --micro-concurrency 512 --micro-keys 25000000 --micro-value-size 4096 --micro-shard 0/2 --micro-seed-only"
+     },
+     {
+      "host": "bench6",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-get-c1024-k25m-v4096-rep1 --micro-step-duration 60s --clients 8 --micro-workload get --micro-concurrency 512 --micro-keys 25000000 --micro-value-size 4096 --micro-shard 0/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/get-c1024-k25m-v4096-net-r1.0.json"
+     },
+     {
+      "host": "bench7",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d8-get-c1024-k25m-v4096-rep1 --micro-step-duration 60s --clients 8 --micro-workload get --micro-concurrency 512 --micro-keys 25000000 --micro-value-size 4096 --micro-shard 1/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/get-c1024-k25m-v4096-net-r1.1.json"
+     }
+    ]
+   },
+   "workloads": {
+    "cas-c4096-k10m-v1024": [
+     {
+      "metric": "txn",
+      "concurrency": 4096,
+      "reps": 3,
+      "throughput": 43621.20318681873,
+      "throughput_spread": 0.35036694523903,
+      "p50_ms": 91.39808628635286,
+      "p90_ms": 129.47478092923112,
+      "p99_ms": 221.58449552584645,
+      "errors": 0,
+      "server_cpu_pct": 93.88,
+      "dovetail_cores": 3.058181818181818,
+      "client_cpu_pct": 14.10677966101695,
+      "client_bound": false,
+      "sync_standby": true,
+      "resources": {
+       "dovetail_mib": 1684.2407407407406,
+       "pg_cores": 4.342727272727273,
+       "pg_mib": 781.5636363636364,
+       "host_mem_mib": 11954.89090909091,
+       "disk_r_iops": 303.27272727272725,
+       "disk_w_iops": 623.7636363636364,
+       "disk_r_mbps": 9.336363636363636,
+       "disk_w_mbps": 137.62,
+       "disk_flush_ps": 0.0,
+       "disk_util_pct": 7.209090909090909
+      },
+      "storage_by_rep": {
+       "1": {
+        "keys": 10000000,
+        "value_bytes": 1024,
+        "configured_payload_bytes": 10240000000,
+        "wal_interval_bytes": 8222150880,
+        "before": {
+         "database_bytes": 17352873663,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 13668106240,
+           "index_bytes": 1239138304
+          },
+          "kv_latest": {
+           "table_bytes": 1782374400,
+           "index_bytes": 653664256
+          }
+         },
+         "wal_position_bytes": 143072254336,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 1.6946165686523438
+        },
+        "after": {
+         "database_bytes": 22850320063,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 18428608512,
+           "index_bytes": 1694081024
+          },
+          "kv_latest": {
+           "table_bytes": 2003443712,
+           "index_bytes": 714563584
+          }
+         },
+         "wal_position_bytes": 151294405216,
+         "visible_revision": 12770876,
+         "compacted_revision": 12670876,
+         "database_to_payload_ratio": 2.2314765686523437
+        }
+       },
+       "2": {
+        "keys": 10000000,
+        "value_bytes": 1024,
+        "configured_payload_bytes": 10240000000,
+        "wal_interval_bytes": 8936005000,
+        "before": {
+         "database_bytes": 17351931583,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 13662347264,
+           "index_bytes": 1241604096
+          },
+          "kv_latest": {
+           "table_bytes": 1782169600,
+           "index_bytes": 656269312
+          }
+         },
+         "wal_position_bytes": 193318795744,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 1.6945245686523438
+        },
+        "after": {
+         "database_bytes": 22840735423,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 18417942528,
+           "index_bytes": 1694998528
+          },
+          "kv_latest": {
+           "table_bytes": 2002722816,
+           "index_bytes": 715522048
+          }
+         },
+         "wal_position_bytes": 202254800744,
+         "visible_revision": 12726359,
+         "compacted_revision": 12626359,
+         "database_to_payload_ratio": 2.230540568652344
+        }
+       },
+       "3": {
+        "keys": 10000000,
+        "value_bytes": 1024,
+        "configured_payload_bytes": 10240000000,
+        "wal_interval_bytes": 5341144352,
+        "before": {
+         "database_bytes": 17361876671,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 13671071744,
+           "index_bytes": 1241554944
+          },
+          "kv_latest": {
+           "table_bytes": 1782358016,
+           "index_bytes": 657219584
+          }
+         },
+         "wal_position_bytes": 222227170112,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 1.6954957686523437
+        },
+        "after": {
+         "database_bytes": 21169952447,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 16993361920,
+           "index_bytes": 1556545536
+          },
+          "kv_latest": {
+           "table_bytes": 1915346944,
+           "index_bytes": 695164928
+          }
+         },
+         "wal_position_bytes": 227568314464,
+         "visible_revision": 11827349,
+         "compacted_revision": 11727349,
+         "database_to_payload_ratio": 2.067378168652344
+        }
+       }
+      },
+      "measurements": [
+       {
+        "ops": 2657359,
+        "errors": 0,
+        "seconds": 60.000513132,
+        "throughput": 44289.10969881047,
+        "p50_ms": 88.71008208897484,
+        "p90_ms": 126.92361624275183,
+        "p99_ms": 221.58449552584645,
+        "max_ms": 438.57438,
+        "started_utc": "2026-12-15T05:52:03+00:00",
+        "rep": 1,
+        "verified_payload_bytes": 10240000000,
+        "client_cpu_pct": 14.10677966101695,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 94.12037037037037,
+         "dovetail_cores": 3.091296296296296,
+         "dovetail_mib": 1678.7777777777778,
+         "pg_cores": 4.3207407407407405,
+         "pg_mib": 736.4074074074074,
+         "host_mem_mib": 11922.722222222223,
+         "disk_r_iops": 471.9074074074074,
+         "disk_w_iops": 569.7222222222222,
+         "disk_r_mbps": 14.916666666666666,
+         "disk_w_mbps": 129.88333333333333,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 6.966666666666667
+        }
+       },
+       {
+        "ops": 2617290,
+        "errors": 0,
+        "seconds": 60.00067778,
+        "throughput": 43621.20318681873,
+        "p50_ms": 91.39808628635286,
+        "p90_ms": 129.47478092923112,
+        "p99_ms": 176.2575674688141,
+        "max_ms": 480.447396,
+        "started_utc": "2026-12-15T06:46:43+00:00",
+        "rep": 2,
+        "verified_payload_bytes": 10240000000,
+        "client_cpu_pct": 13.73448275862069,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 93.88,
+         "dovetail_cores": 3.058181818181818,
+         "dovetail_mib": 1732.709090909091,
+         "pg_cores": 4.342727272727273,
+         "pg_mib": 781.5636363636364,
+         "host_mem_mib": 11954.89090909091,
+         "disk_r_iops": 303.27272727272725,
+         "disk_w_iops": 623.7636363636364,
+         "disk_r_mbps": 9.336363636363636,
+         "disk_w_mbps": 137.62,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 7.209090909090909
+        }
+       },
+       {
+        "ops": 1740348,
+        "errors": 0,
+        "seconds": 60.000463814,
+        "throughput": 29005.68199059375,
+        "p50_ms": 130.76952873852346,
+        "p90_ms": 204.62956398032617,
+        "p99_ms": 386.8443880730336,
+        "max_ms": 589.490571,
+        "started_utc": "2026-12-15T07:23:15+00:00",
+        "rep": 3,
+        "verified_payload_bytes": 10240000000,
+        "client_cpu_pct": 9.703448275862069,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 85.46111111111111,
+         "dovetail_cores": 2.100185185185185,
+         "dovetail_mib": 1684.2407407407406,
+         "pg_cores": 4.627962962962963,
+         "pg_mib": 1370.5185185185185,
+         "host_mem_mib": 12454.407407407407,
+         "disk_r_iops": 181.35185185185185,
+         "disk_w_iops": 967.7037037037037,
+         "disk_r_mbps": 6.040740740740741,
+         "disk_w_mbps": 176.9185185185185,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 20.762962962962963
+        }
+       }
+      ]
+     }
+    ],
+    "cas-c4096-k10m-v4096": [
+     {
+      "metric": "txn",
+      "concurrency": 4096,
+      "reps": 3,
+      "throughput": 15902.7187647492,
+      "throughput_spread": 0.17281184911328631,
+      "p50_ms": 230.5817145980229,
+      "p90_ms": 406.5773396895429,
+      "p99_ms": 753.4741277105354,
+      "errors": 0,
+      "server_cpu_pct": 62.949090909090906,
+      "dovetail_cores": 1.430909090909091,
+      "client_cpu_pct": 7.052542372881356,
+      "client_bound": false,
+      "sync_standby": true,
+      "resources": {
+       "dovetail_mib": 2321.890909090909,
+       "pg_cores": 3.4954545454545456,
+       "pg_mib": 3278.6545454545453,
+       "host_mem_mib": 14953.345454545455,
+       "disk_r_iops": 666.5818181818182,
+       "disk_w_iops": 1188.2545454545455,
+       "disk_r_mbps": 28.387272727272727,
+       "disk_w_mbps": 254.55636363636364,
+       "disk_flush_ps": 0.0,
+       "disk_util_pct": 35.99818181818182
+      },
+      "storage_by_rep": {
+       "1": {
+        "keys": 10000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 40960000000,
+        "wal_interval_bytes": 11683269312,
+        "before": {
+         "database_bytes": 85678216895,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 81949097984,
+           "index_bytes": 1269850112
+          },
+          "kv_latest": {
+           "table_bytes": 1782710272,
+           "index_bytes": 667246592
+          }
+         },
+         "wal_position_bytes": 53343813056,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 2.091753342163086
+        },
+        "after": {
+         "database_bytes": 94494643903,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 90574970880,
+           "index_bytes": 1412702208
+          },
+          "kv_latest": {
+           "table_bytes": 1820475392,
+           "index_bytes": 677601280
+          }
+         },
+         "wal_position_bytes": 65027082368,
+         "visible_revision": 10998749,
+         "compacted_revision": 10898749,
+         "database_to_payload_ratio": 2.306998142163086
+        }
+       },
+       "2": {
+        "keys": 10000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 40960000000,
+        "wal_interval_bytes": 11087433384,
+        "before": {
+         "database_bytes": 85693773503,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 81966620672,
+           "index_bytes": 1268326400
+          },
+          "kv_latest": {
+           "table_bytes": 1782554624,
+           "index_bytes": 666976256
+          }
+         },
+         "wal_position_bytes": 127975643376,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 2.0921331421630858
+        },
+        "after": {
+         "database_bytes": 93697734335,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 89799974912,
+           "index_bytes": 1397219328
+          },
+          "kv_latest": {
+           "table_bytes": 1814994944,
+           "index_bytes": 676446208
+          }
+         },
+         "wal_position_bytes": 139063076760,
+         "visible_revision": 10922205,
+         "compacted_revision": 10822205,
+         "database_to_payload_ratio": 2.287542342163086
+        }
+       },
+       "3": {
+        "keys": 10000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 40960000000,
+        "wal_interval_bytes": 6307461032,
+        "before": {
+         "database_bytes": 85699425983,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 81973231616,
+           "index_bytes": 1267900416
+          },
+          "kv_latest": {
+           "table_bytes": 1783308288,
+           "index_bytes": 665690112
+          }
+         },
+         "wal_position_bytes": 199065773776,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 2.092271142163086
+        },
+        "after": {
+         "database_bytes": 95540000447,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 91614093312,
+           "index_bytes": 1425760256
+          },
+          "kv_latest": {
+           "table_bytes": 1813807104,
+           "index_bytes": 677208064
+          }
+         },
+         "wal_position_bytes": 205373234808,
+         "visible_revision": 11105890,
+         "compacted_revision": 11005890,
+         "database_to_payload_ratio": 2.332519542163086
+        }
+       }
+      },
+      "measurements": [
+       {
+        "ops": 954180,
+        "errors": 0,
+        "seconds": 60.002025244,
+        "throughput": 15902.7187647492,
+        "p50_ms": 230.5817145980229,
+        "p90_ms": 406.5773396895429,
+        "p99_ms": 753.4741277105354,
+        "max_ms": 1190.880469,
+        "started_utc": "2026-12-15T06:58:04+00:00",
+        "rep": 1,
+        "verified_payload_bytes": 40960000000,
+        "client_cpu_pct": 6.639655172413793,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 62.949090909090906,
+         "dovetail_cores": 1.430909090909091,
+         "dovetail_mib": 2227.5454545454545,
+         "pg_cores": 3.4954545454545456,
+         "pg_mib": 3278.6545454545453,
+         "host_mem_mib": 14934.436363636363,
+         "disk_r_iops": 666.5818181818182,
+         "disk_w_iops": 1154.6727272727273,
+         "disk_r_mbps": 28.387272727272727,
+         "disk_w_mbps": 254.55636363636364,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 35.99818181818182
+        }
+       },
+       {
+        "ops": 881593,
+        "errors": 0,
+        "seconds": 60.000848628,
+        "throughput": 14693.10743884469,
+        "p50_ms": 232.88753174400313,
+        "p90_ms": 476.7439060298465,
+        "p99_ms": 849.0335066610837,
+        "max_ms": 1118.439128,
+        "started_utc": "2026-12-15T07:31:10+00:00",
+        "rep": 2,
+        "verified_payload_bytes": 40960000000,
+        "client_cpu_pct": 5.989655172413793,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 60.514545454545456,
+         "dovetail_cores": 1.312,
+         "dovetail_mib": 2321.890909090909,
+         "pg_cores": 3.421818181818182,
+         "pg_mib": 3583.1454545454544,
+         "host_mem_mib": 15354.818181818182,
+         "disk_r_iops": 511.6363636363636,
+         "disk_w_iops": 1188.2545454545455,
+         "disk_r_mbps": 33.28909090909091,
+         "disk_w_mbps": 259.3218181818182,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 37.52727272727273
+        }
+       },
+       {
+        "ops": 1046492,
+        "errors": 0,
+        "seconds": 60.001135013,
+        "throughput": 17441.285674509556,
+        "p50_ms": 200.5975531617745,
+        "p90_ms": 394.6199602733015,
+        "p99_ms": 753.4741277105354,
+        "max_ms": 1121.579888,
+        "started_utc": "2026-12-15T08:03:15+00:00",
+        "rep": 3,
+        "verified_payload_bytes": 40960000000,
+        "client_cpu_pct": 7.052542372881356,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 67.68363636363637,
+         "dovetail_cores": 1.5385454545454544,
+         "dovetail_mib": 2394.3818181818183,
+         "pg_cores": 3.7272727272727275,
+         "pg_mib": 3057.163636363636,
+         "host_mem_mib": 14953.345454545455,
+         "disk_r_iops": 1027.490909090909,
+         "disk_w_iops": 1189.5454545454545,
+         "disk_r_mbps": 11.86909090909091,
+         "disk_w_mbps": 253.39818181818183,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 35.82909090909091
+        }
+       }
+      ]
+     }
+    ],
+    "cas-c4096-k1m-v1024": [
+     {
+      "metric": "txn",
+      "concurrency": 4096,
+      "reps": 3,
+      "throughput": 34416.77752507127,
+      "throughput_spread": 0.08557131722167126,
+      "p50_ms": 113.76464755150658,
+      "p90_ms": 159.56367649543577,
+      "p99_ms": 281.35351154663226,
+      "errors": 0,
+      "server_cpu_pct": 87.65555555555555,
+      "dovetail_cores": 2.4724074074074074,
+      "client_cpu_pct": 11.563793103448276,
+      "client_bound": false,
+      "sync_standby": true,
+      "resources": {
+       "dovetail_mib": 1633.3703703703704,
+       "pg_cores": 4.462037037037037,
+       "pg_mib": 1252.3454545454545,
+       "host_mem_mib": 12337.777777777777,
+       "disk_r_iops": 0.0,
+       "disk_w_iops": 438.45454545454544,
+       "disk_r_mbps": 0.0,
+       "disk_w_mbps": 101.66,
+       "disk_flush_ps": 0.0,
+       "disk_util_pct": 5.442592592592593
+      },
+      "storage_by_rep": {
+       "1": {
+        "keys": 1000000,
+        "value_bytes": 1024,
+        "configured_payload_bytes": 1024000000,
+        "wal_interval_bytes": 4974377464,
+        "before": {
+         "database_bytes": 1751897791,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 1369612288,
+           "index_bytes": 122929152
+          },
+          "kv_latest": {
+           "table_bytes": 185704448,
+           "index_bytes": 64651264
+          }
+         },
+         "wal_position_bytes": 78323987680,
+         "visible_revision": 1000002,
+         "compacted_revision": 900002,
+         "database_to_payload_ratio": 1.7108376865234376
+        },
+        "after": {
+         "database_bytes": 4785616575,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 4044914688,
+           "index_bytes": 406953984
+          },
+          "kv_latest": {
+           "table_bytes": 240984064,
+           "index_bytes": 83673088
+          }
+         },
+         "wal_position_bytes": 83298365144,
+         "visible_revision": 3092366,
+         "compacted_revision": 2992366,
+         "database_to_payload_ratio": 4.6734536865234375
+        }
+       },
+       "2": {
+        "keys": 1000000,
+        "value_bytes": 1024,
+        "configured_payload_bytes": 1024000000,
+        "wal_interval_bytes": 4983494160,
+        "before": {
+         "database_bytes": 1744139967,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 1368416256,
+           "index_bytes": 122241024
+          },
+          "kv_latest": {
+           "table_bytes": 180568064,
+           "index_bytes": 63905792
+          }
+         },
+         "wal_position_bytes": 88147888576,
+         "visible_revision": 1000002,
+         "compacted_revision": 900002,
+         "database_to_payload_ratio": 1.7032616865234376
+        },
+        "after": {
+         "database_bytes": 4796470975,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 4051984384,
+           "index_bytes": 404258816
+          },
+          "kv_latest": {
+           "table_bytes": 246456320,
+           "index_bytes": 84664320
+          }
+         },
+         "wal_position_bytes": 93131382736,
+         "visible_revision": 3186174,
+         "compacted_revision": 3086174,
+         "database_to_payload_ratio": 4.684053686523438
+        }
+       },
+       "3": {
+        "keys": 1000000,
+        "value_bytes": 1024,
+        "configured_payload_bytes": 1024000000,
+        "wal_interval_bytes": 4781813672,
+        "before": {
+         "database_bytes": 1743984319,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 1369104384,
+           "index_bytes": 122814464
+          },
+          "kv_latest": {
+           "table_bytes": 178995200,
+           "index_bytes": 64151552
+          }
+         },
+         "wal_position_bytes": 97832810056,
+         "visible_revision": 1000002,
+         "compacted_revision": 900002,
+         "database_to_payload_ratio": 1.7031096865234374
+        },
+        "after": {
+         "database_bytes": 6141875903,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 5286305792,
+           "index_bytes": 511844352
+          },
+          "kv_latest": {
+           "table_bytes": 250445824,
+           "index_bytes": 84205568
+          }
+         },
+         "wal_position_bytes": 102614623728,
+         "visible_revision": 3271857,
+         "compacted_revision": 3171857,
+         "database_to_payload_ratio": 5.997925686523438
+        }
+       }
+      },
+      "measurements": [
+       {
+        "ops": 1977748,
+        "errors": 0,
+        "seconds": 60.000702964,
+        "throughput": 32962.135156573306,
+        "p50_ms": 114.90229402702165,
+        "p90_ms": 162.77090639299402,
+        "p99_ms": 491.1897231264569,
+        "max_ms": 1630.923306,
+        "started_utc": "2026-12-15T04:07:01+00:00",
+        "rep": 1,
+        "verified_payload_bytes": 1024000000,
+        "client_cpu_pct": 11.101724137931035,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 82.95818181818181,
+         "dovetail_cores": 2.3447272727272725,
+         "dovetail_mib": 1658.8363636363636,
+         "pg_cores": 4.2210909090909094,
+         "pg_mib": 1252.3454545454545,
+         "host_mem_mib": 12452.90909090909,
+         "disk_r_iops": 0.0,
+         "disk_w_iops": 438.45454545454544,
+         "disk_r_mbps": 0.0,
+         "disk_w_mbps": 101.66,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 5.738181818181818
+        }
+       },
+       {
+        "ops": 2065025,
+        "errors": 0,
+        "seconds": 60.000687399,
+        "throughput": 34416.77752507127,
+        "p50_ms": 113.76464755150658,
+        "p90_ms": 159.56367649543577,
+        "p99_ms": 235.21640706144316,
+        "max_ms": 1743.436436,
+        "started_utc": "2026-12-15T04:17:03+00:00",
+        "rep": 2,
+        "verified_payload_bytes": 1024000000,
+        "client_cpu_pct": 11.471186440677966,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 87.65555555555555,
+         "dovetail_cores": 2.4724074074074074,
+         "dovetail_mib": 1539.611111111111,
+         "pg_cores": 4.462037037037037,
+         "pg_mib": 1265.5740740740741,
+         "host_mem_mib": 12337.777777777777,
+         "disk_r_iops": 0.0,
+         "disk_w_iops": 445.8888888888889,
+         "disk_r_mbps": 0.0,
+         "disk_w_mbps": 102.85925925925926,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 5.442592592592593
+        }
+       },
+       {
+        "ops": 2154441,
+        "errors": 0,
+        "seconds": 60.00036367,
+        "throughput": 35907.224143918866,
+        "p50_ms": 109.32559019401299,
+        "p90_ms": 151.8193631737906,
+        "p99_ms": 281.35351154663226,
+        "max_ms": 923.403148,
+        "started_utc": "2026-12-15T04:26:29+00:00",
+        "rep": 3,
+        "verified_payload_bytes": 1024000000,
+        "client_cpu_pct": 11.563793103448276,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 93.48703703703704,
+         "dovetail_cores": 2.6135185185185184,
+         "dovetail_mib": 1633.3703703703704,
+         "pg_cores": 4.781666666666666,
+         "pg_mib": 995.6481481481482,
+         "host_mem_mib": 12162.74074074074,
+         "disk_r_iops": 0.0,
+         "disk_w_iops": 393.22222222222223,
+         "disk_r_mbps": 0.0,
+         "disk_w_mbps": 88.83703703703704,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 3.2333333333333334
+        }
+       }
+      ]
+     }
+    ],
+    "cas-c4096-k25m-v4096": [
+     {
+      "metric": "txn",
+      "concurrency": 4096,
+      "reps": 3,
+      "throughput": 15487.640789471221,
+      "throughput_spread": 0.02425581040524242,
+      "p50_ms": 210.83004439849404,
+      "p90_ms": 491.1897231264569,
+      "p99_ms": 966.2793287936919,
+      "errors": 0,
+      "server_cpu_pct": 66.13272727272727,
+      "dovetail_cores": 1.3969090909090909,
+      "client_cpu_pct": 8.068965517241379,
+      "client_bound": false,
+      "sync_standby": true,
+      "resources": {
+       "dovetail_mib": 2315.2363636363634,
+       "pg_cores": 3.7763636363636364,
+       "pg_mib": 1432.2545454545455,
+       "host_mem_mib": 13179.6,
+       "disk_r_iops": 1158.8909090909092,
+       "disk_w_iops": 1205.709090909091,
+       "disk_r_mbps": 44.17272727272727,
+       "disk_w_mbps": 225.62363636363636,
+       "disk_flush_ps": 0.0,
+       "disk_util_pct": 48.665454545454544
+      },
+      "storage_by_rep": {
+       "1": {
+        "keys": 25000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 102400000000,
+        "wal_interval_bytes": 17059674704,
+        "before": {
+         "database_bytes": 214200669887,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 204888555520,
+           "index_bytes": 3174940672
+          },
+          "kv_latest": {
+           "table_bytes": 4455825408,
+           "index_bytes": 1672052736
+          }
+         },
+         "wal_position_bytes": 156984393768,
+         "visible_revision": 25000002,
+         "compacted_revision": 24900002,
+         "database_to_payload_ratio": 2.0918034168652344
+        },
+        "after": {
+         "database_bytes": 222647547583,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 213107179520,
+           "index_bytes": 3310206976
+          },
+          "kv_latest": {
+           "table_bytes": 4531994624,
+           "index_bytes": 1689149440
+          }
+         },
+         "wal_position_bytes": 174044068472,
+         "visible_revision": 25965217,
+         "compacted_revision": 25865217,
+         "database_to_payload_ratio": 2.1742924568652344
+        }
+       },
+       "2": {
+        "keys": 25000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 102400000000,
+        "wal_interval_bytes": 17280021560,
+        "before": {
+         "database_bytes": 214187169471,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 204874366976,
+           "index_bytes": 3173867520
+          },
+          "kv_latest": {
+           "table_bytes": 4455899136,
+           "index_bytes": 1673560064
+          }
+         },
+         "wal_position_bytes": 332800659632,
+         "visible_revision": 25000002,
+         "compacted_revision": 24900002,
+         "database_to_payload_ratio": 2.0916715768652345
+        },
+        "after": {
+         "database_bytes": 222659999423,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 213126037504,
+           "index_bytes": 3309469696
+          },
+          "kv_latest": {
+           "table_bytes": 4525719552,
+           "index_bytes": 1689485312
+          }
+         },
+         "wal_position_bytes": 350080681192,
+         "visible_revision": 25953006,
+         "compacted_revision": 25853006,
+         "database_to_payload_ratio": 2.1744140568652344
+        }
+       },
+       "3": {
+        "keys": 25000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 102400000000,
+        "wal_interval_bytes": 8929607328,
+        "before": {
+         "database_bytes": 214213662399,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 204897320960,
+           "index_bytes": 3176833024
+          },
+          "kv_latest": {
+           "table_bytes": 4455104512,
+           "index_bytes": 1673461760
+          }
+         },
+         "wal_position_bytes": 508332801784,
+         "visible_revision": 25000002,
+         "compacted_revision": 24900002,
+         "database_to_payload_ratio": 2.0919302968652342
+        },
+        "after": {
+         "database_bytes": 222988662463,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 213454266368,
+           "index_bytes": 3317628928
+          },
+          "kv_latest": {
+           "table_bytes": 4518920192,
+           "index_bytes": 1688576000
+          }
+         },
+         "wal_position_bytes": 517262409112,
+         "visible_revision": 25982034,
+         "compacted_revision": 25882034,
+         "database_to_payload_ratio": 2.1776236568652343
+        }
+       }
+      },
+      "measurements": [
+       {
+        "ops": 929264,
+        "errors": 0,
+        "seconds": 60.000466793,
+        "throughput": 15487.640789471221,
+        "p50_ms": 217.21840557381284,
+        "p90_ms": 481.51134509014497,
+        "p99_ms": 966.2793287936919,
+        "max_ms": 1553.698964,
+        "started_utc": "2026-12-15T07:00:01+00:00",
+        "rep": 1,
+        "verified_payload_bytes": 102400000000,
+        "client_cpu_pct": 8.068965517241379,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 69.97962962962963,
+         "dovetail_cores": 1.444074074074074,
+         "dovetail_mib": 2272.9814814814813,
+         "pg_cores": 4.0274074074074075,
+         "pg_mib": 1378.462962962963,
+         "host_mem_mib": 13057.75925925926,
+         "disk_r_iops": 1160.111111111111,
+         "disk_w_iops": 1116.8333333333333,
+         "disk_r_mbps": 50.083333333333336,
+         "disk_w_mbps": 210.8925925925926,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 46.41851851851852
+        }
+       },
+       {
+        "ops": 919004,
+        "errors": 0,
+        "seconds": 60.000262413,
+        "throughput": 15316.681517227884,
+        "p50_ms": 210.83004439849404,
+        "p90_ms": 491.1897231264569,
+        "p99_ms": 1005.5141443228243,
+        "max_ms": 1464.011909,
+        "started_utc": "2026-12-15T08:23:25+00:00",
+        "rep": 2,
+        "verified_payload_bytes": 102400000000,
+        "client_cpu_pct": 7.882758620689655,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 65.7890909090909,
+         "dovetail_cores": 1.3721818181818182,
+         "dovetail_mib": 2347.090909090909,
+         "pg_cores": 3.7710909090909093,
+         "pg_mib": 1432.2545454545455,
+         "host_mem_mib": 13179.6,
+         "disk_r_iops": 1158.8909090909092,
+         "disk_w_iops": 1205.709090909091,
+         "disk_r_mbps": 44.17272727272727,
+         "disk_w_mbps": 225.62363636363636,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 49.592727272727274
+        }
+       },
+       {
+        "ops": 941546,
+        "errors": 0,
+        "seconds": 60.000445997,
+        "throughput": 15692.346795841797,
+        "p50_ms": 204.62956398032617,
+        "p90_ms": 526.6218667555286,
+        "p99_ms": 956.7122067264277,
+        "max_ms": 1311.856903,
+        "started_utc": "2026-12-15T09:42:54+00:00",
+        "rep": 3,
+        "verified_payload_bytes": 102400000000,
+        "client_cpu_pct": 8.032758620689656,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 66.13272727272727,
+         "dovetail_cores": 1.3969090909090909,
+         "dovetail_mib": 2315.2363636363634,
+         "pg_cores": 3.7763636363636364,
+         "pg_mib": 1506.6181818181817,
+         "host_mem_mib": 13424.8,
+         "disk_r_iops": 898.2545454545455,
+         "disk_w_iops": 1294.0545454545454,
+         "disk_r_mbps": 29.512727272727272,
+         "disk_w_mbps": 240.64363636363638,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 48.665454545454544
+        }
+       }
+      ]
+     }
+    ],
+    "get-c1024-k10m-v1024": [
+     {
+      "metric": "get_linearizable",
+      "concurrency": 1024,
+      "reps": 3,
+      "throughput": 34558.0469722829,
+      "throughput_spread": 0.11217589552150722,
+      "p50_ms": 27.693143018057985,
+      "p90_ms": 44.20555182841898,
+      "p99_ms": 73.42887581157875,
+      "errors": 0,
+      "server_cpu_pct": 99.01132075471698,
+      "dovetail_cores": 3.141153846153846,
+      "client_cpu_pct": 13.76896551724138,
+      "client_bound": false,
+      "sync_standby": true,
+      "resources": {
+       "dovetail_mib": 671.8679245283018,
+       "pg_cores": 4.656415094339622,
+       "pg_mib": 1576.8076923076924,
+       "host_mem_mib": 11584.0,
+       "disk_r_iops": 5590.2830188679245,
+       "disk_w_iops": 1241.8653846153845,
+       "disk_r_mbps": 58.37735849056604,
+       "disk_w_mbps": 67.53076923076924,
+       "disk_flush_ps": 0.0,
+       "disk_util_pct": 39.68846153846154
+      },
+      "storage_by_rep": {
+       "1": {
+        "keys": 10000000,
+        "value_bytes": 1024,
+        "configured_payload_bytes": 10240000000,
+        "wal_interval_bytes": 174688,
+        "before": {
+         "database_bytes": 17351128767,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 13660217344,
+           "index_bytes": 1242800128
+          },
+          "kv_latest": {
+           "table_bytes": 1781850112,
+           "index_bytes": 656654336
+          }
+         },
+         "wal_position_bytes": 19206641480,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 1.6944461686523438
+        },
+        "after": {
+         "database_bytes": 17350915775,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 13660217344,
+           "index_bytes": 1242800128
+          },
+          "kv_latest": {
+           "table_bytes": 1781850112,
+           "index_bytes": 656654336
+          }
+         },
+         "wal_position_bytes": 19206816168,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 1.6944253686523438
+        }
+       },
+       "2": {
+        "keys": 10000000,
+        "value_bytes": 1024,
+        "configured_payload_bytes": 10240000000,
+        "wal_interval_bytes": 232781104,
+        "before": {
+         "database_bytes": 17350694591,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 13664010240,
+           "index_bytes": 1239801856
+          },
+          "kv_latest": {
+           "table_bytes": 1782857728,
+           "index_bytes": 654458880
+          }
+         },
+         "wal_position_bytes": 171040891696,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 1.6944037686523437
+        },
+        "after": {
+         "database_bytes": 17350604479,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 13664010240,
+           "index_bytes": 1239801856
+          },
+          "kv_latest": {
+           "table_bytes": 1782865920,
+           "index_bytes": 654458880
+          }
+         },
+         "wal_position_bytes": 171273672800,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 1.6943949686523438
+        }
+       },
+       "3": {
+        "keys": 10000000,
+        "value_bytes": 1024,
+        "configured_payload_bytes": 10240000000,
+        "wal_interval_bytes": 91544,
+        "before": {
+         "database_bytes": 17350432447,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 13660479488,
+           "index_bytes": 1243201536
+          },
+          "kv_latest": {
+           "table_bytes": 1782087680,
+           "index_bytes": 655212544
+          }
+         },
+         "wal_position_bytes": 18752949768,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 1.6943781686523438
+        },
+        "after": {
+         "database_bytes": 17350268607,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 13660479488,
+           "index_bytes": 1243201536
+          },
+          "kv_latest": {
+           "table_bytes": 1782087680,
+           "index_bytes": 655212544
+          }
+         },
+         "wal_position_bytes": 18753041312,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 1.6943621686523438
+        }
+       }
+      },
+      "measurements": [
+       {
+        "ops": 2097356,
+        "errors": 0,
+        "seconds": 60.000124866,
+        "throughput": 34955.89404686418,
+        "p50_ms": 27.418953483225728,
+        "p90_ms": 43.33452781925201,
+        "p99_ms": 69.86505581425433,
+        "max_ms": 337.234122,
+        "started_utc": "2026-12-15T03:24:18+00:00",
+        "rep": 1,
+        "verified_payload_bytes": 10240000000,
+        "client_cpu_pct": 13.736206896551725,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 99.0,
+         "dovetail_cores": 3.163207547169811,
+         "dovetail_mib": 671.8679245283018,
+         "pg_cores": 4.6443396226415095,
+         "pg_mib": 1542.698113207547,
+         "host_mem_mib": 11566.33962264151,
+         "disk_r_iops": 5590.2830188679245,
+         "disk_w_iops": 1134.377358490566,
+         "disk_r_mbps": 58.37735849056604,
+         "disk_w_mbps": 63.41320754716981,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 38.926415094339625
+        }
+       },
+       {
+        "ops": 2073483,
+        "errors": 0,
+        "seconds": 60.000006719,
+        "throughput": 34558.0469722829,
+        "p50_ms": 27.693143018057985,
+        "p90_ms": 44.20555182841898,
+        "p99_ms": 73.42887581157875,
+        "max_ms": 293.683459,
+        "started_utc": "2026-12-15T06:28:15+00:00",
+        "rep": 2,
+        "verified_payload_bytes": 10240000000,
+        "client_cpu_pct": 13.76896551724138,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 99.01132075471698,
+         "dovetail_cores": 3.138679245283019,
+         "dovetail_mib": 695.433962264151,
+         "pg_cores": 4.656415094339622,
+         "pg_mib": 1608.2264150943397,
+         "host_mem_mib": 11720.603773584906,
+         "disk_r_iops": 5681.88679245283,
+         "disk_w_iops": 1594.9245283018868,
+         "disk_r_mbps": 59.29811320754717,
+         "disk_w_mbps": 87.14716981132075,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 42.68679245283019
+        }
+       },
+       {
+        "ops": 1864762,
+        "errors": 0,
+        "seconds": 60.000188731,
+        "throughput": 31079.314180274036,
+        "p50_ms": 30.89636308492291,
+        "p90_ms": 48.83043061568333,
+        "p99_ms": 83.56891015092829,
+        "max_ms": 336.302532,
+        "started_utc": "2026-12-15T06:59:42+00:00",
+        "rep": 3,
+        "verified_payload_bytes": 10240000000,
+        "client_cpu_pct": 13.352542372881356,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 99.19423076923077,
+         "dovetail_cores": 3.141153846153846,
+         "dovetail_mib": 654.9038461538462,
+         "pg_cores": 4.670576923076923,
+         "pg_mib": 1576.8076923076924,
+         "host_mem_mib": 11584.0,
+         "disk_r_iops": 5374.288461538462,
+         "disk_w_iops": 1241.8653846153845,
+         "disk_r_mbps": 56.11923076923077,
+         "disk_w_mbps": 67.53076923076924,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 39.68846153846154
+        }
+       }
+      ]
+     }
+    ],
+    "get-c1024-k10m-v4096": [
+     {
+      "metric": "get_linearizable",
+      "concurrency": 1024,
+      "reps": 3,
+      "throughput": 26311.193121245597,
+      "throughput_spread": 0.0209768460122983,
+      "p50_ms": 35.51457264894569,
+      "p90_ms": 60.17822913446335,
+      "p99_ms": 109.32559019401299,
+      "errors": 0,
+      "server_cpu_pct": 97.84150943396226,
+      "dovetail_cores": 2.9237735849056605,
+      "client_cpu_pct": 16.158620689655173,
+      "client_bound": false,
+      "sync_standby": true,
+      "resources": {
+       "dovetail_mib": 684.1538461538462,
+       "pg_cores": 4.7658490566037734,
+       "pg_mib": 3380.8867924528304,
+       "host_mem_mib": 13464.094339622641,
+       "disk_r_iops": 22217.403846153848,
+       "disk_w_iops": 721.4716981132076,
+       "disk_r_mbps": 202.6188679245283,
+       "disk_w_mbps": 99.97358490566037,
+       "disk_flush_ps": 0.0,
+       "disk_util_pct": 90.79622641509434
+      },
+      "storage_by_rep": {
+       "1": {
+        "keys": 10000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 40960000000,
+        "wal_interval_bytes": 82824,
+        "before": {
+         "database_bytes": 85678446271,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 81951113216,
+           "index_bytes": 1268334592
+          },
+          "kv_latest": {
+           "table_bytes": 1782464512,
+           "index_bytes": 667238400
+          }
+         },
+         "wal_position_bytes": 74609535720,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 2.0917589421630858
+        },
+        "after": {
+         "database_bytes": 85678446271,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 81951113216,
+           "index_bytes": 1268334592
+          },
+          "kv_latest": {
+           "table_bytes": 1782464512,
+           "index_bytes": 667238400
+          }
+         },
+         "wal_position_bytes": 74609618544,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 2.0917589421630858
+        }
+       },
+       "2": {
+        "keys": 10000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 40960000000,
+        "wal_interval_bytes": 674093024,
+        "before": {
+         "database_bytes": 85685868223,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 81961525248,
+           "index_bytes": 1266999296
+          },
+          "kv_latest": {
+           "table_bytes": 1783488512,
+           "index_bytes": 664436736
+          }
+         },
+         "wal_position_bytes": 53450481832,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 2.091940142163086
+        },
+        "after": {
+         "database_bytes": 85685909183,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 81961558016,
+           "index_bytes": 1266999296
+          },
+          "kv_latest": {
+           "table_bytes": 1783496704,
+           "index_bytes": 664436736
+          }
+         },
+         "wal_position_bytes": 54124574856,
+         "visible_revision": 10031756,
+         "compacted_revision": 9931756,
+         "database_to_payload_ratio": 2.091941142163086
+        }
+       },
+       "3": {
+        "keys": 10000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 40960000000,
+        "wal_interval_bytes": 167240,
+        "before": {
+         "database_bytes": 85678782143,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 81957756928,
+           "index_bytes": 1265238016
+          },
+          "kv_latest": {
+           "table_bytes": 1782939648,
+           "index_bytes": 663584768
+          }
+         },
+         "wal_position_bytes": 111744668936,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 2.091767142163086
+        },
+        "after": {
+         "database_bytes": 85678716607,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 81957756928,
+           "index_bytes": 1265238016
+          },
+          "kv_latest": {
+           "table_bytes": 1782939648,
+           "index_bytes": 663584768
+          }
+         },
+         "wal_position_bytes": 111744836176,
+         "visible_revision": 10000002,
+         "compacted_revision": 9900002,
+         "database_to_payload_ratio": 2.091765542163086
+        }
+       }
+      },
+      "measurements": [
+       {
+        "ops": 1592662,
+        "errors": 0,
+        "seconds": 60.000024204,
+        "throughput": 26544.359650150855,
+        "p50_ms": 32.15087932058675,
+        "p90_ms": 57.83009536400244,
+        "p99_ms": 196.64498888518233,
+        "max_ms": 647.978609,
+        "started_utc": "2026-12-15T03:39:55+00:00",
+        "rep": 1,
+        "verified_payload_bytes": 40960000000,
+        "client_cpu_pct": 12.615254237288136,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 92.9622641509434,
+         "dovetail_cores": 2.8115094339622644,
+         "dovetail_mib": 687.0566037735849,
+         "pg_cores": 4.500943396226415,
+         "pg_mib": 3380.8867924528304,
+         "host_mem_mib": 13464.094339622641,
+         "disk_r_iops": 22347.377358490565,
+         "disk_w_iops": 721.4716981132076,
+         "disk_r_mbps": 202.6188679245283,
+         "disk_w_mbps": 99.97358490566037,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 90.79622641509434
+        }
+       },
+       {
+        "ops": 1559547,
+        "errors": 0,
+        "seconds": 60.000045106,
+        "throughput": 25992.433803646643,
+        "p50_ms": 35.51457264894569,
+        "p90_ms": 60.780011425807984,
+        "p99_ms": 109.32559019401299,
+        "max_ms": 930.836729,
+        "started_utc": "2026-12-15T06:59:54+00:00",
+        "rep": 2,
+        "verified_payload_bytes": 40960000000,
+        "client_cpu_pct": 16.158620689655173,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 97.84150943396226,
+         "dovetail_cores": 2.9237735849056605,
+         "dovetail_mib": 656.4716981132076,
+         "pg_cores": 4.7658490566037734,
+         "pg_mib": 2680.9811320754716,
+         "host_mem_mib": 12735.66037735849,
+         "disk_r_iops": 21615.11320754717,
+         "disk_w_iops": 856.5094339622641,
+         "disk_r_mbps": 203.73962264150944,
+         "disk_w_mbps": 109.8188679245283,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 90.81509433962265
+        }
+       },
+       {
+        "ops": 1578676,
+        "errors": 0,
+        "seconds": 60.000182059,
+        "throughput": 26311.193121245597,
+        "p50_ms": 35.51457264894569,
+        "p90_ms": 60.17822913446335,
+        "p99_ms": 100.96034833214779,
+        "max_ms": 580.054021,
+        "started_utc": "2026-12-15T07:25:57+00:00",
+        "rep": 3,
+        "verified_payload_bytes": 40960000000,
+        "client_cpu_pct": 15.83448275862069,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 98.61730769230769,
+         "dovetail_cores": 2.965,
+         "dovetail_mib": 684.1538461538462,
+         "pg_cores": 4.7846153846153845,
+         "pg_mib": 3562.8846153846152,
+         "host_mem_mib": 13636.423076923076,
+         "disk_r_iops": 22217.403846153848,
+         "disk_w_iops": 702.9615384615385,
+         "disk_r_mbps": 201.34230769230768,
+         "disk_w_mbps": 99.00384615384615,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 89.98846153846154
+        }
+       }
+      ]
+     }
+    ],
+    "get-c1024-k1m-v1024": [
+     {
+      "metric": "get_linearizable",
+      "concurrency": 1024,
+      "reps": 3,
+      "throughput": 41774.25516511612,
+      "throughput_spread": 0.02204797860042447,
+      "p50_ms": 24.092008936900946,
+      "p90_ms": 35.16294321677791,
+      "p99_ms": 46.92508403430362,
+      "errors": 0,
+      "server_cpu_pct": 98.14259259259259,
+      "dovetail_cores": 3.8983333333333334,
+      "client_cpu_pct": 15.501694915254237,
+      "client_bound": false,
+      "sync_standby": true,
+      "resources": {
+       "dovetail_mib": 531.3703703703703,
+       "pg_cores": 3.8575925925925927,
+       "pg_mib": 842.5555555555555,
+       "host_mem_mib": 10784.75925925926,
+       "disk_r_iops": 0.0,
+       "disk_w_iops": 4.444444444444445,
+       "disk_r_mbps": 0.0,
+       "disk_w_mbps": 0.3888888888888889,
+       "disk_flush_ps": 0.0,
+       "disk_util_pct": 0.03888888888888889
+      },
+      "storage_by_rep": {
+       "1": {
+        "keys": 1000000,
+        "value_bytes": 1024,
+        "configured_payload_bytes": 1024000000,
+        "wal_interval_bytes": 7358216,
+        "before": {
+         "database_bytes": 1740961471,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 1366016000,
+           "index_bytes": 122945536
+          },
+          "kv_latest": {
+           "table_bytes": 178659328,
+           "index_bytes": 64421888
+          }
+         },
+         "wal_position_bytes": 76460156408,
+         "visible_revision": 1000002,
+         "compacted_revision": 900002,
+         "database_to_payload_ratio": 1.7001576865234376
+        },
+        "after": {
+         "database_bytes": 1741059775,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 1366040576,
+           "index_bytes": 122945536
+          },
+          "kv_latest": {
+           "table_bytes": 178659328,
+           "index_bytes": 64421888
+          }
+         },
+         "wal_position_bytes": 76467514624,
+         "visible_revision": 1000002,
+         "compacted_revision": 900002,
+         "database_to_payload_ratio": 1.7002536865234374
+        }
+       },
+       "2": {
+        "keys": 1000000,
+        "value_bytes": 1024,
+        "configured_payload_bytes": 1024000000,
+        "wal_interval_bytes": 327680,
+        "before": {
+         "database_bytes": 1740224191,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 1366376448,
+           "index_bytes": 122331136
+          },
+          "kv_latest": {
+           "table_bytes": 178331648,
+           "index_bytes": 64299008
+          }
+         },
+         "wal_position_bytes": 86293344208,
+         "visible_revision": 1000002,
+         "compacted_revision": 900002,
+         "database_to_payload_ratio": 1.6994376865234375
+        },
+        "after": {
+         "database_bytes": 1740330687,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 1366376448,
+           "index_bytes": 122331136
+          },
+          "kv_latest": {
+           "table_bytes": 178331648,
+           "index_bytes": 64299008
+          }
+         },
+         "wal_position_bytes": 86293671888,
+         "visible_revision": 1000002,
+         "compacted_revision": 900002,
+         "database_to_payload_ratio": 1.6995416865234374
+        }
+       },
+       "3": {
+        "keys": 1000000,
+        "value_bytes": 1024,
+        "configured_payload_bytes": 1024000000,
+        "wal_interval_bytes": 32464,
+        "before": {
+         "database_bytes": 1741829823,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 1366573056,
+           "index_bytes": 122953728
+          },
+          "kv_latest": {
+           "table_bytes": 178995200,
+           "index_bytes": 64315392
+          }
+         },
+         "wal_position_bytes": 95988044880,
+         "visible_revision": 1000002,
+         "compacted_revision": 900002,
+         "database_to_payload_ratio": 1.7010056865234375
+        },
+        "after": {
+         "database_bytes": 1741846207,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 1366573056,
+           "index_bytes": 122953728
+          },
+          "kv_latest": {
+           "table_bytes": 178995200,
+           "index_bytes": 64315392
+          }
+         },
+         "wal_position_bytes": 95988077344,
+         "visible_revision": 1000002,
+         "compacted_revision": 900002,
+         "database_to_payload_ratio": 1.7010216865234375
+        }
+       }
+      },
+      "measurements": [
+       {
+        "ops": 2506478,
+        "errors": 0,
+        "seconds": 60.001039452,
+        "throughput": 41774.25516511612,
+        "p50_ms": 24.092008936900946,
+        "p90_ms": 35.16294321677791,
+        "p99_ms": 46.92508403430362,
+        "max_ms": 82.954954,
+        "started_utc": "2026-12-15T04:03:11+00:00",
+        "rep": 1,
+        "verified_payload_bytes": 1024000000,
+        "client_cpu_pct": 15.158620689655173,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 98.14259259259259,
+         "dovetail_cores": 3.8983333333333334,
+         "dovetail_mib": 546.1851851851852,
+         "pg_cores": 3.8625925925925926,
+         "pg_mib": 842.5555555555555,
+         "host_mem_mib": 10784.75925925926,
+         "disk_r_iops": 0.0,
+         "disk_w_iops": 5.074074074074074,
+         "disk_r_mbps": 0.0,
+         "disk_w_mbps": 0.44814814814814813,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 0.027777777777777776
+        }
+       },
+       {
+        "ops": 2486792,
+        "errors": 0,
+        "seconds": 60.000213817,
+        "throughput": 41446.45721063434,
+        "p50_ms": 24.33292902626996,
+        "p90_ms": 35.51457264894569,
+        "p99_ms": 46.92508403430362,
+        "max_ms": 100.314582,
+        "started_utc": "2026-12-15T04:13:18+00:00",
+        "rep": 2,
+        "verified_payload_bytes": 1024000000,
+        "client_cpu_pct": 15.501694915254237,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 97.3962962962963,
+         "dovetail_cores": 3.8918518518518517,
+         "dovetail_mib": 519.2962962962963,
+         "pg_cores": 3.7981481481481483,
+         "pg_mib": 722.574074074074,
+         "host_mem_mib": 10655.851851851852,
+         "disk_r_iops": 0.0,
+         "disk_w_iops": 4.444444444444445,
+         "disk_r_mbps": 0.0,
+         "disk_w_mbps": 0.3888888888888889,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 0.03888888888888889
+        }
+       },
+       {
+        "ops": 2542051,
+        "errors": 0,
+        "seconds": 60.000048896,
+        "throughput": 42367.49509456349,
+        "p50_ms": 23.61730118312023,
+        "p90_ms": 34.81479526413654,
+        "p99_ms": 46.46047924188478,
+        "max_ms": 85.965913,
+        "started_utc": "2026-12-15T04:22:41+00:00",
+        "rep": 3,
+        "verified_payload_bytes": 1024000000,
+        "client_cpu_pct": 15.06271186440678,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 98.23148148148148,
+         "dovetail_cores": 3.912037037037037,
+         "dovetail_mib": 531.3703703703703,
+         "pg_cores": 3.8575925925925927,
+         "pg_mib": 1113.8703703703704,
+         "host_mem_mib": 11084.814814814816,
+         "disk_r_iops": 0.0,
+         "disk_w_iops": 4.37037037037037,
+         "disk_r_mbps": 0.0,
+         "disk_w_mbps": 0.3314814814814815,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 0.03888888888888889
+        }
+       }
+      ]
+     }
+    ],
+    "get-c1024-k25m-v4096": [
+     {
+      "metric": "get_linearizable",
+      "concurrency": 1024,
+      "reps": 3,
+      "throughput": 26323.571298191913,
+      "throughput_spread": 0.11701659843773023,
+      "p50_ms": 34.81479526413654,
+      "p90_ms": 62.621706552021394,
+      "p99_ms": 120.76346580194497,
+      "errors": 0,
+      "server_cpu_pct": 97.64339622641509,
+      "dovetail_cores": 2.999811320754717,
+      "client_cpu_pct": 15.832203389830509,
+      "client_bound": false,
+      "sync_standby": true,
+      "resources": {
+       "dovetail_mib": 696.8301886792453,
+       "pg_cores": 4.703207547169812,
+       "pg_mib": 3191.490566037736,
+       "host_mem_mib": 13293.88679245283,
+       "disk_r_iops": 32618.924528301886,
+       "disk_w_iops": 865.2452830188679,
+       "disk_r_mbps": 321.20377358490566,
+       "disk_w_mbps": 81.04905660377358,
+       "disk_flush_ps": 0.0,
+       "disk_util_pct": 95.14716981132075
+      },
+      "storage_by_rep": {
+       "1": {
+        "keys": 25000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 102400000000,
+        "wal_interval_bytes": 856519896,
+        "before": {
+         "database_bytes": 214201407167,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 204882944000,
+           "index_bytes": 3177832448
+          },
+          "kv_latest": {
+           "table_bytes": 4455145472,
+           "index_bytes": 1673781248
+          }
+         },
+         "wal_position_bytes": 159803893568,
+         "visible_revision": 25000002,
+         "compacted_revision": 24900002,
+         "database_to_payload_ratio": 2.091810616865234
+        },
+        "after": {
+         "database_bytes": 214201456319,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 204882993152,
+           "index_bytes": 3177832448
+          },
+          "kv_latest": {
+           "table_bytes": 4455145472,
+           "index_bytes": 1673781248
+          }
+         },
+         "wal_position_bytes": 160660413464,
+         "visible_revision": 25000002,
+         "compacted_revision": 24900002,
+         "database_to_payload_ratio": 2.0918110968652344
+        }
+       },
+       "2": {
+        "keys": 25000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 102400000000,
+        "wal_interval_bytes": 668521256,
+        "before": {
+         "database_bytes": 214224180927,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 204905791488,
+           "index_bytes": 3177422848
+          },
+          "kv_latest": {
+           "table_bytes": 4456685568,
+           "index_bytes": 1674854400
+          }
+         },
+         "wal_position_bytes": 316661615616,
+         "visible_revision": 25000002,
+         "compacted_revision": 24900002,
+         "database_to_payload_ratio": 2.0920330168652344
+        },
+        "after": {
+         "database_bytes": 214223894207,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 204905832448,
+           "index_bytes": 3177422848
+          },
+          "kv_latest": {
+           "table_bytes": 4456685568,
+           "index_bytes": 1674854400
+          }
+         },
+         "wal_position_bytes": 317330136872,
+         "visible_revision": 25000002,
+         "compacted_revision": 24900002,
+         "database_to_payload_ratio": 2.0920302168652345
+        }
+       },
+       "3": {
+        "keys": 25000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 102400000000,
+        "wal_interval_bytes": 611237488,
+        "before": {
+         "database_bytes": 214206953151,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 204884836352,
+           "index_bytes": 3180724224
+          },
+          "kv_latest": {
+           "table_bytes": 4455317504,
+           "index_bytes": 1676787712
+          }
+         },
+         "wal_position_bytes": 477195187744,
+         "visible_revision": 25000002,
+         "compacted_revision": 24900002,
+         "database_to_payload_ratio": 2.0918647768652345
+        },
+        "after": {
+         "database_bytes": 214206985919,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 204884869120,
+           "index_bytes": 3180724224
+          },
+          "kv_latest": {
+           "table_bytes": 4455317504,
+           "index_bytes": 1676787712
+          }
+         },
+         "wal_position_bytes": 477806425232,
+         "visible_revision": 25000002,
+         "compacted_revision": 24900002,
+         "database_to_payload_ratio": 2.0918650968652344
+        }
+       }
+      },
+      "measurements": [
+       {
+        "ops": 1469657,
+        "errors": 0,
+        "seconds": 60.000274912,
+        "throughput": 24494.207961266497,
+        "p50_ms": 36.956606711929204,
+        "p90_ms": 67.81033485773025,
+        "p99_ms": 120.76346580194497,
+        "max_ms": 1042.418119,
+        "started_utc": "2026-12-15T07:00:10+00:00",
+        "rep": 1,
+        "verified_payload_bytes": 102400000000,
+        "client_cpu_pct": 13.860344827586207,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 97.38679245283019,
+         "dovetail_cores": 2.9330188679245284,
+         "dovetail_mib": 710.5849056603773,
+         "pg_cores": 4.703207547169812,
+         "pg_mib": 3070.622641509434,
+         "host_mem_mib": 13176.754716981131,
+         "disk_r_iops": 31602.20754716981,
+         "disk_w_iops": 865.2452830188679,
+         "disk_r_mbps": 318.7603773584906,
+         "disk_w_mbps": 94.76415094339623,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 94.78867924528302
+        }
+       },
+       {
+        "ops": 1654471,
+        "errors": 0,
+        "seconds": 60.00004907,
+        "throughput": 27574.50273331398,
+        "p50_ms": 33.79089728548894,
+        "p90_ms": 56.690614022157085,
+        "p99_ms": 109.32559019401299,
+        "max_ms": 590.144078,
+        "started_utc": "2026-12-15T08:08:14+00:00",
+        "rep": 2,
+        "verified_payload_bytes": 102400000000,
+        "client_cpu_pct": 14.958620689655172,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 98.46603773584906,
+         "dovetail_cores": 2.999811320754717,
+         "dovetail_mib": 685.1320754716982,
+         "pg_cores": 4.746603773584906,
+         "pg_mib": 3225.301886792453,
+         "host_mem_mib": 13314.698113207547,
+         "disk_r_iops": 34575.47169811321,
+         "disk_w_iops": 580.188679245283,
+         "disk_r_mbps": 348.388679245283,
+         "disk_w_mbps": 67.20943396226416,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 95.65094339622641
+        }
+       },
+       {
+        "ops": 1579416,
+        "errors": 0,
+        "seconds": 60.000125783,
+        "throughput": 26323.571298191913,
+        "p50_ms": 34.81479526413654,
+        "p90_ms": 62.621706552021394,
+        "p99_ms": 132.0772240259087,
+        "max_ms": 740.72103,
+        "started_utc": "2026-12-15T09:09:41+00:00",
+        "rep": 3,
+        "verified_payload_bytes": 102400000000,
+        "client_cpu_pct": 15.832203389830509,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 97.64339622641509,
+         "dovetail_cores": 3.006415094339623,
+         "dovetail_mib": 696.8301886792453,
+         "pg_cores": 4.6647169811320754,
+         "pg_mib": 3191.490566037736,
+         "host_mem_mib": 13293.88679245283,
+         "disk_r_iops": 32618.924528301886,
+         "disk_w_iops": 957.6415094339623,
+         "disk_r_mbps": 321.20377358490566,
+         "disk_w_mbps": 81.04905660377358,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 95.14716981132075
+        }
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "label": "d16",
+   "vm_size": "Standard_D16ds_v6",
+   "cores": 16,
+   "manifest": {
+    "label": "d16",
+    "harness_commit": "548f9804ce2dad37a219639277a7852da91087c6-dirty",
+    "started_utc": "2026-12-15T06:59:50+00:00",
+    "dovetail": {
+     "commit": "548f980",
+     "image": "dovetail-perf:548f980",
+     "flags": "--backend=postgres --max-range-response-bytes=268435456 --range-max-inflight=8 --latest-direct-range-max-inflight=16 --latest-direct-range-encoded-budget-bytes=536870912",
+     "env": ""
+    },
+    "postgres_connection": "unix socket /var/run/postgresql",
+    "synchronous_commit": "on",
+    "sync_standby_required": true,
+    "standbys": [
+     {
+      "application_name": "standby",
+      "sync_state": "sync"
+     }
+    ],
+    "bench": {
+     "hosts": 2,
+     "grpc_clients_per_host": 8
+    },
+    "step": "60s",
+    "reps": 3,
+    "workloads": [
+     "get-c1024-k50m-v4096",
+     "cas-c4096-k50m-v4096"
+    ],
+    "hosts": {
+     "app": {
+      "azure": {
+       "vmSize": "Standard_D16ds_v6",
+       "location": "CanadaCentral",
+       "zone": "1",
+       "offer": "ubuntu-24_04-lts",
+       "sku": "server",
+       "version": "24.04.202612110",
+       "publisher": "Canonical"
+      },
+      "kernel": "7.0.0-1020-azure",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cores": 16,
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "memory_gib": 62.8,
+      "postgres": {
+       "version": "PostgreSQL 18.7 (Ubuntu 18.7-1.pgdg24.04+5) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+       "settings": {
+        "shared_buffers": "16072MB",
+        "effective_cache_size": "48217MB",
+        "max_connections": "500",
+        "synchronous_commit": "on",
+        "synchronous_standby_names": "FIRST 1 (standby)",
+        "max_wal_size": "32GB",
+        "wal_buffers": "64MB",
+        "work_mem": "16MB",
+        "huge_pages": "on",
+        "checkpoint_timeout": "15min",
+        "track_io_timing": "on"
+       }
+      }
+     },
+     "bench0": {
+      "azure": {
+       "vmSize": "Standard_D8ds_v6",
+       "location": "CanadaCentral",
+       "zone": "1",
+       "offer": "ubuntu-24_04-lts",
+       "sku": "server",
+       "version": "24.04.202612110",
+       "publisher": "Canonical"
+      },
+      "kernel": "7.0.0-1020-azure",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cores": 8,
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "memory_gib": 31.3
+     },
+     "bench1": {
+      "azure": {
+       "vmSize": "Standard_D8ds_v6",
+       "location": "CanadaCentral",
+       "zone": "1",
+       "offer": "ubuntu-24_04-lts",
+       "sku": "server",
+       "version": "24.04.202612110",
+       "publisher": "Canonical"
+      },
+      "kernel": "7.0.0-1020-azure",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cores": 8,
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "memory_gib": 31.3
+     },
+     "standby": {
+      "azure": {
+       "vmSize": "Standard_D16ds_v6",
+       "location": "CanadaCentral",
+       "zone": "2",
+       "offer": "ubuntu-24_04-lts",
+       "sku": "server",
+       "version": "24.04.202612110",
+       "publisher": "Canonical"
+      },
+      "kernel": "7.0.0-1020-azure",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cores": 16,
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "memory_gib": 62.8,
+      "postgres": {
+       "version": "PostgreSQL 18.7 (Ubuntu 18.7-1.pgdg24.04+5) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+       "settings": {
+        "shared_buffers": "16072MB",
+        "effective_cache_size": "48217MB",
+        "max_connections": "500",
+        "synchronous_commit": "on",
+        "synchronous_standby_names": "FIRST 1 (standby)",
+        "max_wal_size": "32GB",
+        "wal_buffers": "64MB",
+        "work_mem": "16MB",
+        "huge_pages": "on",
+        "checkpoint_timeout": "15min",
+        "track_io_timing": "on"
+       }
+      }
+     }
+    },
+    "reps_by_workload": {
+     "get-c1024-k50m-v4096": 3,
+     "cas-c4096-k50m-v4096": 3
+    },
+    "source_runs": {
+     "get-c1024-k50m-v4096": [
+      "d16-get-c1024-k50m-v4096-rep1",
+      "d16-get-c1024-k50m-v4096-rep2",
+      "d16-get-c1024-k50m-v4096-rep3"
+     ],
+     "cas-c4096-k50m-v4096": [
+      "d16-cas-c4096-k50m-v4096-rep1",
+      "d16-cas-c4096-k50m-v4096-rep2",
+      "d16-cas-c4096-k50m-v4096-rep3"
+     ]
+    }
+   },
+   "commands": {
+    "cas-c4096-k50m-v4096": [
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d16-cas-c4096-k50m-v4096-rep1 --micro-step-duration 60s --micro-workload cas --micro-concurrency 2048 --micro-keys 50000000 --micro-value-size 4096 --micro-cas-bounded-preload --micro-shard 0/2 --micro-seed-only"
+     },
+     {
+      "host": "bench0",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d16-cas-c4096-k50m-v4096-rep1 --micro-step-duration 60s --clients 8 --micro-workload cas --micro-concurrency 2048 --micro-keys 50000000 --micro-value-size 4096 --micro-cas-bounded-preload --micro-shard 0/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/cas-c4096-k50m-v4096-net-r1.0.json"
+     },
+     {
+      "host": "bench1",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d16-cas-c4096-k50m-v4096-rep1 --micro-step-duration 60s --clients 8 --micro-workload cas --micro-concurrency 2048 --micro-keys 50000000 --micro-value-size 4096 --micro-cas-bounded-preload --micro-shard 1/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/cas-c4096-k50m-v4096-net-r1.1.json"
+     }
+    ],
+    "get-c1024-k50m-v4096": [
+     {
+      "host": "bench2",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d16-get-c1024-k50m-v4096-rep1 --micro-step-duration 60s --micro-workload get --micro-concurrency 512 --micro-keys 50000000 --micro-value-size 4096 --micro-shard 0/2 --micro-seed-only"
+     },
+     {
+      "host": "bench2",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d16-get-c1024-k50m-v4096-rep1 --micro-step-duration 60s --clients 8 --micro-workload get --micro-concurrency 512 --micro-keys 50000000 --micro-value-size 4096 --micro-shard 0/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/get-c1024-k50m-v4096-net-r1.0.json"
+     },
+     {
+      "host": "bench3",
+      "command": "bin/etcdbench --endpoints <dovetail>:23379 --cert certs/dovetail-client.crt --key certs/dovetail-client.key --cacert certs/ca.crt --clients 8 --mode micro --micro-label d16-get-c1024-k50m-v4096-rep1 --micro-step-duration 60s --clients 8 --micro-workload get --micro-concurrency 512 --micro-keys 50000000 --micro-value-size 4096 --micro-shard 1/2 --micro-start-at <t> --micro-skip-seed --micro-histogram --micro-json out/get-c1024-k50m-v4096-net-r1.1.json"
+     }
+    ]
+   },
+   "workloads": {
+    "cas-c4096-k50m-v4096": [
+     {
+      "metric": "txn",
+      "concurrency": 4096,
+      "reps": 3,
+      "throughput": 28221.07915751294,
+      "throughput_spread": 0.5053234065597718,
+      "p50_ms": 116.05131696729187,
+      "p90_ms": 232.88753174400313,
+      "p99_ms": 675.3567312029925,
+      "errors": 0,
+      "server_cpu_pct": 58.263636363636365,
+      "dovetail_cores": 2.886181818181818,
+      "client_cpu_pct": 17.474137931034484,
+      "client_bound": false,
+      "sync_standby": true,
+      "resources": {
+       "dovetail_mib": 2436.072727272727,
+       "pg_cores": 6.231454545454546,
+       "pg_mib": 1176.3703703703704,
+       "host_mem_mib": 21717.963636363635,
+       "disk_r_iops": 610.4727272727273,
+       "disk_w_iops": 3914.109090909091,
+       "disk_r_mbps": 99.03818181818181,
+       "disk_w_mbps": 474.9290909090909,
+       "disk_flush_ps": 0.0,
+       "disk_util_pct": 31.05818181818182
+      },
+      "storage_by_rep": {
+       "1": {
+        "keys": 50000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 204800000000,
+        "wal_interval_bytes": 32327923592,
+        "before": {
+         "database_bytes": 428302128831,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 409718513664,
+           "index_bytes": 6365667328
+          },
+          "kv_latest": {
+           "table_bytes": 8910225408,
+           "index_bytes": 3297755136
+          }
+         },
+         "wal_position_bytes": 306391845888,
+         "visible_revision": 50000002,
+         "compacted_revision": 49893959,
+         "database_to_payload_ratio": 2.0913189884326173
+        },
+        "after": {
+         "database_bytes": 450241836735,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 431023284224,
+           "index_bytes": 6714753024
+          },
+          "kv_latest": {
+           "table_bytes": 9147449344,
+           "index_bytes": 3346817024
+          }
+         },
+         "wal_position_bytes": 338719769480,
+         "visible_revision": 52348043,
+         "compacted_revision": 52248043,
+         "database_to_payload_ratio": 2.1984464684326173
+        }
+       },
+       "2": {
+        "keys": 50000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 204800000000,
+        "wal_interval_bytes": 35195108960,
+        "before": {
+         "database_bytes": 428352116415,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 409751019520,
+           "index_bytes": 6372114432
+          },
+          "kv_latest": {
+           "table_bytes": 8914632704,
+           "index_bytes": 3303915520
+          }
+         },
+         "wal_position_bytes": 678799150952,
+         "visible_revision": 50000002,
+         "compacted_revision": 49900002,
+         "database_to_payload_ratio": 2.091563068432617
+        },
+        "after": {
+         "database_bytes": 444840171199,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 425784598528,
+           "index_bytes": 6633259008
+          },
+          "kv_latest": {
+           "table_bytes": 9073278976,
+           "index_bytes": 3339173888
+          }
+         },
+         "wal_position_bytes": 713994259912,
+         "visible_revision": 51714554,
+         "compacted_revision": 51614554,
+         "database_to_payload_ratio": 2.172071148432617
+        }
+       },
+       "3": {
+        "keys": 50000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 204800000000,
+        "wal_interval_bytes": 34161771312,
+        "before": {
+         "database_bytes": 428319782591,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 409723158528,
+           "index_bytes": 6370566144
+          },
+          "kv_latest": {
+           "table_bytes": 8913428480,
+           "index_bytes": 3301761024
+          }
+         },
+         "wal_position_bytes": 1050224614312,
+         "visible_revision": 50000002,
+         "compacted_revision": 49900002,
+         "database_to_payload_ratio": 2.091405188432617
+        },
+        "after": {
+         "database_bytes": 443973670591,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 424975859712,
+           "index_bytes": 6615048192
+          },
+          "kv_latest": {
+           "table_bytes": 9044443136,
+           "index_bytes": 3332595712
+          }
+         },
+         "wal_position_bytes": 1084386385624,
+         "visible_revision": 51489510,
+         "compacted_revision": 51389510,
+         "database_to_payload_ratio": 2.167840188432617
+        }
+       }
+      },
+      "measurements": [
+       {
+        "ops": 2321000,
+        "errors": 0,
+        "seconds": 60.000099464,
+        "throughput": 38683.29816681212,
+        "p50_ms": 97.0209103193325,
+        "p90_ms": 156.41964169731963,
+        "p99_ms": 346.73780001852197,
+        "max_ms": 823.809054,
+        "started_utc": "2026-12-15T06:59:39+00:00",
+        "rep": 1,
+        "verified_payload_bytes": 204800000000,
+        "client_cpu_pct": 17.474137931034484,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 74.99074074074073,
+         "dovetail_cores": 4.0287037037037035,
+         "dovetail_mib": 2484.722222222222,
+         "pg_cores": 7.639259259259259,
+         "pg_mib": 1176.3703703703704,
+         "host_mem_mib": 21814.01851851852,
+         "disk_r_iops": 1179.0185185185185,
+         "disk_w_iops": 4269.314814814815,
+         "disk_r_mbps": 172.24074074074073,
+         "disk_w_mbps": 494.22777777777776,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 31.590740740740742
+        }
+       },
+       {
+        "ops": 1693281,
+        "errors": 0,
+        "seconds": 60.000804295,
+        "throughput": 28221.07915751294,
+        "p50_ms": 116.05131696729187,
+        "p90_ms": 232.88753174400313,
+        "p99_ms": 675.3567312029925,
+        "max_ms": 1195.50464,
+        "started_utc": "2026-12-15T08:33:27+00:00",
+        "rep": 2,
+        "verified_payload_bytes": 204800000000,
+        "client_cpu_pct": 13.159322033898306,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 58.263636363636365,
+         "dovetail_cores": 2.886181818181818,
+         "dovetail_mib": 2308.8,
+         "pg_cores": 6.231454545454546,
+         "pg_mib": 1284.6181818181817,
+         "host_mem_mib": 21717.963636363635,
+         "disk_r_iops": 610.4727272727273,
+         "disk_w_iops": 3791.9454545454546,
+         "disk_r_mbps": 99.03818181818181,
+         "disk_w_mbps": 450.4418181818182,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 27.432727272727274
+        }
+       },
+       {
+        "ops": 1465367,
+        "errors": 0,
+        "seconds": 60.000670951,
+        "throughput": 24422.526310144705,
+        "p50_ms": 117.21183013696479,
+        "p90_ms": 350.20517801870716,
+        "p99_ms": 695.8207155151745,
+        "max_ms": 971.638309,
+        "started_utc": "2026-12-15T10:12:21+00:00",
+        "rep": 3,
+        "verified_payload_bytes": 204800000000,
+        "client_cpu_pct": 11.85344827586207,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 51.98909090909091,
+         "dovetail_cores": 2.490727272727273,
+         "dovetail_mib": 2436.072727272727,
+         "pg_cores": 5.615818181818182,
+         "pg_mib": 1158.7272727272727,
+         "host_mem_mib": 21697.29090909091,
+         "disk_r_iops": 605.8727272727273,
+         "disk_w_iops": 3914.109090909091,
+         "disk_r_mbps": 98.24181818181819,
+         "disk_w_mbps": 474.9290909090909,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 31.05818181818182
+        }
+       }
+      ]
+     }
+    ],
+    "get-c1024-k50m-v4096": [
+     {
+      "metric": "get_linearizable",
+      "concurrency": 1024,
+      "reps": 3,
+      "throughput": 44894.32243301293,
+      "throughput_spread": 0.05953210200545582,
+      "p50_ms": 18.600186432989673,
+      "p90_ms": 38.45719314042645,
+      "p99_ms": 92.3120671492164,
+      "errors": 0,
+      "server_cpu_pct": 93.42037037037036,
+      "dovetail_cores": 5.882962962962963,
+      "client_cpu_pct": 26.810344827586206,
+      "client_bound": false,
+      "sync_standby": true,
+      "resources": {
+       "dovetail_mib": 701.0555555555555,
+       "pg_cores": 8.877407407407407,
+       "pg_mib": 2988.3333333333335,
+       "host_mem_mib": 21767.185185185186,
+       "disk_r_iops": 52021.87037037037,
+       "disk_w_iops": 1068.5925925925926,
+       "disk_r_mbps": 594.3518518518518,
+       "disk_w_mbps": 121.03333333333333,
+       "disk_flush_ps": 0.0,
+       "disk_util_pct": 89.7074074074074
+      },
+      "storage_by_rep": {
+       "1": {
+        "keys": 50000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 204800000000,
+        "wal_interval_bytes": 1021346608,
+        "before": {
+         "database_bytes": 428314556095,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 409734266880,
+           "index_bytes": 6370336768
+          },
+          "kv_latest": {
+           "table_bytes": 8910102528,
+           "index_bytes": 3289866240
+          }
+         },
+         "wal_position_bytes": 298104190600,
+         "visible_revision": 50000002,
+         "compacted_revision": 49900002,
+         "database_to_payload_ratio": 2.091379668432617
+        },
+        "after": {
+         "database_bytes": 428314613439,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 409734324224,
+           "index_bytes": 6370336768
+          },
+          "kv_latest": {
+           "table_bytes": 8910102528,
+           "index_bytes": 3289866240
+          }
+         },
+         "wal_position_bytes": 299125537208,
+         "visible_revision": 50000002,
+         "compacted_revision": 49900002,
+         "database_to_payload_ratio": 2.091379948432617
+        }
+       },
+       "2": {
+        "keys": 50000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 204800000000,
+        "wal_interval_bytes": 1136359088,
+        "before": {
+         "database_bytes": 428297213631,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 409727590400,
+           "index_bytes": 6363226112
+          },
+          "kv_latest": {
+           "table_bytes": 8909447168,
+           "index_bytes": 3286687744
+          }
+         },
+         "wal_position_bytes": 605849194040,
+         "visible_revision": 50000002,
+         "compacted_revision": 49900002,
+         "database_to_payload_ratio": 2.091294988432617
+        },
+        "after": {
+         "database_bytes": 428296402623,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 409727655936,
+           "index_bytes": 6363226112
+          },
+          "kv_latest": {
+           "table_bytes": 8909447168,
+           "index_bytes": 3286687744
+          }
+         },
+         "wal_position_bytes": 606985553128,
+         "visible_revision": 50000002,
+         "compacted_revision": 49900002,
+         "database_to_payload_ratio": 2.091291028432617
+        }
+       },
+       "3": {
+        "keys": 50000000,
+        "value_bytes": 4096,
+        "configured_payload_bytes": 204800000000,
+        "wal_interval_bytes": 971010312,
+        "before": {
+         "database_bytes": 428296804031,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 409727803392,
+           "index_bytes": 6360162304
+          },
+          "kv_latest": {
+           "table_bytes": 8910381056,
+           "index_bytes": 3288064000
+          }
+         },
+         "wal_position_bytes": 910521974648,
+         "visible_revision": 50000002,
+         "compacted_revision": 49900002,
+         "database_to_payload_ratio": 2.0912929884326172
+        },
+        "after": {
+         "database_bytes": 428296156863,
+         "relations": {
+          "kv_events": {
+           "table_bytes": 409727860736,
+           "index_bytes": 6360162304
+          },
+          "kv_latest": {
+           "table_bytes": 8910381056,
+           "index_bytes": 3288064000
+          }
+         },
+         "wal_position_bytes": 911492984960,
+         "visible_revision": 50000002,
+         "compacted_revision": 49900002,
+         "database_to_payload_ratio": 2.0912898284326173
+        }
+       }
+      },
+      "measurements": [
+       {
+        "ops": 2619942,
+        "errors": 0,
+        "seconds": 60.000018739,
+        "throughput": 43665.68783641319,
+        "p50_ms": 19.744472703553875,
+        "p90_ms": 38.45719314042645,
+        "p99_ms": 110.41884609595311,
+        "max_ms": 461.32685,
+        "started_utc": "2026-12-15T06:59:50+00:00",
+        "rep": 1,
+        "verified_payload_bytes": 204800000000,
+        "client_cpu_pct": 26.120338983050846,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 91.55,
+         "dovetail_cores": 5.779814814814815,
+         "dovetail_mib": 693.3518518518518,
+         "pg_cores": 8.669444444444444,
+         "pg_mib": 2928.4444444444443,
+         "host_mem_mib": 21704.555555555555,
+         "disk_r_iops": 50793.944444444445,
+         "disk_w_iops": 1545.0,
+         "disk_r_mbps": 551.1814814814815,
+         "disk_w_mbps": 144.00555555555556,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 89.7074074074074
+        }
+       },
+       {
+        "ops": 2693661,
+        "errors": 0,
+        "seconds": 60.000060942,
+        "throughput": 44894.32243301293,
+        "p50_ms": 18.600186432989673,
+        "p90_ms": 38.45719314042645,
+        "p99_ms": 92.3120671492164,
+        "max_ms": 346.211691,
+        "started_utc": "2026-12-15T08:05:14+00:00",
+        "rep": 2,
+        "verified_payload_bytes": 204800000000,
+        "client_cpu_pct": 25.635593220338983,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 93.42037037037036,
+         "dovetail_cores": 5.882962962962963,
+         "dovetail_mib": 712.8703703703703,
+         "pg_cores": 8.877407407407407,
+         "pg_mib": 2988.3333333333335,
+         "host_mem_mib": 21767.185185185186,
+         "disk_r_iops": 52258.333333333336,
+         "disk_w_iops": 1068.5925925925926,
+         "disk_r_mbps": 594.9740740740741,
+         "disk_w_mbps": 121.03333333333333,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 89.9
+        }
+       },
+       {
+        "ops": 2780302,
+        "errors": 0,
+        "seconds": 60.000043042,
+        "throughput": 46338.34121896114,
+        "p50_ms": 18.416026171276904,
+        "p90_ms": 36.22841555918949,
+        "p99_ms": 83.56891015092829,
+        "max_ms": 318.333448,
+        "started_utc": "2026-12-15T09:10:09+00:00",
+        "rep": 3,
+        "verified_payload_bytes": 204800000000,
+        "client_cpu_pct": 26.810344827586206,
+        "sync_standby": true,
+        "resources": {
+         "host_busy_pct": 94.32777777777778,
+         "dovetail_cores": 5.957037037037037,
+         "dovetail_mib": 701.0555555555555,
+         "pg_cores": 8.946851851851852,
+         "pg_mib": 2990.1296296296296,
+         "host_mem_mib": 21778.425925925927,
+         "disk_r_iops": 52021.87037037037,
+         "disk_w_iops": 1020.3148148148148,
+         "disk_r_mbps": 594.3518518518518,
+         "disk_w_mbps": 104.72592592592592,
+         "disk_flush_ps": 0.0,
+         "disk_util_pct": 89.4462962962963
+        }
+       }
+      ]
+     }
+    ]
+   }
+  }
+ ],
+ "methodology": "Dedicated primary and synchronous standby per environment, two D8 clients. D16 server pair for 50M x 4 KiB only. Independent fresh databases. Resource samples inside 60 s timed step after 3 s warmup. Server-wide WAL interval includes setup after seeding. Key counts and value sizes checked after measurement. Smoke tests excluded.",
+ "target_repetitions": 3,
+ "remaining": {},
+ "failed_workloads": {
+  "cas-c4096-k100m-v1024": [
+   {
+    "stage": "seed",
+    "code": "Unavailable",
+    "key_index": 47505733,
+    "description": "revision visibility failed; application_outcome=committed"
+   },
+   {
+    "stage": "seed",
+    "code": "Unavailable",
+    "key_index": 44827397,
+    "description": "revision visibility failed; application_outcome=committed"
+   },
+   {
+    "stage": "seed",
+    "code": "Unavailable",
+    "key_index": 47990499,
+    "description": "revision leader not ready"
+   }
+  ],
+  "get-c1024-k100m-v1024": [
+   {
+    "stage": "seed",
+    "code": "Unavailable",
+    "key_index": 46513962,
+    "description": "revision leader not ready"
+   }
+  ]
+ },
+ "capacity_limits": []
+}

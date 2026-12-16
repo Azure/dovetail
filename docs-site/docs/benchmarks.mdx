@@ -1,9 +1,12 @@
 ---
 title: Benchmarks
-description: Dovetail throughput, latency and resource use on Azure VMs from 4 to 96 vCPU, colocated with PostgreSQL over a unix socket, with a synchronous standby.
+description: Throughput, latency, storage and resource use for Dovetail and PostgreSQL on Azure, by dataset size and server size.
 ---
 
 import data from '@site/static/benchmarks/azure-colocated.json';
+import bounded from '@site/static/benchmarks/bounded-100m.json';
+import large from '@site/static/benchmarks/azure-canada-large.json';
+import LargeDatasets from '@site/src/components/Benchmarks/LargeDatasets';
 import {
   BenchChart,
   BenchCommands,
@@ -16,17 +19,137 @@ import {
 
 # Benchmarks
 
-On November 19, 2026, the Azure suite measured seven VM sizes (4–96 vCPU) in
-West US 3. Each primary VM ran one Dovetail instance alongside PostgreSQL 18.7. Clients sent
-all requests to the primary VM. PostgreSQL used local NVMe storage and a
-synchronous standby in another availability zone.
+These benchmarks measure Dovetail throughput, request latency, database size
+and resource use. Each workload runs separately against PostgreSQL on Azure.
 
-The charts and tables use the [published Azure dataset](/benchmarks/azure-colocated.json).
-Its [environment manifests](#environment) record Dovetail commit `998ec03`.
-The [RangeStream comparison procedure](#range-versus-rangestream-opt-in) is not part of the Azure results. These synthetic workloads measure individual operations, not a
-mixed Kubernetes workload, failover, or recovery after a zone outage.
+## Test matrix {/* #what-the-results-cover */}
 
-## Summary
+| Test | Primary VM | Workloads | Runs per workload |
+| --- | --- | --- | ---: |
+| [Large datasets: 1M to 100M keys](#large-datasets) | 8 or 16 vCPUs | Random reads and conditional writes with 1 or 4 KiB values | 3, except 1 at 100M |
+| [Server scaling](#summary) | 4–96 vCPUs | Reads, writes, watch delivery and paginated lists | 3 |
+
+[Reproduction instructions](#reproducing-these-results) list the required tools,
+settings and commands. [Caveats](#caveats) describe the limits of each comparison.
+
+## Topology
+
+<img
+  src="/img/benchmark-topology.svg"
+  alt="Benchmark topology: bench VMs in zone 1 send gRPC over mutual TLS to Dovetail on the primary VM, which reaches PostgreSQL 18 over a unix socket; PostgreSQL replicates synchronously to a standby VM in zone 2. PGDATA is on local NVMe on both servers."
+  style={{maxWidth: '100%', margin: '24px 0'}}
+/>
+
+- **Primary VM**: Dovetail (one instance, in a container on the host network)
+  and PostgreSQL 18.7. Dovetail connects to PostgreSQL over
+  `/var/run/postgresql`, not TCP.
+- **Standby VM**: same size, in a different availability zone, streaming
+  replication, named `standby` in
+  `synchronous_standby_names = 'FIRST 1 (standby)'`. With `synchronous_commit = on`,
+  PostgreSQL waits for the synchronous standby to flush the WAL at commit.
+- **Bench VMs**: run [etcdbench](https://github.com/Azure/dovetail/tree/main/cmd/etcdbench)
+  over mutual TLS in the primary's zone. The provisioning script places them
+  in the primary's proximity placement group. The dataset tests used two client
+  VMs. The server-size tests used two or four for concurrent reads and writes,
+  and one for serial writes, watch latency and pagination.
+- **Disks**: each server VM's local NVMe disks are combined (RAID 0 when there
+  are several) into one XFS filesystem mounted at `/mnt` with `noatime`, and
+  PGDATA lives there. Local NVMe storage is temporary and can lose its data
+  when a VM is deallocated or resized.
+
+## Dataset test methodology {/* #how-we-ran-the-tests */}
+
+Each run started with a fresh database. After loading the keys, two client VMs
+started together, warmed up for three seconds and measured requests for 60 seconds.
+The database and operating system caches were not cleared between runs.
+
+| Operation | Total workers | Request pattern |
+| --- | ---: | --- |
+| Get | 1,024 | Linearizable reads of randomly selected keys. A run may not read every key. |
+| CAS | 4,096 | Each worker updates a distinct set of keys with `Txn(If ModRevision(key) == rev).Then(Put).Else(Get)`. Throughput counts completed transactions, including failed comparisons. |
+
+- **Latency:** p50, p90 and p99 are request latencies in milliseconds. For example,
+  p99 is the time within which 99% of measured requests finished. The benchmark
+  merges both clients' histograms before calculating percentiles.
+- **Throughput:** Operations per second across both clients. For repeated tests,
+  the tables show the median of each metric. Spread is the difference between
+  the highest and lowest throughput divided by the median.
+- **Storage:** A SQL query checked the key count and value lengths after each run.
+  The values column excludes keys, indexes and history. Database size includes
+  those items and unused space in relations, but excludes write-ahead logs (WAL).
+  Table sizes include child partitions and TOAST storage.
+- **Resource use:** Each run reports average CPU, memory and disk activity during
+  the timed interval. Client CPU is the higher of the two client averages. WAL
+  covers the whole server from the end of loading through the end of the run,
+  including client preparation and warmup. See [Resource use](#resource-use)
+  for memory and disk definitions.
+- **Errors:** The tables count client errors during the timed interval. Server
+  maintenance errors and failures during loading are reported separately.
+  The standby's replication state was checked before and after measurement,
+  not continuously.
+
+## Large datasets: 1M to 100M keys {/* #large-datasets */}
+
+The 32 completed runs used 1,024 Get workers or 4,096 CAS workers for 60 seconds.
+The table shows the median of three runs per operation, except at 100M keys,
+where each operation ran once. No client requests failed during measurement.
+
+The 50M tests used a larger VM for its extra disk space. The 100M tests used
+`dbba966` with [bounded tombstone cleanup](/admin-guide/maintenance#compaction-management).
+All other dataset sizes used `548f980`.
+
+<LargeDatasets captures={[large, bounded]} />
+
+### Data files and test settings
+
+| Server revision | Completed runs | Measurements | Commands and environment |
+| --- | ---: | --- | --- |
+| `548f980` | 30 | [CSV](/benchmarks/azure-canada-large.csv) | [JSON](/benchmarks/azure-canada-large.json) |
+| `dbba966` | 2 | [CSV](/benchmarks/bounded-100m.csv) | [JSON](/benchmarks/bounded-100m.json) |
+
+<details>
+<summary>PostgreSQL settings by server size</summary>
+<BenchPostgresSettings data={large} />
+</details>
+
+<details>
+<summary>100M keys: server diagnostics</summary>
+
+During the 100M-key tests, the server checked up to 10,000 keys per [tombstone cleanup pass](/admin-guide/maintenance#compaction-management)
+using the existing primary key. Each pass resumed after the last key examined.
+The query times below cover loading, not the 60-second request test.
+
+| Tombstone cleanup during loading | Read server | Write server |
+| --- | ---: | ---: |
+| Page queries | 10,959 | 9,353 |
+| Mean query time | 29.06 ms | 24.47 ms |
+| Longest query | 270.28 ms | 277.72 ms |
+| Timeouts | 0 | 0 |
+
+Partition retirement is a separate task. Before dropping an old partition,
+the worker moves events that must remain available. The table counts failures
+from server startup through the end of each run.
+
+| Server log entry | Read server | Write server |
+| --- | ---: | ---: |
+| Timeouts while moving events | 12 | 5 |
+| Of those, timeouts during the timed interval | 1 | 0 |
+| Failed partition retirement checks | 1 | 1 |
+| Fallbacks to per-batch lookups after a map query timed out | 1 | 0 |
+| Unknown metadata commit outcomes | 0 | 0 |
+| Leader retirements | 0 | 0 |
+
+All 17 timed-out moves aborted before commit. The `strict_pass` field in the
+downloads is `false` for both runs because the log check included maintenance
+timeouts outside the timed interval as well as during it.
+
+</details>
+
+## Server scaling from 4 to 96 vCPUs {/* #summary */}
+
+The November 19, 2026 server-size tests used Dovetail `998ec03` and PostgreSQL
+18.7 on seven VM sizes. Both processes shared the primary VM, so CPU and memory
+increased for both. [Download the server scaling results (JSON)](/benchmarks/azure-colocated.json).
 
 Each cell shows the highest median throughput among the tested concurrency
 levels (`c`) and the median p99 latency at that concurrency. Each metric is
@@ -52,29 +175,25 @@ summarized independently across three repetitions.
   private memory reached 1.2 GiB, excluding `shared_buffers`. These are
   [medians of run averages](#resource-use), not instantaneous peaks.
 
-## Topology
+### Server scaling methodology {/* #methodology */}
 
-<img
-  src="/img/benchmark-topology.svg"
-  alt="Benchmark topology: bench VMs in zone 1 send gRPC over mutual TLS to Dovetail on the primary VM, which reaches PostgreSQL 18 over a unix socket; PostgreSQL replicates synchronously to a standby VM in zone 2. PGDATA is on local NVMe on both servers."
-  style={{maxWidth: '100%', margin: '24px 0'}}
-/>
-
-- **Primary VM**: Dovetail (one instance, in a container on the host network)
-  and PostgreSQL 18. Dovetail connects to PostgreSQL over
-  `/var/run/postgresql`, not TCP.
-- **Standby VM**: same size, in a different availability zone, streaming
-  replication, named `standby` in
-  `synchronous_standby_names = 'FIRST 1 (standby)'`. With `synchronous_commit = on`,
-  PostgreSQL waits for the synchronous standby to flush the WAL at commit.
-- **Bench VMs**: run [etcdbench](https://github.com/Azure/dovetail/tree/main/cmd/etcdbench)
-  over mutual TLS in the primary's zone. The provisioning script places them
-  in the primary's proximity placement group. Concurrent write and read sweeps
-  use two or four client VMs; serial writes, watch latency and pagination use one.
-- **Disks**: each server VM's local NVMe disks are combined (RAID 0 when there
-  are several) into one XFS filesystem mounted at `/mnt` with `noatime`, and
-  PGDATA lives there. Local NVMe storage is temporary and can lose its data
-  when a VM is deallocated or resized.
+- **Setup.** The harness recreates the benchmark database, starts Dovetail
+  and seeds the workload before each repetition. This does not reset host caches.
+- **Timing.** Timed workloads use a 3-second warm-up and a 60-second step.
+  Pagination runs 10 full lists per repetition instead. *Spread* is the
+  difference between the highest and lowest throughput divided by the median.
+- **Distributed load.** For sharded workloads, the harness divides workers
+  among clients (`--micro-shard`), schedules a common start (`--micro-start-at`)
+  and merges latency histograms. The tables show total concurrency. The
+  commands show concurrency per client VM and can override the default
+  `--clients` setting for larger runs.
+- **Client CPU.** The tables report the highest client VM mean CPU across
+  repetitions. The largest value was 35.9%, below the publisher's
+  {data.client_cpu_limit_pct}% flagging threshold. CPU alone cannot rule out
+  client-side limits.
+- **Replication and errors.** All server-size runs reported zero client errors
+  and successful synchronous standby checks. The harness samples
+  `pg_stat_replication` before and after measurement, not continuously.
 
 ## Write throughput
 
@@ -85,7 +204,7 @@ transactions and does not separately report how often the compare succeeded.
 <BenchChart data={data} title="Compare-and-swap writes" workloads={['cas-c64', 'cas-c256', 'cas-c1024', 'cas-c4096', 'cas-c16384']} metric="txn" />
 <BenchTable data={data} workloads={['cas-c64', 'cas-c256', 'cas-c1024', 'cas-c4096', 'cas-c16384']} metric="txn" />
 
-At every size, throughput was 32–42% higher with 16,384 writers than with
+At every server size, throughput was 32–42% higher with 16,384 writers than with
 4,096. Over the same interval, p99 rose from 387 to 1,036 ms on 4 vCPU and
 from 45 to 121 ms on 96 vCPU. The [resource samples](#resource-use) show
 under 8% disk busy at both concurrency levels, but do not isolate the limiting
@@ -144,8 +263,7 @@ on every size.
 
 ## Writes with watch fan-out
 
-The write workload above while 10 prefix watches match every written key, as
-when several controllers and the API server's cache watch the same resources.
+Each key updated by a compare-and-swap transaction matched ten prefix watches. The comparison uses the same write concurrency with and without watches.
 
 <BenchChart data={data} title="Writes with 10 matching watches" workloads={['cw10-c256', 'cw10-c1024']} metric="txn" />
 <BenchTable data={data} workloads={['cw10-c256', 'cw10-c1024']} metric="txn" />
@@ -194,8 +312,7 @@ does not give the median delay between the response and the event.
 
 ## Paginated lists
 
-A full list of 50,000 keys in pages of 500, as the Kubernetes API server lists
-a large resource.
+Each list retrieves 50,000 keys in 100 pages of 500 keys each. The client requests the first page at the latest revision and pins the remaining pages to the revision in the first response.
 
 <BenchChart
   data={data}
@@ -207,9 +324,6 @@ a large resource.
   ]}
 />
 <BenchTable data={data} workloads={['paginate']} metric="full_list" />
-
-The client reads the first page at the latest revision and requests subsequent
-pages at the revision returned by the first page.
 
 <BenchChart
   data={data}
@@ -223,125 +337,9 @@ pages at the revision returned by the first page.
 />
 <BenchTable data={data} workloads={['paginate']} metric="first_page" />
 
-### Range versus RangeStream (opt-in)
-
-`etcdbench --mode=micro --micro-workload=rangecompare` compares four ways to
-read a prefix. By default it reads all keys and values. It uses the same upstream etcd 3.7.3
-gRPC API for Dovetail and etcd, one reused connection per run, the same
-per-message receive limit and per-list deadline, and no application retries.
-Run against a quiet benchmark-only endpoint and prefix; do not write to the
-prefix or compact the snapshot during a run. By default every mode starts with
-a latest linearizable read. Pagination pins subsequent pages to the first
-response's revision; the stream is one RPC with a server-selected chunk size.
-
-| `--micro-range-mode` | First usable data | Completion |
-| --- | --- | --- |
-| `unary` | The decoded unary response | Whole response consumed |
-| `paginated` | The first nonempty page | All pages consumed; each page can be discarded |
-| `stream` | The first nonempty chunk | All chunks consumed and clean EOF received; chunks can be discarded |
-| `stream-merge` | The complete merged response, after clean EOF | Whole merged response consumed |
-
-Change the request without changing the dataset:
-
-- `--micro-range-profile=keys-only` sets `KeysOnly` in every mode. The digest
-  hashes ordered keys with empty values, and logical bytes count only keys.
-- `--micro-range-profile=count-only` sets `CountOnly`. Every mode sends one
-  RPC, including `paginated`. First usable data is the decoded count for
-  unary and incremental clients, or the merged metadata after clean EOF for
-  `stream-merge`. There are no returned rows, logical bytes, or digest.
-- `--micro-range-limit=N` caps **total returned rows**, not pages or chunks
-  (`0`, the default, is unbounded). Unary and both stream modes send `N`.
-  Pagination sends the smaller of the page size and the remaining budget;
-  e.g. limit 1200 with pages of 500 requests 500, 500, then 200 when enough
-  rows exist. All modes verify the full matching `Count` and `More` if the
-  cap truncates the result, but hash only the first `N` keys and values (or
-  keys in the keys-only profile). A limit cannot be combined with count-only.
-- `--micro-range-revision=REV --micro-skip-seed` pins **every** RPC to the
-  same previously seeded revision, including the first pagination request.
-  The revision must be available and the prefix at that revision must match
-  the configured seeded dataset. Do not copy revision numbers between servers.
-
-Consumption hashes the returned keys and values in order with length
-delimiters. Successful lists must match the expected row count, total matching
-count and digest (where applicable). Metadata and revisions are not hashed, so
-digests can be compared across servers for the same profile and limit.
-The JSON reports p50/p90/p99/max for first usable data and completion on
-verified lists only, with an additional p95 for both latency metrics. Completion
-includes hashing where applicable, and `stream-merge` also includes protobuf
-merge work. The JSON reports returned keys (`verified_keys`), the sum of full
-matching counts (`verified_total_count`), logical key+value bytes,
-RPCs initiated, decoded response messages, uncompressed protobuf
-bytes and the largest decoded message (not transport or TLS bytes). RPC and
-message totals include partial failures. If no lists succeeded, the latency
-fields are zero, not measured latencies. Check `status_counts` and
-`example_errors` for each step; failures are reported in the results rather
-than making the command fail. `InvalidResult` indicates a failed client-side
-result check, not a gRPC status.
-
-For example, build `etcdbench`, then seed once and measure serial and concurrent
-lists on the same dataset. Use a fresh prefix on a test server if you change
-the dataset shape; seeding does not delete old keys.
-
-```bash
-CGO_ENABLED=0 go build -o ./bin/etcdbench ./cmd/etcdbench
-base=(--endpoints=127.0.0.1:2379 --mode=micro --micro-workload=rangecompare
-      --micro-prefix=/bench/rangecompare/ --micro-keys=4096
-      --micro-value-size=1024 --micro-page-limit=500)
-./bin/etcdbench "${base[@]}" --micro-seed-only
-for recv in 8388608 2097152; do
-  for mode in unary paginated stream stream-merge; do
-    ./bin/etcdbench "${base[@]}" --micro-skip-seed --micro-range-mode="$mode" \
-      --micro-concurrency=1,4 --micro-iterations=200 --micro-warmup=1s \
-      --micro-range-max-recv-bytes="$recv" --micro-json="range-$mode-$recv.json"
-  done
-done
-```
-
-To compare keys-only, count-only, or a limited read, add the same profile
-and limit flags to each of the four commands. For a fixed historical run,
-after seeding capture the revision of the completed dataset, for example:
-
-```bash
-rev=$(etcdctl --endpoints=127.0.0.1:2379 --write-out=json \
-  get /bench/rangecompare/ --prefix --count-only | jq -r '.header.revision')
-```
-
-Add `--micro-range-revision="$rev"` to the measurements with
-`--micro-skip-seed`. To ensure the read is historical rather than current,
-advance the server past that revision with a write outside the benchmark
-prefix before measuring. Leave the captured revision uncompacted.
-
-For an etcd baseline without Docker, `CGO_ENABLED=0 go build -o ./bin/etcd
-go.etcd.io/etcd/server/v3` builds the pinned server. Start it with a fresh
-data directory and run the same commands against it. Start with a receive
-limit large enough for all four modes. To find the threshold, hold the
-dataset and page size fixed and sweep the same client limit for every mode
-around each mode's observed `max_message_proto_bytes`. Check the status
-and error text: gRPC's receive-limit `ResourceExhausted` is not the same
-as a deadline or a server-side limit. Streaming can also exceed the client
-ceiling if a server-selected chunk is too large.
-
-For memory and allocations, run a separate profiling pass for each mode and
-concurrency with `--micro-skip-seed`, enough iterations to sustain a sampling
-window, and a fresh client process each time. Use `--pprof-addr=127.0.0.1:6061`
-on the client and the Dovetail pprof listener (default `localhost:6060`) or
-etcd's `--enable-pprof` on the isolated endpoint. Capture `/debug/pprof/allocs`
-before and after the window (or `allocs?seconds=15` wholly within it); compare
-`go tool pprof -sample_index=alloc_space` and `-sample_index=alloc_objects`,
-normalizing comparable windows by successful lists. Take idle and in-flight
-`/debug/pprof/heap` snapshots with `inuse_space` for retained heap, distinct from
-allocation churn. On Linux, sample each process's `VmRSS` and `VmHWM` in
-`/proc/PID/status` during the JSON `started_at`–`finished_at` window, and use
-`/usr/bin/time -v` for whole-client peak RSS. Record the server's idle baseline;
-its high-water mark persists across runs unless it is restarted. The existing
-`scripts/perf/sample-resources.sh` can also record host/container and PostgreSQL
-resource use for container-based Dovetail runs (container memory is not process
-RSS). Repeat without profiling for latency comparisons. These runs are not part
-of the published Azure suite or timing assertions in CI.
-
 ## Resource use
 
-These measurements cover the primary VM. Each value is the median of the
+These measurements cover the primary VM in the server-size tests. Each value is the median of the
 three repetition means, not a peak or a sizing recommendation.
 
 - **Dovetail memory** is the container's cgroup `memory.current`, not process RSS.
@@ -453,27 +451,7 @@ three repetition means, not a peak or a sizing recommendation.
   }}
 />
 
-## Methodology
-
-- **Setup.** The harness recreates the benchmark database, starts Dovetail
-  and seeds the workload before each repetition. This does not reset host caches.
-- **Timing.** Timed workloads use a 3-second warm-up and a 60-second step.
-  Pagination runs 10 full lists per repetition instead. *Spread* is the
-  difference between the highest and lowest throughput divided by the median.
-- **Distributed load.** For sharded workloads, the harness divides workers
-  among clients (`--micro-shard`), schedules a common start (`--micro-start-at`)
-  and merges latency histograms. The tables show total concurrency. The
-  commands show concurrency per client VM and can override the default
-  `--clients` setting for larger runs.
-- **Client CPU.** The tables report the highest client VM mean CPU across
-  repetitions. The largest value was 35.9%, below the publisher's
-  {data.client_cpu_limit_pct}% flagging threshold. CPU alone cannot rule out
-  client-side limits.
-- **Replication and errors.** All published rows report zero benchmark errors
-  and successful synchronous standby checks. The harness samples
-  `pg_stat_replication` before and after measurement, not continuously.
-
-## Environment
+## Server scaling environment {/* #environment */}
 
 <BenchEnvironment data={data} />
 
@@ -531,6 +509,33 @@ placeholders.
 
 ## Reproducing these results
 
+### Dataset tests
+
+1. Use a dedicated database for each run. The benchmark scripts drop and
+   recreate `dovetail_perf`. Match the [topology](#topology) and the server
+   revision in the [large dataset results](#large-datasets). Use two
+   `Standard_D8ds_v6` client VMs and a primary and standby of the same size:
+   `Standard_D8ds_v6` except for the 50-million-key test (`Standard_D16ds_v6`).
+2. Expand the workload under **Individual runs and commands** to get the server
+   flags and client commands. Replace the endpoint, certificate paths and
+   output paths. The commands specify concurrency per client, not the combined
+   count shown in the tables.
+3. Run the `--micro-seed-only` command once. For CAS, allow time for both
+   clients to load key revisions before the timed step. Set `--micro-start-at`
+   to the same future Unix timestamp in seconds on both clients. Use synchronized
+   clocks and run the two `--micro-skip-seed` commands concurrently.
+4. Save both JSON files. Use `scripts/perf/merge_clients.py` to combine their
+   latency histograms and throughput. Check the server logs for maintenance
+   errors separately. Repeat with a fresh database for each run.
+
+**Reproduction limit:** The dataset tests used a modified benchmark client
+based on `548f980`. For CAS above one million keys, `--micro-cas-bounded-preload`
+reads revisions in ranges of up to 10,000 keys. The client in this checkout
+does not have that option. A stock client cannot reproduce that setup exactly.
+The JSON files record the server flags, client arguments and build identifiers.
+
+### Server scaling tests
+
 You need an Azure subscription with quota for two server VMs of each size
 and the bench VMs (all Ddsv6, which has local NVMe; about 1,100 vCPU to run
 every size at once), the Azure CLI, Docker,
@@ -583,13 +588,141 @@ To measure sizes one after another on a single environment instead,
 where a bench VM was over {data.client_cpu_limit_pct}% CPU or the standby was
 not in sync. Check the flagged client or replication issue before rerunning.
 
+### Range versus RangeStream (opt-in)
+
+`etcdbench --mode=micro --micro-workload=rangecompare` compares four ways to
+read a prefix. By default it reads all keys and values. It uses the same upstream etcd 3.7.3
+gRPC API for Dovetail and etcd, one reused connection per run, the same
+per-message receive limit and per-list deadline, and no application retries.
+Run against a quiet benchmark-only endpoint and prefix; do not write to the
+prefix or compact the snapshot during a run. By default every mode starts with
+a latest linearizable read. Pagination pins subsequent pages to the first
+response's revision; the stream is one RPC with a server-selected chunk size.
+
+| `--micro-range-mode` | First usable data | Completion |
+| --- | --- | --- |
+| `unary` | The decoded unary response | Whole response consumed |
+| `paginated` | The first nonempty page | All pages consumed; each page can be discarded |
+| `stream` | The first nonempty chunk | All chunks consumed and clean EOF received; chunks can be discarded |
+| `stream-merge` | The complete merged response, after clean EOF | Whole merged response consumed |
+
+Change the request without changing the dataset:
+
+- `--micro-range-profile=keys-only` sets `KeysOnly` in every mode. The digest
+  hashes ordered keys with empty values, and logical bytes count only keys.
+- `--micro-range-profile=count-only` sets `CountOnly`. Every mode sends one
+  RPC, including `paginated`. First usable data is the decoded count for
+  unary and incremental clients, or the merged metadata after clean EOF for
+  `stream-merge`. There are no returned rows, logical bytes, or digest.
+- `--micro-range-limit=N` caps **total returned rows**, not pages or chunks
+  (`0`, the default, is unbounded). Unary and both stream modes send `N`.
+  Pagination sends the smaller of the page size and the remaining budget;
+  e.g. limit 1200 with pages of 500 requests 500, 500, then 200 when enough
+  rows exist. All modes verify the full matching `Count` and `More` if the
+  cap truncates the result, but hash only the first `N` keys and values (or
+  keys in the keys-only profile). A limit cannot be combined with count-only.
+- `--micro-range-revision=REV --micro-skip-seed` pins **every** RPC to the
+  same previously seeded revision, including the first pagination request.
+  The revision must be available and the prefix at that revision must match
+  the configured seeded dataset. Do not copy revision numbers between servers.
+
+The client hashes returned keys and values in order with length
+delimiters. Successful lists must match the expected row count, total matching
+count and digest (where applicable). Metadata and revisions are not hashed, so
+digests can be compared across servers for the same profile and limit.
+The JSON reports p50/p90/p99/max for first usable data and completion on
+verified lists only, with an additional p95 for both latency metrics. Completion
+includes hashing where applicable, and `stream-merge` also includes protobuf
+merge work. The JSON reports returned keys (`verified_keys`), the sum of full
+matching counts (`verified_total_count`), logical key+value bytes,
+RPCs initiated, decoded response messages, uncompressed protobuf
+bytes and the largest decoded message (not transport or TLS bytes). RPC and
+message totals include partial failures. If no lists succeeded, the latency
+fields are zero, not measured latencies. Check `status_counts` and
+`example_errors` for each step; failures are reported in the results rather
+than making the command fail. `InvalidResult` indicates a failed client-side
+result check, not a gRPC status.
+
+For example, build `etcdbench`, then seed once and measure serial and concurrent
+lists on the same dataset. Use a fresh prefix on a test server if you change
+the dataset shape; seeding does not delete old keys.
+
+```bash
+CGO_ENABLED=0 go build -o ./bin/etcdbench ./cmd/etcdbench
+base=(--endpoints=127.0.0.1:2379 --mode=micro --micro-workload=rangecompare
+      --micro-prefix=/bench/rangecompare/ --micro-keys=4096
+      --micro-value-size=1024 --micro-page-limit=500)
+./bin/etcdbench "${base[@]}" --micro-seed-only
+for recv in 8388608 2097152; do
+  for mode in unary paginated stream stream-merge; do
+    ./bin/etcdbench "${base[@]}" --micro-skip-seed --micro-range-mode="$mode" \
+      --micro-concurrency=1,4 --micro-iterations=200 --micro-warmup=1s \
+      --micro-range-max-recv-bytes="$recv" --micro-json="range-$mode-$recv.json"
+  done
+done
+```
+
+To compare keys-only, count-only, or a limited read, add the same profile
+and limit flags to each of the four commands. For a fixed historical run,
+after seeding capture the revision of the completed dataset, for example:
+
+```bash
+rev=$(etcdctl --endpoints=127.0.0.1:2379 --write-out=json \
+  get /bench/rangecompare/ --prefix --count-only | jq -r '.header.revision')
+```
+
+Add `--micro-range-revision="$rev"` to the measurements with
+`--micro-skip-seed`. To ensure the read is historical rather than current,
+advance the server past that revision with a write outside the benchmark
+prefix before measuring. Leave the captured revision uncompacted.
+
+For an etcd baseline without Docker, `CGO_ENABLED=0 go build -o ./bin/etcd
+go.etcd.io/etcd/server/v3` builds the pinned server. Start it with a fresh
+data directory and run the same commands against it. Start with a receive
+limit large enough for all four modes. To find the threshold, hold the
+dataset and page size fixed and sweep the same client limit for every mode
+around each mode's observed `max_message_proto_bytes`. Check the status
+and error text: gRPC's receive-limit `ResourceExhausted` is not the same
+as a deadline or a server-side limit. Streaming can also exceed the client
+ceiling if a server-selected chunk is too large.
+
+For memory and allocations, run a separate profiling pass for each mode and
+concurrency with `--micro-skip-seed`, enough iterations to sustain a sampling
+window, and a fresh client process each time. Use `--pprof-addr=127.0.0.1:6061`
+on the client and the Dovetail pprof listener (default `localhost:6060`) or
+etcd's `--enable-pprof` on the isolated endpoint. Capture `/debug/pprof/allocs`
+before and after the window (or `allocs?seconds=15` wholly within it); compare
+`go tool pprof -sample_index=alloc_space` and `-sample_index=alloc_objects`,
+normalizing comparable windows by successful lists. Take idle and in-flight
+`/debug/pprof/heap` snapshots with `inuse_space` for retained heap, distinct from
+allocation churn. On Linux, sample each process's `VmRSS` and `VmHWM` in
+`/proc/PID/status` during the JSON `started_at`–`finished_at` window, and use
+`/usr/bin/time -v` for whole-client peak RSS. Record the server's idle baseline;
+its high-water mark persists across runs unless it is restarted. The existing
+`scripts/perf/sample-resources.sh` can also record host/container and PostgreSQL
+resource use for container-based Dovetail runs (container memory is not process
+RSS). Repeat without profiling for latency comparisons. These runs are not part
+of the published Azure suite or timing assertions in CI.
+
 ## Caveats
 
-- These are synthetic workloads that each isolate one operation; a real
-  Kubernetes control plane mixes them. Use the results to compare sizes and
-  configurations, not as a capacity promise.
-- The suite covers one region and VM family, with clients in the primary's
-  zone. It does not measure requests from clients in other zones.
-- Throughput spread reached 43% across three repetitions. The summary shows
-  medians; check the detailed tables for variation before comparing small
-  differences. The dataset does not identify the cause of that variation.
+- Four attempts to load 100 million keys on `548f980` stopped before timing
+  began. The JSON for that build lists those attempts under `failed_workloads`.
+  Only completed runs appear in the charts and tables.
+
+- The workloads measure individual operations. They do not establish a
+  Kubernetes node limit, failover time or savings per tenant. No test compared
+  two Dovetail replicas with an etcd cluster. See [Database and process sizing](/admin-guide/postgresql#database-and-process-sizing).
+- The 100M-key tests ran once per operation, so they do not measure run-to-run variation.
+- The 60-second tests do not measure whether background maintenance keeps
+  up with sustained writes.
+- The 25M × 4 KiB and 100M × 1 KiB tests each stored 95.37 GiB of values.
+  They differed in key count, bytes per request and server code. The difference
+  in throughput cannot be attributed to compaction alone.
+- The server-size tests changed the resources available to both Dovetail and
+  PostgreSQL. They do not measure the effect of scaling PostgreSQL independently.
+- All clients ran in the primary's zone. The test suites used different Azure
+  regions. The results do not measure cross-zone client latency.
+- Throughput spread reached 43% in the server-size tests. Compare the spread
+  in the detailed tables before drawing conclusions from small differences
+  between medians.

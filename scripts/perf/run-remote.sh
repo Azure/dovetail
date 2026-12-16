@@ -50,6 +50,8 @@
 #                      of each measured step into <rep>.res.tsv (default off)
 #   PERF_REPS          repetitions per workload                (default 3)
 #   PERF_WORKLOADS     space-separated workload names          (default: all)
+#                      get-c1024-k10m-v4096 and cas-c4096-k10m-v4096 specify
+#                      value bytes and enable before/after storage snapshots.
 #   PERF_STEP          measured duration per step              (default 20s)
 #   PERF_POST_SEED_SQL SQL run in the benchmark database after seeding and
 #                      before measuring, e.g. VACUUM ANALYZE      (default: none)
@@ -121,6 +123,38 @@ REPS=${PERF_REPS:-3}
 STEP=${PERF_STEP:-20s}
 STOP_SERVICE=${PERF_STOP_SERVICE-dovetail.service}
 WORKLOADS=${PERF_WORKLOADS:-"cas-serial cas-sweep get-lin paginate watchlat watchlat-follower watchcreate cas-longrun"}
+# Validate explicit dataset sizes before building images or resetting a database.
+dataset_args() {
+	local pattern='^(get|cas)-c([1-9][0-9]{0,5})-k([1-9][0-9]{0,8})([km]?)-v([1-9][0-9]{0,6})$'
+	if [[ ! $1 =~ $pattern ]]; then
+		echo "invalid dataset workload: $1 (expected get-c1024-k10m-v4096 or cas equivalent)" >&2
+		return 2
+	fi
+	local op=${BASH_REMATCH[1]} workers=${BASH_REMATCH[2]} keys=${BASH_REMATCH[3]} bytes=${BASH_REMATCH[5]}
+	case ${BASH_REMATCH[4]} in
+	k) keys=$((keys * 1000)) ;;
+	m) keys=$((keys * 1000000)) ;;
+	esac
+	# The CAS client silently expands its keyspace to at least one key per worker.
+	if [[ $op == cas ]] && ((keys < workers)); then
+		echo "CAS needs at least one key per worker: $1" >&2
+		return 2
+	fi
+	local preload=""
+	if [[ $op == cas ]] && ((keys > 1000000)); then
+		if ((keys > 100000000)); then
+			echo "bounded CAS preload supports at most 100 million keys" >&2
+			return 2
+		fi
+		preload=" --micro-cas-bounded-preload"
+	fi
+	echo "--micro-workload $op --micro-concurrency $workers --micro-keys $keys --micro-value-size $bytes$preload"
+}
+for wl in $WORKLOADS; do
+	if [[ $wl == *-v* ]]; then
+		dataset_args "$wl" >/dev/null
+	fi
+done
 SRC=$(cd "${PERF_SRC:-$ROOT}" && pwd)
 REMOTE_DIR='~/dovetail-perf'
 PORT=23379
@@ -240,6 +274,7 @@ keys_of() {
 
 workload_args() {
 	case "$1" in
+	*-v*) dataset_args "$1" ;;
 	cas-serial) echo "--micro-workload cas --micro-concurrency 1" ;;
 	cas-sweep) echo "--micro-workload cas --micro-concurrency 16,64,256" ;;
 	# Single-concurrency steps over a larger key set, e.g. cas-c4096-k1m or
@@ -475,7 +510,16 @@ measure() {
 	# A cas run first lists its keys' revisions (etcdbench loadRevisions):
 	# about 45s for 1M keys on 4 vCPU with two bench hosts listing at once.
 	lead=10
-	[[ "$args" =~ --micro-keys\ ([0-9]+) ]] && lead=$((10 + BASH_REMATCH[1] / 8000))
+	if [[ $args =~ --micro-keys\ ([0-9]+) ]]; then
+		local keys=${BASH_REMATCH[1]}
+		# Bounded pages avoid counting the remaining prefix. Allow one minute
+		# plus 1s per 40k keys. A late client still fails before measurement.
+		if [[ $args == *--micro-cas-bounded-preload* ]]; then
+			lead=$((60 + keys / 40000))
+		elif [[ $args != *'--micro-workload get '* || $args != *'--micro-value-size '* ]]; then
+			lead=$((10 + keys / 8000))
+		fi
+	fi
 	start=$(benchhost "echo \$(( \$(date +%s) + $lead ))")
 	for i in "${!BENCH_HOSTS[@]}"; do
 		cmd="$BENCH $(conn_args "$per") $per --micro-shard $i/$NBENCH --micro-start-at $start --micro-skip-seed --micro-histogram \
@@ -546,6 +590,10 @@ write_manifest() {
 	if [[ -z "$MANAGED" ]]; then
 		pgsql -F "\$'\\t'" -c "\"SELECT application_name, sync_state FROM pg_stat_replication\"" >"$facts/replication.tsv" || true
 	fi
+	local harness
+	harness=$(git -C "$ROOT" rev-parse HEAD)
+	if [[ -n $(git -C "$ROOT" status --porcelain) ]]; then harness+=-dirty; fi
+	MF_HARNESS=$harness \
 	MF_LABEL=$LABEL MF_SHA=$SHA MF_IMAGE=$IMAGE MF_FLAGS=$SERVER_FLAGS MF_ENV=${PERF_SERVER_ENV:-} \
 		MF_SOCKET=$SOCKET MF_MANAGED=$MANAGED MF_PG_ADDR=$PG_ADDR MF_SYNC_COMMIT=${PERF_SYNC_COMMIT:-off} \
 		MF_SYNC_STANDBY=${PERF_SYNC_STANDBY:-} MF_NBENCH=$NBENCH MF_CLIENTS=${PERF_BENCH_CLIENTS:-8} \
@@ -567,6 +615,7 @@ else:
     conn = "tcp " + e["MF_PG_ADDR"]
 manifest = {
     "label": e["MF_LABEL"],
+    "harness_commit": e["MF_HARNESS"],
     "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
     "dovetail": {"commit": e["MF_SHA"], "image": e["MF_IMAGE"], "flags": " ".join(e["MF_FLAGS"].split()), "env": e["MF_ENV"]},
     "postgres_connection": conn,
@@ -631,13 +680,21 @@ for wl in $WORKLOADS; do
 			seed_args="$(per_host_args "$args") --micro-shard 0/$NBENCH"
 		fi
 		echo "${BENCH_SSH:-$APP_SSH}: $BENCH $seed_args --micro-seed-only" >>"$base.cmd"
-		benchhost "$BENCH $seed_args --micro-seed-only" >"$base.seed.log" 2>&1
+		if ! benchhost "$BENCH $seed_args --micro-seed-only" >"$base.seed.log" 2>&1; then
+			# Preserve diagnostics before the EXIT trap removes the benchmark server.
+			app "docker logs --tail 1000 dovetail-perf" >"$base.seed.server.log" 2>&1 || true
+			echo "seeding failed; see $base.seed.log and $base.seed.server.log" >&2
+			exit 1
+		fi
 		if [[ "${PERF_SYNC_STANDBY:-}" == 1 ]]; then
 			require_sync_standby
 			replication_state "$base.repl.tsv" before
 		fi
 		if [[ -n "${PERF_POST_SEED_SQL:-}" ]]; then
 			pgsql -d dovetail_perf -c "'$PERF_POST_SEED_SQL'" >/dev/null
+		fi
+		if [[ $wl == *-v* ]]; then
+			pgsql -X -d dovetail_perf -f - <"$ROOT/scripts/perf/storage.sql" >"$base.storage.before.json"
 		fi
 		if ! pgsql -d dovetail_perf -c "'SELECT pg_stat_statements_reset()'" >/dev/null && [[ "$MANAGED" != 1 ]]; then
 			exit 1
@@ -679,6 +736,9 @@ wait" &&
 			start_resource_sampling "$name"
 		fi
 		measure "$name" "$base" "$args"
+		if [[ $wl == *-v* ]]; then
+			pgsql -X -d dovetail_perf -f - <"$ROOT/scripts/perf/storage.sql" >"$base.storage.after.json"
+		fi
 		if [[ "${PERF_SYNC_STANDBY:-}" == 1 ]]; then
 			replication_state "$base.repl.tsv" after
 		fi
