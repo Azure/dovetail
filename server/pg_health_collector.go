@@ -22,9 +22,8 @@ const (
 	pgHealthSlowInterval = 30 * time.Second
 )
 
-// Admin store category names for PG health snapshots. The handler exposes
-// these directly so any new category is automatically queryable via the
-// generic /admin/api/metrics endpoint.
+// Admin store categories for /admin/api/pg/health. Prometheus exposes only
+// the explicitly selected fields from these snapshots.
 const (
 	categoryPGOverview    = "pg_overview"
 	categoryPGLocks       = "pg_locks"
@@ -46,6 +45,7 @@ const (
 // Database tab. It mirrors the AdminCollector structure: two tickers, one
 // done channel, shutdown via Stop().
 type PGHealthCollector struct {
+	metrics *prometheusSnapshots
 	store   *adminstore.Store
 	backend *postgres.Backend
 
@@ -295,6 +295,11 @@ func (c *PGHealthCollector) writeJSON(category string, payload any) {
 	if err != nil {
 		logger.Debug("pg_health collector: marshal failed", "category", category, "error", err)
 		return
+	}
+	if sample, ok := payload.(timestamped); ok {
+		c.metrics.publish(category, sample.Timestamp, sample.Snapshot)
+	} else {
+		c.metrics.publish(category, time.Now(), payload)
 	}
 	if err := c.store.WriteSnapshot(category, b); err != nil {
 		logger.Debug("pg_health collector: write failed", "category", category, "error", err)

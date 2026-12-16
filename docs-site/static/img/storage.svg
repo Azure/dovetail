@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 430" fill="none">
+  <defs>
+    <linearGradient id="body">
+      <stop stop-color="#72d9ff"/><stop offset=".18" stop-color="#40afff"/>
+      <stop offset=".54" stop-color="#2170f3"/><stop offset=".88" stop-color="#1547ba"/><stop offset="1" stop-color="#3072eb"/>
+    </linearGradient>
+    <linearGradient id="lid" x2=".88" y2="1">
+      <stop stop-color="#f2ffff"/><stop offset=".55" stop-color="#9ceaff"/><stop offset="1" stop-color="#51b1ff"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#69d6ff"/><stop offset="1" stop-color="#1647b6"/>
+    </linearGradient>
+    <radialGradient id="shadow"><stop stop-color="#2765da" stop-opacity=".4"/><stop offset="1" stop-color="#2d8aff" stop-opacity="0"/></radialGradient>
+    <pattern id="grid" width="64" height="36" patternUnits="userSpaceOnUse">
+      <path stroke="#659ce5" stroke-opacity=".28" stroke-width=".8" d="M0 0l64 36M0 36 64 0"/>
+      <circle cx="32" cy="18" r="1.2" fill="#5896e8" fill-opacity=".45"/>
+    </pattern>
+    <radialGradient id="fade"><stop offset=".42" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
+    <mask id="edge"><ellipse cx="280" cy="215" rx="290" ry="215" fill="url(#fade)"/></mask>
+    <g id="node" stroke-linejoin="round">
+      <path d="M-16 0 0-9 16 0V18L0 27-16 18Z" fill="url(#body)" stroke="#3676df"/>
+      <path d="M-16 0 0-9 16 0 0 9Z" fill="url(#lid)" stroke="#e2faff"/>
+      <path d="M0 9V27L-16 18V0Z" fill="#8de8ff" opacity=".52"/>
+    </g>
+    <g id="layer">
+      <path d="M-112 0V45a112 49 0 0 0 224 0V0Z" fill="url(#body)" stroke="#3375da"/>
+      <path d="M-112 0V45a112 49 0 0 0 100 48.7V79l22 4V62l-22 4V48Z" fill="#6eedff" opacity=".33"/>
+      <path d="M-12 49V66l22-4V83l-22-4V94" stroke="#bcf6ff" stroke-width="2.5" stroke-linejoin="round"/>
+      <path d="M-112 41a112 49 0 0 0 224 0" stroke="#8bdfff" opacity=".6"/>
+      <ellipse rx="112" ry="49" fill="url(#rim)" stroke="#b9f1ff" stroke-width="2"/>
+      <ellipse cy="-1" rx="105" ry="44" fill="#0b41a8"/>
+      <path d="M-80 58v6m6-3v6m6-4v6" stroke="#c1ffff" stroke-width="3" stroke-linecap="round"/>
+    </g>
+  </defs>
+  <path fill="url(#grid)" mask="url(#edge)" d="M0 0h560v430H0Z"/>
+  <ellipse cx="288" cy="331" rx="170" ry="71" fill="url(#shadow)"/>
+  <g stroke="#518dea" stroke-width="1.6" stroke-linejoin="round">
+    <path d="m96 126 128 72m-160 36 64 36 96-54m-64 126 96-54m224 0-128-72m112-108-96 54m144 36-48-27-64 36"/>
+    <path stroke-dasharray="4 5" d="m288 18 192 108v36M128 198 32 252l224 126 64-36 64 36 128-72" opacity=".65"/>
+  </g>
+  <g fill="#fcfeff" stroke="#5088ed" stroke-width="2">
+    <circle cx="64" cy="234" r="4"/><circle cx="128" cy="270" r="4"/><circle cx="512" cy="198" r="4"/>
+    <circle cx="160" cy="342" r="5"/><circle cx="416" cy="252" r="4"/>
+  </g>
+  <use href="#node" x="96" y="112"/><use href="#node" x="464" y="94"/><use href="#node" x="480" y="276"/>
+  <g transform="translate(288 104)">
+    <use href="#layer" y="156"/><use href="#layer" y="104"/><use href="#layer" y="52"/><use href="#layer"/>
+    <ellipse cy="-1" rx="112" ry="49" fill="url(#lid)" stroke="#e7ffff" stroke-width="2"/>
+    <ellipse cy="-1" rx="102" ry="43" stroke="#fff" opacity=".65"/>
+    <path d="M-12 48V19l22 4V1l-22 4v-19l22 4v-22l-22 4v-22" stroke="#459ade" stroke-width="3" stroke-linejoin="round"/>
+    <path d="M-10 48V21l22 4V-1l-22 4v-15l22 4v-26l-22 4v-20" stroke="#efffff" stroke-width="2" stroke-linejoin="round"/>
+  </g>
+</svg>

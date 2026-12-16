@@ -1,56 +1,63 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 200" width="600" height="200" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 298" width="620" height="298" fill="none">
+  <title>Revision timeline</title>
+  <style>
+    :root { --panel:#f4f8ff; --card:#fff; --line:#d5e2f3; --ink:#142b49; --muted:#465f7c; --blue:#145dce; --tint:#e1edff; --green:#02715e; --red:#bd3950; }
+    @media (prefers-color-scheme:dark) {
+      :root { --panel:#131f32; --card:#1b2c43; --line:#344c68; --ink:#eef6ff; --muted:#b5c9df; --blue:#91c5ff; --tint:#203e67; --green:#5ee4c4; --red:#ffa0ad; }
+    }
+    text { font:14px system-ui,sans-serif; fill:var(--ink); text-anchor:middle }
+    .label { font-size:12px; font-weight:700; letter-spacing:1px; fill:var(--blue) }
+    .title { font-size:17px; font-weight:700; letter-spacing:-.5px }
+    .code { font:14px ui-monospace,Consolas,monospace }
+    .note { font-size:13px; fill:var(--muted) }
+  </style>
   <defs>
-    <linearGradient id="hdr" x1="0" y1="0" x2="600" y2="0" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#3b82f6"/>
-      <stop offset="1" stop-color="#1e40af"/>
-    </linearGradient>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-auto">
-      <path d="M 0 1 L 10 5 L 0 9" fill="#94a3b8"/>
-    </marker>
+    <linearGradient id="blue" x2=".8" y2="1"><stop stop-color="#2179f0"/><stop offset="1" stop-color="#123ea7"/></linearGradient>
+    <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r="1" fill="var(--blue)" opacity=".1"/></pattern>
   </defs>
-  <!-- background -->
-  <rect x="1" y="1" width="598" height="198" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
-  <!-- title -->
-  <text x="300" y="28" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="13" font-weight="700" fill="#64748b" letter-spacing="1">REVISION TIMELINE</text>
-  <!-- timeline arrow -->
-  <line x1="40" y1="60" x2="560" y2="60" stroke="#cbd5e1" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <!-- rev 2 -->
-  <circle cx="80" cy="60" r="5" fill="#3b82f6"/>
-  <line x1="80" y1="68" x2="80" y2="90" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="80" y="54" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#3b82f6">Rev 2</text>
-  <rect x="30" y="94" width="100" height="32" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.75"/>
-  <text x="80" y="110" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#1e293b">Put /foo</text>
-  <text x="80" y="122" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#64748b">"a"</text>
-  <!-- rev 3 -->
-  <circle cx="190" cy="60" r="5" fill="#3b82f6"/>
-  <line x1="190" y1="68" x2="190" y2="90" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="190" y="54" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#3b82f6">Rev 3</text>
-  <rect x="140" y="94" width="100" height="32" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.75"/>
-  <text x="190" y="110" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#1e293b">Put /bar</text>
-  <text x="190" y="122" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#64748b">"b"</text>
-  <!-- rev 5 -->
-  <circle cx="300" cy="60" r="5" fill="#3b82f6"/>
-  <line x1="300" y1="68" x2="300" y2="90" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="300" y="54" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#3b82f6">Rev 5</text>
-  <rect x="250" y="94" width="100" height="32" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.75"/>
-  <text x="300" y="110" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#1e293b">Put /foo</text>
-  <text x="300" y="122" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#64748b">"c"</text>
-  <!-- rev 8 -->
-  <circle cx="410" cy="60" r="5" fill="#ef4444"/>
-  <line x1="410" y1="68" x2="410" y2="90" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="410" y="54" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#ef4444">Rev 8</text>
-  <rect x="360" y="94" width="100" height="32" rx="6" fill="#ffffff" stroke="#fecaca" stroke-width="0.75"/>
-  <text x="410" y="114" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#dc2626">Del /bar</text>
-  <!-- rev 10 -->
-  <circle cx="520" cy="60" r="5" fill="#3b82f6"/>
-  <line x1="520" y1="68" x2="520" y2="90" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="520" y="54" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#3b82f6">Rev 10</text>
-  <rect x="470" y="94" width="100" height="32" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.75"/>
-  <text x="520" y="110" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#1e293b">Put /baz</text>
-  <text x="520" y="122" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#64748b">"d"</text>
-  <!-- footer label -->
-  <text x="300" y="160" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" fill="#94a3b8">Revisions can have gaps. One transaction can change several keys at one revision.</text>
-  <!-- compaction marker -->
-  <line x1="145" y1="170" x2="145" y2="188" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="4,3"/>
-  <text x="300" y="186" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#f59e0b">◄ Compaction removes superseded revisions to reclaim storage</text>
+  <rect x="1" y="1" width="618" height="296" rx="18" fill="var(--panel)" stroke="var(--line)"/>
+  <rect width="620" height="298" rx="18" fill="url(#dots)"/>
+  <text x="310" y="38" class="label">REVISION TIMELINE</text>
+  <path d="M49 102H571" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="78" y="78" class="title" style="fill:var(--blue);">Rev 2</text>
+  <circle cx="78" cy="102" r="10" fill="var(--panel)"/>
+  <circle cx="78" cy="102" r="7" fill="var(--blue)"/>
+  <circle cx="78" cy="102" r="3" fill="var(--card)"/>
+  <path d="M78 114v13" stroke="var(--muted)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2 3"/>
+  <rect x="28" y="129" width="100" height="64" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="78" y="155" class="code" style="fill:var(--blue);">Put /foo</text>
+  <text x="78" y="177" class="code">"a"</text>
+  <text x="194" y="78" class="title" style="fill:var(--blue);">Rev 3</text>
+  <circle cx="194" cy="102" r="10" fill="var(--panel)"/>
+  <circle cx="194" cy="102" r="7" fill="var(--blue)"/>
+  <circle cx="194" cy="102" r="3" fill="var(--card)"/>
+  <path d="M194 114v13" stroke="var(--muted)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2 3"/>
+  <rect x="144" y="129" width="100" height="64" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="194" y="155" class="code" style="fill:var(--blue);">Put /bar</text>
+  <text x="194" y="177" class="code">"b"</text>
+  <text x="310" y="78" class="title" style="fill:var(--blue);">Rev 5</text>
+  <circle cx="310" cy="102" r="10" fill="var(--panel)"/>
+  <circle cx="310" cy="102" r="7" fill="var(--blue)"/>
+  <circle cx="310" cy="102" r="3" fill="var(--card)"/>
+  <path d="M310 114v13" stroke="var(--muted)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2 3"/>
+  <rect x="260" y="129" width="100" height="64" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="310" y="155" class="code" style="fill:var(--blue);">Put /foo</text>
+  <text x="310" y="177" class="code">"c"</text>
+  <text x="426" y="78" class="title" style="fill:var(--red);">Rev 8</text>
+  <circle cx="426" cy="102" r="10" fill="var(--panel)"/>
+  <circle cx="426" cy="102" r="7" fill="var(--red)"/>
+  <circle cx="426" cy="102" r="3" fill="var(--card)"/>
+  <path d="M426 114v13" stroke="var(--muted)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2 3"/>
+  <rect x="376" y="129" width="100" height="64" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="426" y="166" class="code" style="fill:var(--red);">Del /bar</text>
+  <text x="542" y="78" class="title" style="fill:var(--blue);">Rev 10</text>
+  <circle cx="542" cy="102" r="10" fill="var(--panel)"/>
+  <circle cx="542" cy="102" r="7" fill="var(--blue)"/>
+  <circle cx="542" cy="102" r="3" fill="var(--card)"/>
+  <path d="M542 114v13" stroke="var(--muted)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2 3"/>
+  <rect x="492" y="129" width="100" height="64" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="542" y="155" class="code" style="fill:var(--blue);">Put /baz</text>
+  <text x="542" y="177" class="code">"d"</text>
+  <text x="310" y="232" class="note">Revisions can have gaps. One transaction can change several keys at one revision.</text>
+  <text x="310" y="259" class="note" style="fill:var(--blue);">Compaction removes superseded revisions to reclaim storage.</text>
 </svg>

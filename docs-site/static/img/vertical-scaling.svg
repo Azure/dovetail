@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 348" width="620" height="348" fill="none">
+  <title>Vertical scaling with two Dovetail processes</title>
+  <style>
+    :root { --panel:#f4f8ff; --card:#fff; --line:#d5e2f3; --ink:#142b49; --muted:#465f7c; --blue:#145dce; --tint:#e1edff; --green:#02715e; --red:#bd3950; }
+    @media (prefers-color-scheme:dark) {
+      :root { --panel:#131f32; --card:#1b2c43; --line:#344c68; --ink:#eef6ff; --muted:#b5c9df; --blue:#91c5ff; --tint:#203e67; --green:#5ee4c4; --red:#ffa0ad; }
+    }
+    text { font:14px system-ui,sans-serif; fill:var(--ink); text-anchor:middle }
+    .label { font-size:12px; font-weight:700; letter-spacing:1px; fill:var(--blue) }
+    .title { font-size:17px; font-weight:700; letter-spacing:-.5px }
+    .code { font:14px ui-monospace,Consolas,monospace }
+    .note { font-size:13px; fill:var(--muted) }
+  </style>
+  <defs>
+    <linearGradient id="blue" x2=".8" y2="1"><stop stop-color="#2179f0"/><stop offset="1" stop-color="#123ea7"/></linearGradient>
+    <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r="1" fill="var(--blue)" opacity=".1"/></pattern>
+  </defs>
+  <rect x="1" y="1" width="618" height="346" rx="18" fill="var(--panel)" stroke="var(--line)"/>
+  <rect width="620" height="348" rx="18" fill="url(#dots)"/>
+  <text x="310" y="34" class="label">KEEP THE REPLICA COUNT FIXED</text>
+  <rect x="36" y="54" width="248" height="62" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <circle cx="70" cy="85" r="11" fill="var(--tint)"/>
+  <circle cx="70" cy="85" r="6" fill="var(--blue)"/>
+  <circle cx="100" cy="85" r="11" fill="var(--tint)"/>
+  <circle cx="100" cy="85" r="6" fill="var(--blue)"/>
+  <text x="192" y="90" class="title">Dovetail pair</text>
+  <path d="M160 116V148m-5-6 5 6 5-6" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="336" y="54" width="248" height="62" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <circle cx="370" cy="85" r="11" fill="var(--tint)"/>
+  <circle cx="370" cy="85" r="6" fill="var(--blue)"/>
+  <circle cx="400" cy="85" r="11" fill="var(--tint)"/>
+  <circle cx="400" cy="85" r="6" fill="var(--blue)"/>
+  <text x="492" y="90" class="title">Dovetail pair</text>
+  <path d="M460 116V148m-5-6 5 6 5-6" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="36" y="150" width="248" height="112" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <rect x="336" y="150" width="248" height="112" rx="12" fill="url(#blue)" stroke="none"/>
+  <text x="160" y="182" class="title">PostgreSQL</text>
+  <text x="460" y="182" class="title" style="fill:#fff;">PostgreSQL</text>
+  <path d="M285 206H333m-6 -5  6 5 -6 5" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="64" y="205" width="27" height="27" rx="5" fill="var(--blue)" stroke="none"/>
+  <rect x="364" y="205" width="27" height="27" rx="5" fill="#dcfaff" stroke="none"/>
+  <rect x="97" y="205" width="27" height="27" rx="5" fill="var(--blue)" stroke="none"/>
+  <rect x="397" y="205" width="27" height="27" rx="5" fill="#dcfaff" stroke="none"/>
+  <rect x="130" y="205" width="27" height="27" rx="5" fill="var(--blue)" stroke="none"/>
+  <rect x="430" y="205" width="27" height="27" rx="5" fill="#dcfaff" stroke="none"/>
+  <rect x="163" y="205" width="27" height="27" rx="5" fill="var(--tint)" stroke="none"/>
+  <rect x="463" y="205" width="27" height="27" rx="5" fill="#dcfaff" stroke="none"/>
+  <rect x="196" y="205" width="27" height="27" rx="5" fill="var(--tint)" stroke="none"/>
+  <rect x="496" y="205" width="27" height="27" rx="5" fill="#dcfaff" stroke="none"/>
+  <rect x="229" y="205" width="27" height="27" rx="5" fill="var(--tint)" stroke="none"/>
+  <rect x="529" y="205" width="27" height="27" rx="5" fill="#dcfaff" stroke="none"/>
+  <text x="310" y="295">Increase CPU, memory or storage to match the workload.</text>
+  <text x="310" y="321" class="note">Plan database replication and failover separately.</text>
+</svg>

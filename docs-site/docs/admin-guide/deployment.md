@@ -137,6 +137,8 @@ sudo systemctl start dovetail
 
 ## Multi-Instance Deployment
 
+The intended topology is two Dovetail processes per Kubernetes cluster for redundancy. To handle more load, [size PostgreSQL and Dovetail for the workload](/admin-guide/postgresql#database-and-process-sizing). More replicas have not been shown to increase throughput.
+
 When several Dovetail instances share one database, one of them is the leader
 for revisions. Followers forward `Put`, `DeleteRange`, `Txn`, `LeaseGrant`
 and `LeaseRevoke` to the leader over the internal `--grpc-address` listener.
@@ -164,9 +166,13 @@ dovetail --postgres-dsn-file=/etc/dovetail/dsn --grpc-address=10.0.0.1:50051
 
 ### Load Balancer Configuration
 
-A TCP load balancer can distribute gRPC connections across client ports. Long-lived connections stay on the selected instance. Followers forward operations such as Put, DeleteRange and Txn to the leader.
+For the [leader-only topology](/intro#how-it-works), probe `GET /readyz` directly on each Dovetail client port. Route new connections only to the instance returning HTTP 200. Followers return 503. Do not use [liveness checks](/admin-guide/monitoring#health-check) to select the leader.
+
+If no instance passes the check, stop routing new connections until a leader passes. Existing gRPC connections do not move automatically. To enforce leader-only routing after a role change, close connections to the former leader so clients reconnect.
 
 #### HAProxy Example
+
+This example forwards gRPC over TCP and checks leadership over plaintext HTTP. It closes existing sessions when a backend fails the check.
 
 ```
 frontend dovetail_front
@@ -176,21 +182,22 @@ frontend dovetail_front
 
 backend dovetail_back
     mode tcp
-    balance roundrobin
-    option tcp-check
+    option httpchk GET /readyz
+    http-check expect status 200
+    default-server inter 2s fall 1 rise 1 on-marked-down shutdown-sessions
     server dovetail1 10.0.0.1:3379 check
     server dovetail2 10.0.0.2:3379 check
-    server dovetail3 10.0.0.3:3379 check
 ```
 
 #### NGINX Example
+
+This alternative distributes traffic to both instances. It does not check leadership.
 
 ```nginx
 stream {
     upstream dovetail {
         server 10.0.0.1:3379;
         server 10.0.0.2:3379;
-        server 10.0.0.3:3379;
     }
 
     server {
@@ -203,26 +210,23 @@ stream {
 
 ### Health Checks
 
-Dovetail provides an HTTP `/health` endpoint on the same port as gRPC. It
-always returns `{"health":"true"}` and does not check PostgreSQL, so it only
-shows that the process is up and accepting connections.
+Use `/livez` for process liveness and `/readyz` for leader selection on the gRPC client port. Neither probe runs a PostgreSQL query.
 
 ```bash
 # Without TLS
-curl -f http://dovetail:3379/health
-# {"health":"true"}
+curl -f http://dovetail:3379/livez
+curl -f http://dovetail:3379/readyz
 ```
 
-When TLS is on, port 3379 uses TLS for everything, including `/health`, so
+When TLS is on, port 3379 uses TLS for everything, including probes, so
 use HTTPS. With `--client-cert-auth`, the check must also present a client
 certificate:
 
 ```bash
-curl -f --http1.1 --cacert ca.crt --cert client.crt --key client.key https://dovetail:3379/health
+curl -f --http1.1 --cacert ca.crt --cert client.crt --key client.key https://dovetail:3379/readyz
 ```
 
-If your health checker cannot send a client certificate, use a plain TCP
-check instead, like the HAProxy example above.
+A TCP check can confirm that the port is open but cannot distinguish a leader from a follower.
 
 For Kubernetes deployments, see the [Kubernetes Integration](kubernetes.md) guide.
 

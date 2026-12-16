@@ -35,6 +35,17 @@ Increasing the configured gap later cannot recover discarded history.
 
 ### Compaction Management
 
+Each pass checks up to `--compaction-batch-size` keys in `kv_latest`, in key order.
+It deletes tombstones older than the compaction point and skips rows locked by
+writers. A sweep ends at the highest key seen when it began. The next sweep
+starts at the beginning and revisits skipped rows. On large stores, a tombstone
+can therefore remain in the index for many passes after logical compaction.
+
+Tombstone cleanup uses a three-second SQL statement timeout. Within the normal
+five-second metadata deadline, it reserves the last second for commit or rollback.
+If cleanup fails, look for `operation=compact_latest_tombstones` and the `stage`
+and `stage_elapsed` fields in the revision failure log.
+
 The layout of `kv_events` determines how Dovetail removes old events:
 
 | New database | Layout | Cleanup |

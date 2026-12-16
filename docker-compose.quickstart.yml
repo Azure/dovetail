@@ -1,3 +1,6 @@
+# Disposable, single-instance demo with a fresh database.
+name: dovetail-quickstart
+
 services:
   postgres:
     image: postgres:19
@@ -6,20 +9,30 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: dovetail
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d dovetail"]
       interval: 3s
       timeout: 2s
       retries: 5
 
+  fencing-init:
+    image: ghcr.io/azure/dovetail:latest
+    entrypoint: ["/dovetail-ctl"]
+    command: ["db", "fencing-init", "--confirm-offline", "--dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable"]
+    environment:
+      GOLANG_PROTOBUF_REGISTRATION_CONFLICT: warn
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   dovetail:
     image: ghcr.io/azure/dovetail:latest
     ports:
-      - "3379:3379"
-      - "6060:6060"
+      - "127.0.0.1:3379:3379"
+      - "127.0.0.1:6060:6060"
     command:
       - --port=3379
       - --pprof-address=0.0.0.0
       - --postgres-dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable
     depends_on:
-      postgres:
-        condition: service_healthy
+      fencing-init:
+        condition: service_completed_successfully

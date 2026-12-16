@@ -69,6 +69,8 @@ etcdctl --endpoints=localhost:3379 get /test
 
 ## Managing Multiple Tenants
 
+For a [managed fleet](/why-dovetail#sharing-postgresql-across-clusters), the intended model uses two Dovetail replicas per store. The commands below show one process per store to illustrate how to separate them on a development host. For redundancy, follow [Multi-Instance Deployment](deployment.md#multi-instance-deployment) for each database.
+
 For staging, repeat steps 1 and 2 with `dovetail_staging` and `/etc/dovetail/staging.dsn`. Stop the example server from step 3 before starting the following two processes in separate terminals. Create writable, separate metrics directories for the service accounts.
 
 If you run more than one instance on the same host, give each one its own ports. Besides `--port`, each instance opens an internal gRPC listener (`--grpc-address`, default `127.0.0.1:50051`) and a pprof/admin listener (`--pprof-port`, default `6060`). If two instances use the same `--grpc-address`, the second one fails to start. If they share `--pprof-port`, the second one starts but logs a `pprof server error` and has no pprof or admin endpoints. Also give each instance its own `--admin-metrics-dir`, or the second one runs without admin metrics.

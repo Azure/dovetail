@@ -1454,10 +1454,10 @@ func testRuntimeSharedCompactionGuard(t *testing.T, ctx context.Context, store *
 		run  func(context.Context, func()) error
 	}{
 		{"withSharedRevisionMetadata", func(ctx context.Context, hold func()) error {
-			return store.withSharedRevisionMetadata(ctx, 1, func(postgres.RevisionMetadataSQL) error { hold(); return nil })
+			return store.withSharedRevisionMetadata(ctx, "probe_shared_guard", 1, func(postgres.RevisionMetadataSQL) error { hold(); return nil })
 		}},
 		{"withSharedGuardedMetadata", func(ctx context.Context, hold func()) error {
-			return store.withSharedGuardedMetadata(ctx, 11, func(context.Context, backend.Txn) error { hold(); return nil })
+			return store.withSharedGuardedMetadata(ctx, "ack_compaction", 11, func(context.Context, backend.Txn) error { hold(); return nil })
 		}},
 	} {
 		entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)

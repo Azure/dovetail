@@ -236,6 +236,7 @@ type Store struct {
 	// orphanSweepMu serializes the bounded orphan sweep across leadership changes.
 	// The cursor and captured boundary are memory-only and reset on leadership gain.
 	orphanSweepMu       sync.Mutex
+	tombstones          tombstoneCursor // guarded by orphanSweepMu
 	orphanSweepRevision int64
 	orphanSweepEventID  int64
 	orphanSweepBoundary int64
@@ -725,7 +726,7 @@ func (s *Store) SetCompactedRevision(ctx context.Context, revision int64) error 
 	// The shared guard fences the marker without stalling writers; the
 	// marker only moves forward (SetCompactedRevision keeps the greater value),
 	// so concurrent setters cannot lower it.
-	err := s.withSharedGuardedMetadata(ctx, 12, func(ctx context.Context, txn backend.Txn) error {
+	err := s.withSharedGuardedMetadata(ctx, "advance_compaction", 12, func(ctx context.Context, txn backend.Txn) error {
 		var err error
 		currentRevision, err = txn.GetCompactedRevision(ctx)
 		if err != nil {

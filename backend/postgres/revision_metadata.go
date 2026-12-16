@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -63,27 +64,37 @@ type revisionMetadataError struct{ err error }
 
 func (r revisionMetadataError) Scan(...any) error { return r.err }
 
-func (b *Backend) RunRevisionMetadata(ctx context.Context, token backend.RevisionToken, limits backend.RevisionExecutionLimits, fn func(RevisionMetadataSQL) error) (resultErr error) {
-	return backend.RetryRevisionOperation(ctx, token, "metadata", b.revisionManager.LoadRevisionState, func(ctx context.Context) error {
-		return b.runRevisionMetadataAttempt(ctx, token, limits, fn)
-	})
+// MetadataStageError records the failing stage without changing the transaction
+// outcome or exposing the SQL and its arguments in diagnostics.
+type MetadataStageError struct {
+	Stage   string
+	Elapsed time.Duration
+	Err     error
 }
 
-func (b *Backend) runRevisionMetadataAttempt(ctx context.Context, token backend.RevisionToken, limits backend.RevisionExecutionLimits, fn func(RevisionMetadataSQL) error) (resultErr error) {
-	txn, err := b.beginFenced(ctx, b.pool, token, limits, revisionCommitSynchronous)
-	if err != nil {
-		return beginAborted(err)
-	}
-	defer func() {
-		resultErr = metadataAttemptError(ctx, resultErr, txn.fenced)
-	}()
-	if err := txn.GuardRevision(ctx); err != nil {
-		return err
-	}
-	if err := fn(revisionMetadataSQL{tx: txn.fenced, ctx: ctx}); err != nil {
-		return err
-	}
-	return txn.Commit(ctx)
+func (e *MetadataStageError) Error() string { return e.Stage + ": " + e.Err.Error() }
+func (e *MetadataStageError) Unwrap() error { return e.Err }
+
+func (b *Backend) RunRevisionMetadata(ctx context.Context, token backend.RevisionToken, limits backend.RevisionExecutionLimits, fn func(RevisionMetadataSQL) error) error {
+	return b.runMetadataSQL(ctx, token, limits, time.Time{}, fn)
+}
+
+// RunRevisionCleanup leaves the last second of a normal five-second operation
+// for COMMIT or rollback. The SQL budget spans all statements and retries.
+// An earlier caller cancellation still applies to the entire transaction.
+func (b *Backend) RunRevisionCleanup(ctx context.Context, token backend.RevisionToken, limits backend.RevisionExecutionLimits, fn func(RevisionMetadataSQL) error) error {
+	ctx, cancel := context.WithTimeout(ctx, backend.RevisionOperationTimeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	workUntil := deadline.Add(-min(time.Second, time.Until(deadline)/5))
+	limits.StatementTimeout = min(limits.StatementTimeout, 3*time.Second)
+	return b.runMetadataSQL(ctx, token, limits, workUntil, fn)
+}
+
+func (b *Backend) runMetadataSQL(ctx context.Context, token backend.RevisionToken, limits backend.RevisionExecutionLimits, workUntil time.Time, fn func(RevisionMetadataSQL) error) error {
+	return b.runMetadata(ctx, token, limits, false, workUntil, func(ctx context.Context, tx *Transaction) error {
+		return fn(revisionMetadataSQL{tx: tx.fenced, ctx: ctx})
+	})
 }
 
 // metadataAttemptError rolls back a metadata attempt and classifies its
@@ -132,22 +143,47 @@ func beginAborted(err error) error {
 // RunRevisionMetadataTxn owns the entire typed metadata transaction, including
 // guard and COMMIT. Callbacks must keep attempt results private until success.
 func (b *Backend) RunRevisionMetadataTxn(ctx context.Context, token backend.RevisionToken, limits backend.RevisionExecutionLimits, lease bool, fn func(context.Context, backend.Txn) error) error {
+	return b.runMetadata(ctx, token, limits, lease, time.Time{}, func(ctx context.Context, tx *Transaction) error {
+		return fn(ctx, tx)
+	})
+}
+
+func (b *Backend) runMetadata(ctx context.Context, token backend.RevisionToken, limits backend.RevisionExecutionLimits, lease bool, workUntil time.Time, fn func(context.Context, *Transaction) error) error {
+	pool := b.pool
+	if lease && b.leasePool != nil {
+		pool = b.leasePool
+	}
 	return backend.RetryRevisionOperation(ctx, token, "metadata", b.revisionManager.LoadRevisionState, func(ctx context.Context) (attemptErr error) {
-		pool := b.pool
-		if lease && b.leasePool != nil {
-			pool = b.leasePool
+		work := ctx
+		if !workUntil.IsZero() {
+			var cancel context.CancelFunc
+			work, cancel = context.WithDeadline(ctx, workUntil)
+			defer cancel()
 		}
-		tx, err := b.beginFenced(ctx, pool, token, limits, revisionCommitSynchronous)
+		started := time.Now()
+		tx, err := b.beginFenced(work, pool, token, limits, revisionCommitSynchronous)
 		if err != nil {
-			return beginAborted(err)
+			return &MetadataStageError{Stage: "begin", Elapsed: time.Since(started), Err: beginAborted(err)}
 		}
-		defer func() { attemptErr = metadataAttemptError(ctx, attemptErr, tx.fenced) }()
-		if err := tx.GuardRevision(ctx); err != nil {
+		stage := "guard"
+		started = time.Now()
+		defer func() {
+			elapsed := time.Since(started)
+			if err := metadataAttemptError(ctx, attemptErr, tx.fenced); err != nil {
+				attemptErr = &MetadataStageError{Stage: stage, Elapsed: elapsed, Err: err}
+			}
+		}()
+		if err := tx.GuardRevision(work); err != nil {
 			return err
 		}
-		if err := fn(ctx, tx); err != nil {
+		stage, started = "execute", time.Now()
+		if err := fn(work, tx); err != nil {
 			return err
 		}
+		if !workUntil.IsZero() && !time.Now().Before(workUntil) {
+			return context.DeadlineExceeded
+		}
+		stage, started = "commit", time.Now()
 		return tx.Commit(ctx)
 	})
 }

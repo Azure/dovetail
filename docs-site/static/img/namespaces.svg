@@ -1,51 +1,64 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 280" width="560" height="280" fill="none">
-  <!-- background -->
-  <rect x="1" y="1" width="558" height="278" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
-  <!-- PostgreSQL outer box -->
-  <rect x="20" y="16" width="520" height="156" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
-  <text x="280" y="36" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12" font-weight="700" fill="#3b82f6" letter-spacing="0.5">POSTGRESQL SERVER</text>
-  <!-- database: prod -->
-  <rect x="40" y="48" width="148" height="112" rx="6" fill="#dbeafe" stroke="#93c5fd" stroke-width="1"/>
-  <text x="114" y="66" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#1e40af">prod</text>
-  <text x="56" y="82" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">schema: public</text>
-  <text x="56" y="94" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">user: prod_user</text>
-  <line x1="52" y1="102" x2="176" y2="102" stroke="#93c5fd" stroke-width="0.5"/>
-  <text x="56" y="118" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/foo = a</text>
-  <text x="56" y="134" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/bar = b</text>
-  <text x="56" y="150" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/baz = c</text>
-  <!-- database: staging -->
-  <rect x="206" y="48" width="148" height="112" rx="6" fill="#e0e7ff" stroke="#a5b4fc" stroke-width="1"/>
-  <text x="280" y="66" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#4338ca">staging</text>
-  <text x="222" y="82" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">schema: public</text>
-  <text x="222" y="94" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">user: staging_user</text>
-  <line x1="218" y1="102" x2="342" y2="102" stroke="#a5b4fc" stroke-width="0.5"/>
-  <text x="222" y="118" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/foo = x</text>
-  <text x="222" y="134" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/bar = y</text>
-  <text x="222" y="150" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/baz = z</text>
-  <!-- database: dev -->
-  <rect x="372" y="48" width="148" height="112" rx="6" fill="#ede9fe" stroke="#c4b5fd" stroke-width="1"/>
-  <text x="446" y="66" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="11" font-weight="700" fill="#6d28d9">dev</text>
-  <text x="388" y="82" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">schema: public</text>
-  <text x="388" y="94" font-family="-apple-system,sans-serif" font-size="9" fill="#64748b">user: dev_user</text>
-  <line x1="384" y1="102" x2="508" y2="102" stroke="#c4b5fd" stroke-width="0.5"/>
-  <text x="388" y="118" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/foo = 1</text>
-  <text x="388" y="134" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/bar = 2</text>
-  <text x="388" y="150" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#475569">/baz = 3</text>
-  <!-- Dovetail instances -->
-  <rect x="40" y="194" width="148" height="32" rx="6" fill="#ffffff" stroke="#3b82f6" stroke-width="1"/>
-  <text x="114" y="214" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e293b">database: prod</text>
-  <rect x="206" y="194" width="148" height="32" rx="6" fill="#ffffff" stroke="#3b82f6" stroke-width="1"/>
-  <text x="280" y="214" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e293b">database: staging</text>
-  <rect x="372" y="194" width="148" height="32" rx="6" fill="#ffffff" stroke="#3b82f6" stroke-width="1"/>
-  <text x="446" y="214" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1e293b">database: dev</text>
-  <!-- connectors -->
-  <line x1="114" y1="160" x2="114" y2="194" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4,3"/>
-  <line x1="280" y1="160" x2="280" y2="194" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4,3"/>
-  <line x1="446" y1="160" x2="446" y2="194" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4,3"/>
-  <!-- labels -->
-  <text x="114" y="244" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">Dovetail Instance</text>
-  <text x="280" y="244" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">Dovetail Instance</text>
-  <text x="446" y="244" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">Dovetail Instance</text>
-  <!-- footer -->
-  <text x="280" y="270" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">Separate database, login and endpoint per store</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 384" width="660" height="384" fill="none">
+  <title>Separate stores on one PostgreSQL server</title>
+  <style>
+    :root { --panel:#f4f8ff; --card:#fff; --line:#d5e2f3; --ink:#142b49; --muted:#465f7c; --blue:#145dce; --tint:#e1edff; --green:#02715e; --red:#bd3950; }
+    @media (prefers-color-scheme:dark) {
+      :root { --panel:#131f32; --card:#1b2c43; --line:#344c68; --ink:#eef6ff; --muted:#b5c9df; --blue:#91c5ff; --tint:#203e67; --green:#5ee4c4; --red:#ffa0ad; }
+    }
+    text { font:14px system-ui,sans-serif; fill:var(--ink); text-anchor:middle }
+    .label { font-size:12px; font-weight:700; letter-spacing:1px; fill:var(--blue) }
+    .title { font-size:17px; font-weight:700; letter-spacing:-.5px }
+    .code { font:14px ui-monospace,Consolas,monospace }
+    .note { font-size:13px; fill:var(--muted) }
+  </style>
+  <defs>
+    <linearGradient id="blue" x2=".8" y2="1"><stop stop-color="#2179f0"/><stop offset="1" stop-color="#123ea7"/></linearGradient>
+    <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r="1" fill="var(--blue)" opacity=".1"/></pattern>
+  </defs>
+  <rect x="1" y="1" width="658" height="382" rx="18" fill="var(--panel)" stroke="var(--line)"/>
+  <rect width="660" height="384" rx="18" fill="url(#dots)"/>
+  <text x="330" y="35" class="label">POSTGRESQL SERVER</text>
+  <rect x="28" y="56" width="188" height="190" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <rect x="44" y="70" width="156" height="33" rx="8" fill="var(--tint)" stroke="none"/>
+  <text x="122" y="92" class="title" style="fill:var(--blue);">prod</text>
+  <text x="122" y="127" class="note">schema: public</text>
+  <text x="122" y="148" class="note">user: prod_user</text>
+  <path d="M50 160h144" stroke="var(--line)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="122" y="182" class="code">/foo = a</text>
+  <text x="122" y="204" class="code">/bar = b</text>
+  <text x="122" y="226" class="code">/baz = c</text>
+  <path d="M122 246v30" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="122" cy="262" r="4" fill="var(--blue)"/>
+  <rect x="28" y="277" width="188" height="58" rx="12" fill="url(#blue)" stroke="none"/>
+  <text x="122" y="301" style="fill:#fff;">Dovetail Instance</text>
+  <text x="122" y="321" class="note" style="fill:#e2faff;">database: prod</text>
+  <rect x="236" y="56" width="188" height="190" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <rect x="252" y="70" width="156" height="33" rx="8" fill="var(--tint)" stroke="none"/>
+  <text x="330" y="92" class="title" style="fill:var(--blue);">staging</text>
+  <text x="330" y="127" class="note">schema: public</text>
+  <text x="330" y="148" class="note">user: staging_user</text>
+  <path d="M258 160h144" stroke="var(--line)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="330" y="182" class="code">/foo = x</text>
+  <text x="330" y="204" class="code">/bar = y</text>
+  <text x="330" y="226" class="code">/baz = z</text>
+  <path d="M330 246v30" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="330" cy="262" r="4" fill="var(--blue)"/>
+  <rect x="236" y="277" width="188" height="58" rx="12" fill="url(#blue)" stroke="none"/>
+  <text x="330" y="301" style="fill:#fff;">Dovetail Instance</text>
+  <text x="330" y="321" class="note" style="fill:#e2faff;">database: staging</text>
+  <rect x="444" y="56" width="188" height="190" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <rect x="460" y="70" width="156" height="33" rx="8" fill="var(--tint)" stroke="none"/>
+  <text x="538" y="92" class="title" style="fill:var(--blue);">dev</text>
+  <text x="538" y="127" class="note">schema: public</text>
+  <text x="538" y="148" class="note">user: dev_user</text>
+  <path d="M466 160h144" stroke="var(--line)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="538" y="182" class="code">/foo = 1</text>
+  <text x="538" y="204" class="code">/bar = 2</text>
+  <text x="538" y="226" class="code">/baz = 3</text>
+  <path d="M538 246v30" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="538" cy="262" r="4" fill="var(--blue)"/>
+  <rect x="444" y="277" width="188" height="58" rx="12" fill="url(#blue)" stroke="none"/>
+  <text x="538" y="301" style="fill:#fff;">Dovetail Instance</text>
+  <text x="538" y="321" class="note" style="fill:#e2faff;">database: dev</text>
+  <text x="330" y="364" class="note">Separate database, login and endpoint per store</text>
 </svg>

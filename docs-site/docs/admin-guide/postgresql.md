@@ -103,7 +103,7 @@ If you put PgBouncer in front of Dovetail, use **session pooling** to preserve `
 
 ### Connection Pool Sizing
 
-Use `--postgres-max-connections` (or `DOVETAIL_POSTGRES_MAX_CONNECTIONS`) to size each instance's pools. Two connections in the budget go to revision control. Dovetail divides the rest among its write, read, watch, and lease pools. Range-partitioned databases also have a **separate pool of up to two connections per instance** for partition creation. For example, with 270 spare connections and three instances on this layout, reserve six for partition maintenance and divide the remaining 264 by three:
+Use `--postgres-max-connections` (or `DOVETAIL_POSTGRES_MAX_CONNECTIONS`) to size each instance's pools. Two connections in the budget go to revision control. Dovetail divides the rest among its write, read, watch, and lease pools. Range-partitioned databases also have a **separate pool of up to two connections per instance** for partition creation. For example, with 180 spare connections and two instances on this layout, reserve four for partition maintenance and divide the remaining 176 by two:
 
 ```bash
 dovetail --postgres-max-connections=88
@@ -141,15 +141,33 @@ Point the DSN at the provider's writable endpoint. Failover can interrupt in-fli
 
 ## Storage Requirements
 
+For a growing store, [size PostgreSQL and Dovetail together](#database-and-process-sizing). For independent databases on a shared server, [measure aggregate demand](#size-a-fleet) before assigning per-process budgets.
+
 ### Estimating Storage
 
 Estimate the event payload from the number of retained events times their average key and value size. Add space for `kv_latest` metadata, indexes, WAL, dead tuples, and maintenance operations. Revision history depends on write rate, compaction, and retained live versions; key count alone is a poor predictor.
+
+To measure the database that Dovetail uses, connect to it and run:
+
+```sql
+SELECT current_database(), pg_database_size(current_database()) AS database_bytes;
+```
+
+This includes tables, indexes, unused space and other objects in the database. It excludes the server's WAL directory and backups. See [Monitoring PostgreSQL](#monitoring-postgresql) for per-table queries.
 
 ### Recommendations
 
 Measure growth over several compaction and checkpoint cycles with representative writes. Include child partitions when measuring table sizes. Reserve additional space for replication lag, backups, and index rebuilds.
 
 ## Performance Tuning
+
+### Database and process sizing
+
+Use [monitoring](/admin-guide/monitoring) to identify the bottleneck. Check CPU and memory on both the Dovetail leader and PostgreSQL. For slow commits, check WAL flush times and synchronous standby latency. Change one resource at a time while keeping workload and durability settings constant.
+
+### Size a fleet
+
+Measure idle CPU and memory across all replicas and standbys, then repeat under peak load. Include overlapping replicas during upgrades in the [connection budget](#connection-pool-sizing). Check each store's p99 latency and errors during a burst from one tenant and during simultaneous reconnects.
 
 ### Write-Ahead Log with a Synchronous Standby
 

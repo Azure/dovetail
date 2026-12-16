@@ -21,7 +21,12 @@ Dovetail does not implement etcd's Raft membership or Auth service.
 
 ## Multiple instances
 
-Instances serving the same namespace share PostgreSQL tables. Each runs a
+The intended topology uses two Dovetail processes per Kubernetes cluster for
+redundancy. They are not independent write shards. The primary scaling strategy
+is to increase PostgreSQL capacity, not to add Dovetail processes. Independent
+stores can share a PostgreSQL server, which also shares the impact of an outage.
+
+Instances serving the same store share PostgreSQL tables. Each runs a
 revision controller. One ready leader allocates revisions; followers forward
 KV mutations, transactions, selected lease calls and certain count or paginated
 reads to it. Other reads and watch streams can run on the receiving instance.

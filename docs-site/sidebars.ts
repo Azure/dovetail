@@ -9,7 +9,7 @@ const sidebars: SidebarsConfig = {
       type: 'category',
       label: 'Getting Started',
       collapsed: false,
-      items: ['intro', 'getting-started'],
+      items: ['intro', 'why-dovetail', 'getting-started'],
     },
     {
       type: 'category',

@@ -785,7 +785,7 @@ func (s *Server) Open(ctx context.Context) (openErr error) {
 	s.server = grpcServer
 
 	// Create HTTP server with version endpoint
-	httpServer := s.createHTTPServer()
+	httpServer := s.createHTTPServer(ctx)
 	s.httpServer = httpServer
 	logger.InfoContext(ctx, "Server opened", "section", "grpc_server", "duration", time.Since(grpcStart))
 
@@ -835,6 +835,7 @@ func (s *Server) Open(ctx context.Context) (openErr error) {
 				if concreteStore, ok := s.store.(*Store); ok {
 					if pgBackend, ok := concreteStore.backend.(*postgres.Backend); ok {
 						s.pgHealthCollector = NewPGHealthCollector(store, pgBackend)
+						s.pgHealthCollector.metrics = &s.adminCollector.metrics
 						s.pgHealthCollector.SetHostMetricsEnabled(s.opts.PGHostMetricsEnabled)
 						s.pgHealthCollector.Start(ctx)
 					}
@@ -1232,7 +1233,7 @@ func (s *Server) ForwardedRPCCount() uint64 {
 
 // IsLeader reports whether this instance is currently the elected leader.
 // Single-instance deployments (no leader election) are always considered
-// leader. Primarily used by integration tests.
+// leader.
 func (s *Server) IsLeader() bool {
 	if s.revisionController != nil {
 		return s.revisionController.IsLeader()

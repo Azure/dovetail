@@ -117,7 +117,7 @@ func TestDrainPreservesMetadataUnknown(t *testing.T) {
 	h := RevisionRuntimeHandle{Token: backend.RevisionToken{Epoch: 1, Owner: "original"}, Client: client, Context: t.Context()}
 	ctx := context.WithValue(t.Context(), revisionRuntimeContextKey{}, h)
 	cause := &backend.RevisionOutcomeError{Outcome: backend.RevisionOutcomeUnknown, Err: errors.New("lost COMMIT reply")}
-	err = s.withRevisionMetadataOperation(ctx, func(ctx context.Context, token backend.RevisionToken) error {
+	err = s.withRevisionMetadataOperation(ctx, "drain_probe", func(ctx context.Context, token backend.RevisionToken) error {
 		s.stopRevisionOperations()
 		require.Equal(t, h.Token, token)
 		require.NoError(t, ctx.Err())

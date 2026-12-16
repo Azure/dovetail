@@ -1,39 +1,44 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 260" width="600" height="260" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 306" width="620" height="306" fill="none">
+  <title>Key-value store</title>
+  <style>
+    :root { --panel:#f4f8ff; --card:#fff; --line:#d5e2f3; --ink:#142b49; --muted:#465f7c; --blue:#145dce; --tint:#e1edff; --green:#02715e; --red:#bd3950; }
+    @media (prefers-color-scheme:dark) {
+      :root { --panel:#131f32; --card:#1b2c43; --line:#344c68; --ink:#eef6ff; --muted:#b5c9df; --blue:#91c5ff; --tint:#203e67; --green:#5ee4c4; --red:#ffa0ad; }
+    }
+    text { font:14px system-ui,sans-serif; fill:var(--ink); text-anchor:middle }
+    .label { font-size:12px; font-weight:700; letter-spacing:1px; fill:var(--blue) }
+    .title { font-size:17px; font-weight:700; letter-spacing:-.5px }
+    .code { font:14px ui-monospace,Consolas,monospace }
+    .note { font-size:13px; fill:var(--muted) }
+  </style>
   <defs>
-    <linearGradient id="hdr" x1="0" y1="0" x2="600" y2="0" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#3b82f6"/>
-      <stop offset="1" stop-color="#1e40af"/>
-    </linearGradient>
+    <linearGradient id="blue" x2=".8" y2="1"><stop stop-color="#2179f0"/><stop offset="1" stop-color="#123ea7"/></linearGradient>
+    <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r="1" fill="var(--blue)" opacity=".1"/></pattern>
   </defs>
-  <!-- outer box -->
-  <rect x="1" y="1" width="598" height="258" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
-  <!-- header bar -->
-  <rect x="1" y="1" width="598" height="40" rx="12" fill="url(#hdr)"/>
-  <rect x="1" y="28" width="598" height="13" fill="url(#hdr)"/>
-  <text x="300" y="27" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="15" font-weight="700" fill="#ffffff">Key-Value Store</text>
-  <!-- column headers -->
-  <text x="80" y="68" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12" font-weight="700" fill="#64748b" letter-spacing="1">KEY</text>
-  <text x="420" y="68" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12" font-weight="700" fill="#64748b" letter-spacing="1">VALUE</text>
-  <!-- divider -->
-  <line x1="24" y1="78" x2="576" y2="78" stroke="#e2e8f0" stroke-width="1"/>
-  <!-- row 1 -->
-  <rect x="16" y="86" width="568" height="36" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.75"/>
-  <text x="32" y="109" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#1e293b">/registry/pods/default/nginx</text>
-  <text x="300" y="109" font-family="-apple-system,sans-serif" font-size="13" fill="#94a3b8">→</text>
-  <text x="320" y="109" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#475569">{ pod spec … }</text>
-  <!-- row 2 -->
-  <rect x="16" y="128" width="568" height="36" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="0.75"/>
-  <text x="32" y="151" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#1e293b">/registry/pods/default/redis</text>
-  <text x="300" y="151" font-family="-apple-system,sans-serif" font-size="13" fill="#94a3b8">→</text>
-  <text x="320" y="151" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#475569">{ pod spec … }</text>
-  <!-- row 3 -->
-  <rect x="16" y="170" width="568" height="36" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.75"/>
-  <text x="32" y="193" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#1e293b">/registry/services/default/api</text>
-  <text x="300" y="193" font-family="-apple-system,sans-serif" font-size="13" fill="#94a3b8">→</text>
-  <text x="320" y="193" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#475569">{ service spec … }</text>
-  <!-- row 4 -->
-  <rect x="16" y="212" width="568" height="36" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="0.75"/>
-  <text x="32" y="235" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#1e293b">/config/app/settings</text>
-  <text x="300" y="235" font-family="-apple-system,sans-serif" font-size="13" fill="#94a3b8">→</text>
-  <text x="320" y="235" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#475569">{ configuration … }</text>
+  <rect x="1" y="1" width="618" height="304" rx="18" fill="var(--panel)" stroke="var(--line)"/>
+  <rect width="620" height="306" rx="18" fill="url(#dots)"/>
+  <rect x="20" y="20" width="580" height="266" rx="14" fill="var(--card)" stroke="var(--line)"/>
+  <path d="M20 72V34Q20 20 34 20H586Q600 20 600 34V72Z" fill="url(#blue)"/>
+  <g transform="translate(36 34)">
+  <path d="M3 6a9 4 0 1 0 18 0 9 4 0 1 0-18 0v12a9 4 0 0 0 18 0V6M3 12a9 4 0 0 0 18 0" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="72" y="52" class="title" style="fill:#fff;text-anchor:start">Key-Value Store</text>
+  <text x="44" y="101" class="label" style="text-anchor:start">KEY</text>
+  <text x="397" y="101" class="label" style="text-anchor:start">VALUE</text>
+  <path d="M21 113h578" stroke="var(--line)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="44" y="139" class="code" style="text-anchor:start">/registry/pods/default/nginx</text>
+  <path d="M339 134H366m-6 -5  6 5 -6 5" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="397" y="139" class="code" style="fill:var(--blue);text-anchor:start">{ pod spec … }</text>
+  <path d="M21 156h578" stroke="var(--line)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="44" y="182" class="code" style="text-anchor:start">/registry/pods/default/redis</text>
+  <path d="M339 177H366m-6 -5  6 5 -6 5" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="397" y="182" class="code" style="fill:var(--blue);text-anchor:start">{ pod spec … }</text>
+  <path d="M21 199h578" stroke="var(--line)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="44" y="225" class="code" style="text-anchor:start">/registry/services/default/api</text>
+  <path d="M339 220H366m-6 -5  6 5 -6 5" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="397" y="225" class="code" style="fill:var(--blue);text-anchor:start">{ service spec … }</text>
+  <path d="M21 242h578" stroke="var(--line)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="44" y="268" class="code" style="text-anchor:start">/config/app/settings</text>
+  <path d="M339 263H366m-6 -5  6 5 -6 5" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="397" y="268" class="code" style="fill:var(--blue);text-anchor:start">{ configuration … }</text>
 </svg>

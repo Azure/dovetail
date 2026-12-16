@@ -573,7 +573,7 @@ func TestSurvivorMoveDeadlineKeepsTheTerm(t *testing.T) {
 	require.NoError(t, err)
 
 	started := time.Now()
-	err = store.withSharedRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
+	err = store.withSharedRevisionMetadata(ctx, "move_partition_survivors", 1, func(tx postgres.RevisionMetadataSQL) error {
 		_, err := tx.Exec(ctx, `SELECT pg_sleep(30)`)
 		return err
 	})
@@ -588,7 +588,7 @@ func TestSurvivorMoveDeadlineKeepsTheTerm(t *testing.T) {
 	require.Equal(t, before.Token, after.Token, "the term survives")
 	_, err = kv.Put(ctx, &etcdserverpb.PutRequest{Key: []byte("ret/after-deadline"), Value: []byte("v")})
 	require.NoError(t, err)
-	require.NoError(t, store.withSharedRevisionMetadata(ctx, 1, func(tx postgres.RevisionMetadataSQL) error {
+	require.NoError(t, store.withSharedRevisionMetadata(ctx, "move_partition_survivors", 1, func(tx postgres.RevisionMetadataSQL) error {
 		_, err := tx.Exec(ctx, `SELECT 1`)
 		return err
 	}), "the next guarded operation succeeds")

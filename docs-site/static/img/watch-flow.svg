@@ -1,43 +1,44 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 280" width="520" height="280" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 372" width="600" height="372" fill="none">
+  <title>Watch request and delivery</title>
+  <style>
+    :root { --panel:#f4f8ff; --card:#fff; --line:#d5e2f3; --ink:#142b49; --muted:#465f7c; --blue:#145dce; --tint:#e1edff; --green:#02715e; --red:#bd3950; }
+    @media (prefers-color-scheme:dark) {
+      :root { --panel:#131f32; --card:#1b2c43; --line:#344c68; --ink:#eef6ff; --muted:#b5c9df; --blue:#91c5ff; --tint:#203e67; --green:#5ee4c4; --red:#ffa0ad; }
+    }
+    text { font:14px system-ui,sans-serif; fill:var(--ink); text-anchor:middle }
+    .label { font-size:12px; font-weight:700; letter-spacing:1px; fill:var(--blue) }
+    .title { font-size:17px; font-weight:700; letter-spacing:-.5px }
+    .code { font:14px ui-monospace,Consolas,monospace }
+    .note { font-size:13px; fill:var(--muted) }
+  </style>
   <defs>
-    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-auto">
-      <path d="M 0 1 L 10 5 L 0 9" fill="#3b82f6"/>
-    </marker>
-    <marker id="arr-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-auto">
-      <path d="M 0 1 L 10 5 L 0 9" fill="#94a3b8"/>
-    </marker>
+    <linearGradient id="blue" x2=".8" y2="1"><stop stop-color="#2179f0"/><stop offset="1" stop-color="#123ea7"/></linearGradient>
+    <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r="1" fill="var(--blue)" opacity=".1"/></pattern>
   </defs>
-  <!-- background -->
-  <rect x="1" y="1" width="518" height="278" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
-  <!-- Client box -->
-  <rect x="30" y="30" width="100" height="36" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
-  <text x="80" y="53" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="13" font-weight="700" fill="#1e293b">Client</text>
-  <!-- Dovetail box -->
-  <rect x="380" y="30" width="110" height="36" rx="8" fill="#ffffff" stroke="#1e40af" stroke-width="1.5"/>
-  <text x="435" y="53" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="13" font-weight="700" fill="#1e293b">Dovetail</text>
-  <!-- vertical lines -->
-  <line x1="80" y1="66" x2="80" y2="260" stroke="#cbd5e1" stroke-width="1.5"/>
-  <line x1="435" y1="66" x2="435" y2="260" stroke="#cbd5e1" stroke-width="1.5"/>
-  <!-- Watch request -->
-  <line x1="82" y1="90" x2="433" y2="90" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arr)"/>
-  <text x="257" y="84" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#3b82f6">Watch /foo --prefix</text>
-  <!-- Created response -->
-  <line x1="433" y1="115" x2="82" y2="115" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arr-g)"/>
-  <text x="257" y="109" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#64748b">Created (watchID=1)</text>
-  <!-- time passes -->
-  <text x="257" y="145" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8" font-style="italic">changes occur...</text>
-  <!-- Event 1 -->
-  <line x1="433" y1="165" x2="82" y2="165" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arr-g)"/>
-  <rect x="130" y="153" width="250" height="18" rx="4" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="0.75"/>
-  <text x="255" y="166" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#16a34a">PUT /foo/bar = "x"  rev=10</text>
-  <!-- Event 2 -->
-  <line x1="433" y1="195" x2="82" y2="195" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arr-g)"/>
-  <rect x="130" y="183" width="250" height="18" rx="4" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="0.75"/>
-  <text x="255" y="196" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#16a34a">PUT /foo/baz = "y"  rev=11</text>
-  <!-- Event 3 -->
-  <line x1="433" y1="225" x2="82" y2="225" stroke="#ef4444" stroke-width="1.5" marker-end="url(#arr-g)"/>
-  <rect x="140" y="213" width="230" height="18" rx="4" fill="#fef2f2" stroke="#fecaca" stroke-width="0.75"/>
-  <text x="255" y="226" text-anchor="middle" font-family="SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#dc2626">DELETE /foo/bar      rev=12</text>
-  <!-- label -->
-  <text x="257" y="256" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="10" fill="#94a3b8">Bidirectional gRPC stream</text>
+  <rect x="1" y="1" width="598" height="370" rx="18" fill="var(--panel)" stroke="var(--line)"/>
+  <rect width="600" height="372" rx="18" fill="url(#dots)"/>
+  <rect x="23" y="18" width="134" height="46" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="90" y="47" class="title">Client</text>
+  <path d="M90 64V322" stroke="var(--muted)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 6"/>
+  <rect x="443" y="18" width="134" height="46" rx="12" fill="url(#blue)" stroke="var(--line)"/>
+  <text x="510" y="47" class="title" style="fill:#fff;">Dovetail</text>
+  <path d="M510 64V322" stroke="var(--muted)" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 6"/>
+  <text x="300" y="46" class="note">Bidirectional gRPC stream</text>
+  <text x="300" y="94" class="code" style="fill:var(--blue);">Watch /foo --prefix</text>
+  <circle cx="90" cy="106" r="4" fill="var(--blue)"/>
+  <path d="M90 106H510m-6 -5  6 5 -6 5" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="300" y="140" class="code" style="fill:var(--blue);">Created (watchID=1)</text>
+  <circle cx="510" cy="152" r="4" fill="var(--blue)"/>
+  <path d="M510 152H90m6 -5  -6 5 6 5" stroke="var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="300" y="232" class="code" style="fill:var(--green);">PUT /foo/bar = "x"  rev=10</text>
+  <circle cx="510" cy="244" r="4" fill="var(--green)"/>
+  <path d="M510 244H90m6 -5  -6 5 6 5" stroke="var(--green)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="300" y="278" class="code" style="fill:var(--green);">PUT /foo/baz = "y"  rev=11</text>
+  <circle cx="510" cy="290" r="4" fill="var(--green)"/>
+  <path d="M510 290H90m6 -5  -6 5 6 5" stroke="var(--green)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="300" y="324" class="code" style="fill:var(--red);">DELETE /foo/bar  rev=12</text>
+  <circle cx="510" cy="336" r="4" fill="var(--red)"/>
+  <path d="M510 336H90m6 -5  -6 5 6 5" stroke="var(--red)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="222" y="167" width="156" height="29" rx="14" fill="var(--tint)" stroke="none"/>
+  <text x="300" y="186" class="note">changes occur…</text>
 </svg>

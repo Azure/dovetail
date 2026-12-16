@@ -30,7 +30,7 @@ Supply exactly one source. Each empty DSN flag falls back to its own environment
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
 | `--port` | `DOVETAIL_PORT` | `3379` | Public gRPC/HTTP port. The CLI listens on all interfaces (`:port`). |
-| `--pprof-port` | `DOVETAIL_PPROF_PORT` | `6060` | HTTP port for pprof and admin. Use `--pprof-port=` to disable this listener; an empty environment variable is ignored. |
+| `--pprof-port` | `DOVETAIL_PPROF_PORT` | `6060` | HTTP port for pprof, admin and `/metrics`. Use `--pprof-port=` to disable this listener; an empty environment variable is ignored. |
 | `--pprof-address` | `DOVETAIL_PPROF_ADDRESS` | `localhost` | Address for pprof/admin server to bind to. |
 
 ### Backend Flags
@@ -58,8 +58,8 @@ Supply both `--cert-file` and `--key-file` to enable public TLS. If either is mi
 
 | Flag | Environment Variable | Default | Description |
 |:---|:---|:---|:---|
-| `--admin-ui` | `DOVETAIL_ADMIN_UI` | `true` | Enable the embedded admin dashboard on the pprof port. |
-| `--pg-health-enabled` | `DOVETAIL_PG_HEALTH_ENABLED` | `true` | Collect PostgreSQL health data for the admin Database tab. |
+| `--admin-ui` | `DOVETAIL_ADMIN_UI` | `true` | Enable admin collection, the dashboard and the [Prometheus endpoint](monitoring.md#prometheus-and-grafana) on the pprof port. |
+| `--pg-health-enabled` | `DOVETAIL_PG_HEALTH_ENABLED` | `true` | Collect PostgreSQL health data for the dashboard and `/metrics`. |
 | `--pg-host-metrics-enabled` | `DOVETAIL_PG_HOST_METRICS_ENABLED` | `true` | Collect host CPU, memory, disk, and network metrics through the PostgreSQL `system_stats` extension. Ignored when `--pg-health-enabled=false`. |
 | `--admin-metrics-dir` | `DOVETAIL_ADMIN_METRICS_DIR` | `/tmp/dovetail-admin-metrics` | Directory for admin metrics storage. |
 | `--admin-metrics-max-disk` | `DOVETAIL_ADMIN_METRICS_MAX_DISK` | `67108864` | Maximum disk for admin metrics store in bytes (64 MB). |
@@ -216,7 +216,7 @@ Every instance heartbeats a row in `watch_registry_ack`, whether or not it serve
 | `--compaction-interval` | `DOVETAIL_COMPACTION_INTERVAL` | `1s` | Interval for background row cleanup and automatic marker advancement. A negative duration disables this worker. |
 | `--compaction-gap` | `DOVETAIL_COMPACTION_GAP` | `100000` | Target revisions behind current for automatic compaction. Active watches can cap advancement. Explicit compaction can advance further. |
 | `--revision-block-size` | `DOVETAIL_REVISION_BLOCK_SIZE` | `10000` | Schema increment for the legacy `revision_seq` sequence (minimum: 100). Does not size compaction batches or fenced reservations. |
-| `--compaction-batch-size` | `DOVETAIL_COMPACTION_BATCH_SIZE` | `10000` | Maximum rows deleted per compaction batch (minimum: 100). |
+| `--compaction-batch-size` | `DOVETAIL_COMPACTION_BATCH_SIZE` | `10000` | Maximum rows deleted per batch (minimum: 100). For `kv_latest`, this limits keys examined per pass, including live keys. See [tombstone cleanup](maintenance.md#compaction-management). |
 | `--compaction-work-mem` | `DOVETAIL_COMPACTION_WORK_MEM` | `256MB` | Transaction-local `work_mem` for fenced event selection on vanilla PostgreSQL and Citus. |
 | `--compaction-statement-timeout` | `DOVETAIL_COMPACTION_STATEMENT_TIMEOUT` | `60s` | Optional statement bound. Fenced event selection on vanilla PostgreSQL and Citus has a separate 5s ceiling even at `0`; a smaller positive value tightens it. |
 | `--compaction-lock-timeout` | `DOVETAIL_COMPACTION_LOCK_TIMEOUT` | `5s` | Local lock timeout for fenced event selection on vanilla PostgreSQL and Citus; `0` omits the override. |
