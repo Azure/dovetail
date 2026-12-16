@@ -15,11 +15,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Azure/dovetail/pkg/logger"
-
-	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
+
+	"github.com/Azure/dovetail/pkg/logger"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
 )
 
 // instancePrefix is a random string generated once at process start,
@@ -44,7 +44,7 @@ const (
 )
 
 // createHTTPServer creates an HTTP server with version and health endpoints
-func (s *Server) createHTTPServer() *http.Server {
+func (s *Server) createHTTPServer(ctx context.Context) *http.Server {
 	mux := http.NewServeMux()
 
 	// Version endpoint - similar to etcd's /version endpoint
@@ -83,6 +83,29 @@ func (s *Server) createHTTPServer() *http.Server {
 			return
 		}
 	})
+
+	// Only the leader is eligible for new connections in active/passive
+	// deployments. Followers must still pass liveness during elections.
+	probe := func(leaderOnly bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", http.MethodGet)
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if leaderOnly && (ctx.Err() != nil || s.closed.Load() || !s.IsLeader()) {
+				http.Error(w, "not ready", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = w.Write([]byte("ok\n"))
+		}
+	}
+	mux.HandleFunc("/livez", probe(false))
+	mux.HandleFunc("/healthz", probe(false))
+	mux.HandleFunc("/readyz", probe(true))
+	mux.HandleFunc("/health/leader", probe(true))
 
 	return &http.Server{
 		Handler: mux,
