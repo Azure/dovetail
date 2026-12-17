@@ -16,7 +16,7 @@ To run a local instance, follow [Getting Started](/getting-started). For a compa
 
 In this high-availability setup, the Kubernetes API server connects through a load balancer. Both Dovetail instances use the same PostgreSQL primary.
 
-<img src="/img/architecture.svg" alt="The load balancer probes both Dovetail instances and routes client traffic only to the leader. Both use the PostgreSQL primary, which replicates synchronously to a standby that archives backups to blob storage." />
+![The load balancer probes both Dovetail instances and routes client traffic only to the leader. Both use the PostgreSQL primary, which replicates synchronously to a standby that archives backups to blob storage.](/img/architecture.svg)
 
 - **Load balancer:** The load balancer [checks `/readyz`](/admin-guide/deployment#load-balancer-configuration) on both instances and routes new connections only to the leader. After failover, it switches to the new leader when the probe succeeds.
 - **Dovetail:** The leader handles client requests and assigns [revisions](/concepts/revisions). The follower can take over if the leader fails.

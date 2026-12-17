@@ -31,11 +31,7 @@ See [Methodology](#methodology) for how to read the results and
 
 ## Topology
 
-<img
-  src="/img/benchmark-topology.svg"
-  alt="Clients send requests to one Dovetail instance colocated with PostgreSQL. The primary replicates synchronously to a standby in another availability zone."
-  style={{maxWidth: '100%', margin: '24px 0'}}
-/>
+![Clients send requests to one Dovetail instance colocated with PostgreSQL. The primary replicates synchronously to a standby in another availability zone.](/img/benchmark-topology.svg)
 
 One Dovetail instance shared a server with the PostgreSQL 18 primary. Both the
 primary and the equally sized standby used local NVMe storage. Synchronous

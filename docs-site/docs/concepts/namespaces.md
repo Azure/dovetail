@@ -15,7 +15,7 @@ A Dovetail endpoint serves one keyspace backed by the PostgreSQL database select
 
 Revision fencing checks that protected tables resolve to a single schema. Some startup checks query the `public` schema explicitly, and PostgreSQL notification channels are database-wide. Separate schemas in one database should not be treated as independent tenant boundaries.
 
-<img src="/img/namespaces.svg" alt="Production, staging and development use separate databases, roles and Dovetail instances on one PostgreSQL server" />
+![Production, staging and development use separate databases, roles and Dovetail instances on one PostgreSQL server](/img/namespaces.svg)
 
 ## Capacity and redundancy
 

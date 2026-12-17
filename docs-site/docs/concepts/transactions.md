@@ -7,7 +7,7 @@ sidebar_position: 5
 
 Transactions provide atomic compare-and-swap (CAS) operations. All writes in the selected branch, including nested writes, share one [revision](/concepts/revisions). A failed comparison selects the failure branch, which can itself write data.
 
-<img src="/img/transaction.svg" alt="Transaction Structure" style={{maxWidth: '100%', margin: '24px 0'}} />
+![Transaction Structure](/img/transaction.svg)
 
 ## Structure
 

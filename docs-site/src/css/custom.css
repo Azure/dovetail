@@ -129,7 +129,7 @@ html[class~="docs-doc-id-admin-guide/configuration"] .markdown table td:last-chi
 .navbar__search kbd { color: var(--muted); }
 html[class~="docs-doc-id-benchmarks"] .markdown table :is(td, th) { min-width: 7rem; }
 html[class~="docs-doc-id-benchmarks"] .markdown table tr > :first-child { min-width: 10rem; }
-html[class~="docs-doc-id-benchmarks"] .navbar__link--active[href="/intro"] { color: var(--muted); }
+html[class~="docs-doc-id-benchmarks"] .navbar__link--active[href$="/intro"] { color: var(--muted); }
 .pagination-nav__link { border-radius: .75rem; border-color: var(--line); }
 .footer--dark {
   --ifm-footer-background-color: #0b182d;

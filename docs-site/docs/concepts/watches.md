@@ -7,7 +7,7 @@ sidebar_position: 3
 
 Watches provide real-time event notifications when keys are created, updated, or deleted. Instead of polling, clients open a long-lived gRPC stream to receive changes as they happen. Dovetail implements the [etcd Watch API](https://etcd.io/docs/v3.5/learning/api/#watch-api).
 
-<img src="/img/watch-flow.svg" alt="Watch Flow" style={{maxWidth: '100%', margin: '24px 0'}} />
+![Watch Flow](/img/watch-flow.svg)
 
 ## Watch Patterns
 

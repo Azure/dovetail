@@ -9,7 +9,7 @@ Dovetail stores key history and an index of the latest version separately. For
 example, putting `/foo` twice creates two events but leaves a single index entry
 for `/foo` pointing at the second event.
 
-<img src="/img/storage-growth.svg" alt="Two puts of the same key leave one latest index entry. The event log holds both values until the older version is no longer needed." />
+![Two puts of the same key leave one latest index entry. The event log holds both values until the older version is no longer needed.](/img/storage-growth.svg)
 
 ## Event Log
 
