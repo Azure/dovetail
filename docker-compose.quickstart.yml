@@ -19,6 +19,7 @@ services:
     entrypoint: ["/dovetail-ctl"]
     command: ["db", "fencing-init", "--confirm-offline", "--dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable"]
     environment:
+      # Keep v0.18.0 usable until :latest includes the fixed CLI.
       GOLANG_PROTOBUF_REGISTRATION_CONFLICT: warn
     depends_on:
       postgres:

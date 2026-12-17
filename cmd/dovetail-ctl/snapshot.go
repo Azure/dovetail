@@ -8,21 +8,26 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net/url"
 	"os"
+	"path"
 	"strings"
 	"time"
 
-	"github.com/Azure/dovetail/proto/etcd/leasepb"
+	"github.com/spf13/cobra"
 	"go.etcd.io/bbolt"
-	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/resolver"
+	"google.golang.org/grpc/resolver/manual"
 
 	"github.com/Azure/dovetail/backend/postgres"
 	"github.com/Azure/dovetail/pkg/snapshot"
 	pb "github.com/Azure/dovetail/proto"
-
-	"github.com/spf13/cobra"
+	"github.com/Azure/dovetail/proto/etcd/etcdserverpb"
+	"github.com/Azure/dovetail/proto/etcd/leasepb"
 )
 
 // NewSnapshotCommand creates the snapshot management command
@@ -188,51 +193,101 @@ Examples:
 	return cmd
 }
 
+// Use the local Maintenance stub: importing clientv3 here also registers a
+// second copy of the etcd protobufs used by the offline snapshot reader.
+func snapshotConnection(endpoints []string) (*grpc.ClientConn, error) {
+	if len(endpoints) == 0 {
+		return nil, errors.New("missing snapshot endpoint")
+	}
+	addresses := make([]resolver.Address, 0, len(endpoints))
+	var secure bool
+	for _, endpoint := range endpoints {
+		addr := resolver.Address{Addr: endpoint, ServerName: endpoint}
+		var useTLS bool
+		switch {
+		case strings.HasPrefix(endpoint, "unix:"), strings.HasPrefix(endpoint, "unixs:"):
+			scheme, socket, _ := strings.Cut(endpoint, ":")
+			useTLS = scheme == "unixs"
+			socket = strings.TrimPrefix(socket, "//")
+			if socket == "" {
+				return nil, errors.New("missing snapshot socket path")
+			}
+			addr = resolver.Address{Addr: "unix:" + socket, ServerName: path.Base(socket)}
+		case strings.Contains(endpoint, "://"):
+			u, err := url.Parse(endpoint)
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse snapshot endpoint: %w", err)
+			}
+			if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+				return nil, errors.New("expected an HTTP or HTTPS snapshot endpoint with a host")
+			}
+			useTLS = u.Scheme == "https"
+			addr = resolver.Address{Addr: u.Host, ServerName: u.Host}
+		case endpoint == "":
+			return nil, errors.New("empty snapshot endpoint")
+		}
+		if len(addresses) > 0 && secure != useTLS {
+			return nil, errors.New("snapshot endpoints must use the same transport security")
+		}
+		secure = useTLS
+		addresses = append(addresses, addr)
+	}
+	creds := insecure.NewCredentials()
+	if secure {
+		creds = credentials.NewTLS(nil)
+	}
+	// Let gRPC select a reachable endpoint before opening the single stream.
+	r := manual.NewBuilderWithScheme("snapshot")
+	r.InitialState(resolver.State{Addresses: addresses})
+	return grpc.NewClient("snapshot:///dovetail", grpc.WithResolvers(r), grpc.WithTransportCredentials(creds))
+}
+
 func runSnapshotSaveGRPC(snapshotPath string, endpoints []string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	cfg := clientv3.Config{
-		Endpoints:   endpoints,
-		DialTimeout: 5 * time.Second,
-	}
-
-	cli, err := clientv3.New(cfg)
+	conn, err := snapshotConnection(endpoints)
 	if err != nil {
 		return fmt.Errorf("failed to connect to dovetail: %w", err)
 	}
-	defer cli.Close()
+	defer conn.Close()
 
 	startTime := time.Now()
 
-	// Use the etcd Maintenance.Snapshot API (streaming)
-	reader, err := cli.Snapshot(ctx)
+	stream, err := etcdserverpb.NewMaintenanceClient(conn).Snapshot(ctx, &etcdserverpb.SnapshotRequest{}, grpc.MaxCallRecvMsgSize(math.MaxInt32))
 	if err != nil {
 		return fmt.Errorf("failed to start snapshot: %w", err)
+	}
+	resp, err := stream.Recv()
+	if err != nil {
+		return fmt.Errorf("failed to read snapshot stream: %w", err)
 	}
 
 	f, err := os.Create(snapshotPath)
 	if err != nil {
 		return fmt.Errorf("failed to create output file: %w", err)
 	}
-	defer f.Close()
-
 	var totalBytes int64
-	buf := make([]byte, 64*1024)
+	// The checksum is a separate blob following the last data chunk, so
+	// RemainingBytes == 0 is not the end of the stream.
 	for {
-		n, readErr := reader.Read(buf)
-		if n > 0 {
-			if _, writeErr := f.Write(buf[:n]); writeErr != nil {
-				return fmt.Errorf("failed to write snapshot file: %w", writeErr)
-			}
-			totalBytes += int64(n)
+		n, err := f.Write(resp.Blob)
+		if err != nil {
+			_ = f.Close()
+			return fmt.Errorf("failed to write snapshot file: %w", err)
 		}
-		if readErr == io.EOF {
+		totalBytes += int64(n)
+		resp, err = stream.Recv()
+		if errors.Is(err, io.EOF) {
 			break
 		}
-		if readErr != nil {
-			return fmt.Errorf("failed to read snapshot stream: %w", readErr)
+		if err != nil {
+			_ = f.Close()
+			return fmt.Errorf("failed to read snapshot stream: %w", err)
 		}
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("failed to close snapshot file: %w", err)
 	}
 
 	fmt.Printf("Snapshot saved to: %s\n", snapshotPath)

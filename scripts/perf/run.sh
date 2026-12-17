@@ -29,8 +29,6 @@ REPS=${PERF_REPS:-3}
 STEP=${PERF_STEP:-20s}
 WORKLOADS=${PERF_WORKLOADS:-"cas-serial cas-sweep get-lin paginate watchlat watchcreate cas-longrun"}
 COMPOSE=(docker compose -f "$ROOT/scripts/perf/docker-compose.perf.yml")
-# dovetail-ctl links both Dovetail and upstream etcd protos.
-export GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
 export DOVETAIL_PORT=${DOVETAIL_PORT:-23379}
 export PERF_CERT_DIR=${PERF_CERT_DIR:-$OUT/certs}
 

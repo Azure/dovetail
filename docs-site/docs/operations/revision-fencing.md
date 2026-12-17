@@ -11,7 +11,6 @@ Run `db fencing-init` before the first start or when upgrading a database that p
 3. With [dovetail-ctl](../developer-guide/dovetail-ctl.md) on your `PATH`, run:
 
    ```bash
-   export GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
    dovetail-ctl db fencing-init --dsn="${DOVETAIL_POSTGRES_DSN:?}" --confirm-offline
    ```
 
@@ -35,7 +34,6 @@ Follow the offline checks above first. For a **restore**, follow [Restoring a Sn
 Use **reset** only to empty the database. It deletes keys, events and leases and clears the compaction point. It preserves the cluster ID and does not rewind the revision counter. Back up the target, then inspect its ID:
 
 ```bash
-export GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
 dovetail-ctl db info --dsn="${DOVETAIL_POSTGRES_DSN:?}"
 ```
 

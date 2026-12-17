@@ -32,7 +32,7 @@ Dovetail commits the marker, broadcasts the change, then waits for every live pe
 The explicit operation has a 10-second budget, subject to the caller's deadline. **A wait timeout or peer-query error can occur after commit.** The marker stays advanced and retrying the same target may return `ErrCompacted`. To inspect the stored marker, use `dovetail-ctl` (it has no compact command):
 
 ```bash
-GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl db compaction status --dsn="..."
+dovetail-ctl db compaction status --dsn="..."
 ```
 
 See the [dovetail-ctl reference](/developer-guide/dovetail-ctl) for why the environment variable is needed.

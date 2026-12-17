@@ -73,7 +73,7 @@ Index discovery targets `public`. Check indexes in other schemas separately. Dov
 With the admin UI enabled and the pprof/admin listener reachable, query its HTTP endpoint, which defaults to loopback port 6060:
 
 ```bash
-GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl maintenance status \
+dovetail-ctl maintenance status \
   --endpoints=http://localhost:6060
 ```
 

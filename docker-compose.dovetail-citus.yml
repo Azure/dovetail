@@ -119,8 +119,6 @@ services:
     build: .
     entrypoint: ["/dovetail-ctl"]
     command: ["db", "fencing-init", "--confirm-offline", "--dsn=postgres://postgres:postgres@citus-coordinator:5432/dovetail?sslmode=disable"]
-    environment:
-      GOLANG_PROTOBUF_REGISTRATION_CONFLICT: warn
     depends_on:
       citus-init:
         condition: service_completed_successfully

@@ -62,8 +62,6 @@ services:
     build: .
     entrypoint: ["/dovetail-ctl"]
     command: ["db", "fencing-init", "--confirm-offline", "--dsn=postgres://yugabyte@yugabyte:5433/dovetail?sslmode=disable"]
-    environment:
-      GOLANG_PROTOBUF_REGISTRATION_CONFLICT: warn
     depends_on:
       yugabyte-init:
         condition: service_completed_successfully

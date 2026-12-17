@@ -18,10 +18,6 @@ concurrency:
 
 permissions:
   contents: read
-env:
-  # dovetail-ctl and test binaries link both locally-generated proto types and
-  # upstream etcd client protos (identical wire format, safe conflict).
-  GOLANG_PROTOBUF_REGISTRATION_CONFLICT: warn
 
 jobs:
   e2e-kubeadm:

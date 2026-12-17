@@ -40,7 +40,7 @@ etcdctl --endpoints=127.0.0.1:3379 get /hello
 
 The read prints `/hello` and `world` on separate lines. Open the [admin dashboard](http://127.0.0.1:6060/admin/) to see the requests.
 
-If startup fails, inspect the logs. The initialization container can print [protobuf registration warnings](/developer-guide/dovetail-ctl#installation).
+If startup fails, inspect the logs. With the [v0.18.0 CLI](/developer-guide/dovetail-ctl#installation), protobuf registration warnings alone do not indicate an initialization failure.
 
 ```bash
 docker compose -f https://github.com/Azure/dovetail.git#main:docker-compose.quickstart.yml logs fencing-init dovetail

@@ -21,10 +21,6 @@ The gRPC `Maintenance.Status` response still advertises `3.6.12`. That version d
 
 The [Kubernetes compatibility workflow](https://github.com/Azure/dovetail/blob/main/.github/workflows/kubernetes-compat.yml) is configured for **v1.35.8, v1.36.4, and v1.37.0**, with authenticated ConfigMap CRUD/watch, coordination Lease renewal, and persistence across API-server restart. On v1.37.0 it runs with `EtcdRangeStream` explicitly enabled and disabled. A storage-backed ConfigMap list must succeed and the API server's etcd request metrics must show the expected streaming or unary path both before and after restart. Kubernetes coordination Lease objects are not etcd TTL leases. These checks cover the tested storage behavior, not every etcd API or Kubernetes deployment configuration.
 
-:::note CLI protobuf workaround
-`dovetail-ctl` links both local and upstream etcd protobuf definitions. It currently requires `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` to avoid a duplicate-registration startup panic. This is a CLI limitation, not a requirement for the main Dovetail server or standalone etcd clients. Snapshot save/status/verify are tested with the CLI workaround; the CLI is not claimed to work without it. Its gRPC snapshot-save command currently has no TLS credential flags, so it cannot authenticate directly to an mTLS endpoint.
-:::
-
 ## Key-Value (KV) API
 
 The KV API provides operations to manage key-value pairs stored in Dovetail.
@@ -125,6 +121,8 @@ Stub implementation for alarm management. Returns an empty alarm list.
 
 ### Snapshot
 Streams an etcd-compatible bbolt snapshot to the client. This enables `etcdctl snapshot save` to work directly against Dovetail. See [Backup & Recovery](/admin-guide/backup-recovery) for the full workflow.
+
+For mTLS, use `etcdctl` with client credentials. [`dovetail-ctl snapshot save`](/developer-guide/dovetail-ctl#snapshot-save) has no client certificate flags.
 
 :::note Unsupported Operations
 The following Maintenance API operations are **not implemented** in Dovetail: `Defragment`, `Hash`, `HashKV`, `MoveLeader`, and `Downgrade`. Calls to these will return `Unimplemented`.

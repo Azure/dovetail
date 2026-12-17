@@ -26,7 +26,7 @@ command also creates the schema. Run it while no Dovetail processes are
 running and all other writers are stopped. `--confirm-offline` attests to this; it does not stop writers. On an initialized database, the command validates existing fencing metadata without resetting it.
 
 ```bash
-GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl db fencing-init \
+dovetail-ctl db fencing-init \
   --dsn="postgres://user:pass@host:5432/dovetail?sslmode=disable" --confirm-offline
 ```
 
@@ -38,9 +38,7 @@ docker run --rm -e GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn \
   db fencing-init --dsn="postgres://user:pass@host:5432/dovetail?sslmode=disable" --confirm-offline
 ```
 
-`GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` works around a known issue in
-`dovetail-ctl`. See the [CLI reference](../developer-guide/dovetail-ctl.md#installation)
-for details and [Revision Fencing](../operations/revision-fencing.md) for offline requirements.
+The container examples include the [v0.18.0 CLI workaround](../developer-guide/dovetail-ctl.md#installation) for older images. Current source builds do not need it. See [Revision Fencing](../operations/revision-fencing.md) for offline requirements.
 
 ### Docker
 

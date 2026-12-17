@@ -44,7 +44,7 @@ postgres://dovetail_prod:password@db.example.com:5432/dovetail_prod?sslmode=veri
 Stop all Dovetail processes and other writers for this database before initializing it. Run once per database, not once per replica:
 
 ```bash
-GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl db fencing-init \
+dovetail-ctl db fencing-init \
   --dsn="$(cat /etc/dovetail/prod.dsn)" --confirm-offline
 ```
 

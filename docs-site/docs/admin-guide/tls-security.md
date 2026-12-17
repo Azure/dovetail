@@ -120,7 +120,7 @@ The single-instance stack includes a `fencing-init` service. The multi-instance 
 ```bash
 docker compose -f docker-compose.multi.yml up -d --wait postgres
 docker compose -f docker-compose.multi.yml run --rm --build \
-  -e GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn --entrypoint /dovetail-ctl \
+  --entrypoint /dovetail-ctl \
   dovetail-1 db fencing-init --confirm-offline \
   --dsn="postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable"
 docker compose -f docker-compose.multi.yml up -d --build
@@ -128,14 +128,13 @@ docker compose -f docker-compose.multi.yml up -d --build
 
 ## Generating Certificates
 
-Run these commands on a trusted machine with write access to a new output directory. Protect `ca.key`; clients need only their own key, certificate and the CA certificate. The environment variable works around the [CLI registration conflict](../developer-guide/dovetail-ctl.md#installation).
+Run these commands on a trusted machine with write access to a new output directory. Protect `ca.key`; clients need only their own key, certificate and the CA certificate.
 
 ### 1. Generate a CA
 
 ```bash
 umask 077
 mkdir -p /etc/dovetail/pki
-export GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
 dovetail-ctl tls create-ca --output-dir=/etc/dovetail/pki
 ```
 
