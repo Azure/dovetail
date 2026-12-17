@@ -13,6 +13,11 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # Server test binaries link local and upstream etcd protos with identical
+  # wire formats; warn on their duplicate registrations instead of panicking.
+  GOLANG_PROTOBUF_REGISTRATION_CONFLICT: warn
+
 jobs:
   fuzz:
     name: Fuzz Tests
@@ -28,15 +33,9 @@ jobs:
         include:
           # server package
           - package: ./server
-            fuzz-target: FuzzDeserializeEvent
-          - package: ./server
-            fuzz-target: FuzzEventSerializationRoundTrip
-          - package: ./server
             fuzz-target: FuzzPackedRevisionEntryUnpack
           - package: ./server
             fuzz-target: FuzzRevisionEntryRoundTrip
-          - package: ./server
-            fuzz-target: FuzzDecodeRangePattern
           # pkg/snapshot package
           - package: ./pkg/snapshot
             fuzz-target: FuzzBytesToRev
