@@ -169,7 +169,6 @@ else
 	BENCH_ADDR=127.0.0.1
 	CERTS="$OUT/certs"
 fi
-export GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
 
 SSH=(ssh -o BatchMode=yes)
 app() { "${SSH[@]}" "$APP_SSH" "$@"; }

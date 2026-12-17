@@ -16,11 +16,8 @@ ETCDBENCH_BIN := $(BINARY_DIR)/etcdbench
 CGO_ENABLED := 0
 GO_BUILD := CGO_ENABLED=$(CGO_ENABLED) go build
 
-# dovetail-ctl and test binaries link both locally-generated proto types
-# (proto/etcd/*) and upstream etcd client protos. Both register the same
-# message names which is safe (identical wire format) but triggers a panic
-# by default. Export warn globally so all targets inherit it.
-export GOLANG_PROTOBUF_REGISTRATION_CONFLICT := warn
+# Only tests that link both the server and upstream clients need this override.
+test test-race test-int test-int-hash test-etcd test-multi cover fuzz: export GOLANG_PROTOBUF_REGISTRATION_CONFLICT := warn
 
 # Platforms for cross-compilation
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64

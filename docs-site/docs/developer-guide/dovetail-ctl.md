@@ -14,14 +14,13 @@ From the repository root, build the CLI and add it to your shell's `PATH`:
 ```bash
 make dovetail-ctl
 export PATH="$PWD/bin:$PATH"
-```
-
-The CLI links both local and upstream etcd protobuf definitions. The examples assume you use the same workaround as the Makefile to report duplicate registrations as warnings at startup:
-
-```bash
-export GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
 dovetail-ctl --help
 ```
+
+The current source build uses one set of etcd protobuf definitions. If you use
+the **v0.18.0** CLI, set `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` for that
+process to avoid a startup panic. That version prints duplicate registration
+warnings before running the command.
 
 For direct PostgreSQL commands, set `DOVETAIL_POSTGRES_DSN` to a writable connection string for the intended database, role and `search_path`. Pass it explicitly with `--dsn`. Opening the backend can run schema setup even for inspection commands. Follow the [upgrade procedure](../admin-guide/maintenance.md#upgrades) before using a new binary against an old database.
 

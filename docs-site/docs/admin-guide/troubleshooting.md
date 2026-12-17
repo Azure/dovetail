@@ -129,7 +129,7 @@ This message wraps the fencing startup check. Read the underlying error and veri
 *   **Solution for an uninitialized schema**: Stop all writers and Dovetail instances using it, then run:
 
     ```bash
-    GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn dovetail-ctl db fencing-init --dsn="..." --confirm-offline
+    dovetail-ctl db fencing-init --dsn="..." --confirm-offline
     ```
 
     See [Revision Fencing](../operations/revision-fencing.md#offline-initialization).

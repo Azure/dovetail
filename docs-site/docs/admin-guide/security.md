@@ -33,7 +33,6 @@ For a local Compose environment, generate certificates in a fresh directory usin
 ```bash
 umask 077
 mkdir -p ./certs
-export GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
 dovetail-ctl tls create-ca --output-dir=./certs
 dovetail-ctl tls create-server-cert --output-dir=./certs \
   --ca-file=./certs/ca.crt --ca-key-file=./certs/ca.key \
@@ -69,11 +68,10 @@ restore requires offline maintenance with all writers stopped`. Restores are
 offline only. Stop every Dovetail process and all other writers. Set `DOVETAIL_POSTGRES_DSN` to the target database. Use `--force` only when replacing existing data:
 
 ```bash
-GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn \
-  dovetail-ctl snapshot restore snapshot.db --dsn="$DOVETAIL_POSTGRES_DSN" --force --confirm-offline
+dovetail-ctl snapshot restore snapshot.db --dsn="$DOVETAIL_POSTGRES_DSN" --force --confirm-offline
 ```
 
-See [Revision Fencing](../operations/revision-fencing.md) for why `dovetail-ctl` needs that environment variable.
+See [Revision Fencing](../operations/revision-fencing.md) for offline restore requirements.
 
 ## Debug / Admin Endpoints
 

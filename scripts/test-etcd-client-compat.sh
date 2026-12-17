@@ -19,8 +19,6 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 timeout -k 10s 90 docker compose -f docker-compose.dovetail.yml down -v
-# The CLI has an accepted, pre-existing duplicate-protobuf limitation.
-# _e2e-certs applies its existing override only while generating certificates.
 timeout -k 5s 300 make dovetail-ctl _e2e-certs
 timeout -k 10s 300 docker compose -f docker-compose.dovetail.yml up -d postgres --wait --wait-timeout 120
 bash scripts/test-release-binaries-no-proto-override.sh

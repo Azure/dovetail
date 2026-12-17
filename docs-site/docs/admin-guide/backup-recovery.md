@@ -12,7 +12,6 @@ Use a **bbolt snapshot** to transfer retained key events, leases and compaction 
 Install [dovetail-ctl](../developer-guide/dovetail-ctl.md) on your `PATH`. For direct database commands, set `DOVETAIL_POSTGRES_DSN` to a writable connection string for the intended database and schema. The CLI opens the Dovetail backend, which can run schema setup even during export. Use a protected directory and a new filename for each backup.
 
 ```bash
-export GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
 umask 077
 ```
 

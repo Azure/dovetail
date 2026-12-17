@@ -56,8 +56,6 @@ services:
     build: .
     entrypoint: ["/dovetail-ctl"]
     command: ["db", "fencing-init", "--confirm-offline", "--dsn=postgres://postgres:postgres@postgres:5432/dovetail?sslmode=disable"]
-    environment:
-      GOLANG_PROTOBUF_REGISTRATION_CONFLICT: warn
     depends_on:
       postgres:
         condition: service_healthy

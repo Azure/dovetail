@@ -15,8 +15,7 @@ permissions:
   contents: read
 
 env:
-  # dovetail-ctl and test binaries link both locally-generated proto types and
-  # upstream etcd client protos (identical wire format, safe conflict).
+  # Some tests link both the server and upstream etcd client protobufs.
   GOLANG_PROTOBUF_REGISTRATION_CONFLICT: warn
 
 jobs:

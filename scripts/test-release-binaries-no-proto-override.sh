@@ -15,11 +15,10 @@
 # The listener is still reachable by peers that can reach PostgreSQL's container
 # IP. Use only a disposable, trusted Docker network, never production.
 #
-# Builds are direct CGO_ENABLED=0 go builds, not Make/release builds. Main's
-# help/version and etcdbench's help run without the protobuf override (etcdbench
-# has no version flag). ONLY dovetail-ctl invocations receive the accepted warn
-# workaround. Logs/snapshots/binaries and the scratch runtime image/container
-# are temporary; raw logs are never printed because they may contain secrets.
+# Builds are direct CGO_ENABLED=0 go builds, not Make/release builds. All three
+# binaries run without a protobuf registration override. Logs/snapshots/binaries
+# and the scratch runtime image/container are temporary; raw logs are never
+# printed because they may contain secrets.
 
 set +x
 set -euo pipefail
@@ -121,23 +120,23 @@ done
 run 30s 'Main build metadata' go version -m "$work/probe/dovetail"
 printf 'Main binary build metadata:\n'
 timeout -k 2s 5s cat "$work/operation.log"
-run 120s 'Main dependency listing' env -u GOLANG_PROTOBUF_REGISTRATION_CONFLICT \
-    CGO_ENABLED=0 go list -mod=readonly -deps ./cmd/dovetail
+run 120s 'Server and CLI dependency listing' env -u GOLANG_PROTOBUF_REGISTRATION_CONFLICT \
+    CGO_ENABLED=0 go list -mod=readonly -deps ./cmd/dovetail ./cmd/dovetail-ctl
 # Inspect only after a successful go list, so a failed listing cannot pass.
 if timeout -k 2s 5s grep -q '^go\.etcd\.io/etcd/' "$work/operation.log"; then
-    fail 'Main binary depends on upstream go.etcd.io/etcd packages.'
+    fail 'Server or CLI depends on upstream go.etcd.io/etcd packages.'
 else
     status=$?
-    [[ $status == 1 ]] || fail 'Could not inspect the main dependency listing.'
+    [[ $status == 1 ]] || fail 'Could not inspect the dependency listing.'
 fi
 for flag in --help --version; do
     run 10s "Main $flag without override" env -u GOLANG_PROTOBUF_REGISTRATION_CONFLICT "$work/probe/dovetail" "$flag"
-    run 10s "CLI $flag with accepted workaround" env GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn "$work/probe/dovetail-ctl" "$flag"
+    run 10s "CLI $flag without override" env -u GOLANG_PROTOBUF_REGISTRATION_CONFLICT "$work/probe/dovetail-ctl" "$flag"
 done
 run 10s 'etcdbench help without override' env -u GOLANG_PROTOBUF_REGISTRATION_CONFLICT "$work/probe/etcdbench" --help
 
 run 120s 'Initialize revision fencing for direct release probe' \
-    env GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn "$work/probe/dovetail-ctl" db fencing-init \
+    env -u GOLANG_PROTOBUF_REGISTRATION_CONFLICT "$work/probe/dovetail-ctl" db fencing-init \
     '--dsn=postgres://postgres:postgres@127.0.0.1:5432/dovetail?sslmode=disable' \
     --confirm-offline --timeout=2m
 
@@ -165,7 +164,7 @@ else
     [[ $status == 1 ]] || fail 'Could not inspect the main container environment.'
 fi
 
-cli=(docker exec -e GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn "$container" /probe/dovetail-ctl)
+cli=(docker exec "$container" /probe/dovetail-ctl)
 printf 'Waiting up to 60 seconds for an actual gRPC snapshot save.\n'
 deadline=$((SECONDS + 60))
 saved=false
@@ -216,4 +215,4 @@ timeout -k 2s 5s grep -Eq 'failed to (start snapshot|read snapshot stream):' "$w
 timeout -k 2s 5s grep -Eqi 'context deadline exceeded|DeadlineExceeded|connection refused' "$work/unreachable.log" || \
     fail 'Unreachable snapshot did not report a connection/deadline failure.'
 
-printf 'PASS: main/etcdbench startup without override; CLI gRPC snapshot save/status/verify and bounded failure with CLI-only warn.\n'
+printf 'PASS: server, CLI and etcdbench startup, fencing initialization, snapshot save/status/verify and bounded failure without overrides.\n'
