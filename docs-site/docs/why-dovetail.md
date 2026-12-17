@@ -22,13 +22,13 @@ Our [large dataset benchmark](/benchmarks#large-datasets) illustrates the differ
 
 Moving Events and Leases to dedicated etcd clusters can isolate heavy write traffic. It also turns one storage cluster into three, each with its own backups and recovery procedures. For each cluster, operators must preserve Raft quorum during upgrades and member replacements and monitor leader elections and replication lag.
 
-<img src="/img/resource-sharding.svg" alt="Separate etcd clusters for core resources, Events and Leases compared with one Dovetail store for all three." />
+![Separate etcd clusters for core resources, Events and Leases compared with one Dovetail store for all three.](/img/resource-sharding.svg)
 
 <span id="database-and-process-sizing" />
 
 With Dovetail, you can keep those resources together. Give PostgreSQL more compute, memory or storage as demand grows, without changing where Kubernetes sends each kind of object.
 
-<img src="/img/vertical-scaling.svg" alt="PostgreSQL capacity grows while the two Dovetail replicas stay in place." />
+![PostgreSQL capacity grows while the two Dovetail replicas stay in place.](/img/vertical-scaling.svg)
 
 ## Share infrastructure across a fleet {/* #sharing-postgresql-across-clusters */}
 
@@ -38,7 +38,7 @@ Even an idle Kubernetes cluster needs its state available. For a managed service
 
 With two Dovetail replicas per cluster, the same fleet runs **200 Dovetail processes plus shared PostgreSQL primaries and standbys**. Each cluster keeps its [own database, credentials and endpoint](/admin-guide/namespace-management). You can pool spare capacity across smaller clusters and dedicate servers to customers who need independent performance or recovery schedules.
 
-<img src="/img/fleet-consolidation.svg" alt="Three independent Kubernetes clusters use separate databases on shared PostgreSQL infrastructure." />
+![Three independent Kubernetes clusters use separate databases on shared PostgreSQL infrastructure.](/img/fleet-consolidation.svg)
 
 ## Use the PostgreSQL tools you already know {/* #postgresql-operations */}
 

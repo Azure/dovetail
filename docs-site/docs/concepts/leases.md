@@ -7,7 +7,7 @@ sidebar_position: 4
 
 Leases attach a time to live (TTL) to a group of keys. Revoking the lease deletes the keys still attached to it. Expiration uses a background worker, so keys can remain visible briefly after the TTL runs out.
 
-<img src="/img/lease-lifecycle.svg" alt="Lease Lifecycle" style={{maxWidth: '100%', margin: '24px 0'}} />
+![Lease Lifecycle](/img/lease-lifecycle.svg)
 
 ## Lease Operations
 

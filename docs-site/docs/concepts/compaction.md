@@ -7,7 +7,7 @@ sidebar_position: 6
 
 Compaction sets the oldest [revision](/concepts/revisions) clients can read or replay. Background cleanup can then reclaim storage used by superseded events. A revision can contain several events, for example from one transaction or range delete.
 
-<img src="/img/compaction.svg" alt="Compaction" style={{maxWidth: '100%', margin: '24px 0'}} />
+![Compaction](/img/compaction.svg)
 
 ## Behavior
 

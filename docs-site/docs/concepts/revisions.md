@@ -7,7 +7,7 @@ sidebar_position: 2
 
 A **revision** identifies a point in the history of a store. A transaction can change several keys at one revision. Revisions increase, but not every number has an event: a write can abort, a watch can allocate a start fence, or a new leader can retire unused numbers from a reservation. On a fresh database the initial revision is 1 and the first allocation starts at 2.
 
-<img src="/img/revision-timeline.svg" alt="Revision Timeline" style={{maxWidth: '100%', margin: '24px 0'}} />
+![Revision Timeline](/img/revision-timeline.svg)
 
 ## Revision Fields
 

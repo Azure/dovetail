@@ -7,7 +7,7 @@ sidebar_position: 1
 
 Dovetail exposes a [subset of the etcd v3 gRPC API](/developer-guide/etcd-api) for key-value operations, watches, and leases. Point clients such as `etcdctl` at the Dovetail endpoint (default port `3379`).
 
-<img src="/img/kv-store.svg" alt="Key-Value Store" style={{maxWidth: '100%', margin: '24px 0'}} />
+![Key-Value Store](/img/kv-store.svg)
 
 Keys and values are byte sequences. A range includes its start key and excludes its end key in lexicographic byte order. `/` is a naming convention, not a directory separator: the prefix `/app/` matches `/app/config` but not `/application`.
 
