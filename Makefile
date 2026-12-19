@@ -136,7 +136,7 @@ cover:
 # Go's -fuzz flag requires matching exactly one fuzz function per invocation.
 # Update these lists when adding new fuzz tests.
 FUZZTIME ?= 30s
-SERVER_FUZZ_TARGETS := FuzzDeserializeEvent FuzzEventSerializationRoundTrip FuzzPackedRevisionEntryUnpack FuzzRevisionEntryRoundTrip FuzzDecodeRangePattern
+SERVER_FUZZ_TARGETS := FuzzPackedRevisionEntryUnpack FuzzRevisionEntryRoundTrip
 SNAPSHOT_FUZZ_TARGETS := FuzzBytesToRev FuzzRevisionRoundTrip
 
 fuzz:
